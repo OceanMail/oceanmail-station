@@ -82,7 +82,7 @@ jobs:
 
       - name: Preflight exact-pin HERMES patch build
         env:
-          HERMES_NET_SHA: 0fee4a53f54074ad6237b9fa1083a272cac89f60
+          HERMES_NET_SHA: bf57ef14306b5788cdd1d3c2247d6552a631521c
         run: |
           docker build \
             --target builder \

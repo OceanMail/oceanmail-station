@@ -3,9 +3,9 @@
 **Temporary downstream integration delta pending upstream resolution.**
 
 - Repository: https://github.com/Rhizomatica/hermes-net
-- Exact upstream SHA: `0fee4a53f54074ad6237b9fa1083a272cac89f60`
+- Exact upstream SHA: `bf57ef14306b5788cdd1d3c2247d6552a631521c`
 - Artifact: `hermes-vara-discard-stale-data.patch` (historical filename, retirement replacement).
-- SHA-256: `4c5f2d17092eca8c685fbe18017c18b8803d1c0e47a4a25477dd0a06ae262136`
+- SHA-256: `1e3b7adb501722f3535e5e6c2df5352a53ac557260bc0f11fc87a505adbe6270`
 - Scope: eight files under upstream `uucpd/`; no permanent OceanMail modem fork.
 - Reason: old bridge writes and retained RX/TX bytes contaminate subsequent sessions; negative TCP reads/EINTR are mishandled.
 - Reproducer/tests: [HERMES_SESSION_REPLACEMENT.md](../../docs/HERMES_SESSION_REPLACEMENT.md).

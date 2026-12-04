@@ -9,7 +9,7 @@ checks and exact source/run identities. No upstream issue/PR was submitted by th
 
 | Component | Historical | Selected / comparison input |
 | --- | --- | --- |
-| HERMES | `5c76adff754de49c0b934c7fd7bddf7619b0c3d6` | `0fee4a53f54074ad6237b9fa1083a272cac89f60` |
+| HERMES | `5c76adff754de49c0b934c7fd7bddf7619b0c3d6` | `bf57ef14306b5788cdd1d3c2247d6552a631521c` |
 | Mercury | v1.9.13 `4eac25e06a0c88996621bc74af5b7b2f0d353848` | development `638193b9a9cc5ab15f272805af116e94b2fdf4c6` |
 | Mercury earlier comparison | `f8e3935909f845e99d783b7ff99be86c4cebb910` | superseded as a selection target |
 | Mercury latest release | v1.9.15 | `8a47831882c9751b1fee5bcbf5f9de11fb46ac4b` |
@@ -17,6 +17,29 @@ checks and exact source/run identities. No upstream issue/PR was submitted by th
 Selected combined input: exact current HERMES + the explicit temporary retirement
 patch + unmodified current Mercury. HERMES `uuxcomp`/`crmail` use the same current
 SHA without a patch. All runtime build paths and evidence headers use these pins.
+
+## HERMES refresh — 2026-12-04
+
+HERMES advanced from `0fee4a53f54074ad6237b9fa1083a272cac89f60` to
+`bf57ef14306b5788cdd1d3c2247d6552a631521c`. Between them the only changed `uucpd/`
+file is `uuport.c` (upstream #29/#30: link-up timeout 40 s → 180 s; #31: wait for
+the previous session's cleanup before starting). `vara.c`, `call_uucico.c`,
+`uucpd.c`, `uucpd.h`, `net.c`, `shm.c` and `shm.h` are byte-identical, so the
+retirement defects the patch addresses are unchanged upstream.
+
+The temporary patch was refreshed: seven file hunks are unchanged; `uuport.c` is
+re-expressed on the new upstream file. It keeps upstream's `TIMEOUT 180`, replaces
+#31's `clean_buffers`/`uucico_active` startup wait with the existing
+`bridge_claim()` gate (a session still holding the link holds the bridge slot, so a
+new uuport fails closed and uucico retries), and drops the now-unused
+`connector_aux` and `started`. The signal handler still never calls `exit()` or
+writes shared state.
+
+`compare_upstream.py` on `bf57ef1`: unmodified upstream still fails the same 7 of 9
+probes; patched passes 9 of 9; no expected-result changes were needed.
+`run_tests.py --tsan --repeat 10` on the patched tree passes. This is STATIC / UNIT
+evidence only; combined Phase 4I acceptance must be re-run on the exact PR head.
+Mercury and Taylor UUCP inputs are unchanged by this refresh.
 
 ## Upstream findings
 

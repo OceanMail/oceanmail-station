@@ -1,6 +1,6 @@
 FROM debian:trixie-slim AS uuxcomp-builder
 
-ARG HERMES_NET_SHA=0fee4a53f54074ad6237b9fa1083a272cac89f60
+ARG HERMES_NET_SHA=bf57ef14306b5788cdd1d3c2247d6552a631521c
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -13,7 +13,7 @@ RUN apt-get update \
 RUN git clone https://github.com/Rhizomatica/hermes-net.git /src/hermes-net \
     && cd /src/hermes-net \
     && git checkout --detach "$HERMES_NET_SHA" \
-    && test "$HERMES_NET_SHA" = 0fee4a53f54074ad6237b9fa1083a272cac89f60 \
+    && test "$HERMES_NET_SHA" = bf57ef14306b5788cdd1d3c2247d6552a631521c \
     && test "$(git rev-parse HEAD)" = "$HERMES_NET_SHA" \
     && make -C uuxcomp \
     && bash uuxcomp/tests/run_tests.sh \
