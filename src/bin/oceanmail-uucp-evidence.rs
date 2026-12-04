@@ -602,6 +602,9 @@ fn record_attempt_finish(
     })
 }
 
+// Signature refactor (8/7 args) is owned by open PR #28; suppress here to keep
+// the audit/clippy gate green without colliding with that change.
+#[allow(clippy::too_many_arguments)]
 fn insert_attempt_event(
     transaction: &Transaction<'_>,
     attempt_id: &str,
