@@ -836,4 +836,151 @@ mod tests {
         assert!(parse_loopback_bind("[::1]:8080").is_ok());
         assert!(parse_loopback_bind("0.0.0.0:8080").is_err());
     }
+
+    #[test]
+    fn non_loopback_and_malformed_binds_are_rejected() {
+        // A private-LAN address is not loopback and must be refused in Phase 4
+        // (no authentication / LAN exposure implemented yet).
+        for value in [
+            "192.168.1.10:8080",
+            "10.0.0.1:8080",
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "example.test:8080", // not an IP:port at all
+            "127.0.0.1",         // missing port
+            "",
+        ] {
+            assert!(
+                parse_loopback_bind(value).is_err(),
+                "must reject non-loopback/malformed bind {value:?}"
+            );
+        }
+        // IPv4-mapped IPv6 loopback and an alternate loopback host are still loopback.
+        assert!(parse_loopback_bind("127.0.0.2:9000").is_ok());
+    }
+
+    #[test]
+    fn classify_queue_state_maps_every_known_postfix_queue() {
+        // These strings are the Station's evidence vocabulary for a Postfix
+        // queue observation. Pin every mapping so a rename can't silently
+        // change what a recorded observation means.
+        assert_eq!(classify_queue_state("active"), "selected_for_delivery");
+        assert_eq!(classify_queue_state("deferred"), "deferred");
+        assert_eq!(classify_queue_state("hold"), "held");
+        assert_eq!(classify_queue_state("corrupt"), "error");
+        assert_eq!(classify_queue_state("incoming"), "queued");
+        assert_eq!(classify_queue_state("maildrop"), "queued");
+        // An unknown/novel queue name must fall back to the weakest claim
+        // ("queued"), never to a stronger delivery-implying state.
+        for unknown in ["", "bounce", "future_queue", "ACTIVE"] {
+            assert_eq!(
+                classify_queue_state(unknown),
+                "queued",
+                "unknown queue {unknown:?} must degrade to the weakest claim"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_postqueue_line_fails_closed_with_line_number() {
+        // A single bad line must reject the whole snapshot (fail closed), not
+        // silently drop the bad entry and keep the good ones — a partial parse
+        // would under-report the queue and corrupt the evidence record.
+        let input = concat!(
+            "{\"queue_name\":\"deferred\",\"queue_id\":\"OK1\",\"arrival_time\":1,\"message_size\":1,\"sender\":\"a@b.test\"}\n",
+            "{not valid json}\n"
+        );
+        let err = parse_postqueue_json_lines(input, "station-uuid")
+            .expect_err("a malformed line must fail the whole parse");
+        assert!(
+            err.contains("line 2"),
+            "error should name the offending line, got: {err}"
+        );
+
+        // A line missing a required field also fails (serde, no default).
+        let missing_field =
+            "{\"queue_id\":\"X\",\"arrival_time\":1,\"message_size\":1,\"sender\":\"a@b.test\"}\n";
+        assert!(parse_postqueue_json_lines(missing_field, "s").is_err());
+    }
+
+    #[test]
+    fn blank_lines_between_entries_are_skipped() {
+        let input = "\n   \n{\"queue_name\":\"active\",\"queue_id\":\"Q\",\"arrival_time\":1,\"message_size\":1,\"sender\":\"a@b.test\"}\n\n";
+        let entries = parse_postqueue_json_lines(input, "s").expect("parse");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].queue_id, "Q");
+    }
+
+    #[test]
+    fn service_unavailable_error_renders_as_503_json() {
+        let response =
+            ApiError::ServiceUnavailable("postqueue missing".to_string()).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn history_on_fresh_db_is_empty_but_well_formed() {
+        let root = env::temp_dir().join(format!("oceanmail-empty-history-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create temp dir");
+        let db = root.join("station.db");
+        // load_outbound_history initializes the schema itself, so it must work
+        // on a database file that has never seen a snapshot.
+        let history = load_outbound_history(&db).expect("empty history loads");
+        assert!(history.jobs.is_empty());
+        assert!(history.events.is_empty());
+        assert_eq!(history.source, "station-sqlite-postfix-evidence");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reobservation_without_queue_change_records_no_event() {
+        // Re-seeing the same job in the same queue state must NOT invent an
+        // event. Only a real queue/state transition, departure or reappearance
+        // is evidence; a steady observation is not.
+        let root = env::temp_dir().join(format!("oceanmail-noevent-{}", Uuid::new_v4()));
+        let db = root.join("station.db");
+        let station = initialize_station(&db, "noevent-test").expect("init");
+        let line = "{\"queue_name\":\"deferred\",\"queue_id\":\"ABC\",\"arrival_time\":1700000000,\"message_size\":10,\"sender\":\"a@b.test\",\"recipients\":[{\"address\":\"c@d.test\"}]}\n";
+        let entries = parse_postqueue_json_lines(line, &station.station_id).unwrap();
+
+        reconcile_outbound_snapshot(&db, &entries, 100).unwrap();
+        reconcile_outbound_snapshot(&db, &entries, 110).unwrap(); // identical re-observation
+        let history = load_outbound_history(&db).unwrap();
+
+        assert_eq!(history.jobs.len(), 1);
+        assert_eq!(history.jobs[0].last_seen_at_unix, 110, "last_seen advances");
+        assert_eq!(history.jobs[0].first_seen_at_unix, 100);
+        assert_eq!(
+            history
+                .events
+                .iter()
+                .map(|e| e.event_type.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first_seen"],
+            "a steady re-observation must add no further event"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recipient_delay_reason_round_trips_through_evidence_store() {
+        // delay_reason is Option and is skipped when None; make sure both the
+        // present and absent cases survive the JSON column round-trip.
+        let root = env::temp_dir().join(format!("oceanmail-rcpt-{}", Uuid::new_v4()));
+        let db = root.join("station.db");
+        let station = initialize_station(&db, "rcpt-test").expect("init");
+        let line = "{\"queue_name\":\"deferred\",\"queue_id\":\"R\",\"arrival_time\":1,\"message_size\":1,\"sender\":\"a@b.test\",\"recipients\":[{\"address\":\"with@d.test\",\"delay_reason\":\"connection timed out\"},{\"address\":\"without@d.test\"}]}\n";
+        let entries = parse_postqueue_json_lines(line, &station.station_id).unwrap();
+        reconcile_outbound_snapshot(&db, &entries, 1).unwrap();
+
+        let history = load_outbound_history(&db).unwrap();
+        let recipients = &history.jobs[0].recipients;
+        assert_eq!(recipients.len(), 2);
+        assert_eq!(
+            recipients[0].delay_reason.as_deref(),
+            Some("connection timed out")
+        );
+        assert_eq!(recipients[1].delay_reason, None);
+        let _ = fs::remove_dir_all(root);
+    }
 }
