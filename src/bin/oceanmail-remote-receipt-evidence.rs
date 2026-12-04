@@ -1,5 +1,5 @@
 use oceanmail_station::{default_state_db_path, now_unix, AnyError};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::{
     env, io,
@@ -195,7 +195,7 @@ fn record_receipt(
 ) -> Result<RemoteReceiptEvidence, AnyError> {
     initialize_schema(db_path)?;
     let mut connection = open_connection(db_path)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     if let Some(existing) = load_receipt(
         &transaction,

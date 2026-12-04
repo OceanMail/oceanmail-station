@@ -1,5 +1,5 @@
 use oceanmail_station::{default_state_db_path, now_unix, AnyError};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs, io,
@@ -172,7 +172,7 @@ fn record_message_identity(
 ) -> Result<MessageIdentityEvidence, AnyError> {
     initialize_schema(db_path)?;
     let mut connection = open_connection(db_path)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     if let Some(existing) = load_message_identity(&transaction, message_id)? {
         if existing.postfix_queue_id != postfix_queue_id {
@@ -241,7 +241,7 @@ fn record_returned_receipt(
 ) -> Result<ReturnedReceiptEvidence, AnyError> {
     initialize_schema(db_path)?;
     let mut connection = open_connection(db_path)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let identity = load_message_identity(&transaction, &artifact.message_id)?.ok_or_else(|| {
         io::Error::new(
