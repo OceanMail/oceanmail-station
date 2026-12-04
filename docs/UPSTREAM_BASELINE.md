@@ -38,6 +38,11 @@ TNC behavior changes that touch the HERMES boundary:
   minutes at the slowest rung); earlier builds sent it at once. HERMES `uucpd` keeps
   its 90 s no-DISCONNECTED fallback. The clean Pulse loop runs at fast rungs, so lab
   timing is expected to stay inside it; a weak real link may not.
+- Mercury's own `utils/loopsim/drive.py` at v1.9.27 still expects the old
+  two-notice pattern and reports a clean v1.9.27 teardown as `NOT CONFIRMED`. The
+  lab drive step therefore uses OceanMail's `scripts/mercury-tnc-drive.py`, which
+  expects one notice from 1.9.23 (`09f258f8`) on and two before it, and still
+  requires both ends to confirm teardown within 90 s.
 - The control port no longer drops status lines.
 - New `ENCRYPT` / `[crypto]` support, off by default; the lab leaves it off and does
   not install libsodium.
