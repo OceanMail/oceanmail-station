@@ -51,6 +51,12 @@ printf "UUCP package: "
 dpkg-query -W -f="\${Version}\n" uucp
 printf "uucico: "
 /usr/sbin/uucico --version | head -n 1
+printf "UUCP fork pin: "
+cat /usr/local/share/oceanmail/uucp.sha
+test "$(cat /usr/local/share/oceanmail/uucp.sha)" = "7d078eace86a18c8b861155777e40fcfbfd99c87"
+uucico_help="$(/usr/sbin/uucico --help 2>&1)"
+grep -q -- "--pre-agreed" <<<"$uucico_help"
+printf "uucico: Rhizomatica fork (--pre-agreed available, not enabled)\n"
 printf "HERMES net pin: "
 cat /usr/local/share/oceanmail/hermes-net.sha
 test "$(cat /usr/local/share/oceanmail/hermes-net.sha)" = "0fee4a53f54074ad6237b9fa1083a272cac89f60"
