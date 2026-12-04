@@ -21,6 +21,8 @@ jobs:
 
     env:
       OCEANMAIL_MERCURY_DOCKER_IMAGE: oceanmail-phase4i-mercury:ci
+      OCEANMAIL_MERCURY_TAG: v1.9.27
+      OCEANMAIL_MERCURY_SHA: 2433fa0d2141af4671b5b0d0391566667720c1c5
 
     steps:
       - name: Checkout
@@ -94,8 +96,8 @@ jobs:
 
       - name: Build pinned Mercury tool container
         env:
-          MERCURY_TAG: ""
-          MERCURY_SHA: 638193b9a9cc5ab15f272805af116e94b2fdf4c6
+          MERCURY_TAG: v1.9.27
+          MERCURY_SHA: 2433fa0d2141af4671b5b0d0391566667720c1c5
         run: |
           docker build \
             --build-arg "MERCURY_TAG=$MERCURY_TAG" \

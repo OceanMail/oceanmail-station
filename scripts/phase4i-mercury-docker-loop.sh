@@ -74,7 +74,7 @@ case "$ACTION" in
     verify-pin)
         docker run --rm --user root --entrypoint /bin/sh \
             -e "EXPECTED_TAG=${OCEANMAIL_MERCURY_TAG-}" \
-            -e "EXPECTED_SHA=${OCEANMAIL_MERCURY_SHA:-638193b9a9cc5ab15f272805af116e94b2fdf4c6}" \
+            -e "EXPECTED_SHA=${OCEANMAIL_MERCURY_SHA:-2433fa0d2141af4671b5b0d0391566667720c1c5}" \
             "$IMAGE" -lc '
             set -eu
             test "$(cat /opt/mercury/.oceanmail-tag)" = "$EXPECTED_TAG"
