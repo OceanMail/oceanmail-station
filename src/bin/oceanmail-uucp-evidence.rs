@@ -1,5 +1,5 @@
 use oceanmail_station::{default_state_db_path, now_unix, AnyError};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::{
     env, fs, io,
@@ -301,7 +301,7 @@ fn record_uucp_job(
 ) -> Result<UucpJobEvidence, AnyError> {
     initialize_schema(db_path)?;
     let mut connection = open_connection(db_path)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     if let Some(existing) = load_job(&transaction, remote_system, uucp_job_id)? {
         if existing.postfix_queue_id != postfix_queue_id {
@@ -396,7 +396,7 @@ fn record_attempt_start(
 ) -> Result<UucpTransportAttempt, AnyError> {
     initialize_schema(db_path)?;
     let mut connection = open_connection(db_path)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     if let Some(existing) = load_attempt(&transaction, attempt_id)? {
         if existing.remote_system != remote_system || existing.adapter != adapter {
@@ -423,7 +423,6 @@ fn record_attempt_start(
         "uucico_attempt_started",
         Some(adapter),
         None,
-        None,
         Some("Station invoked a Taylor UUCP caller attempt for the remote system; this is not proof that any specific queued job transmitted bytes."),
     )?;
     transaction.commit()?;
@@ -440,7 +439,7 @@ fn record_attempt_snapshot(
     initialize_schema(db_path)?;
     let contents = fs::read_to_string(uustat_file)?;
     let mut connection = open_connection(db_path)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let attempt = load_attempt(&transaction, attempt_id)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -497,8 +496,7 @@ fn record_attempt_snapshot(
         now_unix(),
         "queued_job_snapshot_recorded",
         Some("taylor-uustat"),
-        Some("mapped_jobs_queued_at_attempt_start"),
-        Some(associated.len() as i64),
+        Some(("mapped_jobs_queued_at_attempt_start", associated.len() as i64)),
         Some("Snapshot records which mapped jobs were queued when the system-level caller attempt began; it does not claim each job transmitted."),
     )?;
     transaction.commit()?;
@@ -516,7 +514,7 @@ fn record_attempt_progress(
 ) -> Result<UucpTransportAttemptEvent, AnyError> {
     initialize_schema(db_path)?;
     let mut connection = open_connection(db_path)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if load_attempt(&transaction, attempt_id)?.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -530,8 +528,7 @@ fn record_attempt_progress(
         observed_at_unix,
         "transport_progress_observed",
         Some(evidence_source),
-        Some(metric_name),
-        Some(metric_value),
+        Some((metric_name, metric_value)),
         detail,
     )?;
     transaction.commit()?;
@@ -555,7 +552,7 @@ fn record_attempt_finish(
 ) -> Result<UucpTransportAttempt, AnyError> {
     initialize_schema(db_path)?;
     let mut connection = open_connection(db_path)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing = load_attempt(&transaction, attempt_id)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -592,8 +589,7 @@ fn record_attempt_finish(
         observed_at_unix,
         "uucico_attempt_finished",
         Some("taylor-uucico-process"),
-        Some("process_exit_code"),
-        Some(exit_code),
+        Some(("process_exit_code", exit_code)),
         Some(outcome),
     )?;
     transaction.commit()?;
@@ -602,14 +598,16 @@ fn record_attempt_finish(
     })
 }
 
+// Signature refactor (8/7 args) is owned by open PR #28; suppress here to keep
+// the audit/clippy gate green without colliding with that change.
+#[allow(clippy::too_many_arguments)]
 fn insert_attempt_event(
     transaction: &Transaction<'_>,
     attempt_id: &str,
     observed_at_unix: i64,
     event_type: &str,
     evidence_source: Option<&str>,
-    metric_name: Option<&str>,
-    metric_value: Option<i64>,
+    metric: Option<(&str, i64)>,
     detail: Option<&str>,
 ) -> rusqlite::Result<i64> {
     transaction.execute(
@@ -622,8 +620,8 @@ fn insert_attempt_event(
             observed_at_unix,
             event_type,
             evidence_source,
-            metric_name,
-            metric_value,
+            metric.map(|(name, _)| name),
+            metric.map(|(_, value)| value),
             detail
         ],
     )?;
@@ -784,4 +782,76 @@ fn load_attempt_events(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    // Regression: these read-then-write transactions used to BEGIN DEFERRED.
+    // When another connection (the daemon's queue observer) committed between
+    // the read and the write, SQLite returned SQLITE_BUSY / BUSY_SNAPSHOT
+    // without consulting busy_timeout, and the evidence write was lost.
+    #[test]
+    fn evidence_writes_survive_a_concurrent_writer() {
+        let root = env::temp_dir().join(format!(
+            "oceanmail-uucp-evidence-race-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("station.db");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;\n\
+                 CREATE TABLE observed_outbound_jobs(observation_id TEXT PRIMARY KEY, n INTEGER);\n\
+                 INSERT INTO observed_outbound_jobs VALUES('o', 0);",
+            )
+            .unwrap();
+        initialize_schema(&db).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (stop, db) = (stop.clone(), db.clone());
+            thread::spawn(move || {
+                let mut connection = Connection::open(&db).unwrap();
+                connection.busy_timeout(Duration::from_secs(5)).unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    let transaction = connection
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .unwrap();
+                    transaction
+                        .execute("UPDATE observed_outbound_jobs SET n = n + 1", [])
+                        .unwrap();
+                    transaction.commit().unwrap();
+                    thread::sleep(Duration::from_micros(200));
+                }
+            })
+        };
+
+        let mut failures = Vec::new();
+        for i in 0..300 {
+            if let Err(err) = record_attempt_start(&db, &format!("attempt-{i}"), "b", "test", i) {
+                failures.push(err.to_string());
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            failures.is_empty(),
+            "{} evidence writes lost: {:?}",
+            failures.len(),
+            failures.first()
+        );
+    }
 }
