@@ -69,6 +69,7 @@ def main():
     p.add_argument("--drop-at", type=float, default=None, help="fraction of payload (0-1) for a forced drop")
     p.add_argument("--blackout-s", type=int, default=240)
     p.add_argument("--session-timeout", type=int, default=3600)
+    p.add_argument("--retry-wait-s", type=int, default=90)
     p.add_argument("--out", required=True)
     p.add_argument("--slot", type=int, default=0, help="parallel lab slot (ports)")
     a = p.parse_args()
@@ -155,6 +156,11 @@ def main():
                 attempts.append({"rc": rc, "wall_s": round(dur, 1), "jobs_left": len(left)})
                 if not left:
                     break
+                if not drop_state.get("reply"):
+                    # Let uucpd finish its own teardown/cooldown before the
+                    # next call, as UUCP's retry timer would.
+                    time.sleep(a.retry_wait_s)
+                    lab.wait_quiet(6, 300)
                 if drop_state.get("reply") and attempt == 0:
                     # wait out the blackout before retrying
                     rem = drop_state["drop_wall"] + a.blackout_s + 5 - time.time()
