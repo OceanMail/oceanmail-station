@@ -70,6 +70,32 @@ Builds reject unexpected upstream SHAs and require `git apply --check` before
 applying the patch. Permanent hosted regression and combined acceptance cover
 the selected HERMES + patch + unmodified Mercury combination.
 
+### Taylor UUCP (Rhizomatica fork)
+
+Repository: https://github.com/Rhizomatica/uucp
+
+Current input commit: `7d078eace86a18c8b861155777e40fcfbfd99c87` (no release tag
+upstream yet; pinned by SHA and asserted in `lab/phase1/Dockerfile`).
+
+Contents: Taylor UUCP 1.07 with the Debian 1.07 patch set applied, Rhizomatica's
+optional shared-memory status messages (`-m`, off unless passed), the pre-agreed
+session startup (`-Y`/`--pre-agreed`, used by HERMES `uucpd -F`), and a 180 s wait
+for a required command such as the called system's `Shere` (Debian: 120 s).
+
+Build: the fork's own `debian/` packaging, built in a separate stage and installed
+as package `uucp` `1.07-39` (held), so paths, the `uucp` user, setuid modes and
+`/etc/uucp` match the Debian package it replaces.
+
+Use: lab `sys` files keep the normal `Shere` handshake; `uucpd` runs without `-F`,
+so uucico runs without `-Y`. Enabling the pre-agreed startup is a separate,
+deliberate change with its own acceptance evidence. The only behavior change from
+adopting the fork today is the longer required-command wait. It matches HERMES
+`uuport`'s 180 s link-up window once HERMES is at `bf57ef1` or later.
+
+License note: Taylor UUCP is GPL-2.0-or-later (`COPYING` is GPLv2); fork additions
+such as `shm.c` carry GPL-3.0-or-later headers.
+`debian/copyright` is installed with the package.
+
 ### libcmime — superseded dependency
 
 Current upstream HERMES removed libcmime in its email-header rewrite. The lab
