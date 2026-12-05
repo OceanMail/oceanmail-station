@@ -44,7 +44,9 @@ sha256sum -c --status <(cd /usr/share/doc/oceanmail-hermes-uucpd && cat patch.sh
 section "Station service against a running Postfix"
 postfix start >/dev/null 2>&1 || postfix reload
 install -d -o oceanmail -g oceanmail -m 0750 /var/lib/oceanmail-station
-setpriv --reuid oceanmail --regid oceanmail --init-groups --no-new-privs \
+# Same credentials as the unit: User=oceanmail, SupplementaryGroups=postdrop,
+# NoNewPrivileges=yes (so postqueue's setgid bit is not honoured).
+setpriv --reuid oceanmail --regid oceanmail --groups postdrop --no-new-privs \
     env OCEANMAIL_BIND=127.0.0.1:8080 OCEANMAIL_STATE_DB=/var/lib/oceanmail-station/station.db \
         OCEANMAIL_QUEUE_POLL_SECONDS=1 \
     /usr/bin/oceanmail-station >"$EV/station.log" 2>&1 &
