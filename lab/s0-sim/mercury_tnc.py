@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Byte-stream adapter between a program and Mercury's VARA-style TCP TNC.
+
+  mercury_tnc.py call   --port P --mycall A --peer B   (stdin/stdout = link)
+  mercury_tnc.py listen --port P --mycall B -- CMD...   (spawns CMD per call,
+                                                         its stdin/stdout = link)
+
+`call` is what NNCP's "|command" address runs (nncp-call). `listen` keeps a
+listener up and runs one CMD (e.g. `nncp-daemon -ucspi`) per inbound session.
+Teardown: when the local program closes its output, the adapter sends
+DISCONNECT and waits for DISCONNECTED (Mercury >= 1.9.23: one notice).
+Lab use only (S0 simulator).
+"""
+import argparse
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+
+class Ctl:
+    def __init__(self, port):
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.s.settimeout(None)
+        self.buf = ""
+        self.lines = []
+        self.cv = threading.Condition()
+        self.disc = threading.Event()
+        self.buffer = None
+        threading.Thread(target=self._rd, daemon=True).start()
+
+    def _rd(self):
+        while True:
+            try:
+                d = self.s.recv(4096)
+            except OSError:
+                d = b""
+            if not d:
+                with self.cv:
+                    self.lines.append(None)
+                    self.cv.notify_all()
+                return
+            self.buf += d.decode(errors="replace").replace("\n", "\r")
+            while "\r" in self.buf:
+                ln, self.buf = self.buf.split("\r", 1)
+                ln = ln.strip()
+                if ln == "DISCONNECTED":
+                    self.disc.set()
+                if ln.startswith("BUFFER "):
+                    try:
+                        self.buffer = int(ln.split()[1])
+                    except ValueError:
+                        pass
+                if ln:
+                    with self.cv:
+                        self.lines.append(ln)
+                        self.cv.notify_all()
+
+    def send(self, c):
+        self.s.sendall((c + "\r").encode())
+
+    def wait(self, pred, timeout):
+        end = time.time() + timeout
+        with self.cv:
+            while True:
+                while self.lines:
+                    ln = self.lines.pop(0)
+                    if ln is None:
+                        return None
+                    if pred(ln):
+                        return ln
+                rem = end - time.time()
+                if rem <= 0:
+                    return None
+                self.cv.wait(rem)
+
+
+def pump(src_read, dst_write, on_eof, name="pump"):
+    while True:
+        try:
+            d = src_read(65536)
+        except OSError as e:
+            log("%s read error: %s" % (name, e))
+            d = b""
+        if not d:
+            log("%s: source closed" % name)
+            on_eof()
+            return
+        try:
+            dst_write(d)
+        except OSError as e:
+            log("%s write error: %s" % (name, e))
+            on_eof()
+            return
+
+
+def log(msg):
+    sys.stderr.write("[mercury_tnc %s] %s\n" % (time.strftime("%H:%M:%S"), msg))
+    sys.stderr.flush()
+
+
+def do_call(a):
+    ctl = Ctl(a.port)
+    ctl.send("MYCALL %s" % a.mycall)
+    ctl.send("LISTEN OFF")
+    data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
+    data.settimeout(None)
+    ctl.send("CONNECT %s %s" % (a.mycall, a.peer))
+    ln = ctl.wait(lambda l: l.startswith("CONNECTED") or l == "DISCONNECTED", a.connect_timeout)
+    if not ln or not ln.startswith("CONNECTED"):
+        log("connect failed: %s" % ln)
+        sys.exit(3)
+    log(ln)
+    gone = threading.Event()
+    out = sys.stdout.buffer
+
+    def w(d):
+        out.write(d)
+        out.flush()
+    threading.Thread(target=pump, args=(data.recv, w, gone.set), daemon=True).start()
+    threading.Thread(target=pump, args=(lambda n: os.read(0, n), data.sendall, gone.set), daemon=True).start()
+    # Link loss arrives as DISCONNECTED on the control port.
+    ctl.disc.clear()
+    threading.Thread(target=lambda: (ctl.disc.wait(), gone.set()), daemon=True).start()
+    gone.wait()
+    # Mercury accepts bytes into its TX buffer long before they are on air.
+    # Wait for the buffer to drain (BUFFER 0) before tearing down, or the
+    # DISCONNECT drain limit cuts the transfer short.
+    t_end = time.time() + a.drain_timeout
+    while not ctl.disc.is_set() and time.time() < t_end:
+        if ctl.buffer == 0:
+            break
+        time.sleep(0.5)
+    log("buffer at teardown: %s" % ctl.buffer)
+    if not ctl.disc.is_set():
+        ctl.send("DISCONNECT")
+        ctl.disc.wait(180)
+    log("disconnected")
+
+
+def do_listen(a):
+    while True:
+        ctl = Ctl(a.port)
+        ctl.send("MYCALL %s" % a.mycall)
+        ctl.send("LISTEN ON")
+        data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
+        data.settimeout(None)
+        while True:
+            ln = ctl.wait(lambda l: l.startswith("CONNECTED"), 10**7)
+            if ln is None:
+                break
+            ctl.disc.clear()
+            log(ln)
+            child = subprocess.Popen(a.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            gone = threading.Event()
+
+            def cw(d):
+                child.stdin.write(d)
+                child.stdin.flush()
+            threading.Thread(target=pump, args=(data.recv, cw, gone.set, "radio->child"), daemon=True).start()
+            threading.Thread(target=pump, args=(child.stdout.read, data.sendall, gone.set, "child->radio"),
+                             daemon=True).start()
+            threading.Thread(target=lambda: (ctl.disc.wait(), log("DISCONNECTED from TNC"), gone.set()),
+                             daemon=True).start()
+            gone.wait()
+            try:
+                child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+            if not ctl.disc.is_set():
+                ctl.send("DISCONNECT")
+                ctl.disc.wait(120)
+            log("session ended rc=%s" % child.returncode)
+            # fresh data connection for the next session
+            try:
+                data.close()
+            except OSError:
+                pass
+            data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
+            data.settimeout(None)
+        time.sleep(1)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("mode", choices=["call", "listen"])
+    p.add_argument("--port", type=int, required=True)
+    p.add_argument("--mycall", required=True)
+    p.add_argument("--peer")
+    p.add_argument("--connect-timeout", type=float, default=120)
+    p.add_argument("--drain-timeout", type=float, default=7200)
+    p.add_argument("cmd", nargs="*")
+    a = p.parse_args()
+    if a.mode == "call":
+        do_call(a)
+    else:
+        do_listen(a)
+
+
+if __name__ == "__main__":
+    main()
