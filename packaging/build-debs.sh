@@ -140,7 +140,7 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Section: net
 Priority: optional
-Depends: $(shlib_depends "$R/usr/bin/uucpd" "$R/usr/bin/uuport"), uucp (>= 1.07-39)
+Depends: $(shlib_depends "$R/usr/bin/uucpd" "$R/usr/bin/uuport"), uucp (>= 1.07-39), psmisc
 Conflicts: uucpd
 Replaces: uucpd
 Provides: uucpd

@@ -36,6 +36,7 @@ if grep -Ei 'error|failed|unknown' "$EV/systemd-verify.log" | grep -v 'Failed to
 fi
 /usr/sbin/uucico --help 2>&1 | grep -q -- '--pre-agreed' || fail "uucico is not the Rhizomatica fork"
 test -x /usr/bin/uuport || fail "uuport missing"
+command -v killall >/dev/null || fail "killall (psmisc) missing; uucpd session retirement calls it"
 /usr/bin/uucpd -h >"$EV/uucpd-help.log" 2>&1 || true
 grep -q -- '-r \[ardop,vara\]' "$EV/uucpd-help.log" || fail "uucpd does not run"
 sha256sum -c --status <(cd /usr/share/doc/oceanmail-hermes-uucpd && cat patch.sha256) 2>/dev/null \
