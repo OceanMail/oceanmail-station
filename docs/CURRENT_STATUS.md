@@ -83,6 +83,13 @@ explicit account permissions and protected loopback context endpoints. See
 runtime provisioning, acceptance tests, and remaining gates. It is not completion
 of production authentication and does not implement the Available/retrieval/accounting APIs.
 
+The read-only link/radio status and per-message evidence-trail routes
+(`/api/v1/link`, `/api/v1/link/attempts`, `/api/v1/messages/.../evidence`) use the
+Phase 4J bearer context with explicit `station_status_read` /
+`outbound_evidence_read` permissions and remain loopback-only. See
+[`STATION_STATUS_API.md`](STATION_STATUS_API.md); the optional read-only rigctld
+observer is off unless configured.
+
 The legacy evidence API remains unauthenticated loopback laboratory diagnostics;
 `api_authentication` remains false for that API as a whole. Never use these routes
 as a bypass for private account data or proxy them onto a LAN.

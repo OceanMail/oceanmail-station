@@ -23,8 +23,10 @@ pub mod auth;
 pub mod band2_fairness;
 pub mod classify;
 pub mod lease;
+pub mod radio_observer;
 pub mod route_admission;
 pub mod scheduling_harness;
+pub mod status_api;
 
 pub type AnyError = Box<dyn Error + Send + Sync>;
 
