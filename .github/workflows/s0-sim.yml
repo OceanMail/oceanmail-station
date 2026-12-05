@@ -41,8 +41,8 @@ jobs:
           persist-credentials: false
       - name: Build pinned toolchain (Mercury, HERMES uucpd, UUCP fork, NNCP)
         run: |
-          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream" | tail -n 4 > "$RUNNER_TEMP/s0.env"
-          cat "$RUNNER_TEMP/s0.env"
+          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
+          cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: Byte-compile harness
         run: python3 -m py_compile lab/s0-sim/*.py
       - name: C1 over the simulated channel (awgn-clean, small)
@@ -88,7 +88,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Build pinned toolchain
-        run: sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream" | tail -n 4 > "$RUNNER_TEMP/s0.env"
+        run: |
+          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
+          cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: Run matrix shard (simulator, real-time paced)
         env:
           ARMS: ${{ inputs.arms }}

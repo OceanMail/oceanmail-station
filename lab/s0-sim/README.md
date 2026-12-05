@@ -44,7 +44,7 @@ Not run, on purpose:
 Needs root (namespaces, bind mounts, installing the UUCP fork). On Debian/Ubuntu:
 
 ```sh
-eval "$(sudo lab/s0-sim/setup.sh $HOME/s0-upstream | tail -n 4)"   # builds the pinned toolchain
+sudo lab/s0-sim/setup.sh $HOME/s0-upstream && . $HOME/s0-upstream/s0.env   # builds the pinned toolchain
 sudo -E python3 lab/s0-sim/arm_c1.py --profile good --workload small --out /tmp/r.json
 sudo -E python3 lab/s0-sim/run_matrix.py --arms c1,m0 --reps 3 --parallel 4 --out-dir results/
 sudo -E python3 lab/s0-sim/chain64.py --transport uucp --hops 64 --out chain.json

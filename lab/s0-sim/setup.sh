@@ -9,8 +9,8 @@
 #   HERMES hermes-net bf57ef1 uucpd/uuport + OceanMail's tracked lab patch
 #   Rhizomatica Taylor UUCP fork 7d078ea as its own Debian package (installed)
 # and installs the distribution's NNCP package (version recorded per run).
-# Prints the env lines the arm scripts read (S0_MERCURY, S0_WATTERSON,
-# S0_UUCPD, S0_UUPORT).
+# Writes the env lines the arm scripts read (S0_MERCURY, S0_WATTERSON,
+# S0_UUCPD, S0_UUPORT) to PREFIX/s0.env and prints them.
 set -euo pipefail
 
 PREFIX="${1:-$HOME/s0-upstream}"
@@ -22,7 +22,7 @@ SUDO=""
 [ "$(id -u)" -eq 0 ] || SUDO=sudo
 
 $SUDO apt-get update -q
-$SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+$SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
     build-essential git pkg-config ca-certificates python3 python3-numpy util-linux \
     libasound2-dev libpulse-dev libhamlib-dev libssl-dev \
     debhelper dpkg-dev fakeroot libpam0g-dev texinfo nncp
@@ -48,7 +48,7 @@ make -C hermes-net/uucpd >/dev/null
 [ -d uucp/.git ] || git clone -q https://github.com/Rhizomatica/uucp.git uucp
 git -C uucp checkout -q --detach "$UUCP_SHA"
 test "$(git -C uucp rev-parse HEAD)" = "$UUCP_SHA"
-(cd uucp && dpkg-buildpackage -b -us -uc >/dev/null 2>&1)
+(cd uucp && dpkg-buildpackage -b -us -uc > ../uucp-build.log 2>&1) || { tail -n 60 uucp-build.log; exit 1; }
 $SUDO apt-get install -y -q ./uucp_*.deb >/dev/null
 /usr/sbin/uucico --help 2>&1 | grep -q -- '--pre-agreed'
 
@@ -59,9 +59,10 @@ $SUDO install -d -m 0755 "$LIBDIR"
 $SUDO install -m 0755 hermes-net/uucpd/uucpd hermes-net/uucpd/uuport "$LIBDIR/"
 git -C hermes-net rev-parse HEAD | $SUDO tee "$LIBDIR/hermes-net.sha" >/dev/null
 
-cat <<EOF
+cat > "$PREFIX/s0.env" <<EOF
 export S0_MERCURY=$PREFIX/mercury/mercury
 export S0_WATTERSON=$PREFIX/mercury/utils/watterson_test
 export S0_UUCPD=$LIBDIR/uucpd
 export S0_UUPORT=$LIBDIR/uuport
 EOF
+cat "$PREFIX/s0.env"
