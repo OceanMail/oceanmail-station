@@ -15,7 +15,7 @@ import hashlib
 import re
 
 HISTORICAL = '5c76adff754de49c0b934c7fd7bddf7619b0c3d6'
-CURRENT = '0fee4a53f54074ad6237b9fa1083a272cac89f60'
+CURRENT = 'bf57ef14306b5788cdd1d3c2247d6552a631521c'
 p = argparse.ArgumentParser()
 p.add_argument('--source', type=Path, required=True, help='upstream Git clone')
 p.add_argument('--out', type=Path, required=True, help='fresh results directory')

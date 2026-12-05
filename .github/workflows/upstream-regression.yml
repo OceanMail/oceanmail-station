@@ -16,7 +16,16 @@ concurrency:
 
 jobs:
   hermes-regression:
-    runs-on: ubuntu-24.04
+    name: hermes-regression (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -36,7 +45,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: hermes-regression-${{ github.run_id }}
+          name: hermes-regression-${{ matrix.arch }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/comparison/results.json
             ${{ runner.temp }}/comparison/*-build.log
@@ -53,6 +62,7 @@ jobs:
           - f8e3935909f845e99d783b7ff99be86c4cebb910
           - 8a47831882c9751b1fee5bcbf5f9de11fb46ac4b
           - 638193b9a9cc5ab15f272805af116e94b2fdf4c6
+          - 2433fa0d2141af4671b5b0d0391566667720c1c5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

@@ -1,0 +1,30 @@
+[Unit]
+Description=OceanMail radio control (Hamlib rigctld, sole owner of the CAT serial port)
+Documentation=https://github.com/OceanMail/oceanmail-station
+After=dev-oceanmail\x2dcat.device
+# Not started until the owner has configured the radio.
+ConditionPathExists=/etc/oceanmail/radio.configured
+
+[Service]
+Type=exec
+User=oceanmail-radio
+Group=oceanmail-radio
+SupplementaryGroups=dialout
+EnvironmentFile=/etc/default/oceanmail-rigctld
+ExecStart=/bin/sh -ec 'exec /usr/bin/rigctld \
+  -m "${RIGCTLD_MODEL:?set RIGCTLD_MODEL in /etc/default/oceanmail-rigctld}" \
+  -r "${RIGCTLD_DEVICE:?set RIGCTLD_DEVICE in /etc/default/oceanmail-rigctld}" \
+  ${RIGCTLD_SPEED:+-s "$RIGCTLD_SPEED"} \
+  ${RIGCTLD_CONF:+--set-conf="$RIGCTLD_CONF"} \
+  -T 127.0.0.1 -t 4532'
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

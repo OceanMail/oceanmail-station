@@ -17,9 +17,9 @@ PAYLOAD_SIZE="${PAYLOAD_SIZE:-4096}"
 INTERRUPT_AFTER="${INTERRUPT_AFTER:-90}"
 INTERRUPT_RX_THRESHOLD="${INTERRUPT_RX_THRESHOLD:-0}"
 INTERRUPT_MAX_WAIT="${INTERRUPT_MAX_WAIT:-600}"
-HERMES_NET_SHA="0fee4a53f54074ad6237b9fa1083a272cac89f60"
+HERMES_NET_SHA="bf57ef14306b5788cdd1d3c2247d6552a631521c"
 MERCURY_TAG="${OCEANMAIL_MERCURY_TAG-}"
-MERCURY_SHA="${OCEANMAIL_MERCURY_SHA:-638193b9a9cc5ab15f272805af116e94b2fdf4c6}"
+MERCURY_SHA="${OCEANMAIL_MERCURY_SHA:-2433fa0d2141af4671b5b0d0391566667720c1c5}"
 MERCURY_DIR="${UPSTREAM_BASE:-$HOME/Projects/upstream}/mercury"
 LOG_BASE="${LOG_BASE:-$HOME/oceanmail-logs}"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -261,9 +261,12 @@ set -e
 
 elapsed=0
 TRIGGERED=0
+# Sample every second: Mercury v1.9.27 climbs its ARQ rungs on the clean
+# loop fast enough to finish a 4 KB payload inside one 15 s window after
+# crossing the threshold, which made the old 15 s sampling miss the trigger.
 while (( TRIGGERED == 0 )); do
-    sleep 15
-    elapsed=$((elapsed + 15))
+    sleep 1
+    elapsed=$((elapsed + 1))
     if ! kill -0 "$MASTER1_PID" 2>/dev/null; then
         printf 'FAIL: first uucico attempt ended before interruption trigger at %ss\n' "$elapsed" >&2
         tail -n 120 "$RUN_DIR/a/evidence/uucico-attempt1.log" >&2 || true
@@ -275,7 +278,9 @@ while (( TRIGGERED == 0 )); do
     fi
     RX_TOTAL="$(max_rx_total /tmp/mB.log)"
     LAST_EVENT="$(tail -n 80 "$RUN_DIR/a/evidence/uucpd-attempt1.log" 2>/dev/null | grep -E 'CONNECTING|CONNECTED|BUFFER:|TNC:' | tail -n 1 || true)"
-    printf '[Attempt 1] elapsed=%ss destination=pending B-rx_total=%s%s\n' "$elapsed" "$RX_TOTAL" "${LAST_EVENT:+ last-event=$LAST_EVENT}"
+    if (( elapsed % 15 == 0 )); then
+        printf '[Attempt 1] elapsed=%ss destination=pending B-rx_total=%s%s\n' "$elapsed" "$RX_TOTAL" "${LAST_EVENT:+ last-event=$LAST_EVENT}"
+    fi
 
     if (( INTERRUPT_RX_THRESHOLD > 0 )); then
         if (( RX_TOTAL >= INTERRUPT_RX_THRESHOLD )); then

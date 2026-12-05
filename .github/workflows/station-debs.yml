@@ -1,0 +1,71 @@
+name: Station Debian packages (amd64 + native arm64)
+
+# Builds the boat packages (no containers on the boat) on Debian 13 for both
+# architectures and runs an install-and-start smoke test in a fresh Debian 13
+# container. The aarch64 runner is real ARM hardware. Lab evidence only.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: station-debs-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  debs:
+    name: build + install smoke (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Build packages in Debian 13
+        run: |
+          mkdir -p out evidence
+          docker run --rm -v "$PWD:/src" -w /src debian:trixie bash -ec '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git \
+              dpkg-dev debhelper fakeroot libpam0g-dev texinfo \
+              pkg-config libasound2-dev libpulse-dev libhamlib-dev libssl-dev >/dev/null
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain 1.98.1 >/dev/null
+            . "$HOME/.cargo/env"
+            git config --global --add safe.directory /src
+            BUILD_UUCP=1 BUILD_MERCURY=1 bash packaging/build-debs.sh /src/out
+            chmod -R a+rwX /src/out /src/target
+          '
+          test "$(dpkg-deb -f out/oceanmail-station_*.deb Architecture)" = "${{ matrix.arch }}"
+          test "$(dpkg-deb -f out/oceanmail-hermes-uucpd_*.deb Architecture)" = "${{ matrix.arch }}"
+          for d in out/*.deb; do printf '\n--- %s\n' "$d"; dpkg-deb -I "$d" | sed -n '/Package:/,$p'; dpkg-deb -c "$d"; done | tee evidence/package-contents.txt
+
+      - name: Install and start smoke test in fresh Debian 13
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src debian:trixie \
+            bash packaging/ci-install-smoke.sh /src/out /src/evidence/smoke
+          sudo chmod -R a+rX evidence
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: station-debs-${{ matrix.arch }}-${{ github.run_id }}
+          path: |
+            out/*.deb
+            evidence/
+          retention-days: 14

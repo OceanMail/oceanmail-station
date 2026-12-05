@@ -16,11 +16,22 @@ concurrency:
 
 jobs:
   phase4i:
-    runs-on: ubuntu-24.04
+    name: phase4i (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     timeout-minutes: 90
 
     env:
       OCEANMAIL_MERCURY_DOCKER_IMAGE: oceanmail-phase4i-mercury:ci
+      OCEANMAIL_MERCURY_TAG: v1.9.27
+      OCEANMAIL_MERCURY_SHA: 2433fa0d2141af4671b5b0d0391566667720c1c5
 
     steps:
       - name: Checkout
@@ -82,7 +93,7 @@ jobs:
 
       - name: Preflight exact-pin HERMES patch build
         env:
-          HERMES_NET_SHA: 0fee4a53f54074ad6237b9fa1083a272cac89f60
+          HERMES_NET_SHA: bf57ef14306b5788cdd1d3c2247d6552a631521c
         run: |
           docker build \
             --target builder \
@@ -94,8 +105,8 @@ jobs:
 
       - name: Build pinned Mercury tool container
         env:
-          MERCURY_TAG: ""
-          MERCURY_SHA: 638193b9a9cc5ab15f272805af116e94b2fdf4c6
+          MERCURY_TAG: v1.9.27
+          MERCURY_SHA: 2433fa0d2141af4671b5b0d0391566667720c1c5
         run: |
           docker build \
             --build-arg "MERCURY_TAG=$MERCURY_TAG" \
@@ -151,7 +162,21 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: phase4i-linux-evidence-${{ github.run_id }}
+          name: phase4i-linux-evidence-${{ matrix.arch }}-${{ github.run_id }}
           path: phase4i-ci-evidence/
           if-no-files-found: warn
           retention-days: 14
+
+  # Branch protection requires a check named "phase4i". The matrix jobs are named
+  # "phase4i (x86_64)" / "phase4i (aarch64)", so this gate carries the required name and
+  # passes only when every architecture passed.
+  phase4i-required:
+    name: phase4i
+    needs: phase4i
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: All architectures passed
+        run: |
+          printf 'matrix result: %s\n' "${{ needs.phase4i.result }}"
+          test "${{ needs.phase4i.result }}" = success

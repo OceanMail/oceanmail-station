@@ -1,8 +1,8 @@
 # OceanMail Station — 0.2 Architecture
 
-> Dependency reconciliation proposed on 2026-09-26: current HERMES
-> `0fee4a53f54074ad6237b9fa1083a272cac89f60` with an isolated temporary retirement
-> patch, and unmodified Mercury `638193b9a9cc5ab15f272805af116e94b2fdf4c6`.
+> Dependency reconciliation proposed on 2026-09-26; HERMES pin
+> refreshed 2026-12-04 to `bf57ef14306b5788cdd1d3c2247d6552a631521c` with an isolated temporary retirement
+> patch, and unmodified Mercury v1.9.27 `2433fa0d2141af4671b5b0d0391566667720c1c5` (refreshed 2026-12-04).
 > [Current inputs, regression and acceptance gates](UPSTREAM_RECONCILIATION.md)
 > supersede dependency selection below; older phase evidence remains historical.
 

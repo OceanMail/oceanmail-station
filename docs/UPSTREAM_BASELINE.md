@@ -24,8 +24,28 @@ Repository: https://github.com/Rhizomatica/mercury
 
 Role: HF modem and ARQ data link.
 
-Current reproducible input: unmodified development commit `638193b9a9cc5ab15f272805af116e94b2fdf4c6`.
-Latest release evaluated: v1.9.15 (`8a47831882c9751b1fee5bcbf5f9de11fb46ac4b`).
+Current reproducible input: unmodified release v1.9.27 `2433fa0d2141af4671b5b0d0391566667720c1c5` (2026-12-04 refresh).
+Previous input: development commit `638193b9a9cc5ab15f272805af116e94b2fdf4c6` (v1.9.15-50); kept with v1.9.15 (`8a47831882c9751b1fee5bcbf5f9de11fb46ac4b`) in comparison CI.
+
+On-air compatibility: Mercury changed its wire protocol after the old pin (1.9.18
+protocol version 2, later version 3 for BW500). v1.9.27 does not connect to the old
+pin on air; both ends of any link must run the same build. The lab builds both peers
+from one pin, so this does not affect lab runs.
+
+TNC behavior changes that touch the HERMES boundary:
+
+- Since 1.9.23 Mercury holds `DISCONNECTED` until the air-side teardown ends (up to
+  minutes at the slowest rung); earlier builds sent it at once. HERMES `uucpd` keeps
+  its 90 s no-DISCONNECTED fallback. The clean Pulse loop runs at fast rungs, so lab
+  timing is expected to stay inside it; a weak real link may not.
+- Mercury's own `utils/loopsim/drive.py` at v1.9.27 still expects the old
+  two-notice pattern and reports a clean v1.9.27 teardown as `NOT CONFIRMED`. The
+  lab drive step therefore uses OceanMail's `scripts/mercury-tnc-drive.py`, which
+  expects one notice from 1.9.23 (`09f258f8`) on and two before it, and still
+  requires both ends to confirm teardown within 90 s.
+- The control port no longer drops status lines.
+- New `ENCRYPT` / `[crypto]` support, off by default; the lab leaves it off and does
+  not install libsodium.
 
 Development branch to track: `mercuryv2`.
 
@@ -36,7 +56,7 @@ Why:
 - HERMES `uucpd` already consumes that interface; OceanMail does not need a modem-specific transport shim.
 - Mercury includes a two-instance ALSA loopback testbed (`utils/loopsim`) that can exercise two real modem instances on one Linux host without radio hardware.
 - Phase 4I additionally proved exact pinned Mercury through a disposable Debian/PulseAudio container on the OceanMail self-hosted runner, avoiding a host `snd-aloop` requirement while preserving the same TCP TNC boundary.
-- The exact development pin includes post-v1.9.15 stale-RX, session-resurrection and forced-exit fixes; permanent comparison CI retains the earlier releases/candidate.
+- v1.9.27 includes the post-v1.9.15 stale-RX, session-resurrection and forced-exit fixes the previous pin carried; permanent comparison CI retains the earlier releases/candidate.
 
 License note: the repository is identified by GitHub as GPL-3.0. Preserve upstream license/notices and re-check the exact applicable terms before distribution.
 
@@ -44,7 +64,7 @@ License note: the repository is identified by GitHub as GPL-3.0. Preserve upstre
 
 Repository: https://github.com/Rhizomatica/hermes-net
 
-Current input commit: `0fee4a53f54074ad6237b9fa1083a272cac89f60`.
+Current input commit: `bf57ef14306b5788cdd1d3c2247d6552a631521c`.
 
 Critical pieces:
 
@@ -69,6 +89,32 @@ limitations and removal criteria are in
 Builds reject unexpected upstream SHAs and require `git apply --check` before
 applying the patch. Permanent hosted regression and combined acceptance cover
 the selected HERMES + patch + unmodified Mercury combination.
+
+### Taylor UUCP (Rhizomatica fork)
+
+Repository: https://github.com/Rhizomatica/uucp
+
+Current input commit: `7d078eace86a18c8b861155777e40fcfbfd99c87` (no release tag
+upstream yet; pinned by SHA and asserted in `lab/phase1/Dockerfile`).
+
+Contents: Taylor UUCP 1.07 with the Debian 1.07 patch set applied, Rhizomatica's
+optional shared-memory status messages (`-m`, off unless passed), the pre-agreed
+session startup (`-Y`/`--pre-agreed`, used by HERMES `uucpd -F`), and a 180 s wait
+for a required command such as the called system's `Shere` (Debian: 120 s).
+
+Build: the fork's own `debian/` packaging, built in a separate stage and installed
+as package `uucp` `1.07-39` (held), so paths, the `uucp` user, setuid modes and
+`/etc/uucp` match the Debian package it replaces.
+
+Use: lab `sys` files keep the normal `Shere` handshake; `uucpd` runs without `-F`,
+so uucico runs without `-Y`. Enabling the pre-agreed startup is a separate,
+deliberate change with its own acceptance evidence. The only behavior change from
+adopting the fork today is the longer required-command wait. It matches HERMES
+`uuport`'s 180 s link-up window once HERMES is at `bf57ef1` or later.
+
+License note: Taylor UUCP is GPL-2.0-or-later (`COPYING` is GPLv2); fork additions
+such as `shm.c` carry GPL-3.0-or-later headers.
+`debian/copyright` is installed with the package.
 
 ### libcmime — superseded dependency
 

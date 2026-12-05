@@ -1,0 +1,5 @@
+# Audio for oceanmail-mercury.service. Run `mercury -z` to list devices.
+#MERCURY_SOUND_SYSTEM=alsa
+#MERCURY_INPUT=plughw:1,0
+#MERCURY_OUTPUT=plughw:1,0
+#MERCURY_EXTRA_OPTS=
