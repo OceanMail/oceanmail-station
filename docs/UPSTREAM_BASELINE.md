@@ -44,7 +44,7 @@ License note: the repository is identified by GitHub as GPL-3.0. Preserve upstre
 
 Repository: https://github.com/Rhizomatica/hermes-net
 
-Current input commit: `0fee4a53f54074ad6237b9fa1083a272cac89f60`.
+Current input commit: `bf57ef14306b5788cdd1d3c2247d6552a631521c`.
 
 Critical pieces:
 

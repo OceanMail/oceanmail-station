@@ -1,6 +1,6 @@
 FROM debian:trixie AS builder
 
-ARG HERMES_NET_SHA=0fee4a53f54074ad6237b9fa1083a272cac89f60
+ARG HERMES_NET_SHA=bf57ef14306b5788cdd1d3c2247d6552a631521c
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -14,7 +14,7 @@ COPY lab/phase1/hermes-vara-discard-stale-data.patch /tmp/hermes-vara-discard-st
 RUN git clone https://github.com/Rhizomatica/hermes-net.git /src/hermes-net \
     && cd /src/hermes-net \
     && git checkout --detach "$HERMES_NET_SHA" \
-    && test "$HERMES_NET_SHA" = 0fee4a53f54074ad6237b9fa1083a272cac89f60 \
+    && test "$HERMES_NET_SHA" = bf57ef14306b5788cdd1d3c2247d6552a631521c \
     && test "$(git rev-parse HEAD)" = "$HERMES_NET_SHA" \
     && git apply --check /tmp/hermes-vara-discard-stale-data.patch \
     && git apply /tmp/hermes-vara-discard-stale-data.patch \
@@ -25,7 +25,7 @@ RUN git clone https://github.com/Rhizomatica/hermes-net.git /src/hermes-net \
 
 FROM debian:trixie
 
-ARG HERMES_NET_SHA=0fee4a53f54074ad6237b9fa1083a272cac89f60
+ARG HERMES_NET_SHA=bf57ef14306b5788cdd1d3c2247d6552a631521c
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

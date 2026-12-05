@@ -8,7 +8,7 @@ set -euo pipefail
 IMAGE="${IMAGE:-oceanmail-uucp-lab:phase1}"
 DIRECTION="${DIRECTION:-a2b}"
 PAYLOAD_SIZE="${PAYLOAD_SIZE:-1024}"
-HERMES_NET_SHA="0fee4a53f54074ad6237b9fa1083a272cac89f60"
+HERMES_NET_SHA="bf57ef14306b5788cdd1d3c2247d6552a631521c"
 MERCURY_REPO="https://github.com/Rhizomatica/mercury.git"
 MERCURY_TAG=""
 MERCURY_SHA="638193b9a9cc5ab15f272805af116e94b2fdf4c6"

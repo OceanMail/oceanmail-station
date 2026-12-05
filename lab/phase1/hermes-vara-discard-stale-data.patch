@@ -319,10 +319,10 @@ index 98bc014..ca770a0 100644
  
      atomic_int session_counter_read;
 diff --git a/uucpd/uuport.c b/uucpd/uuport.c
-index 5da1124..ed9dc65 100644
+index d866d2a..70f064e 100644
 --- a/uucpd/uuport.c
 +++ b/uucpd/uuport.c
-@@ -49,10 +49,10 @@
+@@ -49,11 +49,10 @@
  #include "shm.h"
  #include "circular_buffer.h"
  
@@ -330,11 +330,12 @@ index 5da1124..ed9dc65 100644
  FILE *log_fd;
  atomic_bool running_read;
  atomic_bool running_write;
+-atomic_bool started; // past the wait for the session before
 +static atomic_bool stop_requested;
  
- #define TIMEOUT 40
- 
-@@ -65,7 +65,7 @@ void *read_thread(void *conn)
+ // How long uucico's line may wait for the link to come up.  Only a backstop:
+ // a connect the modem gives up on reaches uucpd as DISCONNECTED and ends this
+@@ -72,7 +71,7 @@ void *read_thread(void *conn)
      int timeout_counter = TIMEOUT;
  
      running_read = true;
@@ -343,7 +344,7 @@ index 5da1124..ed9dc65 100644
      {
          if (connector->connected == false)
          {
-@@ -91,9 +91,25 @@ void *read_thread(void *conn)
+@@ -98,25 +97,28 @@ void *read_thread(void *conn)
          if (bytes_to_read > BUFFER_SIZE)
              bytes_to_read = BUFFER_SIZE;
  
@@ -371,7 +372,23 @@ index 5da1124..ed9dc65 100644
  
  //        fprintf(log_fd, "uuport: %d bytes written to uucico\n", bytes_written);
  
-@@ -124,8 +140,7 @@ void *write_thread(void *conn)
+-        if (bytes_written != bytes_to_read)
+-        {
+-            fprintf(log_fd, "read_thread: bytes_written: %d != bytes_read: %d.\n", bytes_written, bytes_to_read);
+-            running_read = false;
+-            continue;
+-        }
+-        if (bytes_written == -1)
+-        {
+-            fprintf(log_fd, "read_thread: write() error no: %d\n", errno);
+-            running_read = false;
+-            continue;
+-        }
+-
+     }
+ //    connector->session_counter_read++;
+ 
+@@ -131,8 +133,7 @@ void *write_thread(void *conn)
      int bytes_to_read = 0;
      int bytes_read = 0;
  
@@ -381,7 +398,7 @@ index 5da1124..ed9dc65 100644
      {
          if (connector->clean_buffers == true)
          {
-@@ -147,6 +162,10 @@ void *write_thread(void *conn)
+@@ -154,6 +155,10 @@ void *write_thread(void *conn)
  
          // fprintf(log_fd, "uuport: %d bytes read from uucico\n", bytes_read);
  
@@ -392,7 +409,7 @@ index 5da1124..ed9dc65 100644
          if (bytes_read == -1)
          {
              fprintf(log_fd, "write_thread: Error in read(), errno: %d\n", errno);
-@@ -160,11 +179,14 @@ void *write_thread(void *conn)
+@@ -167,11 +172,14 @@ void *write_thread(void *conn)
              continue;
          }
  
@@ -408,7 +425,7 @@ index 5da1124..ed9dc65 100644
          circular_buf_put_range(connector->in_buffer_p, buffer, bytes_read);
      }
  
-@@ -175,36 +197,9 @@ void *write_thread(void *conn)
+@@ -182,37 +190,9 @@ void *write_thread(void *conn)
  }
  
  void finish(int s){
@@ -436,8 +453,9 @@ index 5da1124..ed9dc65 100644
 -        sleep(1);
 -    }
 -
--    // some house keeping here?
--    if (connector_aux)
+-    // some house keeping here?  Only for a session of ours: one still
+-    // waiting for the link would end another uucico's session.
+-    if (connector_aux && started)
 -        connector_aux->clean_buffers = true;
 -
 -    fclose(log_fd);
@@ -448,17 +466,21 @@ index 5da1124..ed9dc65 100644
  }
  
  
-@@ -262,18 +257,18 @@ int main (int argc, char *argv[])
+@@ -270,18 +250,23 @@ int main (int argc, char *argv[])
      }
      connector = shm_attach(SYSV_SHM_KEY_STR, sizeof(rhizo_conn));
  
 -    if (connector->shutdown == true)
--    {
--        fprintf(stderr, "uuardopd is in shutdown state. Exiting.\n");
 +    /* Claim before checking retirement. A rejected entrant touches no rings
-+     * and must not request cleanup after the previous session has retired. */
++     * and must not request cleanup after the previous session has retired.
++     * The bridge supersedes PR #31's clean_buffers/uucico_active startup wait:
++     * a session still holding the link holds the bridge, so the claim fails. */
 +    if (!bridge_claim(connector->bridge_semid))
+     {
+-        fprintf(stderr, "uuardopd is in shutdown state. Exiting.\n");
++        fprintf(stderr, "uuport: another session still holds the link. Exiting.\n");
 +        return EXIT_FAILURE;
++    }
 +    if (connector->shutdown || connector->clean_buffers || stop_requested) {
 +        bridge_release(connector->bridge_semid);
          return EXIT_FAILURE;
@@ -473,7 +495,31 @@ index 5da1124..ed9dc65 100644
      if (log_file[0])
      {
          log_fd = fopen(log_file, "a");
-@@ -295,17 +290,22 @@ int main (int argc, char *argv[])
+@@ -297,41 +282,28 @@ int main (int argc, char *argv[])
+         log_fd = stderr;
+     }
+ 
+-    // The session before may still be ending: its uucico just exited and
+-    // uucpd has not yet sent DISCONNECT and reset the buffers (2-3 s).  Its
+-    // last bytes ("OOOOOO") are still in out_buffer, and a uuport running
+-    // while clean_buffers is set stops at once ("Line disconnected").  Start
+-    // once that is done, waiting no longer than the link may take to come up.
+-    // A called session (uucico_active) holds the link for its whole length:
+-    // give up rather than run inside it, and leave it alone (started).
+-    int wait_counter = TIMEOUT * 10;
+-    while ((connector->clean_buffers || connector->uucico_active) && wait_counter--)
+-        usleep(100000); // 0.1s
+-    if (connector->clean_buffers || connector->uucico_active)
+-    {
+-        fprintf(log_fd, "uuport: another session still holds the link. Exiting.\n");
+-        fclose(log_fd);
+-        return EXIT_FAILURE;
+-    }
+-    started = true;
+-
+     if (remote_system[0])
+     {
+         strcpy(connector->remote_call_sign, remote_system);
      }
  
      pthread_t tid;
