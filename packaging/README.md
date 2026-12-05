@@ -37,6 +37,13 @@ reach the TNC.
 
 - UUCP `port`/`sys` and Postfix transport configuration (site-specific; the
   lab scripts show working examples).
+- Postfix submission. When it is packaged, submission must require SMTP AUTH
+  for every client (`smtpd_sasl_auth_enable=yes`,
+  `smtpd_relay_restrictions=permit_sasl_authenticated,reject`, no
+  `permit_mynetworks`), because per-account Sent evidence relies on the
+  authenticated sender account Postfix records in the queue file. The lab
+  images accept unauthenticated mail from `mynetworks` and are not a template
+  for the boat.
 - The mail compression path between Postfix and UUCP.
 - Hard power-cut, thermal and real-radio qualification. CI proves build,
   install and loopback process wiring only; it is not RF or product evidence.
