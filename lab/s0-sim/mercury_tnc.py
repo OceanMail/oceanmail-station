@@ -214,8 +214,15 @@ def main():
     p.add_argument("--drain-timeout", type=float, default=7200)
     p.add_argument("--hold-until-file", help="M0 only: wait until this file reaches --hold-size")
     p.add_argument("--hold-size", type=int, default=0)
-    p.add_argument("cmd", nargs="*")
-    a = p.parse_args()
+    # Split off the child command by hand: argparse's handling of "--" before
+    # a nargs="*" positional differs between Python 3.12 and 3.13.
+    argv = sys.argv[1:]
+    cmd = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    a = p.parse_args(argv)
+    a.cmd = cmd
     if a.mode == "call":
         do_call(a)
     else:
