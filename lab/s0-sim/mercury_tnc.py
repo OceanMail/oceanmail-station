@@ -111,10 +111,15 @@ def do_call(a):
     ctl.send("LISTEN OFF")
     data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
     data.settimeout(None)
-    ctl.send("CONNECT %s %s" % (a.mycall, a.peer))
-    ln = ctl.wait(lambda l: l.startswith("CONNECTED") or l == "DISCONNECTED", a.connect_timeout)
-    if not ln or not ln.startswith("CONNECTED"):
-        log("connect failed: %s" % ln)
+    ln = None
+    for attempt in range(1, a.connect_attempts + 1):
+        ctl.send("CONNECT %s %s" % (a.mycall, a.peer))
+        ln = ctl.wait(lambda l: l.startswith("CONNECTED") or l == "DISCONNECTED", a.connect_timeout)
+        if ln and ln.startswith("CONNECTED"):
+            break
+        log("connect attempt %d failed: %s" % (attempt, ln))
+        ln = None
+    if not ln:
         sys.exit(3)
     log(ln)
     ctl.buffer, ctl.saw_nonzero = None, False
@@ -161,6 +166,7 @@ def do_listen(a):
         ctl.send("LISTEN ON")
         data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
         data.settimeout(None)
+        log("listening")
         while True:
             ln = ctl.wait(lambda l: l.startswith("CONNECTED"), 10**7)
             if ln is None:
@@ -204,6 +210,7 @@ def main():
     p.add_argument("--mycall", required=True)
     p.add_argument("--peer")
     p.add_argument("--connect-timeout", type=float, default=120)
+    p.add_argument("--connect-attempts", type=int, default=1)
     p.add_argument("--drain-timeout", type=float, default=7200)
     p.add_argument("--hold-until-file", help="M0 only: wait until this file reaches --hold-size")
     p.add_argument("--hold-size", type=int, default=0)

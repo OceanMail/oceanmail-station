@@ -63,12 +63,15 @@ def main():
                                 str(lab.ports["N1"]["tnc"]), "--mycall", "N1", "--", "sh", "-c", "cat >> %s" % dst],
                                stdout=subprocess.DEVNULL, stderr=open(os.path.join(run_dir, "listener.log"), "w"),
                                start_new_session=True)
-        time.sleep(2)
+        lpath = os.path.join(run_dir, "listener.log")
+        t_end = time.time() + 120
+        while time.time() < t_end and "listening" not in open(lpath).read():
+            time.sleep(0.5)
         s0 = lab.snapshot()
         try:
             r = subprocess.run([sys.executable, os.path.join(HERE, "mercury_tnc.py"), "call", "--port",
                                 str(lab.ports["N0"]["tnc"]), "--mycall", "N0", "--peer", "N1",
-                                "--hold-until-file", dst, "--hold-size", str(len(blob))],
+                                "--connect-attempts", "3", "--hold-until-file", dst, "--hold-size", str(len(blob))],
                                stdin=open(src, "rb"), stdout=subprocess.DEVNULL,
                                stderr=open(os.path.join(run_dir, "caller.log"), "w"), timeout=a.timeout)
             rc = r.returncode
