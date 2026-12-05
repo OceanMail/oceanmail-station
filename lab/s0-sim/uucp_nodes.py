@@ -98,7 +98,11 @@ class UucpNode:
         s = "set -e\nmount --make-rprivate /\n"
         for src, dst in mounts:
             s += "mount --bind %s/%s %s\n" % (self.dir, src, dst)
-        s += "echo $$ > %s/ns.pid\nexec %s\n" % (self.dir, cmd)
+        # Host-view pid of this shell (procfs is still the host's here), then a
+        # private /proc so that uucpd's "killall uucico" sees only this node,
+        # as on a real one-Station host.
+        s += "cut -d' ' -f4 /proc/self/stat > %s/ns.pid\n" % self.dir
+        s += "mount -t proc proc /proc\nexec %s\n" % cmd
         return s
 
     def start(self):
@@ -107,7 +111,7 @@ class UucpNode:
         else:
             cmd = "sleep infinity"
         logf = open(os.path.join(self.dir, "evidence", "uucpd.log"), "w")
-        self.proc = subprocess.Popen(["unshare", "--ipc", "--mount", "--fork", "bash", "-c", self._ns_script(cmd)],
+        self.proc = subprocess.Popen(["unshare", "--ipc", "--mount", "--pid", "--fork", "bash", "-c", self._ns_script(cmd)],
                                      stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         for _ in range(100):
             try:
@@ -119,11 +123,11 @@ class UucpNode:
             raise RuntimeError("node %s namespace did not start" % self.name)
 
     def run(self, args, stdin=None, timeout=None, env=None):
-        return subprocess.run(["nsenter", "-t", str(self.pid), "-m", "-i", "--"] + args,
+        return subprocess.run(["nsenter", "-t", str(self.pid), "-m", "-i", "-p", "--"] + args,
                               input=stdin, capture_output=True, timeout=timeout, env=env)
 
     def popen(self, args, logpath):
-        return subprocess.Popen(["nsenter", "-t", str(self.pid), "-m", "-i", "--"] + args,
+        return subprocess.Popen(["nsenter", "-t", str(self.pid), "-m", "-i", "-p", "--"] + args,
                                 stdout=open(logpath, "w"), stderr=subprocess.STDOUT, start_new_session=True)
 
     def queue(self, path, payload):
@@ -144,10 +148,31 @@ class UucpNode:
         except subprocess.TimeoutExpired as e:
             rc = "timeout"
             out = (e.stdout or b"") + (e.stderr or b"")
-            self.run(["pkill", "-9", "-x", "uucico"])
+            self.kill_own_uucico()
         with open(logpath, "wb") as f:
             f.write(out)
         return rc, time.time() - t0
+
+    def kill_own_uucico(self):
+        """SIGKILL uucico processes in this node's mount namespace only.
+
+        Nodes share the host PID namespace, so a plain pkill would also end
+        the sessions of every other node and every parallel run.
+        """
+        try:
+            mine = os.readlink("/proc/%d/ns/mnt" % self.pid)
+        except OSError:
+            return
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                if open("/proc/%s/comm" % d).read().strip() != "uucico":
+                    continue
+                if os.readlink("/proc/%s/ns/mnt" % d) == mine:
+                    os.kill(int(d), 9)
+            except OSError:
+                pass
 
     def busy(self):
         """True while a uucico of this node holds a system lock."""

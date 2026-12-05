@@ -65,7 +65,7 @@ def run_uucp(hops, run_dir, payload):
             node.start()
             nodes.append(node)
             lns.append(tcp_acceptor(ports[n], lambda fd, node=node: subprocess.Popen(
-                ["nsenter", "-t", str(node.pid), "-m", "-i", "--", "/usr/sbin/uucico"],
+                ["nsenter", "-t", str(node.pid), "-m", "-i", "-p", "--", "/usr/sbin/uucico"],
                 stdin=fd, stdout=fd, stderr=subprocess.DEVNULL, pass_fds=(fd,))))
         path = "!".join(names[1:])
         res["bang_path_chars"] = len(path)

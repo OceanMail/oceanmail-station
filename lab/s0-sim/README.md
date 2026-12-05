@@ -24,7 +24,7 @@ transport B ─ TCP ─ [counting proxy] ─ Mercury B (-x sock) ┘  one Watter
 
 | Script | Arm | What runs above Mercury |
 |---|---|---|
-| `arm_c1.py` | C1 (today's 0.2 path) | `uux` → Rhizomatica Taylor UUCP fork (protocol `y`, packet 512, as in the Phase 1 lab) → HERMES `uucpd`/`uuport` (pinned + tracked lab patch). Each node in its own IPC + mount namespace, like the Phase 1 containers. |
+| `arm_c1.py` | C1 (today's 0.2 path) | `uux` → Rhizomatica Taylor UUCP fork (protocol `y`, packet 512, as in the Phase 1 lab) → HERMES `uucpd`/`uuport` (pinned + tracked lab patch). Each node in its own IPC + mount + PID namespace, like the Phase 1 containers. The PID namespace matters: `uucpd` runs `killall uucico` when it tears down a broken session, which on a shared host also ends every other node's and every parallel run's sessions. |
 | `arm_nncp.py` | E3 / C2 reference (NNCP) | `nncp-exec` → `nncp-call` over a pipe address into `mercury_tnc.py` → Mercury; responder `nncp-daemon -ucspi`; `nncp-toss`. Band 2 only (no plaintext mode). |
 | `arm_m0.py` | M0, Mercury floor (not a candidate) | The same compressed bytes C1 sends, as one raw stream over one Mercury session. No framing, custody or resume. Shows how much airtime is Mercury's own. |
 | `chain64.py` | Hop capacity | UUCP bang path / NNCP via list over 64 loopback hops. |
