@@ -175,7 +175,7 @@ Architecture: all
 Maintainer: $MAINTAINER
 Section: hamradio
 Priority: optional
-Depends: oceanmail-hermes-uucpd, mercury (>= $MERCURY_MIN_VERSION), libhamlib-utils, uucp (>= 1.07-39), systemd
+Depends: oceanmail-hermes-uucpd, mercury (>= ${MERCURY_MIN_VERSION}~), libhamlib-utils, uucp (>= 1.07-39), systemd
 Description: OceanMail Station radio services (rigctld, Mercury, uucpd)
  systemd units and configuration for the onboard Station radio path:
  rigctld is the sole owner of the radio's CAT serial port, Mercury keys PTT
