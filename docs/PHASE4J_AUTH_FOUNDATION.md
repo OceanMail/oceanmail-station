@@ -52,7 +52,8 @@ credentials: [
   token: <fresh cryptographically random 64-character lowercase hex secret>
   user_id: <operator-provisioned stable opaque identity>
   role: owner_captain | admin | operator | user
-  permissions: [auth_context_read | station_status_read | station_admin]
+  permissions: [auth_context_read | station_status_read |
+                outbound_evidence_read | station_admin]
   device_id: <operator-provisioned device identifier>
   device_trusted: true | false
   account_grants: [
