@@ -166,3 +166,17 @@ jobs:
           path: phase4i-ci-evidence/
           if-no-files-found: warn
           retention-days: 14
+
+  # Branch protection requires a check named "phase4i". The matrix jobs are named
+  # "phase4i (x86_64)" / "phase4i (aarch64)", so this gate carries the required name and
+  # passes only when every architecture passed.
+  phase4i-required:
+    name: phase4i
+    needs: phase4i
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: All architectures passed
+        run: |
+          printf 'matrix result: %s\n' "${{ needs.phase4i.result }}"
+          test "${{ needs.phase4i.result }}" = success

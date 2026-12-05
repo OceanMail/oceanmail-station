@@ -79,14 +79,21 @@ def disconnected(line):
 
 def teardown(a, b):
     started = time.monotonic()
+    # One deadline for both peers: HERMES falls back after its own fixed
+    # bound, so B's wait must not extend the time A is allowed.
+    deadline = started + TEARDOWN_TIMEOUT
+
+    def left():
+        return max(0.0, deadline - time.monotonic())
+
     a.send("DISCONNECT")
     a_done = True
     if NOTICES == 2:
         # Pre-1.9.23: the first notice only acknowledges the command.
-        a_done = a.wait_for(10, disconnected) is not None
-    b_done = b.wait_for(TEARDOWN_TIMEOUT, disconnected) is not None
+        a_done = a.wait_for(min(10, left()), disconnected) is not None
+    b_done = b.wait_for(left(), disconnected) is not None
     if a_done:
-        a_done = a.wait_for(TEARDOWN_TIMEOUT, disconnected) is not None
+        a_done = a.wait_for(left(), disconnected) is not None
     print("== teardown (%d notice mode) in %.1fs: A %s, B %s ==" % (
         NOTICES, time.monotonic() - started,
         "done" if a_done else "NOT CONFIRMED",
