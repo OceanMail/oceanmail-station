@@ -9,6 +9,9 @@
 #                              (Architecture: all; depends on mercury, uucp,
 #                              libhamlib-utils)
 #   uucp (Rhizomatica fork)    with BUILD_UUCP=1, via the fork's own debian/
+#   mercury (CLI daemon)       with BUILD_MERCURY=1, upstream `make install` at
+#                              the exact pin (upstream v1.9.27 publishes no
+#                              Linux .deb; its debian/ also builds the Go GUI)
 #
 # No containers on the boat: these install with apt and run under systemd.
 # Usage: packaging/build-debs.sh OUT_DIR
@@ -26,6 +29,8 @@ HERMES_PATCH="$REPO_ROOT/lab/phase1/hermes-vara-discard-stale-data.patch"
 HERMES_PATCH_SHA256=1e3b7adb501722f3535e5e6c2df5352a53ac557260bc0f11fc87a505adbe6270
 UUCP_SHA=7d078eace86a18c8b861155777e40fcfbfd99c87
 MERCURY_MIN_VERSION=1.9.27
+MERCURY_TAG=v1.9.27
+MERCURY_SHA=2433fa0d2141af4671b5b0d0391566667720c1c5
 PKG_DIR="$REPO_ROOT/packaging/debian"
 
 ARCH="$(dpkg --print-architecture)"
@@ -38,6 +43,15 @@ section() { printf '\n== %s ==\n' "$1"; }
 
 install_common() { # $1 = root
     install -d -m 0755 "$1/DEBIAN" "$1/usr/share/doc/$2"
+}
+
+shlib_depends() { # absolute paths of ELF binaries -> Depends value
+    local d
+    d="$(mktemp -d)"
+    mkdir -p "$d/debian"
+    printf 'Source: x\n\nPackage: x\nArchitecture: any\n' > "$d/debian/control"
+    (cd "$d" && dpkg-shlibdeps -O "$@" 2>/dev/null) | sed -n 's/^shlibs:Depends=//p'
+    rm -rf "$d"
 }
 
 build_deb() { # $1 = root dir
@@ -69,7 +83,7 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: libc6, postfix, systemd
+Depends: $(shlib_depends "$R/usr/bin/oceanmail-station"), postfix, systemd
 Description: OceanMail Station service (laboratory build)
  Station queue observer, loopback-only API and delivery-evidence tools.
  Laboratory build: production storage encryption and per-user key
@@ -126,7 +140,7 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Section: net
 Priority: optional
-Depends: libc6, uucp (>= 1.07-39)
+Depends: $(shlib_depends "$R/usr/bin/uucpd" "$R/usr/bin/uuport"), uucp (>= 1.07-39)
 Conflicts: uucpd
 Replaces: uucpd
 Provides: uucpd
@@ -198,6 +212,38 @@ if [ "${BUILD_UUCP:-0}" = 1 ]; then
     test "$(git -C "$WORK/uucp" rev-parse HEAD)" = "$UUCP_SHA"
     (cd "$WORK/uucp" && dpkg-buildpackage -b -us -uc >/dev/null)
     cp "$WORK"/uucp_*.deb "$OUT/"
+fi
+
+# ---------------------------------------------------------------- mercury
+if [ "${BUILD_MERCURY:-0}" = 1 ]; then
+    MERCURY_VERSION="${MERCURY_TAG#v}-0~oceanmail1"
+    section "mercury $MERCURY_VERSION ($MERCURY_SHA, $ARCH)"
+    git clone --quiet https://github.com/Rhizomatica/mercury.git "$WORK/mercury"
+    git -C "$WORK/mercury" fetch --quiet --tags origin
+    test "$(git -C "$WORK/mercury" rev-parse "refs/tags/${MERCURY_TAG}^{commit}")" = "$MERCURY_SHA"
+    git -C "$WORK/mercury" checkout --quiet --detach "$MERCURY_SHA"
+    make -C "$WORK/mercury" -j"$(nproc)"
+    make -C "$WORK/mercury" test
+    R="$WORK/mercury-pkg"
+    install_common "$R" mercury
+    make -C "$WORK/mercury" install DESTDIR="$R" prefix=/usr PREFIX=/usr
+    test -x "$R/usr/bin/mercury"
+    install -m 0644 "$WORK/mercury/LICENSE" "$R/usr/share/doc/mercury/LICENSE"
+    printf '%s %s\n' "$MERCURY_TAG" "$MERCURY_SHA" > "$R/usr/share/doc/mercury/SOURCE"
+    cat > "$R/DEBIAN/control" <<CONTROL
+Package: mercury
+Version: $MERCURY_VERSION
+Architecture: $ARCH
+Maintainer: $MAINTAINER
+Section: comm
+Priority: optional
+Depends: $(shlib_depends "$R/usr/bin/mercury")
+Homepage: https://github.com/Rhizomatica/mercury
+Description: HF modem for store-and-forward communication (OceanMail build)
+ Unmodified Rhizomatica Mercury $MERCURY_TAG ($MERCURY_SHA), command-line
+ daemon only, built with upstream make install for OceanMail Stations.
+CONTROL
+    build_deb "$R"
 fi
 
 section "Built"

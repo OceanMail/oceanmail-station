@@ -42,37 +42,21 @@ jobs:
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git \
-              dpkg-dev debhelper fakeroot libpam0g-dev texinfo >/dev/null
+              dpkg-dev debhelper fakeroot libpam0g-dev texinfo \
+              pkg-config libasound2-dev libpulse-dev libhamlib-dev libssl-dev >/dev/null
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --profile minimal --default-toolchain 1.98.1 >/dev/null
             . "$HOME/.cargo/env"
             git config --global --add safe.directory /src
-            BUILD_UUCP=1 bash packaging/build-debs.sh /src/out
+            BUILD_UUCP=1 BUILD_MERCURY=1 bash packaging/build-debs.sh /src/out
             chmod -R a+rwX /src/out /src/target
           '
           test "$(dpkg-deb -f out/oceanmail-station_*.deb Architecture)" = "${{ matrix.arch }}"
           test "$(dpkg-deb -f out/oceanmail-hermes-uucpd_*.deb Architecture)" = "${{ matrix.arch }}"
           for d in out/*.deb; do printf '\n--- %s\n' "$d"; dpkg-deb -I "$d" | sed -n '/Package:/,$p'; dpkg-deb -c "$d"; done | tee evidence/package-contents.txt
 
-      - name: Fetch upstream Mercury v1.9.27 Debian package
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p mercury-deb
-          gh api repos/Rhizomatica/mercury/releases/tags/v1.9.27 \
-            --jq '.assets[] | [.name, .browser_download_url] | @tsv' | tee evidence/mercury-release-assets.txt
-          url="$(awk -F'\t' -v a="${{ matrix.arch }}" '$1 ~ ("^mercury_.*_" a "\\.deb$") {print $2; exit}' evidence/mercury-release-assets.txt)"
-          if [ -z "$url" ]; then
-            printf 'FAIL: no mercury_*_%s.deb asset on Rhizomatica/mercury v1.9.27\n' "${{ matrix.arch }}" >&2
-            exit 1
-          fi
-          curl -fsSL -o "mercury-deb/$(basename "$url")" "$url"
-          sha256sum mercury-deb/*.deb | tee evidence/mercury-deb.sha256
-          dpkg-deb -I mercury-deb/*.deb | tee evidence/mercury-deb-control.txt
-
       - name: Install and start smoke test in fresh Debian 13
         run: |
-          cp mercury-deb/*.deb out/
           docker run --rm -v "$PWD:/src" -w /src debian:trixie \
             bash packaging/ci-install-smoke.sh /src/out /src/evidence/smoke
           sudo chmod -R a+rX evidence

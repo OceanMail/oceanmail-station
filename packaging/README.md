@@ -9,9 +9,9 @@ Debian packages under systemd; containers are for the lab only.
 | `oceanmail-hermes-uucpd` | amd64/arm64 | HERMES `uucpd`/`uuport` at the exact pin with the tracked retirement patch (only these two binaries) |
 | `oceanmail-station-radio` | all | `oceanmail-rigctld`, `oceanmail-mercury`, `oceanmail-uucpd` units, `/etc/oceanmail/mercury.ini`, `oceanmail-radio` user |
 | `uucp` | amd64/arm64 | Rhizomatica Taylor UUCP fork, built from its own `debian/` (`BUILD_UUCP=1`) |
-| `mercury` | amd64/arm64 | Upstream Rhizomatica release package (v1.9.27 or later), not rebuilt here |
+| `mercury` | amd64/arm64 | Unmodified Rhizomatica Mercury v1.9.27 CLI daemon via upstream `make install` (`BUILD_MERCURY=1`). Upstream v1.9.27 publishes no Linux `.deb`, and its `debian/` also builds the Go GUI |
 
-Build on Debian 13 with Rust 1.98.1: `BUILD_UUCP=1 packaging/build-debs.sh OUT_DIR`.
+Build on Debian 13 with Rust 1.98.1: `BUILD_UUCP=1 BUILD_MERCURY=1 packaging/build-debs.sh OUT_DIR`.
 CI (`station-debs.yml`) builds on native amd64 and arm64 runners and runs
 `packaging/ci-install-smoke.sh` in a fresh Debian 13 container.
 
