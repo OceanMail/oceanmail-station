@@ -1,5 +1,9 @@
 use axum::{extract::Extension, routing::get, Json};
 use oceanmail_station::auth::{build_auth_router, LabAuth};
+use oceanmail_station::radio_observer::{
+    parse_rigctld_addr, radio_observer_loop, RadioObservation, SharedRadioObservation,
+};
+use oceanmail_station::status_api::{build_status_router, StatusApiState};
 use oceanmail_station::{
     build_router, default_state_db_path, default_station_name, initialize_station, now_unix,
     parse_loopback_bind, parse_postqueue_json_lines, reconcile_outbound_snapshot, AnyError,
@@ -84,8 +88,28 @@ async fn main() -> Result<(), AnyError> {
         poll_interval_seconds,
     ));
 
+    let radio: SharedRadioObservation = match env::var("OCEANMAIL_RIGCTLD_ADDR") {
+        Ok(value) => {
+            // Fail startup on a bad or non-loopback address rather than
+            // silently reporting "not configured".
+            let address = parse_rigctld_addr(&value)?;
+            let seconds = radio_poll_interval_seconds();
+            let radio = Arc::new(RwLock::new(RadioObservation::configured(address, seconds)));
+            tokio::spawn(radio_observer_loop(address, radio.clone(), seconds));
+            radio
+        }
+        Err(_) => Arc::new(RwLock::new(RadioObservation::not_configured())),
+    };
+
+    let status = StatusApiState {
+        db_path: db_path.clone(),
+        auth: auth.clone(),
+        radio,
+    };
+
     let app = build_router(state)
         .merge(build_auth_router(auth))
+        .merge(build_status_router(status))
         .route("/api/v1/security/storage", get(storage_security))
         .route(
             "/api/v1/queues/outbound/observer",
@@ -117,6 +141,14 @@ fn queue_poll_interval_seconds() -> u64 {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(5)
+}
+
+fn radio_poll_interval_seconds() -> u64 {
+    env::var("OCEANMAIL_RIGCTLD_POLL_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(10)
 }
 
 async fn queue_observer_loop(
