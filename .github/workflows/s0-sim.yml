@@ -55,7 +55,10 @@ jobs:
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
           sudo -E python3 lab/s0-sim/arm_m0.py --profile good --workload small --out "$RUNNER_TEMP/s0res/m0.json"
-          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['completion']==1.0, r" "$RUNNER_TEMP/s0res/m0.json"
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['completion']==1.0, r" "$RUNNER_TEMP/s0res/m0.json" || {
+            for f in listener.log caller.log tnc-N0-ctl.log tnc-N1-ctl.log sim.out mercury-N1/mercury.log; do
+              echo "== $f"; sudo tail -n 40 /tmp/s0runs/m0-good-small-uuxcomp-like-h1-s1/$f; done
+            exit 1; }
       - name: 64-hop loopback chain (UUCP and NNCP)
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
