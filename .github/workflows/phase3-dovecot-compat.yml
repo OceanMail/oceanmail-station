@@ -66,3 +66,17 @@ jobs:
           path: phase3-ci-evidence/
           if-no-files-found: warn
           retention-days: 14
+
+  # Branch protection requires a check named "phase3a". The matrix jobs are named
+  # "phase3a (x86_64)" / "phase3a (aarch64)", so this gate carries the required name and
+  # passes only when every architecture passed.
+  phase3a-required:
+    name: phase3a
+    needs: phase3a
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: All architectures passed
+        run: |
+          printf 'matrix result: %s\n' "${{ needs.phase3a.result }}"
+          test "${{ needs.phase3a.result }}" = success
