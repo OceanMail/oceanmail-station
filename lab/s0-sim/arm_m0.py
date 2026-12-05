@@ -5,7 +5,8 @@
 Sends the same compressed mail objects C1 sends (uuxcomp-like transform) as
 one raw byte stream over a single Mercury ARQ session: CONNECT, write bytes,
 DISCONNECT. No framing, no custody, no resume, no receipt. It measures the
-airtime any layer on Mercury's ARQ must spend anyway, so the overhead each
+airtime any layer on Mercury's ARQ must spend anyway (teardown waits until the
+far end holds every byte, using the harness's knowledge of the size), so the overhead each
 real arm adds above Mercury can be read off directly. The thin layer
 (C4/E5, ADR-014 proposed) would sit just above this floor.
 
@@ -66,7 +67,8 @@ def main():
         s0 = lab.snapshot()
         try:
             r = subprocess.run([sys.executable, os.path.join(HERE, "mercury_tnc.py"), "call", "--port",
-                                str(lab.ports["N0"]["tnc"]), "--mycall", "N0", "--peer", "N1"],
+                                str(lab.ports["N0"]["tnc"]), "--mycall", "N0", "--peer", "N1",
+                                "--hold-until-file", dst, "--hold-size", str(len(blob))],
                                stdin=open(src, "rb"), stdout=subprocess.DEVNULL,
                                stderr=open(os.path.join(run_dir, "caller.log"), "w"), timeout=a.timeout)
             rc = r.returncode

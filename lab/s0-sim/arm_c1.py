@@ -43,13 +43,16 @@ def hermes_rev():
     return git_rev(os.path.dirname(d))
 
 
-def drop_watcher(lab, node, expected_up, frac, blackout_s, state):
-    """Black out the channel once node's TNC data upload passes frac*expected."""
-    base = lab.proxies[node]["data"].counters()["up"]
-    target = base + int(expected_up * frac)
+def drop_watcher(lab, node, expected, frac, blackout_s, state):
+    """Black out the channel once `node` (the receiver) has been handed
+    frac*expected bytes by its Mercury, i.e. bytes that really crossed the
+    simulated air. Bytes the sender has merely queued into Mercury do not count."""
+    base = lab.proxies[node]["data"].counters()["down"]
+    target = base + int(expected * frac)
     while not state.get("done"):
-        if lab.proxies[node]["data"].counters()["up"] >= target:
-            state["drop_at_up"] = lab.proxies[node]["data"].counters()["up"] - base
+        now = lab.proxies[node]["data"].counters()["down"]
+        if now >= target:
+            state["drop_at_rx_bytes"] = now - base
             state["drop_wall"] = time.time()
             state["reply"] = lab.sim_cmd("blackout all %d" % blackout_s)
             return
@@ -128,10 +131,23 @@ def main():
             hs = lab.snapshot()
             if a.drop_at is not None and h == 0:
                 exp_up = result["object_bytes"]
-                threading.Thread(target=drop_watcher, args=(lab, src.name, exp_up, a.drop_at,
+                threading.Thread(target=drop_watcher, args=(lab, dst.name, exp_up, a.drop_at,
                                                             a.blackout_s, drop_state), daemon=True).start()
             attempts = []
+            if h > 0:
+                # A relay's uuxqt queues the rest of the path and Taylor UUCP
+                # starts uucico for it on its own; let that call run.
+                t_auto = time.time()
+                while time.time() - t_auto < a.session_timeout:
+                    time.sleep(2)
+                    if not src.busy() and (not src.jobs() or time.time() - t_auto > 20):
+                        break
+                lab.wait_quiet(6, 300)
+                if not src.jobs():
+                    attempts.append({"rc": "auto", "wall_s": round(time.time() - t_auto, 1), "jobs_left": 0})
             for attempt in range(3):
+                if attempts and attempts[-1]["jobs_left"] == 0:
+                    break
                 rc, dur = src.call(dst.name, a.session_timeout,
                                    os.path.join(src.dir, "evidence", "uucico-%d-%d.log" % (h, attempt)))
                 lab.wait_quiet(6, 300)

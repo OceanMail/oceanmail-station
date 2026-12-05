@@ -133,8 +133,8 @@ class Lab:
     """One simulated radio network: sim + Mercury per node + counting proxies."""
 
     def __init__(self, run_dir, nodes, links, profile, seed, slot=0):
-        tnc_base = 20000 + 1000 * slot
-        mercury_base = 40000 + 1000 * slot
+        tnc_base = 20000 + 200 * slot
+        mercury_base = 40000 + 200 * slot
         self.run_dir = run_dir
         os.makedirs(run_dir, exist_ok=True)
         self.nodes = nodes

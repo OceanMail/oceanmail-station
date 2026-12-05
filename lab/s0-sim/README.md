@@ -29,6 +29,8 @@ transport B ─ TCP ─ [counting proxy] ─ Mercury B (-x sock) ┘  one Watter
 | `arm_m0.py` | M0, Mercury floor (not a candidate) | The same compressed bytes C1 sends, as one raw stream over one Mercury session. No framing, custody or resume. Shows how much airtime is Mercury's own. |
 | `chain64.py` | Hop capacity | UUCP bang path / NNCP via list over 64 loopback hops. |
 
+NNCP over HF needs three changes from LAN defaults, all recorded per run: `NNCPDEADLINE` (NNCP's documented override of its 10 s per-step deadline), `onlinedeadline` longer than an HF round trip, and a **lab-only patched NNCP build** (`patches/nncp-8.10.0-s0-pingtimeout.patch`), because stock NNCP 8.10.0 declares a session dead after 2 × `PingTimeout`, a hard-coded 1-minute constant, without a received byte, which a half-duplex HF link routinely exceeds while the far end transmits. Build it from the distribution source package (`apt-get source nncp`, apply the patch, `dpkg-buildpackage -b`; the binaries land in `_build/bin`) and install them to `/usr/local/lib/oceanmail-s0/nncp-patched/`. `arm_nncp.py --nncp-build stock` runs the unpatched distribution binaries.
+
 Not run, on purpose:
 
 - **HERMES `uuxcomp` / Postfix glue** is not executed. The Station does not package the mail compression path yet, and S0 measures the transport, not the mail glue. C1 uses `corpus.uuxcomp_like()`, a size model of uuxcomp's documented transform at the pin (header allowlist, then xz preset 9e with CRC64). `omsink` is a lab stand-in for `crmail` that decompresses and stores the message.

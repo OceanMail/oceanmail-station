@@ -38,6 +38,13 @@ NNCP_DEADLINE = os.environ.get("S0_NNCPDEADLINE", "1800")
 # packets. Over HF a single round trip (including NNCP's padded first payload)
 # takes minutes, so the 2 s used on LANs halts the responder mid-handshake.
 ONLINE_DEADLINE = int(os.environ.get("S0_NNCP_ONLINEDEADLINE", "180"))
+# Stock NNCP 8.10.0 declares a session dead after 2 x PingTimeout (a 1-minute
+# constant) without receiving a byte. On half-duplex HF the far end is often
+# silent that long while this end sends its padded first message, so stock
+# NNCP cannot finish a session over Mercury. The "patched" build
+# (patches/nncp-8.10.0-s0-pingtimeout.patch, lab only) reads NNCPPINGTIMEOUT.
+PATCHED_DIR = os.environ.get("S0_NNCP_PATCHED_DIR", "/usr/local/lib/oceanmail-s0/nncp-patched")
+PING_TIMEOUT = os.environ.get("S0_NNCPPINGTIMEOUT", "900")
 os.environ["NNCPDEADLINE"] = NNCP_DEADLINE
 KEYS = ("id", "exchpub", "exchprv", "signpub", "signprv", "noiseprv", "noisepub")
 
@@ -135,6 +142,7 @@ def main():
     p.add_argument("--profile", default="good", choices=sorted(s0lib.PROFILES))
     p.add_argument("--workload", default="small", choices=sorted(corpus.WORKLOADS))
     p.add_argument("--compression", default="nncp-native", choices=["nncp-native", "shared-xz"])
+    p.add_argument("--nncp-build", default="patched", choices=["stock", "patched"])
     p.add_argument("--hops", type=int, default=1)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--drop-at", type=float, default=None)
@@ -144,8 +152,12 @@ def main():
     p.add_argument("--out", required=True)
     a = p.parse_args()
 
-    run_id = "e3-%s-%s-%s-h%d-s%d%s" % (a.profile, a.workload, a.compression, a.hops, a.seed,
-                                         "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "")
+    run_id = "e3-%s-%s-%s-h%d-s%d%s%s" % (a.profile, a.workload, a.compression, a.hops, a.seed,
+                                           "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
+                                           "-stock" if a.nncp_build == "stock" else "")
+    if a.nncp_build == "patched":
+        os.environ["PATH"] = PATCHED_DIR + os.pathsep + os.environ["PATH"]
+        os.environ["NNCPPINGTIMEOUT"] = PING_TIMEOUT
     run_dir = os.path.join("/tmp/s0runs", run_id)
     shutil.rmtree(run_dir, ignore_errors=True)
     os.makedirs(run_dir)
@@ -169,11 +181,13 @@ def main():
         "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at,
         "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
         "object_bytes": sum(len(o) for o in objs),
-        "pins": {"mercury": subprocess.run(["git", "-C", os.path.dirname(s0lib.MERCURY), "rev-parse", "HEAD"],
+        "pins": {"nncp_binary": shutil.which("nncp-call"), "mercury": subprocess.run(["git", "-C", os.path.dirname(s0lib.MERCURY), "rev-parse", "HEAD"],
                                            capture_output=True, text=True).stdout.strip(),
                  "nncp": subprocess.run(["nncp-call", "-version"], capture_output=True,
                                         text=True).stdout.strip().splitlines()[0]},
         "nncp_deadline_s": int(NNCP_DEADLINE), "nncp_onlinedeadline_s": ONLINE_DEADLINE,
+        "nncp_build": a.nncp_build,
+        "nncp_pingtimeout_s": int(PING_TIMEOUT) if a.nncp_build == "patched" else 60,
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     lab = s0lib.Lab(run_dir, names, links, a.profile, seed=1000 * a.seed + 7, slot=a.slot)
@@ -215,7 +229,7 @@ def main():
             hs = lab.snapshot()
             if a.drop_at is not None and h == 0:
                 from arm_c1 import drop_watcher
-                threading.Thread(target=drop_watcher, args=(lab, src.name, result["spool_tx_bytes_before"],
+                threading.Thread(target=drop_watcher, args=(lab, dst.name, result["spool_tx_bytes_before"],
                                                             a.drop_at, a.blackout_s, drop_state), daemon=True).start()
             attempts = []
             for attempt in range(3):

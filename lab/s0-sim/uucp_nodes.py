@@ -149,6 +149,11 @@ class UucpNode:
             f.write(out)
         return rc, time.time() - t0
 
+    def busy(self):
+        """True while a uucico of this node holds a system lock."""
+        d = os.path.join(self.dir, "lock")
+        return any(f.startswith("LCK..") for f in os.listdir(d))
+
     def run_uuxqt(self):
         return self.run(["/usr/sbin/uuxqt"], timeout=120).returncode
 

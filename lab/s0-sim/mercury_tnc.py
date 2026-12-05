@@ -30,6 +30,7 @@ class Ctl:
         self.cv = threading.Condition()
         self.disc = threading.Event()
         self.buffer = None
+        self.saw_nonzero = False
         threading.Thread(target=self._rd, daemon=True).start()
 
     def _rd(self):
@@ -52,6 +53,8 @@ class Ctl:
                 if ln.startswith("BUFFER "):
                     try:
                         self.buffer = int(ln.split()[1])
+                        if self.buffer > 0:
+                            self.saw_nonzero = True
                     except ValueError:
                         pass
                 if ln:
@@ -114,6 +117,7 @@ def do_call(a):
         log("connect failed: %s" % ln)
         sys.exit(3)
     log(ln)
+    ctl.buffer, ctl.saw_nonzero = None, False
     gone = threading.Event()
     out = sys.stdout.buffer
 
@@ -131,7 +135,16 @@ def do_call(a):
     # DISCONNECT drain limit cuts the transfer short.
     t_end = time.time() + a.drain_timeout
     while not ctl.disc.is_set() and time.time() < t_end:
-        if ctl.buffer == 0:
+        if a.hold_until_file:
+            # lab oracle (M0 only): the harness knows how many bytes the far
+            # end must hold; BUFFER 0 can show while bytes still sit in the
+            # local socket buffer
+            try:
+                if os.path.getsize(a.hold_until_file) >= a.hold_size:
+                    break
+            except OSError:
+                pass
+        elif ctl.saw_nonzero and ctl.buffer == 0:
             break
         time.sleep(0.5)
     log("buffer at teardown: %s" % ctl.buffer)
@@ -192,6 +205,8 @@ def main():
     p.add_argument("--peer")
     p.add_argument("--connect-timeout", type=float, default=120)
     p.add_argument("--drain-timeout", type=float, default=7200)
+    p.add_argument("--hold-until-file", help="M0 only: wait until this file reaches --hold-size")
+    p.add_argument("--hold-size", type=int, default=0)
     p.add_argument("cmd", nargs="*")
     a = p.parse_args()
     if a.mode == "call":
