@@ -1,0 +1,11 @@
+# Radio CAT control for oceanmail-rigctld.service. rigctld is the only process
+# that opens the radio's serial port; Mercury and others reach it on
+# 127.0.0.1:4532 (Hamlib model 2, NET rigctl).
+#
+# Run `rigctl -l` for model numbers. After filling this in:
+#   touch /etc/oceanmail/radio.configured
+#   systemctl enable --now oceanmail-rigctld oceanmail-mercury oceanmail-uucpd
+#RIGCTLD_MODEL=
+#RIGCTLD_DEVICE=/dev/ttyUSB0
+#RIGCTLD_SPEED=
+#RIGCTLD_CONF=

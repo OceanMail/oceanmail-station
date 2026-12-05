@@ -1,0 +1,4 @@
+# Environment for oceanmail-station.service.
+# The bind address must stay loopback; the service refuses anything else.
+#OCEANMAIL_STATION_NAME=
+#OCEANMAIL_QUEUE_POLL_SECONDS=5

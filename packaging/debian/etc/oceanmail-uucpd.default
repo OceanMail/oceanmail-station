@@ -1,0 +1,4 @@
+# uucpd command line for oceanmail-uucpd.service. Default (set in the unit):
+#   -a 127.0.0.1 -p 8300 -r vara -o none -f 2300
+# Add -F for the pre-agreed UUCP startup (both ends must use it).
+#UUCPD_OPTS="-a 127.0.0.1 -p 8300 -r vara -o none -f 2300"

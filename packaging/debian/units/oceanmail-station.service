@@ -1,0 +1,43 @@
+[Unit]
+Description=OceanMail Station service (queue observer and loopback API)
+Documentation=https://github.com/OceanMail/oceanmail-station
+After=network.target postfix.service
+Wants=postfix.service
+
+[Service]
+Type=exec
+User=oceanmail
+Group=oceanmail
+# postqueue -j reaches Postfix's showq socket through the postdrop group;
+# granting it here keeps NoNewPrivileges= (postqueue's setgid is not used).
+SupplementaryGroups=postdrop
+EnvironmentFile=-/etc/default/oceanmail-station
+Environment=OCEANMAIL_BIND=127.0.0.1:8080
+Environment=OCEANMAIL_STATE_DB=/var/lib/oceanmail-station/station.db
+StateDirectory=oceanmail-station
+StateDirectoryMode=0750
+ExecStart=/usr/bin/oceanmail-station
+Restart=always
+RestartSec=5
+# Abrupt power removal is a supported operating condition; state lives in
+# SQLite under StateDirectory and the service is restarted on boot.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The API is loopback-only by code (parse_loopback_bind); this also refuses
+# any non-loopback peer at the socket layer. Loopback is not authorization.
+IPAddressDeny=any
+IPAddressAllow=localhost
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

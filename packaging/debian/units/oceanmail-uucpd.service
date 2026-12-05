@@ -1,0 +1,22 @@
+[Unit]
+Description=OceanMail HERMES uucpd (UUCP over the Mercury TNC)
+Documentation=https://github.com/OceanMail/oceanmail-station
+After=network.target oceanmail-mercury.service
+Wants=oceanmail-mercury.service
+ConditionPathExists=/etc/oceanmail/radio.configured
+Conflicts=uucpd.service
+
+[Service]
+Type=exec
+# -o none: uucpd does not key the radio. rigctld owns the CAT port and Mercury
+# keys PTT through it (ADR-012). Change options in /etc/default/oceanmail-uucpd.
+Environment="UUCPD_OPTS=-a 127.0.0.1 -p 8300 -r vara -o none -f 2300"
+EnvironmentFile=-/etc/default/oceanmail-uucpd
+ExecStart=/usr/bin/uucpd $UUCPD_OPTS
+KillSignal=SIGTERM
+IgnoreSIGPIPE=no
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

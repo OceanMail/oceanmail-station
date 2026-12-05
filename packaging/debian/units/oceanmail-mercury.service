@@ -1,0 +1,31 @@
+[Unit]
+Description=OceanMail HF modem (Mercury; PTT/CAT through rigctld over Hamlib NET)
+Documentation=https://github.com/OceanMail/oceanmail-station
+Requires=oceanmail-rigctld.service
+After=oceanmail-rigctld.service sound.target
+ConditionPathExists=/etc/oceanmail/radio.configured
+
+[Service]
+Type=exec
+User=oceanmail-radio
+Group=oceanmail-radio
+SupplementaryGroups=audio
+EnvironmentFile=-/etc/default/oceanmail-mercury
+ExecStart=/bin/sh -ec 'exec /usr/bin/mercury -C /etc/oceanmail/mercury.ini \
+  -x "${MERCURY_SOUND_SYSTEM:-alsa}" \
+  ${MERCURY_INPUT:+-i "$MERCURY_INPUT"} ${MERCURY_OUTPUT:+-o "$MERCURY_OUTPUT"} \
+  ${MERCURY_EXTRA_OPTS}'
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Mercury listens on every interface. On a boat whose Station runs a Wi-Fi AP
+# that would let any LAN device drive the transmitter, so the TNC, broadcast
+# and UI ports are reachable from this host only.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
