@@ -33,6 +33,10 @@ pub enum Role {
 pub enum StationPermission {
     AuthContextRead,
     StationStatusRead,
+    /// Vessel-wide outbound evidence trail (sender/recipient metadata of every
+    /// observed message). Explicit grant only; no role implies it. See
+    /// docs/STATION_STATUS_API.md.
+    OutboundEvidenceRead,
     StationAdmin,
 }
 
@@ -280,7 +284,7 @@ pub enum AuthError {
     Forbidden,
 }
 
-fn private_response(value: impl Serialize, status: StatusCode) -> Response {
+pub(crate) fn private_response(value: impl Serialize, status: StatusCode) -> Response {
     let mut response = (status, Json(value)).into_response();
     response
         .headers_mut()
