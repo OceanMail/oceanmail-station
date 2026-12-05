@@ -1,7 +1,7 @@
 FROM debian:trixie
 
 ARG MERCURY_TAG=
-ARG MERCURY_SHA=638193b9a9cc5ab15f272805af116e94b2fdf4c6
+ARG MERCURY_SHA=2433fa0d2141af4671b5b0d0391566667720c1c5
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

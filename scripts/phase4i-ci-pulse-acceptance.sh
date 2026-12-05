@@ -70,7 +70,7 @@ if count != 1:
 text = text.replace(old, new, 1)
 # The run header must identify the container actually tested.
 text = text.replace('MERCURY_TAG=""', 'MERCURY_TAG="${OCEANMAIL_MERCURY_TAG-}"', 1)
-text = text.replace('MERCURY_SHA="638193b9a9cc5ab15f272805af116e94b2fdf4c6"', 'MERCURY_SHA="${OCEANMAIL_MERCURY_SHA:-638193b9a9cc5ab15f272805af116e94b2fdf4c6}"', 1)
+text = text.replace('MERCURY_SHA="2433fa0d2141af4671b5b0d0391566667720c1c5"', 'MERCURY_SHA="${OCEANMAIL_MERCURY_SHA:-2433fa0d2141af4671b5b0d0391566667720c1c5}"', 1)
 path.write_text(text)
 print("PASS: CI adapter selected containerized pinned Mercury without changing canonical acceptance semantics")
 PY

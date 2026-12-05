@@ -10,7 +10,7 @@ checks and exact source/run identities. No upstream issue/PR was submitted by th
 | Component | Historical | Selected / comparison input |
 | --- | --- | --- |
 | HERMES | `5c76adff754de49c0b934c7fd7bddf7619b0c3d6` | `bf57ef14306b5788cdd1d3c2247d6552a631521c` |
-| Mercury | v1.9.13 `4eac25e06a0c88996621bc74af5b7b2f0d353848` | development `638193b9a9cc5ab15f272805af116e94b2fdf4c6` |
+| Mercury | v1.9.13 `4eac25e06a0c88996621bc74af5b7b2f0d353848` | v1.9.27 `2433fa0d2141af4671b5b0d0391566667720c1c5` (2026-12-04; previously development `638193b9a9cc5ab15f272805af116e94b2fdf4c6`) |
 | Mercury earlier comparison | `f8e3935909f845e99d783b7ff99be86c4cebb910` | superseded as a selection target |
 | Mercury latest release | v1.9.15 | `8a47831882c9751b1fee5bcbf5f9de11fb46ac4b` |
 

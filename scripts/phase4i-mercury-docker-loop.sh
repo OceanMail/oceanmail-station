@@ -65,16 +65,22 @@ case "$ACTION" in
             printf 'FAIL: Mercury container is not ready\n' >&2
             exit 1
         }
-        docker exec \
+        # Mercury 1.9.23 (09f258f8) changed DISCONNECT to one notice after the
+        # air-side teardown; earlier builds send an immediate one first.
+        NOTICES="$(docker exec --user root "$CONTAINER" sh -c '
+            git -C /opt/mercury merge-base --is-ancestor 09f258f84a0b69cb4d8556530a25822617ea17dd HEAD
+            case $? in 0) echo 1 ;; 1) echo 2 ;; *) exit 3 ;; esac')"
+        docker exec -i \
             -e "PAYLOAD=$PAYLOAD_BYTES" \
             -e "TIMEOUT=$TRANSFER_TIMEOUT" \
+            -e "DISCONNECT_NOTICES=$NOTICES" \
             "$CONTAINER" \
-            python3 /opt/mercury/utils/loopsim/drive.py
+            python3 - <"$(dirname "$0")/mercury-tnc-drive.py"
         ;;
     verify-pin)
         docker run --rm --user root --entrypoint /bin/sh \
             -e "EXPECTED_TAG=${OCEANMAIL_MERCURY_TAG-}" \
-            -e "EXPECTED_SHA=${OCEANMAIL_MERCURY_SHA:-638193b9a9cc5ab15f272805af116e94b2fdf4c6}" \
+            -e "EXPECTED_SHA=${OCEANMAIL_MERCURY_SHA:-2433fa0d2141af4671b5b0d0391566667720c1c5}" \
             "$IMAGE" -lc '
             set -eu
             test "$(cat /opt/mercury/.oceanmail-tag)" = "$EXPECTED_TAG"
