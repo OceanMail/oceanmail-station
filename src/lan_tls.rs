@@ -97,6 +97,12 @@ fn ca_params(station_id: &str) -> CertificateParams {
     params
 }
 
+/// The CA subject's common name appears verbatim (UTF8String) in the DER.
+fn issuer_matches(ca_der: &[u8], ca_station: &str) -> bool {
+    let cn = format!("OceanMail Station CA {ca_station}");
+    ca_der.windows(cn.len()).any(|w| w == cn.as_bytes())
+}
+
 fn write_private(path: &Path, contents: &str) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -136,14 +142,29 @@ pub fn ensure_tls_material(
     station_id: &str,
     sans: Vec<SanType>,
 ) -> io::Result<TlsMaterial> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    if dir.exists() {
+        // Never chmod a directory the operator chose; refuse a shared one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "TLS directory is accessible to group or others; use an owner-only (0700) directory",
+                ));
+            }
+        }
+    } else {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
     }
     let key_path = dir.join("ca.key");
     let cert_path = dir.join("ca.pem");
+    let station_path = dir.join("ca.station");
     let (ca_key, ca_pem) = if key_path.exists() {
         check_private(&key_path)?;
         let key = KeyPair::from_pem(&fs::read_to_string(&key_path)?).map_err(tls_err)?;
@@ -154,6 +175,7 @@ pub fn ensure_tls_material(
         let cert = ca_params(station_id).self_signed(&key).map_err(tls_err)?;
         write_private(&key_path, &key.serialize_pem())?;
         fs::write(&cert_path, cert.pem())?;
+        fs::write(&station_path, station_id)?;
         (key, cert.pem())
     };
     let ca_der = pem::parse(&ca_pem).map_err(tls_err)?.into_contents();
@@ -161,11 +183,28 @@ pub fn ensure_tls_material(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    // Same subject and key as the stored CA: certificates it issues chain to
-    // the pinned ca.pem.
-    let issuer = ca_params(station_id)
+    // Rebuild the issuer with the station id the CA was created under (kept
+    // in ca.station), so issued certificates chain to the pinned ca.pem even
+    // if the configured station id changes later. Then confirm it.
+    let ca_station = match fs::read_to_string(&station_path) {
+        Ok(value) => value,
+        // Material made before ca.station existed: adopt the current id; the
+        // subject check below refuses it if that is not the CA's id.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::write(&station_path, station_id)?;
+            station_id.to_string()
+        }
+        Err(err) => return Err(err),
+    };
+    let issuer = ca_params(ca_station.trim())
         .self_signed(&ca_key)
         .map_err(tls_err)?;
+    if !issuer_matches(&ca_der, ca_station.trim()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ca.pem subject does not match ca.station; refusing to issue an unchainable certificate",
+        ));
+    }
 
     let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(tls_err)?;
     let mut params = CertificateParams::default();
@@ -276,6 +315,28 @@ impl TlsListener {
     }
 }
 
+/// Remote peer address for `ConnectInfo` on both the loopback and the TLS
+/// listener; used for per-peer pairing lockout.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
+    for PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        PeerAddr(*stream.remote_addr())
+    }
+}
+
+impl
+    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+    for PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        PeerAddr(*stream.remote_addr())
+    }
+}
+
 impl Listener for TlsListener {
     type Io = TlsStream<TcpStream>;
     type Addr = SocketAddr;
@@ -332,6 +393,36 @@ mod tests {
         assert!(
             !dir.join("server.key").exists(),
             "server key is memory-only"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn issuer_follows_the_ca_not_a_changed_station_id() {
+        let dir = std::env::temp_dir().join(format!("oceanmail-tls-{}", uuid::Uuid::new_v4()));
+        let first =
+            ensure_tls_material(&dir, "station-a", parse_sans("192.168.4.1").unwrap()).unwrap();
+        // A later start under another id keeps issuing under the stored CA.
+        let renamed =
+            ensure_tls_material(&dir, "station-b", parse_sans("192.168.4.1").unwrap()).unwrap();
+        assert_eq!(first.ca_sha256, renamed.ca_sha256);
+        // A ca.station that does not match ca.pem is refused, not papered over.
+        fs::write(dir.join("ca.station"), "someone-else").unwrap();
+        assert!(ensure_tls_material(&dir, "station-a", parse_sans("x.boat").unwrap()).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_existing_tls_dir_is_refused_not_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oceanmail-tls-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_tls_material(&dir, "station-a", parse_sans("x.boat").unwrap()).is_err());
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
         );
         let _ = fs::remove_dir_all(dir);
     }

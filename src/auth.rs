@@ -293,6 +293,16 @@ impl LabAuth {
         self
     }
 
+    /// The same paired-device registry without any laboratory runtime bearer
+    /// credentials. ADR-013 rejects long-lived static tokens on the vessel
+    /// network (Option C), so the LAN listener authenticates with this.
+    pub fn devices_only(&self) -> Self {
+        Self {
+            credentials: Arc::new(Vec::new()),
+            devices: self.devices.clone(),
+        }
+    }
+
     pub fn authenticate(&self, headers: &HeaderMap, now: i64) -> Result<RequestContext, AuthError> {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
         let value = values.next().ok_or(AuthError::Unauthorized)?;

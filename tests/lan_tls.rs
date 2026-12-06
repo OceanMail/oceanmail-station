@@ -38,8 +38,35 @@ fn free_port() -> u16 {
 }
 
 fn start(sans: &str) -> Station {
+    start_with(sans, None)
+}
+
+/// `lab_token`: also configure a Phase 4J runtime bearer credential.
+fn start_with(sans: &str, lab_token: Option<&str>) -> Station {
     let root = std::env::temp_dir().join(format!("oceanmail-tls-it-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
+    let auth_file = root.join("auth.json");
+    if let Some(token) = lab_token {
+        let config = json!({
+            "laboratory_only": true,
+            "credentials": [{
+                "token": token,
+                "user_id": "lab-admin",
+                "role": "admin",
+                "permissions": ["auth_context_read", "station_status_read"],
+                "device_id": "lab-device",
+                "device_trusted": true,
+                "account_grants": [],
+                "expires_at_unix": 4_000_000_000i64
+            }]
+        });
+        std::fs::write(&auth_file, config.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
     let postqueue = root.join("postqueue");
     std::fs::write(&postqueue, "#!/bin/sh\nexit 0\n").unwrap();
     #[cfg(unix)]
@@ -56,6 +83,7 @@ fn start(sans: &str) -> Station {
         .env("OCEANMAIL_POSTQUEUE", &postqueue)
         .env_remove("OCEANMAIL_TLS_DIR")
         .env_remove("OCEANMAIL_LAB_AUTH_FILE")
+        .envs(lab_token.map(|_| ("OCEANMAIL_LAB_AUTH_FILE", auth_file.clone())))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -227,6 +255,45 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
             .0,
         401
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lab_runtime_tokens_work_on_loopback_only() {
+    let token = "ab".repeat(32);
+    let s = start_with("127.0.0.1", Some(&token));
+    let ca = std::fs::read_to_string(s.root.join("tls/ca.pem")).unwrap();
+
+    // Loopback: the Phase 4J credential still authenticates.
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.http_port))
+        .await
+        .unwrap();
+    tcp.write_all(
+        format!(
+            "GET /api/v1/auth/context HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"),
+        "lab token on loopback: {}",
+        String::from_utf8_lossy(&raw)
+    );
+
+    // Vessel-network TLS listener: the same token is refused (ADR-013 Option C).
+    for path in ["/api/v1/auth/context", "/api/v1/link"] {
+        assert_eq!(
+            https(&s, &ca, "GET", path, Some(&token), None)
+                .await
+                .unwrap()
+                .0,
+            401,
+            "{path} with a lab token over TLS"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

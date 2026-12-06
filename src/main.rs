@@ -120,22 +120,26 @@ async fn main() -> Result<(), AnyError> {
     };
     let ca_sha256 = lan.as_ref().map(|(_, m)| m.ca_sha256.clone());
 
-    let status = StatusApiState {
-        db_path: db_path.clone(),
-        auth: auth.clone(),
-        radio,
-    };
-    let devices = DeviceApiState {
-        auth: auth.clone(),
-        registry,
-        db_path: db_path.clone(),
-        ca_sha256,
+    // ADR-013: the vessel-network listener accepts paired-device tokens only.
+    // Phase 4J runtime bearer credentials stay on loopback (Option C rejected).
+    let lan_auth = auth.devices_only();
+    let authenticated_router = |auth: LabAuth| {
+        build_auth_router(auth.clone())
+            .merge(build_status_router(StatusApiState {
+                db_path: db_path.clone(),
+                auth: auth.clone(),
+                radio: radio.clone(),
+            }))
+            .merge(build_device_router(DeviceApiState {
+                auth,
+                registry: registry.clone(),
+                db_path: db_path.clone(),
+                ca_sha256: ca_sha256.clone(),
+            }))
     };
     // Authenticated routes only (plus health). Legacy unauthenticated lab
     // diagnostics are never mounted on the LAN listener.
-    let authenticated = build_auth_router(auth)
-        .merge(build_status_router(status))
-        .merge(build_device_router(devices));
+    let authenticated = authenticated_router(auth);
 
     if let Some((address, material)) = lan {
         let listener = TlsListener::bind(address, material.server_config.clone()).await?;
@@ -144,9 +148,11 @@ async fn main() -> Result<(), AnyError> {
             axum::serve::Listener::local_addr(&listener)?,
             material.ca_sha256
         );
-        let lan_app = build_health_router(state.clone()).merge(authenticated.clone());
+        let lan_app = build_health_router(state.clone()).merge(authenticated_router(lan_auth));
         tokio::spawn(async move {
-            if let Err(err) = axum::serve(listener, lan_app).await {
+            let service = lan_app
+                .into_make_service_with_connect_info::<oceanmail_station::lan_tls::PeerAddr>();
+            if let Err(err) = axum::serve(listener, service).await {
                 eprintln!("TLS LAN listener stopped: {err}");
             }
         });
@@ -172,9 +178,12 @@ async fn main() -> Result<(), AnyError> {
         poll_interval_seconds,
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<oceanmail_station::lan_tls::PeerAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     Ok(())
 }

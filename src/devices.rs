@@ -17,11 +17,11 @@
 
 use crate::auth::{private_response, AuthError, LabAuth, RequestContext, StationPermission};
 use axum::{
-    extract::{Path as ApiPath, State},
+    extract::{ConnectInfo, Path as ApiPath, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -30,6 +30,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -38,11 +39,17 @@ use subtle::ConstantTimeEq;
 pub const ACCESS_TOKEN_SECONDS: i64 = 3600;
 pub const PAIRING_CODE_SECONDS: i64 = 300;
 pub const CHALLENGE_SECONDS: i64 = 60;
-/// Failed pairing attempts within the window before every pending code is
-/// invalidated (fail closed against guessing).
-pub const PAIR_FAILURE_LIMIT: u32 = 10;
+/// Failed pairing attempts from one network peer within the window before
+/// that peer is refused until the window passes.
+pub const PAIR_PEER_FAILURE_LIMIT: u32 = 10;
+/// Failed pairing attempts from all peers within the window before every
+/// pending code is invalidated (fail closed against distributed guessing).
+pub const PAIR_GLOBAL_FAILURE_LIMIT: u32 = 100;
 const PAIR_FAILURE_WINDOW: i64 = 600;
 const MAX_TOKENS_PER_DEVICE: usize = 8;
+/// Outstanding challenges per device. A token request names its challenge,
+/// so a new challenge does not cancel one a legitimate device is answering.
+const MAX_CHALLENGES_PER_DEVICE: usize = 8;
 const TOKEN_DOMAIN: &[u8] = b"oceanmail-station-device-token-v1\0";
 /// Crockford base32 without I, L, O, U.
 const CODE_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -339,11 +346,12 @@ pub enum PairError {
 
 #[derive(Default)]
 struct Ephemeral {
-    /// device_id -> (challenge, expires)
-    challenges: HashMap<String, ([u8; 32], i64)>,
+    /// device_id -> outstanding (challenge, expires), oldest first
+    challenges: HashMap<String, Vec<([u8; 32], i64)>>,
     /// token -> (device_id, expires)
     tokens: Vec<([u8; 32], String, i64)>,
-    pair_failures: Vec<i64>,
+    /// (peer, time) of failed pairing attempts; None = in-process caller
+    pair_failures: Vec<(Option<IpAddr>, i64)>,
 }
 
 #[derive(Clone)]
@@ -380,19 +388,49 @@ impl DeviceRegistry {
         self.ephemeral.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn note_pair_failure(&self, connection: &Connection, now: i64) -> rusqlite::Result<()> {
-        let tripped = {
+    fn peer_failures(eph: &Ephemeral, peer: Option<IpAddr>) -> u32 {
+        eph.pair_failures.iter().filter(|(p, _)| *p == peer).count() as u32
+    }
+
+    /// True if this peer has used up its failed attempts for the window.
+    fn peer_locked(&self, peer: Option<IpAddr>, now: i64) -> bool {
+        let mut eph = self.lock();
+        eph.pair_failures
+            .retain(|(_, t)| now - *t < PAIR_FAILURE_WINDOW);
+        Self::peer_failures(&eph, peer) >= PAIR_PEER_FAILURE_LIMIT
+    }
+
+    fn note_pair_failure(
+        &self,
+        connection: &Connection,
+        peer: Option<IpAddr>,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let (peer_tripped, global_tripped) = {
             let mut eph = self.lock();
-            eph.pair_failures.retain(|t| now - *t < PAIR_FAILURE_WINDOW);
-            eph.pair_failures.push(now);
-            if eph.pair_failures.len() as u32 >= PAIR_FAILURE_LIMIT {
+            eph.pair_failures
+                .retain(|(_, t)| now - *t < PAIR_FAILURE_WINDOW);
+            eph.pair_failures.push((peer, now));
+            let peer_tripped = Self::peer_failures(&eph, peer) == PAIR_PEER_FAILURE_LIMIT;
+            let global_tripped = eph.pair_failures.len() as u32 >= PAIR_GLOBAL_FAILURE_LIMIT;
+            if global_tripped {
                 eph.pair_failures.clear();
-                true
-            } else {
-                false
             }
+            (peer_tripped, global_tripped)
         };
-        if tripped {
+        if peer_tripped {
+            let detail = peer.map(|p| p.to_string());
+            log_event(
+                connection,
+                None,
+                None,
+                now,
+                "pairing_peer_locked_out",
+                "station",
+                detail.as_deref(),
+            )?;
+        }
+        if global_tripped {
             connection.execute(
                 "UPDATE device_pairing_codes SET expires_at_unix = ?1\n\
                  WHERE used_at_unix IS NULL AND expires_at_unix > ?1",
@@ -411,9 +449,9 @@ impl DeviceRegistry {
         Ok(())
     }
 
-    /// Redeem a pairing code for a device public key.
     pub fn pair(
         &self,
+        peer: Option<IpAddr>,
         code: &str,
         public_key_hex: &str,
         label: &str,
@@ -425,9 +463,12 @@ impl DeviceRegistry {
         if key.is_weak() || !valid_label(label) {
             return Err(PairError::Invalid);
         }
+        if self.peer_locked(peer, now) {
+            return Err(PairError::Rejected);
+        }
         let mut connection = open(&self.db_path).map_err(|_| PairError::Storage)?;
         let Some(normalized) = normalize_code(code) else {
-            self.note_pair_failure(&connection, now)
+            self.note_pair_failure(&connection, peer, now)
                 .map_err(|_| PairError::Storage)?;
             return Err(PairError::Rejected);
         };
@@ -446,7 +487,7 @@ impl DeviceRegistry {
             .map_err(|_| PairError::Storage)?;
         let Some((pairing_id, permissions_json)) = found else {
             drop(tx);
-            self.note_pair_failure(&connection, now)
+            self.note_pair_failure(&connection, peer, now)
                 .map_err(|_| PairError::Storage)?;
             return Err(PairError::Rejected);
         };
@@ -512,15 +553,22 @@ impl DeviceRegistry {
             .filter(|d| d.revoked_at_unix.is_none())
     }
 
-    /// One outstanding challenge per device; a new one replaces the old.
+    /// Up to MAX_CHALLENGES_PER_DEVICE outstanding challenges per device; the
+    /// oldest is dropped when a new one would exceed the bound.
     pub fn challenge(&self, device_id: &str, now: i64) -> Option<([u8; 32], i64)> {
         self.active_device(device_id)?;
         let challenge: [u8; 32] = random_bytes();
         let expires = now + CHALLENGE_SECONDS;
         let mut eph = self.lock();
-        eph.challenges.retain(|_, (_, exp)| *exp > now);
-        eph.challenges
-            .insert(device_id.to_string(), (challenge, expires));
+        eph.challenges.retain(|_, list| {
+            list.retain(|(_, exp)| *exp > now);
+            !list.is_empty()
+        });
+        let list = eph.challenges.entry(device_id.to_string()).or_default();
+        if list.len() >= MAX_CHALLENGES_PER_DEVICE {
+            list.remove(0);
+        }
+        list.push((challenge, expires));
         Some((challenge, expires))
     }
 
@@ -533,8 +581,19 @@ impl DeviceRegistry {
         now: i64,
     ) -> Option<([u8; 32], i64)> {
         // Consume the challenge first: one verification attempt per challenge.
-        let stored = self.lock().challenges.remove(device_id)?;
-        if stored.1 <= now || !bool::from(stored.0.ct_eq(challenge)) {
+        let stored = {
+            let mut eph = self.lock();
+            let list = eph.challenges.get_mut(device_id)?;
+            let index = list
+                .iter()
+                .position(|(value, _)| bool::from(value.ct_eq(challenge)))?;
+            let stored = list.remove(index);
+            if list.is_empty() {
+                eph.challenges.remove(device_id);
+            }
+            stored
+        };
+        if stored.1 <= now {
             return None;
         }
         let device = self.active_device(device_id)?;
@@ -659,11 +718,19 @@ struct PairBody {
     label: String,
 }
 
-async fn pair(State(state): State<DeviceApiState>, Json(body): Json<PairBody>) -> Response {
-    match state
-        .registry
-        .pair(&body.code, &body.public_key, &body.label, crate::now_unix())
-    {
+async fn pair(
+    State(state): State<DeviceApiState>,
+    peer: Option<Extension<ConnectInfo<crate::lan_tls::PeerAddr>>>,
+    Json(body): Json<PairBody>,
+) -> Response {
+    let peer = peer.map(|Extension(ConnectInfo(crate::lan_tls::PeerAddr(addr)))| addr.ip());
+    match state.registry.pair(
+        peer,
+        &body.code,
+        &body.public_key,
+        &body.label,
+        crate::now_unix(),
+    ) {
         Ok(device) => private_response(
             json!({
                 "device_id": device.device_id,
@@ -835,6 +902,7 @@ mod tests {
         let k = key(1);
         let device = reg
             .pair(
+                None,
                 &code.code.to_lowercase(),
                 &pub_hex(&k),
                 "Galley tablet",
@@ -867,15 +935,18 @@ mod tests {
             })
             .unwrap();
         assert!(!stored.contains(&normalize_code(&code.code).unwrap()));
-        let d = reg.pair(&code.code, &pub_hex(&key(1)), "a", 101).unwrap();
+        let d = reg
+            .pair(None, &code.code, &pub_hex(&key(1)), "a", 101)
+            .unwrap();
         assert_eq!(d.permissions, vec![StationPermission::StationStatusRead]);
         assert_eq!(
-            reg.pair(&code.code, &pub_hex(&key(2)), "b", 102),
+            reg.pair(None, &code.code, &pub_hex(&key(2)), "b", 102),
             Err(PairError::Rejected)
         );
         let late = create_pairing_code(&db, &[], "t", 100).unwrap();
         assert_eq!(
             reg.pair(
+                None,
                 &late.code,
                 &pub_hex(&key(3)),
                 "c",
@@ -887,19 +958,81 @@ mod tests {
     }
 
     #[test]
-    fn repeated_failures_invalidate_pending_codes() {
+    fn one_peer_is_locked_out_without_harming_other_peers() {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
-        for i in 0..PAIR_FAILURE_LIMIT {
+        let noisy: Option<IpAddr> = Some("192.168.1.66".parse().unwrap());
+        let honest: Option<IpAddr> = Some("192.168.1.20".parse().unwrap());
+        for i in 0..PAIR_PEER_FAILURE_LIMIT {
             assert_eq!(
-                reg.pair("00000-00000", &pub_hex(&key(9)), "x", 101 + i as i64),
+                reg.pair(noisy, "00000-00000", &pub_hex(&key(9)), "x", 101 + i as i64),
+                Err(PairError::Rejected)
+            );
+        }
+        // The noisy peer is refused even with the right code...
+        assert_eq!(
+            reg.pair(noisy, &code.code, &pub_hex(&key(1)), "a", 120),
+            Err(PairError::Rejected)
+        );
+        // ...but the pending code still works for everyone else.
+        reg.pair(honest, &code.code, &pub_hex(&key(1)), "a", 121)
+            .unwrap();
+        // The lockout ends with the window.
+        let later = create_pairing_code(&db, &[], "t", 800).unwrap();
+        reg.pair(noisy, &later.code, &pub_hex(&key(2)), "b", 801)
+            .unwrap();
+        let connection = open(&db).unwrap();
+        let locked: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM device_events WHERE event_type = 'pairing_peer_locked_out'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(locked, 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn many_failing_peers_invalidate_pending_codes() {
+        let (root, db, reg) = setup();
+        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        for i in 0..PAIR_GLOBAL_FAILURE_LIMIT {
+            let peer: Option<IpAddr> =
+                Some(format!("10.0.{}.{}", i / 200, i % 200 + 1).parse().unwrap());
+            assert_eq!(
+                reg.pair(peer, "00000-00000", &pub_hex(&key(9)), "x", 101),
                 Err(PairError::Rejected)
             );
         }
         assert_eq!(
-            reg.pair(&code.code, &pub_hex(&key(1)), "a", 120),
+            reg.pair(None, &code.code, &pub_hex(&key(1)), "a", 102),
             Err(PairError::Rejected)
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_new_challenge_does_not_cancel_an_outstanding_one() {
+        let (root, db, reg) = setup();
+        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let k = key(1);
+        let device = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
+        let (first, _) = reg.challenge(&device.device_id, 102).unwrap();
+        // Someone else asks for challenges for the same device id.
+        for _ in 0..(MAX_CHALLENGES_PER_DEVICE - 1) {
+            reg.challenge(&device.device_id, 103).unwrap();
+        }
+        let signature = k
+            .sign(&token_message(&reg.station_id, &device.device_id, &first))
+            .to_bytes();
+        assert!(reg
+            .issue_token(&device.device_id, &first, &signature, 104)
+            .is_some());
+        // Each challenge is still single use.
+        assert!(reg
+            .issue_token(&device.device_id, &first, &signature, 105)
+            .is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -907,20 +1040,24 @@ mod tests {
     fn invalid_keys_labels_and_duplicates_are_rejected() {
         let (root, db, reg) = setup();
         let c1 = create_pairing_code(&db, &[], "t", 100).unwrap();
-        assert_eq!(reg.pair(&c1.code, "zz", "a", 101), Err(PairError::Invalid));
         assert_eq!(
-            reg.pair(&c1.code, &hex(&[0u8; 32]), "a", 101),
+            reg.pair(None, &c1.code, "zz", "a", 101),
+            Err(PairError::Invalid)
+        );
+        assert_eq!(
+            reg.pair(None, &c1.code, &hex(&[0u8; 32]), "a", 101),
             Err(PairError::Invalid),
             "weak key"
         );
         assert_eq!(
-            reg.pair(&c1.code, &pub_hex(&key(1)), "bad\nlabel", 101),
+            reg.pair(None, &c1.code, &pub_hex(&key(1)), "bad\nlabel", 101),
             Err(PairError::Invalid)
         );
-        reg.pair(&c1.code, &pub_hex(&key(1)), "a", 101).unwrap();
+        reg.pair(None, &c1.code, &pub_hex(&key(1)), "a", 101)
+            .unwrap();
         let c2 = create_pairing_code(&db, &[], "t", 100).unwrap();
         assert_eq!(
-            reg.pair(&c2.code, &pub_hex(&key(1)), "again", 102),
+            reg.pair(None, &c2.code, &pub_hex(&key(1)), "again", 102),
             Err(PairError::Invalid)
         );
         let _ = std::fs::remove_dir_all(root);
@@ -931,7 +1068,7 @@ mod tests {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
         let k = key(1);
-        let d = reg.pair(&code.code, &pub_hex(&k), "a", 101).unwrap();
+        let d = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
         let id = d.device_id.as_str();
 
         let (ch, _) = reg.challenge(id, 110).unwrap();
@@ -964,7 +1101,7 @@ mod tests {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
         let k = key(1);
-        let d = reg.pair(&code.code, &pub_hex(&k), "a", 101).unwrap();
+        let d = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
         let token = login(&reg, &d.device_id, &k, 110).unwrap();
 
         assert!(set_device_permissions(
@@ -995,7 +1132,7 @@ mod tests {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
         let k = key(1);
-        let d = reg.pair(&code.code, &pub_hex(&k), "a", 101).unwrap();
+        let d = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
         let token = login(&reg, &d.device_id, &k, 110).unwrap();
         Connection::open(&db)
             .unwrap()

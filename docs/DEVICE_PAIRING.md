@@ -86,7 +86,7 @@ plain-HTTP fallback.
 
 | Variable | Meaning |
 | --- | --- |
-| `OCEANMAIL_LAN_TLS_BIND` | `IP:port` for the TLS listener, e.g. `0.0.0.0:8443` or the vessel-LAN address. |
+| `OCEANMAIL_LAN_TLS_BIND` | `IP:port` for the TLS listener on the Station's vessel-network address, e.g. `192.168.4.1:8443`. Do not use `0.0.0.0`: in gateway mode (Starlink, marina Wi-Fi) it would also listen on the WAN side. |
 | `OCEANMAIL_TLS_SANS` | Required with the bind: comma-separated DNS names and IP addresses devices use to reach the Station (e.g. `oceanmail-station.boat,192.168.4.1`). |
 | `OCEANMAIL_TLS_DIR` | Optional; default `tls/` beside the state database. |
 
@@ -103,7 +103,42 @@ plain-HTTP fallback.
   context, link/status/evidence, device pairing and management). The legacy
   unauthenticated lab routes (`/api/v1/station`, `/api/v1/queues/outbound*`,
   `/api/v1/security/storage`) are never mounted there.
+- The TLS listener accepts paired-device tokens only. Phase 4J laboratory
+  runtime bearer credentials (`OCEANMAIL_LAB_AUTH_FILE`) work on loopback
+  only, because ADR-013 rejects long-lived static tokens on the vessel network.
+- Pairing failures are counted per network peer: one device that sends
+  10 wrong codes in 10 minutes is refused until the window passes (logged as
+  `pairing_peer_locked_out`), without cancelling other people's codes. Only
+  100 failures from all peers together invalidate every pending code.
+- A device may hold up to 8 outstanding challenges; a token request names the
+  one it answers, so someone else requesting challenges does not lock a
+  device out. Each challenge still allows one attempt.
+- The issuer is rebuilt with the station id recorded in `ca.station` when the
+  CA was made, and checked against `ca.pem`, so a later id change cannot
+  produce certificates that fail to chain to the pinned CA.
+- An existing `OCEANMAIL_TLS_DIR` that is group- or world-accessible is
+  refused, never chmodded.
 - The loopback plain-HTTP listener (`OCEANMAIL_BIND`) is unchanged.
+
+### Packaged Station (systemd)
+
+The unit refuses public Internet peers at the socket layer and allows
+loopback, link-local and private (RFC 1918 / RFC 4193) peers so the TLS
+listener is reachable on the vessel network. To narrow it to the boat's own
+subnet, add a drop-in, for example
+`/etc/systemd/system/oceanmail-station.service.d/lan.conf`:
+
+```ini
+[Service]
+IPAddressAllow=
+IPAddressAllow=localhost 192.168.4.0/24
+```
+
+Set `OCEANMAIL_LAN_TLS_BIND` and `OCEANMAIL_TLS_SANS` in
+`/etc/default/oceanmail-station`. Pairing codes come from
+`runuser -u oceanmail -- oceanmail-device-pairing start`; the tool finds the
+packaged database, never creates one, and refuses to run as a user who does
+not own it.
 - Storage gate: `ca.key` is a Station secret at rest, protected by file
   ownership/mode only. Host-volume encryption remains a separate deployment
   requirement (`PHASE4_STORAGE_SECURITY.md`).

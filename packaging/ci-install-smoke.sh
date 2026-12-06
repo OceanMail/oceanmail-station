@@ -42,16 +42,6 @@ grep -q -- '-r \[ardop,vara\]' "$EV/uucpd-help.log" || fail "uucpd does not run"
 sha256sum -c --status <(cd /usr/share/doc/oceanmail-hermes-uucpd && cat patch.sha256) 2>/dev/null \
     || (cd /usr/share/doc/oceanmail-hermes-uucpd && sha256sum -c patch.sha256) || fail "patch digest"
 
-section "Device pairing console tool"
-test -x /usr/bin/oceanmail-device-pairing || fail "oceanmail-device-pairing missing"
-PAIR_DIR=$(mktemp -d)
-/usr/bin/oceanmail-device-pairing start --permission station_status_read \
-    --state-db "$PAIR_DIR/station.db" >"$EV/pairing-start.json" \
-    || fail "oceanmail-device-pairing start failed"
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["code"] and d["permissions"] == ["station_status_read"], d' "$EV/pairing-start.json" \
-    || fail "pairing code output incomplete"
-rm -rf "$PAIR_DIR"
-
 section "Station service against a running Postfix"
 postfix start >/dev/null 2>&1 || postfix reload
 install -d -o oceanmail -g oceanmail -m 0750 /var/lib/oceanmail-station
@@ -63,6 +53,19 @@ setpriv --reuid oceanmail --regid oceanmail --groups postdrop --no-new-privs \
     /usr/bin/oceanmail-station >"$EV/station.log" 2>&1 &
 for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8080/api/v1/health >"$EV/health.json" 2>/dev/null && break; sleep 0.2; done
 curl -fsS http://127.0.0.1:8080/api/v1/health >"$EV/health.json" || fail "station API not up"
+
+section "Device pairing console tool"
+test -x /usr/bin/oceanmail-device-pairing || fail "oceanmail-device-pairing missing"
+# As the service user with no flags: must find the packaged state DB.
+setpriv --reuid oceanmail --regid oceanmail --init-groups \
+    env -u OCEANMAIL_STATE_DB /usr/bin/oceanmail-device-pairing start --permission station_status_read \
+    >"$EV/pairing-start.json" || fail "oceanmail-device-pairing start failed"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["code"] and d["permissions"] == ["station_status_read"], d' "$EV/pairing-start.json" \
+    || fail "pairing code output incomplete"
+# As root it must refuse rather than leave root-owned SQLite side files.
+if /usr/bin/oceanmail-device-pairing list >"$EV/pairing-root.log" 2>&1; then
+    fail "pairing tool ran as root against the service-owned database"
+fi
 sleep 3
 curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/observer | tee "$EV/observer.json"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("last_success_at_unix"), d' "$EV/observer.json" \

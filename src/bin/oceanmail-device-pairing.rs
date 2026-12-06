@@ -8,6 +8,13 @@
 //!   oceanmail-device-pairing start [--permission P]... [--state-db PATH] [--tls-dir PATH]
 //!   oceanmail-device-pairing list [--state-db PATH]
 //!   oceanmail-device-pairing revoke --device-id ID [--state-db PATH]
+//!
+//! Without --state-db or OCEANMAIL_STATE_DB it uses the packaged Station's
+//! database (/var/lib/oceanmail-station/station.db) when that exists. It never
+//! creates a database: a code minted into a fresh one would look valid but be
+//! rejected by the running Station. Run it as the database's owner (the
+//! `oceanmail` service user on a packaged Station), e.g.
+//! `runuser -u oceanmail -- oceanmail-device-pairing start`.
 use oceanmail_station::lan_tls::default_tls_dir;
 use oceanmail_station::{
     auth::StationPermission,
@@ -16,7 +23,53 @@ use oceanmail_station::{
     lan_tls::ca_fingerprint,
     now_unix, AnyError,
 };
-use std::{env, io, path::PathBuf};
+use std::{
+    env, io,
+    path::{Path, PathBuf},
+};
+
+const PACKAGED_STATE_DB: &str = "/var/lib/oceanmail-station/station.db";
+
+fn default_db() -> PathBuf {
+    if env::var_os("OCEANMAIL_STATE_DB").is_none() && Path::new(PACKAGED_STATE_DB).exists() {
+        return PathBuf::from(PACKAGED_STATE_DB);
+    }
+    default_state_db_path()
+}
+
+/// Refuse a missing database, and one owned by another user (running as root
+/// would leave root-owned -wal/-shm files the service cannot open).
+fn check_db(path: &Path) -> Result<(), AnyError> {
+    let metadata = std::fs::metadata(path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "no Station state database at {}; start the Station first or pass --state-db",
+                path.display()
+            ),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments or preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if metadata.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is owned by uid {}; run this tool as that user (e.g. runuser -u oceanmail --)",
+                    path.display(),
+                    metadata.uid()
+                ),
+            )
+            .into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+    Ok(())
+}
 
 fn usage() -> AnyError {
     io::Error::new(
@@ -28,7 +81,7 @@ fn usage() -> AnyError {
 
 fn main() -> Result<(), AnyError> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut db_path = default_state_db_path();
+    let mut db_path = default_db();
     let mut permissions = Vec::new();
     let mut device_id = None;
     let mut tls_dir = None;
@@ -49,6 +102,7 @@ fn main() -> Result<(), AnyError> {
         }
         index += 2;
     }
+    check_db(&db_path)?;
     match args.first().map(String::as_str) {
         Some("start") if device_id.is_none() => {
             let mut code =
