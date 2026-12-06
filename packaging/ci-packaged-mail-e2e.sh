@@ -152,6 +152,10 @@ if ina oceanmail-station-setup --grid-name other --mail-domain stationa.test 2>"
     fail "setup allowed renaming a commissioned Station without --force"
 fi
 printf 'PASS: renaming refused without --force (ADR-011)\n'
+SUGGESTED="$(ina oceanmail-station-setup --suggest-name 'Sea Witch')"
+printf '%s\n' "$SUGGESTED" | tee "$EV/interim-name.txt" | grep -Eq '^seawitch-[a-hjkmnp-z2-9]{4}$' \
+    || fail "interim boat-name rule (ADR-011) produced '$SUGGESTED'"
+printf 'PASS: interim Grid name for a boat with no call sign: %s\n' "$SUGGESTED"
 for c in "$A" "$B"; do
     wait_for 30 "uucpd running in $c" docker exec "$c" systemctl is-active --quiet oceanmail-uucpd.service
     wait_for 30 "station API in $c" docker exec "$c" curl -fsS http://127.0.0.1:8080/api/v1/health

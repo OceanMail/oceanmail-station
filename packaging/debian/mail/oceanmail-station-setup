@@ -3,7 +3,13 @@
 # and wire Postfix to Taylor UUCP (OceanMail 0.2 running mail path).
 #
 #   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--force]
+#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--force]
+#   oceanmail-station-setup --suggest-name "BOAT"
 #   oceanmail-station-setup --show
+#
+# --boat-name is ADR-011's interim rule for a vessel with no call sign: the
+# boat name reduced to [a-z0-9], a hyphen, and 4 characters that are easy
+# to spell over voice radio (no 0/o, 1/l/i), e.g. seawitch-7k2q.
 #
 # NAME is the vessel call sign (ADR-011 section 2), stored lowercase,
 # [a-z0-9-], 1-32 characters. It becomes the UUCP node name and the name
@@ -51,12 +57,28 @@ valid_domain() {
         && [ "${#1}" -le 253 ]
 }
 
+interim_name() { # ADR-011 section 2 interim rule: boat name + 4 characters
+    base="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-27)"
+    [ -n "$base" ] || die "boat name has no letters or digits"
+    # 31 characters with no look-alikes; reject bytes >= 248 so the draw is uniform.
+    alphabet=abcdefghjkmnpqrstuvwxyz23456789
+    suffix=""
+    while [ "${#suffix}" -lt 4 ]; do
+        b="$(od -An -N1 -tu1 /dev/urandom | tr -d ' ')"
+        [ "$b" -lt 248 ] || continue
+        i=$((b % 31 + 1))
+        suffix="$suffix$(printf '%s' "$alphabet" | cut -c"$i")"
+    done
+    printf '%s-%s\n' "$base" "$suffix"
+}
+
 conf_get() { # key
     [ -f "$CONF" ] || return 0
     sed -n "s/^$1=//p" "$CONF" | tail -n 1
 }
 
 GRID_NAME=""
+BOAT_NAME=""
 MAIL_DOMAIN=""
 FORCE=0
 SHOW=0
@@ -64,6 +86,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --grid-name) GRID_NAME="${2:-}"; shift 2 ;;
         --grid-name=*) GRID_NAME="${1#*=}"; shift ;;
+        --boat-name) BOAT_NAME="${2:-}"; shift 2 ;;
+        --suggest-name) interim_name "${2:-}"; exit 0 ;;
         --mail-domain) MAIL_DOMAIN="${2:-}"; shift 2 ;;
         --mail-domain=*) MAIL_DOMAIN="${1#*=}"; shift ;;
         --force) FORCE=1; shift ;;
@@ -80,6 +104,15 @@ if [ "$SHOW" = 1 ]; then
 fi
 
 [ "$(id -u)" = 0 ] || die "run as root"
+if [ -n "$BOAT_NAME" ]; then
+    [ -z "$GRID_NAME" ] || die "give --grid-name (call sign) or --boat-name, not both"
+    OLD_NAME="$(conf_get grid_name)"
+    if [ -n "$OLD_NAME" ] && [ "$FORCE" != 1 ]; then
+        GRID_NAME="$OLD_NAME"   # already commissioned: keep the name it drew
+    else
+        GRID_NAME="$(interim_name "$BOAT_NAME")"
+    fi
+fi
 GRID_NAME="$(printf '%s' "$GRID_NAME" | tr 'A-Z' 'a-z')"
 MAIL_DOMAIN="$(printf '%s' "$MAIL_DOMAIN" | tr 'A-Z' 'a-z')"
 [ -n "$GRID_NAME" ] && [ -n "$MAIL_DOMAIN" ] || usage
