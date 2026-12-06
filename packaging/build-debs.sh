@@ -96,6 +96,11 @@ cat > "$R/DEBIAN/postinst" <<'POSTINST'
 set -e
 if [ "$1" = configure ]; then
     systemd-sysusers oceanmail-station.conf || true
+    # ADR-013 submission policy socket directory, inside the Postfix queue
+    # directory so a chrooted smtpd can reach it.
+    if getent group postfix >/dev/null && [ -d /var/spool/postfix ]; then
+        install -d -o oceanmail -g postfix -m 2750 /var/spool/postfix/oceanmail
+    fi
     systemctl daemon-reload >/dev/null 2>&1 || true
     if [ -z "$2" ]; then
         systemctl enable oceanmail-station.service >/dev/null 2>&1 || true

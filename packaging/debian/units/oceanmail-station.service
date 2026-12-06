@@ -16,6 +16,8 @@ Environment=OCEANMAIL_BIND=127.0.0.1:8080
 Environment=OCEANMAIL_STATE_DB=/var/lib/oceanmail-station/station.db
 StateDirectory=oceanmail-station
 StateDirectoryMode=0750
+# ADR-013 submission policy socket (OCEANMAIL_SUBMISSION_POLICY_SOCKET).
+ReadWritePaths=-/var/spool/postfix/oceanmail
 ExecStart=/usr/bin/oceanmail-station
 Restart=always
 RestartSec=5
