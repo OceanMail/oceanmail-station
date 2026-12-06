@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Unit tests for the OCP 0.1 prototype (ocp.py), without Mercury.
+
+Byte streams stand in for the Mercury session: either a canned input with
+captured output, or two pipes joining a caller and a responder in threads.
+
+  python3 -m unittest -v lab/s0-sim/test_ocp.py
+"""
+import io
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ocp  # noqa: E402
+from ocp import (BYE, CUSTODY, END, ERROR, HELLO, ITEM, OFFER, WANT, fingerprint,  # noqa: E402
+                 hello, msg, uvarint)
+
+ALL_BANDS = {0, 1, 2, 3}
+
+
+def messages(raw):
+    f = io.BytesIO(raw)
+    out = []
+    while True:
+        t, body = ocp.read_msg(f)
+        if t is None:
+            return out
+        out.append((t, body))
+
+
+def error_code(raw):
+    errs = [b for t, b in messages(raw) if t == ERROR]
+    return errs[-1][0] if errs else None
+
+
+def offer(items, band=1):
+    return msg(OFFER, uvarint(len(items)) + b"".join(
+        fingerprint(d) + uvarint(len(d)) + bytes([band, 0]) for d in items))
+
+
+def item(i, off, data):
+    return msg(ITEM, uvarint(i) + uvarint(off) + data)
+
+
+def want(entries):
+    """entries: [(index, [(start, length), ...]), ...]"""
+    body = uvarint(len(entries))
+    for i, ranges in entries:
+        body += uvarint(i) + uvarint(len(ranges)) + b"".join(uvarint(s) + uvarint(n) for s, n in ranges)
+    return msg(WANT, body)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.store_dir = os.path.join(self.tmp, "store")
+        self.store = ocp.Store(self.store_dir)
+        self.clog = os.path.join(self.tmp, "custody-given.jsonl")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def respond(self, raw, accept=ALL_BANDS, sealing=0):
+        out = io.BytesIO()
+        rc = ocp.responder_session(io.BytesIO(raw), out, self.store, "N1", 1, sealing, accept, self.clog)
+        return rc, out.getvalue()
+
+    def call(self, items, reply, band=1, sealing=0):
+        out = io.BytesIO()
+        recs = []
+        its = [{"data": d, "fp": fingerprint(d)} for d in items]
+        rc = ocp.caller_session(io.BytesIO(reply), out, its, "N0", band, sealing,
+                                lambda i, st: recs.append((i, st)))
+        return rc, out.getvalue(), recs
+
+
+class Responder(Base):
+    def test_whole_item_and_custody(self):
+        data = os.urandom(20000)
+        raw = hello("N0", 1, 0) + offer([data]) + item(0, 0, data[:8192]) + item(0, 8192, data[8192:]) + \
+            msg(END) + msg(BYE)
+        rc, out = self.respond(raw)
+        self.assertEqual(rc, 0)
+        types = [t for t, _ in messages(out)]
+        self.assertEqual(types, [HELLO, WANT, CUSTODY])
+        self.assertEqual(messages(out)[-1][1], uvarint(1) + uvarint(0) + bytes([0]))
+        self.assertTrue(self.store.complete(fingerprint(data)))
+
+    def test_resume_wants_from_stored_offset(self):
+        data = os.urandom(5000)
+        self.store.write(fingerprint(data), 0, data[:1234])
+        rc, out = self.respond(hello("N0", 1, 0) + offer([data]) + item(0, 1234, data[1234:]) + msg(END))
+        self.assertEqual(rc, 0)
+        w = [b for t, b in messages(out) if t == WANT][0]
+        self.assertEqual(w, uvarint(1) + uvarint(0) + uvarint(1) + uvarint(1234) + uvarint(0))
+        self.assertTrue(self.store.complete(fingerprint(data)))
+
+    def test_already_held_gets_custody_without_want(self):
+        data = b"x" * 100
+        self.store.write(fingerprint(data), 0, data)
+        self.store.finish(fingerprint(data), len(data))
+        rc, out = self.respond(hello("N0", 1, 0) + offer([data]) + msg(END))
+        self.assertEqual(rc, 0)
+        ms = messages(out)
+        self.assertEqual(ms[1], (CUSTODY, uvarint(1) + uvarint(0) + bytes([0])))
+        self.assertEqual(ms[2], (WANT, uvarint(0)))
+
+    def test_duplicate_offer_entry_wanted_once(self):
+        data = b"y" * 300
+        rc, out = self.respond(hello("N0", 1, 0) + offer([data, data]) + item(0, 0, data) + msg(END))
+        self.assertEqual(rc, 0)
+        w = [b for t, b in messages(out) if t == WANT][0]
+        self.assertEqual(w[0], 1)
+        # both offer indices get custody once the shared bytes verify
+        self.assertEqual(messages(out)[-1], (CUSTODY, uvarint(2) + uvarint(0) + bytes([0]) + uvarint(1) + bytes([0])))
+
+    def test_fingerprint_mismatch_reports_status_1(self):
+        data = b"a" * 100
+        bad = b"b" * 100
+        rc, out = self.respond(hello("N0", 1, 0) + offer([data]) + item(0, 0, bad) + msg(END))
+        self.assertEqual(rc, 0)
+        self.assertEqual(messages(out)[-1], (CUSTODY, uvarint(1) + uvarint(0) + bytes([1])))
+        self.assertFalse(self.store.complete(fingerprint(data)))
+
+    # band (a)
+    def test_hello_band_refused_error_3(self):
+        rc, out = self.respond(hello("N0", 2, 0) + offer([b"z"], band=2), accept={0, 1, 3})
+        self.assertEqual(rc, 5)
+        self.assertEqual(error_code(out), 3)
+        self.assertNotIn(HELLO, [t for t, _ in messages(out)])
+
+    def test_offer_item_band_refused_error_3(self):
+        rc, out = self.respond(hello("N0", 1, 0) + offer([b"z"], band=2), accept={1})
+        self.assertEqual(rc, 5)
+        self.assertEqual(error_code(out), 3)
+
+    def test_offer_item_band_other_than_session_error_3(self):
+        rc, out = self.respond(hello("N0", 1, 0) + offer([b"z"], band=3))
+        self.assertEqual(rc, 5)
+        self.assertEqual(error_code(out), 3)
+
+    def test_band_out_of_range_is_malformed(self):
+        rc, out = self.respond(hello("N0", 7, 0) + offer([b"z"]))
+        self.assertEqual(rc, 4)
+        self.assertEqual(error_code(out), 4)
+
+    def test_sealing_mismatch_error_2(self):
+        rc, out = self.respond(hello("N0", 1, 1) + offer([b"z"]))
+        self.assertEqual((rc, error_code(out)), (5, 2))
+
+    def test_no_common_version_error_1(self):
+        body = ocp.MAGIC + bytes([1, 9, 9]) + uvarint(0) + uvarint(2) + b"N0" + bytes([1, 0])
+        rc, out = self.respond(msg(HELLO, body) + offer([b"z"]))
+        self.assertEqual((rc, error_code(out)), (5, 1))
+
+    # bounds (b)
+    def test_item_index_outside_offer_error_4(self):
+        rc, out = self.respond(hello("N0", 1, 0) + offer([b"q" * 10]) + item(5, 0, b"q" * 10))
+        self.assertEqual((rc, error_code(out)), (4, 4))
+
+    def test_item_past_end_error_4(self):
+        rc, out = self.respond(hello("N0", 1, 0) + offer([b"q" * 10]) + item(0, 0, b"q" * 11))
+        self.assertEqual((rc, error_code(out)), (4, 4))
+        self.assertEqual(self.store.have(fingerprint(b"q" * 10)), 0)
+
+    def test_item_wrong_offset_error_4(self):
+        rc, out = self.respond(hello("N0", 1, 0) + offer([b"q" * 10]) + item(0, 4, b"q" * 6))
+        self.assertEqual((rc, error_code(out)), (4, 4))
+
+    def test_item_after_complete_error_4(self):
+        d = b"q" * 10
+        rc, out = self.respond(hello("N0", 1, 0) + offer([d]) + item(0, 0, d) + item(0, 10, b"q"))
+        self.assertEqual((rc, error_code(out)), (4, 4))
+
+    def test_empty_item_error_4(self):
+        rc, out = self.respond(hello("N0", 1, 0) + offer([b"q" * 10]) + item(0, 0, b""))
+        self.assertEqual((rc, error_code(out)), (4, 4))
+
+    # malformed framing
+    def test_truncated_hello_error_4(self):
+        rc, out = self.respond(msg(HELLO, b"OC"))
+        self.assertEqual((rc, error_code(out)), (4, 4))
+
+    def test_bad_magic_error_4(self):
+        rc, out = self.respond(msg(HELLO, b"XYZ" + bytes([1, 0, 1]) + uvarint(0) + uvarint(0) + bytes([1, 0])))
+        self.assertEqual((rc, error_code(out)), (4, 4))
+
+    def test_unknown_type_error_4(self):
+        rc, out = self.respond(hello("N0", 1, 0) + offer([b"q"]) + msg(0x09, b""))
+        self.assertEqual((rc, error_code(out)), (4, 4))
+
+    def test_offer_trailing_bytes_error_4(self):
+        rc, out = self.respond(hello("N0", 1, 0) + msg(OFFER, uvarint(0) + b"\x00"))
+        self.assertEqual((rc, error_code(out)), (4, 4))
+
+    def test_length_varint_too_long_error_4(self):
+        rc, out = self.respond(bytes([HELLO]) + b"\xff" * 12)
+        self.assertEqual((rc, error_code(out)), (4, 4))
+
+    def test_link_closed_mid_item_keeps_partial(self):
+        d = os.urandom(3000)
+        rc, out = self.respond(hello("N0", 1, 0) + offer([d]) + item(0, 0, d[:1000]))
+        self.assertEqual(rc, 2)
+        self.assertIsNone(error_code(out))
+        self.assertEqual(self.store.have(fingerprint(d)), 1000)
+
+
+class Caller(Base):
+    def reply(self, *parts):
+        return hello("N1", 1, 0) + b"".join(parts)
+
+    def test_happy_path(self):
+        d = os.urandom(9000)
+        rc, out, recs = self.call([d], self.reply(want([(0, [(0, 0)])]),
+                                                  msg(CUSTODY, uvarint(1) + uvarint(0) + bytes([0]))))
+        self.assertEqual(rc, 0)
+        self.assertEqual(recs, [(0, 0)])
+        ms = messages(out)
+        self.assertEqual([t for t, _ in ms], [HELLO, OFFER, ITEM, ITEM, END, BYE])
+
+    def test_want_from_offset(self):
+        d = bytes(range(256)) * 4
+        rc, out, _ = self.call([d], self.reply(want([(0, [(1000, 0)])])))
+        its = [b for t, b in messages(out) if t == ITEM]
+        self.assertEqual(its, [uvarint(0) + uvarint(1000) + d[1000:]])
+
+    def test_want_index_outside_offer_error_4(self):
+        rc, out, _ = self.call([b"d" * 10], self.reply(want([(1, [(0, 0)])])))
+        self.assertEqual((rc, error_code(out)), (2, 4))
+        self.assertNotIn(ITEM, [t for t, _ in messages(out)])
+
+    def test_want_start_past_end_error_4(self):
+        rc, out, _ = self.call([b"d" * 10], self.reply(want([(0, [(11, 0)])])))
+        self.assertEqual((rc, error_code(out)), (2, 4))
+
+    def test_want_length_past_end_error_4(self):
+        rc, out, _ = self.call([b"d" * 10], self.reply(want([(0, [(5, 6)])])))
+        self.assertEqual((rc, error_code(out)), (2, 4))
+
+    def test_custody_index_outside_offer_error_4(self):
+        rc, out, recs = self.call([b"d"], self.reply(msg(CUSTODY, uvarint(1) + uvarint(3) + bytes([0]))))
+        self.assertEqual((rc, error_code(out)), (2, 4))
+        self.assertEqual(recs, [])
+
+    def test_custody_unknown_status_error_4(self):
+        rc, out, _ = self.call([b"d"], self.reply(want([(0, [(0, 0)])]),
+                                                  msg(CUSTODY, uvarint(1) + uvarint(0) + bytes([9]))))
+        self.assertEqual((rc, error_code(out)), (2, 4))
+
+    def test_peer_band_error_is_rc_5(self):
+        rc, out, _ = self.call([b"d"], ocp.error_msg(3, "band 1 refused"))
+        self.assertEqual(rc, 5)
+        self.assertIsNone(error_code(out))
+
+    def test_peer_sealing_mismatch_sends_error_2(self):
+        rc, out, _ = self.call([b"d"], hello("N1", 1, 1))
+        self.assertEqual((rc, error_code(out)), (5, 2))
+
+    def test_no_session(self):
+        rc, _, _ = self.call([b"d"], b"")
+        self.assertEqual(rc, 3)
+
+
+class EndToEnd(Base):
+    """Caller and responder joined by two pipes, as Mercury would join them."""
+
+    def run_pair(self, items, accept=ALL_BANDS, band=1):
+        a_r, a_w = os.pipe()  # caller -> responder
+        b_r, b_w = os.pipe()  # responder -> caller
+        res = {}
+
+        def responder():
+            with open(a_r, "rb", buffering=0) as inp, open(b_w, "wb", buffering=0) as out:
+                res["recv"] = ocp.responder_session(inp, out, self.store, "N1", 1, 0, accept, self.clog)
+
+        t = threading.Thread(target=responder)
+        t.start()
+        recs = []
+        its = [{"data": d, "fp": fingerprint(d)} for d in items]
+        with open(b_r, "rb", buffering=0) as inp, open(a_w, "wb", buffering=0) as out:
+            res["send"] = ocp.caller_session(inp, out, its, "N0", band, 0, lambda i, st: recs.append((i, st)))
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        return res, recs
+
+    def test_three_items(self):
+        items = [os.urandom(n) for n in (1, 8192, 30001)]
+        res, recs = self.run_pair(items)
+        self.assertEqual(res, {"send": 0, "recv": 0})
+        self.assertEqual(sorted(recs), [(0, 0), (1, 0), (2, 0)])
+        for d in items:
+            self.assertTrue(self.store.complete(fingerprint(d)))
+
+    def test_resume_after_partial(self):
+        d = os.urandom(20000)
+        self.store.write(fingerprint(d), 0, d[:7000])
+        res, recs = self.run_pair([d])
+        self.assertEqual(res, {"send": 0, "recv": 0})
+        self.assertEqual(recs, [(0, 0)])
+
+    def test_identical_items_all_get_custody(self):
+        d = os.urandom(5000)
+        res, recs = self.run_pair([d, d, os.urandom(10)])
+        self.assertEqual(res, {"send": 0, "recv": 0})
+        self.assertEqual(sorted(recs), [(0, 0), (1, 0), (2, 0)])
+
+    def test_band_refused(self):
+        res, recs = self.run_pair([b"m" * 50], accept={1}, band=2)
+        self.assertEqual(res, {"send": 5, "recv": 5})
+        self.assertEqual(recs, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
