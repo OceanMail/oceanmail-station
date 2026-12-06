@@ -24,6 +24,11 @@ ExecStart=/usr/sbin/uucico -r1 -D -q
 ExecStartPost=/usr/sbin/uuxqt
 SuccessExitStatus=0 1
 TimeoutStartSec=2h
+# uuxqt runs rmail, which hands mail to Postfix through postdrop. With
+# NoNewPrivileges= postdrop's setgid bit is ignored, so grant its group here
+# (as oceanmail-station.service does for postqueue). Without it postdrop
+# retries "Permission denied" forever and the message never lands.
+SupplementaryGroups=postdrop
 NoNewPrivileges=yes
 ProtectHome=yes
 PrivateTmp=yes
