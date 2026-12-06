@@ -17,7 +17,11 @@ Group=uucp
 # queued, one at a time; the HFP port lock keeps calls from overlapping, and
 # a pass that finds the port busy simply leaves the work for the next pass.
 # Taylor UUCP's own retry wait after a failed call still applies (no -f).
-ExecStart=/usr/sbin/uucico -r1 -D
+ExecStart=/usr/sbin/uucico -r1 -D -q
+# -q above: uucico would start uuxqt detached, and systemd would kill it when
+# this unit ends. Run it here instead, in the foreground, to execute work the
+# peer handed back during the call (its replies).
+ExecStartPost=/usr/sbin/uuxqt
 SuccessExitStatus=0 1
 TimeoutStartSec=2h
 NoNewPrivileges=yes

@@ -11,6 +11,7 @@
 # Exit codes follow sysexits.h so uuxqt reports failures back to the sender.
 set -eu
 EX_USAGE=64
+log() { logger -t oceanmail-rmail -p mail.warning -- "$*" 2>/dev/null || true; printf 'rmail: %s\n' "$*" >&2; }
 EX_DATAERR=65
 
 addr_ok() { # conservative envelope-address shape, no option or shell syntax
@@ -20,13 +21,13 @@ addr_ok() { # conservative envelope-address shape, no option or shell syntax
     printf '%s' "$1" | grep -Eq '^[A-Za-z0-9._%+=!#&*/?^`{|}~-]+(@[A-Za-z0-9.-]+)?$'
 }
 
-[ $# -gt 0 ] || { echo "rmail: no recipients" >&2; exit "$EX_USAGE"; }
+[ $# -gt 0 ] || { log "no recipients"; exit "$EX_USAGE"; }
 for r in "$@"; do
-    addr_ok "$r" || { printf 'rmail: refused recipient %s\n' "$r" >&2; exit "$EX_USAGE"; }
+    addr_ok "$r" || { log "refused recipient: $r"; exit "$EX_USAGE"; }
 done
 
 SENDER=""
-IFS= read -r FIRST || { echo "rmail: empty message" >&2; exit "$EX_DATAERR"; }
+IFS= read -r FIRST || { log "empty message"; exit "$EX_DATAERR"; }
 case "$FIRST" in
     "From "*)
         set -f

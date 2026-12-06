@@ -62,7 +62,7 @@ fail() {
     collect
     for c in "$A" "$B"; do
         printf -- '--- %s: uustat -a, spool, UUCP log, mailboxes\n' "$c" >&2
-        docker exec "$c" sh -c 'uustat -a; find /var/spool/uucp -type f | head -40; tail -n 40 /var/log/uucp/Log /var/log/uucp/Debug 2>/dev/null; ls -l /var/mail' >&2 2>&1 || true
+        docker exec "$c" sh -c 'uustat -a; find /var/spool/uucp -type f | head -40; tail -n 40 /var/log/uucp/Log /var/log/uucp/Debug 2>/dev/null; ls -l /var/mail; tail -n 60 /var/mail/uucp /var/mail/root 2>/dev/null; journalctl -t oceanmail-rmail --no-pager 2>/dev/null | tail -n 20' >&2 2>&1 || true
     done
     for f in "$EV"/*/journal.txt; do printf -- '--- tail %s (queue observer lines dropped)\n' "$f" >&2; grep -v 'queue observer' "$f" | tail -n 60 >&2; done
     exit 1
