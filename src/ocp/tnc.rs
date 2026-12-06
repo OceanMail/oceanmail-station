@@ -208,7 +208,7 @@ async fn read_control(
     disc.send_replace(true);
 }
 
-async fn open_data(port: u16) -> io::Result<TcpStream> {
+async fn connect_data(port: u16) -> io::Result<TcpStream> {
     let data_port = port
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TNC port"))?;
@@ -218,6 +218,46 @@ async fn open_data(port: u16) -> io::Result<TcpStream> {
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TNC data connect"))?
+}
+
+/// How long a fresh data connection is watched for an immediate close.
+const REFUSAL_CHECK: Duration = Duration::from_millis(500);
+
+/// Connect to the TNC data port. Mercury accepts and at once closes a data
+/// connection it refuses (another client still holds the port), so a
+/// connection that reads EOF within `REFUSAL_CHECK` is closed and retried,
+/// up to `tries` times, one second apart (same rule as the S0 adapter fix in
+/// `mercury_tnc.py`, station PR #56).
+async fn open_data_tries(port: u16, tries: u32) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::ConnectionRefused, "TNC data port refused");
+    for _ in 0..tries.max(1) {
+        match connect_data(port).await {
+            Ok(s) => {
+                let mut b = [0u8; 1];
+                let refused = match timeout(REFUSAL_CHECK, s.peek(&mut b)).await {
+                    Err(_) => false,    // open, nothing to read yet
+                    Ok(Ok(0)) => true,  // EOF: refused
+                    Ok(Ok(_)) => false, // data waiting
+                    Ok(Err(_)) => true, // reset
+                };
+                if !refused {
+                    return Ok(s);
+                }
+                eprintln!(
+                    "[ocp tnc {}] data port refused the connection; retrying",
+                    ts()
+                );
+                drop(s);
+            }
+            Err(e) => last = e,
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    Err(last)
+}
+
+async fn open_data(port: u16) -> io::Result<TcpStream> {
+    open_data_tries(port, 60).await
 }
 
 #[derive(Debug, Clone)]
@@ -324,21 +364,11 @@ where
                 }
                 drop(old);
                 // Mercury may refuse a new data connection until it has
-                // dropped the old one.
-                let mut reopened = None;
-                for _ in 0..60 {
-                    match open_data(port).await {
-                        Ok(d) => {
-                            reopened = Some(d);
-                            break;
-                        }
-                        Err(_) => sleep(Duration::from_secs(1)).await,
-                    }
-                }
-                match reopened {
-                    Some(d) => data = d,
-                    None => {
-                        eprintln!("[ocp tnc {}] could not reopen the data port", ts());
+                // dropped the old one; open_data retries that.
+                match open_data(port).await {
+                    Ok(d) => data = d,
+                    Err(e) => {
+                        eprintln!("[ocp tnc {}] could not reopen the data port: {e}", ts());
                         break;
                     }
                 }
@@ -432,5 +462,51 @@ mod tests {
         s.ctl.drain_and_disconnect(Duration::from_secs(5)).await;
         assert!(s.ctl.disconnected());
         fake.await.unwrap();
+    }
+
+    /// A data port that accepts and at once closes the first two
+    /// connections (Mercury refusing while an old client holds it) and keeps
+    /// the third: open_data retries past the refusals.
+    #[tokio::test]
+    async fn open_data_retries_a_refused_connection() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port() - 1;
+        let fake = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (s, _) = l.accept().await.unwrap();
+                drop(s);
+            }
+            let (s, _) = l.accept().await.unwrap();
+            sleep(Duration::from_secs(3)).await;
+            drop(s);
+        });
+        let s = open_data_tries(port, 5)
+            .await
+            .expect("third connection kept");
+        let mut b = [0u8; 1];
+        assert!(
+            timeout(Duration::from_millis(200), s.peek(&mut b))
+                .await
+                .is_err(),
+            "kept connection is open"
+        );
+        drop(s);
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_data_gives_up_after_tries() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port() - 1;
+        let fake = tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok(Ok((s, _))) = timeout(Duration::from_secs(6), l.accept()).await {
+                drop(s);
+                n += 1;
+            }
+            n
+        });
+        assert!(open_data_tries(port, 2).await.is_err());
+        assert_eq!(fake.await.unwrap(), 2);
     }
 }
