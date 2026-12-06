@@ -174,6 +174,17 @@ for c in "$A" "$B"; do
 done
 printf 'PASS: packaged uucpd services connected to the lab modem\n'
 
+# The lab modem takes ~10 s to tear a link down after a session. A call placed
+# before both uucpd have finished cleanup fails ("Line disconnected") and
+# UUCP then waits out its retry time, so wait for the link to go idle first.
+link_idle() {
+    local c
+    for c in "$A" "$B"; do
+        wait_for 60 "uucpd in $c finished the previous link" docker exec "$c" sh -c \
+            '[ "$(journalctl -u oceanmail-uucpd --no-pager -o cat | grep -c "TNC: CONNECTED")" -le "$(journalctl -u oceanmail-uucpd --no-pager -o cat | grep -c "Connection cleanup complete")" ]'
+    done
+}
+
 send_and_deliver() { # from-container to-container from to msgid subject mailbox-user
     local fc="$1" tc="$2" from="$3" to="$4" mid="$5" subj="$6" mbox="$7" tag="$8"
     section "$tag: $from -> $to"
@@ -203,6 +214,7 @@ EOF
         fail "mail delivered before any UUCP call ($tag)"
     fi
     # One pass of the packaged poll service: uucico calls the peer with work.
+    link_idle
     local t0=$SECONDS
     timeout "$SESSION_TIMEOUT" docker exec "$fc" systemctl start oceanmail-uucp-poll.service \
         || fail "uucp poll service failed or timed out ($tag)"
@@ -228,6 +240,7 @@ send_and_deliver "$B" "$A" bob@stationb.test alice@stationa.test "$REPLY_ID" "Re
 section "Refusals"
 # A peer may run only rmail.
 if inb uux -r - 'testa!uname' </dev/null 2>"$EV/uux-refused.txt"; then
+    link_idle
     timeout "$SESSION_TIMEOUT" docker exec "$B" systemctl start oceanmail-uucp-poll.service || true
     sleep 5
     ina sh -c 'grep -Ei "permit|denied|not allowed" /var/log/uucp/Log' | tee "$EV/uuxqt-refused.txt" \
