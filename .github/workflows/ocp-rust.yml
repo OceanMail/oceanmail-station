@@ -17,6 +17,7 @@ on:
       - "tests/ocp_python_interop.rs"
       - "lab/s0-sim/ocp.py"
       - "lab/s0-sim/arm_c4.py"
+      - "lab/s0-sim/run_matrix.py"
       - "lab/s0-sim/mercury_tnc.py"
       - "Cargo.toml"
       - "Cargo.lock"
