@@ -42,6 +42,16 @@ grep -q -- '-r \[ardop,vara\]' "$EV/uucpd-help.log" || fail "uucpd does not run"
 sha256sum -c --status <(cd /usr/share/doc/oceanmail-hermes-uucpd && cat patch.sha256) 2>/dev/null \
     || (cd /usr/share/doc/oceanmail-hermes-uucpd && sha256sum -c patch.sha256) || fail "patch digest"
 
+section "Device pairing console tool"
+test -x /usr/bin/oceanmail-device-pairing || fail "oceanmail-device-pairing missing"
+PAIR_DIR=$(mktemp -d)
+/usr/bin/oceanmail-device-pairing start --permission station_status_read \
+    --state-db "$PAIR_DIR/station.db" >"$EV/pairing-start.json" \
+    || fail "oceanmail-device-pairing start failed"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["code"] and d["permissions"] == ["station_status_read"], d' "$EV/pairing-start.json" \
+    || fail "pairing code output incomplete"
+rm -rf "$PAIR_DIR"
+
 section "Station service against a running Postfix"
 postfix start >/dev/null 2>&1 || postfix reload
 install -d -o oceanmail -g oceanmail -m 0750 /var/lib/oceanmail-station

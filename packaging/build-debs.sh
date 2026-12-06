@@ -65,7 +65,7 @@ section "oceanmail-station $STATION_VERSION-$DEB_REVISION ($ARCH, git $GIT_REV)"
 cargo build --release --locked --manifest-path "$REPO_ROOT/Cargo.toml"
 R="$WORK/oceanmail-station"
 install_common "$R" oceanmail-station
-for bin in oceanmail-station oceanmail-uucp-evidence oceanmail-remote-receipt-evidence oceanmail-returned-receipt-evidence; do
+for bin in oceanmail-station oceanmail-uucp-evidence oceanmail-remote-receipt-evidence oceanmail-returned-receipt-evidence oceanmail-device-pairing; do
     install -D -m 0755 "$REPO_ROOT/target/release/$bin" "$R/usr/bin/$bin"
 done
 install -D -m 0644 "$PKG_DIR/units/oceanmail-station.service" "$R/usr/lib/systemd/system/oceanmail-station.service"
