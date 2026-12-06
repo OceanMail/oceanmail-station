@@ -31,6 +31,10 @@ fn db(root: &Path) -> PathBuf {
 }
 
 fn start() -> Station {
+    start_env(&[])
+}
+
+fn start_env(extra: &[(&str, String)]) -> Station {
     let root = std::env::temp_dir().join(format!("oceanmail-pairing-it-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let postqueue = root.join("postqueue");
@@ -51,6 +55,8 @@ fn start() -> Station {
         .env("OCEANMAIL_POSTQUEUE", &postqueue)
         .env_remove("OCEANMAIL_LAB_AUTH_FILE")
         .env_remove("OCEANMAIL_RIGCTLD_ADDR")
+        .env_remove("OCEANMAIL_IMAP_VERIFY_ADDR")
+        .envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -352,4 +358,154 @@ fn tokens_do_not_survive_restart() {
             .0,
         200
     );
+}
+
+/// Minimal IMAP server for one account: LOGIN with synchronizing literals.
+fn fake_imap(user: &'static str, pass: &'static str) -> u16 {
+    use std::io::{BufRead, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut write) = stream else { return };
+            let mut reader = BufReader::new(write.try_clone().unwrap());
+            let literal = |line: &str| -> usize {
+                line.trim_end()
+                    .trim_end_matches('}')
+                    .rsplit('{')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let _ = write.write_all(b"* OK ready\r\n");
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let _ = write.write_all(b"+ go\r\n");
+            let mut got_user = vec![0u8; literal(&line)];
+            reader.read_exact(&mut got_user).unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let _ = write.write_all(b"+ go\r\n");
+            let mut got_pass = vec![0u8; literal(&line)];
+            reader.read_exact(&mut got_pass).unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let ok = got_user == user.as_bytes() && got_pass == pass.as_bytes();
+            let _ = write.write_all(if ok {
+                b"a1 OK Logged in\r\n".as_slice()
+            } else {
+                b"a1 NO [AUTHENTICATIONFAILED] no\r\n".as_slice()
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn account_grant_needs_the_account_holders_own_mail_credential() {
+    let imap = fake_imap("alice", "s3cret pass");
+    let s = start_env(&[("OCEANMAIL_IMAP_VERIFY_ADDR", format!("127.0.0.1:{imap}"))]);
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A crew device with no Station permissions at all.
+    let code = console(&s, &["start"]);
+    let key = SigningKey::from_bytes(&[3; 32]);
+    let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Alice phone");
+    assert_eq!(status, 201);
+    let device_id = dev["device_id"].as_str().unwrap().to_string();
+    let token = login(&s, &device_id, &key, &station_id).unwrap();
+    let account_ctx = |token: &str| {
+        request(
+            &s,
+            "GET",
+            "/api/v1/accounts/alice/auth/context",
+            Some(token),
+            None,
+        )
+        .unwrap()
+        .0
+    };
+    assert_eq!(account_ctx(&token), 403, "no grant before the credential");
+
+    let add = |token: Option<&str>, password: &str| {
+        request(
+            &s,
+            "POST",
+            "/api/v1/devices/self/accounts",
+            token,
+            Some(json!({"account": "alice", "password": password})),
+        )
+        .unwrap()
+    };
+    assert_eq!(add(None, "s3cret pass").0, 401);
+    assert_eq!(add(Some(&token), "wrong").0, 403);
+    let (status, grant) = add(Some(&token), "s3cret pass");
+    assert_eq!(status, 201, "{grant}");
+    assert_eq!(
+        grant["permissions"],
+        json!(["context_read", "sent_evidence_read"])
+    );
+    // Effective on the next request, with the same token.
+    assert_eq!(account_ctx(&token), 200);
+    let (status, own) = request(
+        &s,
+        "GET",
+        "/api/v1/devices/self/accounts",
+        Some(&token),
+        None,
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(own["account_grants"][0]["account_id"], "alice");
+
+    // The device can drop its own grant.
+    let (status, _) = request(
+        &s,
+        "DELETE",
+        "/api/v1/devices/self/accounts/alice",
+        Some(&token),
+        None,
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(account_ctx(&token), 403);
+
+    // Repeated wrong passwords lock this device out for the window.
+    for _ in 0..oceanmail_station::account_grants::ACCOUNT_FAILURE_LIMIT - 1 {
+        assert_eq!(add(Some(&token), "wrong").0, 403);
+    }
+    assert_eq!(add(Some(&token), "s3cret pass").0, 429);
+
+    // Credential is never stored.
+    let raw = std::fs::read(db(&s.root)).unwrap();
+    assert!(!raw.windows(11).any(|w| w == b"s3cret pass"));
+}
+
+#[test]
+fn account_grants_are_unavailable_without_a_mail_store() {
+    let s = start();
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let code = console(&s, &["start"]);
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let (_, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "phone");
+    let device_id = dev["device_id"].as_str().unwrap().to_string();
+    let token = login(&s, &device_id, &key, &station_id).unwrap();
+    let (status, body) = request(
+        &s,
+        "POST",
+        "/api/v1/devices/self/accounts",
+        Some(&token),
+        Some(json!({"account": "alice", "password": "x"})),
+    )
+    .unwrap();
+    assert_eq!(status, 503);
+    assert_eq!(body["error"], "account_verification_not_configured");
 }

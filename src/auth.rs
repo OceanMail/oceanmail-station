@@ -50,6 +50,8 @@ pub enum AccountPermission {
     RetrievalPlanRead,
     RetrievalPlanWrite,
     AccountingRead,
+    /// ADR-013 §5: per-message evidence for messages this account submitted.
+    SentEvidenceRead,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -57,6 +59,15 @@ pub enum AccountPermission {
 pub struct AccountGrant {
     account_id: String,
     permissions: Vec<AccountPermission>,
+}
+
+impl AccountGrant {
+    pub fn new(account_id: String, permissions: Vec<AccountPermission>) -> Self {
+        Self {
+            account_id,
+            permissions,
+        }
+    }
 }
 
 /// Immutable, server-derived context. No client header/body can assert these fields.
@@ -74,12 +85,14 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
-    /// Context for an ADR-013 paired device. Permissions come from the
-    /// device record; no account grants until account binding exists.
+    /// Context for an ADR-013 paired device. Station permissions come from
+    /// the device record; account grants only from the account holder's own
+    /// credential (account_grants.rs), re-read on every request.
     pub fn for_device(
         station_id: String,
         device_id: String,
         permissions: Vec<StationPermission>,
+        account_grants: Vec<AccountGrant>,
         expires_at_unix: i64,
     ) -> Self {
         Self {
@@ -89,10 +102,16 @@ impl RequestContext {
             permissions,
             device_id,
             device_trusted: true,
-            account_grants: Vec::new(),
+            account_grants,
             expires_at_unix,
             authentication: "device_key_token",
         }
+    }
+
+    /// The paired device id when authenticated by a device-key token; None
+    /// for laboratory runtime credentials.
+    pub fn paired_device_id(&self) -> Option<&str> {
+        (self.authentication == "device_key_token").then_some(self.device_id.as_str())
     }
 
     /// Audit label for who did an administrative action.

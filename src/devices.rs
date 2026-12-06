@@ -295,6 +295,12 @@ pub fn revoke_device(
         params![device_id, now],
     )?;
     if changed > 0 {
+        // A revoked device keeps no account grants.
+        crate::account_grants::initialize_account_grant_schema(&connection)?;
+        connection.execute(
+            "DELETE FROM device_account_grants WHERE device_id = ?1",
+            params![device_id],
+        )?;
         log_event(
             &connection,
             Some(device_id),
@@ -640,10 +646,13 @@ impl DeviceRegistry {
         };
         let (device_id, expires) = found?;
         let device = self.active_device(&device_id)?;
+        // Fail closed: if grants cannot be read, the request fails.
+        let grants = crate::account_grants::load_account_grants(&self.db_path, &device_id).ok()?;
         Some(RequestContext::for_device(
             self.station_id.clone(),
             device.device_id,
             device.permissions,
+            grants,
             expires,
         ))
     }
