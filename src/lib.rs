@@ -22,6 +22,7 @@ use uuid::Uuid;
 pub mod auth;
 pub mod band2_fairness;
 pub mod classify;
+pub mod devices;
 pub mod lease;
 pub mod radio_observer;
 pub mod route_admission;

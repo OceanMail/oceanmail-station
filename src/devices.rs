@@ -1,0 +1,1003 @@
+//! ADR-013 crew-device pairing and device-key access tokens.
+//!
+//! - An admin (a `station_admin` credential, or the Station console through
+//!   the `oceanmail-device-pairing` tool) creates a one-time pairing code.
+//! - A device sends the code and its own Ed25519 public key. The Station
+//!   stores public material only: device id, public key, label, permissions.
+//! - The device gets short-lived access tokens by signing a fresh Station
+//!   challenge. Tokens live only in memory; a Station restart means devices
+//!   re-prove possession.
+//! - Every request re-reads the device row, so revocation or a permission
+//!   change takes effect on the next request, not at token expiry.
+//! - A newly paired device has no permissions unless the pairing code was
+//!   created with explicit ones. Role and device trust grant nothing.
+//!
+//! The listener is still loopback-only in this slice; the TLS LAN listener
+//! is a separate change (ADR-013 §1).
+
+use crate::auth::{private_response, AuthError, LabAuth, RequestContext, StationPermission};
+use axum::{
+    extract::{Path as ApiPath, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+    Json, Router,
+};
+use ed25519_dalek::{Signature, VerifyingKey};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use subtle::ConstantTimeEq;
+
+pub const ACCESS_TOKEN_SECONDS: i64 = 3600;
+pub const PAIRING_CODE_SECONDS: i64 = 300;
+pub const CHALLENGE_SECONDS: i64 = 60;
+/// Failed pairing attempts within the window before every pending code is
+/// invalidated (fail closed against guessing).
+pub const PAIR_FAILURE_LIMIT: u32 = 10;
+const PAIR_FAILURE_WINDOW: i64 = 600;
+const MAX_TOKENS_PER_DEVICE: usize = 8;
+const TOKEN_DOMAIN: &[u8] = b"oceanmail-station-device-token-v1\0";
+/// Crockford base32 without I, L, O, U.
+const CODE_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const CODE_LEN: usize = 10;
+
+pub fn initialize_device_schema(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS paired_devices (\n\
+             device_id TEXT PRIMARY KEY NOT NULL,\n\
+             public_key_hex TEXT NOT NULL UNIQUE,\n\
+             label TEXT NOT NULL,\n\
+             permissions_json TEXT NOT NULL,\n\
+             pairing_id TEXT NOT NULL,\n\
+             paired_at_unix INTEGER NOT NULL,\n\
+             revoked_at_unix INTEGER\n\
+         );\n\
+         CREATE TABLE IF NOT EXISTS device_pairing_codes (\n\
+             pairing_id TEXT PRIMARY KEY NOT NULL,\n\
+             code_sha256 TEXT NOT NULL,\n\
+             permissions_json TEXT NOT NULL,\n\
+             created_by TEXT NOT NULL,\n\
+             created_at_unix INTEGER NOT NULL,\n\
+             expires_at_unix INTEGER NOT NULL,\n\
+             used_at_unix INTEGER\n\
+         );\n\
+         CREATE TABLE IF NOT EXISTS device_events (\n\
+             event_id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+             device_id TEXT,\n\
+             pairing_id TEXT,\n\
+             at_unix INTEGER NOT NULL,\n\
+             event_type TEXT NOT NULL,\n\
+             actor TEXT NOT NULL,\n\
+             detail TEXT\n\
+         );",
+    )
+}
+
+fn open(db_path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open(db_path)?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    initialize_device_schema(&connection)?;
+    Ok(connection)
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).expect("operating system random source");
+    bytes
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if value.len() != N * 2 || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Uppercase, drop separators; reject anything outside the alphabet.
+pub fn normalize_code(value: &str) -> Option<String> {
+    let code: String = value
+        .chars()
+        .filter(|c| *c != '-' && *c != ' ')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    (code.len() == CODE_LEN && code.bytes().all(|c| CODE_ALPHABET.contains(&c))).then_some(code)
+}
+
+fn code_hash(normalized: &str) -> String {
+    hex(&Sha256::digest(normalized.as_bytes()))
+}
+
+fn new_code() -> String {
+    // 32-symbol alphabet: the low 5 bits of each random byte are uniform.
+    let raw: [u8; CODE_LEN] = random_bytes();
+    raw.iter()
+        .map(|b| CODE_ALPHABET[(b & 0x1f) as usize] as char)
+        .collect()
+}
+
+fn display_code(code: &str) -> String {
+    format!("{}-{}", &code[..5], &code[5..])
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.trim().is_empty() && label.len() <= 64 && !label.chars().any(char::is_control)
+}
+
+fn log_event(
+    connection: &Connection,
+    device_id: Option<&str>,
+    pairing_id: Option<&str>,
+    at: i64,
+    event_type: &str,
+    actor: &str,
+    detail: Option<&str>,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO device_events(device_id, pairing_id, at_unix, event_type, actor, detail)\n\
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![device_id, pairing_id, at, event_type, actor, detail],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct PairingCode {
+    pub pairing_id: String,
+    /// Shown once to the admin; only its SHA-256 is stored.
+    pub code: String,
+    pub expires_at_unix: i64,
+    pub permissions: Vec<StationPermission>,
+}
+
+/// Create a one-time code. Used by the admin API and the console tool.
+pub fn create_pairing_code(
+    db_path: &Path,
+    permissions: &[StationPermission],
+    created_by: &str,
+    now: i64,
+) -> rusqlite::Result<PairingCode> {
+    let connection = open(db_path)?;
+    let code = new_code();
+    let pairing_id = uuid::Uuid::new_v4().to_string();
+    let expires = now + PAIRING_CODE_SECONDS;
+    let permissions = dedup(permissions);
+    connection.execute(
+        "INSERT INTO device_pairing_codes(pairing_id, code_sha256, permissions_json, created_by,\n\
+         created_at_unix, expires_at_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            pairing_id,
+            code_hash(&code),
+            serde_json::to_string(&permissions).expect("permissions serialize"),
+            created_by,
+            now,
+            expires
+        ],
+    )?;
+    log_event(
+        &connection,
+        None,
+        Some(&pairing_id),
+        now,
+        "pairing_code_created",
+        created_by,
+        None,
+    )?;
+    Ok(PairingCode {
+        pairing_id,
+        code: display_code(&code),
+        expires_at_unix: expires,
+        permissions,
+    })
+}
+
+fn dedup(permissions: &[StationPermission]) -> Vec<StationPermission> {
+    let mut out: Vec<StationPermission> = Vec::new();
+    for p in permissions {
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DeviceRecord {
+    pub device_id: String,
+    pub public_key_hex: String,
+    pub label: String,
+    pub permissions: Vec<StationPermission>,
+    pub paired_at_unix: i64,
+    pub revoked_at_unix: Option<i64>,
+}
+
+fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<(DeviceRecord, String)> {
+    let permissions_json: String = row.get(3)?;
+    Ok((
+        DeviceRecord {
+            device_id: row.get(0)?,
+            public_key_hex: row.get(1)?,
+            label: row.get(2)?,
+            permissions: Vec::new(),
+            paired_at_unix: row.get(4)?,
+            revoked_at_unix: row.get(5)?,
+        },
+        permissions_json,
+    ))
+}
+
+fn finish_device((mut device, json): (DeviceRecord, String)) -> Option<DeviceRecord> {
+    // Unparseable stored permissions fail closed (device unusable), never open.
+    device.permissions = serde_json::from_str(&json).ok()?;
+    Some(device)
+}
+
+const DEVICE_COLUMNS: &str =
+    "device_id, public_key_hex, label, permissions_json, paired_at_unix, revoked_at_unix";
+
+pub fn load_device(db_path: &Path, device_id: &str) -> rusqlite::Result<Option<DeviceRecord>> {
+    let connection = open(db_path)?;
+    let row = connection
+        .query_row(
+            &format!("SELECT {DEVICE_COLUMNS} FROM paired_devices WHERE device_id = ?1"),
+            params![device_id],
+            row_to_device,
+        )
+        .optional()?;
+    Ok(row.and_then(finish_device))
+}
+
+pub fn list_devices(db_path: &Path) -> rusqlite::Result<Vec<DeviceRecord>> {
+    let connection = open(db_path)?;
+    let mut statement = connection.prepare(&format!(
+        "SELECT {DEVICE_COLUMNS} FROM paired_devices ORDER BY paired_at_unix, device_id"
+    ))?;
+    let rows = statement
+        .query_map([], row_to_device)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().filter_map(finish_device).collect())
+}
+
+pub fn revoke_device(
+    db_path: &Path,
+    device_id: &str,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let connection = open(db_path)?;
+    let changed = connection.execute(
+        "UPDATE paired_devices SET revoked_at_unix = ?2\n\
+         WHERE device_id = ?1 AND revoked_at_unix IS NULL",
+        params![device_id, now],
+    )?;
+    if changed > 0 {
+        log_event(
+            &connection,
+            Some(device_id),
+            None,
+            now,
+            "device_revoked",
+            actor,
+            None,
+        )?;
+    }
+    Ok(changed > 0)
+}
+
+pub fn set_device_permissions(
+    db_path: &Path,
+    device_id: &str,
+    permissions: &[StationPermission],
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let connection = open(db_path)?;
+    let permissions = dedup(permissions);
+    let json = serde_json::to_string(&permissions).expect("permissions serialize");
+    let changed = connection.execute(
+        "UPDATE paired_devices SET permissions_json = ?2\n\
+         WHERE device_id = ?1 AND revoked_at_unix IS NULL",
+        params![device_id, json],
+    )?;
+    if changed > 0 {
+        log_event(
+            &connection,
+            Some(device_id),
+            None,
+            now,
+            "device_permissions_set",
+            actor,
+            Some(&json),
+        )?;
+    }
+    Ok(changed > 0)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PairError {
+    Rejected,
+    Invalid,
+    Storage,
+}
+
+#[derive(Default)]
+struct Ephemeral {
+    /// device_id -> (challenge, expires)
+    challenges: HashMap<String, ([u8; 32], i64)>,
+    /// token -> (device_id, expires)
+    tokens: Vec<([u8; 32], String, i64)>,
+    pair_failures: Vec<i64>,
+}
+
+#[derive(Clone)]
+pub struct DeviceRegistry {
+    db_path: PathBuf,
+    station_id: String,
+    ephemeral: Arc<Mutex<Ephemeral>>,
+}
+
+/// The signed message: domain || station_id || 0 || device_id || 0 || challenge.
+pub fn token_message(station_id: &str, device_id: &str, challenge: &[u8; 32]) -> Vec<u8> {
+    let mut message = TOKEN_DOMAIN.to_vec();
+    message.extend_from_slice(station_id.as_bytes());
+    message.push(0);
+    message.extend_from_slice(device_id.as_bytes());
+    message.push(0);
+    message.extend_from_slice(challenge);
+    message
+}
+
+impl DeviceRegistry {
+    pub fn new(db_path: PathBuf, station_id: String) -> rusqlite::Result<Self> {
+        open(&db_path)?;
+        Ok(Self {
+            db_path,
+            station_id,
+            ephemeral: Arc::new(Mutex::new(Ephemeral::default())),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ephemeral> {
+        // A poisoned lock only means another request panicked; the data is
+        // still a consistent set of independent entries.
+        self.ephemeral.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note_pair_failure(&self, connection: &Connection, now: i64) -> rusqlite::Result<()> {
+        let tripped = {
+            let mut eph = self.lock();
+            eph.pair_failures.retain(|t| now - *t < PAIR_FAILURE_WINDOW);
+            eph.pair_failures.push(now);
+            if eph.pair_failures.len() as u32 >= PAIR_FAILURE_LIMIT {
+                eph.pair_failures.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if tripped {
+            connection.execute(
+                "UPDATE device_pairing_codes SET expires_at_unix = ?1\n\
+                 WHERE used_at_unix IS NULL AND expires_at_unix > ?1",
+                params![now],
+            )?;
+            log_event(
+                connection,
+                None,
+                None,
+                now,
+                "pending_codes_invalidated_after_failures",
+                "station",
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Redeem a pairing code for a device public key.
+    pub fn pair(
+        &self,
+        code: &str,
+        public_key_hex: &str,
+        label: &str,
+        now: i64,
+    ) -> Result<DeviceRecord, PairError> {
+        let key_bytes: [u8; 32] =
+            unhex(&public_key_hex.to_ascii_lowercase()).ok_or(PairError::Invalid)?;
+        let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| PairError::Invalid)?;
+        if key.is_weak() || !valid_label(label) {
+            return Err(PairError::Invalid);
+        }
+        let mut connection = open(&self.db_path).map_err(|_| PairError::Storage)?;
+        let Some(normalized) = normalize_code(code) else {
+            self.note_pair_failure(&connection, now)
+                .map_err(|_| PairError::Storage)?;
+            return Err(PairError::Rejected);
+        };
+        let hash = code_hash(&normalized);
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| PairError::Storage)?;
+        let found: Option<(String, String)> = tx
+            .query_row(
+                "SELECT pairing_id, permissions_json FROM device_pairing_codes\n\
+                 WHERE code_sha256 = ?1 AND used_at_unix IS NULL AND expires_at_unix > ?2",
+                params![hash, now],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| PairError::Storage)?;
+        let Some((pairing_id, permissions_json)) = found else {
+            drop(tx);
+            self.note_pair_failure(&connection, now)
+                .map_err(|_| PairError::Storage)?;
+            return Err(PairError::Rejected);
+        };
+        let key_hex = hex(&key_bytes);
+        let duplicate: bool = tx
+            .query_row(
+                "SELECT 1 FROM paired_devices WHERE public_key_hex = ?1",
+                params![key_hex],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|_| PairError::Storage)?
+            .is_some();
+        if duplicate {
+            return Err(PairError::Invalid);
+        }
+        let permissions: Vec<StationPermission> =
+            serde_json::from_str(&permissions_json).map_err(|_| PairError::Storage)?;
+        let device_id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "UPDATE device_pairing_codes SET used_at_unix = ?2 WHERE pairing_id = ?1",
+            params![pairing_id, now],
+        )
+        .map_err(|_| PairError::Storage)?;
+        tx.execute(
+            "INSERT INTO paired_devices(device_id, public_key_hex, label, permissions_json,\n\
+             pairing_id, paired_at_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                device_id,
+                key_hex,
+                label.trim(),
+                permissions_json,
+                pairing_id,
+                now
+            ],
+        )
+        .map_err(|_| PairError::Storage)?;
+        log_event(
+            &tx,
+            Some(&device_id),
+            Some(&pairing_id),
+            now,
+            "device_paired",
+            "pairing_code",
+            None,
+        )
+        .map_err(|_| PairError::Storage)?;
+        tx.commit().map_err(|_| PairError::Storage)?;
+        Ok(DeviceRecord {
+            device_id,
+            public_key_hex: key_hex,
+            label: label.trim().to_string(),
+            permissions,
+            paired_at_unix: now,
+            revoked_at_unix: None,
+        })
+    }
+
+    fn active_device(&self, device_id: &str) -> Option<DeviceRecord> {
+        load_device(&self.db_path, device_id)
+            .ok()
+            .flatten()
+            .filter(|d| d.revoked_at_unix.is_none())
+    }
+
+    /// One outstanding challenge per device; a new one replaces the old.
+    pub fn challenge(&self, device_id: &str, now: i64) -> Option<([u8; 32], i64)> {
+        self.active_device(device_id)?;
+        let challenge: [u8; 32] = random_bytes();
+        let expires = now + CHALLENGE_SECONDS;
+        let mut eph = self.lock();
+        eph.challenges.retain(|_, (_, exp)| *exp > now);
+        eph.challenges
+            .insert(device_id.to_string(), (challenge, expires));
+        Some((challenge, expires))
+    }
+
+    /// Verify the signed challenge and issue an access token.
+    pub fn issue_token(
+        &self,
+        device_id: &str,
+        challenge: &[u8; 32],
+        signature: &[u8; 64],
+        now: i64,
+    ) -> Option<([u8; 32], i64)> {
+        // Consume the challenge first: one verification attempt per challenge.
+        let stored = self.lock().challenges.remove(device_id)?;
+        if stored.1 <= now || !bool::from(stored.0.ct_eq(challenge)) {
+            return None;
+        }
+        let device = self.active_device(device_id)?;
+        let key_bytes: [u8; 32] = unhex(&device.public_key_hex)?;
+        let key = VerifyingKey::from_bytes(&key_bytes).ok()?;
+        let signature = Signature::from_bytes(signature);
+        key.verify_strict(
+            &token_message(&self.station_id, device_id, challenge),
+            &signature,
+        )
+        .ok()?;
+        let token: [u8; 32] = random_bytes();
+        let expires = now + ACCESS_TOKEN_SECONDS;
+        let mut eph = self.lock();
+        eph.tokens.retain(|(_, _, exp)| *exp > now);
+        let mine = eph.tokens.iter().filter(|(_, d, _)| d == device_id).count();
+        if mine >= MAX_TOKENS_PER_DEVICE {
+            if let Some(oldest) = eph.tokens.iter().position(|(_, d, _)| d == device_id) {
+                eph.tokens.remove(oldest);
+            }
+        }
+        eph.tokens.push((token, device_id.to_string(), expires));
+        Some((token, expires))
+    }
+
+    pub fn drop_tokens(&self, device_id: &str) {
+        let mut eph = self.lock();
+        eph.tokens.retain(|(_, d, _)| d != device_id);
+        eph.challenges.remove(device_id);
+    }
+
+    /// Token -> context, re-reading the device row on every call.
+    pub fn authenticate(&self, token: &[u8; 32], now: i64) -> Option<RequestContext> {
+        let found = {
+            let eph = self.lock();
+            let mut found = None;
+            // Scan all entries with constant-time comparison.
+            for (t, device_id, expires) in eph.tokens.iter() {
+                if bool::from(t.ct_eq(token)) && now < *expires {
+                    found = Some((device_id.clone(), *expires));
+                }
+            }
+            found
+        };
+        let (device_id, expires) = found?;
+        let device = self.active_device(&device_id)?;
+        Some(RequestContext::for_device(
+            self.station_id.clone(),
+            device.device_id,
+            device.permissions,
+            expires,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------- HTTP
+
+#[derive(Clone)]
+pub struct DeviceApiState {
+    pub auth: LabAuth,
+    pub registry: DeviceRegistry,
+    pub db_path: PathBuf,
+}
+
+pub fn build_device_router(state: DeviceApiState) -> Router {
+    Router::new()
+        .route("/api/v1/devices", get(list))
+        .route("/api/v1/devices/pairings", post(create_pairing))
+        .route("/api/v1/devices/pair", post(pair))
+        .route("/api/v1/devices/{device_id}/challenge", post(challenge))
+        .route("/api/v1/devices/{device_id}/token", post(token))
+        .route("/api/v1/devices/{device_id}/permissions", put(permissions))
+        .route("/api/v1/devices/{device_id}/revoke", post(revoke))
+        .with_state(state)
+}
+
+fn error(status: StatusCode, code: &'static str) -> Response {
+    private_response(json!({ "error": code }), status)
+}
+
+fn unavailable() -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
+}
+
+fn admin(state: &DeviceApiState, headers: &HeaderMap) -> Result<String, AuthError> {
+    let context = state.auth.authenticate(headers, crate::now_unix())?;
+    context.require_station(StationPermission::StationAdmin)?;
+    Ok(context.actor())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatePairing {
+    #[serde(default)]
+    permissions: Vec<StationPermission>,
+}
+
+async fn create_pairing(
+    State(state): State<DeviceApiState>,
+    headers: HeaderMap,
+    Json(body): Json<CreatePairing>,
+) -> Response {
+    let actor = match admin(&state, &headers) {
+        Ok(actor) => actor,
+        Err(err) => return err.into_response(),
+    };
+    match create_pairing_code(&state.db_path, &body.permissions, &actor, crate::now_unix()) {
+        Ok(code) => private_response(code, StatusCode::CREATED),
+        Err(_) => unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairBody {
+    code: String,
+    public_key: String,
+    label: String,
+}
+
+async fn pair(State(state): State<DeviceApiState>, Json(body): Json<PairBody>) -> Response {
+    match state
+        .registry
+        .pair(&body.code, &body.public_key, &body.label, crate::now_unix())
+    {
+        Ok(device) => private_response(
+            json!({
+                "device_id": device.device_id,
+                "station_id": state.registry.station_id,
+                "permissions": device.permissions,
+            }),
+            StatusCode::CREATED,
+        ),
+        // Wrong, used and expired codes are indistinguishable.
+        Err(PairError::Rejected) => error(StatusCode::FORBIDDEN, "pairing_rejected"),
+        Err(PairError::Invalid) => error(StatusCode::BAD_REQUEST, "invalid_request"),
+        Err(PairError::Storage) => unavailable(),
+    }
+}
+
+async fn challenge(
+    State(state): State<DeviceApiState>,
+    ApiPath(device_id): ApiPath<String>,
+) -> Response {
+    match state.registry.challenge(&device_id, crate::now_unix()) {
+        Some((challenge, expires)) => private_response(
+            json!({ "challenge": hex(&challenge), "expires_at_unix": expires }),
+            StatusCode::OK,
+        ),
+        None => AuthError::Unauthorized.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenBody {
+    challenge: String,
+    signature: String,
+}
+
+async fn token(
+    State(state): State<DeviceApiState>,
+    ApiPath(device_id): ApiPath<String>,
+    Json(body): Json<TokenBody>,
+) -> Response {
+    let (Some(challenge), Some(signature)) = (
+        unhex::<32>(&body.challenge.to_ascii_lowercase()),
+        unhex::<64>(&body.signature.to_ascii_lowercase()),
+    ) else {
+        return AuthError::Unauthorized.into_response();
+    };
+    match state
+        .registry
+        .issue_token(&device_id, &challenge, &signature, crate::now_unix())
+    {
+        Some((token, expires)) => private_response(
+            json!({ "access_token": hex(&token), "token_type": "Bearer", "expires_at_unix": expires }),
+            StatusCode::OK,
+        ),
+        None => AuthError::Unauthorized.into_response(),
+    }
+}
+
+async fn list(State(state): State<DeviceApiState>, headers: HeaderMap) -> Response {
+    if let Err(err) = admin(&state, &headers) {
+        return err.into_response();
+    }
+    match list_devices(&state.db_path) {
+        Ok(devices) => private_response(json!({ "devices": devices }), StatusCode::OK),
+        Err(_) => unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionsBody {
+    permissions: Vec<StationPermission>,
+}
+
+async fn permissions(
+    State(state): State<DeviceApiState>,
+    ApiPath(device_id): ApiPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<PermissionsBody>,
+) -> Response {
+    let actor = match admin(&state, &headers) {
+        Ok(actor) => actor,
+        Err(err) => return err.into_response(),
+    };
+    match set_device_permissions(
+        &state.db_path,
+        &device_id,
+        &body.permissions,
+        &actor,
+        crate::now_unix(),
+    ) {
+        Ok(true) => private_response(json!({ "device_id": device_id }), StatusCode::OK),
+        Ok(false) => error(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => unavailable(),
+    }
+}
+
+async fn revoke(
+    State(state): State<DeviceApiState>,
+    ApiPath(device_id): ApiPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let actor = match admin(&state, &headers) {
+        Ok(actor) => actor,
+        Err(err) => return err.into_response(),
+    };
+    match revoke_device(&state.db_path, &device_id, &actor, crate::now_unix()) {
+        Ok(true) => {
+            state.registry.drop_tokens(&device_id);
+            private_response(
+                json!({ "device_id": device_id, "revoked": true }),
+                StatusCode::OK,
+            )
+        }
+        Ok(false) => error(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => unavailable(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn setup() -> (PathBuf, PathBuf, DeviceRegistry) {
+        let root = std::env::temp_dir().join(format!("oceanmail-devices-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("station.db");
+        let registry = DeviceRegistry::new(db.clone(), "station-a".into()).unwrap();
+        (root, db, registry)
+    }
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn pub_hex(k: &SigningKey) -> String {
+        hex(k.verifying_key().as_bytes())
+    }
+
+    fn login(reg: &DeviceRegistry, device_id: &str, k: &SigningKey, now: i64) -> Option<[u8; 32]> {
+        let (challenge, _) = reg.challenge(device_id, now)?;
+        let sig = k.sign(&token_message("station-a", device_id, &challenge));
+        reg.issue_token(device_id, &challenge, &sig.to_bytes(), now)
+            .map(|t| t.0)
+    }
+
+    #[test]
+    fn code_format_and_normalization() {
+        for _ in 0..50 {
+            let code = new_code();
+            assert_eq!(
+                normalize_code(&display_code(&code)).as_deref(),
+                Some(code.as_str())
+            );
+        }
+        assert_eq!(normalize_code("abcde-fghjk").as_deref(), Some("ABCDEFGHJK"));
+        assert!(
+            normalize_code("ABCDE-FGHIK").is_none(),
+            "I is not in the alphabet"
+        );
+        assert!(normalize_code("ABCDE").is_none());
+    }
+
+    #[test]
+    fn full_flow_new_device_has_no_permissions_by_default() {
+        let (root, db, reg) = setup();
+        let code = create_pairing_code(&db, &[], "test", 100).unwrap();
+        let k = key(1);
+        let device = reg
+            .pair(
+                &code.code.to_lowercase(),
+                &pub_hex(&k),
+                "Galley tablet",
+                110,
+            )
+            .unwrap();
+        assert!(device.permissions.is_empty());
+        let token = login(&reg, &device.device_id, &k, 120).unwrap();
+        let ctx = reg.authenticate(&token, 121).unwrap();
+        assert_eq!(
+            ctx.require_station(StationPermission::StationStatusRead),
+            Err(AuthError::Forbidden)
+        );
+        // Token expires after one hour.
+        assert!(reg
+            .authenticate(&token, 120 + ACCESS_TOKEN_SECONDS)
+            .is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn codes_are_single_use_expire_and_store_only_a_hash() {
+        let (root, db, reg) = setup();
+        let code =
+            create_pairing_code(&db, &[StationPermission::StationStatusRead], "t", 100).unwrap();
+        let stored: String = Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT code_sha256 FROM device_pairing_codes", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!stored.contains(&normalize_code(&code.code).unwrap()));
+        let d = reg.pair(&code.code, &pub_hex(&key(1)), "a", 101).unwrap();
+        assert_eq!(d.permissions, vec![StationPermission::StationStatusRead]);
+        assert_eq!(
+            reg.pair(&code.code, &pub_hex(&key(2)), "b", 102),
+            Err(PairError::Rejected)
+        );
+        let late = create_pairing_code(&db, &[], "t", 100).unwrap();
+        assert_eq!(
+            reg.pair(
+                &late.code,
+                &pub_hex(&key(3)),
+                "c",
+                100 + PAIRING_CODE_SECONDS
+            ),
+            Err(PairError::Rejected)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repeated_failures_invalidate_pending_codes() {
+        let (root, db, reg) = setup();
+        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        for i in 0..PAIR_FAILURE_LIMIT {
+            assert_eq!(
+                reg.pair("00000-00000", &pub_hex(&key(9)), "x", 101 + i as i64),
+                Err(PairError::Rejected)
+            );
+        }
+        assert_eq!(
+            reg.pair(&code.code, &pub_hex(&key(1)), "a", 120),
+            Err(PairError::Rejected)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invalid_keys_labels_and_duplicates_are_rejected() {
+        let (root, db, reg) = setup();
+        let c1 = create_pairing_code(&db, &[], "t", 100).unwrap();
+        assert_eq!(reg.pair(&c1.code, "zz", "a", 101), Err(PairError::Invalid));
+        assert_eq!(
+            reg.pair(&c1.code, &hex(&[0u8; 32]), "a", 101),
+            Err(PairError::Invalid),
+            "weak key"
+        );
+        assert_eq!(
+            reg.pair(&c1.code, &pub_hex(&key(1)), "bad\nlabel", 101),
+            Err(PairError::Invalid)
+        );
+        reg.pair(&c1.code, &pub_hex(&key(1)), "a", 101).unwrap();
+        let c2 = create_pairing_code(&db, &[], "t", 100).unwrap();
+        assert_eq!(
+            reg.pair(&c2.code, &pub_hex(&key(1)), "again", 102),
+            Err(PairError::Invalid)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn token_needs_the_right_key_fresh_single_use_challenge_and_station() {
+        let (root, db, reg) = setup();
+        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let k = key(1);
+        let d = reg.pair(&code.code, &pub_hex(&k), "a", 101).unwrap();
+        let id = d.device_id.as_str();
+
+        let (ch, _) = reg.challenge(id, 110).unwrap();
+        let wrong = key(2).sign(&token_message("station-a", id, &ch));
+        assert!(reg.issue_token(id, &ch, &wrong.to_bytes(), 110).is_none());
+        // The challenge was consumed by the failed attempt.
+        let right = k.sign(&token_message("station-a", id, &ch));
+        assert!(reg.issue_token(id, &ch, &right.to_bytes(), 110).is_none());
+
+        let (ch, _) = reg.challenge(id, 120).unwrap();
+        let other_station = k.sign(&token_message("station-b", id, &ch));
+        assert!(reg
+            .issue_token(id, &ch, &other_station.to_bytes(), 120)
+            .is_none());
+
+        let (ch, exp) = reg.challenge(id, 130).unwrap();
+        let sig = k.sign(&token_message("station-a", id, &ch));
+        assert!(
+            reg.issue_token(id, &ch, &sig.to_bytes(), exp).is_none(),
+            "expired challenge"
+        );
+
+        assert!(login(&reg, id, &k, 140).is_some());
+        assert!(reg.challenge("unknown-device", 140).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn revocation_and_permission_changes_apply_on_next_request() {
+        let (root, db, reg) = setup();
+        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let k = key(1);
+        let d = reg.pair(&code.code, &pub_hex(&k), "a", 101).unwrap();
+        let token = login(&reg, &d.device_id, &k, 110).unwrap();
+
+        assert!(set_device_permissions(
+            &db,
+            &d.device_id,
+            &[StationPermission::StationStatusRead],
+            "admin",
+            111
+        )
+        .unwrap());
+        let ctx = reg.authenticate(&token, 112).unwrap();
+        assert_eq!(
+            ctx.require_station(StationPermission::StationStatusRead),
+            Ok(())
+        );
+
+        // Revoked through the database alone (console tool): no restart, no
+        // token purge needed.
+        assert!(revoke_device(&db, &d.device_id, "console", 113).unwrap());
+        assert!(reg.authenticate(&token, 114).is_none());
+        assert!(reg.challenge(&d.device_id, 114).is_none());
+        assert!(!set_device_permissions(&db, &d.device_id, &[], "admin", 115).unwrap());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_stored_permissions_fail_closed() {
+        let (root, db, reg) = setup();
+        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let k = key(1);
+        let d = reg.pair(&code.code, &pub_hex(&k), "a", 101).unwrap();
+        let token = login(&reg, &d.device_id, &k, 110).unwrap();
+        Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE paired_devices SET permissions_json = '[\"all\"]'",
+                [],
+            )
+            .unwrap();
+        assert!(reg.authenticate(&token, 111).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

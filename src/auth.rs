@@ -26,6 +26,8 @@ pub enum Role {
     Admin,
     Operator,
     User,
+    /// A paired crew device (ADR-013) with no user identity bound yet.
+    Device,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -72,6 +74,35 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    /// Context for an ADR-013 paired device. Permissions come from the
+    /// device record; no account grants until account binding exists.
+    pub fn for_device(
+        station_id: String,
+        device_id: String,
+        permissions: Vec<StationPermission>,
+        expires_at_unix: i64,
+    ) -> Self {
+        Self {
+            station_id,
+            user_id: format!("device:{device_id}"),
+            role: Role::Device,
+            permissions,
+            device_id,
+            device_trusted: true,
+            account_grants: Vec::new(),
+            expires_at_unix,
+            authentication: "device_key_token",
+        }
+    }
+
+    /// Audit label for who did an administrative action.
+    pub fn actor(&self) -> String {
+        format!(
+            "{}:{}@{}",
+            self.authentication, self.user_id, self.device_id
+        )
+    }
+
     pub fn require_station(&self, permission: StationPermission) -> Result<(), AuthError> {
         if self.permissions.contains(&permission) {
             Ok(())
@@ -127,6 +158,7 @@ struct Credential {
 #[derive(Clone)]
 pub struct LabAuth {
     credentials: Arc<Vec<Credential>>,
+    devices: Option<crate::devices::DeviceRegistry>,
 }
 
 fn invalid_config() -> io::Error {
@@ -174,6 +206,7 @@ impl LabAuth {
         let Some(path) = path else {
             return Ok(Self {
                 credentials: Arc::new(Vec::new()),
+                devices: None,
             });
         };
         // Runtime file must be an operator-controlled regular, owner-only file.
@@ -250,7 +283,14 @@ impl LabAuth {
         }
         Ok(Self {
             credentials: Arc::new(credentials),
+            devices: None,
         })
+    }
+
+    /// Also accept ADR-013 device access tokens from this registry.
+    pub fn with_devices(mut self, registry: crate::devices::DeviceRegistry) -> Self {
+        self.devices = Some(registry);
+        self
     }
 
     pub fn authenticate(&self, headers: &HeaderMap, now: i64) -> Result<RequestContext, AuthError> {
@@ -272,6 +312,11 @@ impl LabAuth {
                 && now < credential.context.expires_at_unix
             {
                 matched = Some(credential.context.clone());
+            }
+        }
+        if matched.is_none() {
+            if let Some(devices) = &self.devices {
+                matched = devices.authenticate(&token, now);
             }
         }
         matched.ok_or(AuthError::Unauthorized)

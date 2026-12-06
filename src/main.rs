@@ -1,5 +1,6 @@
 use axum::{extract::Extension, routing::get, Json};
 use oceanmail_station::auth::{build_auth_router, LabAuth};
+use oceanmail_station::devices::{build_device_router, DeviceApiState, DeviceRegistry};
 use oceanmail_station::radio_observer::{
     parse_rigctld_addr, radio_observer_loop, RadioObservation, SharedRadioObservation,
 };
@@ -69,6 +70,9 @@ async fn main() -> Result<(), AnyError> {
             .map(PathBuf::from)
             .as_deref(),
     )?;
+    // ADR-013 paired devices: public keys in Station SQLite, tokens in memory.
+    let registry = DeviceRegistry::new(db_path.clone(), station.station_id.clone())?;
+    let auth = auth.with_devices(registry.clone());
 
     let postqueue_path = env::var("OCEANMAIL_POSTQUEUE")
         .map(PathBuf::from)
@@ -101,6 +105,7 @@ async fn main() -> Result<(), AnyError> {
         Err(_) => Arc::new(RwLock::new(RadioObservation::not_configured())),
     };
 
+    let auth_for_devices = auth.clone();
     let status = StatusApiState {
         db_path: db_path.clone(),
         auth: auth.clone(),
@@ -110,6 +115,11 @@ async fn main() -> Result<(), AnyError> {
     let app = build_router(state)
         .merge(build_auth_router(auth))
         .merge(build_status_router(status))
+        .merge(build_device_router(DeviceApiState {
+            auth: auth_for_devices,
+            registry,
+            db_path: db_path.clone(),
+        }))
         .route("/api/v1/security/storage", get(storage_security))
         .route(
             "/api/v1/queues/outbound/observer",
