@@ -110,6 +110,14 @@ jobs:
           seed0=$(( 1 + SHARD * half ))
           timeout 20400 sudo -E python3 lab/s0-sim/run_matrix.py --arms "$ARMS" --workloads "$WORKLOADS" \
             --profiles "$PROFILE" --reps "$half" --seed0 "$seed0" --parallel 3 --out-dir "$RUNNER_TEMP/s0res" || true
+      - name: Results into the job log (base64 tar.gz between markers)
+        if: always()
+        run: |
+          # artifacts live on blob storage some readers cannot reach; the
+          # job log is served by the GitHub API itself
+          echo "S0RES-BEGIN"
+          sudo tar czf - -C "$RUNNER_TEMP/s0res" . | base64 -w 76
+          echo "S0RES-END"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -147,6 +155,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s0res/logs"
           sudo sh -c "cp $run/ocp-N0/*.log $run/ocp-N1/*.log '$RUNNER_TEMP/s0res/logs/'" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+      - name: Results into the job log (base64 tar.gz between markers)
+        if: always()
+        run: |
+          # artifacts live on blob storage some readers cannot reach; the
+          # job log is served by the GitHub API itself
+          echo "S0RES-BEGIN"
+          sudo tar czf - -C "$RUNNER_TEMP/s0res" . | base64 -w 76
+          echo "S0RES-END"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
