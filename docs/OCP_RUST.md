@@ -27,7 +27,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 - Duplicate fingerprints in one OFFER: the first is wanted; the others share its custody record.
 - An ITEM with no bytes is `ERROR 4`, as in the hardened prototype.
 - Optional store size limit (`max_item_bytes`, CLI `--max-item-bytes`): an item over it that the responder does not already hold gets `CUSTODY 2` and is not wanted. Off by default.
-- A zero-length item gets custody straight away (the prototype never completes one, because no ITEM is sent for it).
+- A zero-length item gets custody straight away (the prototype does the same after station PR #62).
 - Caller guard: ends the session only after `guard` with neither a peer message nor link progress (PR #46). Responder: idle guard on peer messages (the prototype responder has none).
 
 ## Daemon switch
