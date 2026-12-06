@@ -747,3 +747,54 @@ fn config_responder() {
     assert_eq!(r.band, 1);
     assert_eq!(r.accepted_bands, [true, true, false, true]);
 }
+
+// --- store size limit ------------------------------------------------------------------------
+
+#[tokio::test]
+async fn responder_refuses_items_over_its_size_limit() {
+    let dir = temp_dir("maxsize");
+    let store = ItemStore::open(&dir).unwrap();
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.max_item_bytes = Some(100);
+    let items = vec![item(100, 1, 1), item(101, 2, 1)];
+    let (c, r) = pair(&CallerConfig::new("N0", 1, false), &items, &rcfg, &store).await;
+    assert_eq!(r.end, SessionEnd::Complete);
+    assert_eq!(
+        c.custody,
+        vec![Some(CustodyStatus::Stored), Some(CustodyStatus::Refused)]
+    );
+    assert_eq!(c.item_bytes_sent, 100);
+    assert_eq!(store.have(&wire::fingerprint(&items[1].data)), 0);
+    // An item already held complete still gets custody after the limit drops.
+    rcfg.max_item_bytes = Some(10);
+    let (c, _) = pair(
+        &CallerConfig::new("N0", 1, false),
+        &items[..1],
+        &rcfg,
+        &store,
+    )
+    .await;
+    assert_eq!(c.custody, vec![Some(CustodyStatus::Stored)]);
+    assert_eq!(c.item_bytes_sent, 0);
+    cleanup(&dir);
+}
+
+#[test]
+fn config_max_item_bytes() {
+    let mut v = HashMap::new();
+    v.insert("OCEANMAIL_OCP".to_string(), "responder".to_string());
+    v.insert("OCEANMAIL_OCP_MYCALL".to_string(), "N1".to_string());
+    v.insert("OCEANMAIL_OCP_SEALING".to_string(), "0".to_string());
+    let c = OcpConfig::from_vars(&v, Path::new("/x")).unwrap();
+    assert_eq!(c.max_item_bytes, None);
+    v.insert(
+        "OCEANMAIL_OCP_MAX_ITEM_BYTES".to_string(),
+        "65536".to_string(),
+    );
+    let c = OcpConfig::from_vars(&v, Path::new("/x")).unwrap();
+    assert_eq!(c.responder_config().max_item_bytes, Some(65536));
+    for bad in ["0", "-1", "lots"] {
+        v.insert("OCEANMAIL_OCP_MAX_ITEM_BYTES".to_string(), bad.to_string());
+        assert!(OcpConfig::from_vars(&v, Path::new("/x")).is_err(), "{bad}");
+    }
+}

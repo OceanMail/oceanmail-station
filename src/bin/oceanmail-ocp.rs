@@ -18,7 +18,7 @@
 //!     item a relay's store holds (spec §5); items stay in the store.
 //!
 //! oceanmail-ocp recv   --store DIR --station NAME [--band 1] [--sealing 0]
-//!                      [--accept-bands 1] [--guard-s 900]
+//!                      [--accept-bands 1] [--guard-s 900] [--max-item-bytes N]
 //!     One responder session on stdin/stdout (run under
 //!     `mercury_tnc.py listen -- oceanmail-ocp recv ...`). Custody given is
 //!     appended to DIR/../custody-given.jsonl.
@@ -356,6 +356,9 @@ fn responder_config(a: &Args) -> Result<ResponderConfig, String> {
         cfg.accepted_bands = acc;
     }
     cfg.idle_guard = Duration::from_secs(a.num("guard-s", 900u64)?);
+    if a.get("max-item-bytes").is_some() {
+        cfg.max_item_bytes = Some(a.num("max-item-bytes", 0u64)?).filter(|n| *n > 0);
+    }
     Ok(cfg)
 }
 

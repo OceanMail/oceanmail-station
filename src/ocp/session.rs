@@ -321,6 +321,11 @@ pub struct ResponderConfig {
     /// prototype's responder has no guard (its TNC adapter waits forever).
     pub idle_guard: Duration,
     pub versions: Vec<Version>,
+    /// Largest item this responder will take into its store. A larger item
+    /// it does not already hold gets CUSTODY 2 (refused) and is not wanted.
+    /// `None` = no limit (the prototype has none). The network-wide message
+    /// size limits of ADR-016 are separate and not set here.
+    pub max_item_bytes: Option<u64>,
 }
 
 impl ResponderConfig {
@@ -336,6 +341,7 @@ impl ResponderConfig {
             sealing,
             idle_guard: DEFAULT_GUARD,
             versions: wire::SUPPORTED_VERSIONS.to_vec(),
+            max_item_bytes: None,
         }
     }
 
@@ -472,6 +478,8 @@ where
         }
         if store.is_complete(&e.fp) {
             initial.push((i, CustodyStatus::Stored, true));
+        } else if cfg.max_item_bytes.is_some_and(|max| e.size > max) {
+            initial.push((i, CustodyStatus::Refused, false));
         } else {
             let have = store.have(&e.fp);
             expect.insert(i, have);

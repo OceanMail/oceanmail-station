@@ -14,6 +14,8 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 | `src/ocp/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
 | `src/ocp/mod.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
 | `src/bin/oceanmail-ocp.rs` | CLI with `ocp.py`-compatible arguments: `send` (`--from-store` for a relay), `recv` (stdio), `listen` (TNC) |
+| `src/ocp/conformance.rs` | Every band, bounds and framing case of `lab/s0-sim/test_ocp.py`, run against the Rust responder and caller |
+| `src/ocp/robustness.rs` | 1000 damaged sessions each for responder and caller (fixed seed): no panic, session ends, ERROR last, no unverified custody |
 | `tests/ocp_python_interop.rs` | Rust ⇄ Python prototype over pipes, both directions, plus a 2-hop chain with a Rust relay (ignored by default; CI runs it) |
 | `.github/workflows/ocp-rust.yml` | Interop job and an S0 arm C4 run with `--impl rust` beside the Python prototype |
 
@@ -23,6 +25,8 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 - Bounds: WANT/ITEM/CUSTODY indices are checked against the OFFER, ranges and offsets against item size; a violation gets `ERROR 4` and the session closes. An unknown message type is `ERROR 4` (spec §2: unknown types are errors in 0.1). Oversized frames (> 1 MiB) are `ERROR 4` before any allocation.
 - Sealing rule (ADR-014 rule 4, ADR-009): in a sealing deployment the caller refuses to offer an unsealed Band 2 item (nothing goes on the link), and the responder answers such an item with `CUSTODY 2` (refused) instead of wanting it.
 - Duplicate fingerprints in one OFFER: the first is wanted; the others share its custody record.
+- An ITEM with no bytes is `ERROR 4`, as in the hardened prototype.
+- Optional store size limit (`max_item_bytes`, CLI `--max-item-bytes`): an item over it that the responder does not already hold gets `CUSTODY 2` and is not wanted. Off by default.
 - A zero-length item gets custody straight away (the prototype never completes one, because no ITEM is sent for it).
 - Caller guard: ends the session only after `guard` with neither a peer message nor link progress (PR #46). Responder: idle guard on peer messages (the prototype responder has none).
 
@@ -38,6 +42,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 | `OCEANMAIL_OCP_BAND` | `1` | band in our HELLO |
 | `OCEANMAIL_OCP_ACCEPT_BANDS` | the HELLO band | comma list |
 | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
+| `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store; a larger one not already held gets `CUSTODY 2`. Not the ADR-016 network size limits, which are set later from measurement |
 
 A bad value fails startup. With `responder`, items that get custody are **held in the store, not delivered** to any mailbox: the hand-off from OCP store to mail delivery, and what feeds the caller side's queue, are not decided yet. Mercury serves one TNC client, so do not run the OCP responder and HERMES uucpd on the same modem.
 
