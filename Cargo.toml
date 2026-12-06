@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 axum = "0.8"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 getrandom = "0.4"
 libc = "0.2"
 pem = "3"
