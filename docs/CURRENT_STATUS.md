@@ -148,16 +148,16 @@ machine-readable traces (`src/scheduling_harness.rs`), all with deterministic
 STATIC/UNIT tests. Lease duration and normal control allowance are independent
 explicit inputs, with no fixed ten-minute/four-minute or 40% rule. See
 [`LEASE_CONTROLLER.md`](LEASE_CONTROLLER.md) for each module's caller contract
-and remaining gates. None of this is used by daemon transport dispatch; a
-persistent (restart-durable) fairness/backoff ledger, ADR-007 capacity-tier
-integration, real channel coordination, and RF/transport validation remain
-open.
+and remaining gates. None of this is used by daemon transport dispatch.
+Restart-durable storage for both ledgers exists (`src/scheduler_store.rs`)
+but the daemon does not call it yet; ADR-007 capacity-tier integration, real
+channel coordination, and RF/transport validation remain open.
 
 Remaining scheduler work needs public tracking and separately scoped implementation.
 
 1. production authentication work — authenticated, permission-scoped Station API and stable account/user/device context;
 2. Available API work — account-scoped Available manifest, retrieval intent, and working-ledger API after production authentication;
-3. [ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md) follow-on (remaining scope above): classification, admission/backoff, Band 2 fairness, and a composed no-radio harness are implemented and unit-tested; persistent/restart-durable accounting, ADR-007 capacity-tier integration, real single-radio channel/check-in behavior, and daemon transport dispatch remain outstanding;
+3. [ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md) follow-on (remaining scope above): classification, admission/backoff, Band 2 fairness, and a composed no-radio harness are implemented and unit-tested, with restart-durable snapshot storage that credits no downtime; daemon use of that storage, ADR-007 capacity-tier integration, real single-radio channel/check-in behavior, and daemon transport dispatch remain outstanding;
 4. upstream lifecycle work — upstream HERMES reciprocal-session stale-TCP-tail report/fix while retaining the accepted local laboratory delta until upstream resolution is proven;
 5. production storage encryption and per-user key separation;
 6. scheduler/resource accounting, Grid/control state, relay/gateway execution, and API expansion as separately bounded phases;
