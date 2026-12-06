@@ -18,9 +18,10 @@ ExecStart=/usr/bin/uucpd $UUCPD_OPTS
 # when uucpd keys the radio itself (-o with a serial port).
 User=uucp
 Group=uucp
-SupplementaryGroups=dialout
-# No NoNewPrivileges=: incoming mail goes rmail -> Postfix sendmail ->
-# postdrop, which needs its setgid bit.
+# postdrop: incoming mail goes rmail -> Postfix sendmail -> postdrop, whose
+# setgid bit NoNewPrivileges= ignores.
+SupplementaryGroups=dialout postdrop
+NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes

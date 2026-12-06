@@ -258,6 +258,23 @@ done
 ina grep -q 'Incoming call (login uucp' /var/log/uucp/Log \
     || fail "incoming uucico on testa did not run as uucp"
 printf 'PASS: uucpd and the uucico/uuxqt/rmail it starts run as uucp, not root\n'
+# Either uuxqt may run an incoming rmail: the one uucpd's uucico starts, or
+# the poll pass's own. Deliver through rmail under each unit's exact
+# credentials and sandbox, read back from the installed unit.
+for unit in oceanmail-uucpd oceanmail-uucp-poll; do
+    props="$(ina systemctl show -P SupplementaryGroups "$unit.service")"
+    nnp="$(ina systemctl show -P NoNewPrivileges "$unit.service")"
+    mid="<creds-$unit-$RUN_ID@stationb.test>"
+    printf 'From bob@stationb.test  %s\nMessage-ID: %s\nSubject: credentials %s\n\nlab\n' \
+        "$(date -u '+%a %b %e %H:%M:%S %Y')" "$mid" "$unit" \
+        | docker exec -i "$A" systemd-run --quiet --wait --pipe --collect \
+            -p User=uucp -p Group=uucp -p "SupplementaryGroups=$props" -p "NoNewPrivileges=$nnp" \
+            -p PrivateTmp=yes -p ProtectHome=yes -p RuntimeMaxSec=60 \
+            /usr/lib/oceanmail/rmail alice@stationa.test \
+        || fail "rmail under $unit credentials failed"
+    wait_for 30 "rmail under $unit credentials delivered" ina grep -qF "$mid" /var/mail/alice
+done
+printf 'PASS: rmail delivers under both units that can run it (uucpd, poll timer)\n'
 
 section "Administrator health check"
 for c in "$A" "$B"; do
