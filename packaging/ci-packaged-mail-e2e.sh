@@ -244,7 +244,7 @@ if inb uux -r - 'testa!uname' </dev/null 2>"$EV/uux-refused.txt"; then
     timeout "$SESSION_TIMEOUT" docker exec "$B" systemctl start oceanmail-uucp-poll.service || true
     # testa runs uuxqt only once its side of the call has ended.
     wait_for 120 "testa uuxqt handled the uname request" ina sh -c \
-        '! find /var/spool/uucp/testb -name "X.*" | grep -q .'
+        '! find /var/spool/uucp/testb -type f -name "X.*" | grep -q .'
     ina sh -c 'grep -Ei "permit|denied|not allowed" /var/log/uucp/Log' | tee "$EV/uuxqt-refused.txt" \
         || fail "testa ran or did not log refusing a non-rmail command"
 fi
