@@ -1,4 +1,7 @@
 use axum::{extract::Extension, routing::get, Json};
+use oceanmail_station::account_grants::{
+    build_account_grant_router, parse_imap_verify_addr, AccountGrantState,
+};
 use oceanmail_station::auth::{build_auth_router, LabAuth};
 use oceanmail_station::devices::{build_device_router, DeviceApiState, DeviceRegistry};
 use oceanmail_station::lan_tls::{default_tls_dir, ensure_tls_material, parse_sans, TlsListener};
@@ -125,6 +128,18 @@ async fn main() -> Result<(), AnyError> {
         }
     }
 
+    // ADR-013 §5: Postfix policy service recording the SMTP AUTH account of
+    // each submitted message. Unix socket, Postfix uid only; always DUNNO.
+    if let Some(value) = env::var_os("OCEANMAIL_SUBMISSION_POLICY_SOCKET") {
+        let allowed_uid = oceanmail_station::submission::postfix_uid()?;
+        let listener = oceanmail_station::submission::bind_policy_socket(&PathBuf::from(value))?;
+        tokio::spawn(oceanmail_station::submission::serve_policy(
+            listener,
+            allowed_uid,
+            db_path.clone(),
+        ));
+    }
+
     // ADR-013 §1: optional TLS listener for crew devices on the vessel
     // network. Fails startup on bad configuration rather than falling back.
     let lan = match env::var("OCEANMAIL_LAN_TLS_BIND") {
@@ -142,8 +157,18 @@ async fn main() -> Result<(), AnyError> {
     // ADR-013: the vessel-network listener accepts paired-device tokens only.
     // Phase 4J runtime bearer credentials stay on loopback (Option C rejected).
     let lan_auth = auth.devices_only();
+    // ADR-013 §4: account grants checked against the Station's own IMAP.
+    let imap_verifier = match env::var("OCEANMAIL_IMAP_VERIFY_ADDR") {
+        Ok(value) => Some(parse_imap_verify_addr(&value)?),
+        Err(_) => None,
+    };
     let authenticated_router = |auth: LabAuth| {
         build_auth_router(auth.clone())
+            .merge(build_account_grant_router(AccountGrantState::new(
+                auth.clone(),
+                db_path.clone(),
+                imap_verifier.clone(),
+            )))
             .merge(build_status_router(StatusApiState {
                 db_path: db_path.clone(),
                 auth: auth.clone(),

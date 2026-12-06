@@ -19,6 +19,7 @@ use std::{
 use tokio::process::Command;
 use uuid::Uuid;
 
+pub mod account_grants;
 pub mod auth;
 pub mod band2_fairness;
 pub mod classify;
@@ -30,6 +31,7 @@ pub mod radio_observer;
 pub mod route_admission;
 pub mod scheduling_harness;
 pub mod status_api;
+pub mod submission;
 
 pub type AnyError = Box<dyn Error + Send + Sync>;
 
