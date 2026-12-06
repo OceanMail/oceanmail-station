@@ -31,6 +31,7 @@ class Ctl:
         self.disc = threading.Event()
         self.buffer = None
         self.saw_nonzero = False
+        self.progress_file = None
         threading.Thread(target=self._rd, daemon=True).start()
 
     def _rd(self):
@@ -52,15 +53,28 @@ class Ctl:
                     self.disc.set()
                 if ln.startswith("BUFFER "):
                     try:
-                        self.buffer = int(ln.split()[1])
+                        prev, self.buffer = self.buffer, int(ln.split()[1])
                         if self.buffer > 0:
                             self.saw_nonzero = True
+                        # BUFFER falls when the peer confirms bytes (Mercury
+                        # reports it on every ARQ confirmation): link progress
+                        if prev is not None and self.buffer < prev:
+                            self.mark_progress()
                     except ValueError:
                         pass
                 if ln:
                     with self.cv:
                         self.lines.append(ln)
                         self.cv.notify_all()
+
+    def mark_progress(self):
+        if self.progress_file:
+            try:
+                with open(self.progress_file, "a"):
+                    pass
+                os.utime(self.progress_file)
+            except OSError:
+                pass
 
     def send(self, c):
         self.s.sendall((c + "\r").encode())
@@ -123,6 +137,8 @@ def do_call(a):
         sys.exit(3)
     log(ln)
     ctl.buffer, ctl.saw_nonzero = None, False
+    ctl.progress_file = a.progress_file
+    ctl.mark_progress()
     gone = threading.Event()
     out = sys.stdout.buffer
 
@@ -225,6 +241,8 @@ def main():
     p.add_argument("--drain-timeout", type=float, default=7200)
     p.add_argument("--hold-until-file", help="M0 only: wait until this file reaches --hold-size")
     p.add_argument("--hold-size", type=int, default=0)
+    p.add_argument("--progress-file", help="call only: touched on connect and whenever the peer "
+                   "confirms bytes (BUFFER falls), so the caller can tell a slow link from a dead one")
     # Split off the child command by hand: argparse's handling of "--" before
     # a nargs="*" positional differs between Python 3.12 and 3.13.
     argv = sys.argv[1:]

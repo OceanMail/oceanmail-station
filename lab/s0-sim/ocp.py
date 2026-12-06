@@ -304,19 +304,38 @@ def do_send(a):
         items.append({"name": n, "data": data, "fp": fingerprint(data)})
     if not items:
         return 0
+    # Link progress from the modem adapter: touched whenever the peer's ARQ
+    # confirms bytes. Lab-side only; nothing of it goes on the wire.
+    progress_file = os.path.join(a.state, "link-progress")
+    try:
+        os.unlink(progress_file)
+    except OSError:
+        pass
     proc = subprocess.Popen([sys.executable, os.path.join(HERE, "mercury_tnc.py"), "call", "--port",
                              str(a.tnc_port), "--mycall", a.mycall, "--peer", a.peer,
-                             "--connect-attempts", str(a.connect_attempts)],
+                             "--connect-attempts", str(a.connect_attempts),
+                             "--progress-file", progress_file],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(a.tnc_log, "a"),
                             bufsize=0)
     inp, out = proc.stdout, proc.stdin
     custody = {}
     state = {"last_rx": time.time(), "phase": "hello"}
 
+    def last_progress():
+        try:
+            return os.path.getmtime(progress_file)
+        except OSError:
+            return 0.0
+
     def guard():
+        # End the session only when the link itself has stalled: no OCP
+        # message from the peer AND no bytes confirmed by the peer's ARQ for
+        # guard_s. During a long ITEM stream the peer sends no OCP message
+        # until CUSTODY, so peer silence alone is not a dead link.
         while proc.poll() is None:
-            if time.time() - state["last_rx"] > a.guard_s:
-                log("send", "guard timeout in phase %s; ending session" % state["phase"])
+            if time.time() - max(state["last_rx"], last_progress()) > a.guard_s:
+                log("send", "guard timeout in phase %s (no peer message or link progress for %ds); "
+                    "ending session" % (state["phase"], a.guard_s))
                 try:
                     out.close()
                 except OSError:
