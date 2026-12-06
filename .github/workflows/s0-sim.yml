@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       job:
-        description: 'matrix, or c4-poor-attach (OCP 0.1, poor profile, 103 KB attachment, seeds 1-3)'
+        description: 'matrix, c4-poor-attach (OCP 0.1, poor profile, 103 KB attachment, seeds 1-3), or c4-rust (Rust OCP vs the Python prototype: drops and multi-hop, seeds 1-3)'
         default: matrix
       arms:
         description: "comma list: c1,m0,nncp"
@@ -179,5 +179,94 @@ jobs:
         if: always()
         with:
           name: s0-c4-guard-poor-attach-s${{ matrix.seed }}
+          path: ${{ runner.temp }}/s0res
+          retention-days: 90
+
+  c4-rust:
+    # Rust OCP (src/ocp, oceanmail-ocp) against the Python prototype on the
+    # same scenarios and seeds: forced drops (resume across sessions) and
+    # multi-hop chains (Rust relays offer from their store). SIMULATOR only.
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'c4-rust'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        impl: [rust, python]
+        scenario:
+          - "good medium 1 0.25"
+          - "good medium 1 0.5"
+          - "good attach 1 0.9"
+          - "good small 2 -"
+          - "good small 4 -"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install pinned ephemeral Rust toolchain
+        if: matrix.impl == 'rust'
+        env:
+          RUST_TOOLCHAIN: 1.98.1
+        run: |
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          export CARGO_HOME="$RUNNER_TEMP/cargo"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Build oceanmail-ocp
+        if: matrix.impl == 'rust'
+        run: |
+          cargo build --locked --release --bin oceanmail-ocp
+          install -m 0755 target/release/oceanmail-ocp "$RUNNER_TEMP/oceanmail-ocp"
+      - name: Build pinned toolchain
+        run: |
+          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
+          cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
+      - name: C4 runs (simulator, real-time paced)
+        env:
+          IMPL: ${{ matrix.impl }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          read -r PROFILE WORKLOAD HOPS DROP <<< "$SCENARIO"
+          mkdir -p "$RUNNER_TEMP/s0res"
+          extra=()
+          [ "$DROP" != "-" ] && extra+=(--drop-at "$DROP")
+          [ "$IMPL" = rust ] && extra+=(--ocp-bin "$RUNNER_TEMP/oceanmail-ocp")
+          for SEED in 1 2 3; do
+            tag="c4-$IMPL-$PROFILE-$WORKLOAD-h$HOPS-d$DROP-s$SEED"
+            timeout 6600 sudo -E python3 lab/s0-sim/arm_c4.py --impl "$IMPL" --profile "$PROFILE" \
+              --workload "$WORKLOAD" --hops "$HOPS" --seed "$SEED" "${extra[@]}" \
+              --out "$RUNNER_TEMP/s0res/$tag.json" > "$RUNNER_TEMP/s0res/$tag.log" 2>&1 || true
+            mkdir -p "$RUNNER_TEMP/s0res/logs-$tag"
+            sudo sh -c "for d in /tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED*/ocp-N*; do for f in \$d/*.log; do cp \$f '$RUNNER_TEMP/s0res/logs-$tag/'\$(basename \$d)-\$(basename \$f); done; done" || true
+            sudo rm -rf /tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED*
+          done
+          sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+          for f in "$RUNNER_TEMP"/s0res/c4-*.json; do
+            [ -f "$f" ] || continue
+            python3 - "$f" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          t = r.get("total", {})
+          print("RESULT", sys.argv[1].rsplit("/", 1)[-1], r.get("implementation"), r["evidence_level"],
+                "completion", r["completion"], "airtime_s/KB", r["airtime_s_per_delivered_kb"],
+                "airtime_total_s", t.get("airtime_total_s"),
+                "attempts", [[(x["rc"], x["wall_s"]) for x in h["attempts"]] for h in r.get("hop_results", [])])
+          PY
+          done
+      - name: Results into the job log (base64 tar.gz between markers)
+        if: always()
+        run: |
+          echo "S0RES-BEGIN"
+          sudo tar czf - -C "$RUNNER_TEMP/s0res" --exclude='logs-*' . | base64 -w 76
+          echo "S0RES-END"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: s0-c4-rust-${{ matrix.impl }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/s0res
           retention-days: 90
