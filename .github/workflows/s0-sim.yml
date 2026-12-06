@@ -12,6 +12,9 @@ on:
       - ".github/workflows/s0-sim.yml"
   workflow_dispatch:
     inputs:
+      job:
+        description: 'matrix or c4-extra (OCP 0.1 poor/drop/multi-hop runs)'
+        default: matrix
       arms:
         description: "comma list: c1,m0,nncp"
         default: "c1,m0"
@@ -77,7 +80,7 @@ jobs:
           retention-days: 30
 
   matrix:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.job != 'c4-extra'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     strategy:
@@ -111,5 +114,57 @@ jobs:
         if: always()
         with:
           name: s0-matrix-${{ matrix.profile }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/s0res
+          retention-days: 90
+
+  c4-extra:
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'c4-extra'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: poor-attach-s1, args: "--profile poor --workload attach --seed 1"}
+          - {name: poor-attach-s2, args: "--profile poor --workload attach --seed 2"}
+          - {name: poor-attach-s3, args: "--profile poor --workload attach --seed 3"}
+          - {name: poor-burst20-s1, args: "--profile poor --workload burst20 --seed 1"}
+          - {name: poor-burst20-s2, args: "--profile poor --workload burst20 --seed 2"}
+          - {name: poor-burst20-s3, args: "--profile poor --workload burst20 --seed 3"}
+          - {name: drop25-s1, args: "--profile good --workload attach --seed 1 --drop-at 0.25"}
+          - {name: drop50-s1, args: "--profile good --workload attach --seed 1 --drop-at 0.5"}
+          - {name: drop90-s1, args: "--profile good --workload attach --seed 1 --drop-at 0.9"}
+          - {name: drop25-s2, args: "--profile good --workload attach --seed 2 --drop-at 0.25"}
+          - {name: drop50-s2, args: "--profile good --workload attach --seed 2 --drop-at 0.5"}
+          - {name: drop90-s2, args: "--profile good --workload attach --seed 2 --drop-at 0.9"}
+          - {name: drop25-bo900-s1, args: "--profile good --workload attach --seed 1 --drop-at 0.25 --blackout-s 900"}
+          - {name: drop50-bo900-s1, args: "--profile good --workload attach --seed 1 --drop-at 0.5 --blackout-s 900"}
+          - {name: drop90-bo900-s3, args: "--profile good --workload attach --seed 3 --drop-at 0.9 --blackout-s 900"}
+          - {name: h2-s1, args: "--profile good --workload medium --hops 2 --seed 1"}
+          - {name: h4-s1, args: "--profile good --workload medium --hops 4 --seed 1"}
+          - {name: h8-s1, args: "--profile good --workload medium --hops 8 --seed 1"}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build pinned toolchain
+        run: |
+          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
+          cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
+      - name: OCP 0.1 run (simulator, real-time paced)
+        env:
+          ARGS: ${{ matrix.args }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          mkdir -p "$RUNNER_TEMP/s0res"
+          timeout 20400 sudo -E python3 lab/s0-sim/arm_c4.py $ARGS --out "$RUNNER_TEMP/s0res/c4-$NAME.json" \
+            > "$RUNNER_TEMP/s0res/c4-$NAME.log" 2>&1 || true
+          sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: s0-c4-${{ matrix.name }}
           path: ${{ runner.temp }}/s0res
           retention-days: 90
