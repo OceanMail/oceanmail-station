@@ -23,6 +23,7 @@ pub mod auth;
 pub mod band2_fairness;
 pub mod classify;
 pub mod devices;
+pub mod lan_tls;
 pub mod lease;
 pub mod radio_observer;
 pub mod route_admission;
@@ -187,6 +188,14 @@ impl IntoResponse for ApiError {
                 .into_response(),
         }
     }
+}
+
+/// Health only: the one unauthenticated route served on the TLS LAN
+/// listener (devices need the Station id before pairing completes).
+pub fn build_health_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .with_state(state)
 }
 
 pub fn build_router(state: AppState) -> Router {

@@ -30,10 +30,15 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-# The API is loopback-only by code (parse_loopback_bind); this also refuses
-# any non-loopback peer at the socket layer. Loopback is not authorization.
+# OCEANMAIL_BIND is loopback-only by code (parse_loopback_bind). The optional
+# ADR-013 TLS listener (OCEANMAIL_LAN_TLS_BIND) serves crew devices on the
+# vessel network, so private (RFC 1918 / RFC 4193) and link-local peers are
+# allowed; public Internet peers are still refused at the socket layer, which
+# also keeps the API off a Starlink/WAN side in gateway mode. Narrow this to
+# the vessel subnet with a drop-in (see docs/DEVICE_PAIRING.md). Network
+# reachability is not authorization: every LAN route needs a device token.
 IPAddressDeny=any
-IPAddressAllow=localhost
+IPAddressAllow=localhost link-local 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictRealtime=yes

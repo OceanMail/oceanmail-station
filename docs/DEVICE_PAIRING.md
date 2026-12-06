@@ -1,8 +1,8 @@
 # Crew-device pairing and device-key tokens (ADR-013, slice 1)
 
 Authority: project ADR-013 (accepted 2026-12-05). This slice implements
-pairing, device-key access tokens and admin device management. The TLS LAN
-listener (ADR-013 §1) is the next slice; until it lands the API stays
+pairing, device-key access tokens, admin device management and the optional
+TLS LAN listener (see the end of this document). The plain-HTTP listener stays
 loopback-only and `parse_loopback_bind` is unchanged. Account grants through
 the account holder's mail credential (§4) and the submission-account binding
 (§5) are later slices.
@@ -78,3 +78,74 @@ without restart, no token in SQLite/WAL, tokens lost on restart while the
 device stays paired.
 
 LIVE / PRODUCT: none. No LAN, TLS, Desktop or mobile client yet.
+
+## TLS LAN listener (ADR-013 §1, slice 2)
+
+Off unless configured. Bad configuration fails startup; there is no
+plain-HTTP fallback.
+
+| Variable | Meaning |
+| --- | --- |
+| `OCEANMAIL_LAN_TLS_BIND` | `IP:port` for the TLS listener on the Station's vessel-network address, e.g. `192.168.4.1:8443`. Do not use `0.0.0.0`: in gateway mode (Starlink, marina Wi-Fi) it would also listen on the WAN side. |
+| `OCEANMAIL_TLS_SANS` | Required with the bind: comma-separated DNS names and IP addresses devices use to reach the Station (e.g. `oceanmail-station.boat,192.168.4.1`). |
+| `OCEANMAIL_TLS_DIR` | Optional; default `tls/` beside the state database. |
+
+- First start creates a Station CA (ECDSA P-256): `ca.key` (owner-only,
+  checked on every start) and `ca.pem`. The server key and certificate are
+  regenerated in memory at every start for the current names, so changing
+  `OCEANMAIL_TLS_SANS` needs only a restart.
+- Devices pin the CA. `ca_sha256` (SHA-256 of the CA certificate DER) is
+  returned with every pairing code, from both the console tool and the
+  admin API, so it can be shown or put in a QR code with the code.
+- TLS 1.3 only, rustls with the aws-lc-rs provider and post-quantum hybrid key
+  exchange preferred.
+- The TLS listener serves health plus the authenticated routes only (auth
+  context, link/status/evidence, device pairing and management). The legacy
+  unauthenticated lab routes (`/api/v1/station`, `/api/v1/queues/outbound*`,
+  `/api/v1/security/storage`) are never mounted there.
+- The TLS listener accepts paired-device tokens only. Phase 4J laboratory
+  runtime bearer credentials (`OCEANMAIL_LAB_AUTH_FILE`) work on loopback
+  only, because ADR-013 rejects long-lived static tokens on the vessel network.
+- Pairing failures are counted per network peer: one device that sends
+  10 wrong codes in 10 minutes is refused until the window passes (logged as
+  `pairing_peer_locked_out`), without cancelling other people's codes. Only
+  100 failures from all peers together invalidate every pending code.
+- A device may hold up to 8 outstanding challenges; a token request names the
+  one it answers, so someone else requesting challenges does not lock a
+  device out. Each challenge still allows one attempt.
+- The issuer is rebuilt with the station id recorded in `ca.station` when the
+  CA was made, and checked against `ca.pem`, so a later id change cannot
+  produce certificates that fail to chain to the pinned CA.
+- An existing `OCEANMAIL_TLS_DIR` that is group- or world-accessible is
+  refused, never chmodded.
+- The loopback plain-HTTP listener (`OCEANMAIL_BIND`) is unchanged.
+
+### Packaged Station (systemd)
+
+The unit refuses public Internet peers at the socket layer and allows
+loopback, link-local and private (RFC 1918 / RFC 4193) peers so the TLS
+listener is reachable on the vessel network. To narrow it to the boat's own
+subnet, add a drop-in, for example
+`/etc/systemd/system/oceanmail-station.service.d/lan.conf`:
+
+```ini
+[Service]
+IPAddressAllow=
+IPAddressAllow=localhost 192.168.4.0/24
+```
+
+Set `OCEANMAIL_LAN_TLS_BIND` and `OCEANMAIL_TLS_SANS` in
+`/etc/default/oceanmail-station`. Pairing codes come from
+`runuser -u oceanmail -- oceanmail-device-pairing start`; the tool finds the
+packaged database, never creates one, and refuses to run as a user who does
+not own it.
+- Storage gate: `ca.key` is a Station secret at rest, protected by file
+  ownership/mode only. Host-volume encryption remains a separate deployment
+  requirement (`PHASE4_STORAGE_SECURITY.md`).
+
+INTEGRATION (`cargo test --locked --test lan_tls`): pairing, login and an
+authenticated status read over TLS with the pinned CA; legacy routes return
+404 on the TLS listener; another Station's CA is refused; plain HTTP to the
+TLS port gets no HTTP response; bad SAN configuration fails startup; the
+loopback listener still serves the legacy routes. The test binds the TLS
+listener on 127.0.0.1; no real vessel network was used.

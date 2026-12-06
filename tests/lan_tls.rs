@@ -1,0 +1,353 @@
+//! Real-process acceptance for the ADR-013 TLS listener. The test binds the
+//! "LAN" listener on 127.0.0.1 so it runs anywhere; the code path is the same
+//! one a vessel-network address uses. INTEGRATION evidence only.
+use ed25519_dalek::{Signer, SigningKey};
+use oceanmail_station::devices::token_message;
+use rustls::pki_types::{CertificateDer, ServerName};
+use serde_json::{json, Value};
+use std::{
+    net::TcpListener as StdListener,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct Station {
+    child: Child,
+    root: PathBuf,
+    http_port: u16,
+    tls_port: u16,
+}
+
+impl Drop for Station {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn free_port() -> u16 {
+    StdListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn start(sans: &str) -> Station {
+    start_with(sans, None)
+}
+
+/// `lab_token`: also configure a Phase 4J runtime bearer credential.
+fn start_with(sans: &str, lab_token: Option<&str>) -> Station {
+    let root = std::env::temp_dir().join(format!("oceanmail-tls-it-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let auth_file = root.join("auth.json");
+    if let Some(token) = lab_token {
+        let config = json!({
+            "laboratory_only": true,
+            "credentials": [{
+                "token": token,
+                "user_id": "lab-admin",
+                "role": "admin",
+                "permissions": ["auth_context_read", "station_status_read"],
+                "device_id": "lab-device",
+                "device_trusted": true,
+                "account_grants": [],
+                "expires_at_unix": 4_000_000_000i64
+            }]
+        });
+        std::fs::write(&auth_file, config.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let postqueue = root.join("postqueue");
+    std::fs::write(&postqueue, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&postqueue, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (http_port, tls_port) = (free_port(), free_port());
+    let child = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
+        .env("OCEANMAIL_BIND", format!("127.0.0.1:{http_port}"))
+        .env("OCEANMAIL_LAN_TLS_BIND", format!("127.0.0.1:{tls_port}"))
+        .env("OCEANMAIL_TLS_SANS", sans)
+        .env("OCEANMAIL_STATE_DB", root.join("station.db"))
+        .env("OCEANMAIL_POSTQUEUE", &postqueue)
+        .env_remove("OCEANMAIL_TLS_DIR")
+        .env_remove("OCEANMAIL_LAB_AUTH_FILE")
+        .envs(lab_token.map(|_| ("OCEANMAIL_LAB_AUTH_FILE", auth_file.clone())))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let s = Station {
+        child,
+        root,
+        http_port,
+        tls_port,
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(("127.0.0.1", s.tls_port)).is_ok()
+            && s.root.join("tls/ca.pem").exists()
+        {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("Station TLS listener did not start");
+}
+
+fn client(ca_pem: &str) -> tokio_rustls::TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    let der = pem::parse(ca_pem).unwrap().into_contents();
+    roots.add(CertificateDer::from(der)).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+async fn https(
+    s: &Station,
+    ca_pem: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<(u16, Value), String> {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.tls_port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let name = ServerName::try_from("127.0.0.1").unwrap();
+    let mut tls = client(ca_pem)
+        .connect(name, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let ctype = if body.is_empty() {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{ctype}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    tls.write_all(req.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    let _ = tls.read_to_end(&mut raw).await;
+    let raw = String::from_utf8_lossy(&raw);
+    let status = raw
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or("no status")?;
+    let json = raw
+        .split("\r\n\r\n")
+        .nth(1)
+        .and_then(|b| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    Ok((status, json))
+}
+
+fn hexs(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
+    let s = start("127.0.0.1,station.boat");
+    let ca = std::fs::read_to_string(s.root.join("tls/ca.pem")).unwrap();
+
+    // Health works over TLS; legacy unauthenticated lab routes are absent.
+    let (status, health) = https(&s, &ca, "GET", "/api/v1/health", None, None)
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    let station_id = health["station_id"].as_str().unwrap().to_string();
+    for legacy in [
+        "/api/v1/station",
+        "/api/v1/queues/outbound",
+        "/api/v1/queues/outbound/history",
+        "/api/v1/queues/outbound/observer",
+        "/api/v1/security/storage",
+    ] {
+        assert_eq!(
+            https(&s, &ca, "GET", legacy, None, None).await.unwrap().0,
+            404,
+            "{legacy} on LAN"
+        );
+    }
+
+    // Console code carries the CA fingerprint the device must pin.
+    let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
+        .args(["start", "--permission", "station_status_read", "--state-db"])
+        .arg(s.root.join("station.db"))
+        .output()
+        .unwrap();
+    let code: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ca_der = pem::parse(&ca).unwrap().into_contents();
+    use sha2::Digest;
+    assert_eq!(code["ca_sha256"], hexs(&sha2::Sha256::digest(&ca_der)));
+
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let (status, dev) = https(&s, &ca, "POST", "/api/v1/devices/pair", None,
+        Some(json!({"code": code["code"], "public_key": hexs(key.verifying_key().as_bytes()), "label": "Crew phone"}))).await.unwrap();
+    assert_eq!(status, 201);
+    let id = dev["device_id"].as_str().unwrap().to_string();
+    let (_, ch) = https(
+        &s,
+        &ca,
+        "POST",
+        &format!("/api/v1/devices/{id}/challenge"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let ch_hex = ch["challenge"].as_str().unwrap();
+    let mut challenge = [0u8; 32];
+    for (i, b) in challenge.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&ch_hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let sig = key.sign(&token_message(&station_id, &id, &challenge));
+    let (status, tok) = https(
+        &s,
+        &ca,
+        "POST",
+        &format!("/api/v1/devices/{id}/token"),
+        None,
+        Some(json!({"challenge": ch_hex, "signature": hexs(&sig.to_bytes())})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    let token = tok["access_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        https(&s, &ca, "GET", "/api/v1/link", Some(&token), None)
+            .await
+            .unwrap()
+            .0,
+        200
+    );
+    assert_eq!(
+        https(&s, &ca, "GET", "/api/v1/link", None, None)
+            .await
+            .unwrap()
+            .0,
+        401
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lab_runtime_tokens_work_on_loopback_only() {
+    let token = "ab".repeat(32);
+    let s = start_with("127.0.0.1", Some(&token));
+    let ca = std::fs::read_to_string(s.root.join("tls/ca.pem")).unwrap();
+
+    // Loopback: the Phase 4J credential still authenticates.
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.http_port))
+        .await
+        .unwrap();
+    tcp.write_all(
+        format!(
+            "GET /api/v1/auth/context HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"),
+        "lab token on loopback: {}",
+        String::from_utf8_lossy(&raw)
+    );
+
+    // Vessel-network TLS listener: the same token is refused (ADR-013 Option C).
+    for path in ["/api/v1/auth/context", "/api/v1/link"] {
+        assert_eq!(
+            https(&s, &ca, "GET", path, Some(&token), None)
+                .await
+                .unwrap()
+                .0,
+            401,
+            "{path} with a lab token over TLS"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_ca_and_plain_http_are_refused() {
+    let s = start("127.0.0.1");
+    // A different Station's CA does not validate this Station.
+    let other = start("127.0.0.1");
+    let other_ca = std::fs::read_to_string(other.root.join("tls/ca.pem")).unwrap();
+    assert!(https(&s, &other_ca, "GET", "/api/v1/health", None, None)
+        .await
+        .is_err());
+
+    // Plain HTTP to the TLS port gets no HTTP response.
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.tls_port))
+        .await
+        .unwrap();
+    tcp.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(12), tcp.read_to_end(&mut raw)).await;
+    assert!(!String::from_utf8_lossy(&raw).contains("HTTP/1.1 200"));
+
+    // Loopback plain-HTTP listener is unchanged.
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.http_port))
+        .await
+        .unwrap();
+    tcp.write_all(b"GET /api/v1/station HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw).await.unwrap();
+    assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn bad_tls_configuration_fails_startup() {
+    let root = std::env::temp_dir().join(format!("oceanmail-tls-bad-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    for sans in ["", "0.0.0.0", "not a name"] {
+        let status = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
+            .env("OCEANMAIL_BIND", format!("127.0.0.1:{}", free_port()))
+            .env(
+                "OCEANMAIL_LAN_TLS_BIND",
+                format!("127.0.0.1:{}", free_port()),
+            )
+            .env("OCEANMAIL_TLS_SANS", sans)
+            .env("OCEANMAIL_STATE_DB", root.join("station.db"))
+            .env("OCEANMAIL_POSTQUEUE", "/bin/true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "SANs {sans:?} must fail startup");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
