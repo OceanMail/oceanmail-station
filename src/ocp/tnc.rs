@@ -262,6 +262,8 @@ where
     F: FnMut(TcpStream, LinkSignals) -> Fut,
     Fut: Future<Output = ()>,
 {
+    // Retry the TNC with backoff (1 s doubling to 60 s) while it is absent.
+    let mut backoff = Duration::from_secs(1);
     loop {
         let session = async {
             let mut ctl = Control::connect(port).await?;
@@ -308,10 +310,17 @@ where
             }
             Ok::<(), io::Error>(())
         };
-        if let Err(e) = session.await {
-            eprintln!("[ocp tnc] TNC connection: {e}");
+        match session.await {
+            Ok(()) => backoff = Duration::from_secs(1),
+            Err(e) => {
+                eprintln!(
+                    "[ocp tnc] TNC connection: {e}; retry in {}s",
+                    backoff.as_secs()
+                );
+            }
         }
-        sleep(Duration::from_secs(1)).await;
+        sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
 

@@ -152,6 +152,81 @@ impl OcpConfig {
     }
 }
 
+/// Append the custody records a responder gave to a JSON-lines log, one
+/// fsynced line each. Field names follow the prototype's
+/// `custody-given.jsonl` (`peer`, `fp`, `status`, `repeat`, `ts`).
+pub fn append_custody_given(
+    path: &std::path::Path,
+    rep: &session::ResponderReport,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if rep.custody_given.is_empty() {
+        return Ok(());
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as f64
+        / 1000.0;
+    let mut lines = String::new();
+    for e in &rep.custody_given {
+        let rec = serde_json::json!({
+            "peer": rep.peer_station,
+            "fp": e.fp,
+            "status": e.status as u8,
+            "repeat": e.repeat,
+            "impl": "rust",
+            "ts": ts,
+        });
+        lines.push_str(&format!("{rec}\n"));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    f.write_all(lines.as_bytes())?;
+    f.sync_all()
+}
+
+/// Daemon responder: serve OCP sessions on the Mercury TNC forever, holding
+/// received items in the OCP store. Only started when `OCEANMAIL_OCP=responder`.
+pub async fn run_responder(cfg: OcpConfig) {
+    let store = match store::ItemStore::open(&cfg.store_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "OCP responder not started: store {}: {e}",
+                cfg.store_dir.display()
+            );
+            return;
+        }
+    };
+    let rcfg = cfg.responder_config();
+    let log = cfg.store_dir.with_file_name("ocp-custody-given.jsonl");
+    let res = tnc::listen(cfg.tnc_port, &cfg.mycall, |data, signals| {
+        let (rcfg, store, log) = (&rcfg, &store, &log);
+        async move {
+            let (r, w) = data.into_split();
+            let rep = session::respond(rcfg, store, signals, r, w).await;
+            eprintln!(
+                "OCP session from {:?}: offered={} wanted={} custody_records={} end: {}",
+                rep.peer_station,
+                rep.offered,
+                rep.wanted,
+                rep.custody_given.len(),
+                rep.end
+            );
+            if let Err(e) = append_custody_given(log, &rep) {
+                eprintln!("OCP custody log {}: {e}", log.display());
+            }
+        }
+    })
+    .await;
+    if let Err(e) = res {
+        eprintln!("OCP responder stopped: {e}");
+    }
+}
+
 fn parse_band(v: &str) -> Result<u8, String> {
     v.parse::<u8>()
         .ok()

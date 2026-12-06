@@ -2,6 +2,7 @@ use axum::{extract::Extension, routing::get, Json};
 use oceanmail_station::auth::{build_auth_router, LabAuth};
 use oceanmail_station::devices::{build_device_router, DeviceApiState, DeviceRegistry};
 use oceanmail_station::lan_tls::{default_tls_dir, ensure_tls_material, parse_sans, TlsListener};
+use oceanmail_station::ocp::{OcpConfig, OcpMode};
 use oceanmail_station::radio_observer::{
     parse_rigctld_addr, radio_observer_loop, RadioObservation, SharedRadioObservation,
 };
@@ -105,6 +106,24 @@ async fn main() -> Result<(), AnyError> {
         }
         Err(_) => Arc::new(RwLock::new(RadioObservation::not_configured())),
     };
+
+    // ADR-014 OCP: off by default; UUCP stays the mail path. A bad OCP
+    // setting fails startup rather than silently enabling or disabling it.
+    let ocp = OcpConfig::from_env(db_path.parent().unwrap_or(std::path::Path::new(".")))
+        .map_err(io::Error::other)?;
+    match ocp.mode {
+        OcpMode::Off => eprintln!("OCP 0.1: off (UUCP remains the transport)"),
+        OcpMode::Responder => {
+            eprintln!(
+                "OCP 0.1: responder on Mercury TNC port {} as {} store={} sealing={} (lab only; received items are held, not delivered)",
+                ocp.tnc_port,
+                ocp.mycall,
+                ocp.store_dir.display(),
+                u8::from(ocp.sealing)
+            );
+            tokio::spawn(oceanmail_station::ocp::run_responder(ocp.clone()));
+        }
+    }
 
     // ADR-013 §1: optional TLS listener for crew devices on the vessel
     // network. Fails startup on bad configuration rather than falling back.

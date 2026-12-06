@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! `oceanmail-ocp`: run one OCP 0.1 session from the command line.
+//!
+//! Lab/diagnostic tool, not the mail path. Arguments mirror
+//! `lab/s0-sim/ocp.py` so the S0 harness can run either implementation.
+//!
+//! ```text
+//! oceanmail-ocp send   (--tnc-port P --peer B | --stdio) --mycall A
+//!                      --queue DIR --sent DIR --state DIR [--band 1] [--sealing 0]
+//!                      [--guard-s 900] [--connect-attempts 3] [--tnc-log F]
+//!     One caller session. Offers every file in --queue, sends what the peer
+//!     wants, records custody in --state/custody-received.jsonl, and moves
+//!     items with custody to --sent. Exit 0 when every item got custody,
+//!     1 when some did not, 2 link broke / guard / protocol error,
+//!     3 no session, 5 ERROR exchange (version, sealing, band).
+//!
+//! oceanmail-ocp recv   --store DIR --station NAME [--band 1] [--sealing 0]
+//!                      [--accept-bands 1] [--guard-s 900]
+//!     One responder session on stdin/stdout (run under
+//!     `mercury_tnc.py listen -- oceanmail-ocp recv ...`). Custody given is
+//!     appended to DIR/../custody-given.jsonl.
+//!
+//! oceanmail-ocp listen --tnc-port P --store DIR --station NAME [same options as recv]
+//!     Responder sessions forever on the Mercury TNC (Rust TNC adapter).
+//! ```
+
+use oceanmail_station::ocp::{
+    session::{
+        self, CallerConfig, CallerReport, LinkSignals, OutItem, ResponderConfig, ResponderReport,
+        SessionEnd,
+    },
+    store::ItemStore,
+    tnc,
+};
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+fn usage() -> ExitCode {
+    eprintln!("usage: oceanmail-ocp send|recv|listen [options]; see the source header");
+    ExitCode::from(64)
+}
+
+struct Args(HashMap<String, String>, Vec<String>);
+
+impl Args {
+    fn parse(argv: &[String]) -> Result<Self, String> {
+        let mut kv = HashMap::new();
+        let mut flags = Vec::new();
+        let mut i = 0;
+        while i < argv.len() {
+            let a = &argv[i];
+            let Some(name) = a.strip_prefix("--") else {
+                return Err(format!("unexpected argument {a:?}"));
+            };
+            if name == "stdio" {
+                flags.push(name.to_string());
+                i += 1;
+                continue;
+            }
+            let v = argv
+                .get(i + 1)
+                .ok_or_else(|| format!("--{name} needs a value"))?;
+            kv.insert(name.to_string(), v.clone());
+            i += 2;
+        }
+        Ok(Args(kv, flags))
+    }
+    fn get(&self, k: &str) -> Option<&str> {
+        self.0.get(k).map(String::as_str)
+    }
+    fn req(&self, k: &str) -> Result<&str, String> {
+        self.get(k).ok_or_else(|| format!("--{k} is required"))
+    }
+    fn num<T: std::str::FromStr>(&self, k: &str, default: T) -> Result<T, String> {
+        match self.get(k) {
+            None => Ok(default),
+            Some(v) => v.parse().map_err(|_| format!("--{k}: bad value {v:?}")),
+        }
+    }
+    fn flag(&self, k: &str) -> bool {
+        self.1.iter().any(|f| f == k)
+    }
+    fn band(&self) -> Result<u8, String> {
+        let b: u8 = self.num("band", 1)?;
+        if b > 3 {
+            return Err("--band must be 0-3".into());
+        }
+        Ok(b)
+    }
+    fn sealing(&self) -> Result<bool, String> {
+        match self.get("sealing").unwrap_or("0") {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            v => Err(format!("--sealing: expected 0 or 1, got {v:?}")),
+        }
+    }
+}
+
+fn now() -> f64 {
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    (d.as_millis() as f64) / 1000.0
+}
+
+fn log(role: &str, msg: &str) {
+    eprintln!("[ocp-rs {role}] {msg}");
+}
+
+/// Append one JSON line and fsync, as the prototype's `jlog`.
+fn jlog(path: &Path, mut rec: serde_json::Value) {
+    rec["ts"] = serde_json::json!(now());
+    let line = format!("{rec}\n");
+    let res = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| {
+            f.write_all(line.as_bytes())?;
+            f.sync_all()
+        });
+    if let Err(e) = res {
+        log("log", &format!("cannot write {}: {e}", path.display()));
+    }
+}
+
+fn hex(fp: &[u8]) -> String {
+    fp.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let Some(mode) = argv.first() else {
+        return usage();
+    };
+    let args = match Args::parse(&argv[1..]) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("oceanmail-ocp: {e}");
+            return usage();
+        }
+    };
+    let res = match mode.as_str() {
+        "send" => do_send(&args).await,
+        "recv" => do_recv(&args).await,
+        "listen" => do_listen(&args).await,
+        _ => return usage(),
+    };
+    match res {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("oceanmail-ocp: {e}");
+            ExitCode::from(64)
+        }
+    }
+}
+
+// --- send ------------------------------------------------------------------------------
+
+fn send_exit(rep: &CallerReport) -> u8 {
+    match &rep.end {
+        SessionEnd::Complete => {
+            if rep.all_stored() {
+                0
+            } else {
+                1
+            }
+        }
+        SessionEnd::LinkClosed { phase: "hello" } if rep.peer_station.is_none() => 3,
+        SessionEnd::PeerError { .. } => 5,
+        SessionEnd::SentError { code, .. } if *code != 4 => 5,
+        _ => 2,
+    }
+}
+
+async fn do_send(a: &Args) -> Result<u8, String> {
+    let mycall = a.req("mycall")?.to_string();
+    let queue = PathBuf::from(a.req("queue")?);
+    let sent = PathBuf::from(a.req("sent")?);
+    let state = PathBuf::from(a.req("state")?);
+    let band = a.band()?;
+    let mut cfg = CallerConfig::new(mycall.clone(), band, a.sealing()?);
+    cfg.guard = Duration::from_secs(a.num("guard-s", 900u64)?);
+    fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    let clog = state.join("custody-received.jsonl");
+
+    let mut names: Vec<String> = fs::read_dir(&queue)
+        .map_err(|e| format!("{}: {e}", queue.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    let mut items = Vec::with_capacity(names.len());
+    for n in &names {
+        let data = fs::read(queue.join(n)).map_err(|e| e.to_string())?;
+        // The prototype's queue carries no per-item band or sealed flag:
+        // every item is offered in the session band, unsealed, as ocp.py does.
+        items.push(OutItem {
+            data,
+            band,
+            sealed: false,
+        });
+    }
+    if items.is_empty() {
+        return Ok(0);
+    }
+    session::check_items(&cfg, &items).map_err(|e| e.to_string())?;
+
+    let rep = if a.flag("stdio") {
+        session::call(
+            &cfg,
+            &items,
+            LinkSignals::default(),
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        let port: u16 = a.num("tnc-port", 0)?;
+        if port == 0 {
+            return Err("--tnc-port or --stdio is required".into());
+        }
+        let mut o = tnc::CallOptions::new(port, mycall.clone(), a.req("peer")?);
+        o.connect_attempts = a.num("connect-attempts", 3u32)?;
+        let Some(mut s) = tnc::call(&o).await.map_err(|e| format!("TNC: {e}"))? else {
+            log("send", "no session (connect failed)");
+            return Ok(3);
+        };
+        let signals = s.ctl.signals();
+        let (r, w) = s.data.into_split();
+        let rep = session::call(&cfg, &items, signals, r, w)
+            .await
+            .map_err(|e| e.to_string())?;
+        s.ctl.drain_and_disconnect(o.drain_timeout).await;
+        rep
+    };
+
+    for (i, st) in rep.custody.iter().enumerate() {
+        if let Some(st) = st {
+            jlog(
+                &clog,
+                serde_json::json!({
+                    "name": names[i],
+                    "fp": hex(&items[i].entry().fp),
+                    "status": *st as u8,
+                    "impl": "rust",
+                }),
+            );
+        }
+    }
+    for (i, st) in rep.custody.iter().enumerate() {
+        if *st == Some(session_stored()) {
+            fs::create_dir_all(&sent).map_err(|e| e.to_string())?;
+            let src = queue.join(&names[i]);
+            if src.exists() {
+                fs::rename(&src, sent.join(&names[i])).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let code = send_exit(&rep);
+    log(
+        "send",
+        &format!(
+            "{}: custody {}/{} item_bytes={} rc={code}",
+            rep.end,
+            rep.custody
+                .iter()
+                .filter(|c| **c == Some(session_stored()))
+                .count(),
+            items.len(),
+            rep.item_bytes_sent
+        ),
+    );
+    Ok(code)
+}
+
+fn session_stored() -> oceanmail_station::ocp::wire::CustodyStatus {
+    oceanmail_station::ocp::wire::CustodyStatus::Stored
+}
+
+// --- recv / listen ------------------------------------------------------------------------
+
+fn responder_config(a: &Args) -> Result<ResponderConfig, String> {
+    let band = a.band()?;
+    let mut cfg = ResponderConfig::new(a.req("station")?, band, a.sealing()?);
+    if let Some(list) = a.get("accept-bands") {
+        let mut acc = [false; 4];
+        for p in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let b: usize = p
+                .parse()
+                .ok()
+                .filter(|b| *b <= 3)
+                .ok_or_else(|| format!("--accept-bands: bad band {p:?}"))?;
+            acc[b] = true;
+        }
+        cfg.accepted_bands = acc;
+    }
+    cfg.idle_guard = Duration::from_secs(a.num("guard-s", 900u64)?);
+    Ok(cfg)
+}
+
+fn record_given(store_dir: &Path, rep: &ResponderReport) {
+    let clog = store_dir.join("..").join("custody-given.jsonl");
+    if let Err(e) = oceanmail_station::ocp::append_custody_given(&clog, rep) {
+        log("recv", &format!("cannot write {}: {e}", clog.display()));
+    }
+    log(
+        "recv",
+        &format!(
+            "peer {:?} offer={} want={} custody={} end: {}",
+            rep.peer_station,
+            rep.offered,
+            rep.wanted,
+            rep.custody_given.len(),
+            rep.end
+        ),
+    );
+}
+
+fn recv_exit(rep: &ResponderReport) -> u8 {
+    match &rep.end {
+        SessionEnd::Complete => 0,
+        SessionEnd::LinkClosed { .. } | SessionEnd::GuardTimeout { .. } => 2,
+        SessionEnd::SentError { code: 4, .. } => 4,
+        SessionEnd::SentError { .. } | SessionEnd::PeerError { .. } => 5,
+        SessionEnd::Io { .. } => 4,
+    }
+}
+
+async fn do_recv(a: &Args) -> Result<u8, String> {
+    let cfg = responder_config(a)?;
+    let dir = PathBuf::from(a.req("store")?);
+    let store = ItemStore::open(&dir).map_err(|e| e.to_string())?;
+    let rep = session::respond(
+        &cfg,
+        &store,
+        LinkSignals::default(),
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    )
+    .await;
+    record_given(&dir, &rep);
+    Ok(recv_exit(&rep))
+}
+
+async fn do_listen(a: &Args) -> Result<u8, String> {
+    let cfg = responder_config(a)?;
+    let dir = PathBuf::from(a.req("store")?);
+    let store = ItemStore::open(&dir).map_err(|e| e.to_string())?;
+    let port: u16 = a.num("tnc-port", 0)?;
+    if port == 0 {
+        return Err("--tnc-port is required".into());
+    }
+    let station = cfg.station.clone();
+    tnc::listen(port, &station, |data, signals| {
+        let (cfg, store, dir) = (&cfg, &store, &dir);
+        async move {
+            let (r, w) = data.into_split();
+            let rep = session::respond(cfg, store, signals, r, w).await;
+            record_given(dir, &rep);
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(0)
+}

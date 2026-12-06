@@ -45,11 +45,17 @@ def main():
     p.add_argument("--guard-s", type=int, default=900)
     p.add_argument("--session-timeout", type=int, default=5400)
     p.add_argument("--slot", type=int, default=0)
+    p.add_argument("--impl", default="python", choices=["python", "rust"],
+                   help="OCP implementation: the Python prototype (ocp.py) or the Station's Rust "
+                        "oceanmail-ocp (caller and responder both use its own Mercury TNC adapter)")
+    p.add_argument("--ocp-bin", help="--impl rust: path to the oceanmail-ocp binary")
     p.add_argument("--out", required=True)
     a = p.parse_args()
-    run_id = "c4-%s-%s-uuxcomp-like-h%d-s%d%s%s" % (
+    if a.impl == "rust" and not (a.ocp_bin and os.access(a.ocp_bin, os.X_OK)):
+        p.error("--impl rust needs --ocp-bin pointing at an executable oceanmail-ocp")
+    run_id = "c4-%s-%s-uuxcomp-like-h%d-s%d%s%s%s" % (
         a.profile, a.workload, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
-        "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "")
+        "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "", "-rs" if a.impl == "rust" else "")
     run_dir = os.path.join("/tmp/s0runs", run_id)
     shutil.rmtree(run_dir, ignore_errors=True)
     os.makedirs(run_dir)
@@ -60,6 +66,7 @@ def main():
     expected = {fp(o): len(m) for o, m in zip(objs, msgs)}
     result = {"schema": "oceanmail-s0-result-1", "evidence_level": "SIMULATOR", "not_on_air": True,
               "arm": "C4-OCP-0.1", "candidate": True, "protocol": "OCP 0.1 (prototype)",
+              "implementation": "rust-station" if a.impl == "rust" else "python-prototype",
               "run_id": run_id, "profile": a.profile,
               "profile_def": {"preset": s0lib.PROFILES[a.profile][0],
                               "target_inburst_snr3k_db": s0lib.PROFILES[a.profile][1],
@@ -87,11 +94,16 @@ def main():
         lab.start()
         for n in names[1:]:
             lp = os.path.join(dirs[n], "listener.log")
+            if a.impl == "rust":
+                lcmd = [a.ocp_bin, "listen", "--tnc-port", str(lab.ports[n]["tnc"]), "--store",
+                        os.path.join(dirs[n], "store"), "--station", n]
+            else:
+                lcmd = [sys.executable, os.path.join(HERE, "mercury_tnc.py"), "listen", "--port",
+                        str(lab.ports[n]["tnc"]), "--mycall", n, "--",
+                        sys.executable, os.path.join(HERE, "ocp.py"), "recv", "--store",
+                        os.path.join(dirs[n], "store"), "--station", n]
             lmap[n] = subprocess.Popen(
-                [sys.executable, os.path.join(HERE, "mercury_tnc.py"), "listen", "--port",
-                 str(lab.ports[n]["tnc"]), "--mycall", n, "--",
-                 sys.executable, os.path.join(HERE, "ocp.py"), "recv", "--store",
-                 os.path.join(dirs[n], "store"), "--station", n],
+                lcmd,
                 stdout=subprocess.DEVNULL, stderr=open(lp, "w"), start_new_session=True)
             listeners.append(lmap[n])
         for n in names[1:]:
@@ -124,8 +136,9 @@ def main():
                 t0 = time.time()
                 # own process group so a timeout also takes down the
                 # mercury_tnc.py caller that ocp.py send spawned
+                sender = [a.ocp_bin] if a.impl == "rust" else [sys.executable, os.path.join(HERE, "ocp.py")]
                 sp = subprocess.Popen(
-                    [sys.executable, os.path.join(HERE, "ocp.py"), "send", "--tnc-port",
+                    sender + ["send", "--tnc-port",
                      str(lab.ports[src]["tnc"]), "--mycall", src, "--peer", dst,
                      "--queue", os.path.join(dirs[src], "queue"), "--sent", os.path.join(dirs[src], "sent"),
                      "--state", os.path.join(dirs[src], "state"), "--guard-s", str(a.guard_s),
