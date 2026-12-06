@@ -160,7 +160,10 @@ protocol-parameter y timeout 540
 chat-timeout 200
 EOF
 fi
-chown root:uucp "$UUCP_DIR/config" "$UUCP_DIR/port" "$UUCP_DIR/sys" 2>/dev/null || true
+# The UUCP tools are setuid uucp (not setgid), so sys must be owned by uucp
+# to be readable by them; it holds no secrets (call-password *).
+chown root:root "$UUCP_DIR/config" "$UUCP_DIR/port"
+chown uucp:uucp "$UUCP_DIR/sys"
 chmod 0640 "$UUCP_DIR/sys"
 chmod 0644 "$UUCP_DIR/config" "$UUCP_DIR/port"
 

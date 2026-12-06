@@ -11,11 +11,13 @@ ConditionPathExists=/etc/oceanmail/station.conf
 Type=oneshot
 User=uucp
 Group=uucp
+# -D: stay in the foreground; a detached uucico would be killed when this
+# oneshot unit finishes ("Got termination signal").
 # -r1: master mode. Without -s, uucico calls every system that has work
 # queued, one at a time; the HFP port lock keeps calls from overlapping, and
 # a pass that finds the port busy simply leaves the work for the next pass.
 # Taylor UUCP's own retry wait after a failed call still applies (no -f).
-ExecStart=/usr/sbin/uucico -r1
+ExecStart=/usr/sbin/uucico -r1 -D
 SuccessExitStatus=0 1
 TimeoutStartSec=2h
 NoNewPrivileges=yes
