@@ -1,0 +1,28 @@
+--- a/src/sp.go	2026-12-05 03:29:27.391768188 +0000
++++ b/src/sp.go	2026-12-05 03:29:27.389901593 +0000
+@@ -69,7 +69,10 @@
+ 	)
+ 
+ 	DefaultDeadline = 10 * time.Second
+-	PingTimeout     = time.Minute
++
++	// OceanMail S0 lab patch: upstream has PingTimeout as a 1-minute const.
++	// NNCPPINGTIMEOUT (seconds) overrides it for half-duplex HF links.
++	PingTimeout = time.Minute
+ 
+ 	spCheckerTasks chan SPCheckerTask
+ 	SPCheckerWg    sync.WaitGroup
+@@ -141,6 +144,13 @@
+ 		}
+ 		DefaultDeadline = time.Duration(i) * time.Second
+ 	}
++	if v := os.Getenv("NNCPPINGTIMEOUT"); v != "" {
++		i, err := strconv.Atoi(v)
++		if err != nil {
++			log.Fatalln("Can not convert NNCPPINGTIMEOUT to integer:", err)
++		}
++		PingTimeout = time.Duration(i) * time.Second
++	}
+ 
+ 	var buf bytes.Buffer
+ 	spHead := SPHead{Type: SPTypeHalt}
