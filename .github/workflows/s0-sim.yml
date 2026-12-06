@@ -1,0 +1,115 @@
+name: S0 transport simulator
+
+# Stage S0 of the transport measurement plan (oceanmail-research). SIMULATOR
+# results only: no radio, no on-air evidence. The PR job is a short smoke test;
+# the full matrix runs only on manual dispatch.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "lab/s0-sim/**"
+      - ".github/workflows/s0-sim.yml"
+  workflow_dispatch:
+    inputs:
+      arms:
+        description: "comma list: c1,m0,nncp"
+        default: "c1,m0"
+      workloads:
+        description: "comma list: small,medium,attach,burst20"
+        default: "small,medium,attach,burst20"
+      reps:
+        description: "seeds per cell"
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s0-sim-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build pinned toolchain (Mercury, HERMES uucpd, UUCP fork, NNCP)
+        run: |
+          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
+          cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
+      - name: Byte-compile harness
+        run: python3 -m py_compile lab/s0-sim/*.py
+      - name: C1 over the simulated channel (awgn-clean, small)
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          mkdir -p "$RUNNER_TEMP/s0res"
+          sudo -E python3 lab/s0-sim/arm_c1.py --profile awgn-clean --workload small --out "$RUNNER_TEMP/s0res/c1.json"
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR'; assert r['completion']==1.0, r" "$RUNNER_TEMP/s0res/c1.json"
+      - name: Mercury floor over the simulated channel (good, small)
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          sudo -E python3 lab/s0-sim/arm_m0.py --profile good --workload small --out "$RUNNER_TEMP/s0res/m0.json"
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['completion']==1.0, r" "$RUNNER_TEMP/s0res/m0.json" || {
+            for f in listener.log caller.log tnc-N0-ctl.log tnc-N1-ctl.log sim.out mercury-N1/mercury.log; do
+              echo "== $f"; sudo tail -n 40 /tmp/s0runs/m0-good-small-uuxcomp-like-h1-s1/$f; done
+            exit 1; }
+      - name: 64-hop loopback chain (UUCP and NNCP)
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          for t in uucp nncp; do
+            sudo -E python3 lab/s0-sim/chain64.py --transport "$t" --hops 64 --out "$RUNNER_TEMP/s0res/chain-$t.json"
+            python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['delivered'], r" "$RUNNER_TEMP/s0res/chain-$t.json"
+          done
+      - name: Summarize
+        if: always()
+        run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: s0-smoke-results
+          path: ${{ runner.temp }}/s0res
+          retention-days: 30
+
+  matrix:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [good, moderate, poor]
+        shard: [0, 1]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build pinned toolchain
+        run: |
+          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
+          cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
+      - name: Run matrix shard (simulator, real-time paced)
+        env:
+          ARMS: ${{ inputs.arms }}
+          WORKLOADS: ${{ inputs.workloads }}
+          REPS: ${{ inputs.reps }}
+          PROFILE: ${{ matrix.profile }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          half=$(( (REPS + 1) / 2 ))
+          seed0=$(( 1 + SHARD * half ))
+          timeout 20400 sudo -E python3 lab/s0-sim/run_matrix.py --arms "$ARMS" --workloads "$WORKLOADS" \
+            --profiles "$PROFILE" --reps "$half" --seed0 "$seed0" --parallel 3 --out-dir "$RUNNER_TEMP/s0res" || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: s0-matrix-${{ matrix.profile }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/s0res
+          retention-days: 90
