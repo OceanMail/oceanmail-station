@@ -165,10 +165,7 @@ chmod 0640 "$UUCP_DIR/sys"
 chmod 0644 "$UUCP_DIR/config" "$UUCP_DIR/port"
 
 # ------------------------------------------------------------------ Postfix
-# inet_interfaces names the loopback address rather than "loopback-only":
-# "loopback-only" makes every Postfix tool enumerate interfaces through
-# netlink, which oceanmail-station.service's RestrictAddressFamilies= forbids,
-# so the Station's queue observer (postqueue -j) would fail.
+# Postfix listens on the IPv4 loopback address only.
 postconf -e \
     "myhostname = $MAIL_DOMAIN" \
     "mydomain = $MAIL_DOMAIN" \
