@@ -211,8 +211,6 @@ def do_listen(a):
                 log("could not reopen the data port")
                 break
             log("listening")
-            data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
-            data.settimeout(None)
         time.sleep(1)
 
 

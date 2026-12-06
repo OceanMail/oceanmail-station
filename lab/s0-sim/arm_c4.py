@@ -122,19 +122,26 @@ def main():
             attempts = []
             for att in range(a.attempts):
                 t0 = time.time()
+                # own process group so a timeout also takes down the
+                # mercury_tnc.py caller that ocp.py send spawned
+                sp = subprocess.Popen(
+                    [sys.executable, os.path.join(HERE, "ocp.py"), "send", "--tnc-port",
+                     str(lab.ports[src]["tnc"]), "--mycall", src, "--peer", dst,
+                     "--queue", os.path.join(dirs[src], "queue"), "--sent", os.path.join(dirs[src], "sent"),
+                     "--state", os.path.join(dirs[src], "state"), "--guard-s", str(a.guard_s),
+                     "--tnc-log", os.path.join(dirs[src], "caller-tnc.log")],
+                    stdout=subprocess.DEVNULL,
+                    stderr=open(os.path.join(dirs[src], "sender-%d-%d.log" % (h, att)), "w"),
+                    start_new_session=True)
                 try:
-                    r = subprocess.run(
-                        [sys.executable, os.path.join(HERE, "ocp.py"), "send", "--tnc-port",
-                         str(lab.ports[src]["tnc"]), "--mycall", src, "--peer", dst,
-                         "--queue", os.path.join(dirs[src], "queue"), "--sent", os.path.join(dirs[src], "sent"),
-                         "--state", os.path.join(dirs[src], "state"), "--guard-s", str(a.guard_s),
-                         "--tnc-log", os.path.join(dirs[src], "caller-tnc.log")],
-                        stdout=subprocess.DEVNULL,
-                        stderr=open(os.path.join(dirs[src], "sender-%d-%d.log" % (h, att)), "w"),
-                        timeout=a.session_timeout)
-                    rc = r.returncode
+                    rc = sp.wait(timeout=a.session_timeout)
                 except subprocess.TimeoutExpired:
                     rc = "timeout"
+                    try:
+                        os.killpg(sp.pid, 9)
+                    except ProcessLookupError:
+                        pass
+                    sp.wait()
                 lab.wait_quiet(6, 300)
                 left = [f for f in os.listdir(os.path.join(dirs[src], "queue")) if not f.startswith(".")]
                 attempts.append({"rc": rc, "wall_s": round(time.time() - t0, 1), "items_left": len(left)})
