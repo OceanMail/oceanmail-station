@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! OCP 0.1 — OceanMail Custody Protocol, Rust implementation (prototype).
+//!
+//! Wire format and session: `oceanmail-project`
+//! `docs/specifications/ocp-draft.md` (ADR-014). Wire-compatible with the
+//! Python S0 prototype `lab/s0-sim/ocp.py`.
+//!
+//! **Off by default.** UUCP (HERMES/Taylor) stays the running mail path
+//! until OCP is switched on (ADR-014 Acceptance). Nothing in the daemon uses
+//! this module unless `OCEANMAIL_OCP` is set (see [`OcpConfig::from_env`]).
+//!
+//! Analogy: Mercury is the courier van that signs for every box; this module
+//! is the packing list, the "send me these" note and the receipt slip.
+//!
+//! Evidence rule: custody here means "the next hop holds a verified durable
+//! copy". It is never delivery to a mailbox or a reader (ADR-005).
+
+pub mod session;
+pub mod store;
+pub mod tnc;
+pub mod wire;
+
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+
+/// What the daemon does with OCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcpMode {
+    /// Default: no OCP at all. UUCP stays the mail path.
+    Off,
+    /// Run an OCP responder on the Mercury TNC and hold received items in
+    /// the OCP store. Received items are **not** handed to mail delivery
+    /// yet; that hand-off is an open decision.
+    Responder,
+}
+
+/// Daemon configuration for OCP, read from the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcpConfig {
+    pub mode: OcpMode,
+    /// Mercury TNC control port; the data port is the next one.
+    pub tnc_port: u16,
+    pub mycall: String,
+    pub store_dir: PathBuf,
+    /// Band announced in our HELLO.
+    pub band: u8,
+    pub accepted_bands: [bool; 4],
+    /// Fixed deployment setting (ADR-009): Band 2 is sealed.
+    pub sealing: bool,
+    pub guard: Duration,
+}
+
+pub const ENV_MODE: &str = "OCEANMAIL_OCP";
+
+impl OcpConfig {
+    /// Read `OCEANMAIL_OCP*` from the environment. Absent or `off` → OCP is
+    /// off and nothing else is read. A bad value fails closed (error), never
+    /// silently enables or disables.
+    ///
+    /// | Variable | Default | Meaning |
+    /// |---|---|---|
+    /// | `OCEANMAIL_OCP` | `off` | `off` or `responder` |
+    /// | `OCEANMAIL_OCP_TNC_PORT` | `8300` | Mercury TNC control port (data = +1) |
+    /// | `OCEANMAIL_OCP_MYCALL` | required | our callsign / station name |
+    /// | `OCEANMAIL_OCP_STORE` | `<state dir>/ocp-store` | durable item store |
+    /// | `OCEANMAIL_OCP_BAND` | `1` | band in our HELLO |
+    /// | `OCEANMAIL_OCP_ACCEPT_BANDS` | the HELLO band | comma list, e.g. `0,1,3` |
+    /// | `OCEANMAIL_OCP_SEALING` | required when on | `0` or `1`; must match the deployment |
+    /// | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
+    pub fn from_env(state_dir: &std::path::Path) -> Result<Self, String> {
+        let vars: HashMap<String, String> = std::env::vars()
+            .filter(|(k, _)| k.starts_with(ENV_MODE))
+            .collect();
+        Self::from_vars(&vars, state_dir)
+    }
+
+    pub fn from_vars(
+        vars: &HashMap<String, String>,
+        state_dir: &std::path::Path,
+    ) -> Result<Self, String> {
+        let get = |k: &str| vars.get(k).map(|v| v.trim().to_string());
+        let mode = match get(ENV_MODE).as_deref() {
+            None | Some("") | Some("off") => OcpMode::Off,
+            Some("responder") => OcpMode::Responder,
+            Some(other) => return Err(format!("{ENV_MODE}={other:?}: expected off or responder")),
+        };
+        let band = match get("OCEANMAIL_OCP_BAND") {
+            None => 1,
+            Some(v) => parse_band(&v)?,
+        };
+        let mut accepted_bands = [false; 4];
+        match get("OCEANMAIL_OCP_ACCEPT_BANDS") {
+            None => accepted_bands[usize::from(band)] = true,
+            Some(list) => {
+                for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    accepted_bands[usize::from(parse_band(part)?)] = true;
+                }
+            }
+        }
+        let sealing = match get("OCEANMAIL_OCP_SEALING").as_deref() {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            None => None,
+            Some(other) => return Err(format!("OCEANMAIL_OCP_SEALING={other:?}: expected 0 or 1")),
+        };
+        let tnc_port = match get("OCEANMAIL_OCP_TNC_PORT") {
+            None => 8300,
+            Some(v) => v
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0 && *p < u16::MAX)
+                .ok_or_else(|| format!("OCEANMAIL_OCP_TNC_PORT={v:?}: bad port"))?,
+        };
+        let guard = match get("OCEANMAIL_OCP_GUARD_SECONDS") {
+            None => session::DEFAULT_GUARD,
+            Some(v) => Duration::from_secs(
+                v.parse::<u64>()
+                    .ok()
+                    .filter(|s| *s > 0)
+                    .ok_or_else(|| format!("OCEANMAIL_OCP_GUARD_SECONDS={v:?}: bad value"))?,
+            ),
+        };
+        let mycall = get("OCEANMAIL_OCP_MYCALL").unwrap_or_default();
+        let store_dir = get("OCEANMAIL_OCP_STORE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_dir.join("ocp-store"));
+        if mode != OcpMode::Off {
+            if mycall.is_empty() {
+                return Err("OCEANMAIL_OCP_MYCALL is required when OCP is on".into());
+            }
+            // Sealing is a fixed deployment setting: never defaulted.
+            if sealing.is_none() {
+                return Err("OCEANMAIL_OCP_SEALING (0 or 1) is required when OCP is on".into());
+            }
+        }
+        Ok(Self {
+            mode,
+            tnc_port,
+            mycall,
+            store_dir,
+            band,
+            accepted_bands,
+            sealing: sealing.unwrap_or(false),
+            guard,
+        })
+    }
+
+    pub fn responder_config(&self) -> session::ResponderConfig {
+        let mut c = session::ResponderConfig::new(self.mycall.clone(), self.band, self.sealing);
+        c.accepted_bands = self.accepted_bands;
+        c.idle_guard = self.guard;
+        c
+    }
+}
+
+fn parse_band(v: &str) -> Result<u8, String> {
+    v.parse::<u8>()
+        .ok()
+        .filter(|b| *b <= 3)
+        .ok_or_else(|| format!("band {v:?}: expected 0-3"))
+}
+
+#[cfg(test)]
+mod tests;
