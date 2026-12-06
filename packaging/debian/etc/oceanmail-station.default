@@ -9,3 +9,8 @@
 # ADR-013 account grants: the Station's own IMAP service on loopback, used
 # only to check a crew member's mail password once; never stored.
 #OCEANMAIL_IMAP_VERIFY_ADDR=127.0.0.1:143
+# ADR-013 per-account Sent evidence: Postfix policy service that records the
+# SMTP AUTH account of each submitted message. Unix socket; only the postfix
+# uid may connect. Pair it with
+#   smtpd_end_of_data_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }
+#OCEANMAIL_SUBMISSION_POLICY_SOCKET=/var/spool/postfix/oceanmail/policy
