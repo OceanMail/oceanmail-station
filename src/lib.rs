@@ -19,6 +19,7 @@ use std::{
 use tokio::process::Command;
 use uuid::Uuid;
 
+pub mod account_grants;
 pub mod auth;
 pub mod band2_fairness;
 pub mod classify;
