@@ -260,7 +260,9 @@ pub async fn call(o: &CallOptions) -> io::Result<Option<CallSession>> {
 pub async fn listen<F, Fut>(port: u16, mycall: &str, mut handler: F) -> io::Result<()>
 where
     F: FnMut(TcpStream, LinkSignals) -> Fut,
-    Fut: Future<Output = ()>,
+    // The handler hands the data stream back, so it stays open until the
+    // TNC has disconnected (as the Python adapter does).
+    Fut: Future<Output = TcpStream>,
 {
     // Retry the TNC with backoff (1 s doubling to 60 s) while it is absent.
     let mut backoff = Duration::from_secs(1);
@@ -283,11 +285,12 @@ where
                 };
                 ctl.reset_session_state();
                 eprintln!("[ocp tnc] {ln}");
-                handler(data, ctl.signals()).await;
+                let old = handler(data, ctl.signals()).await;
                 if !ctl.disconnected() {
                     let _ = ctl.send("DISCONNECT").await;
                     ctl.wait_disconnected(Duration::from_secs(120)).await;
                 }
+                drop(old);
                 // Mercury may refuse a new data connection until it has
                 // dropped the old one.
                 let mut reopened = None;

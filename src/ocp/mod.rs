@@ -206,7 +206,8 @@ pub async fn run_responder(cfg: OcpConfig) {
     let res = tnc::listen(cfg.tnc_port, &cfg.mycall, |data, signals| {
         let (rcfg, store, log) = (&rcfg, &store, &log);
         async move {
-            let (r, w) = data.into_split();
+            let mut data = data;
+            let (r, w) = data.split();
             let rep = session::respond(rcfg, store, signals, r, w).await;
             eprintln!(
                 "OCP session from {:?}: offered={} wanted={} custody_records={} end: {}",
@@ -219,6 +220,7 @@ pub async fn run_responder(cfg: OcpConfig) {
             if let Err(e) = append_custody_given(log, &rep) {
                 eprintln!("OCP custody log {}: {e}", log.display());
             }
+            data
         }
     })
     .await;

@@ -254,11 +254,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         }
     }
 
-    /// Send ERROR, close our side, and end the session.
+    /// Send ERROR and end the session. The stream itself is not shut down
+    /// here: over Mercury the TNC adapter owns teardown (DISCONNECT after
+    /// the TX buffer drains), as in the Python adapter.
     async fn fail(&mut self, code: u8, reason: &str) -> Stop {
         let _ = self.w.write_all(&wire::encode_error(code, reason)).await;
         let _ = self.w.flush().await;
-        let _ = self.w.shutdown().await;
         Stop(SessionEnd::SentError {
             code,
             reason: reason.to_string(),
@@ -267,7 +268,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
 
     async fn close(&mut self) {
         let _ = self.w.flush().await;
-        let _ = self.w.shutdown().await;
     }
 }
 
@@ -780,6 +780,10 @@ where
     }
 
     link.set_phase("items");
+    // The whole ITEM stream and END go to the link in one write, as in the
+    // prototype, so the modem sees one contiguous burst rather than a
+    // trickle of small writes.
+    let mut burst = Vec::new();
     for w in &wants {
         let data = &items[w.index as usize].data;
         for r in &w.ranges {
@@ -792,14 +796,14 @@ where
             let mut o = start;
             while o < end {
                 let e = end.min(o + wire::ITEM_CHUNK);
-                link.send(&wire::encode_item(w.index, o as u64, &data[o..e]))
-                    .await?;
+                burst.extend(wire::encode_item(w.index, o as u64, &data[o..e]));
                 rep.item_bytes_sent += (e - o) as u64;
                 o = e;
             }
         }
     }
-    link.send(&wire::encode_empty(wire::END)).await?;
+    burst.extend(wire::encode_empty(wire::END));
+    link.send(&burst).await?;
     link.flush().await?;
 
     link.set_phase("custody");

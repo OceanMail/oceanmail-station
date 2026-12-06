@@ -270,11 +270,14 @@ async fn do_send(a: &Args) -> Result<u8, String> {
             return Ok(3);
         };
         let signals = s.ctl.signals();
-        let (r, w) = s.data.into_split();
+        // The data stream stays open until the TNC has disconnected, as in
+        // the Python adapter; only then is it dropped.
+        let (r, w) = s.data.split();
         let rep = session::call(&cfg, &items, signals, r, w)
             .await
             .map_err(|e| e.to_string())?;
         s.ctl.drain_and_disconnect(o.drain_timeout).await;
+        drop(s);
         rep
     };
 
@@ -398,9 +401,11 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
     tnc::listen(port, &station, |data, signals| {
         let (cfg, store, dir) = (&cfg, &store, &dir);
         async move {
-            let (r, w) = data.into_split();
+            let mut data = data;
+            let (r, w) = data.split();
             let rep = session::respond(cfg, store, signals, r, w).await;
             record_given(dir, &rep);
+            data
         }
     })
     .await

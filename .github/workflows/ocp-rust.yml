@@ -34,8 +34,8 @@ on:
         description: "hops in the chain"
         default: "1"
       seed:
-        description: "seed"
-        default: "1"
+        description: "seeds, space separated"
+        default: "1 2 3"
 
 permissions:
   contents: read
@@ -102,29 +102,47 @@ jobs:
           PROFILE: ${{ inputs.profile || 'good' }}
           WORKLOAD: ${{ inputs.workload || 'small' }}
           HOPS: ${{ inputs.hops || '1' }}
-          SEED: ${{ inputs.seed || '1' }}
+          SEEDS: ${{ inputs.seed || '1 2 3' }}
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
           mkdir -p "$RUNNER_TEMP/s0res"
-          # Only the Rust run gates this job; the Python run is the comparison.
+          # Only the Rust runs gate this job; the Python runs are the comparison.
           rc=0
-          for impl in rust python; do
-            out="$RUNNER_TEMP/s0res/c4-$impl-$PROFILE-$WORKLOAD-h$HOPS-s$SEED.json"
-            sudo -E python3 lab/s0-sim/arm_c4.py --impl "$impl" --ocp-bin "$RUNNER_TEMP/oceanmail-ocp" \
-              --profile "$PROFILE" --workload "$WORKLOAD" --hops "$HOPS" --seed "$SEED" \
-              --out "$out" > "${out%.json}.log" 2>&1 || { [ "$impl" = rust ] && rc=1; true; }
-            # keep sender and listener logs: they show why a session ended
-            sfx=""; [ "$impl" = rust ] && sfx="-rs"
-            run="/tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED$sfx"
-            mkdir -p "$RUNNER_TEMP/s0res/logs-$impl"
-            sudo sh -c "cp $run/ocp-N*/*.log '$RUNNER_TEMP/s0res/logs-$impl/'" || true
+          for SEED in $SEEDS; do
+            for impl in rust python; do
+              out="$RUNNER_TEMP/s0res/c4-$impl-$PROFILE-$WORKLOAD-h$HOPS-s$SEED.json"
+              sudo -E python3 lab/s0-sim/arm_c4.py --impl "$impl" --ocp-bin "$RUNNER_TEMP/oceanmail-ocp" \
+                --profile "$PROFILE" --workload "$WORKLOAD" --hops "$HOPS" --seed "$SEED" \
+                --out "$out" > "${out%.json}.log" 2>&1 || { [ "$impl" = rust ] && rc=1; true; }
+              # keep sender and listener logs: they show why a session ended
+              sfx=""; [ "$impl" = rust ] && sfx="-rs"
+              run="/tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED$sfx"
+              mkdir -p "$RUNNER_TEMP/s0res/logs-$impl-s$SEED"
+              sudo sh -c "for d in $run/ocp-N*; do for f in \$d/*.log; do cp \$f '$RUNNER_TEMP/s0res/logs-$impl-s$SEED/'\$(basename \$d)-\$(basename \$f); done; done" || true
+              if [ "$impl" = rust ] && [ -f "$out" ]; then
+                python3 -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r['completion']==1.0 else 1)" "$out" || rc=1
+              fi
+            done
           done
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+          # Print the comparison into the job log (artifacts may be unreachable for reviewers).
           for f in "$RUNNER_TEMP"/s0res/c4-*.json; do
-            python3 -c "import json,sys; r=json.load(open(sys.argv[1])); print(sys.argv[1].rsplit('/',1)[-1], r['implementation'], 'completion', r['completion'], 'airtime_s/KB', r['airtime_s_per_delivered_kb'])" "$f"
+            python3 - "$f" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          assert r["evidence_level"] == "SIMULATOR"
+          t = r.get("total", {})
+          print(sys.argv[1].rsplit("/", 1)[-1], r["implementation"], "completion", r["completion"],
+                "airtime_s/KB", r["airtime_s_per_delivered_kb"], "airtime_total_s", t.get("airtime_total_s"),
+                "tnc_up/object", r.get("tnc_up_per_object"),
+                "attempts", [[(x["rc"], x["wall_s"]) for x in h["attempts"]] for h in r.get("hop_results", [])])
+          PY
           done
-          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR'; assert r['implementation']=='rust-station'; assert r['completion']==1.0, r" \
-            "$RUNNER_TEMP/s0res/c4-rust-${{ inputs.profile || 'good' }}-${{ inputs.workload || 'small' }}-h${{ inputs.hops || '1' }}-s${{ inputs.seed || '1' }}.json"
+          for d in "$RUNNER_TEMP"/s0res/logs-*; do
+            for f in "$d"/*sender*.log "$d"/*listener.log; do
+              [ -f "$f" ] && { echo "== $f"; tail -n 8 "$f"; }
+            done
+          done
           exit $rc
       - name: Summarize
         if: always()
