@@ -193,13 +193,24 @@ def do_listen(a):
                 ctl.send("DISCONNECT")
                 ctl.disc.wait(120)
             log("session ended rc=%s" % child.returncode)
-            # fresh data connection for the next session
+            # fresh data connection for the next session; Mercury may refuse
+            # it until it has dropped the old one
             try:
                 data.close()
             except OSError:
                 pass
-            data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
-            data.settimeout(None)
+            data = None
+            for _ in range(60):
+                try:
+                    data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
+                    data.settimeout(None)
+                    break
+                except OSError:
+                    time.sleep(1)
+            if data is None:
+                log("could not reopen the data port")
+                break
+            log("listening")
         time.sleep(1)
 
 
