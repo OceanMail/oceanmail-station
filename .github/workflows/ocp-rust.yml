@@ -119,6 +119,7 @@ jobs:
               run="/tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED$sfx"
               mkdir -p "$RUNNER_TEMP/s0res/logs-$impl-s$SEED"
               sudo sh -c "for d in $run/ocp-N*; do for f in \$d/*.log; do cp \$f '$RUNNER_TEMP/s0res/logs-$impl-s$SEED/'\$(basename \$d)-\$(basename \$f); done; done" || true
+              sudo sh -c "cp $run/tnc-*-ctl.log '$RUNNER_TEMP/s0res/logs-$impl-s$SEED/'" || true
               if [ "$impl" = rust ] && [ -f "$out" ]; then
                 python3 -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r['completion']==1.0 else 1)" "$out" || rc=1
               fi
@@ -137,6 +138,10 @@ jobs:
                 "tnc_up/object", r.get("tnc_up_per_object"),
                 "attempts", [[(x["rc"], x["wall_s"]) for x in h["attempts"]] for h in r.get("hop_results", [])])
           PY
+          done
+          # TNC control lines as the counting proxy saw them (time, direction, line), first seed
+          for f in "$RUNNER_TEMP"/s0res/logs-*-s1/tnc-N0-ctl.log; do
+            [ -f "$f" ] && { echo "== $f"; grep -v IAMALIVE "$f" | head -n 60; }
           done
           for d in "$RUNNER_TEMP"/s0res/logs-*; do
             for f in "$d"/*sender*.log "$d"/*caller-tnc.log "$d"/*listener.log; do
