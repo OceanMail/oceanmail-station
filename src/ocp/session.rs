@@ -134,6 +134,8 @@ pub struct ResponderReport {
     pub wanted: usize,
     /// Custody records this responder sent, in order.
     pub custody_given: Vec<CustodyEvent>,
+    /// (phase, ms since session start): when each phase began, plus "end".
+    pub timeline: Vec<(&'static str, u64)>,
     pub end: SessionEnd,
 }
 
@@ -146,6 +148,8 @@ pub struct CallerReport {
     pub custody: Vec<Option<CustodyStatus>>,
     /// Item bytes framed into ITEM messages this session.
     pub item_bytes_sent: u64,
+    /// (phase, ms since session start): when each phase began, plus "end".
+    pub timeline: Vec<(&'static str, u64)>,
     pub end: SessionEnd,
 }
 
@@ -186,6 +190,9 @@ struct Link<R, W> {
     w: W,
     last_rx: Arc<Mutex<Instant>>,
     phase: Arc<Mutex<&'static str>>,
+    started: Instant,
+    /// (phase, milliseconds since session start) for each phase entered.
+    timeline: Vec<(&'static str, u64)>,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
@@ -195,11 +202,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
             w,
             last_rx: Arc::new(Mutex::new(Instant::now())),
             phase: Arc::new(Mutex::new("hello")),
+            started: Instant::now(),
+            timeline: vec![("hello", 0)],
         }
     }
 
-    fn set_phase(&self, p: &'static str) {
+    fn set_phase(&mut self, p: &'static str) {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = p;
+        self.mark(p);
+    }
+
+    /// Record a timeline point (diagnostics only; nothing goes on the wire).
+    fn mark(&mut self, what: &'static str) {
+        self.timeline
+            .push((what, self.started.elapsed().as_millis() as u64));
     }
 
     fn phase(&self) -> &'static str {
@@ -353,6 +369,7 @@ where
         offered: 0,
         wanted: 0,
         custody_given: Vec::new(),
+        timeline: Vec::new(),
         end: SessionEnd::Complete,
     };
     let last_rx = link.last_rx.clone();
@@ -368,6 +385,8 @@ where
         Err(Stop(end)) => end,
     };
     link.close().await;
+    link.mark("end");
+    rep.timeline = std::mem::take(&mut link.timeline);
     rep
 }
 
@@ -683,6 +702,7 @@ where
         version: None,
         custody: vec![None; items.len()],
         item_bytes_sent: 0,
+        timeline: Vec::new(),
         end: SessionEnd::Complete,
     };
     if let Some(p) = &signals.progress {
@@ -701,6 +721,8 @@ where
         Err(Stop(end)) => end,
     };
     link.close().await;
+    link.mark("end");
+    rep.timeline = std::mem::take(&mut link.timeline);
     Ok(rep)
 }
 

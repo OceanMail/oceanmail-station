@@ -127,7 +127,8 @@ impl Control {
     /// Wait for the buffer to drain (BUFFER 0 after it was non-zero) before
     /// tearing down, then DISCONNECT and wait for DISCONNECTED.
     pub async fn drain_and_disconnect(&mut self, drain_limit: Duration) {
-        let end = Instant::now() + drain_limit;
+        let t0 = Instant::now();
+        let end = t0 + drain_limit;
         while !self.disconnected() && Instant::now() < end {
             let drained = {
                 let b = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,10 +139,16 @@ impl Control {
             }
             sleep(Duration::from_millis(500)).await;
         }
+        let drained_at = t0.elapsed();
         if !self.disconnected() {
             let _ = self.send("DISCONNECT").await;
             self.wait_disconnected(Duration::from_secs(180)).await;
         }
+        eprintln!(
+            "[ocp tnc] teardown: drain {:.1}s, disconnected after {:.1}s",
+            drained_at.as_secs_f64(),
+            t0.elapsed().as_secs_f64()
+        );
     }
 }
 
@@ -245,6 +252,10 @@ pub async fn call(o: &CallOptions) -> io::Result<Option<CallSession>> {
             )
             .await;
         if ln.as_deref().is_some_and(|l| l.starts_with("CONNECTED")) {
+            eprintln!(
+                "[ocp tnc] {} (attempt {attempt})",
+                ln.as_deref().unwrap_or("")
+            );
             ctl.reset_session_state();
             ctl.progress.mark();
             return Ok(Some(CallSession { ctl, data }));

@@ -113,7 +113,20 @@ fn now() -> f64 {
 }
 
 fn log(role: &str, msg: &str) {
-    eprintln!("[ocp-rs {role}] {msg}");
+    let t = time::OffsetDateTime::now_utc();
+    eprintln!(
+        "[ocp-rs {role} {:02}:{:02}:{:02}] {msg}",
+        t.hour(),
+        t.minute(),
+        t.second()
+    );
+}
+
+fn timeline(t: &[(&'static str, u64)]) -> String {
+    t.iter()
+        .map(|(p, ms)| format!("{p}@{:.1}s", *ms as f64 / 1000.0))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Append one JSON line and fsync, as the prototype's `jlog`.
@@ -307,14 +320,15 @@ async fn do_send(a: &Args) -> Result<u8, String> {
     log(
         "send",
         &format!(
-            "{}: custody {}/{} item_bytes={} rc={code}",
+            "{}: custody {}/{} item_bytes={} rc={code} timeline: {}",
             rep.end,
             rep.custody
                 .iter()
                 .filter(|c| **c == Some(session_stored()))
                 .count(),
             items.len(),
-            rep.item_bytes_sent
+            rep.item_bytes_sent,
+            timeline(&rep.timeline)
         ),
     );
     Ok(code)
@@ -353,12 +367,13 @@ fn record_given(store_dir: &Path, rep: &ResponderReport) {
     log(
         "recv",
         &format!(
-            "peer {:?} offer={} want={} custody={} end: {}",
+            "peer {:?} offer={} want={} custody={} end: {} timeline: {}",
             rep.peer_station,
             rep.offered,
             rep.wanted,
             rep.custody_given.len(),
-            rep.end
+            rep.end,
+            timeline(&rep.timeline)
         ),
     );
 }
