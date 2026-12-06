@@ -141,7 +141,11 @@ if [ "$1" = configure ]; then
 POSTINST
 dsh_postinst oceanmail-station.service
 cat <<'POSTINST'
-    systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
+    # Start it when enabled (also after remove + reinstall, when prerm
+    # stopped it); restart picks up a new binary on upgrade.
+    if [ "$(systemctl is-enabled oceanmail-station.service 2>/dev/null || true)" = enabled ]; then
+        systemctl restart oceanmail-station.service >/dev/null 2>&1 || true
+    fi
 fi
 POSTINST
 } > "$R/DEBIAN/postinst"
