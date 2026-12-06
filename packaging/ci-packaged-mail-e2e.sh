@@ -60,7 +60,11 @@ collect() {
 fail() {
     printf 'FAIL: %s\n' "$1" >&2
     collect
-    for f in "$EV"/*/journal.txt; do printf -- '--- tail %s\n' "$f" >&2; tail -n 60 "$f" >&2; done
+    for c in "$A" "$B"; do
+        printf -- '--- %s: uustat -a, spool, UUCP log, mailboxes\n' "$c" >&2
+        docker exec "$c" sh -c 'uustat -a; find /var/spool/uucp -type f | head -40; tail -n 40 /var/log/uucp/Log /var/log/uucp/Debug 2>/dev/null; ls -l /var/mail' >&2 2>&1 || true
+    done
+    for f in "$EV"/*/journal.txt; do printf -- '--- tail %s (queue observer lines dropped)\n' "$f" >&2; grep -v 'queue observer' "$f" | tail -n 60 >&2; done
     exit 1
 }
 
@@ -187,8 +191,10 @@ EOF
     wait_for 30 "Station observer saw the message in Postfix ($tag)" docker exec "$fc" sh -c \
         "curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q '$to'"
     docker exec "$fc" sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
-    wait_for 60 "Postfix handed the message to UUCP ($tag)" docker exec "$fc" sh -c 'uustat -a | grep -q rmail'
-    docker exec "$fc" uustat -a | tee "$EV/uustat-queued-$tag.txt"
+    # Taylor UUCP queues the job as a C. command file in the peer's spool.
+    wait_for 60 "Postfix handed the message to UUCP ($tag)" docker exec "$fc" sh -c \
+        'find /var/spool/uucp -type f -name "C.*" | grep -q .'
+    docker exec "$fc" sh -c 'uustat -a; find /var/spool/uucp -type f' | tee "$EV/uustat-queued-$tag.txt"
     if docker exec "$tc" grep -qs "$mid" "/var/mail/$mbox"; then
         fail "mail delivered before any UUCP call ($tag)"
     fi
@@ -198,7 +204,7 @@ EOF
         || fail "uucp poll service failed or timed out ($tag)"
     printf 'uucico session took %ss\n' "$((SECONDS - t0))" | tee "$EV/session-seconds-$tag.txt"
     wait_for 120 "far-side mailbox has $mid ($tag)" docker exec "$tc" grep -q "$mid" "/var/mail/$mbox"
-    docker exec "$fc" sh -c 'uustat -a | grep -c rmail || true' | tee "$EV/uustat-after-$tag.txt"
+    docker exec "$fc" sh -c 'find /var/spool/uucp -type f -name "C.*" | wc -l' | tee "$EV/uustat-after-$tag.txt"
     [ "$(cat "$EV/uustat-after-$tag.txt")" = 0 ] || fail "UUCP job still queued after delivery ($tag)"
     docker exec "$fc" curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history >"$EV/history-$tag.json"
     python3 - "$EV/history-$tag.json" "$to" <<'PY' || fail "Station evidence did not record left_postfix_queue ($tag)"
