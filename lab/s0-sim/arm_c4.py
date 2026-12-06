@@ -80,18 +80,20 @@ def main():
         open(os.path.join(dirs["N0"], "queue", "mail-%03d" % k), "wb").write(o)
     lab = s0lib.Lab(run_dir, names, links, a.profile, seed=1000 * a.seed + 7, slot=a.slot)
     listeners = []
+    lmap = {}
     hops = []
     drop_state = {}
     try:
         lab.start()
         for n in names[1:]:
             lp = os.path.join(dirs[n], "listener.log")
-            listeners.append(subprocess.Popen(
+            lmap[n] = subprocess.Popen(
                 [sys.executable, os.path.join(HERE, "mercury_tnc.py"), "listen", "--port",
                  str(lab.ports[n]["tnc"]), "--mycall", n, "--",
                  sys.executable, os.path.join(HERE, "ocp.py"), "recv", "--store",
                  os.path.join(dirs[n], "store"), "--station", n],
-                stdout=subprocess.DEVNULL, stderr=open(lp, "w"), start_new_session=True))
+                stdout=subprocess.DEVNULL, stderr=open(lp, "w"), start_new_session=True)
+            listeners.append(lmap[n])
         for n in names[1:]:
             lp = os.path.join(dirs[n], "listener.log")
             t_end = time.time() + 120
@@ -101,6 +103,13 @@ def main():
         for h in range(a.hops):
             src, dst = names[h], names[h + 1]
             if h > 0:
+                # Mercury serves one TNC client: the relay stops listening
+                # before it calls the next hop (a Station would multiplex)
+                try:
+                    os.killpg(lmap[src].pid, 9)
+                except ProcessLookupError:
+                    pass
+                time.sleep(3)
                 # relay forwards what it holds custody of
                 st = os.path.join(dirs[src], "store")
                 for f in sorted(os.listdir(st)):
