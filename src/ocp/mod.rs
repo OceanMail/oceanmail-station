@@ -237,4 +237,8 @@ fn parse_band(v: &str) -> Result<u8, String> {
 }
 
 #[cfg(test)]
+mod conformance;
+#[cfg(test)]
+mod robustness;
+#[cfg(test)]
 mod tests;

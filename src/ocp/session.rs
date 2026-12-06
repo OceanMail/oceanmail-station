@@ -545,7 +545,8 @@ where
                 }
                 let end = end.unwrap_or(0);
                 if chunk.data.is_empty() {
-                    continue;
+                    // Same rule as the hardened prototype: an ITEM carries bytes.
+                    return Err(link.fail(wire::ERR_MALFORMED, "empty ITEM").await);
                 }
                 store
                     .write(&e.fp, chunk.offset, chunk.data)
