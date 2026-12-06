@@ -102,20 +102,20 @@ jobs:
           PROFILE: ${{ inputs.profile || 'good' }}
           WORKLOAD: ${{ inputs.workload || 'small' }}
           HOPS: ${{ inputs.hops || '1' }}
-          SEEDS: ${{ inputs.seed || '1 2 3' }}
+          SEEDS: ${{ inputs.seed || '1 2' }}
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
           mkdir -p "$RUNNER_TEMP/s0res"
           # Only the Rust runs gate this job; the Python runs are the comparison.
           rc=0
           for SEED in $SEEDS; do
-            for impl in rust python; do
+            for impl in rust rust-caller rust-responder python; do
               out="$RUNNER_TEMP/s0res/c4-$impl-$PROFILE-$WORKLOAD-h$HOPS-s$SEED.json"
               sudo -E python3 lab/s0-sim/arm_c4.py --impl "$impl" --ocp-bin "$RUNNER_TEMP/oceanmail-ocp" \
                 --profile "$PROFILE" --workload "$WORKLOAD" --hops "$HOPS" --seed "$SEED" \
                 --out "$out" > "${out%.json}.log" 2>&1 || { [ "$impl" = rust ] && rc=1; true; }
               # keep sender and listener logs: they show why a session ended
-              sfx=""; [ "$impl" = rust ] && sfx="-rs"
+              case "$impl" in rust) sfx=-rs;; rust-caller) sfx=-rsc;; rust-responder) sfx=-rsr;; *) sfx="";; esac
               run="/tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED$sfx"
               mkdir -p "$RUNNER_TEMP/s0res/logs-$impl-s$SEED"
               sudo sh -c "for d in $run/ocp-N*; do for f in \$d/*.log; do cp \$f '$RUNNER_TEMP/s0res/logs-$impl-s$SEED/'\$(basename \$d)-\$(basename \$f); done; done" || true

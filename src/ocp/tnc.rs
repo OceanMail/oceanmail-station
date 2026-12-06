@@ -43,6 +43,19 @@ pub struct Control {
     progress: LinkProgress,
 }
 
+/// Wall-clock time for log lines, so adapter events can be lined up with
+/// the simulator's and the prototype's logs.
+fn ts() -> String {
+    let t = time::OffsetDateTime::now_utc();
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.millisecond()
+    )
+}
+
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
@@ -145,7 +158,8 @@ impl Control {
             self.wait_disconnected(Duration::from_secs(180)).await;
         }
         eprintln!(
-            "[ocp tnc] teardown: drain {:.1}s, disconnected after {:.1}s",
+            "[ocp tnc {}] teardown: drain {:.1}s, disconnected after {:.1}s",
+            ts(),
             drained_at.as_secs_f64(),
             t0.elapsed().as_secs_f64()
         );
@@ -253,14 +267,18 @@ pub async fn call(o: &CallOptions) -> io::Result<Option<CallSession>> {
             .await;
         if ln.as_deref().is_some_and(|l| l.starts_with("CONNECTED")) {
             eprintln!(
-                "[ocp tnc] {} (attempt {attempt})",
+                "[ocp tnc {}] {} (attempt {attempt})",
+                ts(),
                 ln.as_deref().unwrap_or("")
             );
             ctl.reset_session_state();
             ctl.progress.mark();
             return Ok(Some(CallSession { ctl, data }));
         }
-        eprintln!("[ocp tnc] connect attempt {attempt} failed: {ln:?}");
+        eprintln!(
+            "[ocp tnc {}] connect attempt {attempt} failed: {ln:?}",
+            ts()
+        );
     }
     Ok(None)
 }
@@ -283,7 +301,10 @@ where
             ctl.send(&format!("MYCALL {mycall}")).await?;
             ctl.send("LISTEN ON").await?;
             let mut data = open_data(port).await?;
-            eprintln!("[ocp tnc] listening on TNC port {port} as {mycall}");
+            eprintln!(
+                "[ocp tnc {}] listening on TNC port {port} as {mycall}",
+                ts()
+            );
             loop {
                 let Some(ln) = ctl
                     .wait_line(
@@ -295,7 +316,7 @@ where
                     break;
                 };
                 ctl.reset_session_state();
-                eprintln!("[ocp tnc] {ln}");
+                eprintln!("[ocp tnc {}] {ln}", ts());
                 let old = handler(data, ctl.signals()).await;
                 if !ctl.disconnected() {
                     let _ = ctl.send("DISCONNECT").await;
@@ -317,7 +338,7 @@ where
                 match reopened {
                     Some(d) => data = d,
                     None => {
-                        eprintln!("[ocp tnc] could not reopen the data port");
+                        eprintln!("[ocp tnc {}] could not reopen the data port", ts());
                         break;
                     }
                 }
@@ -328,7 +349,8 @@ where
             Ok(()) => backoff = Duration::from_secs(1),
             Err(e) => {
                 eprintln!(
-                    "[ocp tnc] TNC connection: {e}; retry in {}s",
+                    "[ocp tnc {}] TNC connection: {e}; retry in {}s",
+                    ts(),
                     backoff.as_secs()
                 );
             }
