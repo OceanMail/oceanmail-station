@@ -5,9 +5,10 @@ Status: laboratory read API, loopback only. Adds the read endpoints that the
 `docs/design/mockups/2026-12-station-ui/`). Queue cancel/retry, gateway/relay
 settings and any write path are **not** included.
 
-LAN exposure remains blocked: `parse_loopback_bind` is unchanged. The proposed
-crew-device authentication model for the boat network is ADR-013 in
-`OceanMail/oceanmail-project` (draft, not accepted).
+The plain HTTP listener stays loopback only (`parse_loopback_bind`). Crew
+devices on the vessel network reach the same routes through the ADR-013 TLS
+listener with paired-device tokens ([DEVICE_PAIRING.md](DEVICE_PAIRING.md));
+ADR-013 is accepted in `OceanMail/oceanmail-project`.
 
 ## Authentication and permissions
 
@@ -28,13 +29,67 @@ with no SQLite or path detail).
 
 `outbound_evidence_read` is a new, **vessel-wide** permission: the trail
 contains sender and recipient addresses of any observed job. It is an
-operator/diagnostic grant, not an account-scoped one. An account-scoped trail
-for a user's own Sent mail needs a recorded message-to-account binding that
-does not exist yet; ADR-013 proposes it. Until then Desktop must not show
-this vessel-wide data inside one user's Sent view.
+operator/diagnostic grant, not an account-scoped one. Desktop must not show
+this vessel-wide data inside one user's Sent view; it uses the per-account
+routes below instead.
 
 The pre-existing evidence routes (`/api/v1/queues/outbound*`) stay
 unauthenticated loopback lab diagnostics, unchanged by this slice.
+
+## Per-account Sent evidence (ADR-013 §5)
+
+| Route | Permission | Scope |
+| --- | --- | --- |
+| `GET /api/v1/accounts/{account_id}/sent?limit=` | account grant `sent_evidence_read` | This account's submitted messages, newest first, with `strongest_recorded_step`. `limit` 1..=500, default 50. |
+| `GET /api/v1/accounts/{account_id}/messages/{observation_id}/evidence` | account grant `sent_evidence_read` | The trail above plus `submission_account`. |
+| `GET /api/v1/accounts/{account_id}/messages/evidence?message_id=` | account grant `sent_evidence_read` | Same, through the Message-ID map. |
+
+The account grant comes only from the account holder's own mail credential
+([DEVICE_PAIRING.md](DEVICE_PAIRING.md), account grants). It is checked before
+any lookup. No Station permission, role or device trust substitutes for it.
+
+**Binding.** A message belongs to an account only when Postfix reported, at end
+of data, that the SMTP client authenticated (SMTP AUTH) as that account. The
+Station runs a Postfix policy service for this on a Unix socket
+(`OCEANMAIL_SUBMISSION_POLICY_SOCKET`). It accepts a connection only when the
+kernel-reported peer uid is the Postfix user (`postfix`, or
+`OCEANMAIL_POSTFIX_UID`); anything else is closed unanswered, so no other
+local process can forge a binding. It records
+`(queue_id, sasl_username, sasl_method, time)` and always answers
+`action=DUNNO`: it never accepts, rejects or delays mail.
+
+Socket directory (the Debian package creates it when Postfix is installed):
+`install -d -o oceanmail -g postfix -m 2750 /var/spool/postfix/oceanmail`.
+The setgid bit gives the socket group `postfix`; the Station sets mode 0660.
+The path sits inside the Postfix queue directory so a chrooted `smtpd` reaches
+it. Postfix side:
+
+```
+smtpd_sasl_auth_enable = yes
+smtpd_end_of_data_restrictions =
+    check_policy_service { unix:oceanmail/policy, default_action=DUNNO }
+```
+
+`default_action=DUNNO` keeps mail flowing while the Station is down. A record
+matches an observed job with the same queue id when it was written between
+300 s before and 3600 s after the queue file's arrival time. The job has no
+binding if records in that window name more than one account, or if a
+record also falls inside the window of another observed job with the same
+queue id (queue id reuse).
+
+No binding means the message is in no account view (`404`, the same answer as
+for another account's message or an unknown one). That covers mail injected
+locally with `sendmail`, unauthenticated SMTP, and mail accepted while the
+policy service was not running. The binding says who submitted the message;
+it is not evidence of any transfer step.
+
+Verified 2026-12-06 (INTEGRATION, cloud container, not a boat): Postfix 3.8.6
+(chrooted `smtpd`) with Dovecot 2.3.21 SASL. An authenticated submission was
+bound to `alice` (`sasl_method` PLAIN); a forged request from a root process
+on the socket was refused unanswered; local `sendmail` mail and mail accepted while the
+Station was stopped were unbound and accepted normally. `alice/sent` listed
+only the bound job; `bob/sent` was empty; `bob` got `404` and an ungranted
+account `403` for alice's message.
 
 ## Evidence trail rules
 
