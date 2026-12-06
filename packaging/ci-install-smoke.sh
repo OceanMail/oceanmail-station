@@ -88,8 +88,11 @@ setpriv --reuid uucp --regid uucp --init-groups \
 UUCPD_PID=$!
 sleep 8
 kill -0 "$UUCPD_PID" 2>/dev/null || fail "uucpd exited"
-ss -tnp | grep ':8300' | tee "$EV/tnc-connections.txt"
-grep -q 'uucpd' "$EV/tnc-connections.txt" || fail "uucpd did not connect to the Mercury TNC"
+# uucpd runs as uucp now, and an unprivileged container's root cannot read
+# another user's /proc fds, so `ss -p` shows no process name. Match the
+# connection to the TNC by its socket owner (uid) instead.
+ss -tne state established '( dport = :8300 )' | tee "$EV/tnc-connections.txt"
+grep -q "uid:$(id -u uucp) " "$EV/tnc-connections.txt" || fail "uucpd (uucp) did not connect to the Mercury TNC"
 # PTT through Hamlib NET: ask rigctld for PTT state (dummy rig) and record.
 printf 't\n' | timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4532; cat >&3; timeout 2 cat <&3' | tee "$EV/rigctld-ptt.txt" || true
 
