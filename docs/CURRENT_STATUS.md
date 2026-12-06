@@ -92,8 +92,9 @@ observer is off unless configured.
 
 ADR-013 crew-device pairing (one-time codes, Ed25519 device keys, 1-hour
 in-memory tokens, admin device management, console bootstrap tool) is
-implemented on loopback; see [`DEVICE_PAIRING.md`](DEVICE_PAIRING.md). The TLS
-LAN listener is the next slice.
+implemented, with an optional TLS 1.3 vessel-network listener using a
+Station-local CA that serves only authenticated routes; see
+[`DEVICE_PAIRING.md`](DEVICE_PAIRING.md).
 
 The legacy evidence API remains unauthenticated loopback laboratory diagnostics;
 `api_authentication` remains false for that API as a whole. Never use these routes

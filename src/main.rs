@@ -1,14 +1,15 @@
 use axum::{extract::Extension, routing::get, Json};
 use oceanmail_station::auth::{build_auth_router, LabAuth};
 use oceanmail_station::devices::{build_device_router, DeviceApiState, DeviceRegistry};
+use oceanmail_station::lan_tls::{default_tls_dir, ensure_tls_material, parse_sans, TlsListener};
 use oceanmail_station::radio_observer::{
     parse_rigctld_addr, radio_observer_loop, RadioObservation, SharedRadioObservation,
 };
 use oceanmail_station::status_api::{build_status_router, StatusApiState};
 use oceanmail_station::{
-    build_router, default_state_db_path, default_station_name, initialize_station, now_unix,
-    parse_loopback_bind, parse_postqueue_json_lines, reconcile_outbound_snapshot, AnyError,
-    AppState,
+    build_health_router, build_router, default_state_db_path, default_station_name,
+    initialize_station, now_unix, parse_loopback_bind, parse_postqueue_json_lines,
+    reconcile_outbound_snapshot, AnyError, AppState,
 };
 use serde::Serialize;
 use std::{env, io, path::PathBuf, sync::Arc};
@@ -105,21 +106,54 @@ async fn main() -> Result<(), AnyError> {
         Err(_) => Arc::new(RwLock::new(RadioObservation::not_configured())),
     };
 
-    let auth_for_devices = auth.clone();
+    // ADR-013 §1: optional TLS listener for crew devices on the vessel
+    // network. Fails startup on bad configuration rather than falling back.
+    let lan = match env::var("OCEANMAIL_LAN_TLS_BIND") {
+        Ok(value) => {
+            let address: std::net::SocketAddr = value.parse()?;
+            let sans = parse_sans(&env::var("OCEANMAIL_TLS_SANS").unwrap_or_default())?;
+            let material =
+                ensure_tls_material(&default_tls_dir(&db_path), &station.station_id, sans)?;
+            Some((address, material))
+        }
+        Err(_) => None,
+    };
+    let ca_sha256 = lan.as_ref().map(|(_, m)| m.ca_sha256.clone());
+
     let status = StatusApiState {
         db_path: db_path.clone(),
         auth: auth.clone(),
         radio,
     };
+    let devices = DeviceApiState {
+        auth: auth.clone(),
+        registry,
+        db_path: db_path.clone(),
+        ca_sha256,
+    };
+    // Authenticated routes only (plus health). Legacy unauthenticated lab
+    // diagnostics are never mounted on the LAN listener.
+    let authenticated = build_auth_router(auth)
+        .merge(build_status_router(status))
+        .merge(build_device_router(devices));
+
+    if let Some((address, material)) = lan {
+        let listener = TlsListener::bind(address, material.server_config.clone()).await?;
+        eprintln!(
+            "oceanmail-station TLS LAN listener on https://{} ca_sha256={}",
+            axum::serve::Listener::local_addr(&listener)?,
+            material.ca_sha256
+        );
+        let lan_app = build_health_router(state.clone()).merge(authenticated.clone());
+        tokio::spawn(async move {
+            if let Err(err) = axum::serve(listener, lan_app).await {
+                eprintln!("TLS LAN listener stopped: {err}");
+            }
+        });
+    }
 
     let app = build_router(state)
-        .merge(build_auth_router(auth))
-        .merge(build_status_router(status))
-        .merge(build_device_router(DeviceApiState {
-            auth: auth_for_devices,
-            registry,
-            db_path: db_path.clone(),
-        }))
+        .merge(authenticated)
         .route("/api/v1/security/storage", get(storage_security))
         .route(
             "/api/v1/queues/outbound/observer",

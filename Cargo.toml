@@ -10,11 +10,16 @@ axum = "0.8"
 ed25519-dalek = "2"
 getrandom = "0.4"
 libc = "0.2"
+pem = "3"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2.6"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+time = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "process", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 

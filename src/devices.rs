@@ -162,6 +162,8 @@ pub struct PairingCode {
     pub code: String,
     pub expires_at_unix: i64,
     pub permissions: Vec<StationPermission>,
+    /// SHA-256 of the Station CA the device must pin (TLS LAN listener).
+    pub ca_sha256: Option<String>,
 }
 
 /// Create a one-time code. Used by the admin API and the console tool.
@@ -202,6 +204,7 @@ pub fn create_pairing_code(
         code: display_code(&code),
         expires_at_unix: expires,
         permissions,
+        ca_sha256: None,
     })
 }
 
@@ -594,6 +597,7 @@ pub struct DeviceApiState {
     pub auth: LabAuth,
     pub registry: DeviceRegistry,
     pub db_path: PathBuf,
+    pub ca_sha256: Option<String>,
 }
 
 pub fn build_device_router(state: DeviceApiState) -> Router {
@@ -639,7 +643,10 @@ async fn create_pairing(
         Err(err) => return err.into_response(),
     };
     match create_pairing_code(&state.db_path, &body.permissions, &actor, crate::now_unix()) {
-        Ok(code) => private_response(code, StatusCode::CREATED),
+        Ok(mut code) => {
+            code.ca_sha256 = state.ca_sha256.clone();
+            private_response(code, StatusCode::CREATED)
+        }
         Err(_) => unavailable(),
     }
 }
