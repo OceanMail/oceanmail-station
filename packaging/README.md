@@ -45,7 +45,7 @@ oceanmail-peer add gw1 --mail-domain <gateway domain> --default-route
 `oceanmail-station-setup` records the Grid name (the call sign, stored
 lowercase per ADR-011) as the UUCP node name, points UUCP's `HFP` port at
 HERMES `uuport -c \Z` (one uucpd serves every peer), sets Postfix to deliver
-the Station's own domain locally, listen on loopback only and route other
+the Station's own domain locally, listen on 127.0.0.1 only and route other
 domains through `transport_maps`. The Grid name is fixed after setup; a
 second run with another name is refused without `--force`.
 Vessels with no call sign use `--boat-name "Sea Witch"`, which draws the ADR-011 interim name (`seawitch-` plus 4 voice-friendly characters); `--suggest-name` prints one without changing anything.
