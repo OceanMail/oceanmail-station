@@ -41,6 +41,10 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 
 A bad value fails startup. With `responder`, items that get custody are **held in the store, not delivered** to any mailbox: the hand-off from OCP store to mail delivery, and what feeds the caller side's queue, are not decided yet. Mercury serves one TNC client, so do not run the OCP responder and HERMES uucpd on the same modem.
 
+## Measurement (ADR-014 rule 6)
+
+`run_matrix.py --arms c4,c4rs --ocp-bin target/release/oceanmail-ocp` runs arm C4 with the Python prototype and with this implementation (`arm_c4.py --impl rust`; `rust-caller` / `rust-responder` put Rust on one side only). First comparison, 2026-12-06, SIMULATOR, one hop: both completed every run on good/moderate × small/medium/attach (n=10 on good/small, n=3 elsewhere), and the airtime ranges overlap in every cell. One-seed differences are timing noise: Mercury's turn count changes from run to run.
+
 ## Evidence
 
 - Custody = "the next hop holds a fingerprint-verified durable copy" (ADR-005). Never delivered, never read.
