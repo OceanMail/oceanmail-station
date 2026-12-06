@@ -151,7 +151,7 @@ fn logs(root: &Path) -> String {
 }
 
 #[test]
-#[ignore = "needs python3; run by .github/workflows/ocp-interop.yml"]
+#[ignore = "needs python3; run by .github/workflows/ocp-rust.yml"]
 fn rust_caller_to_python_responder_then_repeat() {
     let root = tmp("rs2py");
     let (sent, state) = (root.join("sent"), root.join("state"));
@@ -196,7 +196,7 @@ fn rust_caller_to_python_responder_then_repeat() {
 }
 
 #[test]
-#[ignore = "needs python3; run by .github/workflows/ocp-interop.yml"]
+#[ignore = "needs python3; run by .github/workflows/ocp-rust.yml"]
 fn rust_caller_resumes_python_partial() {
     let root = tmp("rs2py-resume");
     let (sent, state) = (root.join("sent"), root.join("state"));
@@ -236,7 +236,7 @@ fn rust_caller_resumes_python_partial() {
 }
 
 #[test]
-#[ignore = "needs python3; run by .github/workflows/ocp-interop.yml"]
+#[ignore = "needs python3; run by .github/workflows/ocp-rust.yml"]
 fn python_caller_to_rust_responder_then_repeat() {
     let root = tmp("py2rs");
     let (sent, state) = (root.join("sent"), root.join("state"));
@@ -269,7 +269,7 @@ fn python_caller_to_rust_responder_then_repeat() {
 }
 
 #[test]
-#[ignore = "needs python3; run by .github/workflows/ocp-interop.yml"]
+#[ignore = "needs python3; run by .github/workflows/ocp-rust.yml"]
 fn rust_responder_refuses_band_with_error_3() {
     let root = tmp("py2rs-band");
     let (sent, state) = (root.join("sent"), root.join("state"));
@@ -306,7 +306,7 @@ fn rust_responder_refuses_band_with_error_3() {
 }
 
 #[test]
-#[ignore = "needs python3; run by .github/workflows/ocp-interop.yml"]
+#[ignore = "needs python3; run by .github/workflows/ocp-rust.yml"]
 fn sealing_mismatch_both_directions() {
     let root = tmp("seal");
     let (sent, state) = (root.join("sent"), root.join("state"));
@@ -346,5 +346,52 @@ fn sealing_mismatch_both_directions() {
     let (rs, py) = rust_caller_python_responder(&root, &recv, &send_rs);
     // prototype responder sends ERROR 2 and exits 5; the Rust caller exits 5
     assert_eq!((rs, py), (5, 5), "{}", logs(&root));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "needs python3; run by .github/workflows/ocp-rust.yml"]
+fn two_hop_chain_python_rust_relay_python() {
+    // N0 (Python caller) -> N1 (Rust responder, then Rust relay caller
+    // with --from-store) -> N2 (Python responder). Spec §5: the relay that
+    // took custody becomes the caller; item and fingerprint unchanged.
+    let root = tmp("chain");
+    let (sent, state) = (root.join("sent"), root.join("state"));
+    let queue = root.join("queue");
+    let items = fill_queue(&queue);
+    let relay = root.join("n1").join("store");
+    let rc = python_caller_rust_responder(
+        &root,
+        &["--store", s(&relay), "--station", "N1"],
+        &[
+            "--queue",
+            s(&queue),
+            "--sent",
+            s(&sent),
+            "--state",
+            s(&state),
+        ],
+    );
+    assert_eq!(rc, 0, "{}", logs(&root));
+    let n2 = root.join("n2").join("store");
+    let relay_state = root.join("n1").join("state");
+    let (rs, py) = rust_caller_python_responder(
+        &root,
+        &["--store", s(&n2), "--station", "N2"],
+        &[
+            "--mycall",
+            "N1",
+            "--from-store",
+            s(&relay),
+            "--state",
+            s(&relay_state),
+        ],
+    );
+    assert_eq!((rs, py), (0, 0), "{}", logs(&root));
+    for d in &items {
+        assert_eq!(fs::read(n2.join(fp_hex(d))).unwrap(), *d);
+        // the relay keeps its copy (ADR-005: no delete-on-handoff)
+        assert!(relay.join(fp_hex(d)).is_file());
+    }
     fs::remove_dir_all(root).unwrap();
 }

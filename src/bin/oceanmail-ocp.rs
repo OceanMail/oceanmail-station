@@ -14,6 +14,9 @@
 //!     1 when some did not, 2 link broke / guard / protocol error,
 //!     3 no session, 5 ERROR exchange (version, sealing, band).
 //!
+//!     With --from-store DIR instead of --queue/--sent, offer every verified
+//!     item a relay's store holds (spec §5); items stay in the store.
+//!
 //! oceanmail-ocp recv   --store DIR --station NAME [--band 1] [--sealing 0]
 //!                      [--accept-bands 1] [--guard-s 900]
 //!     One responder session on stdin/stdout (run under
@@ -182,8 +185,18 @@ fn send_exit(rep: &CallerReport) -> u8 {
 
 async fn do_send(a: &Args) -> Result<u8, String> {
     let mycall = a.req("mycall")?.to_string();
-    let queue = PathBuf::from(a.req("queue")?);
-    let sent = PathBuf::from(a.req("sent")?);
+    // --from-store: a relay offers every verified item it holds custody of
+    // (spec §5). Items stay in the store: handing on is never deletion
+    // (ADR-005 rejects delete-on-handoff).
+    let from_store = a.get("from-store").map(PathBuf::from);
+    let queue = match &from_store {
+        Some(d) => d.clone(),
+        None => PathBuf::from(a.req("queue")?),
+    };
+    let sent = PathBuf::from(a.get("sent").unwrap_or(""));
+    if from_store.is_none() && sent.as_os_str().is_empty() {
+        return Err("--sent is required with --queue".into());
+    }
     let state = PathBuf::from(a.req("state")?);
     let band = a.band()?;
     let mut cfg = CallerConfig::new(mycall.clone(), band, a.sealing()?);
@@ -191,24 +204,44 @@ async fn do_send(a: &Args) -> Result<u8, String> {
     fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let clog = state.join("custody-received.jsonl");
 
-    let mut names: Vec<String> = fs::read_dir(&queue)
-        .map_err(|e| format!("{}: {e}", queue.display()))?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| !n.starts_with('.'))
-        .collect();
-    names.sort();
-    let mut items = Vec::with_capacity(names.len());
-    for n in &names {
-        let data = fs::read(queue.join(n)).map_err(|e| e.to_string())?;
-        // The prototype's queue carries no per-item band or sealed flag:
-        // every item is offered in the session band, unsealed, as ocp.py does.
-        items.push(OutItem {
-            data,
-            band,
-            sealed: false,
-        });
+    let mut names: Vec<String> = Vec::new();
+    let mut items = Vec::new();
+    if let Some(dir) = &from_store {
+        let store = ItemStore::open(dir).map_err(|e| e.to_string())?;
+        let (ok, bad) = store.complete_items().map_err(|e| e.to_string())?;
+        for p in bad {
+            log(
+                "send",
+                &format!("skipping {}: fingerprint mismatch", p.display()),
+            );
+        }
+        for (fp, data) in ok {
+            names.push(hex(&fp));
+            items.push(OutItem {
+                data,
+                band,
+                sealed: false,
+            });
+        }
+    } else {
+        names = fs::read_dir(&queue)
+            .map_err(|e| format!("{}: {e}", queue.display()))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        for n in &names {
+            let data = fs::read(queue.join(n)).map_err(|e| e.to_string())?;
+            // The prototype's queue carries no per-item band or sealed flag:
+            // every item is offered in the session band, unsealed, as ocp.py does.
+            items.push(OutItem {
+                data,
+                band,
+                sealed: false,
+            });
+        }
     }
     if items.is_empty() {
         return Ok(0);
@@ -259,7 +292,7 @@ async fn do_send(a: &Args) -> Result<u8, String> {
         }
     }
     for (i, st) in rep.custody.iter().enumerate() {
-        if *st == Some(session_stored()) {
+        if from_store.is_none() && *st == Some(session_stored()) {
             fs::create_dir_all(&sent).map_err(|e| e.to_string())?;
             let src = queue.join(&names[i]);
             if src.exists() {

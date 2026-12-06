@@ -18,6 +18,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Verified items (fingerprint, bytes) and paths that failed verification.
+pub type CompleteItems = (Vec<(Fingerprint, Vec<u8>)>, Vec<PathBuf>);
+
 pub struct ItemStore {
     dir: PathBuf,
 }
@@ -110,6 +113,47 @@ impl ItemStore {
     pub fn read_complete(&self, fp: &Fingerprint) -> io::Result<Vec<u8>> {
         fs::read(self.complete_path(fp))
     }
+
+    /// Every complete item this store holds custody of, sorted by
+    /// fingerprint, each re-verified against its name. A relay offers these
+    /// to its next hop (spec §5: the item and its fingerprint are unchanged
+    /// end to end). Partial items and files that fail verification are
+    /// skipped; the latter are returned in the second list for logging.
+    pub fn complete_items(&self) -> io::Result<CompleteItems> {
+        let mut ok = Vec::new();
+        let mut bad = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(fp) = parse_hex_fp(&name) else {
+                continue;
+            };
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let data = fs::read(entry.path())?;
+            if fingerprint(&data) == fp {
+                ok.push((fp, data));
+            } else {
+                bad.push(entry.path());
+            }
+        }
+        ok.sort_by_key(|x| x.0);
+        Ok((ok, bad))
+    }
+}
+
+fn parse_hex_fp(name: &str) -> Option<Fingerprint> {
+    if name.len() != 32 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut fp = [0u8; 16];
+    for (i, out) in fp.iter_mut().enumerate() {
+        *out = u8::from_str_radix(&name[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(fp)
 }
 
 #[cfg(test)]
@@ -152,6 +196,32 @@ mod tests {
         assert_eq!(s.finish(&fp, 3).unwrap(), CustodyStatus::Mismatch);
         assert_eq!(s.have(&fp), 0);
         assert!(!s.is_complete(&fp));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn complete_items_for_forwarding() {
+        let dir = temp_dir("store-fwd");
+        let s = ItemStore::open(&dir).unwrap();
+        let a = b"first item";
+        let b = b"second";
+        for d in [&a[..], &b[..]] {
+            let fp = fingerprint(d);
+            s.write(&fp, 0, d).unwrap();
+            assert_eq!(
+                s.finish(&fp, d.len() as u64).unwrap(),
+                CustodyStatus::Stored
+            );
+        }
+        // a partial and a tampered file are not offered onward
+        s.write(&fingerprint(b"partial"), 0, b"par").unwrap();
+        fs::write(dir.join(hex(&fingerprint(b"x"))), b"y").unwrap();
+        fs::write(dir.join("custody-given.jsonl"), b"{}").unwrap();
+        let (ok, bad) = s.complete_items().unwrap();
+        let mut want = vec![(fingerprint(a), a.to_vec()), (fingerprint(b), b.to_vec())];
+        want.sort_by_key(|x| x.0);
+        assert_eq!(ok, want);
+        assert_eq!(bad.len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
