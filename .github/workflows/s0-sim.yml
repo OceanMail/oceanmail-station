@@ -33,6 +33,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ocp-unit:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: OCP prototype unit tests (no Mercury)
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py
+
   smoke:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
