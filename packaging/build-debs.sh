@@ -9,6 +9,8 @@
 #                              (Architecture: all; depends on mercury, uucp,
 #                              libhamlib-utils)
 #   uucp (Rhizomatica fork)    with BUILD_UUCP=1, via the fork's own debian/
+#   oceanmail-station-mail     setup/peer tools, rmail, UUCP poll timer
+#                              (Architecture: all)
 #   mercury (CLI daemon)       with BUILD_MERCURY=1, upstream `make install` at
 #                              the exact pin (upstream v1.9.27 publishes no
 #                              Linux .deb; its debian/ also builds the Go GUI)
@@ -199,6 +201,56 @@ if [ "$1" = remove ]; then
         systemctl stop "$u.service" >/dev/null 2>&1 || true
         systemctl disable "$u.service" >/dev/null 2>&1 || true
     done
+fi
+PRERM
+chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
+build_deb "$R"
+
+# ---------------------------------------------------------------- mail path
+MAIL_VERSION="$STATION_VERSION-$DEB_REVISION"
+section "oceanmail-station-mail $MAIL_VERSION (all)"
+R="$WORK/oceanmail-station-mail"
+install_common "$R" oceanmail-station-mail
+install -D -m 0755 "$PKG_DIR/mail/oceanmail-station-setup" "$R/usr/sbin/oceanmail-station-setup"
+install -D -m 0755 "$PKG_DIR/mail/oceanmail-peer" "$R/usr/sbin/oceanmail-peer"
+install -D -m 0755 "$PKG_DIR/mail/rmail" "$R/usr/lib/oceanmail/rmail"
+for unit in oceanmail-uucp-poll.service oceanmail-uucp-poll.timer; do
+    install -D -m 0644 "$PKG_DIR/units/$unit" "$R/usr/lib/systemd/system/$unit"
+done
+install -m 0644 "$REPO_ROOT/LICENSE" "$R/usr/share/doc/oceanmail-station-mail/LICENSE"
+cat > "$R/DEBIAN/control" <<CONTROL
+Package: oceanmail-station-mail
+Version: $MAIL_VERSION
+Architecture: all
+Maintainer: $MAINTAINER
+Section: mail
+Priority: optional
+Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, uucp (>= 1.07-39), systemd
+Description: OceanMail Station mail path (Postfix to UUCP over HERMES)
+ Wires Postfix to Taylor UUCP and HERMES uucpd, the OceanMail 0.2 running
+ mail path between Stations. oceanmail-station-setup sets the Station's
+ Grid name (call sign) and mail domain; oceanmail-peer adds the Stations
+ it exchanges mail with; a systemd timer calls peers that have queued mail.
+ Peers may run only rmail, which hands mail to the local Postfix. Postfix
+ listens on loopback only; LAN submission is not configured.
+CONTROL
+cat > "$R/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ -z "$2" ]; then
+        systemctl enable oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
+    fi
+    systemctl start oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
+fi
+POSTINST
+cat > "$R/DEBIAN/prerm" <<'PRERM'
+#!/bin/sh
+set -e
+if [ "$1" = remove ]; then
+    systemctl stop oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
+    systemctl disable oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
 fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"

@@ -1,0 +1,57 @@
+#!/bin/sh
+# OceanMail rmail: the only command a UUCP peer may run on this Station
+# (/etc/uucp/sys "commands rmail", "command-path /usr/lib/oceanmail").
+#
+# uuxqt runs it as the uucp user with the recipients as arguments and the
+# message on stdin. The sending Postfix pipe transport (flags=F) puts a
+# "From sender date" line first. This hands the message to the local Postfix
+# with that envelope sender. It accepts no options from the peer: every
+# argument is an address, and anything that is not one is refused.
+#
+# Exit codes follow sysexits.h so uuxqt reports failures back to the sender.
+set -eu
+EX_USAGE=64
+EX_DATAERR=65
+
+addr_ok() { # conservative envelope-address shape, no option or shell syntax
+    case "$1" in
+        ''|-*) return 1 ;;
+    esac
+    printf '%s' "$1" | grep -Eq '^[A-Za-z0-9._%+=!#&*/?^`{|}~-]+(@[A-Za-z0-9.-]+)?$'
+}
+
+[ $# -gt 0 ] || { echo "rmail: no recipients" >&2; exit "$EX_USAGE"; }
+for r in "$@"; do
+    addr_ok "$r" || { printf 'rmail: refused recipient %s\n' "$r" >&2; exit "$EX_USAGE"; }
+done
+
+SENDER=""
+IFS= read -r FIRST || { echo "rmail: empty message" >&2; exit "$EX_DATAERR"; }
+case "$FIRST" in
+    "From "*)
+        set -f
+        # shellcheck disable=SC2086
+        set -- $FIRST "$@"
+        set +f
+        SENDER="$2"
+        # drop "From", sender and the date words: keep only the recipients,
+        # which were appended after the From_ words.
+        n=$(printf '%s\n' "$FIRST" | wc -w)
+        shift "$n"
+        PREFIX=""
+        ;;
+    *)
+        PREFIX="$FIRST"
+        ;;
+esac
+
+case "$SENDER" in
+    ''|MAILER-DAEMON|'<>') SENDER='<>' ;;
+    *) addr_ok "$SENDER" || SENDER='<>' ;;
+esac
+
+if [ -n "$PREFIX" ]; then
+    { printf '%s\n' "$PREFIX"; cat; } | /usr/sbin/sendmail -oi -f "$SENDER" -- "$@"
+else
+    exec /usr/sbin/sendmail -oi -f "$SENDER" -- "$@"
+fi
