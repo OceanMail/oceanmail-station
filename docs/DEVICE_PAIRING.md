@@ -149,3 +149,42 @@ authenticated status read over TLS with the pinned CA; legacy routes return
 TLS port gets no HTTP response; bad SAN configuration fails startup; the
 loopback listener still serves the legacy routes. The test binds the TLS
 listener on 127.0.0.1; no real vessel network was used.
+
+## Account grants (ADR-013 §4, slice 3a)
+
+A paired device gets access to a mail account only when that account's own
+mail credential is presented once, by the device itself:
+
+```
+POST /api/v1/devices/self/accounts   {"account": "alice", "password": "..."}
+GET  /api/v1/devices/self/accounts
+DELETE /api/v1/devices/self/accounts/{account}
+```
+
+- Only a device-key token can call these; laboratory runtime credentials
+  cannot create or hold device grants. No Station permission (including
+  `station_admin`) is needed or sufficient: the credential is the authority.
+- The Station checks the credential with an IMAP `LOGIN` (synchronizing
+  literals, so any password byte except NUL works) against its own mail store
+  at `OCEANMAIL_IMAP_VERIFY_ADDR` (loopback only, e.g. `127.0.0.1:143`). It
+  never stores or logs the credential. Unset, the route answers 503
+  `account_verification_not_configured`.
+- Default grant: `context_read` and `sent_evidence_read`; the request may name
+  a subset. Wrong password and unknown account both answer 403
+  `account_credential_rejected`. 5 failures in 10 minutes from one device
+  answer 429 until the window passes.
+- Grants are stored per device (`device_account_grants`), re-read on every
+  request, and deleted when the device is revoked. A device may remove its own.
+- `sent_evidence_read` is granted but no account-scoped evidence route exists
+  yet: that needs the SMTP submission account recorded per message (slice 3b).
+
+STATIC / UNIT: IMAP exchange against an in-test server (special-character
+password, wrong password, unknown user, unreachable store), loopback-only
+address, grant store/load/remove.
+INTEGRATION (`cargo test --locked --test device_pairing`): real Station
+process; no grant before the credential, 403 on a wrong password, grant
+effective on the next request with the same token, device removes its own
+grant, lockout, credential absent from the state database, 503 without a
+mail store. Also run once by hand against Dovecot 2.3.21 on loopback with
+`disable_plaintext_auth = yes` (the ignored test `real_imap_server_login`).
+LIVE / PRODUCT: none.
