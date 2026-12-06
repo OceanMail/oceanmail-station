@@ -10,6 +10,10 @@
 #
 # Exit codes follow sysexits.h so uuxqt reports failures back to the sender.
 set -eu
+# uuxqt sets PATH to the sys "command-path" (/usr/lib/oceanmail only), so
+# nothing else would be found.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 EX_USAGE=64
 log() { logger -t oceanmail-rmail -p mail.warning -- "$*" 2>/dev/null || true; printf 'rmail: %s\n' "$*" >&2; }
 EX_DATAERR=65
@@ -51,8 +55,13 @@ case "$SENDER" in
     *) addr_ok "$SENDER" || SENDER='<>' ;;
 esac
 
+# Every recipient was checked not to start with "-", so no "--" is needed
+# (and Postfix's sendmail does not take one).
+rc=0
 if [ -n "$PREFIX" ]; then
-    { printf '%s\n' "$PREFIX"; cat; } | /usr/sbin/sendmail -oi -f "$SENDER" -- "$@"
+    { printf '%s\n' "$PREFIX"; cat; } | /usr/sbin/sendmail -oi -f "$SENDER" "$@" || rc=$?
 else
-    exec /usr/sbin/sendmail -oi -f "$SENDER" -- "$@"
+    /usr/sbin/sendmail -oi -f "$SENDER" "$@" || rc=$?
 fi
+[ "$rc" = 0 ] || log "sendmail exited $rc for $* (sender $SENDER)"
+exit "$rc"
