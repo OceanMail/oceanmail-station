@@ -250,6 +250,57 @@ if inb uux -r - 'testa!uname' </dev/null 2>"$EV/uux-refused.txt"; then
 fi
 printf 'PASS: peers can run rmail only\n'
 
+section "Least privilege"
+for c in "$A" "$B"; do
+    u="$(docker exec "$c" ps -o user= -C uucpd | head -n1 | tr -d ' ')"
+    [ "$u" = uucp ] || fail "uucpd in $c runs as '$u', expected uucp"
+done
+ina grep -q 'Incoming call (login uucp' /var/log/uucp/Log \
+    || fail "incoming uucico on testa did not run as uucp"
+printf 'PASS: uucpd and the uucico/uuxqt/rmail it starts run as uucp, not root\n'
+
+section "Administrator health check"
+for c in "$A" "$B"; do
+    docker exec "$c" oceanmail-station-doctor | tee "$EV/doctor-${c#om-e2e-}.txt" \
+        || fail "oceanmail-station-doctor reported a problem on $c"
+done
+grep -q '^OK    no mail waiting in UUCP' "$EV/doctor-testa.txt" || fail "doctor did not report an empty UUCP queue"
+grep -q '^OK    peer testb carries mail for stationb.test' "$EV/doctor-testa.txt" || fail "doctor did not list the peer"
+# A Station with a stopped service must FAIL, not pass.
+inb systemctl stop oceanmail-station.service
+if inb oceanmail-station-doctor >"$EV/doctor-testb-stopped.txt" 2>&1; then
+    fail "doctor passed with the Station service stopped"
+fi
+grep -q '^FAIL  Station service' "$EV/doctor-testb-stopped.txt" || fail "doctor did not name the stopped service"
+inb systemctl start oceanmail-station.service
+printf 'PASS: oceanmail-station-doctor passes a working Station and fails a broken one\n'
+
+section "Package lifecycle: remove, reinstall, admin choices kept"
+ina sh -ec 'apt-get remove -y -q oceanmail-station-mail' >"$EV/lifecycle-remove.log" 2>&1 \
+    || fail "apt-get remove oceanmail-station-mail failed"
+ina test ! -e /usr/lib/systemd/system/oceanmail-uucp-poll.timer || fail "timer unit left after remove"
+ina test -f /etc/oceanmail/station.conf || fail "remove deleted the Station's setup"
+ina sh -ec 'apt-get install -y -q --no-install-recommends /debs/oceanmail-station-mail_*.deb' \
+    >"$EV/lifecycle-reinstall.log" 2>&1 || fail "reinstall of oceanmail-station-mail failed"
+[ "$(ina systemctl is-enabled oceanmail-uucp-poll.timer)" = enabled ] || fail "timer not enabled after remove + reinstall"
+ina systemctl is-active --quiet oceanmail-uucp-poll.timer || fail "timer not running after remove + reinstall"
+ina oceanmail-station-doctor --quiet >"$EV/doctor-testa-reinstalled.txt" || fail "doctor failed after reinstall"
+# An administrator who turned the timer off keeps it off across a reinstall.
+inb systemctl disable --now oceanmail-uucp-poll.timer >/dev/null 2>&1
+inb sh -ec 'apt-get install -y -q --reinstall --no-install-recommends /debs/oceanmail-station-mail_*.deb' \
+    >"$EV/lifecycle-reinstall-b.log" 2>&1 || fail "reinstall on testb failed"
+[ "$(inb systemctl is-enabled oceanmail-uucp-poll.timer)" = disabled ] || fail "reinstall re-enabled a timer the admin disabled"
+# The Station service the same way: remove both packages, reinstall.
+inb sh -ec 'apt-get remove -y -q oceanmail-station-mail oceanmail-station' >"$EV/lifecycle-remove-b.log" 2>&1 \
+    || fail "apt-get remove oceanmail-station failed"
+inb test -d /var/lib/oceanmail-station || fail "remove deleted the Station's state"
+inb sh -ec 'apt-get install -y -q --no-install-recommends /debs/oceanmail-station_*.deb /debs/oceanmail-station-mail_*.deb' \
+    >"$EV/lifecycle-reinstall-b2.log" 2>&1 || fail "reinstall of oceanmail-station failed"
+[ "$(inb systemctl is-enabled oceanmail-station.service)" = enabled ] || fail "Station service not enabled after remove + reinstall"
+wait_for 30 "Station service back after reinstall" inb curl -fsS http://127.0.0.1:8080/api/v1/health
+[ "$(inb systemctl is-enabled oceanmail-uucp-poll.timer)" = disabled ] || fail "timer state lost across remove + reinstall"
+printf 'PASS: remove keeps setup and state; reinstall restores enabled units and keeps disabled ones off\n'
+
 collect
 section "PASS"
 printf 'PASS: two Stations installed from .debs under systemd exchanged mail both ways over\n'

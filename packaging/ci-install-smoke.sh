@@ -82,7 +82,9 @@ setpriv --reuid oceanmail-radio --regid oceanmail-radio --init-groups --no-new-p
 for _ in $(seq 1 100); do ss -ltn | grep -q ':8300 ' && break; sleep 0.3; done
 ss -ltnp | tee "$EV/listeners.txt"
 grep -q ':8300 ' "$EV/listeners.txt" || fail "Mercury TNC not listening on 8300"
-/usr/bin/uucpd -a 127.0.0.1 -p 8300 -r vara -o none -f 2300 -c TESTA >"$EV/uucpd.log" 2>&1 &
+# As its unit runs it: User=uucp, Group=uucp.
+setpriv --reuid uucp --regid uucp --init-groups \
+    /usr/bin/uucpd -a 127.0.0.1 -p 8300 -r vara -o none -f 2300 -c TESTA >"$EV/uucpd.log" 2>&1 &
 UUCPD_PID=$!
 sleep 8
 kill -0 "$UUCPD_PID" 2>/dev/null || fail "uucpd exited"

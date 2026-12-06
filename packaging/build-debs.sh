@@ -62,6 +62,41 @@ build_deb() { # $1 = root dir
     dpkg-deb --root-owner-group -Zxz --build "$1" "$OUT/" >/dev/null
 }
 
+
+# Enable-by-default units, the way dh_installsystemd does it: enabled on first
+# install, the admin's enable/disable choice kept across upgrades and across
+# remove + reinstall (deb-systemd-helper keeps that state until purge).
+dsh_postinst() { # units...
+    local u
+    for u in "$@"; do cat <<SNIPPET
+    deb-systemd-helper unmask '$u' >/dev/null || true
+    if deb-systemd-helper --quiet was-enabled '$u'; then
+        deb-systemd-helper enable '$u' >/dev/null || true
+    else
+        deb-systemd-helper update-state '$u' >/dev/null || true
+    fi
+SNIPPET
+    done
+}
+
+dsh_postrm() { # root units...
+    local r="$1"
+    shift
+    cat > "$r/DEBIAN/postrm" <<SNIPPET
+#!/bin/sh
+set -e
+systemctl daemon-reload >/dev/null 2>&1 || true
+if [ "\$1" = remove ]; then
+    deb-systemd-helper mask $* >/dev/null || true
+fi
+if [ "\$1" = purge ]; then
+    deb-systemd-helper purge $* >/dev/null || true
+    deb-systemd-helper unmask $* >/dev/null || true
+fi
+SNIPPET
+    chmod 0755 "$r/DEBIAN/postrm"
+}
+
 # ---------------------------------------------------------------- station
 section "oceanmail-station $STATION_VERSION-$DEB_REVISION ($ARCH, git $GIT_REV)"
 cargo build --release --locked --manifest-path "$REPO_ROOT/Cargo.toml"
@@ -85,13 +120,14 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: $(shlib_depends "$R/usr/bin/oceanmail-station"), postfix, systemd
+Depends: $(shlib_depends "$R/usr/bin/oceanmail-station"), postfix, systemd, init-system-helpers
 Description: OceanMail Station service (laboratory build)
  Station queue observer, loopback-only API and delivery-evidence tools.
  Laboratory build: production storage encryption and per-user key
  separation are not implemented.
 CONTROL
-cat > "$R/DEBIAN/postinst" <<'POSTINST'
+{
+cat <<'POSTINST'
 #!/bin/sh
 set -e
 if [ "$1" = configure ]; then
@@ -102,21 +138,22 @@ if [ "$1" = configure ]; then
         install -d -o oceanmail -g postfix -m 2750 /var/spool/postfix/oceanmail
     fi
     systemctl daemon-reload >/dev/null 2>&1 || true
-    if [ -z "$2" ]; then
-        systemctl enable oceanmail-station.service >/dev/null 2>&1 || true
-    fi
+POSTINST
+dsh_postinst oceanmail-station.service
+cat <<'POSTINST'
     systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
 fi
 POSTINST
+} > "$R/DEBIAN/postinst"
 cat > "$R/DEBIAN/prerm" <<'PRERM'
 #!/bin/sh
 set -e
 if [ "$1" = remove ]; then
     systemctl stop oceanmail-station.service >/dev/null 2>&1 || true
-    systemctl disable oceanmail-station.service >/dev/null 2>&1 || true
 fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
+dsh_postrm "$R" oceanmail-station.service
 build_deb "$R"
 
 # ---------------------------------------------------------------- HERMES uucpd
@@ -218,6 +255,7 @@ R="$WORK/oceanmail-station-mail"
 install_common "$R" oceanmail-station-mail
 install -D -m 0755 "$PKG_DIR/mail/oceanmail-station-setup" "$R/usr/sbin/oceanmail-station-setup"
 install -D -m 0755 "$PKG_DIR/mail/oceanmail-peer" "$R/usr/sbin/oceanmail-peer"
+install -D -m 0755 "$PKG_DIR/mail/oceanmail-station-doctor" "$R/usr/sbin/oceanmail-station-doctor"
 install -D -m 0755 "$PKG_DIR/mail/rmail" "$R/usr/lib/oceanmail/rmail"
 for unit in oceanmail-uucp-poll.service oceanmail-uucp-poll.timer; do
     install -D -m 0644 "$PKG_DIR/units/$unit" "$R/usr/lib/systemd/system/$unit"
@@ -230,7 +268,7 @@ Architecture: all
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, uucp (>= 1.07-39), systemd
+Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, uucp (>= 1.07-39), systemd, init-system-helpers
 Description: OceanMail Station mail path (Postfix to UUCP over HERMES)
  Wires Postfix to Taylor UUCP and HERMES uucpd, the OceanMail 0.2 running
  mail path between Stations. oceanmail-station-setup sets the Station's
@@ -239,26 +277,30 @@ Description: OceanMail Station mail path (Postfix to UUCP over HERMES)
  Peers may run only rmail, which hands mail to the local Postfix. Postfix
  listens on loopback only; LAN submission is not configured.
 CONTROL
-cat > "$R/DEBIAN/postinst" <<'POSTINST'
+{
+cat <<'POSTINST'
 #!/bin/sh
 set -e
 if [ "$1" = configure ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    if [ -z "$2" ]; then
-        systemctl enable oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
+POSTINST
+dsh_postinst oceanmail-uucp-poll.timer
+cat <<'POSTINST'
+    if [ "$(systemctl is-enabled oceanmail-uucp-poll.timer 2>/dev/null || true)" = enabled ]; then
+        systemctl start oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
     fi
-    systemctl start oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
 fi
 POSTINST
+} > "$R/DEBIAN/postinst"
 cat > "$R/DEBIAN/prerm" <<'PRERM'
 #!/bin/sh
 set -e
 if [ "$1" = remove ]; then
-    systemctl stop oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
-    systemctl disable oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
+    systemctl stop oceanmail-uucp-poll.timer oceanmail-uucp-poll.service >/dev/null 2>&1 || true
 fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
+dsh_postrm "$R" oceanmail-uucp-poll.timer
 build_deb "$R"
 
 # ---------------------------------------------------------------- uucp fork

@@ -57,8 +57,22 @@ leaves the internal form of Grid addresses open, so neither tool invents a
 domain: the operator gives it.
 
 `oceanmail-uucp-poll.timer` runs one `uucico -r1` pass every 3 minutes, which
-calls each peer with queued work. Taylor UUCP's own retry wait still applies.
-Nothing is called before `/etc/oceanmail/radio.configured` exists.
+calls each peer with queued work. Taylor UUCP's own retry wait still applies:
+after a failed call to a peer it waits 10 minutes times the number of failures
+in a row before calling that peer again (`uucico -f -s PEER` calls now), and
+after 26 failures in a row it stops calling for a day. A successful call
+resets both. Nothing is called before `/etc/oceanmail/radio.configured` exists.
+
+`oceanmail-station-doctor` (run as root) checks the whole mail path in one
+screen: setup, peers, services, the call timer, Postfix routing and queue,
+mail waiting in UUCP, the last call to each peer, failed incoming requests
+and the Station API. Each line is OK, WARN or FAIL; it exits 1 on any FAIL.
+It only reads.
+
+`oceanmail-uucpd` runs as the `uucp` user (so do the `uucico`, `uuxqt` and
+`rmail` it starts for incoming calls) with the usual systemd sandboxing.
+Removing a package keeps its configuration and the administrator's choice of
+enabled services; reinstalling restores both.
 
 CI (`station-debs.yml`, job `packaged-mail`) boots two Debian 13 containers
 with systemd, installs these packages with apt, sets them up with only these

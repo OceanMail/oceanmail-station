@@ -1,0 +1,175 @@
+#!/bin/sh
+# oceanmail-station-doctor: one-screen health check of an installed Station's
+# mail path, for the boat's administrator. Read-only: it changes nothing.
+#
+#   oceanmail-station-doctor            human-readable report
+#   oceanmail-station-doctor --quiet    print only problems
+#
+# Each line starts with OK, WARN or FAIL. Exit status: 0 when nothing FAILs,
+# 1 when something does, 2 on bad usage. WARN means mail may wait but nothing
+# is broken (for example a queued message waiting for the next call).
+#
+# Evidence words follow the Station's own rules: a message that left the
+# Postfix queue for UUCP is "handed to UUCP", not sent or delivered.
+set -u
+
+CONF=/etc/oceanmail/station.conf
+RADIO_FLAG=/etc/oceanmail/radio.configured
+TRANSPORT=/etc/postfix/oceanmail-transport
+SPOOL=/var/spool/uucp
+QUIET=0
+FAILS=0
+WARNS=0
+
+case "${1:-}" in
+    "") ;;
+    -q|--quiet) QUIET=1 ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'usage: oceanmail-station-doctor [--quiet]\n' >&2; exit 2 ;;
+esac
+
+ok()   { [ "$QUIET" = 1 ] || printf 'OK    %s\n' "$*"; }
+warn() { WARNS=$((WARNS + 1)); printf 'WARN  %s\n' "$*"; }
+bad()  { FAILS=$((FAILS + 1)); printf 'FAIL  %s\n' "$*"; }
+hint() { printf '      %s\n' "$*"; }
+
+[ "$(id -u)" = 0 ] || { printf 'oceanmail-station-doctor: run as root (it reads the UUCP spool)\n' >&2; exit 2; }
+
+unit_state() { systemctl is-active "$1" 2>/dev/null || true; }
+unit_masked() { [ "$(systemctl is-enabled "$1" 2>/dev/null || true)" = masked ]; }
+
+# ------------------------------------------------------------- identity
+GRID=""
+DOMAIN=""
+if [ -f "$CONF" ]; then
+    GRID="$(sed -n 's/^grid_name=//p' "$CONF")"
+    DOMAIN="$(sed -n 's/^mail_domain=//p' "$CONF")"
+fi
+if [ -n "$GRID" ] && [ -n "$DOMAIN" ]; then
+    ok "Station $GRID, local mail domain $DOMAIN"
+    NODE="$(sed -n 's/^nodename[[:space:]]\{1,\}//p' /etc/uucp/config 2>/dev/null | head -n1)"
+    if [ "$NODE" != "$GRID" ]; then
+        bad "UUCP node name is '${NODE:-unset}', expected $GRID"
+        hint "re-run: oceanmail-station-setup --grid-name $GRID --mail-domain $DOMAIN --force"
+    fi
+else
+    bad "Station not set up (no Grid name or mail domain)"
+    hint "run: oceanmail-station-setup --grid-name CALLSIGN --mail-domain DOMAIN"
+fi
+
+# ---------------------------------------------------------------- peers
+PEERS="$(oceanmail-peer list 2>/dev/null || true)"
+if [ -n "$PEERS" ]; then
+    printf '%s\n' "$PEERS" | while IFS="$(printf '\t')" read -r name domains; do
+        ok "peer $name carries mail for $domains"
+    done
+else
+    warn "no peers: mail for other Stations has nowhere to go"
+    hint "run: oceanmail-peer add PEER --mail-domain DOMAIN"
+fi
+
+# -------------------------------------------------------------- services
+case "$(unit_state postfix.service)" in
+    active) ok "Postfix running" ;;
+    *) bad "Postfix is not running"; hint "systemctl status postfix" ;;
+esac
+case "$(unit_state oceanmail-station.service)" in
+    active) ok "Station service running" ;;
+    *) bad "Station service (oceanmail-station) is not running"; hint "journalctl -u oceanmail-station -n 50" ;;
+esac
+if [ -f "$RADIO_FLAG" ]; then
+    ok "radio marked configured ($RADIO_FLAG)"
+    for u in oceanmail-rigctld oceanmail-mercury oceanmail-uucpd; do
+        if unit_masked "$u.service"; then
+            ok "$u masked (provided outside this package)"
+            continue
+        fi
+        case "$(unit_state "$u.service")" in
+            active) ok "$u running" ;;
+            *) bad "$u is not running"; hint "journalctl -u $u -n 50" ;;
+        esac
+    done
+else
+    warn "radio not configured: no calls are made until it is"
+    hint "configure /etc/default/oceanmail-rigctld and mercury.ini, then: touch $RADIO_FLAG"
+fi
+if [ "$(systemctl is-enabled oceanmail-uucp-poll.timer 2>/dev/null || true)" = enabled ]; then
+    NEXT="$(systemctl show -P NextElapseUSecRealtime oceanmail-uucp-poll.timer 2>/dev/null || true)"
+    ok "call timer enabled${NEXT:+ (next pass $NEXT)}"
+else
+    bad "call timer (oceanmail-uucp-poll.timer) is not enabled"
+    hint "systemctl enable --now oceanmail-uucp-poll.timer"
+fi
+
+# ---------------------------------------------------------------- Postfix
+if [ -n "$DOMAIN" ]; then
+    case "$(postconf -h transport_maps 2>/dev/null)" in
+        *oceanmail-transport*) ok "Postfix routes peer domains through UUCP" ;;
+        *) bad "Postfix transport_maps does not use $TRANSPORT"; hint "re-run oceanmail-station-setup --force" ;;
+    esac
+    if [ -n "$(postconf -M uucp/unix 2>/dev/null)" ]; then
+        ok "Postfix uucp transport present"
+    else
+        bad "Postfix master.cf has no uucp transport"
+        hint "re-run oceanmail-station-setup --force"
+    fi
+fi
+if command -v postqueue >/dev/null 2>&1; then
+    Q="$(postqueue -j 2>/dev/null)"
+    if [ $? -ne 0 ]; then
+        bad "cannot read the Postfix queue"
+    else
+        TOTAL="$(printf '%s' "$Q" | grep -c '"queue_id"' || true)"
+        DEFERRED="$(printf '%s' "$Q" | grep -c '"queue_name": *"deferred"' || true)"
+        HOLD="$(printf '%s' "$Q" | grep -c '"queue_name": *"hold"' || true)"
+        if [ "$TOTAL" = 0 ]; then
+            ok "Postfix queue empty"
+        else
+            warn "Postfix holds $TOTAL message(s) ($DEFERRED deferred, $HOLD on hold)"
+            hint "postqueue -p shows why; mail for peers normally leaves within seconds"
+        fi
+    fi
+fi
+
+# ------------------------------------------------------------------ UUCP
+if command -v uustat >/dev/null 2>&1; then
+    JOBS="$(uustat -a 2>/dev/null | grep -c . || true)"
+    if [ "$JOBS" = 0 ]; then
+        ok "no mail waiting in UUCP"
+    else
+        warn "$JOBS UUCP job(s) waiting for a call (handed to UUCP, not yet sent)"
+        uustat -a 2>/dev/null | head -n 5 | while read -r line; do hint "$line"; done
+    fi
+    uustat -m 2>/dev/null | while read -r line; do
+        case "$line" in
+            *"Conversation complete"*|*"Call complete"*|*"never called"*|*"Never called"*) ok "last call: $line" ;;
+            ?*) printf 'WARN  last call: %s\n' "$line" ;;
+        esac
+    done
+fi
+FAILED="$(find "$SPOOL/.Failed" -type f -name 'X.*' 2>/dev/null | wc -l)"
+if [ "$FAILED" -gt 0 ]; then
+    warn "$FAILED incoming request(s) failed and were kept in $SPOOL/.Failed"
+    hint "uucp mailed the details to the uucp user; journalctl -t oceanmail-rmail shows refusals"
+else
+    ok "no failed incoming requests"
+fi
+
+# ----------------------------------------------------------- Station API
+if command -v curl >/dev/null 2>&1; then
+    if curl -fsS --max-time 5 http://127.0.0.1:8080/api/v1/health >/dev/null 2>&1; then
+        ok "Station API answers on loopback"
+    else
+        bad "Station API does not answer on 127.0.0.1:8080"
+    fi
+fi
+
+# Lines printed from inside a pipe (peers, last call) do not change the
+# counters; only FAIL lines decide the exit status.
+[ "$QUIET" = 1 ] || printf '\n'
+if [ "$FAILS" -gt 0 ]; then
+    printf '%s problem(s) need attention.\n' "$FAILS"
+    exit 1
+fi
+[ "$QUIET" = 1 ] || printf 'Mail path ready.%s\n' "$([ "$WARNS" -gt 0 ] && printf ' %s warning(s) above.' "$WARNS")"
+exit 0

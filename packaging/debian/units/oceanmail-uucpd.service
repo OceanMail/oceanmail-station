@@ -13,6 +13,24 @@ Type=exec
 Environment="UUCPD_OPTS=-a 127.0.0.1 -p 8300 -r vara -o none -f 2300"
 EnvironmentFile=-/etc/default/oceanmail-uucpd
 ExecStart=/usr/bin/uucpd $UUCPD_OPTS
+# uucpd starts uucico for each incoming call; run the whole chain (uucico,
+# uuxqt, rmail) as the uucp user instead of root. dialout is only needed
+# when uucpd keys the radio itself (-o with a serial port).
+User=uucp
+Group=uucp
+SupplementaryGroups=dialout
+# No NoNewPrivileges=: incoming mail goes rmail -> Postfix sendmail ->
+# postdrop, which needs its setgid bit.
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
 KillSignal=SIGTERM
 IgnoreSIGPIPE=no
 Restart=always
