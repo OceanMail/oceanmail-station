@@ -110,12 +110,13 @@ async fn main() -> Result<(), AnyError> {
     };
 
     // ADR-013 §5: Postfix policy service recording the SMTP AUTH account of
-    // each submitted message. Loopback only; always answers DUNNO.
-    if let Ok(value) = env::var("OCEANMAIL_SUBMISSION_POLICY_ADDR") {
-        let address = oceanmail_station::submission::parse_policy_addr(&value)?;
-        let listener = TcpListener::bind(address).await?;
+    // each submitted message. Unix socket, Postfix uid only; always DUNNO.
+    if let Some(value) = env::var_os("OCEANMAIL_SUBMISSION_POLICY_SOCKET") {
+        let allowed_uid = oceanmail_station::submission::postfix_uid()?;
+        let listener = oceanmail_station::submission::bind_policy_socket(&PathBuf::from(value))?;
         tokio::spawn(oceanmail_station::submission::serve_policy(
             listener,
+            allowed_uid,
             db_path.clone(),
         ));
     }

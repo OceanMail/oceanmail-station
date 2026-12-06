@@ -50,21 +50,32 @@ any lookup. No Station permission, role or device trust substitutes for it.
 
 **Binding.** A message belongs to an account only when Postfix reported, at end
 of data, that the SMTP client authenticated (SMTP AUTH) as that account. The
-Station runs a Postfix policy service for this
-(`OCEANMAIL_SUBMISSION_POLICY_ADDR`, loopback only). It records
+Station runs a Postfix policy service for this on a Unix socket
+(`OCEANMAIL_SUBMISSION_POLICY_SOCKET`). It accepts a connection only when the
+kernel-reported peer uid is the Postfix user (`postfix`, or
+`OCEANMAIL_POSTFIX_UID`); anything else is closed unanswered, so no other
+local process can forge a binding. It records
 `(queue_id, sasl_username, sasl_method, time)` and always answers
-`action=DUNNO`: it never accepts, rejects or delays mail. Postfix side:
+`action=DUNNO`: it never accepts, rejects or delays mail.
+
+Socket directory (the Debian package creates it when Postfix is installed):
+`install -d -o oceanmail -g postfix -m 2750 /var/spool/postfix/oceanmail`.
+The setgid bit gives the socket group `postfix`; the Station sets mode 0660.
+The path sits inside the Postfix queue directory so a chrooted `smtpd` reaches
+it. Postfix side:
 
 ```
 smtpd_sasl_auth_enable = yes
 smtpd_end_of_data_restrictions =
-    check_policy_service { inet:127.0.0.1:10041, default_action=DUNNO }
+    check_policy_service { unix:oceanmail/policy, default_action=DUNNO }
 ```
 
 `default_action=DUNNO` keeps mail flowing while the Station is down. A record
 matches an observed job with the same queue id when it was written between
-300 s before and 3600 s after the queue file's arrival time. If records in that
-window name more than one account (queue id reuse), the job has no binding.
+300 s before and 3600 s after the queue file's arrival time. The job has no
+binding if records in that window name more than one account, or if a
+record also falls inside the window of another observed job with the same
+queue id (queue id reuse).
 
 No binding means the message is in no account view (`404`, the same answer as
 for another account's message or an unknown one). That covers mail injected
@@ -73,8 +84,9 @@ policy service was not running. The binding says who submitted the message;
 it is not evidence of any transfer step.
 
 Verified 2026-12-06 (INTEGRATION, cloud container, not a boat): Postfix 3.8.6
-with Dovecot 2.3.21 SASL. An authenticated submission was bound to `alice`
-(`sasl_method` PLAIN); local `sendmail` mail and mail accepted while the
+(chrooted `smtpd`) with Dovecot 2.3.21 SASL. An authenticated submission was
+bound to `alice` (`sasl_method` PLAIN); a forged request from a root process
+on the socket was refused unanswered; local `sendmail` mail and mail accepted while the
 Station was stopped were unbound and accepted normally. `alice/sent` listed
 only the bound job; `bob/sent` was empty; `bob` got `404` and an ungranted
 account `403` for alice's message.

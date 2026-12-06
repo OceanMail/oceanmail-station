@@ -8,21 +8,27 @@
 //! rejects or delays mail. Configure Postfix with `default_action=DUNNO` so
 //! mail still flows while the Station is down (docs/STATION_STATUS_API.md).
 //!
+//! Only Postfix may write: the service listens on a Unix socket and accepts a
+//! connection only when the kernel-reported peer uid is the Postfix user. A
+//! loopback TCP port would let any local process forge bindings.
+//!
 //! Evidence rules: a binding is only what Postfix reported at end of data.
-//! A message with no row, or with rows naming more than one account inside
-//! the matching window, has no binding and never shows in an account view.
+//! A message with no row, with rows naming more than one account, or whose
+//! row could also belong to another observed queue file with the same queue
+//! id, has no binding and never shows in an account view.
 use crate::account_grants::valid_account_id;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::HashMap,
+    ffi::CString,
     io,
-    net::SocketAddr,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
 };
 
 pub const EVIDENCE_SOURCE: &str = "postfix-policy-end-of-message";
@@ -49,21 +55,53 @@ pub fn initialize_submission_schema(connection: &Connection) -> rusqlite::Result
     )
 }
 
-/// `OCEANMAIL_SUBMISSION_POLICY_ADDR`, e.g. `127.0.0.1:10041`. Loopback only.
-pub fn parse_policy_addr(value: &str) -> io::Result<SocketAddr> {
-    let addr: SocketAddr = value.parse().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid submission policy address",
-        )
-    })?;
-    if !addr.ip().is_loopback() {
+/// The uid allowed to write: `OCEANMAIL_POSTFIX_UID` if set, else the
+/// `postfix` account. Fails when neither resolves (fail closed).
+pub fn postfix_uid() -> io::Result<u32> {
+    if let Ok(value) = std::env::var("OCEANMAIL_POSTFIX_UID") {
+        return value.parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid OCEANMAIL_POSTFIX_UID")
+        });
+    }
+    let name = CString::new("postfix").expect("static name");
+    // SAFETY: getpwnam with a valid C string; the result is read immediately
+    // at startup, before any other thread calls getpw*.
+    let entry = unsafe { libc::getpwnam(name.as_ptr()) };
+    if entry.is_null() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "submission policy address must be loopback",
+            io::ErrorKind::NotFound,
+            "no postfix user for the submission policy service",
         ));
     }
-    Ok(addr)
+    // SAFETY: non-null pointer returned by getpwnam above.
+    Ok(unsafe { (*entry).pw_uid })
+}
+
+/// Bind `OCEANMAIL_SUBMISSION_POLICY_SOCKET`. The path must be absolute; a
+/// stale socket from an earlier run is replaced, any other file is refused.
+/// The socket is made group read/write (mode 0660) so Postfix can connect
+/// through a directory whose group is `postfix`.
+pub fn bind_policy_socket(path: &Path) -> io::Result<UnixListener> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "submission policy socket path must be absolute",
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "submission policy socket path exists and is not a socket",
+            ))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(listener)
 }
 
 fn valid_queue_id(value: &str) -> bool {
@@ -183,6 +221,19 @@ pub fn submission_binding(
     if rows.iter().any(|row| row.0 != first.0) {
         return Ok(None);
     }
+    // Queue ids can be reused: a record that also falls inside another
+    // observed queue file's window could belong to either job. Bind nothing.
+    for row in &rows {
+        let jobs: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM observed_outbound_jobs\n\
+             WHERE queue_id = ?1 AND ?2 BETWEEN arrival_time_unix - ?3 AND arrival_time_unix + ?4",
+            params![queue_id, row.2, WINDOW_BEFORE_ARRIVAL, WINDOW_AFTER_ARRIVAL],
+            |r| r.get(0),
+        )?;
+        if jobs != 1 {
+            return Ok(None);
+        }
+    }
     Ok(Some(SubmissionBinding {
         account_id: first.0.clone(),
         sasl_method: first.1.clone(),
@@ -235,8 +286,8 @@ pub fn observations_for_account(
 
 /// Read one policy request (attributes up to an empty line). `Ok(None)` at a
 /// clean end of stream.
-async fn read_request(
-    reader: &mut BufReader<TcpStream>,
+async fn read_request<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
 ) -> io::Result<Option<HashMap<String, String>>> {
     let mut attributes = HashMap::new();
     let mut seen_any = false;
@@ -285,7 +336,7 @@ async fn read_request(
     }
 }
 
-async fn serve_connection(stream: TcpStream, db_path: PathBuf) -> io::Result<()> {
+async fn serve_connection(stream: UnixStream, db_path: PathBuf) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     while let Some(attributes) = read_request(&mut reader).await? {
         if let Some(record) = record_from_request(&attributes) {
@@ -303,12 +354,17 @@ async fn serve_connection(stream: TcpStream, db_path: PathBuf) -> io::Result<()>
     Ok(())
 }
 
-/// Accept loop for the Postfix policy service. Runs until the listener fails.
-pub async fn serve_policy(listener: TcpListener, db_path: PathBuf) {
+/// Accept loop for the Postfix policy service. Connections whose peer uid
+/// is not `allowed_uid` are closed unanswered.
+pub async fn serve_policy(listener: UnixListener, allowed_uid: u32, db_path: PathBuf) {
     loop {
         match listener.accept().await {
-            Ok((stream, peer)) => {
-                if !peer.ip().is_loopback() {
+            Ok((stream, _)) => {
+                if !stream
+                    .peer_cred()
+                    .is_ok_and(|cred| cred.uid() == allowed_uid)
+                {
+                    eprintln!("submission policy: refused a connection from a non-Postfix uid");
                     continue;
                 }
                 let db = db_path.clone();
@@ -446,20 +502,71 @@ mod tests {
     }
 
     #[test]
-    fn non_loopback_policy_address_is_refused() {
-        assert!(parse_policy_addr("127.0.0.1:10041").is_ok());
-        assert!(parse_policy_addr("[::1]:10041").is_ok());
-        assert!(parse_policy_addr("0.0.0.0:10041").is_err());
-        assert!(parse_policy_addr("192.168.1.5:10041").is_err());
+    fn a_record_that_fits_two_queue_files_binds_neither() {
+        // Queue id reuse: an unauthenticated job and Alice's job share Q3.
+        let (db, connection) = job_db("Q3", 1_000_000);
+        connection
+            .execute(
+                "INSERT INTO observed_outbound_jobs VALUES ('st:postfix:Q3:1000060', 'Q3', 1000060, 1000060)",
+                [],
+            )
+            .unwrap();
+        store_record(
+            &db,
+            &SubmissionRecord {
+                queue_id: "Q3".into(),
+                account_id: "alice".into(),
+                sasl_method: None,
+            },
+            1_000_061,
+        )
+        .unwrap();
+        assert_eq!(
+            submission_binding(&connection, "st:postfix:Q3:1000000").unwrap(),
+            None
+        );
+        assert_eq!(
+            submission_binding(&connection, "st:postfix:Q3:1000060").unwrap(),
+            None
+        );
+        assert!(observations_for_account(&connection, "alice", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn policy_socket_must_be_absolute_and_never_replaces_a_regular_file() {
+        let dir = temp_db().parent().unwrap().to_path_buf();
+        assert!(bind_policy_socket(Path::new("relative.sock")).is_err());
+        let file = dir.join("not-a-socket");
+        std::fs::write(&file, b"x").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert!(bind_policy_socket(&file).is_err());
+            let sock = dir.join("policy.sock");
+            drop(bind_policy_socket(&sock).unwrap());
+            // A stale socket from an earlier run is replaced.
+            let _listener = bind_policy_socket(&sock).unwrap();
+            let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o660);
+        });
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
     }
 
     #[tokio::test]
     async fn policy_server_records_and_always_answers_dunno() {
         let db = temp_db();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_policy(listener, db.clone()));
-        let mut client = TcpStream::connect(addr).await.unwrap();
+        let sock = db.parent().unwrap().join("policy.sock");
+        let me = unsafe { libc::geteuid() };
+        tokio::spawn(serve_policy(
+            bind_policy_socket(&sock).unwrap(),
+            me,
+            db.clone(),
+        ));
+        let mut client = UnixStream::connect(&sock).await.unwrap();
         // Two requests on one connection, as Postfix reuses connections.
         let requests = "request=smtpd_access_policy\nprotocol_state=RCPT\nqueue_id=\nsasl_username=alice\n\n\
                         request=smtpd_access_policy\nprotocol_state=END-OF-MESSAGE\nqueue_id=4XYZ\nsasl_method=PLAIN\nsasl_username=alice\nsize=1234\n\n";
@@ -482,5 +589,34 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows, vec![("4XYZ".to_string(), "alice".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn policy_server_refuses_other_uids_unanswered() {
+        let db = temp_db();
+        let sock = db.parent().unwrap().join("policy.sock");
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        tokio::spawn(serve_policy(
+            bind_policy_socket(&sock).unwrap(),
+            other,
+            db.clone(),
+        ));
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        let _ = client
+            .write_all(b"request=smtpd_access_policy\nprotocol_state=END-OF-MESSAGE\nqueue_id=4XYZ\nsasl_username=mallory\n\n")
+            .await;
+        let mut buf = Vec::new();
+        let _ = client.read_to_end(&mut buf).await;
+        assert!(buf.is_empty());
+        let connection = Connection::open(&db).unwrap();
+        initialize_submission_schema(&connection).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM observed_submission_accounts",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
