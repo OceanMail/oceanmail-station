@@ -109,6 +109,17 @@ async fn main() -> Result<(), AnyError> {
         Err(_) => Arc::new(RwLock::new(RadioObservation::not_configured())),
     };
 
+    // ADR-013 §5: Postfix policy service recording the SMTP AUTH account of
+    // each submitted message. Loopback only; always answers DUNNO.
+    if let Ok(value) = env::var("OCEANMAIL_SUBMISSION_POLICY_ADDR") {
+        let address = oceanmail_station::submission::parse_policy_addr(&value)?;
+        let listener = TcpListener::bind(address).await?;
+        tokio::spawn(oceanmail_station::submission::serve_policy(
+            listener,
+            db_path.clone(),
+        ));
+    }
+
     // ADR-013 §1: optional TLS listener for crew devices on the vessel
     // network. Fails startup on bad configuration rather than falling back.
     let lan = match env::var("OCEANMAIL_LAN_TLS_BIND") {
