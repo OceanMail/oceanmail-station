@@ -290,10 +290,10 @@ fn rust_responder_refuses_band_with_error_3() {
     let rc = python_caller_rust_responder(&root, &recv, &send);
     // ocp.py send exits 5 on a peer ERROR
     assert_eq!(rc, 5, "{}", logs(&root));
+    // log format of main's ocp.py, or of the hardened one (station PR #48)
+    let log = fs::read_to_string(root.join("py-send.log")).unwrap();
     assert!(
-        fs::read_to_string(root.join("py-send.log"))
-            .unwrap()
-            .contains("peer error b'\\x03"),
+        log.contains("peer error b'\\x03") || log.contains("peer error 3"),
         "{}",
         logs(&root)
     );

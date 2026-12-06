@@ -314,16 +314,15 @@ async fn hello_band_refused() {
 async fn offer_band_refused() {
     let dir = temp_dir("band2");
     let store = ItemStore::open(&dir).unwrap();
-    // session band 1 accepted, one item is band 3
-    let (c, r) = pair(
-        &CallerConfig::new("N0", 1, false),
-        &[item(10, 1, 1), item(10, 2, 3)],
-        &ResponderConfig::new("N1", 1, false),
-        &store,
-    )
-    .await;
+    // session band 1 accepted, one offered item is band 3
+    let mut input = hello("N0", 1, false);
+    input.extend(wire::encode_offer(&[
+        item(10, 1, 1).entry(),
+        item(10, 2, 3).entry(),
+    ]));
+    let (r, out) = responder_on_bytes(&ResponderConfig::new("N1", 1, false), &store, &input).await;
     assert!(matches!(r.end, SessionEnd::SentError { code: 3, .. }));
-    assert!(matches!(c.end, SessionEnd::PeerError { code: 3, .. }));
+    assert_eq!(last_error(&out), Some(3));
     assert_eq!(r.wanted, 0);
     cleanup(&dir);
 }
@@ -334,14 +333,46 @@ async fn several_accepted_bands() {
     let store = ItemStore::open(&dir).unwrap();
     let mut rcfg = ResponderConfig::new("N1", 1, false);
     rcfg.accepted_bands = [true, true, false, true];
-    let (c, _) = pair(
-        &CallerConfig::new("N0", 0, false),
-        &[item(10, 1, 0), item(10, 2, 3)],
-        &rcfg,
-        &store,
+    for band in [0u8, 3] {
+        let (c, _) = pair(
+            &CallerConfig::new("N0", band, false),
+            &[item(10, band, band)],
+            &rcfg,
+            &store,
+        )
+        .await;
+        assert!(c.all_stored(), "band {band}");
+    }
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn item_outside_session_band() {
+    // caller refuses before sending anything
+    let mut out: Vec<u8> = Vec::new();
+    let r = call(
+        &CallerConfig::new("N0", 1, false),
+        &[item(10, 1, 1), item(10, 2, 0)],
+        LinkSignals::default(),
+        &b""[..],
+        &mut out,
     )
     .await;
-    assert!(c.all_stored());
+    assert_eq!(r.unwrap_err(), OfferRefused::NotSessionBand(1));
+    assert!(out.is_empty());
+    // responder answers a mixed OFFER with ERROR 3, even for accepted bands
+    let dir = temp_dir("mixed");
+    let store = ItemStore::open(&dir).unwrap();
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.accepted_bands = [true; 4];
+    let mut input = hello("N0", 1, false);
+    input.extend(wire::encode_offer(&[
+        item(10, 1, 1).entry(),
+        item(10, 2, 0).entry(),
+    ]));
+    let (rep, out) = responder_on_bytes(&rcfg, &store, &input).await;
+    assert!(matches!(rep.end, SessionEnd::SentError { code: 3, .. }));
+    assert_eq!(last_error(&out), Some(3));
     cleanup(&dir);
 }
 

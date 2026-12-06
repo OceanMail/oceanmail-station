@@ -19,7 +19,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 
 ## Behaviour beyond the Python prototype
 
-- Band refusal: a HELLO, or an OFFER entry, for a band the responder does not accept gets `ERROR 3` and the session closes.
+- Band refusal: a HELLO, or an OFFER entry, for a band the responder does not accept, or an OFFER entry outside the HELLO band, gets `ERROR 3` and the session closes (same rule as the hardened prototype in station PR #48). The caller refuses to offer an item outside its session band.
 - Bounds: WANT/ITEM/CUSTODY indices are checked against the OFFER, ranges and offsets against item size; a violation gets `ERROR 4` and the session closes. An unknown message type is `ERROR 4` (spec §2: unknown types are errors in 0.1). Oversized frames (> 1 MiB) are `ERROR 4` before any allocation.
 - Sealing rule (ADR-014 rule 4, ADR-009): in a sealing deployment the caller refuses to offer an unsealed Band 2 item (nothing goes on the link), and the responder answers such an item with `CUSTODY 2` (refused) instead of wanting it.
 - Duplicate fingerprints in one OFFER: the first is wanted; the others share its custody record.

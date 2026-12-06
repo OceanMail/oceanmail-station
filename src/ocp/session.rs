@@ -411,7 +411,12 @@ where
         Ok(o) => o,
         Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad OFFER").await),
     };
-    if offer.iter().any(|e| !cfg.accepts(e.band)) {
+    // An item outside the session's band, or in a band we do not accept,
+    // refuses the whole session (same rule as the prototype, station PR #48).
+    if offer
+        .iter()
+        .any(|e| e.band != peer.band || !cfg.accepts(e.band))
+    {
         return Err(link.fail(wire::ERR_BAND_REFUSED, "band refused").await);
     }
     rep.offered = offer.len();
@@ -620,6 +625,9 @@ impl OutItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfferRefused {
     BandOutOfRange(usize),
+    /// Every item travels in the session's band (the band in our HELLO);
+    /// a responder refuses a mixed OFFER with ERROR 3.
+    NotSessionBand(usize),
     /// ADR-014 rule 4: in a sealing deployment the framing refuses to send
     /// an unsealed Band 2 item. No fallback to clear.
     UnsealedPersonalBand(usize),
@@ -629,6 +637,7 @@ impl fmt::Display for OfferRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             OfferRefused::BandOutOfRange(i) => write!(f, "item {i}: band out of range"),
+            OfferRefused::NotSessionBand(i) => write!(f, "item {i}: not in the session band"),
             OfferRefused::UnsealedPersonalBand(i) => {
                 write!(f, "item {i}: unsealed Band 2 item in a sealing deployment")
             }
@@ -643,6 +652,9 @@ pub fn check_items(cfg: &CallerConfig, items: &[OutItem]) -> Result<(), OfferRef
     for (i, it) in items.iter().enumerate() {
         if it.band > 3 {
             return Err(OfferRefused::BandOutOfRange(i));
+        }
+        if it.band != cfg.band {
+            return Err(OfferRefused::NotSessionBand(i));
         }
         if cfg.sealing && it.band == PERSONAL_BAND && !it.sealed {
             return Err(OfferRefused::UnsealedPersonalBand(i));
