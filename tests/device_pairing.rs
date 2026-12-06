@@ -1,0 +1,355 @@
+//! Real-process loopback acceptance for ADR-013 device pairing and tokens.
+//! INTEGRATION evidence only: loopback HTTP, no TLS listener yet, no LAN.
+use ed25519_dalek::{Signer, SigningKey};
+use oceanmail_station::devices::token_message;
+use serde_json::{json, Value};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+struct Station {
+    child: Child,
+    port: u16,
+    root: PathBuf,
+}
+
+impl Drop for Station {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn db(root: &Path) -> PathBuf {
+    root.join("station.db")
+}
+
+fn start() -> Station {
+    let root = std::env::temp_dir().join(format!("oceanmail-pairing-it-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let postqueue = root.join("postqueue");
+    std::fs::write(&postqueue, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&postqueue, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let child = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
+        .env("OCEANMAIL_BIND", format!("127.0.0.1:{port}"))
+        .env("OCEANMAIL_STATE_DB", db(&root))
+        .env("OCEANMAIL_POSTQUEUE", &postqueue)
+        .env_remove("OCEANMAIL_LAB_AUTH_FILE")
+        .env_remove("OCEANMAIL_RIGCTLD_ADDR")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let station = Station { child, port, root };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if request(&station, "GET", "/api/v1/health", None, None).map(|r| r.0) == Some(200) {
+            return station;
+        }
+        sleep(Duration::from_millis(25));
+    }
+    panic!("Station did not start");
+}
+
+fn request(
+    station: &Station,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Option<(u16, Value)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", station.port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let content = if body.is_empty() {
+        String::new()
+    } else {
+        "Content-Type: application/json\r\n".into()
+    };
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{content}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let status = raw.split(' ').nth(1)?.parse().ok()?;
+    let json = raw
+        .split("\r\n\r\n")
+        .nth(1)
+        .and_then(|b| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    Some((status, json))
+}
+
+fn console(station: &Station, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
+        .args(args)
+        .arg("--state-db")
+        .arg(db(&station.root))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn pair(station: &Station, code: &str, key: &SigningKey, label: &str) -> (u16, Value) {
+    let public = key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    request(
+        station,
+        "POST",
+        "/api/v1/devices/pair",
+        None,
+        Some(json!({"code": code, "public_key": public, "label": label})),
+    )
+    .unwrap()
+}
+
+fn login(station: &Station, device_id: &str, key: &SigningKey, station_id: &str) -> Option<String> {
+    let (status, ch) = request(
+        station,
+        "POST",
+        &format!("/api/v1/devices/{device_id}/challenge"),
+        None,
+        None,
+    )?;
+    if status != 200 {
+        return None;
+    }
+    let hexch = ch["challenge"].as_str()?;
+    let mut challenge = [0u8; 32];
+    for (i, b) in challenge.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hexch[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    let sig = key.sign(&token_message(station_id, device_id, &challenge));
+    let sig_hex = sig
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let (status, tok) = request(
+        station,
+        "POST",
+        &format!("/api/v1/devices/{device_id}/token"),
+        None,
+        Some(json!({"challenge": hexch, "signature": sig_hex})),
+    )?;
+    (status == 200).then(|| tok["access_token"].as_str().unwrap().to_string())
+}
+
+#[test]
+fn console_bootstrap_admin_pairs_crew_device_and_revocation_is_immediate() {
+    let s = start();
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Console bootstraps the first admin device.
+    let code = console(&s, &["start", "--permission", "station_admin"]);
+    let admin_key = SigningKey::from_bytes(&[1; 32]);
+    let (status, admin) = pair(
+        &s,
+        code["code"].as_str().unwrap(),
+        &admin_key,
+        "Skipper laptop",
+    );
+    assert_eq!(status, 201);
+    let admin_id = admin["device_id"].as_str().unwrap().to_string();
+    // Code is single use.
+    assert_eq!(
+        pair(
+            &s,
+            code["code"].as_str().unwrap(),
+            &SigningKey::from_bytes(&[7; 32]),
+            "x"
+        )
+        .0,
+        403
+    );
+    let admin_token = login(&s, &admin_id, &admin_key, &station_id).unwrap();
+
+    // Admin creates a code for a crew phone; no permissions by default.
+    let (status, crew_code) = request(
+        &s,
+        "POST",
+        "/api/v1/devices/pairings",
+        Some(&admin_token),
+        Some(json!({})),
+    )
+    .unwrap();
+    assert_eq!(status, 201);
+    let crew_key = SigningKey::from_bytes(&[2; 32]);
+    let (status, crew) = pair(
+        &s,
+        crew_code["code"].as_str().unwrap(),
+        &crew_key,
+        "Crew phone",
+    );
+    assert_eq!(status, 201);
+    assert_eq!(crew["permissions"], json!([]));
+    let crew_id = crew["device_id"].as_str().unwrap().to_string();
+    let crew_token = login(&s, &crew_id, &crew_key, &station_id).unwrap();
+
+    // Wrong key cannot log in as the crew device.
+    assert!(login(&s, &crew_id, &SigningKey::from_bytes(&[3; 32]), &station_id).is_none());
+
+    // No permission yet: status read is forbidden; admin routes too.
+    assert_eq!(
+        request(&s, "GET", "/api/v1/link", Some(&crew_token), None)
+            .unwrap()
+            .0,
+        403
+    );
+    assert_eq!(
+        request(&s, "GET", "/api/v1/devices", Some(&crew_token), None)
+            .unwrap()
+            .0,
+        403
+    );
+    assert_eq!(
+        request(
+            &s,
+            "POST",
+            "/api/v1/devices/pairings",
+            Some(&crew_token),
+            Some(json!({}))
+        )
+        .unwrap()
+        .0,
+        403
+    );
+
+    // Admin grants status read: effective on the next request.
+    let (status, _) = request(
+        &s,
+        "PUT",
+        &format!("/api/v1/devices/{crew_id}/permissions"),
+        Some(&admin_token),
+        Some(json!({"permissions": ["station_status_read"]})),
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(
+        request(&s, "GET", "/api/v1/link", Some(&crew_token), None)
+            .unwrap()
+            .0,
+        200
+    );
+
+    // Listing shows public material only.
+    let (status, list) = request(&s, "GET", "/api/v1/devices", Some(&admin_token), None).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(list["devices"].as_array().unwrap().len(), 2);
+    assert!(!list.to_string().contains(&crew_token));
+
+    // Console revocation (database only) takes effect without restart.
+    console(&s, &["revoke", "--device-id", &crew_id]);
+    assert_eq!(
+        request(&s, "GET", "/api/v1/link", Some(&crew_token), None)
+            .unwrap()
+            .0,
+        401
+    );
+    assert!(login(&s, &crew_id, &crew_key, &station_id).is_none());
+
+    // Garbage tokens and unauthenticated admin calls fail closed.
+    assert_eq!(
+        request(&s, "GET", "/api/v1/devices", None, None).unwrap().0,
+        401
+    );
+    assert_eq!(
+        request(&s, "GET", "/api/v1/devices", Some(&"0".repeat(64)), None)
+            .unwrap()
+            .0,
+        401
+    );
+
+    // No access token or signature lands in Station SQLite.
+    let sqlite = std::fs::read(db(&s.root)).unwrap();
+    let wal = std::fs::read(s.root.join("station.db-wal")).unwrap_or_default();
+    for blob in [sqlite, wal] {
+        let text = String::from_utf8_lossy(&blob);
+        assert!(!text.contains(&admin_token) && !text.contains(&crew_token));
+    }
+}
+
+#[test]
+fn tokens_do_not_survive_restart() {
+    let s = start();
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let code = console(&s, &["start", "--permission", "station_status_read"]);
+    let key = SigningKey::from_bytes(&[5; 32]);
+    let (_, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Nav tablet");
+    let id = dev["device_id"].as_str().unwrap().to_string();
+    let token = login(&s, &id, &key, &station_id).unwrap();
+    assert_eq!(
+        request(&s, "GET", "/api/v1/link", Some(&token), None)
+            .unwrap()
+            .0,
+        200
+    );
+
+    // Restart on the same state database: device remains paired, token gone.
+    let mut s = s;
+    let _ = s.child.kill();
+    let _ = s.child.wait();
+    let child = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
+        .env("OCEANMAIL_BIND", format!("127.0.0.1:{}", s.port))
+        .env("OCEANMAIL_STATE_DB", db(&s.root))
+        .env("OCEANMAIL_POSTQUEUE", s.root.join("postqueue"))
+        .env_remove("OCEANMAIL_LAB_AUTH_FILE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    s.child = child;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while request(&s, "GET", "/api/v1/health", None, None).is_none() && Instant::now() < deadline {
+        sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        request(&s, "GET", "/api/v1/link", Some(&token), None)
+            .unwrap()
+            .0,
+        401
+    );
+    let fresh = login(&s, &id, &key, &station_id).unwrap();
+    assert_eq!(
+        request(&s, "GET", "/api/v1/link", Some(&fresh), None)
+            .unwrap()
+            .0,
+        200
+    );
+}
