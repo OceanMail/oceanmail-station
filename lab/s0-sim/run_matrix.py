@@ -20,9 +20,9 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = {"c1": "arm_c1.py", "nncp": "arm_nncp.py", "m0": "arm_m0.py"}
-PREFIX = {"c1": "c1", "nncp": "e3", "m0": "m0"}
-COMP = {"c1": "uuxcomp-like", "nncp": "nncp-native", "m0": "uuxcomp-like"}
+SCRIPT = {"c1": "arm_c1.py", "nncp": "arm_nncp.py", "m0": "arm_m0.py", "c4": "arm_c4.py"}
+PREFIX = {"c1": "c1", "nncp": "e3", "m0": "m0", "c4": "c4"}
+COMP = {"c1": "uuxcomp-like", "nncp": "nncp-native", "m0": "uuxcomp-like", "c4": "uuxcomp-like"}
 
 
 def main():

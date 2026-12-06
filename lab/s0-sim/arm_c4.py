@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Arm C4: the OCP 0.1 prototype (ADR-014) in the S0 simulator, one hop or a chain.
+
+Per hop: ocp.py send -> mercury_tnc.py call -> counting proxy -> Mercury
+(-x sock) -> s0sim Watterson channel -> Mercury -> mercury_tnc.py listen ->
+ocp.py recv -> durable store. A relay that took custody forwards the same
+items to the next hop (the harness plays GRID/CONTROL's "next hop" choice).
+
+Objects are the same uuxcomp-like objects C1 and M0 send, so compression is
+equal across arms. evidence_level=SIMULATOR; never present as on-air.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import corpus  # noqa: E402
+import s0lib   # noqa: E402
+from arm_c1 import drop_watcher  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def fp(data):
+    return hashlib.sha256(data).digest()[:16].hex()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--profile", default="good", choices=sorted(s0lib.PROFILES))
+    p.add_argument("--workload", default="small", choices=sorted(corpus.WORKLOADS))
+    p.add_argument("--hops", type=int, default=1)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--drop-at", type=float, default=None)
+    p.add_argument("--blackout-s", type=int, default=240)
+    p.add_argument("--attempts", type=int, default=3)
+    p.add_argument("--retry-wait-s", type=int, default=30)
+    p.add_argument("--guard-s", type=int, default=900)
+    p.add_argument("--session-timeout", type=int, default=5400)
+    p.add_argument("--slot", type=int, default=0)
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    run_id = "c4-%s-%s-uuxcomp-like-h%d-s%d%s%s" % (
+        a.profile, a.workload, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
+        "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "")
+    run_dir = os.path.join("/tmp/s0runs", run_id)
+    shutil.rmtree(run_dir, ignore_errors=True)
+    os.makedirs(run_dir)
+    names = ["N%d" % i for i in range(a.hops + 1)]
+    links = [(names[i], names[i + 1]) for i in range(a.hops)]
+    msgs = corpus.workload(a.workload, a.seed)
+    objs = [corpus.uuxcomp_like(m) for m in msgs]
+    expected = {fp(o): len(m) for o, m in zip(objs, msgs)}
+    result = {"schema": "oceanmail-s0-result-1", "evidence_level": "SIMULATOR", "not_on_air": True,
+              "arm": "C4-OCP-0.1", "candidate": True, "protocol": "OCP 0.1 (prototype)",
+              "run_id": run_id, "profile": a.profile,
+              "profile_def": {"preset": s0lib.PROFILES[a.profile][0],
+                              "target_inburst_snr3k_db": s0lib.PROFILES[a.profile][1],
+                              "No_dBHz": s0lib.no_for(a.profile)},
+              "workload": a.workload, "corpus": corpus.CORPUS_VERSION, "compression": "uuxcomp-like",
+              "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at,
+              "blackout_s": a.blackout_s if a.drop_at else None,
+              "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
+              "object_bytes": sum(len(o) for o in objs),
+              "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    dirs = {}
+    for n in names:
+        d = os.path.join(run_dir, "ocp-" + n)
+        dirs[n] = d
+        for sub in ("queue", "sent", "store", "state"):
+            os.makedirs(os.path.join(d, sub))
+    for k, o in enumerate(objs):
+        open(os.path.join(dirs["N0"], "queue", "mail-%03d" % k), "wb").write(o)
+    lab = s0lib.Lab(run_dir, names, links, a.profile, seed=1000 * a.seed + 7, slot=a.slot)
+    listeners = []
+    hops = []
+    drop_state = {}
+    try:
+        lab.start()
+        for n in names[1:]:
+            lp = os.path.join(dirs[n], "listener.log")
+            listeners.append(subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "mercury_tnc.py"), "listen", "--port",
+                 str(lab.ports[n]["tnc"]), "--mycall", n, "--",
+                 sys.executable, os.path.join(HERE, "ocp.py"), "recv", "--store",
+                 os.path.join(dirs[n], "store"), "--station", n],
+                stdout=subprocess.DEVNULL, stderr=open(lp, "w"), start_new_session=True))
+        for n in names[1:]:
+            lp = os.path.join(dirs[n], "listener.log")
+            t_end = time.time() + 120
+            while time.time() < t_end and "listening" not in open(lp).read():
+                time.sleep(0.5)
+        snap0 = lab.snapshot()
+        for h in range(a.hops):
+            src, dst = names[h], names[h + 1]
+            if h > 0:
+                # relay forwards what it holds custody of
+                st = os.path.join(dirs[src], "store")
+                for f in sorted(os.listdir(st)):
+                    if not f.endswith(".part"):
+                        shutil.copy(os.path.join(st, f), os.path.join(dirs[src], "queue", f))
+            hs = lab.snapshot()
+            if a.drop_at is not None and h == 0:
+                threading.Thread(target=drop_watcher, args=(lab, dst, result["object_bytes"], a.drop_at,
+                                                            a.blackout_s, drop_state), daemon=True).start()
+            attempts = []
+            for att in range(a.attempts):
+                t0 = time.time()
+                try:
+                    r = subprocess.run(
+                        [sys.executable, os.path.join(HERE, "ocp.py"), "send", "--tnc-port",
+                         str(lab.ports[src]["tnc"]), "--mycall", src, "--peer", dst,
+                         "--queue", os.path.join(dirs[src], "queue"), "--sent", os.path.join(dirs[src], "sent"),
+                         "--state", os.path.join(dirs[src], "state"), "--guard-s", str(a.guard_s),
+                         "--tnc-log", os.path.join(dirs[src], "caller-tnc.log")],
+                        stdout=subprocess.DEVNULL,
+                        stderr=open(os.path.join(dirs[src], "sender-%d-%d.log" % (h, att)), "w"),
+                        timeout=a.session_timeout)
+                    rc = r.returncode
+                except subprocess.TimeoutExpired:
+                    rc = "timeout"
+                lab.wait_quiet(6, 300)
+                left = [f for f in os.listdir(os.path.join(dirs[src], "queue")) if not f.startswith(".")]
+                attempts.append({"rc": rc, "wall_s": round(time.time() - t0, 1), "items_left": len(left)})
+                if not left:
+                    break
+                if drop_state.get("reply") and att == 0:
+                    rem = drop_state["drop_wall"] + a.blackout_s + 5 - time.time()
+                    if rem > 0:
+                        time.sleep(rem)
+                else:
+                    time.sleep(a.retry_wait_s)
+                lab.wait_quiet(6, 300)
+            drop_state["done"] = True
+            he = lab.snapshot()
+            hops.append({"hop": h, "from": src, "to": dst, "attempts": attempts, **s0lib.delta(hs, he, run_dir)})
+        snap1 = lab.snapshot()
+        result["hop_results"] = hops
+        result["total"] = s0lib.delta(snap0, snap1, run_dir)
+        result["drop"] = {k: v for k, v in drop_state.items() if k != "done"} or None
+        final = os.path.join(dirs[names[-1]], "store")
+        got = set()
+        for f in os.listdir(final):
+            if f.endswith(".part"):
+                continue
+            data = open(os.path.join(final, f), "rb").read()
+            if fp(data) == f and f in expected:
+                got.add(f)
+        result["delivered"] = len(got)
+        result["duplicates"] = 0  # store is keyed by fingerprint: a repeat is a no-op by construction
+        result["completion"] = len(got) / len(msgs)
+        result["delivered_payload_bytes"] = sum(expected[f] for f in got)
+        dkb = result["delivered_payload_bytes"] / 1024.0
+        result["airtime_s_per_delivered_kb"] = round(result["total"]["airtime_total_s"] / dkb, 3) if dkb else None
+        occ = sum(x["occupancy_s"] or 0 for x in hops)
+        result["occupancy_s"] = round(occ, 2)
+        result["occupancy_s_per_delivered_kb"] = round(occ / dkb, 3) if dkb else None
+        up = sum(v["up"] for v in result["total"]["tnc_bytes"].values())
+        result["tnc_bytes_up_total"] = up
+        result["tnc_up_per_payload"] = round(up / result["payload_bytes"], 3)
+        result["tnc_up_per_object"] = round(up / result["object_bytes"], 3)
+        if drop_state.get("reply"):
+            result["resume_waste_bytes"] = max(0, result["total"]["tnc_bytes"]["N0"]["up"] - result["object_bytes"])
+        crec = os.path.join(dirs["N0"], "state", "custody-received.jsonl")
+        custody = [json.loads(x) for x in open(crec)] if os.path.exists(crec) else []
+        result["evidence"] = {
+            "sender_observable": "custody_at_next_hop" if len({c["fp"] for c in custody if c["status"] == 0})
+            == len(objs) else "partial_custody",
+            "custody_records_at_origin": len(custody),
+            "sender_cannot_observe": ["in_remote_mailbox", "receipt_returned"],
+            "harness_ground_truth": "verified_at_final_store" if result["completion"] == 1.0 else "partial",
+            "note": "OCP custody = the next hop holds a fingerprint-verified durable copy; "
+                    "end-to-end delivery needs an OMail receipt object (not run in S0).",
+        }
+        result["sim_final"] = lab.stats()
+    finally:
+        for lp in listeners:
+            try:
+                os.killpg(lp.pid, 9)
+            except ProcessLookupError:
+                pass
+        lab.stop()
+    result["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    with open(a.out, "w") as f:
+        json.dump(result, f, indent=1)
+    print(json.dumps({k: result.get(k) for k in ("run_id", "completion", "airtime_s_per_delivered_kb",
+                                                 "occupancy_s_per_delivered_kb", "tnc_up_per_object",
+                                                 "resume_waste_bytes")}))
+
+
+if __name__ == "__main__":
+    main()
