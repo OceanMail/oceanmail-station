@@ -233,6 +233,28 @@ impl ItemRecord {
 
     fn push(&mut self, next: ItemState) -> Result<(), TransitionError> {
         let current = self.state();
+        if let ItemState::DownloadInProgress {
+            bytes_received,
+            total_bytes,
+            ..
+        } = next
+        {
+            // The transfer is the approved sealed message: its total is the
+            // notice's size. A resume after a pause continues from the last
+            // recorded progress and never goes back below it.
+            let last = self.history.iter().rev().find_map(|s| match s {
+                ItemState::DownloadInProgress { bytes_received, .. } => Some(*bytes_received),
+                _ => None,
+            });
+            if total_bytes != self.notice.message_bytes
+                || last.is_some_and(|r0| bytes_received < r0)
+            {
+                return Err(TransitionError {
+                    from: current.name(),
+                    to: next.name(),
+                });
+            }
+        }
         let ok = match (current, next) {
             (ItemState::NoticeReceived, ItemState::Approved { .. }) => true,
             (ItemState::NoticeReceived, ItemState::Declined) => true,
@@ -614,6 +636,33 @@ mod tests {
         assert!(item.user_declined().is_err());
         assert!(item.user_approved(WaitReason::Queued).is_err());
         assert!(item.waiting(WaitReason::Queued).is_err());
+    }
+
+    #[test]
+    fn transfer_total_is_the_notice_size() {
+        let mut item = ItemRecord::notice_received(notice("a@b.test", 300, &[]));
+        item.user_approved(WaitReason::Queued).unwrap();
+        // A total other than the approved notice's size is refused, so a
+        // zero-byte "transfer" cannot complete a 300-byte notice.
+        assert!(item.progress(0, 0).is_err());
+        assert!(item.progress(0, 400).is_err());
+        assert!(item.downloaded().is_err());
+        item.progress(0, 300).unwrap();
+    }
+
+    #[test]
+    fn a_pause_keeps_the_progress_floor() {
+        let mut item = ItemRecord::notice_received(notice("a@b.test", 300, &[]));
+        item.user_approved(WaitReason::Queued).unwrap();
+        item.progress(100, 300).unwrap();
+        item.waiting(WaitReason::NoLink).unwrap();
+        // Resuming may not go back below the bytes already recorded, and
+        // may not change the total.
+        assert!(item.progress(0, 300).is_err());
+        assert!(item.progress(100, 100).is_err());
+        item.progress(100, 300).unwrap();
+        item.progress(300, 300).unwrap();
+        item.downloaded().unwrap();
     }
 
     #[test]
