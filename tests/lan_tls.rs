@@ -74,36 +74,71 @@ fn start_with(sans: &str, lab_token: Option<&str>) -> Station {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&postqueue, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let (http_port, tls_port) = (free_port(), free_port());
-    let child = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
+    // free_port() releases the port before the Station binds it, so a
+    // parallel test can take it first. A Station that loses that race exits
+    // at bind; the readiness probe may then have reached the other test's
+    // listener. Retry with new ports until this child is the one listening.
+    for _attempt in 0..5 {
+        let (http_port, tls_port) = (free_port(), free_port());
+        if let Some(s) = spawn_station(
+            &root, &postqueue, &auth_file, sans, lab_token, http_port, tls_port,
+        ) {
+            return s;
+        }
+        let _ = std::fs::remove_dir_all(root.join("tls"));
+    }
+    panic!("Station TLS listener did not start");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_station(
+    root: &std::path::Path,
+    postqueue: &std::path::Path,
+    auth_file: &std::path::Path,
+    sans: &str,
+    lab_token: Option<&str>,
+    http_port: u16,
+    tls_port: u16,
+) -> Option<Station> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
         .env("OCEANMAIL_BIND", format!("127.0.0.1:{http_port}"))
         .env("OCEANMAIL_LAN_TLS_BIND", format!("127.0.0.1:{tls_port}"))
         .env("OCEANMAIL_TLS_SANS", sans)
         .env("OCEANMAIL_STATE_DB", root.join("station.db"))
-        .env("OCEANMAIL_POSTQUEUE", &postqueue)
+        .env("OCEANMAIL_POSTQUEUE", postqueue)
         .env_remove("OCEANMAIL_TLS_DIR")
         .env_remove("OCEANMAIL_LAB_AUTH_FILE")
-        .envs(lab_token.map(|_| ("OCEANMAIL_LAB_AUTH_FILE", auth_file.clone())))
+        .envs(lab_token.map(|_| ("OCEANMAIL_LAB_AUTH_FILE", auth_file.to_path_buf())))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let s = Station {
-        child,
-        root,
-        http_port,
-        tls_port,
-    };
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if std::net::TcpStream::connect(("127.0.0.1", s.tls_port)).is_ok()
-            && s.root.join("tls/ca.pem").exists()
+        if child.try_wait().unwrap().is_some() {
+            return None; // exited, e.g. a port was taken
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", tls_port)).is_ok()
+            && std::net::TcpStream::connect(("127.0.0.1", http_port)).is_ok()
+            && root.join("tls/ca.pem").exists()
         {
-            return s;
+            // Both ports answer; make sure it is this child answering.
+            std::thread::sleep(Duration::from_millis(200));
+            if child.try_wait().unwrap().is_some() {
+                return None;
+            }
+            return Some(Station {
+                child,
+                root: root.to_path_buf(),
+                http_port,
+                tls_port,
+            });
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("Station TLS listener did not start");
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 fn client(ca_pem: &str) -> tokio_rustls::TlsConnector {
