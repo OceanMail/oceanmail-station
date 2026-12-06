@@ -116,6 +116,8 @@ class Responder(Base):
         self.assertEqual(rc, 0)
         w = [b for t, b in messages(out) if t == WANT][0]
         self.assertEqual(w[0], 1)
+        # both offer indices get custody once the shared bytes verify
+        self.assertEqual(messages(out)[-1], (CUSTODY, uvarint(2) + uvarint(0) + bytes([0]) + uvarint(1) + bytes([0])))
 
     def test_fingerprint_mismatch_reports_status_1(self):
         data = b"a" * 100
@@ -300,6 +302,12 @@ class EndToEnd(Base):
         res, recs = self.run_pair([d])
         self.assertEqual(res, {"send": 0, "recv": 0})
         self.assertEqual(recs, [(0, 0)])
+
+    def test_identical_items_all_get_custody(self):
+        d = os.urandom(5000)
+        res, recs = self.run_pair([d, d, os.urandom(10)])
+        self.assertEqual(res, {"send": 0, "recv": 0})
+        self.assertEqual(sorted(recs), [(0, 0), (1, 0), (2, 0)])
 
     def test_band_refused(self):
         res, recs = self.run_pair([b"m" * 50], accept={1}, band=2)

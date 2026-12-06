@@ -364,6 +364,7 @@ def _responder(inp, send, store, station, band, sealing, accept_bands, clog):
         if iband != peer["band"] or iband not in accept_bands:
             raise Refused(E_BAND, "item band %d refused in a band %d session" % (iband, peer["band"]))
     already, want = [], []
+    dups = {}  # index wanted -> later offer indices with the same fingerprint
     for i, (fp, size, iband, flags) in enumerate(offer):
         if not store.complete(fp) and store.have(fp) >= size:
             # every byte arrived but the session broke before verification
@@ -372,7 +373,11 @@ def _responder(inp, send, store, station, band, sealing, accept_bands, clog):
         if store.complete(fp):
             already.append(i)
         elif any(fp == offer[j][0] for j, _ in want):
-            continue  # same item offered twice: want it once
+            # same item offered twice: want it once, give custody to every
+            # index that carries it once it is verified
+            first = next(j for j, _ in want if offer[j][0] == fp)
+            dups.setdefault(first, []).append(i)
+            continue
         else:
             want.append((i, store.have(fp)))
     resp = hello(station, band, sealing)
@@ -411,6 +416,7 @@ def _responder(inp, send, store, station, band, sealing, accept_bands, clog):
             if got[i] == size:
                 st = store.finish(offer[i][0], size)
                 done.append((i, st))
+                done.extend((j, st) for j in dups.get(i, []))
                 del got[i]
                 jlog(clog, {"peer": peer["station"], "fp": offer[i][0].hex(), "status": st})
         elif t == END:
