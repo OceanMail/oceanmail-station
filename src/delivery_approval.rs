@@ -260,7 +260,12 @@ impl ItemRecord {
             (ItemState::NoticeReceived, ItemState::Declined) => true,
             // The user may withdraw an approval while the item still waits;
             // once bytes are moving, the transfer finishes or resumes.
-            (ItemState::Approved { .. }, ItemState::Declined) => true,
+            // Withdrawing an approval is allowed only before any bytes moved;
+            // a paused transfer (back in Approved after waiting()) resumes.
+            (ItemState::Approved { .. }, ItemState::Declined) => !self
+                .history
+                .iter()
+                .any(|s| matches!(s, ItemState::DownloadInProgress { .. })),
             // The reason an approved item waits can change (quota freed, link
             // lost); the approval itself cannot.
             (ItemState::Approved { by: a, .. }, ItemState::Approved { by: b, .. }) => a == b,
@@ -660,6 +665,8 @@ mod tests {
         // may not change the total.
         assert!(item.progress(0, 300).is_err());
         assert!(item.progress(100, 100).is_err());
+        // a paused transfer cannot be declined: it resumes
+        assert!(item.user_declined().is_err());
         item.progress(100, 300).unwrap();
         item.progress(300, 300).unwrap();
         item.downloaded().unwrap();
