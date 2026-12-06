@@ -102,14 +102,16 @@ TLS listener (below) they accept paired-device tokens only. See
 [`STATION_STATUS_API.md`](STATION_STATUS_API.md); the optional read-only rigctld
 observer is off unless configured.
 
-ADR-013 (accepted 2026-12-05) slices 1 and 2 are merged: crew-device pairing
+ADR-013 (accepted 2026-12-05) slices 1, 2 and 3a are merged: crew-device pairing
 (one-time codes, Ed25519 device keys, 1-hour in-memory tokens, admin device
 management, console bootstrap tool) in #42 (`6d4bd7d`), and an optional TLS 1.3
 vessel-network listener using a Station-local CA in #43 (`0b76bfb`). The TLS
 listener serves health plus authenticated routes only and never mounts the
 legacy lab routes; see [`DEVICE_PAIRING.md`](DEVICE_PAIRING.md). Account grants
-through the account holder's mail credential and the submission-account binding
-(ADR-013 §4–§5) are later slices and are not on `main`.
+through the account holder's own mail credential (ADR-013 §4, slice 3a,
+`/api/v1/devices/self/accounts`) merged in #44 (`454246d`). Recording the SMTP
+submission account per message, needed for account-scoped Sent evidence
+(ADR-013 §5, slice 3b), is not on `main` yet.
 
 The legacy evidence API remains unauthenticated loopback laboratory diagnostics;
 `api_authentication` remains false for that API as a whole. Never use these routes
@@ -174,7 +176,7 @@ open.
 
 Remaining scheduler work needs public tracking and separately scoped implementation.
 
-1. production authentication work — ADR-013 slices 1–2 (pairing, device tokens, TLS listener) are merged (#42, #43); account grants and submission-account binding remain;
+1. production authentication work — ADR-013 slices 1–3a (pairing, device tokens, TLS listener, account grants) are merged (#42, #43, #44); the submission-account binding (slice 3b) remains;
 2. Available API work — account-scoped Available manifest, retrieval intent, and working-ledger API after production authentication;
 3. [ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md) follow-on (remaining scope above): classification, admission/backoff, Band 2 fairness, and a composed no-radio harness are implemented and unit-tested; persistent/restart-durable accounting, ADR-007 capacity-tier integration, real single-radio channel/check-in behavior, and daemon transport dispatch remain outstanding;
 4. upstream lifecycle work — upstream HERMES reciprocal-session stale-TCP-tail report/fix while retaining the accepted local laboratory delta until upstream resolution is proven;
