@@ -34,9 +34,11 @@ done
 if grep -Ei 'error|failed|unknown' "$EV/systemd-verify.log" | grep -v 'Failed to connect\|System has not been booted\|dev-oceanmail' ; then
     fail "systemd-analyze reported unit problems"
 fi
+# Read from the .debs: some images exclude /usr/share/man at install time.
+# List to a file first: grep -q closing the pipe early kills dpkg-deb's tar.
+for deb in "$DEBS"/*.deb; do dpkg-deb -c "$deb"; done >"$EV/deb-contents.txt"
 for page in oceanmail-station-setup oceanmail-peer oceanmail-station-doctor oceanmail-radio-setup; do
-    # Read from the .debs: some images exclude /usr/share/man at install time.
-    for deb in "$DEBS"/*.deb; do dpkg-deb -c "$deb"; done | grep -q "usr/share/man/man8/$page.8.gz" \
+    grep -q "usr/share/man/man8/$page.8.gz" "$EV/deb-contents.txt" \
         || fail "manual page $page(8) not packaged"
 done
 /usr/sbin/uucico --help 2>&1 | grep -q -- '--pre-agreed' || fail "uucico is not the Rhizomatica fork"
