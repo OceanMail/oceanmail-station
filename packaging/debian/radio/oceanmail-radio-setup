@@ -24,6 +24,7 @@ RIG_DEFAULT=/etc/default/oceanmail-rigctld
 MERCURY_DEFAULT=/etc/default/oceanmail-mercury
 RADIO_CONF=/etc/oceanmail/radio.conf
 FLAG=/etc/oceanmail/radio.configured
+STATION_DEFAULT=/etc/default/oceanmail-station
 UNITS="oceanmail-rigctld.service oceanmail-mercury.service oceanmail-uucpd.service"
 
 die() { printf 'oceanmail-radio-setup: %s\n' "$1" >&2; exit 1; }
@@ -43,6 +44,14 @@ set_key() { # file key value: replace the first KEY= or #KEY= line, else append
         END { if (!done) print k "=" v }' "$file" >"$tmp"
     chmod --reference="$file" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
     mv "$tmp" "$file"
+}
+
+unset_key() { # file key: turn KEY=... lines into comments
+    [ -f "$1" ] || return 0
+    tmp="$1.oceanmail-radio-setup.$$"
+    sed "s/^$2=/#$2=/" "$1" >"$tmp"
+    chmod --reference="$1" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+    mv "$tmp" "$1"
 }
 
 get_key() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -n1; }
@@ -119,6 +128,10 @@ case "$1" in
     : >"$FLAG"
     # shellcheck disable=SC2086
     systemctl enable --now $UNITS
+    # Let the Station service read the radio's frequency, mode and PTT state
+    # from rigctld (get commands only) for the status API.
+    set_key "$STATION_DEFAULT" OCEANMAIL_RIGCTLD_ADDR 127.0.0.1:4532
+    systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
     printf 'Radio services enabled. Calls start with the next timer pass.\n'
     exit 0 ;;
 --disable)
@@ -126,6 +139,8 @@ case "$1" in
     # shellcheck disable=SC2086
     systemctl disable --now $UNITS >/dev/null 2>&1 || true
     rm -f "$FLAG"
+    unset_key "$STATION_DEFAULT" OCEANMAIL_RIGCTLD_ADDR
+    systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
     printf 'Radio services stopped and disabled; no calls are made until --enable.\n'
     exit 0 ;;
 esac
