@@ -255,6 +255,10 @@ jobs:
               --out "$RUNNER_TEMP/s0res/$tag.json" > "$RUNNER_TEMP/s0res/$tag.log" 2>&1 || true
             mkdir -p "$RUNNER_TEMP/s0res/logs-$tag"
             sudo sh -c "for d in /tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED*/ocp-N*; do for f in \$d/*.log; do cp \$f '$RUNNER_TEMP/s0res/logs-$tag/'\$(basename \$d)-\$(basename \$f); done; done" || true
+            # TNC control lines (non-keepalive) go into the results tarball: they show Mercury's turns
+            for f in /tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED*/tnc-N*-ctl.log; do
+              [ -f "$f" ] && sudo grep -v IAMALIVE "$f" > "$RUNNER_TEMP/s0res/ctl-$tag-$(basename "$f")" || true
+            done
             sudo rm -rf /tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED*
           done
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
