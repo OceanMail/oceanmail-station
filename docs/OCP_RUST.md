@@ -9,7 +9,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 | Path | What |
 |---|---|
 | `ocp/src/wire.rs` | Encoding: varint, HELLO/OFFER/WANT/ITEM/END/CUSTODY/BYE/ERROR, fingerprint, frame reader with a 1 MiB body limit |
-| `ocp/src/store.rs` | Durable responder store keyed by fingerprint; same file layout as the prototype (`<fp>`, `<fp>.part`), fsync per write |
+| `ocp/src/store.rs` | Durable responder store keyed by fingerprint; prototype-compatible payload files (`<fp>`, `<fp>.part`), with a `<fp>.meta` sidecar for relay classification |
 | `ocp/src/session.rs` | Caller and responder state machines over any ordered reliable byte stream |
 | `ocp/src/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
 | `ocp/src/lib.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
@@ -22,9 +22,18 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 - Band refusal: a HELLO, or an OFFER entry, for a band the responder does not accept, or an OFFER entry outside the HELLO band, gets `ERROR 3` and the session closes (same rule as the hardened prototype in station PR #48). The caller refuses to offer an item outside its session band.
 - Bounds: WANT/ITEM/CUSTODY indices are checked against the OFFER, ranges and offsets against item size; a violation gets `ERROR 4` and the session closes. An unknown message type is `ERROR 4` (spec §2: unknown types are errors in 0.1). Oversized frames (> 1 MiB) are `ERROR 4` before any allocation.
 - Sealing rule (ADR-014 rule 4, ADR-009): in a sealing deployment the caller refuses to offer an unsealed Band 2 item (nothing goes on the link), and the responder answers such an item with `CUSTODY 2` (refused) instead of wanting it.
-- Duplicate fingerprints in one OFFER: the first is wanted; the others share its custody record.
+- Duplicate fingerprints with identical OFFER metadata share a custody record. Repeated fingerprints with conflicting metadata are refused.
 - A zero-length item gets custody straight away (the prototype never completes one, because no ITEM is sent for it).
 - Caller guard: ends the session only after `guard` with neither a peer message nor link progress (PR #46). Responder: idle guard on peer messages (the prototype responder has none).
+
+Relay sends use the stored band and sealed flag. The selected session band
+filters stored items. Legacy payloads without metadata are retained and omitted
+from relay offers until a matching inbound offer re-verifies the payload and
+records its metadata.
+
+The caller rejects duplicate WANT indices and overlapping ranges before sending
+ITEM bytes. Accepted ITEM bytes are sent in bounded batches over the same
+reliable stream.
 
 ## Daemon switch
 
