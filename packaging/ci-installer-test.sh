@@ -2,6 +2,8 @@
 # Test the offline installer in a fresh Debian 13 under systemd with NO
 # network: install non-interactively, then answer the questions on stdin on
 # a second machine, then re-run to upgrade. Lab evidence only; no radio.
+# Command output is saved to a file before grep -q reads it: under pipefail
+# grep -q closing the pipe early fails the writer with SIGPIPE.
 #
 #   packaging/ci-installer-test.sh INSTALLER.run EVIDENCE_DIR
 set -euo pipefail
@@ -65,7 +67,8 @@ docker exec "$C1" dpkg-query -W -f '${Package} ${Version} ${Status}\n' \
     oceanmail-station oceanmail-station-mail oceanmail-station-radio oceanmail-hermes-uucpd mercury uucp postfix \
     | tee "$EV/installed-flags.txt"
 grep -c ' ok installed$' "$EV/installed-flags.txt" | grep -qx 7 || fail "not every package installed"
-docker exec "$C1" apt-mark showhold | grep -qx uucp || fail "uucp not held"
+docker exec "$C1" apt-mark showhold >"$EV/held.txt"
+grep -qx uucp "$EV/held.txt" || fail "uucp not held"
 docker exec "$C1" oceanmail-station-setup --show | tee "$EV/setup-flags.txt"
 grep -qx 'grid_name=kl7tst' "$EV/setup-flags.txt" || fail "grid name not set"
 docker exec "$C1" oceanmail-peer list | tee "$EV/peers-flags.txt"
@@ -89,14 +92,17 @@ GRID="$(docker exec "$C2" sed -n 's/^grid_name=//p' /etc/oceanmail/station.conf)
 printf 'interim Grid name: %s\n' "$GRID"
 printf '%s' "$GRID" | grep -Eq '^seawitch-[a-z0-9]{4}$' || fail "boat name did not give an interim Grid name"
 docker exec "$C2" grep -q 'uucp:shore1' /etc/postfix/oceanmail-transport || fail "gateway not set from the answers"
-docker exec "$C2" oceanmail-peer list | grep -q '^wde2' || fail "peer not set from the answers"
+docker exec "$C2" oceanmail-peer list >"$EV/peers-asked.txt"
+grep -q '^wde2' "$EV/peers-asked.txt" || fail "peer not set from the answers"
 printf 'PASS: interactive install from answers\n'
 
 section "Running it again upgrades and keeps the setup"
 docker exec "$C1" sh /opt/installer.run --yes 2>&1 | tee "$EV/reinstall.txt" || fail "re-run failed"
 grep -q "already set up as 'kl7tst'" "$EV/reinstall.txt" || fail "re-run did not notice the existing setup"
-docker exec "$C1" oceanmail-station-setup --show | grep -qx 'grid_name=kl7tst' || fail "re-run changed the Grid name"
-docker exec "$C1" oceanmail-peer list | grep -q '^shore1' || fail "re-run lost a peer"
+docker exec "$C1" oceanmail-station-setup --show >"$EV/setup-rerun.txt"
+grep -qx 'grid_name=kl7tst' "$EV/setup-rerun.txt" || fail "re-run changed the Grid name"
+docker exec "$C1" oceanmail-peer list >"$EV/peers-rerun.txt"
+grep -q '^shore1' "$EV/peers-rerun.txt" || fail "re-run lost a peer"
 printf 'PASS: re-run keeps the Station as it was\n'
 
 section "Damaged download is refused"
