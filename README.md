@@ -38,6 +38,8 @@ OceanMail-owned Station code concentrates on persistent state, evidence/correlat
 
 Additional supported transports may later include VARA, ARDOP, PACTOR, VHF, and IP without changing OceanMail application semantics.
 
+Project ADR-014 (accepted 2026-12-06) chose OCP (OceanMail Custody Protocol), a thin framing and custody layer inside one Mercury ARQ session, as the transport OceanMail builds toward. The UUCP path above stays the running path until an OCP implementation in the Station is built and switched on. Today OCP exists only as the OCP 0.1 Python prototype in the S0 no-radio simulator ([`lab/s0-sim/`](lab/s0-sim/README.md), #40 and #41); simulator results are not on-air evidence.
+
 ## Key Station documentation
 
 - [`docs/CURRENT_STATUS.md`](docs/CURRENT_STATUS.md) — live Station implementation state and next work.
@@ -45,6 +47,11 @@ Additional supported transports may later include VARA, ARDOP, PACTOR, VHF, and 
 - [`docs/PHASE4I_RETURNED_RECEIPT_EVIDENCE.md`](docs/PHASE4I_RETURNED_RECEIPT_EVIDENCE.md) — accepted no-radio returned-receipt proof and trust boundary.
 - [`docs/PHASE4_STORAGE_SECURITY.md`](docs/PHASE4_STORAGE_SECURITY.md) — production storage/key-separation gates.
 - [`docs/UPSTREAM_BASELINE.md`](docs/UPSTREAM_BASELINE.md) — pinned HERMES/Mercury dependencies and integration-delta policy.
+- [`docs/DEVICE_PAIRING.md`](docs/DEVICE_PAIRING.md) — ADR-013 crew-device pairing, device-key tokens and the optional TLS vessel-network listener.
+- [`docs/STATION_STATUS_API.md`](docs/STATION_STATUS_API.md) — read-only link/radio status and per-message evidence-trail API.
+- [`docs/ARCHITECTURE_SUPPORT.md`](docs/ARCHITECTURE_SUPPORT.md) — x86_64 and arm64 build/test support.
+- [`packaging/README.md`](packaging/README.md) — boat Debian packages and systemd units.
+- [`lab/s0-sim/README.md`](lab/s0-sim/README.md) — S0 no-radio channel simulator and the OCP 0.1 prototype (simulator evidence only).
 - [`docs/AVAILABLE_MANIFEST_ACCOUNT_CONTRACT.md`](docs/AVAILABLE_MANIFEST_ACCOUNT_CONTRACT.md) — logical Available/account-authorization/retrieval-plan boundary.
 - [`docs/testing-hardware-acquisition-plan.md`](docs/testing-hardware-acquisition-plan.md) — staged virtual/bench/RF/maritime validation and hardware-acquisition plan; planning only, not authorization to begin physical-radio Phase 5.
 
@@ -54,7 +61,7 @@ Prefer direct use of and contributions to Rhizomatica upstream projects. Maintai
 
 ## Current milestone
 
-No-radio STORE / TRANSPORT proof is complete through Phase 4I, including returned receipt correlation. The next foundational work is authenticated permission-scoped Station API/account identity, account-scoped Available/retrieval/accounting interfaces, production storage/key separation, scheduling/resource policy, Grid state, relay/gateway implementation, authenticated Station/Server gateway exchange, and broader API capability.
+No-radio STORE / TRANSPORT proof is complete through Phase 4I, including returned receipt correlation. Since then, merged on `main`: ADR-013 crew-device pairing, device-key tokens and the optional TLS vessel-network listener (#42, #43), account grants from the account holder's mail credential (#44), and per-message submission-account binding with per-account Sent evidence (#52); read-only link/status and evidence-trail API (#39); boat Debian packages and systemd units built for amd64 and arm64 (#38); native arm64 CI for the crate and the full lab stack (#32, #37); the S0 simulator and OCP 0.1 prototype as lab code (#40, #41). The next foundational work is account-scoped Available/retrieval/accounting interfaces, production storage/key separation, scheduling/resource policy, Grid state, relay/gateway implementation, authenticated Station/Server gateway exchange, and broader API capability.
 
 Physical-radio Phase 5 remains held until explicitly authorized with a suitable hardware/test scope. The staged hardware/test plan above defines the current candidate scope but does not itself authorize execution.
 
@@ -62,7 +69,7 @@ The former OceanMail 0.1 communications architecture is preserved in historical 
 
 ## Quality baseline
 
-[S1 report-only measurement](.quality/README.md) inventories owned source and records lint/types/tests/coverage/security evidence. No diagnostic baseline or required quality gate is established. Missing/partial measurements remain unknown, and report-only success is not clean CI. Further retrofit phases require independent review and a separate assignment.
+[S1 report-only measurement](.quality/README.md) inventories owned source and records lint/types/tests/coverage/security evidence. No diagnostic baseline is established. The exception is [`rust-quality.yml`](.github/workflows/rust-quality.yml), which since #29 (`29a732f`) fails on any `cargo clippy --all-targets` warning or `cargo audit` advisory with no baseline; whether it is a required check is a branch-protection setting. Missing/partial measurements remain unknown, and report-only success is not clean CI. Further retrofit phases require independent review and a separate assignment.
 
 
 ## Source publication and licenses
