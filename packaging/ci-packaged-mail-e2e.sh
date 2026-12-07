@@ -292,6 +292,42 @@ grep -q '^FAIL  Station service' "$EV/doctor-testb-stopped.txt" || fail "doctor 
 inb systemctl start oceanmail-station.service
 printf 'PASS: oceanmail-station-doctor passes a working Station and fails a broken one\n'
 
+section "Power cut with mail waiting in UUCP"
+# ADR: abrupt power removal is a supported operating condition. Queue mail
+# for testb, cut testa's power (SIGKILL to the whole container, no shutdown),
+# boot it again, and check nothing was lost and the mail still goes.
+PC_ID="<packaged-e2e-powercut-$RUN_ID@stationa.test>"
+ina systemctl stop oceanmail-uucp-poll.timer
+docker exec -i "$A" /usr/sbin/sendmail -i -f alice@stationa.test bob@stationb.test <<EOF
+From: <alice@stationa.test>
+To: <bob@stationb.test>
+Date: $(date -Ru)
+Message-ID: $PC_ID
+Subject: Power cut
+
+Queued in UUCP when the Station lost power. Lab channel only.
+EOF
+wait_for 60 "power-cut mail handed to UUCP" ina sh -c 'find /var/spool/uucp -type f -name "C.*" | grep -q .'
+wait_for 30 "Station observer saw the power-cut mail leave Postfix" ina sh -c \
+    "curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q 'left_postfix_queue'"
+ina sh -c 'find /var/spool/uucp -type f -name "C.*"' >"$EV/powercut-before.txt"
+docker kill "$A" >/dev/null
+docker start "$A" >/dev/null
+wait_for 90 "systemd back in $A after the power cut" ina sh -c 'systemctl is-system-running 2>/dev/null | grep -Eq "running|degraded"'
+wait_for 60 "Station API back after the power cut" ina curl -fsS http://127.0.0.1:8080/api/v1/health
+wait_for 60 "uucpd back after the power cut" ina systemctl is-active --quiet oceanmail-uucpd.service
+ina systemctl is-active --quiet oceanmail-uucp-poll.timer || fail "call timer not running after the power cut"
+ina sh -c 'find /var/spool/uucp -type f -name "C.*"' >"$EV/powercut-after.txt"
+cmp -s "$EV/powercut-before.txt" "$EV/powercut-after.txt" || fail "UUCP job changed across the power cut"
+ina sh -c "curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history" >"$EV/powercut-history.json"
+grep -q 'bob@stationb.test' "$EV/powercut-history.json" || fail "Station evidence lost across the power cut"
+sleep 5
+link_idle
+timeout "$SESSION_TIMEOUT" docker exec "$A" systemctl start oceanmail-uucp-poll.service \
+    || fail "poll after the power cut failed"
+wait_for 120 "far-side mailbox has the power-cut mail" inb grep -qF "$PC_ID" /var/mail/bob
+printf 'PASS: mail queued in UUCP survived a power cut and was delivered after boot\n'
+
 section "Package lifecycle: remove, reinstall, admin choices kept"
 ina sh -ec 'apt-get remove -y -q oceanmail-station-mail' >"$EV/lifecycle-remove.log" 2>&1 \
     || fail "apt-get remove oceanmail-station-mail failed"
