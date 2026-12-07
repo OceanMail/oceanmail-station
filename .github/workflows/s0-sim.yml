@@ -33,6 +33,9 @@ on:
       c4_write_delay_ms:
         description: "c4-rust only: OCEANMAIL_OCP_LAB_WRITE_DELAY_MS for the Rust side (timing experiment); empty = none"
         default: ""
+      c4_args:
+        description: "c4-rust only: extra arm_c4.py arguments, e.g. --start-jitter-s 2"
+        default: ""
       c4_build:
         description: "c4-rust only: build oceanmail-ocp even for python-only jobs (control for build side effects)"
         default: "false"
@@ -241,6 +244,7 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
           SEEDS: ${{ inputs.c4_seeds || '1 2 3' }}
           OCEANMAIL_OCP_LAB_WRITE_DELAY_MS: ${{ inputs.c4_write_delay_ms }}
+          C4_ARGS: ${{ inputs.c4_args }}
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
           read -r PROFILE WORKLOAD HOPS DROP <<< "$SCENARIO"
@@ -248,6 +252,8 @@ jobs:
           extra=()
           [ "$DROP" != "-" ] && extra+=(--drop-at "$DROP")
           [ "$IMPL" != python ] && extra+=(--ocp-bin "$RUNNER_TEMP/oceanmail-ocp")
+          # shellcheck disable=SC2206
+          [ -n "$C4_ARGS" ] && extra+=($C4_ARGS)
           for SEED in $SEEDS; do
             tag="c4-$IMPL-$PROFILE-$WORKLOAD-h$HOPS-d$DROP-s$SEED"
             timeout 6600 sudo -E python3 lab/s0-sim/arm_c4.py --impl "$IMPL" --profile "$PROFILE" \

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import shutil
+import random
 import subprocess
 import sys
 import threading
@@ -44,6 +45,9 @@ def main():
     p.add_argument("--retry-wait-s", type=int, default=30)
     p.add_argument("--guard-s", type=int, default=900)
     p.add_argument("--session-timeout", type=int, default=5400)
+    p.add_argument("--start-jitter-s", type=float, default=0.0,
+                   help="wait a seeded random 0..N s before each call, so the session start does not sit at the "
+                        "same phase of Mercury's internal timers for every run (0 = off, as before)")
     p.add_argument("--slot", type=int, default=0)
     p.add_argument("--impl", default="python", choices=["python", "rust", "rust-caller", "rust-responder"],
                    help="OCP implementation: the Python prototype (ocp.py), the Station's Rust "
@@ -78,7 +82,7 @@ def main():
                               "target_inburst_snr3k_db": s0lib.PROFILES[a.profile][1],
                               "No_dBHz": s0lib.no_for(a.profile)},
               "workload": a.workload, "corpus": corpus.CORPUS_VERSION, "compression": "uuxcomp-like",
-              "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at,
+              "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at, "start_jitter_s": a.start_jitter_s,
               "blackout_s": a.blackout_s if a.drop_at else None,
               "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
               "object_bytes": sum(len(o) for o in objs),
@@ -139,6 +143,8 @@ def main():
                                                             a.blackout_s, drop_state), daemon=True).start()
             attempts = []
             for att in range(a.attempts):
+                if a.start_jitter_s > 0:
+                    time.sleep(random.Random(a.seed * 1000 + h * 10 + att).uniform(0, a.start_jitter_s))
                 t0 = time.time()
                 # own process group so a timeout also takes down the
                 # mercury_tnc.py caller that ocp.py send spawned
