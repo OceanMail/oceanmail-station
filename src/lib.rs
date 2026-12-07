@@ -29,6 +29,7 @@ pub mod lan_tls;
 pub mod lease;
 pub mod radio_observer;
 pub mod route_admission;
+pub mod scheduler_store;
 pub mod scheduling_harness;
 pub mod status_api;
 pub mod submission;
