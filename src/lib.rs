@@ -22,6 +22,7 @@ use uuid::Uuid;
 pub mod account_grants;
 pub mod auth;
 pub mod band2_fairness;
+pub mod capacity_tier;
 pub mod classify;
 pub mod devices;
 pub mod lan_tls;
