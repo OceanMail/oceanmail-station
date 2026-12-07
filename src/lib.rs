@@ -27,6 +27,7 @@ pub mod classify;
 pub mod devices;
 pub mod lan_tls;
 pub mod lease;
+pub mod radio_borrow;
 pub mod radio_observer;
 pub mod route_admission;
 pub mod scheduler_store;
