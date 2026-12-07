@@ -21,7 +21,7 @@ jobs:
   debs:
     name: build + install smoke (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +61,23 @@ jobs:
             bash packaging/ci-install-smoke.sh /src/out /src/evidence/smoke
           sudo chmod -R a+rX evidence
 
+      - name: Build the offline Station installer
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src debian:trixie \
+            bash packaging/build-installer.sh /src/out /src/installer
+          sudo chmod -R a+rX installer
+          ls -l installer
+
+      - name: Installer on a fresh Debian 13 with no network
+        run: bash packaging/ci-installer-test.sh installer/*.run evidence-installer
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oceanmail-station-installer-${{ matrix.arch }}
+          path: installer/
+          retention-days: 30
+          compression-level: 0
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -68,6 +85,7 @@ jobs:
           path: |
             out/*.deb
             evidence/
+            evidence-installer/
           retention-days: 14
 
   packaged-mail:

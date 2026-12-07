@@ -16,6 +16,31 @@ Build on Debian 13 with Rust 1.98.1: `BUILD_UUCP=1 BUILD_MERCURY=1 packaging/bui
 CI (`station-debs.yml`) builds on native amd64 and arm64 runners and runs
 `packaging/ci-install-smoke.sh` in a fresh Debian 13 container.
 
+## Installing a Station: the offline installer
+
+CI builds one self-extracting installer per architecture,
+`oceanmail-station-installer-VERSION-ARCH.run` (artifact
+`oceanmail-station-installer-amd64` / `-arm64` of the Station packages
+workflow). It carries the Station packages and every package they need that
+a standard Debian 13 install lacks, as a local apt repository, so it installs
+with no network:
+
+```sh
+sudo sh oceanmail-station-installer-VERSION-ARCH.run          # asks the questions
+sudo sh oceanmail-station-installer-VERSION-ARCH.run --yes \
+    --grid-name CALLSIGN --mail-domain DOMAIN --peer NAME=DOMAIN --gateway NAME=DOMAIN
+```
+
+It checks it is on Debian 13 of the right architecture with systemd, verifies
+its own checksum, installs from the bundle only (never from other sources),
+holds `uucp` at the Rhizomatica fork, runs `oceanmail-station-setup` and
+`oceanmail-peer`, and finishes with `oceanmail-station-doctor`. Running it
+again upgrades the packages and keeps the setup. The radio is set up after
+with `oceanmail-radio-setup`. Build it with
+`packaging/build-installer.sh DEBS_DIR OUT_DIR` in a Debian 13 container of
+the target architecture; `packaging/ci-installer-test.sh` installs it in a
+minimal Debian 13 under systemd with `--network none`.
+
 ## Service layout
 
 ```text
