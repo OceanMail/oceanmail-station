@@ -61,9 +61,10 @@ radio_links() {
         esac
     fi
     command -v ss >/dev/null 2>&1 || return 0
+    # ss filters by port; -H drops the header, so any line is a match.
     PORT="$(tnc_port)"
     if unit_running oceanmail-mercury.service; then
-        if ss -ltn "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT "; then
+        if ss -Hltn "( sport = :$PORT )" 2>/dev/null | grep -q .; then
             ok "Mercury TNC listening on port $PORT"
         else
             bad "Mercury runs but nothing listens on TNC port $PORT"
@@ -71,7 +72,7 @@ radio_links() {
         fi
     fi
     if unit_running oceanmail-uucpd.service; then
-        if ss -tn state established "( dport = :$PORT )" 2>/dev/null | grep -q ":$PORT "; then
+        if ss -Htn state established "( dport = :$PORT )" 2>/dev/null | grep -q .; then
             ok "uucpd connected to the Mercury TNC"
         else
             bad "uucpd is not connected to the Mercury TNC on port $PORT"
