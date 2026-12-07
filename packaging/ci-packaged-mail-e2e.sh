@@ -177,11 +177,12 @@ printf 'PASS: packaged uucpd services connected to the lab modem\n'
 # The lab modem takes ~10 s to tear a link down after a session. A call placed
 # before both uucpd have finished cleanup fails ("Line disconnected") and
 # UUCP then waits out its retry time, so wait for the link to go idle first.
+# Counted per boot (-b): the journal is persistent across the power cut.
 link_idle() {
     local c
     for c in "$A" "$B"; do
         wait_for 60 "uucpd in $c finished the previous link" docker exec "$c" sh -c \
-            '[ "$(journalctl -u oceanmail-uucpd --no-pager -o cat | grep -c "TNC: CONNECTED")" -le "$(journalctl -u oceanmail-uucpd --no-pager -o cat | grep -c "Connection cleanup complete")" ]'
+            '[ "$(journalctl -b -u oceanmail-uucpd --no-pager -o cat | grep -c "TNC: CONNECTED")" -le "$(journalctl -b -u oceanmail-uucpd --no-pager -o cat | grep -c "Connection cleanup complete")" ]'
     done
 }
 
@@ -297,6 +298,9 @@ section "Power cut with mail waiting in UUCP"
 # for testb, cut testa's power (SIGKILL to the whole container, no shutdown),
 # boot it again, and check nothing was lost and the mail still goes.
 PC_ID="<packaged-e2e-powercut-$RUN_ID@stationa.test>"
+# Cut power with no link up: this checks the stored queue, not a call cut
+# mid-transfer (counts per boot, so a cut link would also never balance).
+link_idle
 ina systemctl stop oceanmail-uucp-poll.timer
 docker exec -i "$A" /usr/sbin/sendmail -i -f alice@stationa.test bob@stationb.test <<EOF
 From: <alice@stationa.test>
