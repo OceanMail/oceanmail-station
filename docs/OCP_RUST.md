@@ -8,14 +8,14 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 
 | Path | What |
 |---|---|
-| `src/ocp/wire.rs` | Encoding: varint, HELLO/OFFER/WANT/ITEM/END/CUSTODY/BYE/ERROR, fingerprint, frame reader with a 1 MiB body limit |
-| `src/ocp/store.rs` | Durable responder store keyed by fingerprint; same file layout as the prototype (`<fp>`, `<fp>.part`), fsync per write |
-| `src/ocp/session.rs` | Caller and responder state machines over any ordered reliable byte stream |
-| `src/ocp/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
-| `src/ocp/mod.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
+| `ocp/src/wire.rs` | Encoding: varint, HELLO/OFFER/WANT/ITEM/END/CUSTODY/BYE/ERROR, fingerprint, frame reader with a 1 MiB body limit |
+| `ocp/src/store.rs` | Durable responder store keyed by fingerprint; same file layout as the prototype (`<fp>`, `<fp>.part`), fsync per write |
+| `ocp/src/session.rs` | Caller and responder state machines over any ordered reliable byte stream |
+| `ocp/src/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
+| `ocp/src/lib.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
 | `src/bin/oceanmail-ocp.rs` | CLI with `ocp.py`-compatible arguments: `send` (`--from-store` for a relay), `recv` (stdio), `listen` (TNC) |
-| `src/ocp/conformance.rs` | Every band, bounds and framing case of `lab/s0-sim/test_ocp.py`, run against the Rust responder and caller |
-| `src/ocp/robustness.rs` | 1000 damaged sessions each for responder and caller (fixed seed): no panic, session ends, ERROR last, no unverified custody |
+| `ocp/src/conformance.rs` | Every band, bounds and framing case of `lab/s0-sim/test_ocp.py`, run against the Rust responder and caller |
+| `ocp/src/robustness.rs` | 1000 damaged sessions each for responder and caller (fixed seed): no panic, session ends, ERROR last, no unverified custody |
 | `tests/ocp_python_interop.rs` | Rust ⇄ Python prototype over pipes, both directions, plus a 2-hop chain with a Rust relay (ignored by default; CI runs it) |
 | `.github/workflows/ocp-rust.yml` | Interop job and an S0 arm C4 run with `--impl rust` beside the Python prototype |
 

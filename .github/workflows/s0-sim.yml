@@ -201,7 +201,7 @@ jobs:
           retention-days: 90
 
   c4-rust:
-    # Rust OCP (src/ocp, oceanmail-ocp) against the Python prototype on the
+    # Rust OCP (crate ocp/, binary oceanmail-ocp) against the Python prototype on the
     # same scenarios and seeds: forced drops (resume across sessions) and
     # multi-hop chains (Rust relays offer from their store). SIMULATOR only.
     if: github.event_name == 'workflow_dispatch' && inputs.job == 'c4-rust'
