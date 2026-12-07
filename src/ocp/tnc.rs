@@ -233,14 +233,7 @@ async fn open_data_tries(port: u16, tries: u32) -> io::Result<TcpStream> {
     for _ in 0..tries.max(1) {
         match connect_data(port).await {
             Ok(s) => {
-                let mut b = [0u8; 1];
-                let refused = match timeout(REFUSAL_CHECK, s.peek(&mut b)).await {
-                    Err(_) => false,    // open, nothing to read yet
-                    Ok(Ok(0)) => true,  // EOF: refused
-                    Ok(Ok(_)) => false, // data waiting
-                    Ok(Err(_)) => true, // reset
-                };
-                if !refused {
+                if !refused(&s).await {
                     return Ok(s);
                 }
                 eprintln!(
@@ -254,6 +247,18 @@ async fn open_data_tries(port: u16, tries: u32) -> io::Result<TcpStream> {
         sleep(Duration::from_secs(1)).await;
     }
     Err(last)
+}
+
+/// Whether Mercury refused this data connection: it reads EOF (or reset)
+/// within `REFUSAL_CHECK`.
+async fn refused(s: &TcpStream) -> bool {
+    let mut b = [0u8; 1];
+    match timeout(REFUSAL_CHECK, s.peek(&mut b)).await {
+        Err(_) => false,    // open, nothing to read yet
+        Ok(Ok(0)) => true,  // EOF: refused
+        Ok(Ok(_)) => false, // data waiting
+        Ok(Err(_)) => true, // reset
+    }
 }
 
 async fn open_data(port: u16) -> io::Result<TcpStream> {
@@ -295,10 +300,27 @@ pub async fn call(o: &CallOptions) -> io::Result<Option<CallSession>> {
     let mut ctl = Control::connect(o.port).await?;
     ctl.send(&format!("MYCALL {}", o.mycall)).await?;
     ctl.send("LISTEN OFF").await?;
-    let data = open_data(o.port).await?;
+    // Connect the data port, but check it for a refusal only after CONNECT
+    // has gone out: the check waits REFUSAL_CHECK, and holding CONNECT back
+    // for it shifts the whole session in time (in S0 that alone changes
+    // which fading the session meets). The link handshake takes seconds, so
+    // a refused data connection is reopened before CONNECTED.
+    let mut data = connect_data(o.port).await?;
+    let mut checked = false;
     for attempt in 1..=o.connect_attempts.max(1) {
         ctl.send(&format!("CONNECT {} {}", o.mycall, o.peer))
             .await?;
+        if !checked {
+            checked = true;
+            if refused(&data).await {
+                eprintln!(
+                    "[ocp tnc {}] data port refused the connection; retrying",
+                    ts()
+                );
+                drop(data);
+                data = open_data(o.port).await?;
+            }
+        }
         let ln = ctl
             .wait_line(
                 |l| l.starts_with("CONNECTED") || l == "DISCONNECTED",
