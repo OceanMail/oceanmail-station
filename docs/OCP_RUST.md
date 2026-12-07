@@ -50,6 +50,12 @@ A bad value fails startup. With `responder`, items that get custody are **held i
 
 `run_matrix.py --arms c4,c4rs --ocp-bin target/release/oceanmail-ocp` runs arm C4 with the Python prototype and with this implementation (`arm_c4.py --impl rust`; `rust-caller` / `rust-responder` put Rust on one side only). First comparison, 2026-12-06, SIMULATOR, one hop: both completed every run on good/moderate × small/medium/attach (n=10 on good/small, n=3 elsewhere), and the airtime ranges overlap in every cell. One-seed differences are timing noise: Mercury's turn count changes from run to run.
 
+## Reading small-object airtime in S0
+
+S0 airtime for small objects (good/small) is sensitive to the sub-second phase of the session start. Mercury runs on its own internal timers, and the simulated fading is a fixed function of time for a given seed. An implementation that issues CONNECT a few hundred ms earlier or later therefore gets a different exchange pattern for that seed, but the same one every run. On CI runners this made Rust cost about 20 % more airtime than the Python prototype on good/small (median 31.0 vs 25.8 s/KB, n=10) with identical OCP bytes. Locally the order was reversed. `arm_c4.py --start-jitter-s N` (default off) adds a seeded random wait before each call. Use it when comparing implementations. Larger objects and drop runs showed no gap. Details are in PR #60.
+
+Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a session writes to the TNC. 40 ms and 150 ms changed nothing in the runs above.
+
 ## Evidence
 
 - Custody = "the next hop holds a fingerprint-verified durable copy" (ADR-005). Never delivered, never read.
