@@ -1,6 +1,6 @@
 name: OCP 0.1 Rust (interop + S0 simulator)
 
-# Rust OCP 0.1 (src/ocp, oceanmail-ocp) checked against the Python S0
+# Rust OCP 0.1 (crate ocp/, binary oceanmail-ocp) checked against the Python S0
 # prototype (lab/s0-sim/ocp.py):
 #   interop - both implementations over a pipe, both directions. INTEGRATION.
 #   s0      - arm C4 over Mercury + the simulated HF channel with the Rust
@@ -15,7 +15,7 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - "src/ocp/**"
+      - "ocp/**"
       - "src/bin/oceanmail-ocp.rs"
       - "tests/ocp_python_interop.rs"
       - "lab/s0-sim/ocp.py"
@@ -69,7 +69,7 @@ jobs:
           printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: OCP unit tests
-        run: cargo test --locked --lib ocp
+        run: cargo test --locked -p oceanmail-ocp --lib
       - name: Rust <-> Python prototype interop (INTEGRATION, no radio)
         run: |
           python3 --version

@@ -5,7 +5,12 @@ edition = "2021"
 license = "AGPL-3.0-only"
 publish = false
 
+[workspace]
+members = [".", "ocp"]
+default-members = [".", "ocp"]
+
 [dependencies]
+oceanmail-ocp = { path = "ocp" }
 axum = "0.8"
 ed25519-dalek = "3"
 getrandom = "0.4"
