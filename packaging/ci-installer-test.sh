@@ -64,7 +64,7 @@ docker exec "$C1" sh /opt/installer.run --yes --grid-name KL7TST --mail-domain k
 docker exec "$C1" dpkg-query -W -f '${Package} ${Version} ${Status}\n' \
     oceanmail-station oceanmail-station-mail oceanmail-station-radio oceanmail-hermes-uucpd mercury uucp postfix \
     | tee "$EV/installed-flags.txt"
-grep -c 'install ok installed' "$EV/installed-flags.txt" | grep -qx 7 || fail "not every package installed"
+grep -c ' ok installed$' "$EV/installed-flags.txt" | grep -qx 7 || fail "not every package installed"
 docker exec "$C1" apt-mark showhold | grep -qx uucp || fail "uucp not held"
 docker exec "$C1" oceanmail-station-setup --show | tee "$EV/setup-flags.txt"
 grep -qx 'grid_name=kl7tst' "$EV/setup-flags.txt" || fail "grid name not set"
