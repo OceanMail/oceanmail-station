@@ -47,6 +47,12 @@ install_common() { # $1 = root
     install -d -m 0755 "$1/DEBIAN" "$1/usr/share/doc/$2"
 }
 
+install_man8() { # $1 = root, $2 = page name: compressed the Debian way
+    install -d -m 0755 "$1/usr/share/man/man8"
+    gzip -9n -c "$PKG_DIR/man/$2.8" > "$1/usr/share/man/man8/$2.8.gz"
+    chmod 0644 "$1/usr/share/man/man8/$2.8.gz"
+}
+
 shlib_depends() { # absolute paths of ELF binaries -> Depends value
     local d
     d="$(mktemp -d)"
@@ -210,6 +216,7 @@ for unit in oceanmail-rigctld oceanmail-mercury oceanmail-uucpd; do
 done
 install -D -m 0644 "$PKG_DIR/etc/mercury.ini" "$R/etc/oceanmail/mercury.ini"
 install -D -m 0755 "$PKG_DIR/radio/oceanmail-radio-setup" "$R/usr/sbin/oceanmail-radio-setup"
+install_man8 "$R" oceanmail-radio-setup
 install -D -m 0644 /dev/stdin "$R/usr/lib/sysusers.d/oceanmail-station-radio.conf" <<'SYSUSERS'
 u oceanmail-radio - "OceanMail radio (rigctld, Mercury)" /nonexistent
 m oceanmail-radio dialout
@@ -262,6 +269,9 @@ install -D -m 0755 "$PKG_DIR/mail/oceanmail-station-setup" "$R/usr/sbin/oceanmai
 install -D -m 0755 "$PKG_DIR/mail/oceanmail-peer" "$R/usr/sbin/oceanmail-peer"
 install -D -m 0755 "$PKG_DIR/mail/oceanmail-station-doctor" "$R/usr/sbin/oceanmail-station-doctor"
 install -D -m 0755 "$PKG_DIR/mail/rmail" "$R/usr/lib/oceanmail/rmail"
+for page in oceanmail-station-setup oceanmail-peer oceanmail-station-doctor; do
+    install_man8 "$R" "$page"
+done
 for unit in oceanmail-uucp-poll.service oceanmail-uucp-poll.timer; do
     install -D -m 0644 "$PKG_DIR/units/$unit" "$R/usr/lib/systemd/system/$unit"
 done

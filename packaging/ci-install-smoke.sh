@@ -34,6 +34,11 @@ done
 if grep -Ei 'error|failed|unknown' "$EV/systemd-verify.log" | grep -v 'Failed to connect\|System has not been booted\|dev-oceanmail' ; then
     fail "systemd-analyze reported unit problems"
 fi
+for page in oceanmail-station-setup oceanmail-peer oceanmail-station-doctor oceanmail-radio-setup; do
+    # Read from the .debs: some images exclude /usr/share/man at install time.
+    for deb in "$DEBS"/*.deb; do dpkg-deb -c "$deb"; done | grep -q "usr/share/man/man8/$page.8.gz" \
+        || fail "manual page $page(8) not packaged"
+done
 /usr/sbin/uucico --help 2>&1 | grep -q -- '--pre-agreed' || fail "uucico is not the Rhizomatica fork"
 test -x /usr/bin/uuport || fail "uuport missing"
 command -v killall >/dev/null || fail "killall (psmisc) missing; uucpd session retirement calls it"

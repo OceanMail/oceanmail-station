@@ -53,6 +53,9 @@ reach the TNC.
 
 ## Setting up the mail path
 
+Each administrator tool has a manual page: `man 8 oceanmail-station-setup`,
+`oceanmail-peer`, `oceanmail-station-doctor` and `oceanmail-radio-setup`.
+
 ```sh
 oceanmail-station-setup --grid-name WKRP --mail-domain <this Station's mail domain>
 oceanmail-peer add dnkp --mail-domain <peer's mail domain>     # one per peer
