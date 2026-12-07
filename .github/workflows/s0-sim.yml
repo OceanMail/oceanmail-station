@@ -30,6 +30,9 @@ on:
       c4_seeds:
         description: "c4-rust only: seeds, space separated"
         default: "1 2 3"
+      c4_build:
+        description: "c4-rust only: build oceanmail-ocp even for python-only jobs (control for build side effects)"
+        default: "false"
       c4_impls:
         description: 'c4-rust only: JSON list of implementations (rust, python, rust-caller, rust-responder); empty = ["rust", "python"]'
         default: ""
@@ -209,7 +212,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned ephemeral Rust toolchain
-        if: startsWith(matrix.impl, 'rust')
+        if: startsWith(matrix.impl, 'rust') || inputs.c4_build == 'true'
         env:
           RUST_TOOLCHAIN: 1.98.1
         run: |
@@ -221,7 +224,7 @@ jobs:
           printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: Build oceanmail-ocp
-        if: startsWith(matrix.impl, 'rust')
+        if: startsWith(matrix.impl, 'rust') || inputs.c4_build == 'true'
         run: |
           cargo build --locked --release --bin oceanmail-ocp
           install -m 0755 target/release/oceanmail-ocp "$RUNNER_TEMP/oceanmail-ocp"
