@@ -35,6 +35,7 @@ pub mod repair_store;
 pub mod route_admission;
 pub mod scheduler_store;
 pub mod scheduling_harness;
+pub mod station_policy;
 pub mod status_api;
 pub mod submission;
 
