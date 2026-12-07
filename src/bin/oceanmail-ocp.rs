@@ -44,6 +44,51 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// S0 lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` holds each burst this
+/// session writes for that long before it reaches the TNC, to imitate the
+/// Python prototype's process-and-pump path when measuring how write timing
+/// changes Mercury's exchanges. Unset or 0 = no delay. Not read by the
+/// Station daemon.
+fn lab_write_delay() -> Duration {
+    std::env::var("OCEANMAIL_OCP_LAB_WRITE_DELAY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO)
+}
+
+/// Run one session over `data` (the TNC data socket) with `lab_write_delay`
+/// applied to what the session writes, and hand the socket back.
+async fn with_lab_delay<T, F, Fut>(data: tokio::net::TcpStream, f: F) -> (T, tokio::net::TcpStream)
+where
+    F: FnOnce(tokio::net::tcp::OwnedReadHalf, tokio::io::DuplexStream) -> Fut,
+    Fut: std::future::Future<Output = (T, tokio::net::tcp::OwnedReadHalf, tokio::io::DuplexStream)>,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let delay = lab_write_delay();
+    let (r, mut w) = data.into_split();
+    let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+    let fwd = tokio::spawn(async move {
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match theirs.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    tokio::time::sleep(delay).await;
+                    if w.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        w
+    });
+    let (out, r, ours) = f(r, ours).await;
+    drop(ours);
+    let w = fwd.await.expect("forwarder task");
+    (out, r.reunite(w).expect("same socket"))
+}
+
 fn usage() -> ExitCode {
     eprintln!("usage: oceanmail-ocp send|recv|listen [options]; see the source header");
     ExitCode::from(64)
@@ -278,19 +323,29 @@ async fn do_send(a: &Args) -> Result<u8, String> {
         }
         let mut o = tnc::CallOptions::new(port, mycall.clone(), a.req("peer")?);
         o.connect_attempts = a.num("connect-attempts", 3u32)?;
-        let Some(mut s) = tnc::call(&o).await.map_err(|e| format!("TNC: {e}"))? else {
+        let Some(s) = tnc::call(&o).await.map_err(|e| format!("TNC: {e}"))? else {
             log("send", "no session (connect failed)");
             return Ok(3);
         };
         let signals = s.ctl.signals();
         // The data stream stays open until the TNC has disconnected, as in
         // the Python adapter; only then is it dropped.
-        let (r, w) = s.data.split();
-        let rep = session::call(&cfg, &items, signals, r, w)
-            .await
-            .map_err(|e| e.to_string())?;
-        s.ctl.drain_and_disconnect(o.drain_timeout).await;
-        drop(s);
+        let tnc::CallSession { mut ctl, mut data } = s;
+        let rep = if lab_write_delay().is_zero() {
+            let (r, w) = data.split();
+            session::call(&cfg, &items, signals, r, w).await
+        } else {
+            let (rep, d) = with_lab_delay(data, |mut r, mut w| async {
+                let rep = session::call(&cfg, &items, signals, &mut r, &mut w).await;
+                (rep, r, w)
+            })
+            .await;
+            data = d;
+            rep
+        }
+        .map_err(|e| e.to_string())?;
+        ctl.drain_and_disconnect(o.drain_timeout).await;
+        drop((ctl, data));
         rep
     };
 
@@ -420,8 +475,18 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
         let (cfg, store, dir) = (&cfg, &store, &dir);
         async move {
             let mut data = data;
-            let (r, w) = data.split();
-            let rep = session::respond(cfg, store, signals, r, w).await;
+            let rep = if lab_write_delay().is_zero() {
+                let (r, w) = data.split();
+                session::respond(cfg, store, signals, r, w).await
+            } else {
+                let (rep, d) = with_lab_delay(data, |mut r, mut w| async {
+                    let rep = session::respond(cfg, store, signals, &mut r, &mut w).await;
+                    (rep, r, w)
+                })
+                .await;
+                data = d;
+                rep
+            };
             record_given(dir, &rep);
             data
         }

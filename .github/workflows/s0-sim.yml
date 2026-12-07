@@ -30,6 +30,9 @@ on:
       c4_seeds:
         description: "c4-rust only: seeds, space separated"
         default: "1 2 3"
+      c4_write_delay_ms:
+        description: "c4-rust only: OCEANMAIL_OCP_LAB_WRITE_DELAY_MS for the Rust side (timing experiment); empty = none"
+        default: ""
       c4_build:
         description: "c4-rust only: build oceanmail-ocp even for python-only jobs (control for build side effects)"
         default: "false"
@@ -237,6 +240,7 @@ jobs:
           IMPL: ${{ matrix.impl }}
           SCENARIO: ${{ matrix.scenario }}
           SEEDS: ${{ inputs.c4_seeds || '1 2 3' }}
+          OCEANMAIL_OCP_LAB_WRITE_DELAY_MS: ${{ inputs.c4_write_delay_ms }}
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
           read -r PROFILE WORKLOAD HOPS DROP <<< "$SCENARIO"
