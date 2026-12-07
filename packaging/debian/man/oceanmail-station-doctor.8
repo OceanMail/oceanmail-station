@@ -25,6 +25,17 @@ the Postfix mail routes and the uucp transport, the Postfix queue,
 the UUCP queue and failed jobs, and the Station API's health endpoint.
 Radio services that the administrator masked count as OK.
 .PP
+When the radio services run, it also checks that they are wired together:
+the radio answers a frequency query through rigctld, Mercury listens on its
+TNC port, and uucpd holds a connection to it.
+The TNC port is read from
+.B UUCPD_OPTS
+in
+.IR /etc/default/oceanmail-uucpd ,
+and is 8300 when not set there.
+These checks are read-only: nothing keys the transmitter or changes the
+radio's settings.
+.PP
 Words follow the Station's evidence rules: a message that left the
 Postfix queue for UUCP is reported as handed to UUCP, not as sent or
 delivered.

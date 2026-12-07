@@ -284,6 +284,7 @@ for c in "$A" "$B"; do
 done
 grep -q '^OK    no mail waiting in UUCP' "$EV/doctor-testa.txt" || fail "doctor did not report an empty UUCP queue"
 grep -q '^OK    peer testb carries mail for stationb.test' "$EV/doctor-testa.txt" || fail "doctor did not list the peer"
+grep -q '^OK    uucpd connected to the Mercury TNC' "$EV/doctor-testa.txt" || fail "doctor did not see uucpd on the lab modem"
 # A Station with a stopped service must FAIL, not pass.
 inb systemctl stop oceanmail-station.service
 if inb oceanmail-station-doctor >"$EV/doctor-testb-stopped.txt" 2>&1; then
