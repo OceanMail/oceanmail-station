@@ -152,6 +152,16 @@ fn duration_from_nanos(nanos: u128) -> Result<Duration, StoreError> {
 pub fn load(
     connection: &Connection,
 ) -> Result<(RouteAttemptSnapshot, FairnessSnapshot), StoreError> {
+    // Both ledgers must come from the same committed scheduler snapshot.
+    let tx = connection.unchecked_transaction()?;
+    let snapshots = read_snapshots(&tx)?;
+    tx.commit()?;
+    Ok(snapshots)
+}
+
+fn read_snapshots(
+    connection: &Connection,
+) -> Result<(RouteAttemptSnapshot, FairnessSnapshot), StoreError> {
     let mut routes = RouteAttemptSnapshot::default();
     let mut statement = connection.prepare(
         "SELECT route, consecutive_failures, backoff_remaining_nanos, last_progress_marker \
