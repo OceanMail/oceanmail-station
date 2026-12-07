@@ -32,3 +32,16 @@ SupplementaryGroups=postdrop
 NoNewPrivileges=yes
 ProtectHome=yes
 PrivateTmp=yes
+# uucico and uuxqt write the spool and logs under /var; /usr and /etc stay
+# read-only. No PrivateIPC: uuport shares System V memory with uucpd.
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
