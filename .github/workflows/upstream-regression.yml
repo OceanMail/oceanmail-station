@@ -28,7 +28,7 @@ jobs:
             runner: ubuntu-24.04-arm
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Compare exact upstream revisions and the temporary patch
@@ -42,7 +42,7 @@ jobs:
           make -C "$RUNNER_TEMP/comparison/current-patched/uucpd" -j2
           python3 scripts/hermes-session-regression/run_tests.py \
             --replacement "$RUNNER_TEMP/comparison/current-patched" --tsan --repeat 10
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: hermes-regression-${{ matrix.arch }}-${{ github.run_id }}
@@ -64,7 +64,7 @@ jobs:
           - 638193b9a9cc5ab15f272805af116e94b2fdf4c6
           - 2433fa0d2141af4671b5b0d0391566667720c1c5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build, run upstream unit tests, and verify exact source
@@ -84,7 +84,7 @@ jobs:
           trap 'bash scripts/phase4i-mercury-docker-loop.sh stop' EXIT
           bash scripts/phase4i-mercury-docker-loop.sh start
           bash scripts/phase4i-mercury-docker-loop.sh drive 1024 180
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: mercury-${{ matrix.sha }}-${{ github.run_id }}
