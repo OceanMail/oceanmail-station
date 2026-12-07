@@ -1,0 +1,188 @@
+#!/bin/sh
+# oceanmail-radio-setup: point the Station at its radio and sound card, check
+# that the radio answers, and turn the radio services on or off.
+#
+#   oceanmail-radio-setup --list-rigs [TEXT]      Hamlib models (filter by TEXT)
+#   oceanmail-radio-setup --list-audio            sound devices Mercury can use
+#   oceanmail-radio-setup --rig-model N --cat-device DEV [--cat-speed BAUD]
+#                         [--cat-conf K=V,...] [--audio-in DEV --audio-out DEV]
+#                         [--sound-system alsa|pulse] [--profile r1|r2|r3|r4]
+#   oceanmail-radio-setup --test                  read frequency and mode
+#   oceanmail-radio-setup --enable | --disable    radio services on or off
+#   oceanmail-radio-setup --show
+#
+# It only writes the settings files and starts or stops services. --test
+# reads the radio's frequency and mode; nothing here keys the transmitter,
+# changes frequency, or powers the radio on or off (ADR-012 section 4 rule 6).
+#
+# --profile records the ADR-012 radio profile (R1 shared SSB, R2 shared SSB
+# plus a receive-only receiver, R3 dedicated transceiver, R4 split transmit
+# and receive). It is a statement of what is installed; nothing reads it yet.
+set -eu
+
+RIG_DEFAULT=/etc/default/oceanmail-rigctld
+MERCURY_DEFAULT=/etc/default/oceanmail-mercury
+RADIO_CONF=/etc/oceanmail/radio.conf
+FLAG=/etc/oceanmail/radio.configured
+UNITS="oceanmail-rigctld.service oceanmail-mercury.service oceanmail-uucpd.service"
+
+die() { printf 'oceanmail-radio-setup: %s\n' "$1" >&2; exit 1; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+
+# Values land in systemd EnvironmentFiles: allow only plain characters.
+safe() { printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_.,:/=+@-]+$'; }
+
+set_key() { # file key value: replace the first KEY= or #KEY= line, else append
+    file="$1" key="$2" value="$3"
+    [ -f "$file" ] || : >"$file"
+    tmp="$file.oceanmail-radio-setup.$$"
+    awk -v k="$key" -v v="$value" '
+        !done && ($0 ~ "^" k "=" || $0 ~ "^#" k "=") { print k "=" v; done = 1; next }
+        $0 ~ "^" k "=" { next }
+        { print }
+        END { if (!done) print k "=" v }' "$file" >"$tmp"
+    chmod --reference="$file" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+    mv "$tmp" "$file"
+}
+
+get_key() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -n1; }
+
+need_root() { [ "$(id -u)" = 0 ] || die "run as root"; }
+
+rig_model_known() { rigctl -l 2>/dev/null | awk -v m="$1" '$1 == m {found = 1} END {exit !found}'; }
+
+rig_query() { # prints "frequency_hz mode"
+    if systemctl is-active --quiet oceanmail-rigctld.service 2>/dev/null; then
+        # rigctld owns the serial port; ask it (Hamlib model 2, NET rigctl).
+        set -- -m 2 -r 127.0.0.1:4532
+    else
+        model="$(get_key "$RIG_DEFAULT" RIGCTLD_MODEL)"
+        device="$(get_key "$RIG_DEFAULT" RIGCTLD_DEVICE)"
+        speed="$(get_key "$RIG_DEFAULT" RIGCTLD_SPEED)"
+        conf="$(get_key "$RIG_DEFAULT" RIGCTLD_CONF)"
+        [ -n "$model" ] && [ -n "$device" ] || die "no radio set; run with --rig-model and --cat-device first"
+        set -- -m "$model" -r "$device"
+        [ -z "$speed" ] || set -- "$@" -s "$speed"
+        [ -z "$conf" ] || set -- "$@" --set-conf="$conf"
+        # Same user and groups as oceanmail-rigctld.service.
+        if id oceanmail-radio >/dev/null 2>&1 && command -v setpriv >/dev/null 2>&1; then
+            set -- setpriv --reuid oceanmail-radio --regid oceanmail-radio --init-groups --no-new-privs rigctl "$@"
+        else
+            set -- rigctl "$@"
+        fi
+        "$@" f m 2>&1 | head -n 3 | tr '\n' ' '
+        return
+    fi
+    rigctl "$@" f m 2>&1 | head -n 3 | tr '\n' ' '
+}
+
+[ $# -gt 0 ] || usage
+
+case "$1" in
+--list-rigs)
+    command -v rigctl >/dev/null 2>&1 || die "rigctl (libhamlib-utils) is not installed"
+    if [ -n "${2:-}" ]; then
+        rigctl -l | awk -v t="$(printf '%s' "$2" | tr 'A-Z' 'a-z')" 'NR == 1 || index(tolower($0), t)'
+    else
+        rigctl -l
+    fi
+    exit 0 ;;
+--list-audio)
+    command -v mercury >/dev/null 2>&1 || die "mercury is not installed"
+    mercury -z
+    exit 0 ;;
+--show)
+    printf 'radio_profile=%s\n' "$(get_key "$RADIO_CONF" radio_profile)"
+    for k in RIGCTLD_MODEL RIGCTLD_DEVICE RIGCTLD_SPEED RIGCTLD_CONF; do
+        printf '%s=%s\n' "$k" "$(get_key "$RIG_DEFAULT" "$k")"
+    done
+    for k in MERCURY_SOUND_SYSTEM MERCURY_INPUT MERCURY_OUTPUT; do
+        printf '%s=%s\n' "$k" "$(get_key "$MERCURY_DEFAULT" "$k")"
+    done
+    printf 'radio_configured=%s\n' "$([ -f "$FLAG" ] && echo yes || echo no)"
+    exit 0 ;;
+--test)
+    command -v rigctl >/dev/null 2>&1 || die "rigctl (libhamlib-utils) is not installed"
+    out="$(rig_query)"
+    freq="$(printf '%s' "$out" | awk '{print $1}')"
+    mode="$(printf '%s' "$out" | awk '{print $2}')"
+    case "$freq" in
+        ''|*[!0-9]*) die "the radio did not answer: $out" ;;
+    esac
+    printf 'Radio answers: %s Hz, mode %s (read only; nothing was changed).\n' "$freq" "${mode:-unknown}"
+    exit 0 ;;
+--enable)
+    need_root
+    [ -n "$(get_key "$RIG_DEFAULT" RIGCTLD_MODEL)" ] && [ -n "$(get_key "$RIG_DEFAULT" RIGCTLD_DEVICE)" ] \
+        || die "set the radio first (--rig-model, --cat-device)"
+    install -d -m 0755 "$(dirname "$FLAG")"
+    : >"$FLAG"
+    # shellcheck disable=SC2086
+    systemctl enable --now $UNITS
+    printf 'Radio services enabled. Calls start with the next timer pass.\n'
+    exit 0 ;;
+--disable)
+    need_root
+    # shellcheck disable=SC2086
+    systemctl disable --now $UNITS >/dev/null 2>&1 || true
+    rm -f "$FLAG"
+    printf 'Radio services stopped and disabled; no calls are made until --enable.\n'
+    exit 0 ;;
+esac
+
+need_root
+MODEL="" DEVICE="" SPEED="" CONF="" AIN="" AOUT="" SOUND="" PROFILE="" CHECK_DEVICE=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --rig-model) MODEL="${2:-}"; shift 2 ;;
+        --cat-device) DEVICE="${2:-}"; shift 2 ;;
+        --cat-speed) SPEED="${2:-}"; shift 2 ;;
+        --cat-conf) CONF="${2:-}"; shift 2 ;;
+        --audio-in) AIN="${2:-}"; shift 2 ;;
+        --audio-out) AOUT="${2:-}"; shift 2 ;;
+        --sound-system) SOUND="${2:-}"; shift 2 ;;
+        --profile) PROFILE="$(printf '%s' "${2:-}" | tr 'A-Z' 'a-z')"; shift 2 ;;
+        --no-device-check) CHECK_DEVICE=0; shift ;;
+        *) usage ;;
+    esac
+done
+[ -n "$MODEL$DEVICE$SPEED$CONF$AIN$AOUT$SOUND$PROFILE" ] || usage
+
+if [ -n "$MODEL" ] || [ -n "$DEVICE" ]; then
+    [ -n "$MODEL" ] && [ -n "$DEVICE" ] || die "--rig-model and --cat-device go together"
+    case "$MODEL" in ''|*[!0-9]*) die "--rig-model is a Hamlib model number (see --list-rigs)" ;; esac
+    [ "$MODEL" != 2 ] || die "model 2 is Hamlib NET rigctl, which Mercury uses to reach rigctld; give the radio's own model"
+    if command -v rigctl >/dev/null 2>&1; then
+        rig_model_known "$MODEL" || die "Hamlib has no model $MODEL (see --list-rigs)"
+    fi
+    safe "$DEVICE" || die "--cat-device has characters that are not allowed"
+    if [ "$CHECK_DEVICE" = 1 ] && [ ! -c "$DEVICE" ]; then
+        die "$DEVICE is not a serial device here (plug the radio in, or use a /dev/serial/by-id path)"
+    fi
+fi
+[ -z "$SPEED" ] || case "$SPEED" in *[!0-9]*) die "--cat-speed is a number (baud)" ;; esac
+[ -z "$CONF" ] || safe "$CONF" || die "--cat-conf has characters that are not allowed"
+for v in "$AIN" "$AOUT"; do [ -z "$v" ] || safe "$v" || die "audio device names have characters that are not allowed"; done
+[ -z "$SOUND" ] || case "$SOUND" in alsa|pulse) ;; *) die "--sound-system is alsa or pulse" ;; esac
+[ -z "$PROFILE" ] || case "$PROFILE" in r1|r2|r3|r4) ;; *) die "--profile is r1, r2, r3 or r4 (ADR-012)" ;; esac
+
+if [ -n "$MODEL" ]; then
+    set_key "$RIG_DEFAULT" RIGCTLD_MODEL "$MODEL"
+    set_key "$RIG_DEFAULT" RIGCTLD_DEVICE "$DEVICE"
+fi
+[ -z "$SPEED" ] || set_key "$RIG_DEFAULT" RIGCTLD_SPEED "$SPEED"
+[ -z "$CONF" ] || set_key "$RIG_DEFAULT" RIGCTLD_CONF "$CONF"
+[ -z "$SOUND" ] || set_key "$MERCURY_DEFAULT" MERCURY_SOUND_SYSTEM "$SOUND"
+[ -z "$AIN" ] || set_key "$MERCURY_DEFAULT" MERCURY_INPUT "$AIN"
+[ -z "$AOUT" ] || set_key "$MERCURY_DEFAULT" MERCURY_OUTPUT "$AOUT"
+if [ -n "$PROFILE" ]; then
+    install -d -m 0755 "$(dirname "$RADIO_CONF")"
+    set_key "$RADIO_CONF" radio_profile "$PROFILE"
+fi
+# Running services pick up new settings on restart.
+if systemctl is-active --quiet oceanmail-rigctld.service 2>/dev/null; then
+    # shellcheck disable=SC2086
+    systemctl try-restart $UNITS || true
+fi
+printf 'Saved. Check the radio with: oceanmail-radio-setup --test\n'
+[ -f "$FLAG" ] || printf 'Then turn the radio services on with: oceanmail-radio-setup --enable\n'
