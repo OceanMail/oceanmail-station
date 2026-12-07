@@ -20,7 +20,8 @@
 //! so u64 times round-trip exactly; SQLite integers are signed 64-bit. The
 //! repair policy is not stored: it comes from the caller at load time.
 //!
-//! Nothing in the daemon calls this yet.
+//! The daemon only creates the table and loads it once at start
+//! ([`crate::scheduling_state`]); nothing acts on it yet.
 
 use crate::delivery_repair::{Repair, RepairPolicy, RepairSnapshot, RepairState};
 use rusqlite::{params, Connection, OptionalExtension};
