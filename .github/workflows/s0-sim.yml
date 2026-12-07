@@ -30,6 +30,9 @@ on:
       c4_seeds:
         description: "c4-rust only: seeds, space separated"
         default: "1 2 3"
+      c4_impls:
+        description: 'c4-rust only: JSON list of implementations (rust, python, rust-caller, rust-responder); empty = ["rust", "python"]'
+        default: ""
 
 permissions:
   contents: read
@@ -198,7 +201,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        impl: [rust, python]
+        impl: ${{ fromJSON(inputs.c4_impls != '' && inputs.c4_impls || '["rust", "python"]') }}
         scenario: ${{ fromJSON(inputs.c4_scenarios != '' && inputs.c4_scenarios || '["good medium 1 0.25", "good medium 1 0.5", "good attach 1 0.9", "good small 2 -", "good small 4 -"]') }}
     steps:
       - name: Checkout
@@ -206,7 +209,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned ephemeral Rust toolchain
-        if: matrix.impl == 'rust'
+        if: startsWith(matrix.impl, 'rust')
         env:
           RUST_TOOLCHAIN: 1.98.1
         run: |
@@ -218,7 +221,7 @@ jobs:
           printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: Build oceanmail-ocp
-        if: matrix.impl == 'rust'
+        if: startsWith(matrix.impl, 'rust')
         run: |
           cargo build --locked --release --bin oceanmail-ocp
           install -m 0755 target/release/oceanmail-ocp "$RUNNER_TEMP/oceanmail-ocp"
@@ -237,7 +240,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s0res"
           extra=()
           [ "$DROP" != "-" ] && extra+=(--drop-at "$DROP")
-          [ "$IMPL" = rust ] && extra+=(--ocp-bin "$RUNNER_TEMP/oceanmail-ocp")
+          [ "$IMPL" != python ] && extra+=(--ocp-bin "$RUNNER_TEMP/oceanmail-ocp")
           for SEED in $SEEDS; do
             tag="c4-$IMPL-$PROFILE-$WORKLOAD-h$HOPS-d$DROP-s$SEED"
             timeout 6600 sudo -E python3 lab/s0-sim/arm_c4.py --impl "$IMPL" --profile "$PROFILE" \
