@@ -11,7 +11,7 @@
 //! - Steps with no recorder at all (`sent_over_link`, `read_by_recipient`)
 //!   are always empty and say so.
 
-use crate::auth::{private_response, AuthError, LabAuth, StationPermission};
+use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, StationPermission};
 use crate::radio_observer::SharedRadioObservation;
 use axum::{
     extract::{Path as ApiPath, Query, State},
@@ -44,6 +44,15 @@ pub fn build_status_router(state: StatusApiState) -> Router {
         .route(
             "/api/v1/messages/{observation_id}/evidence",
             get(evidence_by_observation_id),
+        )
+        .route("/api/v1/accounts/{account_id}/sent", get(account_sent))
+        .route(
+            "/api/v1/accounts/{account_id}/messages/evidence",
+            get(account_evidence_by_message_id),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/messages/{observation_id}/evidence",
+            get(account_evidence_by_observation_id),
         )
         .with_state(state)
 }
@@ -766,6 +775,151 @@ async fn evidence_by_message_id(
     trail_response(state, observation_id).await
 }
 
+// ---------------------------------------------------------------- per account
+
+/// ADR-013 §5: the account grant is checked before any lookup, and a message
+/// is visible only when Postfix reported this account submitted it
+/// (submission.rs). Unbound, ambiguous and other accounts' messages are all
+/// plain `not_found`, so the response never says whether a message exists.
+fn authorize_account(
+    state: &StatusApiState,
+    headers: &HeaderMap,
+    account_id: &str,
+) -> Result<(), StatusError> {
+    let context = state.auth.authenticate(headers, crate::now_unix())?;
+    context.require_account(account_id, AccountPermission::SentEvidenceRead)?;
+    if !crate::account_grants::valid_account_id(account_id) {
+        return Err(StatusError::BadRequest("invalid account_id"));
+    }
+    Ok(())
+}
+
+fn account_trail(
+    connection: &Connection,
+    account_id: &str,
+    observation_id: &str,
+) -> Result<Option<Value>, StatusError> {
+    let binding = db(crate::submission::submission_binding(
+        connection,
+        observation_id,
+    ))?;
+    let Some(binding) = binding.filter(|b| b.account_id == account_id) else {
+        return Ok(None);
+    };
+    let Some(trail) = load_evidence_trail(connection, observation_id)? else {
+        return Ok(None);
+    };
+    let mut value = serde_json::to_value(trail).map_err(|_| StatusError::Unavailable)?;
+    value["submission_account"] = json!(binding);
+    Ok(Some(value))
+}
+
+async fn account_trail_response(
+    state: StatusApiState,
+    account_id: String,
+    observation_id: String,
+) -> Result<Response, StatusError> {
+    let db_path = state.db_path.clone();
+    let trail = blocking(move || {
+        let connection = open(&db_path)?;
+        account_trail(&connection, &account_id, &observation_id)
+    })
+    .await?
+    .ok_or(StatusError::NotFound)?;
+    Ok(private_response(trail, StatusCode::OK))
+}
+
+async fn account_evidence_by_observation_id(
+    State(state): State<StatusApiState>,
+    ApiPath((account_id, observation_id)): ApiPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, StatusError> {
+    authorize_account(&state, &headers, &account_id)?;
+    if !valid_lookup_id(&observation_id) {
+        return Err(StatusError::BadRequest("invalid observation_id"));
+    }
+    account_trail_response(state, account_id, observation_id).await
+}
+
+async fn account_evidence_by_message_id(
+    State(state): State<StatusApiState>,
+    ApiPath(account_id): ApiPath<String>,
+    Query(query): Query<MessageIdQuery>,
+    headers: HeaderMap,
+) -> Result<Response, StatusError> {
+    authorize_account(&state, &headers, &account_id)?;
+    let message_id = query
+        .message_id
+        .filter(|m| valid_lookup_id(m))
+        .ok_or(StatusError::BadRequest("message_id required"))?;
+    let db_path = state.db_path.clone();
+    let observation_id = blocking(move || {
+        let connection = open(&db_path)?;
+        if !table_present(&connection, "observed_message_identities")? {
+            return Ok(None);
+        }
+        db(connection
+            .query_row(
+                "SELECT observation_id FROM observed_message_identities WHERE message_id = ?1",
+                params![message_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional())
+    })
+    .await?
+    .ok_or(StatusError::NotFound)?;
+    account_trail_response(state, account_id, observation_id).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SentQuery {
+    limit: Option<usize>,
+}
+
+/// The account's own outbound messages, newest first, each with the
+/// strongest step actually recorded (never inferred).
+async fn account_sent(
+    State(state): State<StatusApiState>,
+    ApiPath(account_id): ApiPath<String>,
+    Query(query): Query<SentQuery>,
+    headers: HeaderMap,
+) -> Result<Response, StatusError> {
+    authorize_account(&state, &headers, &account_id)?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_ATTEMPT_LIMIT)
+        .clamp(1, MAX_ATTEMPT_LIMIT);
+    let db_path = state.db_path.clone();
+    let body = blocking(move || {
+        let connection = open(&db_path)?;
+        let ids = db(crate::submission::observations_for_account(
+            &connection,
+            &account_id,
+            limit,
+        ))?;
+        let mut messages = Vec::with_capacity(ids.len());
+        for observation_id in ids {
+            if let Some(trail) = load_evidence_trail(&connection, &observation_id)? {
+                messages.push(json!({
+                    "observation_id": trail.observation_id,
+                    "message_id": trail.message_id,
+                    "strongest_recorded_step": trail.strongest_recorded_step,
+                    "currently_present_in_postfix": trail.currently_present_in_postfix,
+                }));
+            }
+        }
+        Ok(json!({
+            "source": "station-sqlite-evidence",
+            "account_id": account_id,
+            "binding_source": crate::submission::EVIDENCE_SOURCE,
+            "messages": messages,
+            "note": "Only messages Postfix reported as submitted by this account (SMTP AUTH at end of data). Locally injected mail, and mail accepted while the policy service was not running, is not listed.",
+        }))
+    })
+    .await?;
+    Ok(private_response(body, StatusCode::OK))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1203,14 @@ mod tests {
     // ------------------------------------------------------------ HTTP auth
 
     fn state_with(permissions: &[&str], db_path: PathBuf) -> (StatusApiState, String, PathBuf) {
+        state_with_grants(permissions, serde_json::json!([]), db_path)
+    }
+
+    fn state_with_grants(
+        permissions: &[&str],
+        grants: Value,
+        db_path: PathBuf,
+    ) -> (StatusApiState, String, PathBuf) {
         let token = "c".repeat(64);
         let dir = std::env::temp_dir().join(format!("oceanmail-status-auth-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -1056,7 +1218,7 @@ mod tests {
         let config = serde_json::json!({"laboratory_only": true, "credentials": [{
             "token": token, "user_id": "user-a", "role": "owner_captain",
             "permissions": permissions, "device_id": "device-a", "device_trusted": true,
-            "account_grants": [], "expires_at_unix": 9_999_999_999i64
+            "account_grants": grants, "expires_at_unix": 9_999_999_999i64
         }]});
         fs::write(&file, config.to_string()).unwrap();
         #[cfg(unix)]
@@ -1215,5 +1377,91 @@ mod tests {
         );
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn account_sent_evidence_needs_grant_and_submission_binding() {
+        let (root, db) = temp_db();
+        {
+            let connection = Connection::open(&db).unwrap();
+            full_schema(&connection);
+            insert_job(&connection, 1);
+            connection
+                .execute(
+                    "INSERT INTO observed_message_identities VALUES ('<m@a.test>', ?1, 'ABC123', 105)",
+                    params![OBS],
+                )
+                .unwrap();
+        }
+        let grants = serde_json::json!([
+            {"account_id": "alice", "permissions": ["sent_evidence_read"]},
+            {"account_id": "bob", "permissions": ["context_read"]},
+            {"account_id": "carol", "permissions": ["sent_evidence_read"]}
+        ]);
+        // No vessel-wide permission at all: the account grant alone decides.
+        let (state, token, dir) = state_with_grants(&[], grants, db.clone());
+        let by_obs = |account: &str| {
+            account_evidence_by_observation_id(
+                State(state.clone()),
+                ApiPath((account.to_string(), OBS.to_string())),
+                bearer(&token),
+            )
+        };
+        // Granted, but nothing bound yet: not found.
+        assert_eq!(status_of(by_obs("alice").await), StatusCode::NOT_FOUND);
+        // Grant without sent_evidence_read, and no grant at all: forbidden.
+        assert_eq!(status_of(by_obs("bob").await), StatusCode::FORBIDDEN);
+        assert_eq!(status_of(by_obs("dave").await), StatusCode::FORBIDDEN);
+
+        crate::submission::store_record(
+            &db,
+            &crate::submission::SubmissionRecord {
+                queue_id: "ABC123".into(),
+                account_id: "alice".into(),
+                sasl_method: Some("PLAIN".into()),
+            },
+            1_700_000_004,
+        )
+        .unwrap();
+        let value = body(by_obs("alice").await.unwrap()).await;
+        assert_eq!(value["observation_id"], OBS);
+        assert_eq!(value["submission_account"]["account_id"], "alice");
+        assert_eq!(
+            value["submission_account"]["evidence_source"],
+            "postfix-policy-end-of-message"
+        );
+        // Another granted account cannot see alice's message.
+        assert_eq!(status_of(by_obs("carol").await), StatusCode::NOT_FOUND);
+
+        let by_message = account_evidence_by_message_id(
+            State(state.clone()),
+            ApiPath("alice".into()),
+            Query(MessageIdQuery {
+                message_id: Some("<m@a.test>".into()),
+            }),
+            bearer(&token),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body(by_message).await["observation_id"], OBS);
+
+        let sent = |account: &str| {
+            account_sent(
+                State(state.clone()),
+                ApiPath(account.to_string()),
+                Query(SentQuery { limit: None }),
+                bearer(&token),
+            )
+        };
+        let list = body(sent("alice").await.unwrap()).await;
+        assert_eq!(list["messages"][0]["observation_id"], OBS);
+        assert_eq!(
+            list["messages"][0]["strongest_recorded_step"],
+            "accepted_into_station_postfix"
+        );
+        let other = body(sent("carol").await.unwrap()).await;
+        assert!(other["messages"].as_array().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(root);
     }
 }
