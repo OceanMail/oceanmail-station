@@ -17,7 +17,7 @@ use oceanmail_station::{
     POSTQUEUE_TIMEOUT,
 };
 use serde::Serialize;
-use std::{env, io, path::PathBuf, sync::Arc};
+use std::{env, future::IntoFuture, io, path::PathBuf, sync::Arc};
 use tokio::{
     net::TcpListener,
     signal,
@@ -264,8 +264,10 @@ async fn main() -> Result<(), AnyError> {
     match lan_task {
         None => main_serve.await?,
         Some(mut lan) => {
+            let main_serve = main_serve.into_future();
+            tokio::pin!(main_serve);
             tokio::select! {
-                r = main_serve => {
+                r = &mut main_serve => {
                     r?;
                     let _ = (&mut lan).await;
                 }
@@ -278,6 +280,8 @@ async fn main() -> Result<(), AnyError> {
                         };
                         return Err(io::Error::other(format!("TLS LAN listener stopped: {why}")).into());
                     }
+                    // Intentional shutdown: let the loopback listener drain too.
+                    main_serve.await?;
                 }
             }
         }
