@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! `oceanmail-ocp`: run one OCP 0.1 session from the command line.
+//! `oceanmail-ocp`: run one OCP session (0.1 or 0.2) from the command line.
 //!
 //! Lab/diagnostic tool, not the mail path. Arguments mirror
 //! `lab/s0-sim/ocp.py` so the S0 harness can run either implementation.
@@ -17,11 +17,22 @@
 //!     With --from-store DIR instead of --queue/--sent, offer every verified
 //!     item a relay's store holds (spec §5); items stay in the store.
 //!
+//!     OCP 0.2: with --inbox DIR, also want every item the responder offers
+//!     back and store it in DIR (custody given is appended to
+//!     --state/custody-given.jsonl). Without --inbox the responder's
+//!     manifest is still pulled but nothing is wanted. With --inbox and an
+//!     empty queue the call still runs (pull only).
+//!
+//! Common options: [--max-version 0.1|0.2] (default 0.2: speak up to it)
+//!                 [--progress-s 300] (0.2: PROGRESS interval while receiving)
+//!
 //! oceanmail-ocp recv   --store DIR --station NAME [--band 1] [--sealing 0]
 //!                      [--accept-bands 1] [--guard-s 900] [--max-item-bytes N]
 //!     One responder session on stdin/stdout (run under
 //!     `mercury_tnc.py listen -- oceanmail-ocp recv ...`). Custody given is
-//!     appended to DIR/../custody-given.jsonl.
+//!     appended to DIR/../custody-given.jsonl. OCP 0.2: with --outbox DIR
+//!     --outbox-sent DIR2, offer every file in DIR back to the caller and
+//!     move those that got custody to DIR2.
 //!
 //! oceanmail-ocp listen --tnc-port P --store DIR --station NAME [same options as recv]
 //!     Responder sessions forever on the Mercury TNC (Rust TNC adapter).
@@ -29,11 +40,11 @@
 
 use oceanmail_station::ocp::{
     session::{
-        self, CallerConfig, CallerReport, LinkSignals, OutItem, ResponderConfig, ResponderReport,
-        SessionEnd,
+        self, CallerConfig, CallerReport, Inbox, LinkSignals, OutItem, ResponderConfig,
+        ResponderReport, SessionEnd,
     },
     store::ItemStore,
-    tnc,
+    tnc, wire,
 };
 use std::{
     collections::HashMap,
@@ -140,6 +151,21 @@ impl Args {
             return Err("--band must be 0-3".into());
         }
         Ok(b)
+    }
+    fn versions(&self) -> Result<Vec<wire::Version>, String> {
+        let max = match self.get("max-version").unwrap_or("0.2") {
+            "0.1" => wire::V0_1,
+            "0.2" => wire::V0_2,
+            v => return Err(format!("--max-version: expected 0.1 or 0.2, got {v:?}")),
+        };
+        Ok(wire::SUPPORTED_VERSIONS
+            .iter()
+            .copied()
+            .filter(|v| *v <= max)
+            .collect())
+    }
+    fn progress(&self) -> Result<Duration, String> {
+        Ok(Duration::from_secs(self.num("progress-s", 300u64)?))
     }
     fn sealing(&self) -> Result<bool, String> {
         match self.get("sealing").unwrap_or("0") {
@@ -259,6 +285,13 @@ async fn do_send(a: &Args) -> Result<u8, String> {
     let band = a.band()?;
     let mut cfg = CallerConfig::new(mycall.clone(), band, a.sealing()?);
     cfg.guard = Duration::from_secs(a.num("guard-s", 900u64)?);
+    cfg.versions = a.versions()?;
+    cfg.progress_every = a.progress()?;
+    let inbox_store = match a.get("inbox") {
+        Some(d) => Some(ItemStore::open(d).map_err(|e| format!("{d}: {e}"))?),
+        None => None,
+    };
+    let inbox = inbox_store.as_ref().map(Inbox::all);
     fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let clog = state.join("custody-received.jsonl");
 
@@ -285,34 +318,18 @@ async fn do_send(a: &Args) -> Result<u8, String> {
             });
         }
     } else {
-        names = fs::read_dir(&queue)
-            .map_err(|e| format!("{}: {e}", queue.display()))?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| !n.starts_with('.'))
-            .collect();
-        names.sort();
-        for n in &names {
-            let data = fs::read(queue.join(n)).map_err(|e| e.to_string())?;
-            // The prototype's queue carries no per-item band or sealed flag:
-            // every item is offered in the session band, unsealed, as ocp.py does.
-            items.push(OutItem {
-                data,
-                band,
-                sealed: false,
-            });
-        }
+        (names, items) = read_queue(&queue, band)?;
     }
-    if items.is_empty() {
+    if items.is_empty() && inbox.is_none() {
         return Ok(0);
     }
     session::check_items(&cfg, &items).map_err(|e| e.to_string())?;
 
     let rep = if a.flag("stdio") {
-        session::call(
+        session::call_exchange(
             &cfg,
             &items,
+            inbox,
             LinkSignals::default(),
             tokio::io::stdin(),
             tokio::io::stdout(),
@@ -336,10 +353,11 @@ async fn do_send(a: &Args) -> Result<u8, String> {
         let tnc::CallSession { mut ctl, mut data } = s;
         let rep = if lab_write_delay().is_zero() {
             let (r, w) = data.split();
-            session::call(&cfg, &items, signals, r, w).await
+            session::call_exchange(&cfg, &items, inbox, signals, r, w).await
         } else {
             let (rep, d) = with_lab_delay(data, |mut r, mut w| async {
-                let rep = session::call(&cfg, &items, signals, &mut r, &mut w).await;
+                let rep =
+                    session::call_exchange(&cfg, &items, inbox, signals, &mut r, &mut w).await;
                 (rep, r, w)
             })
             .await;
@@ -374,22 +392,68 @@ async fn do_send(a: &Args) -> Result<u8, String> {
             }
         }
     }
+    if !rep.custody_given.is_empty() {
+        let glog = state.join("custody-given.jsonl");
+        for e in &rep.custody_given {
+            jlog(
+                &glog,
+                serde_json::json!({
+                    "peer": rep.peer_station, "fp": e.fp, "status": e.status as u8,
+                    "repeat": e.repeat, "impl": "rust", "direction": "pulled",
+                }),
+            );
+        }
+    }
     let code = send_exit(&rep);
     log(
         "send",
         &format!(
-            "{}: custody {}/{} item_bytes={} rc={code} timeline: {}",
+            "{}: version {:?} custody {}/{} item_bytes={} progress_rx={} | peer_offer={} \
+             want={} declined={} pulled_custody={} progress_tx={} rc={code} timeline: {}",
             rep.end,
+            rep.version,
             rep.custody
                 .iter()
                 .filter(|c| **c == Some(session_stored()))
                 .count(),
             items.len(),
             rep.item_bytes_sent,
+            rep.progress_received,
+            rep.peer_offered,
+            rep.wanted_from_peer,
+            rep.declined,
+            rep.custody_given
+                .iter()
+                .filter(|e| e.status == session_stored())
+                .count(),
+            rep.progress_sent,
             timeline(&rep.timeline)
         ),
     );
     Ok(code)
+}
+
+/// Every visible file in `dir`, sorted, as unsealed items in `band`. The
+/// prototype's queue carries no per-item band or sealed flag, as ocp.py.
+fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    let mut items = Vec::with_capacity(names.len());
+    for n in &names {
+        let data = fs::read(dir.join(n)).map_err(|e| e.to_string())?;
+        items.push(OutItem {
+            data,
+            band,
+            sealed: false,
+        });
+    }
+    Ok((names, items))
 }
 
 fn session_stored() -> oceanmail_station::ocp::wire::CustodyStatus {
@@ -417,7 +481,63 @@ fn responder_config(a: &Args) -> Result<ResponderConfig, String> {
     if a.get("max-item-bytes").is_some() {
         cfg.max_item_bytes = Some(a.num("max-item-bytes", 0u64)?).filter(|n| *n > 0);
     }
+    cfg.versions = a.versions()?;
+    cfg.progress_every = a.progress()?;
     Ok(cfg)
+}
+
+/// 0.2 return direction for a responder: `--outbox DIR --outbox-sent DIR2`.
+struct Outbox {
+    dir: PathBuf,
+    sent: PathBuf,
+}
+
+impl Outbox {
+    fn from_args(a: &Args) -> Result<Option<Self>, String> {
+        match (a.get("outbox"), a.get("outbox-sent")) {
+            (None, None) => Ok(None),
+            (Some(d), Some(s)) => Ok(Some(Outbox {
+                dir: d.into(),
+                sent: s.into(),
+            })),
+            _ => Err("--outbox and --outbox-sent go together".into()),
+        }
+    }
+
+    /// Run one responder session, offering the outbox back at 0.2.
+    async fn respond<R, W>(
+        this: Option<&Self>,
+        cfg: &ResponderConfig,
+        store: &ItemStore,
+        signals: LinkSignals,
+        r: R,
+        w: W,
+    ) -> ResponderReport
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let (names, items) = match this.map(|o| read_queue(&o.dir, cfg.band)) {
+            Some(Ok(q)) => q,
+            Some(Err(e)) => {
+                log("recv", &format!("outbox: {e}"));
+                (Vec::new(), Vec::new())
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let rep = session::respond_exchange(cfg, Inbox::all(store), &items, signals, r, w).await;
+        if let Some(o) = this {
+            for (i, st) in rep.outbound_custody.iter().enumerate() {
+                if *st == Some(session_stored()) {
+                    let _ = fs::create_dir_all(&o.sent);
+                    if let Err(e) = fs::rename(o.dir.join(&names[i]), o.sent.join(&names[i])) {
+                        log("recv", &format!("outbox {}: {e}", names[i]));
+                    }
+                }
+            }
+        }
+        rep
+    }
 }
 
 fn record_given(store_dir: &Path, rep: &ResponderReport) {
@@ -428,11 +548,22 @@ fn record_given(store_dir: &Path, rep: &ResponderReport) {
     log(
         "recv",
         &format!(
-            "peer {:?} offer={} want={} custody={} end: {} timeline: {}",
+            "peer {:?} version {:?} offer={} want={} declined={} custody={} progress_tx={} | \
+             back_offer={} back_custody={} back_bytes={} progress_rx={} end: {} timeline: {}",
             rep.peer_station,
+            rep.version,
             rep.offered,
             rep.wanted,
+            rep.declined,
             rep.custody_given.len(),
+            rep.progress_sent,
+            rep.outbound_offered.len(),
+            rep.outbound_custody
+                .iter()
+                .filter(|c| **c == Some(session_stored()))
+                .count(),
+            rep.item_bytes_sent,
+            rep.progress_received,
             rep.end,
             timeline(&rep.timeline)
         ),
@@ -453,7 +584,9 @@ async fn do_recv(a: &Args) -> Result<u8, String> {
     let cfg = responder_config(a)?;
     let dir = PathBuf::from(a.req("store")?);
     let store = ItemStore::open(&dir).map_err(|e| e.to_string())?;
-    let rep = session::respond(
+    let outbox = Outbox::from_args(a)?;
+    let rep = Outbox::respond(
+        outbox.as_ref(),
         &cfg,
         &store,
         LinkSignals::default(),
@@ -473,17 +606,18 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
     if port == 0 {
         return Err("--tnc-port is required".into());
     }
+    let outbox = Outbox::from_args(a)?;
     let station = cfg.station.clone();
     tnc::listen(port, &station, |data, signals| {
-        let (cfg, store, dir) = (&cfg, &store, &dir);
+        let (cfg, store, dir, outbox) = (&cfg, &store, &dir, outbox.as_ref());
         async move {
             let mut data = data;
             let rep = if lab_write_delay().is_zero() {
                 let (r, w) = data.split();
-                session::respond(cfg, store, signals, r, w).await
+                Outbox::respond(outbox, cfg, store, signals, r, w).await
             } else {
                 let (rep, d) = with_lab_delay(data, |mut r, mut w| async {
-                    let rep = session::respond(cfg, store, signals, &mut r, &mut w).await;
+                    let rep = Outbox::respond(outbox, cfg, store, signals, &mut r, &mut w).await;
                     (rep, r, w)
                 })
                 .await;

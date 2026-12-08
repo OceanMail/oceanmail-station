@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! OCP 0.1 wire encoding (`oceanmail-project` `docs/specifications/ocp-draft.md` §2–§3).
+//! OCP 0.1/0.2 wire encoding (`oceanmail-project` `docs/specifications/ocp-draft.md` §2–§3).
 //!
 //! Pure byte-level code: no I/O, no storage. Every decoder is bounds-checked
 //! and returns [`WireError`] instead of panicking on hostile input.
@@ -18,6 +18,8 @@ pub const ITEM: u8 = 0x04;
 pub const END: u8 = 0x05;
 pub const CUSTODY: u8 = 0x06;
 pub const BYE: u8 = 0x07;
+/// 0.2 only: receiver progress (`n`, then `index`, `have` per item).
+pub const PROGRESS: u8 = 0x08;
 pub const ERROR: u8 = 0x0F;
 
 /// ERROR codes (spec §3).
@@ -278,7 +280,12 @@ pub struct Version {
 
 /// Versions this implementation speaks. 0.x are prototypes; 1.0 is reserved
 /// for the first version the owner declares finished (ADR-014).
-pub const SUPPORTED_VERSIONS: &[Version] = &[Version { major: 0, minor: 1 }];
+pub const SUPPORTED_VERSIONS: &[Version] = &[V0_1, V0_2];
+
+/// OCP 0.1: one-way caller-to-responder exchange.
+pub const V0_1: Version = Version { major: 0, minor: 1 };
+/// OCP 0.2: two-way exchange in one session, receiver PROGRESS.
+pub const V0_2: Version = Version { major: 0, minor: 2 };
 
 /// Highest version both sides list (spec §4).
 pub fn common_version(ours: &[Version], theirs: &[Version]) -> Option<Version> {
@@ -525,6 +532,28 @@ pub fn decode_custody(body: &[u8]) -> Result<Vec<(u64, CustodyStatus)>, WireErro
     Ok(out)
 }
 
+/// PROGRESS (0.2): per item, the bytes the receiver now holds durably.
+pub fn encode_progress(records: &[(u64, u64)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    put_varint(&mut b, records.len() as u64);
+    for (i, have) in records {
+        put_varint(&mut b, *i);
+        put_varint(&mut b, *have);
+    }
+    frame(PROGRESS, &b)
+}
+
+pub fn decode_progress(body: &[u8]) -> Result<Vec<(u64, u64)>, WireError> {
+    let mut r = Reader::new(body);
+    let n = r.count()?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push((r.varint()?, r.varint()?));
+    }
+    r.finish()?;
+    Ok(out)
+}
+
 pub fn encode_error(code: u8, reason: &str) -> Vec<u8> {
     let mut b = vec![code];
     put_str(&mut b, reason);
@@ -553,13 +582,17 @@ pub fn type_name(t: u8) -> &'static str {
         END => "END",
         CUSTODY => "CUSTODY",
         BYE => "BYE",
+        PROGRESS => "PROGRESS",
         ERROR => "ERROR",
         _ => "unknown",
     }
 }
 
-pub fn is_known_type(t: u8) -> bool {
+/// Message types defined at `v` (spec §2: in 0.1 and 0.2 an unknown type
+/// is an error). Before a version is negotiated, `v` is 0.1.
+pub fn is_known_type(t: u8, v: Version) -> bool {
     matches!(t, HELLO | OFFER | WANT | ITEM | END | CUSTODY | BYE | ERROR)
+        || (t == PROGRESS && v >= V0_2)
 }
 
 #[cfg(test)]
@@ -602,7 +635,7 @@ mod tests {
     #[test]
     fn hello_matches_python() {
         let h = Hello {
-            versions: SUPPORTED_VERSIONS.to_vec(),
+            versions: vec![V0_1],
             caps: vec![],
             station: "N1".into(),
             band: 1,
@@ -674,6 +707,21 @@ mod tests {
         assert_eq!(
             fingerprint(b"").to_vec(),
             unhex("e3b0c44298fc1c149afbf4c8996fb924")
+        );
+    }
+
+    #[test]
+    fn progress_roundtrip_and_version_gate() {
+        let wire = encode_progress(&[(0, 300), (2, 0)]);
+        assert_eq!(wire, unhex("08060200ac020200"));
+        assert_eq!(decode_progress(&wire[2..]).unwrap(), vec![(0, 300), (2, 0)]);
+        assert!(decode_progress(&wire[2..wire.len() - 1]).is_err());
+        assert!(!is_known_type(PROGRESS, V0_1));
+        assert!(is_known_type(PROGRESS, V0_2));
+        assert_eq!(common_version(SUPPORTED_VERSIONS, &[V0_1]), Some(V0_1));
+        assert_eq!(
+            common_version(SUPPORTED_VERSIONS, &[V0_1, V0_2]),
+            Some(V0_2)
         );
     }
 

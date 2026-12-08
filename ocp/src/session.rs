@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! OCP 0.1 session state machines (spec §4), caller and responder.
+//! OCP session state machines (spec §4), caller and responder.
+//!
+//! OCP 0.1 (one way, caller to responder):
 //!
 //! ```text
 //! caller    → HELLO, OFFER
@@ -8,6 +10,25 @@
 //! responder → CUSTODY
 //! caller    → BYE
 //! ```
+//!
+//! OCP 0.2 (two way in one call; project issue #42, owner 2026-12-08): both
+//! sides send a manifest (OFFER) and a WANT for the items they select, in
+//! the same number of radio turnarounds as 0.1. The responder's OFFER is
+//! always sent (possibly empty), so a call always pulls the inbound
+//! manifest. The receiver of an ITEM stream may send PROGRESS so a long
+//! transfer on a poor channel keeps the sender's guard alive.
+//!
+//! ```text
+//! caller    → HELLO, OFFER(c)
+//! responder → HELLO, [CUSTODY(c) held], WANT(c), OFFER(r)
+//! caller    → [CUSTODY(r) held], WANT(r), ITEM(c) ..., END      ← PROGRESS(c) from responder
+//! responder → CUSTODY(c), ITEM(r) ..., END                      ← PROGRESS(r) from caller
+//! caller    → CUSTODY(r), BYE
+//! ```
+//!
+//! Received ITEM bytes are written to the store as they arrive, not per
+//! whole ITEM message, so a dropped link loses only bytes still in flight
+//! (cheaper resume; receiver-local, no wire change, applies to 0.1 too).
 //!
 //! Both sides run over any ordered, reliable byte stream (Mercury ARQ
 //! session, a TCP link in gateway mode, or a pipe in tests). There is no
@@ -33,7 +54,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::Instant,
 };
 
@@ -134,6 +155,24 @@ pub struct ResponderReport {
     pub wanted: usize,
     /// Custody records this responder sent, in order.
     pub custody_given: Vec<CustodyEvent>,
+    /// Offered items left unwanted by the selection policy (they stay
+    /// queued at the sender; no custody record).
+    pub declined: usize,
+    /// 0.2: our outbound items offered back to the caller (by index into
+    /// the outbound list given to [`respond_exchange`]).
+    pub outbound_offered: Vec<usize>,
+    /// 0.2: custody the caller recorded for our outbound items, by index
+    /// into the outbound list; `None` = no record, offer again next call.
+    pub outbound_custody: Vec<Option<CustodyStatus>>,
+    /// Custody received for our OFFER, by OFFER index (mapped onto
+    /// `outbound_custody` when the session ends).
+    #[serde(skip)]
+    back_custody: Vec<Option<CustodyStatus>>,
+    /// Item bytes we framed into ITEM messages (0.2 return direction).
+    pub item_bytes_sent: u64,
+    /// PROGRESS messages received / sent.
+    pub progress_received: u64,
+    pub progress_sent: u64,
     /// (phase, ms since session start): when each phase began, plus "end".
     pub timeline: Vec<(&'static str, u64)>,
     pub end: SessionEnd,
@@ -148,6 +187,18 @@ pub struct CallerReport {
     pub custody: Vec<Option<CustodyStatus>>,
     /// Item bytes framed into ITEM messages this session.
     pub item_bytes_sent: u64,
+    /// Latest PROGRESS per offered item (bytes the peer holds durably);
+    /// diagnostics only, never custody.
+    pub peer_progress: Vec<Option<u64>>,
+    /// 0.2: the responder's OFFER size, how many we wanted, and how many
+    /// the selection policy left for later.
+    pub peer_offered: usize,
+    pub wanted_from_peer: usize,
+    pub declined: usize,
+    /// 0.2: custody records we gave for the responder's items.
+    pub custody_given: Vec<CustodyEvent>,
+    pub progress_received: u64,
+    pub progress_sent: u64,
     /// (phase, ms since session start): when each phase began, plus "end".
     pub timeline: Vec<(&'static str, u64)>,
     pub end: SessionEnd,
@@ -188,7 +239,13 @@ type Step<T> = Result<T, Stop>;
 struct Link<R, W> {
     r: R,
     w: W,
+    /// Negotiated version; 0.1 until both HELLOs are seen.
+    version: Version,
+    /// Bytes read from the peer while we were writing (see [`Link::send`]);
+    /// every read takes these first.
+    rx_buf: std::collections::VecDeque<u8>,
     last_rx: Arc<Mutex<Instant>>,
+    last_tx: Instant,
     phase: Arc<Mutex<&'static str>>,
     started: Instant,
     /// (phase, milliseconds since session start) for each phase entered.
@@ -200,7 +257,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         Self {
             r,
             w,
+            version: wire::V0_1,
+            rx_buf: std::collections::VecDeque::new(),
             last_rx: Arc::new(Mutex::new(Instant::now())),
+            last_tx: Instant::now(),
             phase: Arc::new(Mutex::new("hello")),
             started: Instant::now(),
             timeline: vec![("hello", 0)],
@@ -222,32 +282,134 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Next message. EOF → LinkClosed. A framing error (oversized length,
-    /// overlong varint) → ERROR 4. An unknown type → ERROR 4 (0.1 rule).
-    async fn recv(&mut self) -> Step<(u8, Vec<u8>)> {
-        let got = wire::read_frame(&mut self.r).await;
+    fn touch_rx(&self) {
         *self.last_rx.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        match got {
-            Ok(Some((t, body))) => {
-                if !wire::is_known_type(t) {
-                    return Err(self.fail(wire::ERR_MALFORMED, "unknown message type").await);
-                }
-                Ok((t, body))
+    }
+
+    fn eof(&self) -> Stop {
+        Stop(SessionEnd::LinkClosed {
+            phase: self.phase(),
+        })
+    }
+
+    /// Fill `buf` from the link; `false` when the link closed first.
+    /// Some bytes from the link, taking bytes drained during a send first.
+    async fn read_some(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.rx_buf.is_empty() {
+            let n = buf.len().min(self.rx_buf.len());
+            for (d, s) in buf.iter_mut().zip(self.rx_buf.drain(..n)) {
+                *d = s;
             }
-            Ok(None) => Err(Stop(SessionEnd::LinkClosed {
-                phase: self.phase(),
-            })),
-            Err(wire::ReadError::Io(e)) => Err(Stop(SessionEnd::Io {
-                detail: e.to_string(),
-            })),
-            Err(wire::ReadError::Wire(_)) => {
-                Err(self.fail(wire::ERR_MALFORMED, "malformed frame").await)
+            return Ok(n);
+        }
+        self.r.read(buf).await
+    }
+
+    async fn read_exact_or_eof(&mut self, buf: &mut [u8]) -> Step<bool> {
+        let mut got = 0;
+        while got < buf.len() {
+            let n = match self.read_some(&mut buf[got..]).await {
+                Ok(n) => n,
+                Err(e) => return Err(self.io_stop(e)),
+            };
+            if n == 0 {
+                return Ok(false);
+            }
+            got += n;
+            self.touch_rx();
+        }
+        Ok(true)
+    }
+
+    /// One varint from the link; returns (value, bytes read).
+    async fn read_varint(&mut self) -> Step<(u64, u64)> {
+        let mut v: u64 = 0;
+        let mut shift = 0u32;
+        let mut n = 0u64;
+        loop {
+            let mut c = [0u8; 1];
+            if !self.read_exact_or_eof(&mut c).await? {
+                return Err(self.eof());
+            }
+            n += 1;
+            let low = u64::from(c[0] & 0x7f);
+            if shift == 63 && low > 1 {
+                return Err(self.fail(wire::ERR_MALFORMED, "malformed frame").await);
+            }
+            v |= low << shift;
+            if c[0] & 0x80 == 0 {
+                return Ok((v, n));
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err(self.fail(wire::ERR_MALFORMED, "malformed frame").await);
             }
         }
     }
 
+    /// Message type and body length. EOF → LinkClosed; an oversized length
+    /// → ERROR 4; a type the negotiated version does not define → ERROR 4.
+    async fn recv_head(&mut self) -> Step<(u8, u64)> {
+        let mut t = [0u8; 1];
+        if !self.read_exact_or_eof(&mut t).await? {
+            return Err(self.eof());
+        }
+        let (len, _) = self.read_varint().await?;
+        if len > wire::MAX_BODY as u64 {
+            return Err(self.fail(wire::ERR_MALFORMED, "malformed frame").await);
+        }
+        if !wire::is_known_type(t[0], self.version) {
+            return Err(self.fail(wire::ERR_MALFORMED, "unknown message type").await);
+        }
+        Ok((t[0], len))
+    }
+
+    async fn recv_body(&mut self, len: u64) -> Step<Vec<u8>> {
+        let mut body = vec![0u8; len as usize];
+        if !self.read_exact_or_eof(&mut body).await? {
+            return Err(self.eof());
+        }
+        Ok(body)
+    }
+
+    /// Next whole message.
+    async fn recv(&mut self) -> Step<(u8, Vec<u8>)> {
+        let (t, len) = self.recv_head().await?;
+        let body = self.recv_body(len).await?;
+        Ok((t, body))
+    }
+
+    /// Write `bytes`, reading the peer's bytes into `rx_buf` meanwhile, so a
+    /// peer that writes while we write (PROGRESS during an ITEM stream) can
+    /// never block on a full reverse buffer and stall both sides.
     async fn send(&mut self, bytes: &[u8]) -> Step<()> {
-        self.w.write_all(bytes).await.map_err(|e| self.io_stop(e))?;
+        enum Ev {
+            W(std::io::Result<usize>),
+            R(std::io::Result<usize>),
+        }
+        const RX_BUF_MAX: usize = 1 << 20;
+        let mut off = 0;
+        let mut tmp = [0u8; 1024];
+        let mut rx_open = true;
+        while off < bytes.len() {
+            let can_read = rx_open && self.rx_buf.len() < RX_BUF_MAX;
+            let ev = tokio::select! {
+                r = self.w.write(&bytes[off..]) => Ev::W(r),
+                r = self.r.read(&mut tmp), if can_read => Ev::R(r),
+            };
+            match ev {
+                Ev::W(Ok(0)) => return Err(self.io_stop(std::io::ErrorKind::WriteZero.into())),
+                Ev::W(Ok(n)) => off += n,
+                Ev::W(Err(e)) => return Err(self.io_stop(e)),
+                // EOF or a read error: stop draining; the next recv sees it.
+                Ev::R(Ok(0)) | Ev::R(Err(_)) => rx_open = false,
+                Ev::R(Ok(n)) => {
+                    self.rx_buf.extend(&tmp[..n]);
+                    self.touch_rx();
+                }
+            }
+        }
+        self.last_tx = Instant::now();
         Ok(())
     }
 
@@ -306,6 +468,390 @@ fn check_hello(
     Ok(v)
 }
 
+// --- selection and planning ------------------------------------------------------
+
+/// Default interval between PROGRESS messages while receiving (0.2): a
+/// third of the default guard, so a healthy slow transfer refreshes the
+/// sender's guard at least twice per guard period.
+pub const DEFAULT_PROGRESS_EVERY: Duration = Duration::from_secs(300);
+
+/// Which offered items to want in this call. ADR-016: a user approves mail
+/// before it crosses the grid; an item not (yet) approved is simply not
+/// wanted, gets no custody record and stays on offer for a later call.
+/// Items already held complete always get their custody record, whatever
+/// this returns (that repairs a lost custody slip and moves no bytes).
+pub type Select<'a> = &'a (dyn Fn(&OfferEntry) -> bool + Send + Sync);
+
+/// Selection policy that wants every offered item (the 0.1 behaviour).
+pub fn want_all(_: &OfferEntry) -> bool {
+    true
+}
+
+/// Where received items go, and which offered items to take.
+#[derive(Clone, Copy)]
+pub struct Inbox<'a> {
+    pub store: &'a ItemStore,
+    pub select: Select<'a>,
+}
+
+impl<'a> Inbox<'a> {
+    pub fn all(store: &'a ItemStore) -> Self {
+        Self {
+            store,
+            select: &want_all,
+        }
+    }
+}
+
+/// The receiving side's answer to one OFFER.
+#[derive(Default)]
+struct Plan {
+    /// Records settled without a transfer: (index, status, repeat).
+    initial: Vec<(u64, CustodyStatus, bool)>,
+    wants: Vec<WantEntry>,
+    /// index → next expected offset, for wanted items.
+    expect: HashMap<u64, u64>,
+    /// first index of a fingerprint → later duplicate indices.
+    followers: HashMap<u64, Vec<u64>>,
+    declined: usize,
+}
+
+/// Decide per offered item: already held, refused, wanted from an offset,
+/// or left for later by `select` (spec §4).
+fn plan_wants(
+    store: &ItemStore,
+    offer: &[OfferEntry],
+    sealing: bool,
+    max_item_bytes: Option<u64>,
+    select: Select<'_>,
+) -> std::io::Result<Plan> {
+    let mut p = Plan::default();
+    let mut first_of: HashMap<Fingerprint, u64> = HashMap::new();
+    for (i, e) in offer.iter().enumerate() {
+        let i = i as u64;
+        if let Some(&first) = first_of.get(&e.fp) {
+            if e != &offer[first as usize] {
+                p.initial.push((i, CustodyStatus::Refused, false));
+                continue;
+            }
+            p.followers.entry(first).or_default().push(i);
+            continue;
+        }
+        first_of.insert(e.fp, i);
+        // ADR-014 rule 4 / ADR-009: in a sealing deployment an unsealed
+        // Band 2 item is never accepted.
+        if sealing && e.band == PERSONAL_BAND && !e.sealed() {
+            p.initial.push((i, CustodyStatus::Refused, false));
+            continue;
+        }
+        if !store.is_complete(&e.fp) && store.have(&e.fp) >= e.size {
+            // Every byte arrived but the session broke before verification,
+            // or a zero-length item. A mismatch discards and re-wants.
+            let st = store.finish_offered(e)?;
+            // A zero-length item is settled here either way: CUSTODY 0 only
+            // when its fingerprint is that of the empty string, else 1.
+            if st == CustodyStatus::Refused || e.size == 0 {
+                p.initial.push((i, st, false));
+                continue;
+            }
+        }
+        if store.is_complete(&e.fp) {
+            let status = store.confirm_offered(e)?;
+            p.initial.push((i, status, status == CustodyStatus::Stored));
+        } else if max_item_bytes.is_some_and(|max| e.size > max) {
+            // Over this side's store size limit: refused, never wanted.
+            p.initial.push((i, CustodyStatus::Refused, false));
+        } else if !select(e) {
+            p.declined += 1 + p.followers.get(&i).map_or(0, Vec::len);
+        } else {
+            let have = store.have(&e.fp);
+            p.expect.insert(i, have);
+            p.wants.push(WantEntry {
+                index: i,
+                ranges: vec![Range {
+                    start: have,
+                    length: 0,
+                }],
+            });
+        }
+    }
+    // Duplicates of an item settled now share its record.
+    let settled: Vec<(u64, CustodyStatus, bool)> = p.initial.clone();
+    for (i, st, repeat) in settled {
+        for &d in p.followers.get(&i).into_iter().flatten() {
+            p.initial.push((d, st, repeat));
+        }
+    }
+    p.initial.sort_by_key(|x| x.0);
+    Ok(p)
+}
+
+fn events(offer: &[OfferEntry], recs: &[(u64, CustodyStatus, bool)]) -> Vec<CustodyEvent> {
+    recs.iter()
+        .map(|(i, st, repeat)| {
+            let e = &offer[*i as usize];
+            CustodyEvent {
+                index: *i,
+                fp: hex(&e.fp),
+                size: e.size,
+                status: *st,
+                repeat: *repeat,
+            }
+        })
+        .collect()
+}
+
+/// Piece size for writing a streamed ITEM body to the store.
+const STREAM_PIECE: usize = 4096;
+
+/// Receive ITEMs until END, writing bytes to `store` as they arrive. In
+/// 0.2, send PROGRESS when `progress_every` has passed since we last sent
+/// anything. Returns the custody records for completed items.
+async fn receive_items<R, W>(
+    link: &mut Link<R, W>,
+    store: Option<&ItemStore>,
+    offer: &[OfferEntry],
+    plan: &mut Plan,
+    progress_every: Duration,
+    progress_sent: &mut u64,
+) -> Step<Vec<(u64, CustodyStatus)>>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut done: Vec<(u64, CustodyStatus)> = Vec::new();
+    loop {
+        let (t, len) = link.recv_head().await?;
+        match t {
+            wire::ITEM => {
+                let (index, n1) = link.read_varint().await?;
+                let (offset, n2) = link.read_varint().await?;
+                let Some(dlen) = len.checked_sub(n1 + n2) else {
+                    return Err(link.fail(wire::ERR_MALFORMED, "bad ITEM").await);
+                };
+                let (Some(&next), Some(store)) = (plan.expect.get(&index), store) else {
+                    return Err(link
+                        .fail(wire::ERR_MALFORMED, "ITEM index not wanted")
+                        .await);
+                };
+                let e = &offer[index as usize];
+                let end = offset.checked_add(dlen);
+                if offset != next || end.is_none_or(|end| end > e.size) {
+                    return Err(link
+                        .fail(wire::ERR_MALFORMED, "ITEM offset out of bounds")
+                        .await);
+                }
+                let end = end.unwrap_or(0);
+                if dlen == 0 {
+                    // Same rule as the Python prototype (project #43).
+                    return Err(link.fail(wire::ERR_MALFORMED, "empty ITEM").await);
+                }
+                // Stream the body into the store: a link that drops mid-ITEM
+                // keeps every byte that arrived.
+                let mut buf = vec![0u8; (dlen as usize).min(STREAM_PIECE)];
+                let mut at = offset;
+                while at < end {
+                    let want = ((end - at) as usize).min(buf.len());
+                    let n = match link.read_some(&mut buf[..want]).await {
+                        Ok(n) => n,
+                        Err(er) => return Err(link.io_stop(er)),
+                    };
+                    if n == 0 {
+                        return Err(link.eof());
+                    }
+                    link.touch_rx();
+                    store.write(&e.fp, at, &buf[..n]).map_err(io_stop)?;
+                    at += n as u64;
+                    plan.expect.insert(index, at);
+                    if link.version >= wire::V0_2 && link.last_tx.elapsed() >= progress_every {
+                        link.send(&wire::encode_progress(&[(index, at)])).await?;
+                        link.flush().await?;
+                        *progress_sent += 1;
+                    }
+                }
+                if end == e.size {
+                    let st = store.finish_offered(e).map_err(io_stop)?;
+                    plan.expect.remove(&index);
+                    done.push((index, st));
+                    for &d in plan.followers.get(&index).into_iter().flatten() {
+                        done.push((d, st));
+                    }
+                }
+            }
+            wire::END => {
+                link.recv_body(len).await?;
+                return Ok(done);
+            }
+            wire::ERROR => {
+                let body = link.recv_body(len).await?;
+                return Err(peer_error(&body));
+            }
+            _ => return Err(link.fail(wire::ERR_MALFORMED, "unexpected message").await),
+        }
+    }
+}
+
+/// Check a WANT against what we offered before any item byte is sent.
+fn validate_wants(items: &[&OutItem], wants: &[WantEntry]) -> Result<(), &'static str> {
+    let mut requested = HashSet::new();
+    for w in wants {
+        let Some(it) = items
+            .get(w.index as usize)
+            .filter(|_| w.index < items.len() as u64)
+        else {
+            return Err("WANT index out of range");
+        };
+        if !requested.insert(w.index) {
+            return Err("duplicate WANT index");
+        }
+        let size = it.data.len() as u64;
+        let mut spans = Vec::with_capacity(w.ranges.len());
+        for r in &w.ranges {
+            let ok = r.start <= size
+                && (r.length == 0 || r.start.checked_add(r.length).is_some_and(|e| e <= size));
+            if !ok {
+                return Err("WANT range out of bounds");
+            }
+            let end = if r.length == 0 {
+                size
+            } else {
+                r.start + r.length
+            };
+            if r.start < end {
+                spans.push((r.start, end));
+            }
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err("overlapping WANT ranges");
+        }
+    }
+    Ok(())
+}
+
+/// Send the wanted ranges as ITEMs, then END (after `prefix`, in the same
+/// write burst). `wants` must have passed [`validate_wants`].
+async fn send_wanted<R, W>(
+    link: &mut Link<R, W>,
+    prefix: Vec<u8>,
+    items: &[&OutItem],
+    wants: &[WantEntry],
+    sent: &mut u64,
+) -> Step<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // Keep writes coalesced for Mercury while bounding the staging buffer.
+    // Send each batch through the normal link path so the session guard
+    // can interrupt a stalled transfer.
+    const BATCH_BYTES: usize = 64 * 1024;
+    let mut burst = prefix;
+    for w in wants {
+        let data = &items[w.index as usize].data;
+        for r in &w.ranges {
+            let start = r.start as usize;
+            let end = if r.length == 0 {
+                data.len()
+            } else {
+                (r.start + r.length) as usize
+            };
+            let mut o = start;
+            while o < end {
+                let e = end.min(o + wire::ITEM_CHUNK);
+                let frame = wire::encode_item(w.index, o as u64, &data[o..e]);
+                if burst.len() + frame.len() > BATCH_BYTES {
+                    link.send(&burst).await?;
+                    burst.clear();
+                }
+                burst.extend(frame);
+                *sent += (e - o) as u64;
+                o = e;
+            }
+        }
+    }
+    burst.extend(wire::encode_empty(wire::END));
+    link.send(&burst).await?;
+    link.flush().await?;
+    Ok(())
+}
+
+/// Apply one CUSTODY message to `custody` (by offer index), validating the
+/// whole record first.
+async fn apply_custody<R, W>(
+    link: &mut Link<R, W>,
+    custody: &mut [Option<CustodyStatus>],
+    body: &[u8],
+) -> Step<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let recs = match wire::decode_custody(body) {
+        Ok(r) => r,
+        Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad CUSTODY").await),
+    };
+    if recs.iter().any(|(i, _)| *i >= custody.len() as u64) {
+        return Err(link
+            .fail(wire::ERR_MALFORMED, "CUSTODY index out of range")
+            .await);
+    }
+    for (i, st) in recs {
+        custody[i as usize] = Some(st);
+    }
+    Ok(())
+}
+
+/// After our END: wait for the peer's CUSTODY, taking PROGRESS (0.2) on
+/// the way. PROGRESS only refreshes the guard and is logged; it is never
+/// custody.
+async fn await_custody<R, W>(
+    link: &mut Link<R, W>,
+    custody: &mut [Option<CustodyStatus>],
+    sizes: &[u64],
+    progress: &mut [Option<u64>],
+    progress_received: &mut u64,
+) -> Step<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // The guard counts from here, as the prototype resets last_rx after END.
+    link.touch_rx();
+    loop {
+        let (t, body) = link.recv().await?;
+        match t {
+            wire::CUSTODY => return apply_custody(link, custody, &body).await,
+            wire::PROGRESS => {
+                let recs = match wire::decode_progress(&body) {
+                    Ok(r) => r,
+                    Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad PROGRESS").await),
+                };
+                if recs
+                    .iter()
+                    .any(|(i, have)| sizes.get(*i as usize).is_none_or(|s| have > s))
+                {
+                    return Err(link
+                        .fail(wire::ERR_MALFORMED, "PROGRESS out of range")
+                        .await);
+                }
+                for (i, have) in recs {
+                    progress[i as usize] = Some(have);
+                }
+                *progress_received += 1;
+            }
+            wire::ERROR => return Err(peer_error(&body)),
+            _ => return Err(link.fail(wire::ERR_MALFORMED, "expected CUSTODY").await),
+        }
+    }
+}
+
+fn io_stop(e: std::io::Error) -> Stop {
+    Stop(SessionEnd::Io {
+        detail: e.to_string(),
+    })
+}
+
 // --- responder -------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -317,9 +863,11 @@ pub struct ResponderConfig {
     pub accepted_bands: [bool; 4],
     /// Fixed deployment setting: Band 2 is sealed (ADR-009). Never negotiated.
     pub sealing: bool,
-    /// End the session after this long without a peer message. The Python
-    /// prototype's responder has no guard (its TNC adapter waits forever).
+    /// End the session after this long without a peer message or link
+    /// progress.
     pub idle_guard: Duration,
+    /// 0.2: send PROGRESS at most this often while receiving items.
+    pub progress_every: Duration,
     pub versions: Vec<Version>,
     /// Largest item this responder will take into its store. A larger item
     /// it does not already hold gets CUSTODY 2 (refused) and is not wanted.
@@ -340,6 +888,7 @@ impl ResponderConfig {
             accepted_bands,
             sealing,
             idle_guard: DEFAULT_GUARD,
+            progress_every: DEFAULT_PROGRESS_EVERY,
             versions: wire::SUPPORTED_VERSIONS.to_vec(),
             max_item_bytes: None,
         }
@@ -353,12 +902,30 @@ impl ResponderConfig {
     }
 }
 
-/// Run one responder session: read the caller's HELLO and OFFER, want what
-/// is not durably held, store ITEM bytes as they arrive, verify, and report
-/// custody. Partial items survive a broken session in `store`.
+/// One-way responder (0.1 behaviour at any version): want every offered
+/// item not durably held, and offer nothing back.
 pub async fn respond<R, W>(
     cfg: &ResponderConfig,
     store: &ItemStore,
+    signals: LinkSignals,
+    r: R,
+    w: W,
+) -> ResponderReport
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    respond_exchange(cfg, Inbox::all(store), &[], signals, r, w).await
+}
+
+/// Run one responder session. Receive the caller's items selected by
+/// `inbox.select` into `inbox.store`; at 0.2, also offer `outbound` (those
+/// in the session band) back to the caller in the same call. Partial items
+/// survive a broken session in the store.
+pub async fn respond_exchange<R, W>(
+    cfg: &ResponderConfig,
+    inbox: Inbox<'_>,
+    outbound: &[OutItem],
     signals: LinkSignals,
     r: R,
     w: W,
@@ -375,6 +942,13 @@ where
         offered: 0,
         wanted: 0,
         custody_given: Vec::new(),
+        declined: 0,
+        outbound_offered: Vec::new(),
+        outbound_custody: vec![None; outbound.len()],
+        back_custody: Vec::new(),
+        item_bytes_sent: 0,
+        progress_received: 0,
+        progress_sent: 0,
         timeline: Vec::new(),
         end: SessionEnd::Complete,
     };
@@ -382,10 +956,11 @@ where
     let phase = link.phase.clone();
     let guard = cfg.idle_guard;
     let outcome = tokio::select! {
-        r = respond_inner(cfg, store, &mut link, &mut rep) => r,
-        p = guard_wait(last_rx, None, guard, phase.clone()) => Err(Stop(SessionEnd::GuardTimeout { phase: p })),
+        r = respond_inner(cfg, inbox, outbound, &mut link, &mut rep) => r,
+        p = guard_wait(last_rx, signals.progress, guard, phase.clone()) => Err(Stop(SessionEnd::GuardTimeout { phase: p })),
         _ = lost_wait(signals.lost) => Err(Stop(SessionEnd::LinkClosed { phase: current(&phase) })),
     };
+    settle_back(&mut rep);
     rep.end = match outcome {
         Ok(()) => SessionEnd::Complete,
         Err(Stop(end)) => end,
@@ -398,7 +973,8 @@ where
 
 async fn respond_inner<R, W>(
     cfg: &ResponderConfig,
-    store: &ItemStore,
+    inbox: Inbox<'_>,
+    outbound: &[OutItem],
     link: &mut Link<R, W>,
     rep: &mut ResponderReport,
 ) -> Step<()>
@@ -422,6 +998,7 @@ where
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
     rep.version = Some((v.major, v.minor));
+    link.version = v;
     if !cfg.accepts(peer.band) {
         return Err(link.fail(wire::ERR_BAND_REFUSED, "band refused").await);
     }
@@ -445,67 +1022,16 @@ where
         return Err(link.fail(wire::ERR_BAND_REFUSED, "band refused").await);
     }
     rep.offered = offer.len();
-
-    // Decide per item: already held, refused, or wanted from an offset.
-    let mut initial: Vec<(u64, CustodyStatus, bool)> = Vec::new();
-    let mut wants: Vec<WantEntry> = Vec::new();
-    // index → next expected offset, for wanted items
-    let mut expect: HashMap<u64, u64> = HashMap::new();
-    // first index of each fingerprint; later duplicates follow its outcome
-    let mut first_of: HashMap<Fingerprint, u64> = HashMap::new();
-    let mut followers: HashMap<u64, Vec<u64>> = HashMap::new();
-    for (i, e) in offer.iter().enumerate() {
-        let i = i as u64;
-        if let Some(&first) = first_of.get(&e.fp) {
-            if e != &offer[first as usize] {
-                initial.push((i, CustodyStatus::Refused, false));
-                continue;
-            }
-            followers.entry(first).or_default().push(i);
-            continue;
-        }
-        first_of.insert(e.fp, i);
-        // ADR-014 rule 4 / ADR-009: in a sealing deployment an unsealed
-        // Band 2 item is never accepted.
-        if cfg.sealing && e.band == PERSONAL_BAND && !e.sealed() {
-            initial.push((i, CustodyStatus::Refused, false));
-            continue;
-        }
-        if !store.is_complete(&e.fp) && store.have(&e.fp) >= e.size {
-            // Every byte arrived but the session broke before verification,
-            // or a zero-length item. A mismatch discards and re-wants.
-            let st = store.finish_offered(e).map_err(io_stop)?;
-            if st == CustodyStatus::Refused || (st == CustodyStatus::Stored && e.size == 0) {
-                initial.push((i, st, false));
-                continue;
-            }
-        }
-        if store.is_complete(&e.fp) {
-            let status = store.confirm_offered(e).map_err(io_stop)?;
-            initial.push((i, status, status == CustodyStatus::Stored));
-        } else if cfg.max_item_bytes.is_some_and(|max| e.size > max) {
-            initial.push((i, CustodyStatus::Refused, false));
-        } else {
-            let have = store.have(&e.fp);
-            expect.insert(i, have);
-            wants.push(WantEntry {
-                index: i,
-                ranges: vec![Range {
-                    start: have,
-                    length: 0,
-                }],
-            });
-        }
-    }
-    // Duplicates of an item settled now share its record.
-    let settled: Vec<(u64, CustodyStatus, bool)> = initial.clone();
-    for (i, st, repeat) in settled {
-        for &d in followers.get(&i).into_iter().flatten() {
-            initial.push((d, st, repeat));
-        }
-    }
-    initial.sort_by_key(|x| x.0);
-    rep.wanted = wants.len();
+    let mut plan = plan_wants(
+        inbox.store,
+        &offer,
+        cfg.sealing,
+        cfg.max_item_bytes,
+        inbox.select,
+    )
+    .map_err(io_stop)?;
+    rep.wanted = plan.wants.len();
+    rep.declined = plan.declined;
 
     let mut out = Hello {
         versions: cfg.versions.clone(),
@@ -515,84 +1041,90 @@ where
         sealing: cfg.sealing,
     }
     .encode();
-    if !initial.is_empty() {
-        let recs: Vec<(u64, CustodyStatus)> = initial.iter().map(|(i, s, _)| (*i, *s)).collect();
+    if !plan.initial.is_empty() {
+        let recs: Vec<(u64, CustodyStatus)> =
+            plan.initial.iter().map(|(i, s, _)| (*i, *s)).collect();
         out.extend(wire::encode_custody(&recs));
-        for (i, st, repeat) in &initial {
-            let e = &offer[*i as usize];
-            rep.custody_given.push(CustodyEvent {
-                index: *i,
-                fp: hex(&e.fp),
-                size: e.size,
-                status: *st,
-                repeat: *repeat,
-            });
-        }
+        rep.custody_given.extend(events(&offer, &plan.initial));
     }
-    out.extend(wire::encode_want(&wants));
+    out.extend(wire::encode_want(&plan.wants));
+    // 0.2: our manifest for the caller, always sent (possibly empty). Only
+    // items in the session band travel; the rest wait for a call in theirs.
+    let mut back: Vec<&OutItem> = Vec::new();
+    if v >= wire::V0_2 {
+        for (i, it) in outbound.iter().enumerate() {
+            let ok =
+                it.band == peer.band && !(cfg.sealing && it.band == PERSONAL_BAND && !it.sealed);
+            if ok {
+                rep.outbound_offered.push(i);
+                back.push(it);
+            }
+        }
+        let entries: Vec<OfferEntry> = back.iter().map(|it| it.entry()).collect();
+        out.extend(wire::encode_offer(&entries));
+    }
     link.send(&out).await?;
     link.flush().await?;
 
-    // ITEM stream until END
-    link.set_phase("items");
-    let mut done: Vec<(u64, CustodyStatus)> = Vec::new();
-    loop {
-        let (t, body) = link.recv().await?;
-        match t {
-            wire::ITEM => {
-                let chunk = match wire::decode_item(&body) {
-                    Ok(c) => c,
-                    Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad ITEM").await),
-                };
-                let Some(next) = expect.get_mut(&chunk.index) else {
-                    return Err(link
-                        .fail(wire::ERR_MALFORMED, "ITEM index not wanted")
-                        .await);
-                };
-                let e = &offer[chunk.index as usize];
-                let end = chunk.offset.checked_add(chunk.data.len() as u64);
-                if chunk.offset != *next || end.is_none_or(|end| end > e.size) {
-                    return Err(link
-                        .fail(wire::ERR_MALFORMED, "ITEM offset out of bounds")
-                        .await);
-                }
-                let end = end.unwrap_or(0);
-                if chunk.data.is_empty() {
-                    // Same rule as the hardened prototype: an ITEM carries bytes.
-                    return Err(link.fail(wire::ERR_MALFORMED, "empty ITEM").await);
-                }
-                store
-                    .write(&e.fp, chunk.offset, chunk.data)
-                    .map_err(io_stop)?;
-                *next = end;
-                if end == e.size {
-                    let st = store.finish_offered(e).map_err(io_stop)?;
-                    expect.remove(&chunk.index);
-                    done.push((chunk.index, st));
-                    for &d in followers.get(&chunk.index).into_iter().flatten() {
-                        done.push((d, st));
-                    }
-                }
+    rep.back_custody = vec![None; back.len()];
+    let mut back_wants = Vec::new();
+    if v >= wire::V0_2 {
+        // The caller's answer to our OFFER comes before its items.
+        link.set_phase("want");
+        back_wants = loop {
+            let (t, body) = link.recv().await?;
+            match t {
+                wire::CUSTODY => apply_custody(link, &mut rep.back_custody, &body).await?,
+                wire::WANT => match wire::decode_want(&body) {
+                    Ok(w) => break w,
+                    Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad WANT").await),
+                },
+                wire::ERROR => return Err(peer_error(&body)),
+                _ => return Err(link.fail(wire::ERR_MALFORMED, "unexpected message").await),
             }
-            wire::END => break,
-            wire::ERROR => return Err(peer_error(&body)),
-            _ => return Err(link.fail(wire::ERR_MALFORMED, "unexpected message").await),
+        };
+        if let Err(why) = validate_wants(&back, &back_wants) {
+            return Err(link.fail(wire::ERR_MALFORMED, why).await);
         }
     }
 
+    // ITEM stream until END
+    link.set_phase("items");
+    let done = receive_items(
+        link,
+        Some(inbox.store),
+        &offer,
+        &mut plan,
+        cfg.progress_every,
+        &mut rep.progress_sent,
+    )
+    .await;
+    let done = done?;
+
     // CUSTODY (always sent, possibly empty, as in the prototype)
     link.set_phase("custody");
-    link.send(&wire::encode_custody(&done)).await?;
-    link.flush().await?;
-    for (i, st) in &done {
-        let e = &offer[*i as usize];
-        rep.custody_given.push(CustodyEvent {
-            index: *i,
-            fp: hex(&e.fp),
-            size: e.size,
-            status: *st,
-            repeat: false,
-        });
+    let custody = wire::encode_custody(&done);
+    let recs: Vec<(u64, CustodyStatus, bool)> = done.iter().map(|(i, s)| (*i, *s, false)).collect();
+    rep.custody_given.extend(events(&offer, &recs));
+
+    if v >= wire::V0_2 {
+        // Roles swap in the same call: our items follow our CUSTODY.
+        link.set_phase("return-items");
+        send_wanted(link, custody, &back, &back_wants, &mut rep.item_bytes_sent).await?;
+        link.set_phase("return-custody");
+        let sizes: Vec<u64> = back.iter().map(|it| it.data.len() as u64).collect();
+        let mut progress = vec![None; back.len()];
+        await_custody(
+            link,
+            &mut rep.back_custody,
+            &sizes,
+            &mut progress,
+            &mut rep.progress_received,
+        )
+        .await?;
+    } else {
+        link.send(&custody).await?;
+        link.flush().await?;
     }
 
     // BYE or link close: either ends the session.
@@ -603,10 +1135,15 @@ where
     }
 }
 
-fn io_stop(e: std::io::Error) -> Stop {
-    Stop(SessionEnd::Io {
-        detail: e.to_string(),
-    })
+/// Map custody for our offered-back items onto the outbound list. Run
+/// after the session future ends, however it ended (also when the guard or
+/// a link loss cancelled it), so no received record is lost.
+fn settle_back(rep: &mut ResponderReport) {
+    for (k, st) in rep.back_custody.iter().enumerate() {
+        if let Some(&i) = rep.outbound_offered.get(k) {
+            rep.outbound_custody[i] = *st;
+        }
+    }
 }
 
 // --- caller ------------------------------------------------------------------------
@@ -620,6 +1157,8 @@ pub struct CallerConfig {
     /// End the session after this long with neither a peer message nor
     /// link progress.
     pub guard: Duration,
+    /// 0.2: send PROGRESS at most this often while receiving items.
+    pub progress_every: Duration,
     pub versions: Vec<Version>,
 }
 
@@ -630,6 +1169,7 @@ impl CallerConfig {
             band,
             sealing,
             guard: DEFAULT_GUARD,
+            progress_every: DEFAULT_PROGRESS_EVERY,
             versions: wire::SUPPORTED_VERSIONS.to_vec(),
         }
     }
@@ -696,11 +1236,30 @@ pub fn check_items(cfg: &CallerConfig, items: &[OutItem]) -> Result<(), OfferRef
     Ok(())
 }
 
-/// Run one caller session: offer `items`, send what the peer wants, and
-/// record custody per item.
+/// One-way caller: offer `items`, send what the peer wants, and record
+/// custody per item. At 0.2 the responder's manifest is still pulled and
+/// logged, but nothing is wanted from it.
 pub async fn call<R, W>(
     cfg: &CallerConfig,
     items: &[OutItem],
+    signals: LinkSignals,
+    r: R,
+    w: W,
+) -> Result<CallerReport, OfferRefused>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    call_exchange(cfg, items, None, signals, r, w).await
+}
+
+/// Run one caller session. Offer `items`, send what the peer wants and
+/// record custody; at 0.2, also pull the responder's manifest and receive
+/// the items `inbox.select` picks into `inbox.store` (no inbox: want none).
+pub async fn call_exchange<R, W>(
+    cfg: &CallerConfig,
+    items: &[OutItem],
+    inbox: Option<Inbox<'_>>,
     signals: LinkSignals,
     r: R,
     w: W,
@@ -716,6 +1275,13 @@ where
         version: None,
         custody: vec![None; items.len()],
         item_bytes_sent: 0,
+        peer_progress: vec![None; items.len()],
+        peer_offered: 0,
+        wanted_from_peer: 0,
+        declined: 0,
+        custody_given: Vec::new(),
+        progress_received: 0,
+        progress_sent: 0,
         timeline: Vec::new(),
         end: SessionEnd::Complete,
     };
@@ -726,7 +1292,7 @@ where
     let last_rx = link.last_rx.clone();
     let phase = link.phase.clone();
     let outcome = tokio::select! {
-        r = call_inner(cfg, items, &mut link, &mut rep) => r,
+        r = call_inner(cfg, items, inbox, &mut link, &mut rep) => r,
         p = guard_wait(last_rx, signals.progress, cfg.guard, phase.clone()) => Err(Stop(SessionEnd::GuardTimeout { phase: p })),
         _ = lost_wait(signals.lost) => Err(Stop(SessionEnd::LinkClosed { phase: current(&phase) })),
     };
@@ -743,6 +1309,7 @@ where
 async fn call_inner<R, W>(
     cfg: &CallerConfig,
     items: &[OutItem],
+    inbox: Option<Inbox<'_>>,
     link: &mut Link<R, W>,
     rep: &mut CallerReport,
 ) -> Step<()>
@@ -779,12 +1346,13 @@ where
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
     rep.version = Some((v.major, v.minor));
+    link.version = v;
 
     link.set_phase("want");
     let wants = loop {
         let (t, body) = link.recv().await?;
         match t {
-            wire::CUSTODY => record_custody(link, rep, &body).await?,
+            wire::CUSTODY => apply_custody(link, &mut rep.custody, &body).await?,
             wire::WANT => match wire::decode_want(&body) {
                 Ok(w) => break w,
                 Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad WANT").await),
@@ -793,116 +1361,86 @@ where
             _ => return Err(link.fail(wire::ERR_MALFORMED, "unexpected message").await),
         }
     };
+    let refs: Vec<&OutItem> = items.iter().collect();
     // Validate all requests before sending any item byte.
-    let mut requested = HashSet::new();
-    for w in &wants {
-        let Some(it) = items
-            .get(w.index as usize)
-            .filter(|_| w.index < items.len() as u64)
-        else {
-            return Err(link
-                .fail(wire::ERR_MALFORMED, "WANT index out of range")
-                .await);
+    if let Err(why) = validate_wants(&refs, &wants) {
+        return Err(link.fail(wire::ERR_MALFORMED, why).await);
+    }
+
+    // 0.2: the responder's manifest is always pulled; answer it in the
+    // same turn as our items.
+    let mut prefix = Vec::new();
+    let mut back: Option<(Vec<OfferEntry>, Plan)> = None;
+    if v >= wire::V0_2 {
+        let (t, body) = link.recv().await?;
+        let offer = match t {
+            wire::OFFER => match wire::decode_offer(&body) {
+                Ok(o) => o,
+                Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad OFFER").await),
+            },
+            wire::ERROR => return Err(peer_error(&body)),
+            _ => return Err(link.fail(wire::ERR_MALFORMED, "expected OFFER").await),
         };
-        if !requested.insert(w.index) {
-            return Err(link.fail(wire::ERR_MALFORMED, "duplicate WANT index").await);
+        if offer.iter().any(|e| e.band != cfg.band) {
+            return Err(link.fail(wire::ERR_BAND_REFUSED, "band refused").await);
         }
-        let size = it.data.len() as u64;
-        let mut spans = Vec::with_capacity(w.ranges.len());
-        for r in &w.ranges {
-            let ok = r.start <= size
-                && (r.length == 0 || r.start.checked_add(r.length).is_some_and(|e| e <= size));
-            if !ok {
-                return Err(link
-                    .fail(wire::ERR_MALFORMED, "WANT range out of bounds")
-                    .await);
+        rep.peer_offered = offer.len();
+        let plan = match inbox {
+            Some(ib) => {
+                plan_wants(ib.store, &offer, cfg.sealing, None, ib.select).map_err(io_stop)?
             }
-            let end = if r.length == 0 {
-                size
-            } else {
-                r.start + r.length
-            };
-            if r.start < end {
-                spans.push((r.start, end));
-            }
+            None => Plan {
+                declined: offer.len(),
+                ..Plan::default()
+            },
+        };
+        rep.wanted_from_peer = plan.wants.len();
+        rep.declined = plan.declined;
+        if !plan.initial.is_empty() {
+            let recs: Vec<(u64, CustodyStatus)> =
+                plan.initial.iter().map(|(i, s, _)| (*i, *s)).collect();
+            prefix.extend(wire::encode_custody(&recs));
+            rep.custody_given.extend(events(&offer, &plan.initial));
         }
-        spans.sort_unstable();
-        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-            return Err(link
-                .fail(wire::ERR_MALFORMED, "overlapping WANT ranges")
-                .await);
-        }
+        prefix.extend(wire::encode_want(&plan.wants));
+        back = Some((offer, plan));
     }
 
     link.set_phase("items");
-    // Keep writes coalesced for Mercury while bounding the staging buffer.
-    // Send each batch through the normal link path so the session guard
-    // can interrupt a stalled transfer.
-    const BATCH_BYTES: usize = 64 * 1024;
-    let mut burst = Vec::with_capacity(BATCH_BYTES);
-    for w in &wants {
-        let data = &items[w.index as usize].data;
-        for r in &w.ranges {
-            let start = r.start as usize;
-            let end = if r.length == 0 {
-                data.len()
-            } else {
-                (r.start + r.length) as usize
-            };
-            let mut o = start;
-            while o < end {
-                let e = end.min(o + wire::ITEM_CHUNK);
-                let frame = wire::encode_item(w.index, o as u64, &data[o..e]);
-                if burst.len() + frame.len() > BATCH_BYTES {
-                    link.send(&burst).await?;
-                    burst.clear();
-                }
-                burst.extend(frame);
-                rep.item_bytes_sent += (e - o) as u64;
-                o = e;
-            }
-        }
-    }
-    burst.extend(wire::encode_empty(wire::END));
-    link.send(&burst).await?;
-    link.flush().await?;
+    send_wanted(link, prefix, &refs, &wants, &mut rep.item_bytes_sent).await?;
 
     link.set_phase("custody");
-    // The guard counts from here, as the prototype resets last_rx after END.
-    *link.last_rx.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-    let (t, body) = link.recv().await?;
-    match t {
-        wire::CUSTODY => record_custody(link, rep, &body).await?,
-        wire::ERROR => return Err(peer_error(&body)),
-        _ => return Err(link.fail(wire::ERR_MALFORMED, "expected CUSTODY").await),
-    }
-    link.send(&wire::encode_empty(wire::BYE)).await?;
-    link.flush().await?;
-    Ok(())
-}
+    let sizes: Vec<u64> = items.iter().map(|it| it.data.len() as u64).collect();
+    await_custody(
+        link,
+        &mut rep.custody,
+        &sizes,
+        &mut rep.peer_progress,
+        &mut rep.progress_received,
+    )
+    .await?;
 
-async fn record_custody<R, W>(
-    link: &mut Link<R, W>,
-    rep: &mut CallerReport,
-    body: &[u8],
-) -> Step<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let recs = match wire::decode_custody(body) {
-        Ok(r) => r,
-        Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad CUSTODY").await),
-    };
-    // Validate the whole record before applying any of it.
-    if recs.iter().any(|(i, _)| *i >= rep.custody.len() as u64) {
-        return Err(link
-            .fail(wire::ERR_MALFORMED, "CUSTODY index out of range")
-            .await);
+    let mut bye = Vec::new();
+    if let Some((offer, mut plan)) = back {
+        // Roles swap: the responder's items follow its CUSTODY.
+        link.set_phase("return-items");
+        let done = receive_items(
+            link,
+            inbox.map(|ib| ib.store),
+            &offer,
+            &mut plan,
+            cfg.progress_every,
+            &mut rep.progress_sent,
+        )
+        .await?;
+        bye.extend(wire::encode_custody(&done));
+        let recs: Vec<(u64, CustodyStatus, bool)> =
+            done.iter().map(|(i, s)| (*i, *s, false)).collect();
+        rep.custody_given.extend(events(&offer, &recs));
     }
-    for (i, st) in recs {
-        rep.custody[i as usize] = Some(st);
-    }
+    bye.extend(wire::encode_empty(wire::BYE));
+    link.send(&bye).await?;
+    link.flush().await?;
     Ok(())
 }
 

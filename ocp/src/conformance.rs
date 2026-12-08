@@ -11,8 +11,10 @@ use super::store::{temp_dir, ItemStore};
 use super::wire::{self, CustodyStatus, Hello, Range, Version, WantEntry};
 
 fn hello(station: &str, band: u8, sealing: bool) -> Vec<u8> {
+    // The mirrored prototype tests are OCP 0.1 exchanges: the scripted peer
+    // speaks 0.1 only, so the session under test settles on 0.1.
     Hello {
-        versions: wire::SUPPORTED_VERSIONS.to_vec(),
+        versions: vec![wire::V0_1],
         caps: vec![],
         station: station.into(),
         band,
