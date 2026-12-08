@@ -28,12 +28,22 @@ id oceanmail-radio | grep -q dialout || fail "oceanmail-radio not in dialout"
 id oceanmail-radio | grep -q audio || fail "oceanmail-radio not in audio"
 
 section "Static unit checks"
-for u in oceanmail-station oceanmail-rigctld oceanmail-mercury oceanmail-uucpd; do
+for u in oceanmail-station oceanmail-rigctld oceanmail-mercury oceanmail-uucpd oceanmail-uucp-poll; do
     systemd-analyze verify "/usr/lib/systemd/system/$u.service" 2>&1 | tee -a "$EV/systemd-verify.log" || true
+    # Exposure score, for the record (lower is better; not a gate).
+    systemd-analyze security --no-pager "$u.service" 2>/dev/null | tail -n 1 | sed "s/^/$u: /" \
+        | tee -a "$EV/systemd-security.txt" || true
 done
 if grep -Ei 'error|failed|unknown' "$EV/systemd-verify.log" | grep -v 'Failed to connect\|System has not been booted\|dev-oceanmail' ; then
     fail "systemd-analyze reported unit problems"
 fi
+# Read from the .debs: some images exclude /usr/share/man at install time.
+# List to a file first: grep -q closing the pipe early kills dpkg-deb's tar.
+for deb in "$DEBS"/*.deb; do dpkg-deb -c "$deb"; done >"$EV/deb-contents.txt"
+for page in oceanmail-station-setup oceanmail-peer oceanmail-station-doctor oceanmail-radio-setup; do
+    grep -q "usr/share/man/man8/$page.8.gz" "$EV/deb-contents.txt" \
+        || fail "manual page $page(8) not packaged"
+done
 /usr/sbin/uucico --help 2>&1 | grep -q -- '--pre-agreed' || fail "uucico is not the Rhizomatica fork"
 test -x /usr/bin/uuport || fail "uuport missing"
 command -v killall >/dev/null || fail "killall (psmisc) missing; uucpd session retirement calls it"
@@ -71,6 +81,28 @@ curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/observer | tee "$EV/obser
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("last_success_at_unix"), d' "$EV/observer.json" \
     || fail "queue observer could not read postqueue as oceanmail with NoNewPrivileges"
 
+section "Radio setup tool (Hamlib dummy rig, read only)"
+oceanmail-radio-setup --list-rigs dummy | tee "$EV/radio-list.txt" | grep -q 'Dummy' || fail "--list-rigs found no dummy rig"
+if oceanmail-radio-setup --rig-model 999999 --cat-device /dev/null 2>"$EV/radio-bad-model.txt"; then
+    fail "radio setup accepted an unknown Hamlib model"
+fi
+if oceanmail-radio-setup --rig-model 2 --cat-device /dev/null 2>"$EV/radio-net-model.txt"; then
+    fail "radio setup accepted Hamlib NET rigctl as the radio"
+fi
+if oceanmail-radio-setup --rig-model 1 --cat-device /tmp 2>"$EV/radio-bad-device.txt"; then
+    fail "radio setup accepted a directory as the CAT device"
+fi
+oceanmail-radio-setup --rig-model 1 --cat-device /dev/null --cat-speed 4800 --profile R1 \
+    --sound-system alsa --audio-in plughw:1,0 --audio-out plughw:1,0
+oceanmail-radio-setup --show | tee "$EV/radio-show.txt"
+grep -qx 'RIGCTLD_MODEL=1' "$EV/radio-show.txt" || fail "model not saved"
+grep -qx 'radio_profile=r1' "$EV/radio-show.txt" || fail "profile not saved"
+grep -qx 'MERCURY_INPUT=plughw:1,0' "$EV/radio-show.txt" || fail "audio input not saved"
+grep -c '^RIGCTLD_MODEL=' /etc/default/oceanmail-rigctld | grep -qx 1 || fail "model written twice"
+oceanmail-radio-setup --test | tee "$EV/radio-test.txt"
+grep -q '^Radio answers: [0-9]* Hz' "$EV/radio-test.txt" || fail "--test did not read the dummy rig"
+printf 'PASS: radio setup saves and validates settings and reads the rig without changing it\n'
+
 section "Radio chain: rigctld (dummy) -> Mercury (null audio) -> uucpd"
 setpriv --reuid oceanmail-radio --regid oceanmail-radio --init-groups --no-new-privs \
     /usr/bin/rigctld -m 1 -T 127.0.0.1 -t 4532 >"$EV/rigctld.log" 2>&1 &
@@ -82,12 +114,17 @@ setpriv --reuid oceanmail-radio --regid oceanmail-radio --init-groups --no-new-p
 for _ in $(seq 1 100); do ss -ltn | grep -q ':8300 ' && break; sleep 0.3; done
 ss -ltnp | tee "$EV/listeners.txt"
 grep -q ':8300 ' "$EV/listeners.txt" || fail "Mercury TNC not listening on 8300"
-/usr/bin/uucpd -a 127.0.0.1 -p 8300 -r vara -o none -f 2300 -c TESTA >"$EV/uucpd.log" 2>&1 &
+# As its unit runs it: User=uucp, Group=uucp.
+setpriv --reuid uucp --regid uucp --init-groups \
+    /usr/bin/uucpd -a 127.0.0.1 -p 8300 -r vara -o none -f 2300 -c TESTA >"$EV/uucpd.log" 2>&1 &
 UUCPD_PID=$!
 sleep 8
 kill -0 "$UUCPD_PID" 2>/dev/null || fail "uucpd exited"
-ss -tnp | grep ':8300' | tee "$EV/tnc-connections.txt"
-grep -q 'uucpd' "$EV/tnc-connections.txt" || fail "uucpd did not connect to the Mercury TNC"
+# uucpd runs as uucp now, and an unprivileged container's root cannot read
+# another user's /proc fds, so `ss -p` shows no process name. Match the
+# connection to the TNC by its socket owner (uid) instead.
+ss -tne state established '( dport = :8300 )' | tee "$EV/tnc-connections.txt"
+grep -q "uid:$(id -u uucp) " "$EV/tnc-connections.txt" || fail "uucpd (uucp) did not connect to the Mercury TNC"
 # PTT through Hamlib NET: ask rigctld for PTT state (dummy rig) and record.
 printf 't\n' | timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4532; cat >&3; timeout 2 cat <&3' | tee "$EV/rigctld-ptt.txt" || true
 

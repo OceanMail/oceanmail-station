@@ -16,3 +16,6 @@
 # uid may connect. Pair it with
 #   smtpd_end_of_data_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }
 #OCEANMAIL_SUBMISSION_POLICY_SOCKET=/var/spool/postfix/oceanmail/policy
+# Read-only radio observation (frequency, mode, PTT) through rigctld for the
+# status API. Loopback only. oceanmail-radio-setup --enable sets it.
+#OCEANMAIL_RIGCTLD_ADDR=127.0.0.1:4532
