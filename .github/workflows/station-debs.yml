@@ -31,7 +31,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -61,11 +61,62 @@ jobs:
             bash packaging/ci-install-smoke.sh /src/out /src/evidence/smoke
           sudo chmod -R a+rX evidence
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: station-debs-${{ matrix.arch }}-${{ github.run_id }}
           path: |
             out/*.deb
             evidence/
+          retention-days: 14
+
+  packaged-mail:
+    # Two Stations installed from the packages above, under systemd, exchange
+    # mail both ways over Postfix -> UUCP -> HERMES uucpd -> Mercury (lab audio
+    # loop) -> rmail -> Postfix. INTEGRATION evidence only; no radio.
+    name: two-Station mail from packages (${{ matrix.arch }})
+    needs: debs
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      OCEANMAIL_MERCURY_DOCKER_IMAGE: oceanmail-phase4i-mercury:ci
+      OCEANMAIL_MERCURY_TAG: v1.9.27
+      OCEANMAIL_MERCURY_SHA: 2433fa0d2141af4671b5b0d0391566667720c1c5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: station-debs-${{ matrix.arch }}-${{ github.run_id }}
+          path: built
+
+      - name: Build pinned Mercury lab-modem container
+        run: |
+          docker build \
+            --build-arg "MERCURY_TAG=$OCEANMAIL_MERCURY_TAG" \
+            --build-arg "MERCURY_SHA=$OCEANMAIL_MERCURY_SHA" \
+            -f lab/phase4i-mercury/Dockerfile \
+            -t "$OCEANMAIL_MERCURY_DOCKER_IMAGE" .
+
+      - name: Two Stations exchange mail
+        run: |
+          mkdir -p debs
+          cp built/out/*.deb debs/
+          bash packaging/ci-packaged-mail-e2e.sh debs evidence-e2e
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: station-packaged-mail-${{ matrix.arch }}-${{ github.run_id }}
+          path: evidence-e2e/
           retention-days: 14

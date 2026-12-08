@@ -179,12 +179,17 @@ impl TierEstimator {
     /// Delivered bits per second over the window; `None` until some sample
     /// has elapsed time.
     pub fn delivered_bps(&self) -> Option<u64> {
-        let (bytes, nanos) = self.samples.iter().fold((0u128, 0u128), |(b, n), s| {
-            (
-                b.saturating_add(u128::from(s.delivered_bytes)),
-                n.saturating_add(s.elapsed.as_nanos()),
-            )
-        });
+        // A zero-duration sample is no evidence (as for a single sample), so
+        // its bytes must not count either.
+        let (bytes, nanos) = self.samples.iter().filter(|s| !s.elapsed.is_zero()).fold(
+            (0u128, 0u128),
+            |(b, n), s| {
+                (
+                    b.saturating_add(u128::from(s.delivered_bytes)),
+                    n.saturating_add(s.elapsed.as_nanos()),
+                )
+            },
+        );
         rate_bps(bytes, nanos)
     }
 
@@ -324,6 +329,15 @@ mod tests {
             Some(CapacityTier::Survival)
         );
         assert_eq!(sample(u64::MAX, 1).delivered_bps(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn estimator_ignores_bytes_of_zero_duration_samples() {
+        let mut e = TierEstimator::new(TierThresholds::adr007_initial(), 3).unwrap();
+        e.record(sample(1, 1_000));
+        e.record(sample(1_000, 0));
+        assert_eq!(e.delivered_bps(), Some(8));
+        assert_eq!(e.tier(), Some(CapacityTier::Survival));
     }
 
     #[test]
