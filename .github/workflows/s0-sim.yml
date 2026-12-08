@@ -496,7 +496,7 @@ jobs:
           # every requested seed must have produced a valid result
           for SEED in $SEEDS; do
             f="$RUNNER_TEMP/s0res/contention-b$BOATS-$HEAR-bo$BACKOFF-s$SEED.json"
-            python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['completed_sessions_in_window'] is not None and r['wasted_airtime_s'] is not None, r" "$f"
+            python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['shore_listener_alive_at_end'] and r['completed_sessions_in_window'] is not None and r['wasted_airtime_s'] is not None, r" "$f"
           done
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()

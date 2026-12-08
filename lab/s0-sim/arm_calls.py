@@ -238,8 +238,12 @@ def run_contention(a):
              os.path.join(dirs[SHORE], "store"), "--station", SHORE],
             stdout=subprocess.DEVNULL, stderr=open(lp, "w"), start_new_session=True)
         t_wait = time.time() + 120
-        while time.time() < t_wait and "listening" not in open(lp).read():
+        while time.time() < t_wait and listener.poll() is None and "listening" not in open(lp).read():
             time.sleep(0.5)
+        # No responder is a harness failure, not a contention result: stop
+        # here (no result file) and keep the run directory's logs.
+        if listener.poll() is not None or "listening" not in open(lp).read():
+            raise RuntimeError("shore listener not ready (see %s)" % lp)
         snap0 = lab.snapshot()
         t_start = time.time()
         t_end = t_start + a.window_s
@@ -254,6 +258,7 @@ def run_contention(a):
         lab.wait_quiet(4, 120)
         snap1 = lab.snapshot()
         total = s0lib.delta(snap0, snap1, run_dir)
+        result["shore_listener_alive_at_end"] = listener.poll() is None
 
         store = os.path.join(dirs[SHORE], "store")
         held = {f for f in os.listdir(store) if not f.endswith((".part", ".meta"))
