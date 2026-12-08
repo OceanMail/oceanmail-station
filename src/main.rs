@@ -229,7 +229,10 @@ async fn main() -> Result<(), AnyError> {
             "/api/v1/queues/outbound/observer",
             get(queue_observer_status),
         )
-        .layer(Extension(observer_status));
+        .layer(Extension(observer_status))
+        // Host/Origin guard for the loopback listener (station #11). Not
+        // authentication; authenticated routes still check credentials.
+        .layer(axum::middleware::from_fn(oceanmail_station::loopback_guard));
 
     let listener = TcpListener::bind(bind).await?;
     eprintln!("oceanmail-station {}", policy.summary());
