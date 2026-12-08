@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       job:
-        description: 'matrix, c4-poor-attach (OCP 0.1, poor profile, 103 KB attachment, seeds 1-3), c4-rust (Rust OCP vs the Python prototype: drops and multi-hop, seeds 1-3), c4-drops (OCP 0.1 forced drops with full logs), or c4-v02 (Rust OCP 0.2: poor attach, drops, two-way)'
+        description: 'matrix, c4-poor-attach (OCP 0.1, poor profile, 103 KB attachment, seeds 1-3), c4-rust (Rust OCP vs the Python prototype: drops and multi-hop, seeds 1-3), c4-drops (OCP 0.1 forced drops with full logs), c4-v02 (Rust OCP 0.2: poor attach, drops, two-way), call-cost (Mercury connect-call duration and miss rate vs SNR), or contention (N boats calling one shore Station in one window)'
         default: matrix
       arms:
         description: "comma list: c4,c4rs,m0 (c4rs needs the Rust build; use c4-rust)"
@@ -44,6 +44,12 @@ on:
       c4_impls:
         description: 'c4-rust only: JSON list of implementations (rust, python, rust-caller, rust-responder); empty = ["rust", "python"]'
         default: ""
+      calls_size:
+        description: "call-cost and contention only: smoke (one short run) or full (the whole sweep)"
+        default: "smoke"
+      calls_seeds:
+        description: "call-cost and contention only: seeds, space separated"
+        default: "1"
 
 permissions:
   contents: read
@@ -383,5 +389,120 @@ jobs:
         if: always()
         with:
           name: s0-c4-v02-${{ matrix.name }}
+          path: ${{ runner.temp }}/s0res
+          retention-days: 90
+
+  # S0 backlog (measurement plan 5.5): calling and contention. Dispatch only,
+  # never on pull requests. SIMULATOR results only.
+  call-cost:
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'call-cost'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        # "profile snr calls": snr "-" keeps the profile's own SNR; the sweep
+        # below poor keeps the poor multipath/Doppler preset.
+        point: ${{ fromJSON(inputs.calls_size == 'full' && '["good - 30", "moderate - 30", "poor - 30", "poor 0 30", "poor -3 30", "poor -6 30", "poor -9 30"]' || '["good - 3", "poor 0 3"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build pinned toolchain
+        run: |
+          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
+          cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
+      - name: Connect-call runs (simulator, real-time paced)
+        env:
+          POINT: ${{ matrix.point }}
+          SEEDS: ${{ inputs.calls_seeds || '1' }}
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          read -r PROFILE SNR CALLS <<< "$POINT"
+          mkdir -p "$RUNNER_TEMP/s0res"
+          extra=()
+          [ "$SNR" != "-" ] && extra+=(--snr-db "$SNR")
+          for SEED in $SEEDS; do
+            tag="callcost-$PROFILE-snr$SNR-s$SEED"
+            timeout 19800 sudo -E python3 lab/s0-sim/arm_calls.py call-cost --profile "$PROFILE" \
+              --calls "$CALLS" --seed "$SEED" "${extra[@]}" \
+              --out "$RUNNER_TEMP/s0res/$tag.json" > "$RUNNER_TEMP/s0res/$tag.log" 2>&1 || true
+            tail -n 1 "$RUNNER_TEMP/s0res/$tag.log"
+            for f in /tmp/s0runs/callcost-*/tnc-*-ctl.log; do
+              [ -f "$f" ] && sudo grep -v IAMALIVE "$f" > "$RUNNER_TEMP/s0res/ctl-$tag-$(basename "$f")" || true
+            done
+            sudo rm -rf /tmp/s0runs/callcost-*
+          done
+          sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+          for f in "$RUNNER_TEMP"/s0res/callcost-*.json; do
+            python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['calls_made']==r['calls_planned'] and r['miss_rate'] is not None, r" "$f"
+          done
+      - name: Results into the job log (base64 tar.gz between markers)
+        if: always()
+        run: |
+          echo "S0RES-BEGIN"
+          sudo tar czf - -C "$RUNNER_TEMP/s0res" . | base64 -w 76
+          echo "S0RES-END"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: s0-call-cost-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/s0res
+          retention-days: 90
+
+  contention:
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'contention'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        # "boats hidden|audible backoff_s"
+        point: ${{ fromJSON(inputs.calls_size == 'full' && '["2 hidden 0", "2 hidden 30", "2 audible 0", "2 audible 30", "4 hidden 0", "4 hidden 30", "4 audible 0", "4 audible 30", "8 hidden 0", "8 hidden 30", "8 audible 0", "8 audible 30"]' || '["2 hidden 0"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build pinned toolchain
+        run: |
+          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
+          cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
+      - name: Build Rust oceanmail-ocp
+        run: cargo build --release --locked --bin oceanmail-ocp
+      - name: Contention runs (simulator, real-time paced)
+        env:
+          POINT: ${{ matrix.point }}
+          SEEDS: ${{ inputs.calls_seeds || '1' }}
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          read -r BOATS HEAR BACKOFF <<< "$POINT"
+          mkdir -p "$RUNNER_TEMP/s0res"
+          extra=()
+          [ "$HEAR" = hidden ] && extra+=(--hidden)
+          for SEED in $SEEDS; do
+            tag="contention-b$BOATS-$HEAR-bo$BACKOFF-s$SEED"
+            timeout 3000 sudo -E python3 lab/s0-sim/arm_calls.py contention --profile good --boats "$BOATS" \
+              --backoff-s "$BACKOFF" --seed "$SEED" "${extra[@]}" --ocp-bin "$PWD/target/release/oceanmail-ocp" \
+              --out "$RUNNER_TEMP/s0res/$tag.json" > "$RUNNER_TEMP/s0res/$tag.log" 2>&1 || true
+            tail -n 1 "$RUNNER_TEMP/s0res/$tag.log"
+            sudo sh -c "cd /tmp/s0runs && find . -name '*.log' -o -name 'sim.out' | tar czf '$RUNNER_TEMP/s0res/runlogs-$tag.tgz' -T -" || true
+            sudo rm -rf /tmp/s0runs/contention-*
+          done
+          sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+          for f in "$RUNNER_TEMP"/s0res/contention-*.json; do
+            python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['completed_sessions_in_window'] is not None and r['wasted_airtime_s'] is not None, r" "$f"
+          done
+      - name: Results into the job log (base64 tar.gz between markers)
+        if: always()
+        run: |
+          echo "S0RES-BEGIN"
+          sudo tar czf - -C "$RUNNER_TEMP/s0res" --exclude='runlogs-*' . | base64 -w 76
+          echo "S0RES-END"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: s0-contention-${{ strategy.job-index }}
           path: ${{ runner.temp }}/s0res
           retention-days: 90
