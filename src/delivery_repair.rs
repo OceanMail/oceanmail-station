@@ -258,6 +258,20 @@ impl Repair {
         if starts_clean && snapshot.unanswered != 0 {
             return Err(RestoreError::UnansweredInState);
         }
+        // A re-injection saved as due must still fit the current bound; if
+        // the operator lowered it, ask the user instead.
+        if let S::ReinjectionDue { epoch } = repair.state {
+            if repair.reinjections >= repair.policy.max_reinjections {
+                repair.state = S::NeedsAttention { epoch };
+            }
+        }
+        // Likewise a backed-off repair whose unanswered probes already meet
+        // a lowered probe bound gets no further automatic probe.
+        if let S::BackingOff { epoch, .. } = repair.state {
+            if repair.unanswered >= repair.policy.max_unanswered_probes {
+                repair.state = S::NeedsAttention { epoch };
+            }
+        }
         Ok(repair)
     }
 
@@ -692,5 +706,38 @@ mod tests {
         .unwrap();
         r.apply(RepairEvent::NegativeEvidence).unwrap();
         assert_eq!(r.state(), RepairState::NeedsAttention { epoch: 3 });
+    }
+
+    /// A re-injection saved as due is re-checked against a lowered bound:
+    /// with zero re-injections allowed it becomes a question for the user.
+    #[test]
+    fn restore_rechecks_pending_reinjection() {
+        let snap = RepairSnapshot {
+            state: RepairState::ReinjectionDue { epoch: 1 },
+            unanswered: 0,
+        };
+        let r = Repair::restore(policy(0), snap).unwrap();
+        assert_eq!(r.state(), RepairState::NeedsAttention { epoch: 1 });
+        assert_eq!(r.next_action(0), RepairAction::AskUser);
+        let r = Repair::restore(policy(1), snap).unwrap();
+        assert_eq!(r.state(), RepairState::ReinjectionDue { epoch: 1 });
+    }
+
+    /// A backed-off repair is re-checked against a lowered probe bound.
+    #[test]
+    fn restore_rechecks_probe_bound() {
+        let snap = |unanswered| RepairSnapshot {
+            state: RepairState::BackingOff {
+                epoch: 1,
+                next_probe_at: 100,
+            },
+            unanswered,
+        };
+        // policy() allows 3 unanswered probes.
+        let r = Repair::restore(policy(1), snap(3)).unwrap();
+        assert_eq!(r.state(), RepairState::NeedsAttention { epoch: 1 });
+        assert_eq!(r.next_action(100), RepairAction::AskUser);
+        let r = Repair::restore(policy(1), snap(2)).unwrap();
+        assert!(matches!(r.state(), RepairState::BackingOff { .. }));
     }
 }

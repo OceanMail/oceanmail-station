@@ -1,0 +1,51 @@
+# Station policy defaults (provisional)
+
+The scheduler, delivery-repair and radio-borrow modules take every tuning
+value as an explicit input; ADR-005, ADR-007, ADR-008 and ADR-012 leave the
+numbers to measurement. `src/station_policy.rs` gives each value one
+provisional default so the daemon can load and use the policies, and reads an
+override for each from the environment (on a packaged Station:
+`/etc/default/oceanmail-station`, where every setting is listed commented out).
+
+These are **placeholders, not measured results and not decisions.** They lean
+conservative: patient repair, few automatic resends, short radio windows. The
+owner decision on real values is tracked in a `needs-primary` issue; changing a
+default is a one-line edit in `src/station_policy.rs`.
+
+The daemon validates every value through its module's own constructor at
+start. A value the module rejects (for example a backoff cap below its base,
+or a guard time wider than half the window) stops the daemon with the
+variable's name. The startup log line `policy: ...` lists any overrides.
+
+Evidence: STATIC/UNIT only (`cargo test station_policy`). No dispatcher uses
+these values yet, nothing here transmits, and nothing here is RF permission.
+
+## Values
+
+| Variable | Default | Meaning | Why this value |
+|---|---|---|---|
+| `OCEANMAIL_REPAIR_PATIENCE_SECS` | 86400 (24 h) | Wait after a handoff before an attempt counts as stale (ADR-005) | ADR-005: a vessel or return path "may legitimately be unavailable for hours or longer". A day covers a missed check-in cycle and a night of poor propagation. |
+| `OCEANMAIL_REPAIR_PROBE_BACKOFF_BASE_SECS` | 21600 (6 h) | First wait after an unanswered status probe; doubles each time | Probes are small but still airtime; four a day at most while uncertain. |
+| `OCEANMAIL_REPAIR_PROBE_BACKOFF_CAP_SECS` | 172800 (48 h) | Longest wait between unanswered probes | Keeps a long-silent peer from being probed more than once every two days. |
+| `OCEANMAIL_REPAIR_MAX_UNANSWERED_PROBES` | 5 | Unanswered probes in a row before "Delivery unconfirmed" | With the backoff above, about 4 to 5 days of silence before asking the user. |
+| `OCEANMAIL_REPAIR_MAX_REINJECTIONS` | 2 | Automatic new attempts (same logical message, new epoch) | Bounded per ADR-005; enough to survive one lost relay, not enough to flood. 0 means probe only. |
+| `OCEANMAIL_ROUTE_BACKOFF_BASE_SECS` | 60 | First wait after a failed route attempt (ADR-008 admission) | About the time a lab modem link needs to tear down and settle, with margin. |
+| `OCEANMAIL_ROUTE_BACKOFF_CAP_SECS` | 3600 (1 h) | Longest wait between attempts on a failing route | A failing route is retried at least hourly, so a recovered path is not left idle for long. |
+| `OCEANMAIL_BAND2_LOCAL_WEIGHT` | 1 | Band 2 share for the Station's own crew | ADR-008 records equal local/relay shares as the initial policy. |
+| `OCEANMAIL_BAND2_RELAY_WEIGHT` | 1 | Band 2 share for relay work | As above. |
+| `OCEANMAIL_BAND2_MAX_TURNS` | 16 | Items selected in one Band 2 call before the caller reconsiders | Small enough that Emergency work and new arrivals are looked at often. |
+| `OCEANMAIL_LEASE_SECS` | 600 (10 min) | Length of one transport lease | A starting point only; `LEASE_CONTROLLER.md` keeps lease length an explicit input, not a fixed rule. |
+| `OCEANMAIL_LEASE_CONTROL_CAP_SECS` | 120 (2 min) | Normal control (Band 1) allowance inside one lease | 20 % of the lease, leaving most of it for payload. |
+| `OCEANMAIL_TIER_MIN_BPS` | 100,300,1000,3000 | Lower bounds of Tiers 1 to 4 in delivered bit/s | ADR-007's initial values (0.1, 0.3, 1 and 3 kbps). |
+| `OCEANMAIL_TIER_PAYLOAD_PCT` | 400,200,150,120,100 | Scheduler cost multiplier for payload, Tier 0 to 4 | Cost rises as capacity falls (ADR-007); survival is 4x. |
+| `OCEANMAIL_TIER_RELAY_PCT` | 200,150,120,100,100 | Extra multiplier for relay work, Tier 0 to 4 | Own crew's mail first on a poor link; no penalty on good links. |
+| `OCEANMAIL_TIER_WINDOW_SAMPLES` | 5 | Throughput samples the tier estimate averages | One burst or one stall cannot move the tier on its own. |
+| `OCEANMAIL_BORROW_VOICE_LOOKBACK_SECS` | 300 (5 min) | Crew-channel activity this recent postpones a borrowed window (ADR-012 rule 1) | A pause in a voice net is often a minute or two; five minutes avoids cutting into one. |
+| `OCEANMAIL_RENDEZVOUS_EPOCH_UNIX_MS` | 1767225600000 | UTC start of window 0 (2026-01-01T00:00:00Z) | Any fixed instant works; the same on every Station. |
+| `OCEANMAIL_RENDEZVOUS_INTERVAL_SECS` | 1200 (20 min) | Time between window starts | ADR-012's own worked example uses 20-minute windows. |
+| `OCEANMAIL_RENDEZVOUS_LENGTH_SECS` | 300 (5 min) | Length of one window | Room for announcements and a few directed exchanges; borrows the crew's radio for a quarter of the time at most. |
+| `OCEANMAIL_RENDEZVOUS_GUARD_SECS` | 5 | Clock error allowed per Station | GNSS or NTP time is well inside this; leaves 290 s to transmit in. |
+
+The `OCEANMAIL_RENDEZVOUS_*` values must be identical on every Station or
+windows will not line up. Overriding them on one boat takes it off the shared
+schedule; they belong in a signed network profile once one exists.
