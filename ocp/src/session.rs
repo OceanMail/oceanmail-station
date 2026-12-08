@@ -27,7 +27,7 @@ use super::store::ItemStore;
 use super::wire::{self, CustodyStatus, Fingerprint, Hello, OfferEntry, Range, Version, WantEntry};
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex},
     time::Duration,
@@ -457,6 +457,10 @@ where
     for (i, e) in offer.iter().enumerate() {
         let i = i as u64;
         if let Some(&first) = first_of.get(&e.fp) {
+            if e != &offer[first as usize] {
+                initial.push((i, CustodyStatus::Refused, false));
+                continue;
+            }
             followers.entry(first).or_default().push(i);
             continue;
         }
@@ -470,14 +474,15 @@ where
         if !store.is_complete(&e.fp) && store.have(&e.fp) >= e.size {
             // Every byte arrived but the session broke before verification,
             // or a zero-length item. A mismatch discards and re-wants.
-            let st = store.finish(&e.fp, e.size).map_err(io_stop)?;
-            if st == CustodyStatus::Stored && e.size == 0 {
+            let st = store.finish_offered(e).map_err(io_stop)?;
+            if st == CustodyStatus::Refused || (st == CustodyStatus::Stored && e.size == 0) {
                 initial.push((i, st, false));
                 continue;
             }
         }
         if store.is_complete(&e.fp) {
-            initial.push((i, CustodyStatus::Stored, true));
+            let status = store.confirm_offered(e).map_err(io_stop)?;
+            initial.push((i, status, status == CustodyStatus::Stored));
         } else if cfg.max_item_bytes.is_some_and(|max| e.size > max) {
             initial.push((i, CustodyStatus::Refused, false));
         } else {
@@ -561,7 +566,7 @@ where
                     .map_err(io_stop)?;
                 *next = end;
                 if end == e.size {
-                    let st = store.finish(&e.fp, e.size).map_err(io_stop)?;
+                    let st = store.finish_offered(e).map_err(io_stop)?;
                     expect.remove(&chunk.index);
                     done.push((chunk.index, st));
                     for &d in followers.get(&chunk.index).into_iter().flatten() {
@@ -788,7 +793,8 @@ where
             _ => return Err(link.fail(wire::ERR_MALFORMED, "unexpected message").await),
         }
     };
-    // Bounds-check every want before sending any item byte.
+    // Validate all requests before sending any item byte.
+    let mut requested = HashSet::new();
     for w in &wants {
         let Some(it) = items
             .get(w.index as usize)
@@ -798,7 +804,11 @@ where
                 .fail(wire::ERR_MALFORMED, "WANT index out of range")
                 .await);
         };
+        if !requested.insert(w.index) {
+            return Err(link.fail(wire::ERR_MALFORMED, "duplicate WANT index").await);
+        }
         let size = it.data.len() as u64;
+        let mut spans = Vec::with_capacity(w.ranges.len());
         for r in &w.ranges {
             let ok = r.start <= size
                 && (r.length == 0 || r.start.checked_add(r.length).is_some_and(|e| e <= size));
@@ -807,14 +817,29 @@ where
                     .fail(wire::ERR_MALFORMED, "WANT range out of bounds")
                     .await);
             }
+            let end = if r.length == 0 {
+                size
+            } else {
+                r.start + r.length
+            };
+            if r.start < end {
+                spans.push((r.start, end));
+            }
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(link
+                .fail(wire::ERR_MALFORMED, "overlapping WANT ranges")
+                .await);
         }
     }
 
     link.set_phase("items");
-    // The whole ITEM stream and END go to the link in one write, as in the
-    // prototype, so the modem sees one contiguous burst rather than a
-    // trickle of small writes.
-    let mut burst = Vec::new();
+    // Keep writes coalesced for Mercury while bounding the staging buffer.
+    // Send each batch through the normal link path so the session guard
+    // can interrupt a stalled transfer.
+    const BATCH_BYTES: usize = 64 * 1024;
+    let mut burst = Vec::with_capacity(BATCH_BYTES);
     for w in &wants {
         let data = &items[w.index as usize].data;
         for r in &w.ranges {
@@ -827,7 +852,12 @@ where
             let mut o = start;
             while o < end {
                 let e = end.min(o + wire::ITEM_CHUNK);
-                burst.extend(wire::encode_item(w.index, o as u64, &data[o..e]));
+                let frame = wire::encode_item(w.index, o as u64, &data[o..e]);
+                if burst.len() + frame.len() > BATCH_BYTES {
+                    link.send(&burst).await?;
+                    burst.clear();
+                }
+                burst.extend(frame);
                 rep.item_bytes_sent += (e - o) as u64;
                 o = e;
             }

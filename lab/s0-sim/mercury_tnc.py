@@ -175,13 +175,53 @@ def do_call(a):
     log("disconnected")
 
 
+def close_data(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def open_data(port, tries=60):
+    """Connect to Mercury's data port. Mercury accepts and at once closes a
+    connection it refuses (another client still holds the port), so a
+    connect that succeeds is checked for that before it is used."""
+    for _ in range(tries):
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        except OSError:
+            time.sleep(1)
+            continue
+        time.sleep(0.5)
+        sock.setblocking(False)
+        try:
+            refused = sock.recv(1, socket.MSG_PEEK) == b""
+        except BlockingIOError:
+            refused = False  # open, nothing to read yet
+        except OSError:
+            refused = True
+        if not refused:
+            sock.settimeout(None)
+            return sock
+        log("data port refused the connection; retrying")
+        close_data(sock)
+        time.sleep(1)
+    return None
+
+
 def do_listen(a):
     while True:
         ctl = Ctl(a.port)
         ctl.send("MYCALL %s" % a.mycall)
         ctl.send("LISTEN ON")
-        data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
-        data.settimeout(None)
+        data = open_data(a.port + 1)
+        if data is None:
+            log("could not open the data port")
+            sys.exit(1)
         log("listening")
         while True:
             ln = ctl.wait(lambda l: l.startswith("CONNECTED"), 10**7)
@@ -201,28 +241,28 @@ def do_listen(a):
             threading.Thread(target=lambda: (ctl.disc.wait(), log("DISCONNECTED from TNC"), gone.set()),
                              daemon=True).start()
             gone.wait()
+            # The link is gone: give the child EOF at once, so a responder
+            # blocked on input ends now (keeping its partial items) instead
+            # of being killed 30 s later while the caller already redials.
+            try:
+                child.stdin.close()
+            except OSError:
+                pass
             try:
                 child.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 child.kill()
+                child.wait()
             if not ctl.disc.is_set():
                 ctl.send("DISCONNECT")
                 ctl.disc.wait(120)
             log("session ended rc=%s" % child.returncode)
-            # fresh data connection for the next session; Mercury may refuse
-            # it until it has dropped the old one
-            try:
-                data.close()
-            except OSError:
-                pass
-            data = None
-            for _ in range(60):
-                try:
-                    data = socket.create_connection(("127.0.0.1", a.port + 1), timeout=10)
-                    data.settimeout(None)
-                    break
-                except OSError:
-                    time.sleep(1)
+            # fresh data connection for the next session. shutdown() first:
+            # close() alone does not release a socket another thread is
+            # blocked in recv() on, so no FIN goes out and Mercury keeps the
+            # old client and refuses the new one (seen in S0 forced-drop runs).
+            close_data(data)
+            data = open_data(a.port + 1)
             if data is None:
                 log("could not reopen the data port")
                 break

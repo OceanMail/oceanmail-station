@@ -119,6 +119,13 @@ class Responder(Base):
         # both offer indices get custody once the shared bytes verify
         self.assertEqual(messages(out)[-1], (CUSTODY, uvarint(2) + uvarint(0) + bytes([0]) + uvarint(1) + bytes([0])))
 
+    def test_zero_length_item_gets_custody(self):
+        rc, out = self.respond(hello("N0", 1, 0) + offer([b""]) + msg(END))
+        self.assertEqual(rc, 0)
+        ms = messages(out)
+        self.assertEqual(ms[1], (CUSTODY, uvarint(1) + uvarint(0) + bytes([0])))
+        self.assertTrue(self.store.complete(fingerprint(b"")))
+
     def test_fingerprint_mismatch_reports_status_1(self):
         data = b"a" * 100
         bad = b"b" * 100

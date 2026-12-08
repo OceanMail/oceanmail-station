@@ -243,7 +243,7 @@ fn send_exit(rep: &CallerReport) -> u8 {
 
 async fn do_send(a: &Args) -> Result<u8, String> {
     let mycall = a.req("mycall")?.to_string();
-    // --from-store: a relay offers every verified item it holds custody of
+    // --from-store: a relay offers verified items in the selected band
     // (spec §5). Items stay in the store: handing on is never deletion
     // (ADR-005 rejects delete-on-handoff).
     let from_store = a.get("from-store").map(PathBuf::from);
@@ -270,15 +270,18 @@ async fn do_send(a: &Args) -> Result<u8, String> {
         for p in bad {
             log(
                 "send",
-                &format!("skipping {}: fingerprint mismatch", p.display()),
+                &format!(
+                    "skipping {}: invalid fingerprint or missing/invalid item metadata",
+                    p.display()
+                ),
             );
         }
-        for (fp, data) in ok {
-            names.push(hex(&fp));
+        for item in ok.into_iter().filter(|item| item.band == band) {
+            names.push(hex(&item.fp));
             items.push(OutItem {
-                data,
-                band,
-                sealed: false,
+                data: item.data,
+                band: item.band,
+                sealed: item.sealed,
             });
         }
     } else {

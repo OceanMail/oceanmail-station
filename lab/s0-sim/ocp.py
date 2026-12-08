@@ -204,6 +204,10 @@ class Store:
 
     def finish(self, fp, size):
         p = self.path(fp, True)
+        if size == 0 and not os.path.exists(p):
+            # a zero-length item has no ITEM bytes, so no partial file yet
+            with open(p, "wb") as f:
+                os.fsync(f.fileno())
         with open(p, "rb") as f:
             data = f.read()
         if len(data) != size or fingerprint(data) != fp:

@@ -571,6 +571,68 @@ async fn caller_bounds() {
 }
 
 #[tokio::test]
+async fn caller_requires_distinct_non_overlapping_wants() {
+    let a = Range {
+        start: 0,
+        length: 8,
+    };
+    let b = Range {
+        start: 4,
+        length: 4,
+    };
+    let request = |ranges| WantEntry { index: 0, ranges };
+    for entries in [
+        vec![request(vec![a]), request(vec![b])],
+        vec![request(vec![a, b])],
+    ] {
+        let (_, code, bytes) = caller_error_for(wire::encode_want(&entries)).await;
+        assert_eq!((code, bytes), (Some(4), 0));
+    }
+}
+
+#[tokio::test]
+async fn sealed_band_two_custody_survives_store_reopen_and_relay() {
+    let relay_dir = temp_dir("sealed-relay");
+    let dest_dir = temp_dir("sealed-dest");
+    let mut payload = item(140_000, 17, 2);
+    payload.sealed = true;
+    let fp = wire::fingerprint(&payload.data);
+    let relay = ItemStore::open(&relay_dir).unwrap();
+    let (received, _) = pair(
+        &CallerConfig::new("N0", 2, true),
+        &[payload],
+        &ResponderConfig::new("N1", 2, true),
+        &relay,
+    )
+    .await;
+    assert!(received.all_stored());
+    drop(relay);
+    let relay = ItemStore::open(&relay_dir).unwrap();
+    let (mut ready, bad) = relay.complete_items().unwrap();
+    assert!(bad.is_empty());
+    let stored = ready.pop().unwrap();
+    assert_eq!((stored.fp, stored.band, stored.sealed), (fp, 2, true));
+
+    let dest = ItemStore::open(&dest_dir).unwrap();
+    let (forwarded, _) = pair(
+        &CallerConfig::new("N1", 2, true),
+        &[OutItem {
+            data: stored.data.clone(),
+            band: stored.band,
+            sealed: stored.sealed,
+        }],
+        &ResponderConfig::new("N2", 2, true),
+        &dest,
+    )
+    .await;
+    assert!(forwarded.all_stored());
+    assert_eq!(dest.read_complete(&fp).unwrap(), stored.data);
+    assert!(relay.is_complete(&fp));
+    cleanup(&relay_dir);
+    cleanup(&dest_dir);
+}
+
+#[tokio::test]
 async fn caller_records_peer_error_and_link_close() {
     let mut input = wire::encode_error(wire::ERR_BAND_REFUSED, "band refused");
     input.extend(b"ignored");

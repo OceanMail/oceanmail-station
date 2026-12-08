@@ -37,7 +37,6 @@ struct BufferState {
 pub struct Control {
     w: OwnedWriteHalf,
     lines: mpsc::UnboundedReceiver<String>,
-    disc_tx: Arc<watch::Sender<bool>>,
     disc: watch::Receiver<bool>,
     buffer: Arc<Mutex<BufferState>>,
     progress: LinkProgress,
@@ -73,20 +72,18 @@ impl Control {
         let (r, w) = s.into_split();
         let (tx, lines) = mpsc::unbounded_channel();
         let (disc_tx, disc) = watch::channel(false);
-        let disc_tx = Arc::new(disc_tx);
         let buffer = Arc::new(Mutex::new(BufferState::default()));
         let progress = LinkProgress::new();
         tokio::spawn(read_control(
             r,
             tx,
-            disc_tx.clone(),
+            disc_tx,
             buffer.clone(),
             progress.clone(),
         ));
         Ok(Self {
             w,
             lines,
-            disc_tx,
             disc,
             buffer,
             progress,
@@ -113,11 +110,6 @@ impl Control {
                 Ok(None) | Err(_) => return None,
             }
         }
-    }
-
-    fn reset_session_state(&mut self) {
-        *self.buffer.lock().unwrap_or_else(|e| e.into_inner()) = BufferState::default();
-        self.disc_tx.send_replace(false);
     }
 
     pub fn disconnected(&self) -> bool {
@@ -169,7 +161,7 @@ impl Control {
 async fn read_control(
     mut r: OwnedReadHalf,
     tx: mpsc::UnboundedSender<String>,
-    disc: Arc<watch::Sender<bool>>,
+    disc: watch::Sender<bool>,
     buffer: Arc<Mutex<BufferState>>,
     progress: LinkProgress,
 ) {
@@ -187,7 +179,11 @@ async fn read_control(
             if line.is_empty() {
                 continue;
             }
-            if line == "DISCONNECTED" {
+            if line.starts_with("CONNECTED") {
+                *buffer.lock().unwrap_or_else(|e| e.into_inner()) = BufferState::default();
+                disc.send_replace(false);
+                progress.mark();
+            } else if line == "DISCONNECTED" {
                 disc.send_replace(true);
             }
             if let Some(v) = parse_buffer_line(&line) {
@@ -333,8 +329,6 @@ pub async fn call(o: &CallOptions) -> io::Result<Option<CallSession>> {
                 ts(),
                 ln.as_deref().unwrap_or("")
             );
-            ctl.reset_session_state();
-            ctl.progress.mark();
             return Ok(Some(CallSession { ctl, data }));
         }
         eprintln!(
@@ -377,7 +371,6 @@ where
                 else {
                     break;
                 };
-                ctl.reset_session_state();
                 eprintln!("[ocp tnc {}] {ln}", ts());
                 let old = handler(data, ctl.signals()).await;
                 if !ctl.disconnected() {
@@ -424,21 +417,60 @@ mod tests {
         assert_eq!(parse_buffer_line("CONNECTED A B 2300"), None);
     }
 
+    async fn fake_tnc_ports() -> (TcpListener, TcpListener) {
+        loop {
+            let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = control.local_addr().unwrap().port();
+            if let Some(next) = port.checked_add(1) {
+                if let Ok(data) = TcpListener::bind(("127.0.0.1", next)).await {
+                    return (control, data);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn call_preserves_disconnect_queued_after_connected() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (_data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            for _ in 0..3 {
+                let mut line = Vec::new();
+                tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                    .await
+                    .unwrap();
+            }
+            control
+                .get_mut()
+                .write_all(b"CONNECTED A B 2300\rDISCONNECTED\rBUFFER 10\r")
+                .await
+                .unwrap();
+            stop_rx.await.unwrap();
+        });
+        let mut options = CallOptions::new(port, "A", "B");
+        options.connect_timeout = Duration::from_secs(5);
+        let mut session = call(&options).await.unwrap().expect("observed CONNECTED");
+        // BUFFER follows DISCONNECTED on the control stream. Once it has
+        // been processed, the reader has observed the disconnect as well.
+        session
+            .ctl
+            .wait_line(|line| line == "BUFFER 10", Duration::from_secs(5))
+            .await
+            .expect("buffer notification");
+        assert!(session.ctl.disconnected());
+        stop_tx.send(()).unwrap();
+        fake.await.unwrap();
+    }
+
     /// Fake TNC on two loopback ports: control answers CONNECT with
     /// CONNECTED, then reports BUFFER 0, 9000, 9000, 4000, 0.
     #[tokio::test]
     async fn call_against_fake_tnc_marks_progress_on_falling_buffer() {
-        // find two consecutive free ports
-        let (ctl_l, data_l) = loop {
-            let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let p = a.local_addr().unwrap().port();
-            if p == u16::MAX {
-                continue;
-            }
-            if let Ok(b) = TcpListener::bind(("127.0.0.1", p + 1)).await {
-                break (a, b);
-            }
-        };
+        let (ctl_l, data_l) = fake_tnc_ports().await;
         let port = ctl_l.local_addr().unwrap().port();
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
         let fake = tokio::spawn(async move {
