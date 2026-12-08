@@ -30,6 +30,8 @@
 //! Times are caller-supplied Unix seconds. Nothing here sends anything or is
 //! called by the daemon yet.
 
+use std::fmt;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairPolicyError {
     ZeroPatience,
@@ -167,6 +169,40 @@ pub enum RepairError {
     Unexpected,
 }
 
+/// The stored form of a [`Repair`], without its policy: the policy comes
+/// from the caller at restore time, so a changed policy applies to messages
+/// already in repair. The re-injection count is not stored; it is always
+/// `epoch - 1` while an attempt is live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepairSnapshot {
+    pub state: RepairState,
+    /// Probes in a row with no answer, for the current epoch.
+    pub unanswered: u32,
+}
+
+/// A snapshot that no sequence of events could have produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// Epoch 0: the first attempt is epoch 1.
+    ZeroEpoch,
+    /// Unanswered probes counted in a state that has none (`NotSent`,
+    /// `Waiting`, `ReinjectionDue`, `Delivered`, `Cancelled`).
+    UnansweredInState,
+}
+
+impl fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RestoreError::ZeroEpoch => write!(f, "epoch 0 in a repair snapshot"),
+            RestoreError::UnansweredInState => {
+                write!(f, "unanswered probes in a state that starts with none")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RestoreError {}
+
 /// Repair state for one logical message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Repair {
@@ -188,6 +224,41 @@ impl Repair {
 
     pub fn state(&self) -> RepairState {
         self.state
+    }
+
+    pub fn snapshot(&self) -> RepairSnapshot {
+        RepairSnapshot {
+            state: self.state,
+            unanswered: self.unanswered,
+        }
+    }
+
+    /// Rebuild a repair from a stored snapshot under `policy`. Times in the
+    /// state are Unix seconds and are kept as stored: time the Station spent
+    /// stopped counts as time waited, as it does for a far Station that
+    /// keeps working meanwhile.
+    pub fn restore(policy: RepairPolicy, snapshot: RepairSnapshot) -> Result<Self, RestoreError> {
+        use RepairState as S;
+        let mut repair = Self {
+            policy,
+            state: snapshot.state,
+            reinjections: 0,
+            unanswered: snapshot.unanswered,
+        };
+        if let Some(epoch) = repair.current_epoch() {
+            if epoch == 0 {
+                return Err(RestoreError::ZeroEpoch);
+            }
+            repair.reinjections = epoch - 1;
+        }
+        let starts_clean = matches!(
+            snapshot.state,
+            S::NotSent | S::Waiting { .. } | S::ReinjectionDue { .. } | S::Delivered | S::Cancelled
+        );
+        if starts_clean && snapshot.unanswered != 0 {
+            return Err(RestoreError::UnansweredInState);
+        }
+        Ok(repair)
     }
 
     /// The source copy may be dropped only after delivery or the user's
@@ -221,8 +292,17 @@ impl Repair {
             return Ok(());
         }
         match event {
-            E::PositiveEvidence => self.state = S::Delivered,
-            E::UserCancel => self.state = S::Cancelled,
+            // Terminal states keep no counters, so a stored terminal state
+            // restores to exactly the same value.
+            E::PositiveEvidence | E::UserCancel => {
+                self.state = if event == E::PositiveEvidence {
+                    S::Delivered
+                } else {
+                    S::Cancelled
+                };
+                self.reinjections = 0;
+                self.unanswered = 0;
+            }
             E::HandedOff { epoch, at } => {
                 let due = match self.state {
                     S::NotSent => 1,
@@ -525,5 +605,92 @@ mod tests {
             r.apply(RepairEvent::HandedOff { epoch: 2, at: 2 }),
             Err(RepairError::Unexpected)
         );
+    }
+
+    /// Every reachable state survives snapshot and restore unchanged, and
+    /// the restored repair behaves the same afterwards.
+    #[test]
+    fn snapshot_round_trip_keeps_behaviour() {
+        let mut r = sent(1);
+        let mut seen = Vec::new();
+        let events = [
+            RepairEvent::ProbeSent { at: 5_000 },
+            RepairEvent::ProbeUnanswered { at: 9_000 },
+            RepairEvent::ProbeSent { at: 10_000 },
+            RepairEvent::NegativeEvidence,
+            RepairEvent::HandedOff {
+                epoch: 2,
+                at: 11_000,
+            },
+            RepairEvent::ProbeSent { at: 15_000 },
+            RepairEvent::NegativeEvidence,
+            RepairEvent::UserRetry { at: 20_000 },
+            RepairEvent::PositiveEvidence,
+        ];
+        for e in events {
+            let restored = Repair::restore(policy(1), r.snapshot()).unwrap();
+            assert_eq!(restored, r, "before {e:?}");
+            seen.push(r.state());
+            let mut a = r;
+            let mut b = restored;
+            assert_eq!(a.apply(e), b.apply(e));
+            assert_eq!(a, b);
+            for now in [0, 12_000, 30_000, u64::MAX] {
+                assert_eq!(a.next_action(now), b.next_action(now));
+            }
+            r = a;
+        }
+        assert_eq!(r.state(), RepairState::Delivered);
+        assert!(seen
+            .iter()
+            .any(|s| matches!(s, RepairState::NeedsAttention { .. })));
+    }
+
+    #[test]
+    fn restore_refuses_impossible_snapshots() {
+        let p = policy(2);
+        assert_eq!(
+            Repair::restore(
+                p,
+                RepairSnapshot {
+                    state: RepairState::Waiting { epoch: 0, at: 1 },
+                    unanswered: 0,
+                },
+            ),
+            Err(RestoreError::ZeroEpoch)
+        );
+        for state in [
+            RepairState::NotSent,
+            RepairState::Waiting { epoch: 1, at: 1 },
+            RepairState::ReinjectionDue { epoch: 1 },
+        ] {
+            assert_eq!(
+                Repair::restore(
+                    p,
+                    RepairSnapshot {
+                        state,
+                        unanswered: 1,
+                    },
+                ),
+                Err(RestoreError::UnansweredInState)
+            );
+        }
+    }
+
+    /// A tighter policy applies to a message already in repair: epoch 3
+    /// means two re-injections were spent, so with a bound of 1 the next
+    /// negative evidence asks the user instead of re-injecting.
+    #[test]
+    fn restore_applies_current_policy() {
+        let mut r = Repair::restore(
+            policy(1),
+            RepairSnapshot {
+                state: RepairState::Probing { epoch: 3, at: 100 },
+                unanswered: 0,
+            },
+        )
+        .unwrap();
+        r.apply(RepairEvent::NegativeEvidence).unwrap();
+        assert_eq!(r.state(), RepairState::NeedsAttention { epoch: 3 });
     }
 }
