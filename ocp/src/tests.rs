@@ -2,14 +2,14 @@
 //! Session tests over in-memory byte streams. No Mercury, no network.
 
 use super::session::{
-    call, respond, CallerConfig, LinkProgress, LinkSignals, OfferRefused, OutItem, ResponderConfig,
-    SessionEnd,
+    call, call_exchange, respond, respond_exchange, CallerConfig, Inbox, LinkProgress, LinkSignals,
+    OfferRefused, OutItem, ResponderConfig, SessionEnd,
 };
 use super::store::{temp_dir, ItemStore};
 use super::wire::{self, CustodyStatus, Hello, OfferEntry, Range, Version, WantEntry};
 use super::{OcpConfig, OcpMode};
 use std::{collections::HashMap, path::Path, time::Duration};
-use tokio::io::{duplex, split};
+use tokio::io::{duplex, split, AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 fn item(len: usize, seed: u8, band: u8) -> OutItem {
     OutItem {
@@ -72,9 +72,10 @@ async fn frames(mut b: &[u8]) -> Vec<(u8, Vec<u8>)> {
     v
 }
 
+/// A 0.1-only HELLO: the hand-built byte sessions below are 0.1 sessions.
 fn hello(station: &str, band: u8, sealing: bool) -> Vec<u8> {
     Hello {
-        versions: wire::SUPPORTED_VERSIONS.to_vec(),
+        versions: vec![wire::V0_1],
         caps: vec![],
         station: station.into(),
         band,
@@ -109,7 +110,7 @@ async fn transfer_then_repeat_custody() {
     assert_eq!(c.end, SessionEnd::Complete);
     assert_eq!(r.end, SessionEnd::Complete);
     assert!(c.all_stored(), "{:?}", c.custody);
-    assert_eq!(c.version, Some((0, 1)));
+    assert_eq!(c.version, Some((0, 2)));
     assert_eq!(c.peer_station.as_deref(), Some("N1"));
     assert_eq!(c.item_bytes_sent, 20_005);
     for it in &items {
@@ -219,7 +220,9 @@ async fn link_closed_mid_item_keeps_partial() {
     let rcfg = ResponderConfig::new("N1", 1, false);
     let (rep, out) = responder_on_bytes(&rcfg, &store, &input).await;
     assert_eq!(rep.end, SessionEnd::LinkClosed { phase: "items" });
-    assert_eq!(store.have(&e.fp), 8192);
+    // Streamed receive: the 94 data bytes of the cut frame (100 bytes less
+    // its 6-byte header) are kept too, not only the whole first ITEM.
+    assert_eq!(store.have(&e.fp), 8192 + 94);
     // responder answered HELLO + WANT from 0
     assert_eq!(out[0].0, wire::HELLO);
     assert_eq!(
@@ -242,7 +245,7 @@ async fn link_closed_mid_item_keeps_partial() {
     )
     .await;
     assert!(c.all_stored());
-    assert_eq!(c.item_bytes_sent, 20_000 - 8192);
+    assert_eq!(c.item_bytes_sent, 20_000 - 8192 - 94);
     cleanup(&dir);
 }
 
@@ -457,6 +460,9 @@ async fn responder_bounds() {
     assert_eq!(code, Some(4));
     // offset overflow
     let (_, code) = responder_error_for(wire::encode_item(0, u64::MAX, &data[..1])).await;
+    assert_eq!(code, Some(4));
+    // an ITEM with no bytes (project #43 rule 6)
+    let (_, code) = responder_error_for(wire::encode_item(0, 0, &[])).await;
     assert_eq!(code, Some(4));
     // unknown message type
     let (_, code) = responder_error_for(wire::frame(0x09, b"")).await;
@@ -808,4 +814,465 @@ fn config_responder() {
     let r = c.responder_config();
     assert_eq!(r.band, 1);
     assert_eq!(r.accepted_bands, [true, true, false, true]);
+}
+
+// --- OCP 0.2: two-way exchange, PROGRESS ------------------------------------------
+
+/// Caller and responder each with an inbox and outbound items, over a
+/// direct duplex pipe.
+async fn exchange(
+    ccfg: &CallerConfig,
+    c_items: &[OutItem],
+    c_inbox: Option<Inbox<'_>>,
+    rcfg: &ResponderConfig,
+    r_inbox: Inbox<'_>,
+    r_items: &[OutItem],
+) -> (
+    super::session::CallerReport,
+    super::session::ResponderReport,
+) {
+    let (a, b) = duplex(1 << 20);
+    let (ar, aw) = split(a);
+    let (br, bw) = split(b);
+    let (c, r) = tokio::join!(
+        call_exchange(ccfg, c_items, c_inbox, LinkSignals::default(), ar, aw),
+        respond_exchange(rcfg, r_inbox, r_items, LinkSignals::default(), br, bw)
+    );
+    (c.expect("items accepted"), r)
+}
+
+#[tokio::test]
+async fn two_way_exchange_in_one_call() {
+    let (cd, rd) = (temp_dir("2w-c"), temp_dir("2w-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let up = vec![item(12_000, 1, 1), item(10, 2, 1)];
+    let down = vec![item(30_000, 3, 1), item(0, 4, 1), item(700, 5, 1)];
+    let ccfg = CallerConfig::new("BOAT", 1, false);
+    let rcfg = ResponderConfig::new("SHORE", 1, false);
+
+    let (c, r) = exchange(
+        &ccfg,
+        &up,
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.end, SessionEnd::Complete);
+    assert_eq!(c.version, Some((0, 2)));
+    assert!(c.all_stored(), "{:?}", c.custody);
+    assert_eq!(c.peer_offered, 3);
+    assert_eq!(
+        c.wanted_from_peer, 2,
+        "zero-length item settles without a want"
+    );
+    assert_eq!(r.outbound_offered, vec![0, 1, 2]);
+    assert!(r
+        .outbound_custody
+        .iter()
+        .all(|s| *s == Some(CustodyStatus::Stored)));
+    assert_eq!(r.item_bytes_sent, 30_700);
+    for it in &up {
+        assert_eq!(
+            rstore.read_complete(&wire::fingerprint(&it.data)).unwrap(),
+            it.data
+        );
+    }
+    for it in &down {
+        assert_eq!(
+            cstore.read_complete(&wire::fingerprint(&it.data)).unwrap(),
+            it.data
+        );
+    }
+
+    // Repeat call: nothing moves either way; custody repeats both ways.
+    let (c, r) = exchange(
+        &ccfg,
+        &up,
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!((c.item_bytes_sent, r.item_bytes_sent), (0, 0));
+    assert!(c.all_stored());
+    assert!(r
+        .outbound_custody
+        .iter()
+        .all(|s| *s == Some(CustodyStatus::Stored)));
+    assert!(c.custody_given.iter().all(|e| e.repeat));
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn selection_leaves_items_offered_for_later() {
+    let (cd, rd) = (temp_dir("sel-c"), temp_dir("sel-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let up = vec![item(100, 1, 1), item(5_000, 2, 1)];
+    let down = vec![item(200, 3, 1), item(9_000, 4, 1)];
+    // Each side takes only small items now (an auto-approve size rule).
+    let small = |e: &OfferEntry| e.size < 1_000;
+    let ccfg = CallerConfig::new("BOAT", 1, false);
+    let rcfg = ResponderConfig::new("SHORE", 1, false);
+    let ci = Inbox {
+        store: &cstore,
+        select: &small,
+    };
+    let ri = Inbox {
+        store: &rstore,
+        select: &small,
+    };
+    let (c, r) = exchange(&ccfg, &up, Some(ci), &rcfg, ri, &down).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(c.custody, vec![Some(CustodyStatus::Stored), None]);
+    assert_eq!(r.declined, 1);
+    assert_eq!(c.declined, 1);
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored), None]);
+    assert_eq!(c.item_bytes_sent, 100);
+    assert_eq!(r.item_bytes_sent, 200);
+    // No inbox at the caller: the manifest is pulled, nothing is wanted.
+    let (c, r) = exchange(&ccfg, &[], None, &rcfg, Inbox::all(&rstore), &down).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!((c.peer_offered, c.wanted_from_peer, c.declined), (2, 0, 2));
+    assert_eq!(r.item_bytes_sent, 0);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn zero_one_peer_gets_one_way_session() {
+    let (cd, rd) = (temp_dir("v01-c"), temp_dir("v01-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let up = vec![item(3_000, 1, 1)];
+    let down = vec![item(3_000, 2, 1)];
+    let ccfg = CallerConfig::new("BOAT", 1, false);
+    let mut rcfg = ResponderConfig::new("SHORE", 1, false);
+    rcfg.versions = vec![wire::V0_1];
+    let (c, r) = exchange(
+        &ccfg,
+        &up,
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.end, SessionEnd::Complete);
+    assert_eq!(c.version, Some((0, 1)));
+    assert!(c.all_stored());
+    assert!(r.outbound_offered.is_empty());
+    assert_eq!(c.peer_offered, 0);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn responder_offers_only_session_band_items() {
+    let (cd, rd) = (temp_dir("bandback-c"), temp_dir("bandback-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let down = vec![item(50, 1, 3), item(60, 2, 1)];
+    let ccfg = CallerConfig::new("BOAT", 1, false);
+    let mut rcfg = ResponderConfig::new("SHORE", 1, false);
+    rcfg.accepted_bands = [false, true, false, true];
+    let (c, r) = exchange(
+        &ccfg,
+        &[],
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.outbound_offered, vec![1]);
+    assert_eq!(r.outbound_custody, vec![None, Some(CustodyStatus::Stored)]);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+/// Copy `from` → `to` in `piece`-byte steps with `delay` between them;
+/// stop (closing `to`) after `limit` bytes if given.
+fn throttle(
+    mut from: tokio::io::ReadHalf<DuplexStream>,
+    mut to: tokio::io::WriteHalf<DuplexStream>,
+    piece: usize,
+    delay: Duration,
+    limit: Option<usize>,
+) {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; piece];
+        let mut moved = 0usize;
+        loop {
+            let want = limit.map_or(piece, |l| piece.min(l - moved));
+            if want == 0 {
+                break;
+            }
+            let n = match from.read(&mut buf[..want]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            if to.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            moved += n;
+            tokio::time::sleep(delay).await;
+        }
+        let _ = to.shutdown().await;
+    });
+}
+
+/// Caller ⇄ responder with the caller→responder direction throttled
+/// (a slow channel whose modem buffer accepts everything at once).
+async fn slow_uplink(
+    ccfg: &CallerConfig,
+    items: &[OutItem],
+    rcfg: &ResponderConfig,
+    store: &ItemStore,
+) -> (
+    super::session::CallerReport,
+    super::session::ResponderReport,
+) {
+    let (caller_end, mid_a) = duplex(1 << 20);
+    let (mid_b, resp_end) = duplex(1 << 20);
+    let (ar, aw) = split(caller_end);
+    let (ma_r, ma_w) = split(mid_a);
+    let (mb_r, mb_w) = split(mid_b);
+    let (br, bw) = split(resp_end);
+    throttle(ma_r, mb_w, 256, Duration::from_millis(20), None);
+    throttle(mb_r, ma_w, 1 << 16, Duration::ZERO, None);
+    let (c, r) = tokio::join!(
+        call(ccfg, items, LinkSignals::default(), ar, aw),
+        respond(rcfg, store, LinkSignals::default(), br, bw)
+    );
+    (c.expect("items accepted"), r)
+}
+
+#[tokio::test]
+async fn progress_keeps_a_slow_transfer_alive() {
+    // ~16 KB at 256 B / 20 ms ≈ 1.3 s; the caller's guard is 400 ms and the
+    // caller hears nothing from the peer while the items stream.
+    let items = vec![item(16_000, 9, 1)];
+    let mut ccfg = CallerConfig::new("N0", 1, false);
+    ccfg.guard = Duration::from_millis(400);
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.progress_every = Duration::from_millis(100);
+
+    // 0.1: no PROGRESS, so the caller's guard cuts the healthy transfer
+    // (the S0 poor-channel 77 KB failure, research #10).
+    let dir = temp_dir("prog01");
+    let store = ItemStore::open(&dir).unwrap();
+    let mut c01 = ccfg.clone();
+    c01.versions = vec![wire::V0_1];
+    let (c, _) = slow_uplink(&c01, &items, &rcfg, &store).await;
+    assert_eq!(c.end, SessionEnd::GuardTimeout { phase: "custody" });
+    cleanup(&dir);
+
+    // 0.2: PROGRESS refreshes the guard; the item gets custody.
+    let dir = temp_dir("prog02");
+    let store = ItemStore::open(&dir).unwrap();
+    let (c, r) = slow_uplink(&ccfg, &items, &rcfg, &store).await;
+    assert_eq!(c.end, SessionEnd::Complete, "{:?}", c.timeline);
+    assert!(c.all_stored());
+    assert!(r.progress_sent >= 3, "progress_sent {}", r.progress_sent);
+    assert_eq!(c.progress_received, r.progress_sent);
+    assert!(c.peer_progress[0].is_some_and(|h| h <= 16_000));
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn return_direction_drop_resumes_from_streamed_bytes() {
+    let (cd, rd) = (temp_dir("rdrop-c"), temp_dir("rdrop-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let down = vec![item(20_000, 6, 1)];
+    let ccfg = CallerConfig::new("BOAT", 1, false);
+    let rcfg = ResponderConfig::new("SHORE", 1, false);
+
+    // Responder → caller path dies after 11,000 bytes.
+    let (caller_end, mid_a) = duplex(1 << 20);
+    let (mid_b, resp_end) = duplex(1 << 20);
+    let (ar, aw) = split(caller_end);
+    let (ma_r, ma_w) = split(mid_a);
+    let (mb_r, mb_w) = split(mid_b);
+    let (br, bw) = split(resp_end);
+    throttle(ma_r, mb_w, 1 << 16, Duration::ZERO, None);
+    throttle(mb_r, ma_w, 1 << 16, Duration::ZERO, Some(11_000));
+    let (c, r) = tokio::join!(
+        call_exchange(
+            &ccfg,
+            &[],
+            Some(Inbox::all(&cstore)),
+            LinkSignals::default(),
+            ar,
+            aw
+        ),
+        respond_exchange(
+            &rcfg,
+            Inbox::all(&rstore),
+            &down,
+            LinkSignals::default(),
+            br,
+            bw
+        )
+    );
+    let c = c.unwrap();
+    assert_eq!(
+        c.end,
+        SessionEnd::LinkClosed {
+            phase: "return-items"
+        }
+    );
+    let fp = wire::fingerprint(&down[0].data);
+    let kept = cstore.have(&fp);
+    // Everything that arrived is kept except frame headers: more than the
+    // one whole 8 KiB ITEM a frame-at-a-time receiver would keep.
+    assert!(kept > 8192 && kept < 11_000, "kept {kept}");
+    // Bytes framed before the drop are still counted (review finding).
+    assert!(r.item_bytes_sent > kept, "sent {}", r.item_bytes_sent);
+
+    // Next call resumes from the kept length.
+    let (c, r) = exchange(
+        &ccfg,
+        &[],
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.item_bytes_sent, 20_000 - kept);
+    assert_eq!(cstore.read_complete(&fp).unwrap(), down[0].data);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn frequent_progress_on_small_buffers_does_not_deadlock() {
+    // Review finding: PROGRESS written while the peer is still writing
+    // ITEMs must not fill the reverse buffer and stall both sides.
+    let (cd, rd) = (temp_dir("dl-c"), temp_dir("dl-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let up = vec![item(200_000, 1, 1)];
+    let down = vec![item(200_000, 2, 1)];
+    let mut ccfg = CallerConfig::new("BOAT", 1, false);
+    ccfg.progress_every = Duration::ZERO;
+    ccfg.guard = Duration::from_secs(5);
+    let mut rcfg = ResponderConfig::new("SHORE", 1, false);
+    rcfg.progress_every = Duration::ZERO;
+    rcfg.idle_guard = Duration::from_secs(5);
+    let (a, b) = duplex(64);
+    let (ar, aw) = split(a);
+    let (br, bw) = split(b);
+    let (c, r) = tokio::join!(
+        call_exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore)),
+            LinkSignals::default(),
+            ar,
+            aw
+        ),
+        respond_exchange(
+            &rcfg,
+            Inbox::all(&rstore),
+            &down,
+            LinkSignals::default(),
+            br,
+            bw
+        )
+    );
+    let c = c.unwrap();
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.end, SessionEnd::Complete);
+    assert!(c.all_stored());
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+    assert!(c.progress_received > 10 && r.progress_received > 10);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn return_custody_survives_a_cancelled_session() {
+    // Review finding: CUSTODY for our return items that arrived before the
+    // session was cut must reach the report. The caller already holds the
+    // responder's item, says so, then the link is lost.
+    let (cd, rd) = (temp_dir("cc-c"), temp_dir("cc-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let down = vec![item(300, 2, 1)];
+    let ccfg = CallerConfig::new("BOAT", 1, false);
+    let rcfg = ResponderConfig::new("SHORE", 1, false);
+    let (_, r) = exchange(
+        &ccfg,
+        &[],
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+
+    // Hand-built caller: HELLO+OFFER(one item), then CUSTODY(r) held +
+    // WANT(r) empty, then the start of an ITEM and silence; the guard ends it.
+    let it = item(5_000, 9, 1);
+    let mut input = Hello {
+        versions: vec![wire::V0_2],
+        caps: vec![],
+        station: "BOAT".into(),
+        band: 1,
+        sealing: false,
+    }
+    .encode();
+    input.extend(wire::encode_offer(&[it.entry()]));
+    input.extend(wire::encode_custody(&[(0, CustodyStatus::Stored)]));
+    input.extend(wire::encode_want(&[]));
+    input.extend(&wire::encode_item(0, 0, &it.data)[..50]);
+    let (mut peer, ours) = duplex(1 << 16);
+    peer.write_all(&input).await.unwrap();
+    let (or, ow) = split(ours);
+    let mut rcfg = rcfg.clone();
+    rcfg.idle_guard = Duration::from_millis(200);
+    let r = respond_exchange(
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+        LinkSignals::default(),
+        or,
+        ow,
+    )
+    .await;
+    assert_eq!(r.end, SessionEnd::GuardTimeout { phase: "items" });
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+    drop(peer);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn zero_length_item_with_wrong_fingerprint_is_a_mismatch() {
+    let dir = temp_dir("zfp");
+    let store = ItemStore::open(&dir).unwrap();
+    let bad = OfferEntry {
+        fp: [9; 16],
+        size: 0,
+        band: 1,
+        flags: 0,
+    };
+    let mut input = hello("N0", 1, false);
+    input.extend(wire::encode_offer(&[bad]));
+    input.extend(wire::encode_empty(wire::END));
+    let rcfg = ResponderConfig::new("N1", 1, false);
+    let (rep, out) = responder_on_bytes(&rcfg, &store, &input).await;
+    assert_eq!(rep.wanted, 0);
+    assert_eq!(rep.custody_given[0].status, CustodyStatus::Mismatch);
+    assert_eq!(
+        wire::decode_custody(&out[1].1).unwrap(),
+        vec![(0, CustodyStatus::Mismatch)]
+    );
+    cleanup(&dir);
 }

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! OCP 0.1 — OceanMail Custody Protocol, Rust implementation (prototype).
+//! OCP 0.1 and 0.2 — OceanMail Custody Protocol, Rust implementation (prototype).
+//!
+//! 0.2 adds the two-way exchange (both sides offer and want in one call),
+//! receiver PROGRESS, and is negotiated in HELLO; a 0.1 peer gets a 0.1
+//! session.
 //!
 //! Wire format and session: `oceanmail-project`
 //! `docs/specifications/ocp-draft.md` (ADR-014). Wire-compatible with the
