@@ -62,3 +62,13 @@ Each run lives in `/tmp/s0runs/<run_id>/` (sim keying log, Mercury logs, UUCP/NN
 - Mercury's `-x sock` path is reproducible to about one 20 ms block in the data phase (Mercury's own measurement in `tests/integration/socksim_test.go`).
 - Store-and-forward multi-hop runs hop after hop; real relays would also contend for the channel.
 - Windows/macOS native status is recorded statically (what each arm's components need), not by running Windows/macOS builds here.
+
+## OCP 0.2 (Rust only)
+
+`arm_c4.py --impl rust` runs the Station's Rust `oceanmail-ocp` on both sides
+and negotiates OCP 0.2 (`--max-version 0.1` forces 0.1). `--return-workload W`
+(one hop) puts workload W in N1's outbox: each call carries mail both ways
+(two-way exchange, project issue #42), and the result adds `return_completion`.
+The Python prototype `ocp.py` stays at 0.1. CI: `s0-sim.yml` smoke runs a
+two-way good/small run on PRs; dispatch `job=c4-v02` for poor-channel,
+forced-drop and two-way runs. SIMULATOR evidence only.

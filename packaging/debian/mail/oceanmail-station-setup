@@ -27,7 +27,7 @@
 #   /etc/uucp/sys                      protocol header; peers via oceanmail-peer
 #   /etc/postfix/main.cf               myhostname, mydestination, loopback-only
 #                                      listener, transport_maps
-#   /etc/postfix/master.cf             the uucp pipe transport, if missing
+#   /etc/postfix/master.cf             the ocp and uucp pipe transports, if missing
 #   /etc/default/oceanmail-station     OCEANMAIL_STATION_NAME
 #
 # Postfix listens on loopback only. LAN submission needs SMTP AUTH and is
@@ -183,6 +183,11 @@ postmap "$TRANSPORT"
 if ! postconf -M uucp/unix >/dev/null 2>&1 || [ -z "$(postconf -M uucp/unix 2>/dev/null)" ]; then
     postconf -M 'uucp/unix=uucp unix - n n - - pipe flags=Fqhu user=uucp argv=uux -r -n -z -a$sender - $nexthop!rmail ($recipient)'
 fi
+# OCP: queue each message for the peer named by the transport next hop;
+# oceanmail-ocp.service carries it.
+if [ -z "$(postconf -M ocp/unix 2>/dev/null)" ]; then
+    postconf -M 'ocp/unix=ocp unix - n n - - pipe flags=q user=oceanmail argv=/usr/bin/oceanmail-ocp enqueue /var/spool/oceanmail/ocp $nexthop $sender $recipient'
+fi
 postfix check
 
 # ------------------------------------------------------------------ Station
@@ -198,7 +203,12 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     # inet_interfaces only takes effect on stop/start, not reload (Postfix
     # BASIC_CONFIGURATION_README), so restart to close non-loopback listeners.
     systemctl restart postfix.service >/dev/null 2>&1 || true
-    systemctl try-restart oceanmail-station.service oceanmail-uucpd.service >/dev/null 2>&1 || true
+    systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
+    # OCP's unit needs station.conf, which may only exist now: start it if
+    # the admin enabled it (radio-setup --enable), restart it if running.
+    if systemctl is-enabled --quiet oceanmail-ocp.service 2>/dev/null; then
+        systemctl restart oceanmail-ocp.service >/dev/null 2>&1 || true
+    fi
 elif postfix status >/dev/null 2>&1; then
     postfix stop >/dev/null 2>&1 || true
     postfix start >/dev/null 2>&1 || true
@@ -206,4 +216,4 @@ fi
 
 printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRID_NAME" | tr 'a-z' 'A-Z')"
 printf 'Local mail domain: %s\n' "$MAIL_DOMAIN"
-printf 'Next: oceanmail-peer add PEER --mail-domain DOMAIN, then configure the radio (see /etc/default/oceanmail-rigctld).\n'
+printf 'Next: oceanmail-peer add PEER --mail-domain DOMAIN, then set up the radio with oceanmail-radio-setup (man 8 oceanmail-radio-setup).\n'

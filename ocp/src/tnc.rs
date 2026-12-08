@@ -13,7 +13,7 @@ use super::session::{LinkProgress, LinkSignals};
 use std::{
     future::Future,
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -55,8 +55,15 @@ fn ts() -> String {
     )
 }
 
-fn loopback(port: u16) -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+/// The TNC address: loopback, unless `OCEANMAIL_TNC_HOST` names another
+/// host (the packaged two-Station lab test reaches a shared lab modem on the
+/// Docker host this way). Mercury itself serves one TNC client either way.
+fn loopback(port: u16) -> (String, u16) {
+    let host = std::env::var("OCEANMAIL_TNC_HOST")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| Ipv4Addr::LOCALHOST.to_string());
+    (host, port)
 }
 
 /// Parse a `BUFFER n` line.
@@ -204,7 +211,7 @@ async fn read_control(
     disc.send_replace(true);
 }
 
-async fn open_data(port: u16) -> io::Result<TcpStream> {
+async fn connect_data(port: u16) -> io::Result<TcpStream> {
     let data_port = port
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TNC port"))?;
@@ -216,18 +223,49 @@ async fn open_data(port: u16) -> io::Result<TcpStream> {
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TNC data connect"))?
 }
 
-/// Mercury accepts and at once closes a data connection it refuses (another
-/// client still holds the port), so a connect that succeeds is checked for
-/// that before it is used (same check as `mercury_tnc.py::open_data`).
-async fn refused_by_peer(d: &TcpStream) -> bool {
-    sleep(Duration::from_millis(500)).await;
+/// How long a fresh data connection is watched for an immediate close.
+const REFUSAL_CHECK: Duration = Duration::from_millis(500);
+
+/// Connect to the TNC data port. Mercury accepts and at once closes a data
+/// connection it refuses (another client still holds the port), so a
+/// connection that reads EOF within `REFUSAL_CHECK` is closed and retried,
+/// up to `tries` times, one second apart (same rule as the S0 adapter fix in
+/// `mercury_tnc.py`, station PR #56).
+async fn open_data_tries(port: u16, tries: u32) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::ConnectionRefused, "TNC data port refused");
+    for _ in 0..tries.max(1) {
+        match connect_data(port).await {
+            Ok(s) => {
+                if !refused(&s).await {
+                    return Ok(s);
+                }
+                eprintln!(
+                    "[ocp tnc {}] data port refused the connection; retrying",
+                    ts()
+                );
+                drop(s);
+            }
+            Err(e) => last = e,
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    Err(last)
+}
+
+/// Whether Mercury refused this data connection: it reads EOF (or reset)
+/// within `REFUSAL_CHECK`.
+async fn refused(s: &TcpStream) -> bool {
     let mut b = [0u8; 1];
-    match timeout(Duration::from_millis(50), d.peek(&mut b)).await {
+    match timeout(REFUSAL_CHECK, s.peek(&mut b)).await {
         Err(_) => false,    // open, nothing to read yet
-        Ok(Ok(0)) => true,  // closed by Mercury
+        Ok(Ok(0)) => true,  // EOF: refused
         Ok(Ok(_)) => false, // data waiting
         Ok(Err(_)) => true, // reset
     }
+}
+
+async fn open_data(port: u16) -> io::Result<TcpStream> {
+    open_data_tries(port, 60).await
 }
 
 #[derive(Debug, Clone)]
@@ -265,10 +303,27 @@ pub async fn call(o: &CallOptions) -> io::Result<Option<CallSession>> {
     let mut ctl = Control::connect(o.port).await?;
     ctl.send(&format!("MYCALL {}", o.mycall)).await?;
     ctl.send("LISTEN OFF").await?;
-    let data = open_data(o.port).await?;
+    // Connect the data port, but check it for a refusal only after CONNECT
+    // has gone out: the check waits REFUSAL_CHECK, and holding CONNECT back
+    // for it shifts the whole session in time (in S0 that alone changes
+    // which fading the session meets). The link handshake takes seconds, so
+    // a refused data connection is reopened before CONNECTED.
+    let mut data = connect_data(o.port).await?;
+    let mut checked = false;
     for attempt in 1..=o.connect_attempts.max(1) {
         ctl.send(&format!("CONNECT {} {}", o.mycall, o.peer))
             .await?;
+        if !checked {
+            checked = true;
+            if refused(&data).await {
+                eprintln!(
+                    "[ocp tnc {}] data port refused the connection; retrying",
+                    ts()
+                );
+                drop(data);
+                data = open_data(o.port).await?;
+            }
+        }
         let ln = ctl
             .wait_line(
                 |l| l.starts_with("CONNECTED") || l == "DISCONNECTED",
@@ -331,28 +386,11 @@ where
                 }
                 drop(old);
                 // Mercury may refuse a new data connection until it has
-                // dropped the old one.
-                let mut reopened = None;
-                for _ in 0..60 {
-                    match open_data(port).await {
-                        Ok(d) if !refused_by_peer(&d).await => {
-                            reopened = Some(d);
-                            break;
-                        }
-                        Ok(_) => {
-                            eprintln!(
-                                "[ocp tnc {}] data port refused the connection; retrying",
-                                ts()
-                            );
-                            sleep(Duration::from_secs(1)).await
-                        }
-                        Err(_) => sleep(Duration::from_secs(1)).await,
-                    }
-                }
-                match reopened {
-                    Some(d) => data = d,
-                    None => {
-                        eprintln!("[ocp tnc {}] could not reopen the data port", ts());
+                // dropped the old one; open_data retries that.
+                match open_data(port).await {
+                    Ok(d) => data = d,
+                    Err(e) => {
+                        eprintln!("[ocp tnc {}] could not reopen the data port: {e}", ts());
                         break;
                     }
                 }
@@ -374,10 +412,173 @@ where
     }
 }
 
+/// Outcome of [`StationTnc::dial`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dial {
+    Connected,
+    /// Another station's call arrived first; carries its call sign.
+    Inbound(String),
+    Failed,
+}
+
+/// What [`StationTnc::next_event`] saw.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TncEvent {
+    /// A peer connected to us; carries its call sign from the `CONNECTED`
+    /// line (the token that is not our own).
+    Inbound(String),
+    /// Nothing happened within the wait.
+    Idle,
+    /// The TNC control connection closed.
+    Closed,
+}
+
+/// The peer named on a `CONNECTED a b [bw]` line: the call sign that is
+/// not `mycall` (case-insensitive), lowercased as Grid names are (ADR-011).
+/// `None` when the line names no other.
+pub fn connected_peer(line: &str, mycall: &str) -> Option<String> {
+    let mut t = line.split_whitespace();
+    if t.next() != Some("CONNECTED") {
+        return None;
+    }
+    let (a, b) = (t.next()?, t.next());
+    [Some(a), b]
+        .into_iter()
+        .flatten()
+        .find(|c| !c.eq_ignore_ascii_case(mycall))
+        .map(str::to_ascii_lowercase)
+}
+
+/// One Station's single TNC client that both answers and places calls
+/// (Mercury serves one TNC client, as HERMES uucpd does for UUCP). Every
+/// session gets a fresh data connection.
+pub struct StationTnc {
+    port: u16,
+    mycall: String,
+    pub ctl: Control,
+    data: Option<TcpStream>,
+}
+
+impl StationTnc {
+    /// Connect, set MYCALL, LISTEN ON and open the data port.
+    pub async fn open(port: u16, mycall: &str) -> io::Result<Self> {
+        let mut ctl = Control::connect(port).await?;
+        ctl.send(&format!("MYCALL {mycall}")).await?;
+        ctl.send("LISTEN ON").await?;
+        let data = open_data(port).await?;
+        eprintln!(
+            "[ocp tnc {}] Station on TNC port {port} as {mycall}: listening",
+            ts()
+        );
+        Ok(Self {
+            port,
+            mycall: mycall.to_string(),
+            ctl,
+            data: Some(data),
+        })
+    }
+
+    /// Wait up to `limit` for an inbound session.
+    pub async fn next_event(&mut self, limit: Duration) -> TncEvent {
+        let mycall = self.mycall.clone();
+        match self
+            .ctl
+            .wait_line(|l| l.starts_with("CONNECTED"), limit)
+            .await
+        {
+            Some(l) => {
+                eprintln!("[ocp tnc {}] inbound {l}", ts());
+                TncEvent::Inbound(connected_peer(&l, &mycall).unwrap_or_default())
+            }
+            None if self.ctl.lines.is_closed() => TncEvent::Closed,
+            None => TncEvent::Idle,
+        }
+    }
+
+    /// An inbound `CONNECTED` already queued on the control port (a peer
+    /// called while this side was busy), without waiting.
+    pub fn pending_inbound(&mut self) -> Option<String> {
+        while let Ok(l) = self.ctl.lines.try_recv() {
+            if l.starts_with("CONNECTED") {
+                eprintln!("[ocp tnc {}] inbound (queued) {l}", ts());
+                return Some(connected_peer(&l, &self.mycall).unwrap_or_default());
+            }
+        }
+        None
+    }
+
+    /// Place a call to `peer`. A `CONNECTED` that names another station is
+    /// an inbound call that won the race, and is reported as such.
+    pub async fn dial(&mut self, peer: &str, attempts: u32, limit: Duration) -> io::Result<Dial> {
+        if let Some(p) = self.pending_inbound() {
+            return Ok(Dial::Inbound(p));
+        }
+        self.ctl.send("LISTEN OFF").await?;
+        for attempt in 1..=attempts.max(1) {
+            self.ctl
+                .send(&format!("CONNECT {} {peer}", self.mycall))
+                .await?;
+            let ln = self
+                .ctl
+                .wait_line(|l| l.starts_with("CONNECTED") || l == "DISCONNECTED", limit)
+                .await;
+            if let Some(l) = ln.as_deref().filter(|l| l.starts_with("CONNECTED")) {
+                let other = connected_peer(l, &self.mycall).unwrap_or_default();
+                eprintln!("[ocp tnc {}] {l} (attempt {attempt})", ts());
+                if !other.eq_ignore_ascii_case(peer) {
+                    return Ok(Dial::Inbound(other));
+                }
+                return Ok(Dial::Connected);
+            }
+            eprintln!(
+                "[ocp tnc {}] connect {peer} attempt {attempt}: {ln:?}",
+                ts()
+            );
+            if self.ctl.lines.is_closed() {
+                break;
+            }
+        }
+        self.ctl.send("LISTEN ON").await?;
+        Ok(Dial::Failed)
+    }
+
+    /// The data stream of the current session.
+    pub fn data(&mut self) -> io::Result<&mut TcpStream> {
+        self.data
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no TNC data port"))
+    }
+
+    /// End the current session: let Mercury drain its buffer (up to
+    /// `drain_limit`), DISCONNECT, open a fresh data connection and listen
+    /// again. An error means the data port could not be reopened.
+    pub async fn end_session(&mut self, drain_limit: Duration) -> io::Result<()> {
+        self.ctl.drain_and_disconnect(drain_limit).await;
+        drop(self.data.take());
+        // open_data retries while Mercury still refuses (holds the old one).
+        self.data = Some(open_data(self.port).await?);
+        self.ctl.send("LISTEN ON").await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn connected_line_names_the_peer() {
+        assert_eq!(
+            connected_peer("CONNECTED testb testa 2300", "testa").as_deref(),
+            Some("testb")
+        );
+        assert_eq!(
+            connected_peer("CONNECTED TESTA testb 2300", "testa").as_deref(),
+            Some("testb")
+        );
+        assert_eq!(connected_peer("CONNECTED testa", "testa"), None);
+        assert_eq!(connected_peer("BUFFER 0", "testa"), None);
+    }
 
     #[test]
     fn buffer_lines() {
@@ -485,5 +686,51 @@ mod tests {
         s.ctl.drain_and_disconnect(Duration::from_secs(5)).await;
         assert!(s.ctl.disconnected());
         fake.await.unwrap();
+    }
+
+    /// A data port that accepts and at once closes the first two
+    /// connections (Mercury refusing while an old client holds it) and keeps
+    /// the third: open_data retries past the refusals.
+    #[tokio::test]
+    async fn open_data_retries_a_refused_connection() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port() - 1;
+        let fake = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (s, _) = l.accept().await.unwrap();
+                drop(s);
+            }
+            let (s, _) = l.accept().await.unwrap();
+            sleep(Duration::from_secs(3)).await;
+            drop(s);
+        });
+        let s = open_data_tries(port, 5)
+            .await
+            .expect("third connection kept");
+        let mut b = [0u8; 1];
+        assert!(
+            timeout(Duration::from_millis(200), s.peek(&mut b))
+                .await
+                .is_err(),
+            "kept connection is open"
+        );
+        drop(s);
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_data_gives_up_after_tries() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port() - 1;
+        let fake = tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok(Ok((s, _))) = timeout(Duration::from_secs(6), l.accept()).await {
+                drop(s);
+                n += 1;
+            }
+            n
+        });
+        assert!(open_data_tries(port, 2).await.is_err());
+        assert_eq!(fake.await.unwrap(), 2);
     }
 }
