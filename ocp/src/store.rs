@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Durable responder-side item store, keyed by content fingerprint.
+//!
+//! Same on-disk layout as the Python prototype's `Store` (`lab/s0-sim/ocp.py`):
+//! a complete, verified item is `<fp hex>`; a partial item is
+//! `<fp hex>.part` and survives a broken session, to be resumed from its
+//! stored length next time (spec §4). Every write is fsynced before the
+//! session moves on, and a completed item is renamed into place and the
+//! directory fsynced before custody is reported. Verified Rust receipts also
+//! have a `<fp hex>.meta` sidecar containing the accepted band and sealing flag.
+//!
+//! Blocking `std::fs` calls are used on purpose: at HF data rates one fsync
+//! per 8 KiB chunk is negligible, and it keeps the durability order obvious.
+
+use super::wire::{fingerprint, CustodyStatus, Fingerprint, OfferEntry};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoredItem {
+    pub fp: Fingerprint,
+    pub data: Vec<u8>,
+    pub band: u8,
+    pub sealed: bool,
+}
+
+/// Verified items and paths that failed payload or metadata verification.
+pub type CompleteItems = (Vec<StoredItem>, Vec<PathBuf>);
+
+pub struct ItemStore {
+    dir: PathBuf,
+}
+
+fn hex(fp: &Fingerprint) -> String {
+    fp.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl ItemStore {
+    pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        Ok(Self { dir })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn complete_path(&self, fp: &Fingerprint) -> PathBuf {
+        self.dir.join(hex(fp))
+    }
+
+    fn part_path(&self, fp: &Fingerprint) -> PathBuf {
+        self.dir.join(format!("{}.part", hex(fp)))
+    }
+
+    fn metadata_path(&self, fp: &Fingerprint) -> PathBuf {
+        self.dir.join(format!("{}.meta", hex(fp)))
+    }
+
+    fn metadata(&self, fp: &Fingerprint) -> io::Result<[u8; 2]> {
+        let mut bytes = Vec::new();
+        File::open(self.metadata_path(fp))?
+            .take(3)
+            .read_to_end(&mut bytes)?;
+        match bytes.as_slice() {
+            &[band @ 0..=3, sealed @ 0..=1] => Ok([band, sealed]),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid item metadata",
+            )),
+        }
+    }
+
+    /// Publish a complete metadata record without replacing any prior
+    /// classification. The directory is synced before custody is reported.
+    fn record_metadata(&self, e: &OfferEntry) -> io::Result<bool> {
+        let expected = [e.band, u8::from(e.sealed())];
+        match self.metadata(&e.fp) {
+            Ok(metadata) => return Ok(metadata == expected),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let tmp = self.dir.join(format!(".{}.meta.tmp", uuid::Uuid::new_v4()));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let publish = (|| {
+            file.write_all(&expected)?;
+            file.sync_all()?;
+            fs::hard_link(&tmp, self.metadata_path(&e.fp))
+        })();
+        let _ = fs::remove_file(tmp);
+        match publish {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Ok(self.metadata(&e.fp)? == expected)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Validate custody against the offer. Payloads from an older store
+    /// acquire metadata only when reoffered with matching bytes and size.
+    pub(crate) fn confirm_offered(&self, e: &OfferEntry) -> io::Result<CustodyStatus> {
+        if fs::metadata(self.complete_path(&e.fp))?.len() != e.size {
+            return Ok(CustodyStatus::Mismatch);
+        }
+        match self.metadata(&e.fp) {
+            Ok(metadata) if metadata != [e.band, u8::from(e.sealed())] => {
+                return Ok(CustodyStatus::Refused)
+            }
+            Ok(_) => {
+                File::open(&self.dir)?.sync_all()?;
+                return Ok(CustodyStatus::Stored);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        if fingerprint(&self.read_complete(&e.fp)?) != e.fp {
+            return Ok(CustodyStatus::Mismatch);
+        }
+        if !self.record_metadata(e)? {
+            return Ok(CustodyStatus::Refused);
+        }
+        File::open(&self.dir)?.sync_all()?;
+        Ok(CustodyStatus::Stored)
+    }
+
+    pub(crate) fn finish_offered(&self, e: &OfferEntry) -> io::Result<CustodyStatus> {
+        self.finish_item(&e.fp, e.size, Some(e))
+    }
+
+    /// A verified copy is held.
+    pub fn is_complete(&self, fp: &Fingerprint) -> bool {
+        self.complete_path(fp).is_file()
+    }
+
+    /// Bytes of a partial item held durably (0 when none).
+    pub fn have(&self, fp: &Fingerprint) -> u64 {
+        fs::metadata(self.part_path(fp))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// Write `data` at `offset` of the partial item and fsync. `offset` must
+    /// not leave a gap; anything past the written end is cut, as in the
+    /// prototype, so a stale tail never survives a resume.
+    pub fn write(&self, fp: &Fingerprint, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.part_path(fp))?;
+        let len = f.metadata()?.len();
+        if offset > len {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "gap in item"));
+        }
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(data)?;
+        f.set_len(offset + data.len() as u64)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Verify a partial item of `size` bytes against `fp`. On success it is
+    /// renamed into place and the directory fsynced, and only then is
+    /// [`CustodyStatus::Stored`] returned. On mismatch the bytes are
+    /// discarded.
+    pub fn finish(&self, fp: &Fingerprint, size: u64) -> io::Result<CustodyStatus> {
+        self.finish_item(fp, size, None)
+    }
+
+    fn finish_item(
+        &self,
+        fp: &Fingerprint,
+        size: u64,
+        offer: Option<&OfferEntry>,
+    ) -> io::Result<CustodyStatus> {
+        let part = self.part_path(fp);
+        let mut data = Vec::new();
+        match File::open(&part) {
+            Ok(mut f) => {
+                f.read_to_end(&mut data)?;
+            }
+            // A zero-length item never gets an ITEM message, so it may have
+            // no partial file at all.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && size == 0 => {}
+            Err(e) => return Err(e),
+        }
+        if data.len() as u64 != size || fingerprint(&data) != *fp {
+            let _ = fs::remove_file(&part);
+            return Ok(CustodyStatus::Mismatch);
+        }
+        if size == 0 {
+            File::create(&part)?.sync_all()?;
+        }
+        if let Some(e) = offer {
+            if !self.record_metadata(e)? {
+                return Ok(CustodyStatus::Refused);
+            }
+        }
+        fs::rename(&part, self.complete_path(fp))?;
+        File::open(&self.dir)?.sync_all()?;
+        Ok(CustodyStatus::Stored)
+    }
+
+    /// Read a complete item (for a relay that forwards it as caller).
+    pub fn read_complete(&self, fp: &Fingerprint) -> io::Result<Vec<u8>> {
+        fs::read(self.complete_path(fp))
+    }
+
+    /// Every complete item this store holds custody of, sorted by
+    /// fingerprint, each re-verified against its name. A relay offers these
+    /// to its next hop (spec §5: the item and its fingerprint are unchanged
+    /// end to end). Partial items and files that fail verification are
+    /// skipped. Files with missing or invalid metadata are also skipped.
+    /// The second list contains paths that could not be verified.
+    pub fn complete_items(&self) -> io::Result<CompleteItems> {
+        let mut ok = Vec::new();
+        let mut bad = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(fp) = parse_hex_fp(&name) else {
+                continue;
+            };
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let data = fs::read(entry.path())?;
+            if fingerprint(&data) != fp {
+                bad.push(entry.path());
+                continue;
+            }
+            match self.metadata(&fp) {
+                Ok([band, sealed]) => ok.push(StoredItem {
+                    fp,
+                    data,
+                    band,
+                    sealed: sealed != 0,
+                }),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    bad.push(entry.path());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        ok.sort_by_key(|x| x.fp);
+        Ok((ok, bad))
+    }
+}
+
+fn parse_hex_fp(name: &str) -> Option<Fingerprint> {
+    if name.len() != 32 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut fp = [0u8; 16];
+    for (i, out) in fp.iter_mut().enumerate() {
+        *out = u8::from_str_radix(&name[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(fp)
+}
+
+#[cfg(test)]
+pub(crate) fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("ocp-test-{tag}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_resume_finish() {
+        let dir = temp_dir("store");
+        let s = ItemStore::open(&dir).unwrap();
+        let data = b"0123456789";
+        let fp = fingerprint(data);
+        assert_eq!(s.have(&fp), 0);
+        s.write(&fp, 0, &data[..4]).unwrap();
+        assert_eq!(s.have(&fp), 4);
+        assert!(s.write(&fp, 6, &data[6..]).is_err(), "gap must be refused");
+        s.write(&fp, 4, &data[4..]).unwrap();
+        assert!(!s.is_complete(&fp));
+        assert_eq!(s.finish(&fp, 10).unwrap(), CustodyStatus::Stored);
+        assert!(s.is_complete(&fp));
+        assert_eq!(s.read_complete(&fp).unwrap(), data);
+        // layout matches the Python prototype
+        assert!(dir.join("84d89877f0d4041efb6bf91a16f0248f").is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mismatch_discards() {
+        let dir = temp_dir("store-mm");
+        let s = ItemStore::open(&dir).unwrap();
+        let fp = fingerprint(b"abc");
+        s.write(&fp, 0, b"abd").unwrap();
+        assert_eq!(s.finish(&fp, 3).unwrap(), CustodyStatus::Mismatch);
+        assert_eq!(s.have(&fp), 0);
+        assert!(!s.is_complete(&fp));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn complete_items_for_forwarding() {
+        let dir = temp_dir("store-fwd");
+        let s = ItemStore::open(&dir).unwrap();
+        let a = b"first item";
+        let b = b"second";
+        for d in [&a[..], &b[..]] {
+            let fp = fingerprint(d);
+            s.write(&fp, 0, d).unwrap();
+            assert_eq!(
+                s.finish_offered(&OfferEntry {
+                    fp,
+                    size: d.len() as u64,
+                    band: 2,
+                    flags: super::super::wire::FLAG_SEALED
+                })
+                .unwrap(),
+                CustodyStatus::Stored
+            );
+        }
+        // a partial and a tampered file are not offered onward
+        s.write(&fingerprint(b"partial"), 0, b"par").unwrap();
+        fs::write(dir.join(hex(&fingerprint(b"x"))), b"y").unwrap();
+        fs::write(dir.join("custody-given.jsonl"), b"{}").unwrap();
+        let (ok, bad) = s.complete_items().unwrap();
+        let mut want: Vec<_> = [&a[..], &b[..]]
+            .into_iter()
+            .map(|d| StoredItem {
+                fp: fingerprint(d),
+                data: d.to_vec(),
+                band: 2,
+                sealed: true,
+            })
+            .collect();
+        want.sort_by_key(|x| x.fp);
+        assert_eq!(ok, want);
+        assert_eq!(bad.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_payload_keeps_its_bytes_and_requires_metadata_for_relay() {
+        let dir = temp_dir("legacy");
+        let store = ItemStore::open(&dir).unwrap();
+        let data = b"existing payload";
+        let fp = fingerprint(data);
+        store.write(&fp, 0, data).unwrap();
+        assert_eq!(
+            store.finish(&fp, data.len() as u64).unwrap(),
+            CustodyStatus::Stored
+        );
+        assert!(store.complete_items().unwrap().0.is_empty());
+
+        let mut offer = OfferEntry {
+            fp,
+            size: data.len() as u64,
+            band: 1,
+            flags: 0,
+        };
+        assert_eq!(
+            store.confirm_offered(&offer).unwrap(),
+            CustodyStatus::Stored
+        );
+        offer.band = 3;
+        assert_eq!(
+            store.confirm_offered(&offer).unwrap(),
+            CustodyStatus::Refused
+        );
+        let (items, bad) = store.complete_items().unwrap();
+        assert!(bad.is_empty());
+        assert_eq!((items[0].band, items[0].sealed), (1, false));
+        assert_eq!(items[0].data, data);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_item() {
+        let dir = temp_dir("store-empty");
+        let s = ItemStore::open(&dir).unwrap();
+        let fp = fingerprint(b"");
+        assert_eq!(s.finish(&fp, 0).unwrap(), CustodyStatus::Stored);
+        assert!(s.is_complete(&fp));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
