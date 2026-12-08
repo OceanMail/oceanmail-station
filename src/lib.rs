@@ -31,6 +31,7 @@ pub mod lease;
 pub mod radio_borrow;
 pub use oceanmail_ocp as ocp;
 pub mod radio_observer;
+pub mod rendezvous;
 pub mod route_admission;
 pub mod scheduler_store;
 pub mod scheduling_harness;
