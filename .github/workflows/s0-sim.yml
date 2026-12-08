@@ -188,7 +188,7 @@ jobs:
           # keep the sender, adapter and listener logs: they show why a session ended
           run="/tmp/s0runs/c4-poor-attach-uuxcomp-like-h1-s$SEED"
           mkdir -p "$RUNNER_TEMP/s0res/logs"
-          sudo sh -c "cp $run/ocp-N0/*.log $run/ocp-N1/*.log '$RUNNER_TEMP/s0res/logs/'" || true
+          sudo sh -c 'cp "$1"/ocp-N0/*.log "$1"/ocp-N1/*.log "$2"' _ "$run" "$RUNNER_TEMP/s0res/logs/" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
@@ -259,13 +259,18 @@ jobs:
           [ "$IMPL" != python ] && extra+=(--ocp-bin "$RUNNER_TEMP/oceanmail-ocp")
           # shellcheck disable=SC2206
           [ -n "$C4_ARGS" ] && extra+=($C4_ARGS)
+          # seeds are whole numbers: stop before any run on anything else
+          for SEED in $SEEDS; do
+            [[ $SEED =~ ^[0-9]+$ ]] || { echo "::error::seeds must be whole numbers, space separated"; exit 1; }
+          done
           for SEED in $SEEDS; do
             tag="c4-$IMPL-$PROFILE-$WORKLOAD-h$HOPS-d$DROP-s$SEED"
             timeout 6600 sudo -E python3 lab/s0-sim/arm_c4.py --impl "$IMPL" --profile "$PROFILE" \
               --workload "$WORKLOAD" --hops "$HOPS" --seed "$SEED" "${extra[@]}" \
               --out "$RUNNER_TEMP/s0res/$tag.json" > "$RUNNER_TEMP/s0res/$tag.log" 2>&1 || true
             mkdir -p "$RUNNER_TEMP/s0res/logs-$tag"
-            sudo sh -c "for d in /tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED*/ocp-N*; do for f in \$d/*.log; do cp \$f '$RUNNER_TEMP/s0res/logs-$tag/'\$(basename \$d)-\$(basename \$f); done; done" || true
+            sudo sh -c 'for d in /tmp/s0runs/c4-"$1"*/ocp-N*; do for f in "$d"/*.log; do cp "$f" "$2/$(basename "$d")-$(basename "$f")"; done; done' \
+              _ "$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED" "$RUNNER_TEMP/s0res/logs-$tag" || true
             # TNC control lines (non-keepalive) go into the results tarball: they show Mercury's turns
             for f in /tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED*/tnc-N*-ctl.log; do
               [ -f "$f" ] && sudo grep -v IAMALIVE "$f" > "$RUNNER_TEMP/s0res/ctl-$tag-$(basename "$f")" || true
@@ -329,7 +334,7 @@ jobs:
           timeout 20400 sudo -E python3 lab/s0-sim/arm_c4.py --profile good --workload attach $ARGS \
             --out "$RUNNER_TEMP/s0res/c4-$NAME.json" > "$RUNNER_TEMP/s0res/c4-$NAME.log" 2>&1 || true
           # every log of the run (sender, adapters, listener, TNC control, Mercury, sim), not the stores
-          sudo sh -c "cd /tmp/s0runs && find . -name '*.log' -o -name 'sim.out' | tar czf '$RUNNER_TEMP/s0res/runlogs.tgz' -T -" || true
+          sudo sh -c 'cd /tmp/s0runs && find . -name "*.log" -o -name sim.out | tar czf "$1" -T -' _ "$RUNNER_TEMP/s0res/runlogs.tgz" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
@@ -376,7 +381,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s0res"
           timeout 20400 sudo -E python3 lab/s0-sim/arm_c4.py --impl rust --ocp-bin "$PWD/target/release/oceanmail-ocp" \
             $ARGS --out "$RUNNER_TEMP/s0res/c4-$NAME.json" > "$RUNNER_TEMP/s0res/c4-$NAME.log" 2>&1 || true
-          sudo sh -c "cd /tmp/s0runs && find . -name '*.log' -o -name 'sim.out' | tar czf '$RUNNER_TEMP/s0res/runlogs.tgz' -T -" || true
+          sudo sh -c 'cd /tmp/s0runs && find . -name "*.log" -o -name sim.out | tar czf "$1" -T -' _ "$RUNNER_TEMP/s0res/runlogs.tgz" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
           cat "$RUNNER_TEMP/s0res/c4-$NAME.log" | tail -n 3
       - name: Results into the job log (base64 tar.gz between markers)
@@ -423,6 +428,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s0res"
           extra=()
           [ "$SNR" != "-" ] && extra+=(--snr-db "$SNR")
+          # seeds are whole numbers: stop before any run on anything else
+          for SEED in $SEEDS; do
+            [[ $SEED =~ ^[0-9]+$ ]] || { echo "::error::seeds must be whole numbers, space separated"; exit 1; }
+          done
           for SEED in $SEEDS; do
             tag="callcost-$PROFILE-snr$SNR-s$SEED"
             timeout 19800 sudo -E python3 lab/s0-sim/arm_calls.py call-cost --profile "$PROFILE" \
@@ -483,13 +492,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s0res"
           extra=()
           [ "$HEAR" = hidden ] && extra+=(--hidden)
+          # seeds are whole numbers: stop before any run on anything else
+          for SEED in $SEEDS; do
+            [[ $SEED =~ ^[0-9]+$ ]] || { echo "::error::seeds must be whole numbers, space separated"; exit 1; }
+          done
           for SEED in $SEEDS; do
             tag="contention-b$BOATS-$HEAR-bo$BACKOFF-s$SEED"
             timeout 3000 sudo -E python3 lab/s0-sim/arm_calls.py contention --profile good --boats "$BOATS" \
               --backoff-s "$BACKOFF" --seed "$SEED" "${extra[@]}" --ocp-bin "$PWD/target/release/oceanmail-ocp" \
               --out "$RUNNER_TEMP/s0res/$tag.json" > "$RUNNER_TEMP/s0res/$tag.log" 2>&1 || true
             tail -n 1 "$RUNNER_TEMP/s0res/$tag.log"
-            sudo sh -c "cd /tmp/s0runs && find . -name '*.log' -o -name 'sim.out' | tar czf '$RUNNER_TEMP/s0res/runlogs-$tag.tgz' -T -" || true
+            sudo sh -c 'cd /tmp/s0runs && find . -name "*.log" -o -name sim.out | tar czf "$1" -T -' _ "$RUNNER_TEMP/s0res/runlogs-$tag.tgz" || true
             sudo rm -rf /tmp/s0runs/contention-*
           done
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
