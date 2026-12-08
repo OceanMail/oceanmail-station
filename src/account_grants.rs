@@ -91,7 +91,9 @@ fn store_grant(
     permissions: &[AccountPermission],
     now: i64,
 ) -> rusqlite::Result<()> {
-    let connection = open(db)?;
+    let mut connection = open(db)?;
+    // The grant and its audit event commit together.
+    let connection = connection.transaction()?;
     connection.execute(
         "INSERT INTO device_account_grants(device_id, account_id, permissions_json, granted_at_unix)\n\
          VALUES (?1, ?2, ?3, ?4)\n\
@@ -112,7 +114,7 @@ fn store_grant(
         "account_grant_added",
         "device",
     )?;
-    Ok(())
+    connection.commit()
 }
 
 fn remove_grant(db: &Path, device_id: &str, account_id: &str, now: i64) -> rusqlite::Result<bool> {
@@ -128,7 +130,9 @@ fn remove_grant_as(
     now: i64,
     actor: &str,
 ) -> rusqlite::Result<bool> {
-    let connection = open(db)?;
+    let mut connection = open(db)?;
+    // The removal and its audit event commit together.
+    let connection = connection.transaction()?;
     let removed = connection.execute(
         "DELETE FROM device_account_grants WHERE device_id = ?1 AND account_id = ?2",
         params![device_id, account_id],
@@ -143,6 +147,7 @@ fn remove_grant_as(
             actor,
         )?;
     }
+    connection.commit()?;
     Ok(removed)
 }
 
