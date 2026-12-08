@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import shutil
+import random
 import subprocess
 import sys
 import threading
@@ -44,22 +45,36 @@ def main():
     p.add_argument("--retry-wait-s", type=int, default=30)
     p.add_argument("--guard-s", type=int, default=900)
     p.add_argument("--session-timeout", type=int, default=5400)
+    p.add_argument("--start-jitter-s", type=float, default=0.0,
+                   help="wait a seeded random 0..N s before each call, so the session start does not sit at the "
+                        "same phase of Mercury's internal timers for every run (0 = off, as before)")
     p.add_argument("--slot", type=int, default=0)
     p.add_argument("--impl", default="python", choices=["python", "rust", "rust-caller", "rust-responder"],
                    help="OCP implementation: the Python prototype (ocp.py), the Station's Rust "
                         "oceanmail-ocp with its own Mercury TNC adapter (rust), or Rust on one side "
                         "only (rust-caller, rust-responder) to tell the two apart")
     p.add_argument("--ocp-bin", help="--impl rust: path to the oceanmail-ocp binary")
+    p.add_argument("--max-version", default="0.2", choices=["0.1", "0.2"],
+                   help="Rust sides speak up to this OCP version (the Python prototype is 0.1 only)")
+    p.add_argument("--return-workload", default=None, choices=sorted(corpus.WORKLOADS),
+                   help="OCP 0.2 two-way test (--impl rust, one hop): N1 also holds this workload "
+                        "for N0 and offers it back in the same calls")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     rust_caller = a.impl in ("rust", "rust-caller")
     rust_responder = a.impl in ("rust", "rust-responder")
     if a.impl != "python" and not (a.ocp_bin and os.access(a.ocp_bin, os.X_OK)):
         p.error("--impl %s needs --ocp-bin pointing at an executable oceanmail-ocp" % a.impl)
-    run_id = "c4-%s-%s-uuxcomp-like-h%d-s%d%s%s%s" % (
+    proto = "0.2" if a.impl == "rust" and a.max_version == "0.2" else "0.1"
+    if a.return_workload and (proto != "0.2" or a.hops != 1):
+        p.error("--return-workload needs --impl rust, --max-version 0.2 and --hops 1")
+    vargs = ["--max-version", a.max_version]
+    run_id = "c4-%s-%s-uuxcomp-like-h%d-s%d%s%s%s%s%s" % (
         a.profile, a.workload, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
         "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
-        {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl])
+        {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
+        "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
+        "-ret-" + a.return_workload if a.return_workload else "")
     run_dir = os.path.join("/tmp/s0runs", run_id)
     shutil.rmtree(run_dir, ignore_errors=True)
     os.makedirs(run_dir)
@@ -69,7 +84,7 @@ def main():
     objs = [corpus.uuxcomp_like(m) for m in msgs]
     expected = {fp(o): len(m) for o, m in zip(objs, msgs)}
     result = {"schema": "oceanmail-s0-result-1", "evidence_level": "SIMULATOR", "not_on_air": True,
-              "arm": "C4-OCP-0.1", "candidate": True, "protocol": "OCP 0.1 (prototype)",
+              "arm": "C4-OCP-" + proto, "candidate": True, "protocol": "OCP %s (prototype)" % proto,
               "implementation": {"python": "python-prototype", "rust": "rust-station",
                                  "rust-caller": "rust-caller+python-responder",
                                  "rust-responder": "python-caller+rust-responder"}[a.impl],
@@ -78,7 +93,7 @@ def main():
                               "target_inburst_snr3k_db": s0lib.PROFILES[a.profile][1],
                               "No_dBHz": s0lib.no_for(a.profile)},
               "workload": a.workload, "corpus": corpus.CORPUS_VERSION, "compression": "uuxcomp-like",
-              "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at,
+              "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at, "start_jitter_s": a.start_jitter_s,
               "blackout_s": a.blackout_s if a.drop_at else None,
               "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
               "object_bytes": sum(len(o) for o in objs),
@@ -87,10 +102,20 @@ def main():
     for n in names:
         d = os.path.join(run_dir, "ocp-" + n)
         dirs[n] = d
-        for sub in ("queue", "sent", "store", "state"):
+        for sub in ("queue", "sent", "store", "state", "outbox", "outbox-sent", "inbox"):
             os.makedirs(os.path.join(d, sub))
     for k, o in enumerate(objs):
         open(os.path.join(dirs["N0"], "queue", "mail-%03d" % k), "wb").write(o)
+    ret_expected = {}
+    if a.return_workload:
+        rmsgs = corpus.workload(a.return_workload, a.seed + 1000)
+        robjs = [corpus.uuxcomp_like(m) for m in rmsgs]
+        ret_expected = {fp(o): len(m) for o, m in zip(robjs, rmsgs)}
+        for k, o in enumerate(robjs):
+            open(os.path.join(dirs["N1"], "outbox", "ret-%03d" % k), "wb").write(o)
+        result.update({"return_workload": a.return_workload, "return_mail_count": len(rmsgs),
+                       "return_payload_bytes": sum(len(m) for m in rmsgs),
+                       "return_object_bytes": sum(len(o) for o in robjs)})
     lab = s0lib.Lab(run_dir, names, links, a.profile, seed=1000 * a.seed + 7, slot=a.slot)
     listeners = []
     lmap = {}
@@ -102,7 +127,10 @@ def main():
             lp = os.path.join(dirs[n], "listener.log")
             if rust_responder:
                 lcmd = [a.ocp_bin, "listen", "--tnc-port", str(lab.ports[n]["tnc"]), "--store",
-                        os.path.join(dirs[n], "store"), "--station", n]
+                        os.path.join(dirs[n], "store"), "--station", n] + vargs
+                if a.return_workload:
+                    lcmd += ["--outbox", os.path.join(dirs[n], "outbox"),
+                             "--outbox-sent", os.path.join(dirs[n], "outbox-sent")]
             else:
                 lcmd = [sys.executable, os.path.join(HERE, "mercury_tnc.py"), "listen", "--port",
                         str(lab.ports[n]["tnc"]), "--mycall", n, "--",
@@ -140,12 +168,17 @@ def main():
                                                             a.blackout_s, drop_state), daemon=True).start()
             attempts = []
             for att in range(a.attempts):
+                if a.start_jitter_s > 0:
+                    time.sleep(random.Random(a.seed * 1000 + h * 10 + att).uniform(0, a.start_jitter_s))
                 t0 = time.time()
                 # own process group so a timeout also takes down the
                 # mercury_tnc.py caller that ocp.py send spawned
                 sender = [a.ocp_bin] if rust_caller else [sys.executable, os.path.join(HERE, "ocp.py")]
+                extra = vargs if rust_caller else []
+                if a.return_workload:
+                    extra = extra + ["--inbox", os.path.join(dirs[src], "inbox")]
                 sp = subprocess.Popen(
-                    sender + ["send", "--tnc-port",
+                    sender + ["send"] + extra + ["--tnc-port",
                      str(lab.ports[src]["tnc"]), "--mycall", src, "--peer", dst,
                      "--queue", os.path.join(dirs[src], "queue"), "--sent", os.path.join(dirs[src], "sent"),
                      "--state", os.path.join(dirs[src], "state"), "--guard-s", str(a.guard_s),
@@ -164,6 +197,8 @@ def main():
                     sp.wait()
                 lab.wait_quiet(6, 300)
                 left = [f for f in os.listdir(os.path.join(dirs[src], "queue")) if not f.startswith(".")]
+                if a.return_workload:
+                    left += [f for f in os.listdir(os.path.join(dirs[dst], "outbox")) if not f.startswith(".")]
                 attempts.append({"rc": rc, "wall_s": round(time.time() - t0, 1), "items_left": len(left)})
                 if not left:
                     break
@@ -190,6 +225,18 @@ def main():
             if fp(data) == f and f in expected:
                 got.add(f)
         result["delivered"] = len(got)
+        if a.return_workload:
+            rgot = set()
+            inbox = os.path.join(dirs["N0"], "inbox")
+            for f in os.listdir(inbox):
+                if f in ret_expected and fp(open(os.path.join(inbox, f), "rb").read()) == f:
+                    rgot.add(f)
+            result["return_delivered"] = len(rgot)
+            result["return_completion"] = len(rgot) / len(ret_expected)
+            result["return_delivered_payload_bytes"] = sum(ret_expected[f] for f in rgot)
+            both = result["return_delivered_payload_bytes"] + sum(expected[f] for f in got)
+            result["airtime_s_per_delivered_kb_both_ways"] = (
+                round(result["total"]["airtime_total_s"] / (both / 1024.0), 3) if both else None)
         result["duplicates"] = 0  # store is keyed by fingerprint: a repeat is a no-op by construction
         result["completion"] = len(got) / len(msgs)
         result["delivered_payload_bytes"] = sum(expected[f] for f in got)
@@ -229,7 +276,8 @@ def main():
         json.dump(result, f, indent=1)
     print(json.dumps({k: result.get(k) for k in ("run_id", "completion", "airtime_s_per_delivered_kb",
                                                  "occupancy_s_per_delivered_kb", "tnc_up_per_object",
-                                                 "resume_waste_bytes")}))
+                                                 "resume_waste_bytes", "return_completion",
+                                                 "airtime_s_per_delivered_kb_both_ways")}))
 
 
 if __name__ == "__main__":

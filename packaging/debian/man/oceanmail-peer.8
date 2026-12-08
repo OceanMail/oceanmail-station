@@ -1,0 +1,65 @@
+.TH OCEANMAIL-PEER 8 "December 2026" "OceanMail Station" "System Administration"
+.SH NAME
+oceanmail-peer \- manage the Stations this Station exchanges mail with
+.SH SYNOPSIS
+.B oceanmail-peer add
+.I GRID-NAME
+.B \-\-mail-domain
+.I DOMAIN
+.RB [ \-\-default-route ]
+.br
+.B oceanmail-peer remove
+.I GRID-NAME
+.br
+.B oceanmail-peer list
+.SH DESCRIPTION
+.B oceanmail-peer
+adds and removes the other Stations that mail is exchanged with over UUCP.
+Peers are named by Grid name.
+Each mail domain has exactly one next hop; addresses never carry routes.
+.PP
+Run
+.BR oceanmail-station-setup (8)
+first, and run this tool as root.
+.SH COMMANDS
+.TP
+.BI add " GRID-NAME " \-\-mail-domain " DOMAIN"
+Write a UUCP system entry for
+.I GRID-NAME
+and route
+.I DOMAIN
+to it in Postfix.
+Calls go through port HFP, that is HERMES uuport, uucpd and the modem.
+The only command the peer may run on this Station is
+.BR rmail ,
+which can only deliver mail.
+.TP
+.B \-\-default-route
+With
+.BR add :
+also send all other non-local mail to this peer, for a gateway Station.
+.TP
+.BI remove " GRID-NAME"
+Delete the peer's UUCP entry and its mail routes.
+.TP
+.B list
+Show the configured peers.
+.SH FILES
+.TP
+.I /etc/uucp/sys
+One marked block per peer.
+.TP
+.I /etc/postfix/oceanmail-transport
+Mail routes; rebuilt with
+.BR postmap (1)
+and Postfix reloaded after each change.
+.SH EXAMPLES
+.nf
+oceanmail-peer add wde1234 \-\-mail-domain wde1234.example
+oceanmail-peer add shore-gw \-\-mail-domain shore.example \-\-default-route
+oceanmail-peer remove wde1234
+.fi
+.SH SEE ALSO
+.BR oceanmail-station-setup (8),
+.BR oceanmail-station-doctor (8),
+.BR uustat (1)

@@ -1,0 +1,137 @@
+.TH OCEANMAIL-RADIO-SETUP 8 "December 2026" "OceanMail Station" "System Administration"
+.SH NAME
+oceanmail-radio-setup \- point a Station at its radio and sound card
+.SH SYNOPSIS
+.B oceanmail-radio-setup \-\-list-rigs
+.RI [ TEXT ]
+.br
+.B oceanmail-radio-setup \-\-list-audio
+.br
+.B oceanmail-radio-setup \-\-rig-model
+.I N
+.B \-\-cat-device
+.I DEV
+.RB [ \-\-cat-speed
+.IR BAUD ]
+.RB [ \-\-cat-conf
+.IR K=V,... ]
+.RB [ \-\-audio-in
+.I DEV
+.B \-\-audio-out
+.IR DEV ]
+.RB [ \-\-sound-system
+.BR alsa | pulse ]
+.RB [ \-\-profile
+.BR r1 | r2 | r3 | r4 ]
+.RB [ \-\-no-device-check ]
+.br
+.B oceanmail-radio-setup \-\-test
+.br
+.B oceanmail-radio-setup
+.BR \-\-enable " | " \-\-disable
+.br
+.B oceanmail-radio-setup \-\-show
+.SH DESCRIPTION
+.B oceanmail-radio-setup
+records which radio and sound card the Station uses, checks that the radio
+answers, and turns the radio services on or off.
+.PP
+It only writes settings files and starts or stops services.
+Nothing here keys the transmitter, changes frequency, or powers the radio
+on or off.
+.SH OPTIONS
+.TP
+.BI \-\-list-rigs " \fR[\fPTEXT\fR]\fP"
+List the Hamlib radio models, filtered by
+.I TEXT
+when given.
+.TP
+.B \-\-list-audio
+List the sound devices Mercury can use.
+.TP
+.BI \-\-rig-model " N"
+Hamlib model number of the radio.
+Unknown models are refused, and so is model 2 (network rigctl).
+.TP
+.BI \-\-cat-device " DEV"
+Serial device for radio control, for example
+.IR /dev/ttyUSB0 .
+It must be a character device unless
+.B \-\-no-device-check
+is given.
+.TP
+.BI \-\-cat-speed " BAUD"
+Serial speed.
+.TP
+.BI \-\-cat-conf " K=V,..."
+Extra Hamlib configuration settings.
+.TP
+.BI \-\-audio-in " DEV" "\fR, \fP" \-\-audio-out " DEV"
+Sound devices for Mercury, as listed by
+.BR \-\-list-audio .
+.TP
+.BR \-\-sound-system " alsa|pulse"
+Sound system Mercury uses.
+.TP
+.BR \-\-profile " r1|r2|r3|r4"
+Records the installed radio profile: R1 shared SSB, R2 shared SSB plus a
+receive-only receiver, R3 dedicated transceiver, R4 split transmit and
+receive.
+It is a statement of what is installed; nothing reads it yet.
+.TP
+.B \-\-no-device-check
+Accept a serial device that is not present now.
+.TP
+.B \-\-test
+Read the radio's frequency and mode, through rigctld if it is running.
+This is read-only.
+.TP
+.B \-\-enable
+Mark the radio as configured and enable and start rigctld, Mercury and
+HERMES uucpd.
+It also lets the Station service read the radio's frequency, mode and
+transmit state from rigctld for its status page
+.RB ( OCEANMAIL_RIGCTLD_ADDR
+in
+.IR /etc/default/oceanmail-station ),
+using read commands only, and restarts the Station service.
+.TP
+.B \-\-disable
+Stop and disable those services, and turn the Station's radio reading off
+again.
+.TP
+.B \-\-show
+Print the current radio settings.
+.TP
+.BR \-h ", " \-\-help
+Print a short usage summary.
+.PP
+Values may contain only letters, digits and
+.BR _.,:/=+@\- ,
+because they are stored in systemd environment files.
+.SH FILES
+.TP
+.I /etc/default/oceanmail-rigctld
+Radio model, serial device, speed and Hamlib settings.
+.TP
+.I /etc/default/oceanmail-mercury
+Sound devices and sound system.
+.TP
+.I /etc/oceanmail/radio.conf
+Radio profile.
+.TP
+.I /etc/oceanmail/radio.configured
+Present while the radio services are enabled by this tool.
+.SH EXAMPLES
+.nf
+oceanmail-radio-setup \-\-list-rigs \fIMAKER\fP
+oceanmail-radio-setup \-\-rig-model \fIN\fP \-\-cat-device /dev/ttyUSB0 \e
+    \-\-cat-speed \fIBAUD\fP \-\-profile r3
+oceanmail-radio-setup \-\-test
+oceanmail-radio-setup \-\-enable
+.fi
+.SH SEE ALSO
+.BR oceanmail-station-setup (8),
+.BR oceanmail-station-doctor (8),
+.BR rigctl (1),
+.BR rigctld (1)
