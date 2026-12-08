@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Byte-stream adapter to Mercury's VARA-style TCP TNC (control port P,
+//! data port P+1, on loopback). Rust port of `lab/s0-sim/mercury_tnc.py`,
+//! including the Station PR #46 link-progress signal: a falling `BUFFER`
+//! value on the control port means the peer's ARQ confirmed bytes.
+//!
+//! No Mercury change and no Mercury fork (ADR-014 rule 1): this speaks the
+//! same TNC interface HERMES uucpd uses. Mercury serves one TNC client, so
+//! this adapter and HERMES uucpd must not run against the same modem at the
+//! same time; that is one reason OCP is off by default.
+
+use super::session::{LinkProgress, LinkSignals};
+use std::{
+    future::Future,
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+        TcpStream,
+    },
+    sync::{mpsc, watch},
+    time::{sleep, timeout, Instant},
+};
+
+#[derive(Default)]
+struct BufferState {
+    value: Option<u64>,
+    saw_nonzero: bool,
+}
+
+/// The TNC control connection.
+pub struct Control {
+    w: OwnedWriteHalf,
+    lines: mpsc::UnboundedReceiver<String>,
+    disc: watch::Receiver<bool>,
+    buffer: Arc<Mutex<BufferState>>,
+    progress: LinkProgress,
+}
+
+/// Wall-clock time for log lines, so adapter events can be lined up with
+/// the simulator's and the prototype's logs.
+fn ts() -> String {
+    let t = time::OffsetDateTime::now_utc();
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.millisecond()
+    )
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+/// Parse a `BUFFER n` line.
+pub fn parse_buffer_line(line: &str) -> Option<u64> {
+    line.strip_prefix("BUFFER ")?.trim().parse().ok()
+}
+
+impl Control {
+    pub async fn connect(port: u16) -> io::Result<Self> {
+        let s = timeout(Duration::from_secs(10), TcpStream::connect(loopback(port)))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TNC control connect"))??;
+        let (r, w) = s.into_split();
+        let (tx, lines) = mpsc::unbounded_channel();
+        let (disc_tx, disc) = watch::channel(false);
+        let buffer = Arc::new(Mutex::new(BufferState::default()));
+        let progress = LinkProgress::new();
+        tokio::spawn(read_control(
+            r,
+            tx,
+            disc_tx,
+            buffer.clone(),
+            progress.clone(),
+        ));
+        Ok(Self {
+            w,
+            lines,
+            disc,
+            buffer,
+            progress,
+        })
+    }
+
+    pub async fn send(&mut self, cmd: &str) -> io::Result<()> {
+        self.w.write_all(format!("{cmd}\r").as_bytes()).await
+    }
+
+    /// Wait for a line matching `pred`. `None` on timeout or when the
+    /// control connection closed.
+    pub async fn wait_line(
+        &mut self,
+        pred: impl Fn(&str) -> bool,
+        limit: Duration,
+    ) -> Option<String> {
+        let end = Instant::now() + limit;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match timeout(left, self.lines.recv()).await {
+                Ok(Some(l)) if pred(&l) => return Some(l),
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+
+    pub fn disconnected(&self) -> bool {
+        *self.disc.borrow()
+    }
+
+    pub fn signals(&self) -> LinkSignals {
+        LinkSignals {
+            progress: Some(self.progress.clone()),
+            lost: Some(self.disc.clone()),
+        }
+    }
+
+    async fn wait_disconnected(&mut self, limit: Duration) {
+        let mut d = self.disc.clone();
+        let _ = timeout(limit, d.wait_for(|v| *v)).await;
+    }
+
+    /// Mercury accepts bytes into its TX buffer long before they are on air.
+    /// Wait for the buffer to drain (BUFFER 0 after it was non-zero) before
+    /// tearing down, then DISCONNECT and wait for DISCONNECTED.
+    pub async fn drain_and_disconnect(&mut self, drain_limit: Duration) {
+        let t0 = Instant::now();
+        let end = t0 + drain_limit;
+        while !self.disconnected() && Instant::now() < end {
+            let drained = {
+                let b = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+                b.saw_nonzero && b.value == Some(0)
+            };
+            if drained {
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        let drained_at = t0.elapsed();
+        if !self.disconnected() {
+            let _ = self.send("DISCONNECT").await;
+            self.wait_disconnected(Duration::from_secs(180)).await;
+        }
+        eprintln!(
+            "[ocp tnc {}] teardown: drain {:.1}s, disconnected after {:.1}s",
+            ts(),
+            drained_at.as_secs_f64(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+}
+
+async fn read_control(
+    mut r: OwnedReadHalf,
+    tx: mpsc::UnboundedSender<String>,
+    disc: watch::Sender<bool>,
+    buffer: Arc<Mutex<BufferState>>,
+    progress: LinkProgress,
+) {
+    let mut pending = String::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        pending.push_str(&String::from_utf8_lossy(&chunk[..n]).replace('\n', "\r"));
+        while let Some(pos) = pending.find('\r') {
+            let line = pending[..pos].trim().to_string();
+            pending.drain(..=pos);
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("CONNECTED") {
+                *buffer.lock().unwrap_or_else(|e| e.into_inner()) = BufferState::default();
+                disc.send_replace(false);
+                progress.mark();
+            } else if line == "DISCONNECTED" {
+                disc.send_replace(true);
+            }
+            if let Some(v) = parse_buffer_line(&line) {
+                let mut b = buffer.lock().unwrap_or_else(|e| e.into_inner());
+                if v > 0 {
+                    b.saw_nonzero = true;
+                }
+                // BUFFER falls when the peer confirms bytes: link progress.
+                if b.value.is_some_and(|prev| v < prev) {
+                    progress.mark();
+                }
+                b.value = Some(v);
+            }
+            let _ = tx.send(line);
+        }
+    }
+    // Control connection gone: treat as link lost.
+    disc.send_replace(true);
+}
+
+async fn open_data(port: u16) -> io::Result<TcpStream> {
+    let data_port = port
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TNC port"))?;
+    timeout(
+        Duration::from_secs(10),
+        TcpStream::connect(loopback(data_port)),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TNC data connect"))?
+}
+
+/// Mercury accepts and at once closes a data connection it refuses (another
+/// client still holds the port), so a connect that succeeds is checked for
+/// that before it is used (same check as `mercury_tnc.py::open_data`).
+async fn refused_by_peer(d: &TcpStream) -> bool {
+    sleep(Duration::from_millis(500)).await;
+    let mut b = [0u8; 1];
+    match timeout(Duration::from_millis(50), d.peek(&mut b)).await {
+        Err(_) => false,    // open, nothing to read yet
+        Ok(Ok(0)) => true,  // closed by Mercury
+        Ok(Ok(_)) => false, // data waiting
+        Ok(Err(_)) => true, // reset
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CallOptions {
+    pub port: u16,
+    pub mycall: String,
+    pub peer: String,
+    pub connect_attempts: u32,
+    pub connect_timeout: Duration,
+    pub drain_timeout: Duration,
+}
+
+impl CallOptions {
+    pub fn new(port: u16, mycall: impl Into<String>, peer: impl Into<String>) -> Self {
+        Self {
+            port,
+            mycall: mycall.into(),
+            peer: peer.into(),
+            connect_attempts: 3,
+            connect_timeout: Duration::from_secs(120),
+            drain_timeout: Duration::from_secs(7200),
+        }
+    }
+}
+
+/// An established outgoing Mercury session.
+pub struct CallSession {
+    pub ctl: Control,
+    pub data: TcpStream,
+}
+
+/// Connect to `peer`. `Ok(None)` when every connect attempt failed (no
+/// session; the prototype exits 3 for this).
+pub async fn call(o: &CallOptions) -> io::Result<Option<CallSession>> {
+    let mut ctl = Control::connect(o.port).await?;
+    ctl.send(&format!("MYCALL {}", o.mycall)).await?;
+    ctl.send("LISTEN OFF").await?;
+    let data = open_data(o.port).await?;
+    for attempt in 1..=o.connect_attempts.max(1) {
+        ctl.send(&format!("CONNECT {} {}", o.mycall, o.peer))
+            .await?;
+        let ln = ctl
+            .wait_line(
+                |l| l.starts_with("CONNECTED") || l == "DISCONNECTED",
+                o.connect_timeout,
+            )
+            .await;
+        if ln.as_deref().is_some_and(|l| l.starts_with("CONNECTED")) {
+            eprintln!(
+                "[ocp tnc {}] {} (attempt {attempt})",
+                ts(),
+                ln.as_deref().unwrap_or("")
+            );
+            return Ok(Some(CallSession { ctl, data }));
+        }
+        eprintln!(
+            "[ocp tnc {}] connect attempt {attempt} failed: {ln:?}",
+            ts()
+        );
+    }
+    Ok(None)
+}
+
+/// Listen for inbound sessions forever, running `handler` on each one's
+/// data stream. Mirrors `mercury_tnc.py listen`: a fresh data connection
+/// per session, reconnect to the TNC when the control port closes.
+pub async fn listen<F, Fut>(port: u16, mycall: &str, mut handler: F) -> io::Result<()>
+where
+    F: FnMut(TcpStream, LinkSignals) -> Fut,
+    // The handler hands the data stream back, so it stays open until the
+    // TNC has disconnected (as the Python adapter does).
+    Fut: Future<Output = TcpStream>,
+{
+    // Retry the TNC with backoff (1 s doubling to 60 s) while it is absent.
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let session = async {
+            let mut ctl = Control::connect(port).await?;
+            ctl.send(&format!("MYCALL {mycall}")).await?;
+            ctl.send("LISTEN ON").await?;
+            let mut data = open_data(port).await?;
+            eprintln!(
+                "[ocp tnc {}] listening on TNC port {port} as {mycall}",
+                ts()
+            );
+            loop {
+                let Some(ln) = ctl
+                    .wait_line(
+                        |l| l.starts_with("CONNECTED"),
+                        Duration::from_secs(u64::MAX / 4),
+                    )
+                    .await
+                else {
+                    break;
+                };
+                eprintln!("[ocp tnc {}] {ln}", ts());
+                let old = handler(data, ctl.signals()).await;
+                if !ctl.disconnected() {
+                    let _ = ctl.send("DISCONNECT").await;
+                    ctl.wait_disconnected(Duration::from_secs(120)).await;
+                }
+                drop(old);
+                // Mercury may refuse a new data connection until it has
+                // dropped the old one.
+                let mut reopened = None;
+                for _ in 0..60 {
+                    match open_data(port).await {
+                        Ok(d) if !refused_by_peer(&d).await => {
+                            reopened = Some(d);
+                            break;
+                        }
+                        Ok(_) => {
+                            eprintln!(
+                                "[ocp tnc {}] data port refused the connection; retrying",
+                                ts()
+                            );
+                            sleep(Duration::from_secs(1)).await
+                        }
+                        Err(_) => sleep(Duration::from_secs(1)).await,
+                    }
+                }
+                match reopened {
+                    Some(d) => data = d,
+                    None => {
+                        eprintln!("[ocp tnc {}] could not reopen the data port", ts());
+                        break;
+                    }
+                }
+            }
+            Ok::<(), io::Error>(())
+        };
+        match session.await {
+            Ok(()) => backoff = Duration::from_secs(1),
+            Err(e) => {
+                eprintln!(
+                    "[ocp tnc {}] TNC connection: {e}; retry in {}s",
+                    ts(),
+                    backoff.as_secs()
+                );
+            }
+        }
+        sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn buffer_lines() {
+        assert_eq!(parse_buffer_line("BUFFER 9000"), Some(9000));
+        assert_eq!(parse_buffer_line("BUFFER x"), None);
+        assert_eq!(parse_buffer_line("CONNECTED A B 2300"), None);
+    }
+
+    async fn fake_tnc_ports() -> (TcpListener, TcpListener) {
+        loop {
+            let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = control.local_addr().unwrap().port();
+            if let Some(next) = port.checked_add(1) {
+                if let Ok(data) = TcpListener::bind(("127.0.0.1", next)).await {
+                    return (control, data);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn call_preserves_disconnect_queued_after_connected() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (_data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            for _ in 0..3 {
+                let mut line = Vec::new();
+                tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                    .await
+                    .unwrap();
+            }
+            control
+                .get_mut()
+                .write_all(b"CONNECTED A B 2300\rDISCONNECTED\rBUFFER 10\r")
+                .await
+                .unwrap();
+            stop_rx.await.unwrap();
+        });
+        let mut options = CallOptions::new(port, "A", "B");
+        options.connect_timeout = Duration::from_secs(5);
+        let mut session = call(&options).await.unwrap().expect("observed CONNECTED");
+        // BUFFER follows DISCONNECTED on the control stream. Once it has
+        // been processed, the reader has observed the disconnect as well.
+        session
+            .ctl
+            .wait_line(|line| line == "BUFFER 10", Duration::from_secs(5))
+            .await
+            .expect("buffer notification");
+        assert!(session.ctl.disconnected());
+        stop_tx.send(()).unwrap();
+        fake.await.unwrap();
+    }
+
+    /// Fake TNC on two loopback ports: control answers CONNECT with
+    /// CONNECTED, then reports BUFFER 0, 9000, 9000, 4000, 0.
+    #[tokio::test]
+    async fn call_against_fake_tnc_marks_progress_on_falling_buffer() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let fake = tokio::spawn(async move {
+            let (mut c, _) = ctl_l.accept().await.unwrap();
+            let (_d, _) = data_l.accept().await.unwrap();
+            let mut got = String::new();
+            let mut buf = [0u8; 256];
+            while !got.contains("CONNECT A B\r") {
+                let n = c.read(&mut buf).await.unwrap();
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            assert!(got.starts_with("MYCALL A\rLISTEN OFF\r"));
+            c.write_all(b"CONNECTED A B 2300\r").await.unwrap();
+            go_rx.await.unwrap();
+            c.write_all(b"BUFFER 0\rBUFFER 9000\r").await.unwrap();
+            sleep(Duration::from_millis(50)).await;
+            c.write_all(b"BUFFER 9000\r").await.unwrap();
+            sleep(Duration::from_millis(50)).await;
+            c.write_all(b"BUFFER 4000\rBUFFER 0\r").await.unwrap();
+            // expect DISCONNECT, answer DISCONNECTED
+            let mut got = String::new();
+            while !got.contains("DISCONNECT\r") {
+                let n = c.read(&mut buf).await.unwrap();
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            c.write_all(b"DISCONNECTED\r").await.unwrap();
+        });
+        let mut o = CallOptions::new(port, "A", "B");
+        o.connect_timeout = Duration::from_secs(5);
+        let mut s = call(&o).await.unwrap().expect("connected");
+        let p = s.ctl.progress.clone();
+        let at_connect = p.last().expect("marked on connect");
+        go_tx.send(()).unwrap();
+        // wait for the falling BUFFER to be seen
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.last() == Some(at_connect) && Instant::now() < deadline {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            p.last().unwrap() > at_connect,
+            "falling BUFFER marks progress"
+        );
+        s.ctl.drain_and_disconnect(Duration::from_secs(5)).await;
+        assert!(s.ctl.disconnected());
+        fake.await.unwrap();
+    }
+}

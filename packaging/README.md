@@ -8,6 +8,7 @@ Debian packages under systemd; containers are for the lab only.
 | `oceanmail-station` | amd64/arm64 | Station service, evidence tools, `oceanmail-station.service`, `oceanmail` user |
 | `oceanmail-hermes-uucpd` | amd64/arm64 | HERMES `uucpd`/`uuport` at the exact pin with the tracked retirement patch (only these two binaries) |
 | `oceanmail-station-radio` | all | `oceanmail-rigctld`, `oceanmail-mercury`, `oceanmail-uucpd` units, `/etc/oceanmail/mercury.ini`, `oceanmail-radio` user |
+| `oceanmail-station-mail` | all | `oceanmail-station-setup`, `oceanmail-peer`, the peer-only `rmail`, `oceanmail-uucp-poll.timer` |
 | `uucp` | amd64/arm64 | Rhizomatica Taylor UUCP fork, built from its own `debian/` (`BUILD_UUCP=1`) |
 | `mercury` | amd64/arm64 | Unmodified Rhizomatica Mercury v1.9.27 CLI daemon via upstream `make install` (`BUILD_MERCURY=1`). Upstream v1.9.27 publishes no Linux `.deb`, and its `debian/` also builds the Go GUI |
 
@@ -33,10 +34,42 @@ Mercury listens on every interface upstream; its unit restricts it to
 localhost with `IPAddressAllow=localhost`, so devices on the boat Wi-Fi cannot
 reach the TNC.
 
+## Setting up the mail path
+
+```sh
+oceanmail-station-setup --grid-name WKRP --mail-domain <this Station's mail domain>
+oceanmail-peer add dnkp --mail-domain <peer's mail domain>     # one per peer
+oceanmail-peer add gw1 --mail-domain <gateway domain> --default-route
+```
+
+`oceanmail-station-setup` records the Grid name (the call sign, stored
+lowercase per ADR-011) as the UUCP node name, points UUCP's `HFP` port at
+HERMES `uuport -c \Z` (one uucpd serves every peer), sets Postfix to deliver
+the Station's own domain locally, listen on 127.0.0.1 only and route other
+domains through `transport_maps`. The Grid name is fixed after setup; a
+second run with another name is refused without `--force`.
+Vessels with no call sign use `--boat-name "Sea Witch"`, which draws the ADR-011 interim name (`seawitch-` plus 4 voice-friendly characters); `--suggest-name` prints one without changing anything.
+
+`oceanmail-peer add` writes the peer's UUCP system block (calls through
+`HFP`; the peer may run only `/usr/lib/oceanmail/rmail`, which hands mail to
+Postfix and accepts no options) and its Postfix transport entry. ADR-011
+leaves the internal form of Grid addresses open, so neither tool invents a
+domain: the operator gives it.
+
+`oceanmail-uucp-poll.timer` runs one `uucico -r1` pass every 3 minutes, which
+calls each peer with queued work. Taylor UUCP's own retry wait still applies.
+Nothing is called before `/etc/oceanmail/radio.configured` exists.
+
+CI (`station-debs.yml`, job `packaged-mail`) boots two Debian 13 containers
+with systemd, installs these packages with apt, sets them up with only these
+tools, and sends mail both ways through Postfix, UUCP, HERMES uucpd and the
+pinned Mercury over a PulseAudio loop (the radio units are masked there).
+INTEGRATION evidence, not RF.
+
 ## Not yet packaged
 
-- UUCP `port`/`sys` and Postfix transport configuration (site-specific; the
-  lab scripts show working examples).
+- Scheduling calls by band, link state or Station policy; the timer is a
+  plain poll.
 - Postfix submission. When it is packaged, submission must require SMTP AUTH
   for every client (`smtpd_sasl_auth_enable=yes`,
   `smtpd_relay_restrictions=permit_sasl_authenticated,reject`, no
