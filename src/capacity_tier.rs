@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn sample_rate_and_unknown() {
-        // The lab UUCP call: 497 bytes in 68 s is about 58 bps, Tier 0.
+        // 497 bytes in 68 s (an early lab call) is about 58 bps, Tier 0.
         let lab = sample(497, 68_000);
         assert_eq!(lab.delivered_bps(), Some(58));
         assert_eq!(

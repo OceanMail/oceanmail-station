@@ -24,8 +24,9 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .B oceanmail-station-setup
 is the first command to run on a new Station.
 It records the Station's Grid name and local mail domain, and wires
-Postfix to Taylor UUCP so that mail for other Stations leaves over the radio
-path.
+Postfix to OCP so that mail for other Stations leaves over the radio
+path through
+.BR oceanmail-ocp.service .
 .PP
 Run it as root.
 Postfix listens on loopback only; LAN submission is not configured.
@@ -34,7 +35,7 @@ Postfix listens on loopback only; LAN submission is not configured.
 .BI \-\-grid-name " NAME"
 The vessel's call sign, stored in lower case.
 It may hold the characters a\-z, 0\-9 and hyphen, 1 to 32 characters long.
-It becomes the UUCP node name and the name the modem announces.
+It is the name OCP announces and the call sign the modem uses.
 .TP
 .BI \-\-boat-name " BOAT"
 For a vessel with no call sign: derive the Grid name from the boat name.
@@ -68,22 +69,13 @@ Print a short usage summary.
 .I /etc/oceanmail/station.conf
 Grid name and mail domain, as recorded by this tool.
 .TP
-.I /etc/uucp/config
-UUCP node name.
-.TP
-.I /etc/uucp/port
-Port HFP, which reaches the modem through HERMES uuport.
-.TP
-.I /etc/uucp/sys
-Protocol header.
-Peers are added with
-.BR oceanmail-peer (8).
-.TP
 .I /etc/postfix/main.cf
 Host name, local domain, loopback-only listener and transport map.
 .TP
 .I /etc/postfix/master.cf
-The uucp pipe transport, added if missing.
+The ocp pipe transport, added if missing.
+Peers are added with
+.BR oceanmail-peer (8).
 .TP
 .I /etc/default/oceanmail-station
 The Station name for the Station service.

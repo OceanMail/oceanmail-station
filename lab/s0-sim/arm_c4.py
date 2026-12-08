@@ -7,7 +7,7 @@ Per hop: ocp.py send -> mercury_tnc.py call -> counting proxy -> Mercury
 ocp.py recv -> durable store. A relay that took custody forwards the same
 items to the next hop (the harness plays GRID/CONTROL's "next hop" choice).
 
-Objects are the same uuxcomp-like objects C1 and M0 send, so compression is
+Objects are the same uuxcomp-like objects M0 sends, so compression is
 equal across arms. evidence_level=SIMULATOR; never present as on-air.
 """
 import argparse
@@ -24,7 +24,6 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import corpus  # noqa: E402
 import s0lib   # noqa: E402
-from arm_c1 import drop_watcher  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -164,7 +163,7 @@ def main():
                         shutil.copy(os.path.join(st, f), os.path.join(dirs[src], "queue", f))
             hs = lab.snapshot()
             if a.drop_at is not None and h == 0:
-                threading.Thread(target=drop_watcher, args=(lab, dst, result["object_bytes"], a.drop_at,
+                threading.Thread(target=s0lib.drop_watcher, args=(lab, dst, result["object_bytes"], a.drop_at,
                                                             a.blackout_s, drop_state), daemon=True).start()
             attempts = []
             for att in range(a.attempts):

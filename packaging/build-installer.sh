@@ -36,8 +36,7 @@ apt-get clean
 echo "postfix postfix/main_mailer_type select Local only" | debconf-set-selections
 apt-get install -y -q --no-install-recommends --download-only \
     "$DEBS"/oceanmail-station_*.deb "$DEBS"/oceanmail-station-mail_*.deb \
-    "$DEBS"/oceanmail-station-radio_*.deb "$DEBS"/oceanmail-hermes-uucpd_*.deb \
-    "$DEBS"/mercury_*.deb "$DEBS"/uucp_*.deb curl >"$WORK/download.log" 2>&1 \
+    "$DEBS"/oceanmail-station-radio_*.deb "$DEBS"/mercury_*.deb curl >"$WORK/download.log" 2>&1 \
     || { tail -n 40 "$WORK/download.log"; exit 1; }
 
 # Only now the tool that indexes the repository (it would have hidden its

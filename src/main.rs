@@ -122,12 +122,15 @@ async fn main() -> Result<(), AnyError> {
         Err(_) => Arc::new(RwLock::new(RadioObservation::not_configured())),
     };
 
-    // ADR-014 OCP: off by default; UUCP stays the mail path. A bad OCP
-    // setting fails startup rather than silently enabling or disabling it.
+    // In-daemon OCP responder (lab): off by default. The Station's mail path
+    // is oceanmail-ocp.service, not this. A bad OCP setting fails startup
+    // rather than silently enabling or disabling it.
     let ocp = OcpConfig::from_env(db_path.parent().unwrap_or(std::path::Path::new(".")))
         .map_err(io::Error::other)?;
     match ocp.mode {
-        OcpMode::Off => eprintln!("OCP 0.1: off (UUCP remains the transport)"),
+        OcpMode::Off => {
+            eprintln!("OCP 0.1 in-daemon responder: off (mail goes through oceanmail-ocp.service)")
+        }
         OcpMode::Responder => {
             eprintln!(
                 "OCP 0.1: responder on Mercury TNC port {} as {} store={} sealing={} (lab only; received items are held, not delivered)",

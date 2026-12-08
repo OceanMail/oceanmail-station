@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """M0: the Mercury floor in the S0 simulator. NOT a transport candidate.
 
-Sends the same compressed mail objects C1 sends (uuxcomp-like transform) as
+Sends the same compressed mail objects C4 sends (uuxcomp-like size model) as
 one raw byte stream over a single Mercury ARQ session: CONNECT, write bytes,
 DISCONNECT. No framing, no custody, no resume, no receipt. It measures the
 airtime any layer on Mercury's ARQ must spend anyway (teardown waits until the

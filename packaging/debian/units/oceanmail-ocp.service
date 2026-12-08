@@ -3,8 +3,6 @@ Description=OceanMail OCP Station link (mail between Stations over the Mercury T
 Documentation=https://github.com/OceanMail/oceanmail-station
 After=network.target postfix.service oceanmail-mercury.service
 Wants=oceanmail-mercury.service
-# Mercury serves one TNC client: OCP and HERMES uucpd cannot share a modem.
-Conflicts=oceanmail-uucpd.service
 ConditionPathExists=/etc/oceanmail/radio.configured
 ConditionPathExists=/etc/oceanmail/station.conf
 

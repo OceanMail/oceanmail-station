@@ -687,7 +687,7 @@ const EX_USAGE: u8 = 64;
 const EX_DATAERR: u8 = 65;
 const EX_TEMPFAIL: u8 = 75;
 
-/// Conservative envelope-address shape (same rule as the packaged rmail):
+/// Conservative envelope-address shape:
 /// no option, whitespace or shell syntax.
 fn addr_ok(a: &str) -> bool {
     if a.is_empty() || a.starts_with('-') || a.len() > 320 {

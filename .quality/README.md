@@ -117,7 +117,6 @@ Existing local acceptance commands remain:
 
 ```bash
 cargo +1.98.1 test --locked
-python3 scripts/test-phase4i-snapshot-readiness.py -v
 cargo +1.98.1 build --locked
 python3 scripts/test-phase4j-auth.py -v
 ```
@@ -126,13 +125,11 @@ Coverage inventories every tracked owned Rust file (eleven at the public port ba
 zero-hit lines; no owned-source filename exclusion is configured. Test functions
 are included in llvm-cov line totals, so these are instrumented file metrics,
 not a pure production-code-only percentage. Rust unit-test coverage does not
-measure Python HTTP acceptance or Docker labs. The two existing Python suites
-are explicit commands, not automatic execution of arbitrary standalone scripts.
+measure Python HTTP acceptance or Docker labs. The existing Python suite
+is an explicit command, not automatic execution of arbitrary standalone scripts.
 Bash syntax and ShellCheck are static analysis, not shell runtime acceptance.
 
-The tracked HERMES patch is hashed/inventoried, excluded from owned-source
-format/lint/coverage because it is a separately reviewed upstream integration
-delta. Embedded Python, shell heredocs and generated variants in lab scripts/
+Embedded Python, shell heredocs and generated variants in lab scripts/
 Dockerfiles are not extracted into complete standalone analysis. Actionlint's
 embedded ShellCheck is enabled; pyflakes is not installed. Semgrep has only
 three syntactic rules; it cannot establish account isolation, race freedom,
@@ -147,15 +144,16 @@ as well to retain exact branch-head evidence, using `--repo OceanMail/oceanmail-
 
 ```bash
 gh workflow run phase3-dovecot-compat.yml --ref codex/quality-ratchet-port
-gh workflow run phase4i-linux-acceptance.yml --ref codex/quality-ratchet-port
+gh workflow run station-debs.yml --ref codex/quality-ratchet-port
 gh workflow run phase4j-auth.yml --ref codex/quality-ratchet-port
 gh workflow run upstream-regression.yml --ref codex/quality-ratchet-port
 ```
 
 Record run URLs, source SHAs, event types and conclusions. Keep branch-head and
 synthetic-merge evidence distinct. Failed attempts remain part of the evidence.
-Phase 3, 4I and 4J retain their Dovecot, receipt/session and account-isolation
-assertions. Upstream regression retains the accepted HERMES/Mercury combination.
+Phase 3 and 4J retain their Dovecot and account-isolation assertions; the
+required `phase4i` check is now the gate of `station-debs.yml` (packages plus
+two-Station OCP mail). Upstream regression retains the accepted Mercury pin.
 No no-radio result proves production security, hardware or physical-radio acceptance.
 
 Existing native suppression locations are inventoried separately; this is not a

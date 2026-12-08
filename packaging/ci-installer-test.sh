@@ -64,11 +64,9 @@ docker exec "$C1" sh /opt/installer.run --yes --grid-name KL7TST --mail-domain k
     --peer wde2=wde2.test --gateway shore1=shore1.test 2>&1 | tee "$EV/install-flags.txt" \
     || fail "non-interactive install failed"
 docker exec "$C1" dpkg-query -W -f '${Package} ${Version} ${Status}\n' \
-    oceanmail-station oceanmail-station-mail oceanmail-station-radio oceanmail-hermes-uucpd mercury uucp postfix \
+    oceanmail-station oceanmail-station-mail oceanmail-station-radio mercury postfix \
     | tee "$EV/installed-flags.txt"
-grep -c ' ok installed$' "$EV/installed-flags.txt" | grep -qx 7 || fail "not every package installed"
-docker exec "$C1" apt-mark showhold >"$EV/held.txt"
-grep -qx uucp "$EV/held.txt" || fail "uucp not held"
+grep -c ' ok installed$' "$EV/installed-flags.txt" | grep -qx 5 || fail "not every package installed"
 docker exec "$C1" oceanmail-station-setup --show | tee "$EV/setup-flags.txt"
 grep -qx 'grid_name=kl7tst' "$EV/setup-flags.txt" || fail "grid name not set"
 docker exec "$C1" oceanmail-peer list | tee "$EV/peers-flags.txt"

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Real-process loopback acceptance for the link/radio status and evidence-trail API.
 
-Synthetic identities, ephemeral secrets, fake postqueue, fake rigctld. Evidence is
-written by the real Station recorder binaries, not by this script's SQL.
-No radio, modem, HERMES or Mercury is involved; this is INTEGRATION evidence only.
+Synthetic identities, ephemeral secrets, fake postqueue, fake rigctld. Postfix
+evidence is written by the real Station daemon. The only SQL this script writes
+is one Message-ID identity row, because no recorder writes that table now (the
+UUCP-era laboratory recorder that did was removed).
+No radio, modem or Mercury is involved; this is INTEGRATION evidence only.
 """
 
 import http.client
@@ -13,6 +15,7 @@ from pathlib import Path
 import secrets
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -23,9 +26,6 @@ import urllib.parse
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target/debug"
 STATION = TARGET / "oceanmail-station"
-UUCP = TARGET / "oceanmail-uucp-evidence"
-REMOTE = TARGET / "oceanmail-remote-receipt-evidence"
-RETURNED = TARGET / "oceanmail-returned-receipt-evidence"
 
 QUEUE_LINE = json.dumps(
     {
@@ -186,12 +186,16 @@ class StatusApiAcceptance(unittest.TestCase):
         finally:
             conn.close()
 
-    def record(self, binary, *args):
-        subprocess.run(
-            [str(binary), *args, "--state-db", str(self.db)],
-            check=True,
-            capture_output=True,
-        )
+    def record_message_identity(self, observation_id):
+        with sqlite3.connect(self.db) as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS observed_message_identities (message_id TEXT PRIMARY KEY,"
+                " observation_id TEXT UNIQUE, postfix_queue_id TEXT, observed_at_unix INTEGER)"
+            )
+            db.execute(
+                "INSERT INTO observed_message_identities VALUES (?, ?, 'ABC123', ?)",
+                (MESSAGE_ID, observation_id, int(time.time())),
+            )
 
     def observation_id(self):
         _, station, _ = self.request("/api/v1/station")
@@ -255,26 +259,17 @@ class StatusApiAcceptance(unittest.TestCase):
         self.assertEqual(self.recorded(trail), ["accepted_into_station_postfix"])
         self.assertTrue(trail["currently_present_in_postfix"])
 
-        # Real recorders, in an order that skips Postfix departure: the UUCP job
-        # and remote receipt must not make "left_postfix_queue" appear.
-        self.record(UUCP, "record", "--postfix-queue-id", "ABC123", "--remote-system", "stationb",
-                    "--uucp-job-id", "J0001", "--command", "rmail", "--queued-bytes", "600")
-        self.record(RETURNED, "message-record", "--postfix-queue-id", "ABC123", "--message-id", MESSAGE_ID)
-        self.record(REMOTE, "record", "--remote-system", "stationb", "--uucp-job-id", "J0001",
-                    "--message-id", MESSAGE_ID, "--receipt-kind", "mailbox_message_present",
-                    "--source", "lab-far-mailbox")
+        self.record_message_identity(oid)
         trail = self.trail(oid)
-        self.assertEqual(
-            self.recorded(trail),
-            ["accepted_into_station_postfix", "uucp_job_created", "remote_mailbox_receipt_observed"],
-        )
+        self.assertEqual(self.recorded(trail), ["accepted_into_station_postfix"])
         steps = {s["step"]: s for s in trail["steps"]}
+        self.assertNotIn("uucp_job_created", steps)
         self.assertFalse(steps["left_postfix_queue"]["recorded"])
-        self.assertFalse(steps["queued_at_transport_attempt_start"]["recorded"])
-        self.assertFalse(steps["sent_over_link"]["recorded"])
-        self.assertFalse(steps["sent_over_link"]["recorder_exists"])
-        self.assertFalse(steps["read_by_recipient"]["recorded"])
-        self.assertEqual(trail["strongest_recorded_step"], "remote_mailbox_receipt_observed")
+        for name in ["sent_over_link", "remote_mailbox_receipt_observed",
+                     "returned_remote_receipt_observed", "read_by_recipient"]:
+            self.assertFalse(steps[name]["recorded"], name)
+            self.assertFalse(steps[name]["recorder_exists"], name)
+        self.assertEqual(trail["strongest_recorded_step"], "accepted_into_station_postfix")
         self.assertEqual(trail["message_id"], MESSAGE_ID)
 
         # Lookup by Message-ID reaches the same trail.
@@ -287,46 +282,18 @@ class StatusApiAcceptance(unittest.TestCase):
         self.wait_for(lambda: steps_recorded(self.trail(oid), "left_postfix_queue"), "departure")
         self.assertFalse(self.trail(oid)["currently_present_in_postfix"])
 
-    def test_link_attempts_report_process_outcomes_without_link_claims(self):
-        uustat = self.root / "uustat.txt"
-        uustat.write_text("J0001 stationb 12-05 00:00 Executing rmail\n")
-        self.wait_for(lambda: self.request("/api/v1/station")[0] == 200, "ready")
-        self.wait_for(lambda: self.request("/api/v1/queues/outbound/history")[1]["jobs"], "job seen")
-        self.record(UUCP, "record", "--postfix-queue-id", "ABC123", "--remote-system", "stationb",
-                    "--uucp-job-id", "J0001", "--command", "rmail", "--queued-bytes", "600")
-        self.record(UUCP, "attempt-start", "--attempt-id", "A1", "--remote-system", "stationb",
-                    "--adapter", "hermes-mercury")
-        self.record(UUCP, "attempt-snapshot", "--attempt-id", "A1", "--remote-system", "stationb",
-                    "--uustat-file", str(uustat))
-        self.record(UUCP, "attempt-progress", "--attempt-id", "A1", "--source", "mercury-log",
-                    "--metric-name", "bytes_transferred", "--metric-value", "300")
-        self.record(UUCP, "attempt-start", "--attempt-id", "A2", "--remote-system", "stationb",
-                    "--adapter", "hermes-mercury")
-        self.record(UUCP, "attempt-finish", "--attempt-id", "A1", "--exit-code", "0")
-
+    def test_link_reports_no_recorder_and_makes_no_link_claims(self):
         status, link, _ = self.request("/api/v1/link", "status")
         self.assertEqual(status, 200)
-        (system,) = link["remote_systems"]
-        self.assertEqual(system["remote_system"], "stationb")
-        self.assertEqual(system["attempts_recorded"], 2)
-        self.assertEqual(system["attempts_without_finish"], 1)
-        self.assertIsNotNone(system["last_process_success_at_unix"])
-        self.assertIsNotNone(system["last_progress_at_unix"])
+        self.assertIs(link["transport_recorder_present"], False)
+        self.assertEqual(link["remote_systems"], [])
+        self.assertTrue(any("ocp_session_records" in gap for gap in link["not_available"]))
         self.assertTrue(any("mercury_modem_state" in gap for gap in link["not_available"]))
+        self.assertIn("OCP", link["note"])
 
         status, body, _ = self.request("/api/v1/link/attempts?remote_system=stationb", "status")
-        states = {a["attempt_id"]: a["recorded_state"] for a in body["attempts"]}
-        self.assertEqual(states, {"A1": "process_exit_success", "A2": "no_finish_recorded"})
+        self.assertEqual((status, body["attempts"]), (200, []))
         self.assertEqual(self.request("/api/v1/link/attempts?limit=0", "status")[0], 400)
-
-        trail = self.trail(self.observation_id())
-        steps = {s["step"]: s for s in trail["steps"]}
-        attempt = steps["queued_at_transport_attempt_start"]
-        self.assertTrue(attempt["recorded"])
-        self.assertEqual(attempt["records"][0]["attempt_process_outcome"], "process_exit_success")
-        # Process success with a mapped job is still not "sent" or "delivered".
-        self.assertFalse(steps["sent_over_link"]["recorded"])
-        self.assertFalse(steps["remote_mailbox_receipt_observed"]["recorded"])
 
 
 def steps_recorded(trail, name):

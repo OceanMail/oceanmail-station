@@ -1,6 +1,6 @@
 #!/bin/sh
 # oceanmail-station-setup: give this Station its Grid name and mail domain
-# and wire Postfix to Taylor UUCP (OceanMail 0.2 running mail path).
+# and wire Postfix to OCP (oceanmail-ocp.service, the Station's mail path).
 #
 #   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--force]
 #   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--force]
@@ -12,8 +12,8 @@
 # to spell over voice radio (no 0/o, 1/l/i), e.g. seawitch-7k2q.
 #
 # NAME is the vessel call sign (ADR-011 section 2), stored lowercase,
-# [a-z0-9-], 1-32 characters. It becomes the UUCP node name and the name
-# HERMES uucpd announces to the modem. ADR-011 treats it as fixed after
+# [a-z0-9-], 1-32 characters. It is the name OCP announces in its HELLO and
+# gives the modem as its call sign. ADR-011 treats it as fixed after
 # setup, so a second run with a different name is refused without --force.
 #
 # DOMAIN is the mail domain this Station delivers locally. ADR-011 leaves the
@@ -22,12 +22,9 @@
 #
 # What it writes:
 #   /etc/oceanmail/station.conf        grid name + mail domain (this tool's record)
-#   /etc/uucp/config                   nodename
-#   /etc/uucp/port                     port HFP -> HERMES uuport (one uucpd, any peer)
-#   /etc/uucp/sys                      protocol header; peers via oceanmail-peer
 #   /etc/postfix/main.cf               myhostname, mydestination, loopback-only
 #                                      listener, transport_maps
-#   /etc/postfix/master.cf             the ocp and uucp pipe transports, if missing
+#   /etc/postfix/master.cf             the ocp pipe transport, if missing
 #   /etc/default/oceanmail-station     OCEANMAIL_STATION_NAME
 #
 # Postfix listens on loopback only. LAN submission needs SMTP AUTH and is
@@ -36,7 +33,6 @@ set -eu
 
 CONF_DIR=/etc/oceanmail
 CONF="$CONF_DIR/station.conf"
-UUCP_DIR=/etc/uucp
 POSTFIX_DIR=/etc/postfix
 STATION_DEFAULT=/etc/default/oceanmail-station
 TRANSPORT="$POSTFIX_DIR/oceanmail-transport"
@@ -134,39 +130,6 @@ EOF
 chmod 0644 "$TMP"
 mv "$TMP" "$CONF"
 
-# ------------------------------------------------------------------ UUCP
-install -d -m 0755 "$UUCP_DIR"
-cat >"$UUCP_DIR/config" <<EOF
-# Written by oceanmail-station-setup.
-nodename $GRID_NAME
-pubdir /var/spool/uucppublic
-EOF
-# uuport -c \Z hands the called system's name to uucpd, so one uucpd (one
-# radio) serves every peer (Rhizomatica uucp >= 1.07-27 "improved pipe").
-cat >"$UUCP_DIR/port" <<'EOF'
-# Written by oceanmail-station-setup.
-port HFP
-type pipe
-command /usr/bin/uuport -c \Z
-EOF
-if [ ! -f "$UUCP_DIR/sys" ] || ! grep -q '^# oceanmail-station-setup' "$UUCP_DIR/sys"; then
-    [ -f "$UUCP_DIR/sys" ] && cp -p "$UUCP_DIR/sys" "$UUCP_DIR/sys.before-oceanmail"
-    cat >"$UUCP_DIR/sys" <<'EOF'
-# oceanmail-station-setup: protocol settings tested over HERMES uucpd.
-# Peers are added and removed with oceanmail-peer; do not edit their blocks.
-protocol y
-protocol-parameter y packet-size 512
-protocol-parameter y timeout 540
-chat-timeout 200
-EOF
-fi
-# The UUCP tools are setuid uucp (not setgid), so sys must be owned by uucp
-# to be readable by them; it holds no secrets (call-password *).
-chown root:root "$UUCP_DIR/config" "$UUCP_DIR/port"
-chown uucp:uucp "$UUCP_DIR/sys"
-chmod 0640 "$UUCP_DIR/sys"
-chmod 0644 "$UUCP_DIR/config" "$UUCP_DIR/port"
-
 # ------------------------------------------------------------------ Postfix
 # Postfix listens on the IPv4 loopback address only.
 postconf -e \
@@ -180,9 +143,6 @@ postconf -e \
     "transport_maps = hash:$TRANSPORT"
 [ -f "$TRANSPORT" ] || printf '# Managed by oceanmail-peer.\n' >"$TRANSPORT"
 postmap "$TRANSPORT"
-if ! postconf -M uucp/unix >/dev/null 2>&1 || [ -z "$(postconf -M uucp/unix 2>/dev/null)" ]; then
-    postconf -M 'uucp/unix=uucp unix - n n - - pipe flags=Fqhu user=uucp argv=uux -r -n -z -a$sender - $nexthop!rmail ($recipient)'
-fi
 # OCP: queue each message for the peer named by the transport next hop;
 # oceanmail-ocp.service carries it.
 if [ -z "$(postconf -M ocp/unix 2>/dev/null)" ]; then

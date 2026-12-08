@@ -12,5 +12,5 @@ the checked-in workflows specify the exact tools and commands. These lab checks
 do not prove production security, certified emergency behavior or RF performance.
 Do not run physical-radio tests without explicit maintainer authorization.
 
-Preserve HERMES/Mercury pins, licenses and narrow documented downstream deltas.
+Preserve Mercury pins, licenses and narrow documented downstream deltas.
 Do not submit private mail, live credentials, personal data or operational secrets.

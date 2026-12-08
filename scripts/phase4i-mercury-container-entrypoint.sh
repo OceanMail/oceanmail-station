@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the two pinned Mercury peers and their PulseAudio clean loop inside one
 # disposable container. The container uses host networking so the existing
-# HERMES lab can continue connecting to 127.0.0.1:8300/8400 unchanged.
+# Station lab clients can connect to 127.0.0.1:8300/8400 unchanged.
 
 set -euo pipefail
 

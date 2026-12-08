@@ -5,9 +5,8 @@
 //! value on the control port means the peer's ARQ confirmed bytes.
 //!
 //! No Mercury change and no Mercury fork (ADR-014 rule 1): this speaks the
-//! same TNC interface HERMES uucpd uses. Mercury serves one TNC client, so
-//! this adapter and HERMES uucpd must not run against the same modem at the
-//! same time; that is one reason OCP is off by default.
+//! Mercury's standard (VARA-compatible) TNC interface. Mercury serves one TNC
+//! client, so only one OCP process may use a modem at a time.
 
 use super::session::{LinkProgress, LinkSignals};
 use std::{
@@ -450,7 +449,7 @@ pub fn connected_peer(line: &str, mycall: &str) -> Option<String> {
 }
 
 /// One Station's single TNC client that both answers and places calls
-/// (Mercury serves one TNC client, as HERMES uucpd does for UUCP). Every
+/// (Mercury serves one TNC client). Every
 /// session gets a fresh data connection.
 pub struct StationTnc {
     port: u16,

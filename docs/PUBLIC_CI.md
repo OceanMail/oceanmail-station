@@ -8,7 +8,7 @@ Actions are pinned by full SHA. All main-target PRs run checks, avoiding pending
 required checks on path-filtered changes. Source pushes and synthetic PR merges
 must be tracked separately in evidence.
 
-The no-radio Pulse/Docker adapter and accepted HERMES/Mercury/Rust pins are
+The no-radio Pulse/Docker adapter and accepted Mercury/Rust pins are
 unchanged. Passing these checks does not accept unreviewed upstream changes, RF operation
 or production security.
 
@@ -18,6 +18,8 @@ can select different runners; current YAML cannot enforce that external boundary
 Local workstations and hardware labs remain deliberate maintainer operations,
 never automatic public PR targets.
 
-Protected main requires phase3a, phase4i and auth. Exact-head hosted validation
+Protected main requires phase3a, phase4i and auth. Since the UUCP removal
+`phase4i` is the gate job of `station-debs.yml`: packages built and installed
+and the two-Station OCP mail test passed on amd64 and arm64. Exact-head hosted validation
 and an end-to-end external non-write fork test are separate evidence. The latter
 remains unverified; source publication does not imply it passed.

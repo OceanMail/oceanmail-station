@@ -18,8 +18,8 @@ on:
         description: 'matrix, c4-poor-attach (OCP 0.1, poor profile, 103 KB attachment, seeds 1-3), c4-rust (Rust OCP vs the Python prototype: drops and multi-hop, seeds 1-3), c4-drops (OCP 0.1 forced drops with full logs), or c4-v02 (Rust OCP 0.2: poor attach, drops, two-way)'
         default: matrix
       arms:
-        description: "comma list: c1,m0,nncp"
-        default: "c1,m0"
+        description: "comma list: c4,c4rs,m0 (c4rs needs the Rust build; use c4-rust)"
+        default: "c4,m0"
       workloads:
         description: "comma list: small,medium,attach,burst20"
         default: "small,medium,attach,burst20"
@@ -74,33 +74,21 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Build pinned toolchain (Mercury, HERMES uucpd, UUCP fork, NNCP)
+      - name: Build pinned toolchain (Mercury, channel model)
         run: |
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: Byte-compile harness
         run: python3 -m py_compile lab/s0-sim/*.py
-      - name: C1 over the simulated channel (awgn-clean, small)
-        run: |
-          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
-          mkdir -p "$RUNNER_TEMP/s0res"
-          sudo -E python3 lab/s0-sim/arm_c1.py --profile awgn-clean --workload small --out "$RUNNER_TEMP/s0res/c1.json"
-          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR'; assert r['completion']==1.0, r" "$RUNNER_TEMP/s0res/c1.json"
       - name: Mercury floor over the simulated channel (good, small)
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          mkdir -p "$RUNNER_TEMP/s0res"
           sudo -E python3 lab/s0-sim/arm_m0.py --profile good --workload small --out "$RUNNER_TEMP/s0res/m0.json"
           python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['completion']==1.0, r" "$RUNNER_TEMP/s0res/m0.json" || {
             for f in listener.log caller.log tnc-N0-ctl.log tnc-N1-ctl.log sim.out mercury-N1/mercury.log; do
               echo "== $f"; sudo tail -n 40 /tmp/s0runs/m0-good-small-uuxcomp-like-h1-s1/$f; done
             exit 1; }
-      - name: 64-hop loopback chain (UUCP and NNCP)
-        run: |
-          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
-          for t in uucp nncp; do
-            sudo -E python3 lab/s0-sim/chain64.py --transport "$t" --hops 64 --out "$RUNNER_TEMP/s0res/chain-$t.json"
-            python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['delivered'], r" "$RUNNER_TEMP/s0res/chain-$t.json"
-          done
       - name: Build Rust oceanmail-ocp
         run: cargo build --release --locked --bin oceanmail-ocp
       - name: OCP 0.2 two-way over the simulated channel (Rust both sides, good, small each way)

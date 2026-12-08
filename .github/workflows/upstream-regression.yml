@@ -1,25 +1,19 @@
-name: HERMES and Mercury upstream regression
+name: Mercury upstream regression
 
-# Runs only when the HERMES or Mercury pins, patches or their test scripts
+# Runs only when the Mercury pin or its test scripts
 # change (not a required check). Run it by hand with workflow_dispatch.
 on:
   pull_request:
     branches: [main]
     paths:
       - ".github/workflows/upstream-regression.yml"
-      - "lab/phase1/**"
       - "lab/phase4i-mercury/**"
-      - "scripts/hermes-session-regression/**"
-      - "scripts/*hermes*"
       - "scripts/*mercury*"
   push:
     branches: [main]
     paths:
       - ".github/workflows/upstream-regression.yml"
-      - "lab/phase1/**"
       - "lab/phase4i-mercury/**"
-      - "scripts/hermes-session-regression/**"
-      - "scripts/*hermes*"
       - "scripts/*mercury*"
   workflow_dispatch:
 
@@ -31,42 +25,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  hermes-regression:
-    name: hermes-regression (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Compare exact upstream revisions and the temporary patch
-        run: |
-          python3 scripts/test-phase4i-hermes-boundary.py
-          git clone https://github.com/Rhizomatica/hermes-net.git "$RUNNER_TEMP/hermes"
-          python3 scripts/hermes-session-regression/compare_upstream.py \
-            --source "$RUNNER_TEMP/hermes" --out "$RUNNER_TEMP/comparison"
-      - name: Build and exercise all retirement cases with sanitizers
-        run: |
-          make -C "$RUNNER_TEMP/comparison/current-patched/uucpd" -j2
-          python3 scripts/hermes-session-regression/run_tests.py \
-            --replacement "$RUNNER_TEMP/comparison/current-patched" --tsan --repeat 10
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: hermes-regression-${{ matrix.arch }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/comparison/results.json
-            ${{ runner.temp }}/comparison/*-build.log
-            scripts/hermes-session-regression/*results.json
-            scripts/hermes-session-regression/logs/
   mercury-comparison:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

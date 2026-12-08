@@ -26,10 +26,9 @@ GitHub surface. Use the organization
 
 Current Station documentation already records important upstream boundaries:
 
-- exact HERMES/Mercury/libcmime pins in `docs/UPSTREAM_BASELINE.md`;
+- exact Mercury pin in `docs/UPSTREAM_BASELINE.md` (HERMES/UUCP/libcmime inputs removed 2026-12-08);
 - upstream-first separation in `AGENTS.md` and `docs/STATION_ARCHITECTURE.md`;
-- the Phase 4I HERMES laboratory delta in `lab/phase1/hermes-vara-discard-stale-data.patch`;
-- patch provenance/license handling in `lab/phase1/HERMES_PATCH_NOTICE.md`.
+- no downstream upstream patch is carried since the HERMES laboratory delta was removed with UUCP (2026-12-08; in Git history).
 
 A public release must preserve those notices and re-check the exact third-party license obligations for the form actually distributed. Do not relicense upstream GPL/AGPL material as OceanMail-owned code.
 

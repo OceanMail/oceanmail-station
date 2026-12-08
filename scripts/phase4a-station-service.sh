@@ -152,7 +152,7 @@ caps = station["capabilities"]
 assert caps["mail_submission"] == "smtp", caps
 assert caps["mail_retrieval"] == "imap", caps
 assert caps["outbound_queue_observation"] == "postfix-json-lines", caps
-assert caps["constrained_transport"] == "hermes-mercury", caps
+assert caps["constrained_transport"] == "ocp-mercury", caps
 assert caps["queue_mutation"] is False, caps
 assert caps["api_authentication"] is False, caps
 assert caps["lan_exposure"] is False, caps

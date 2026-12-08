@@ -131,7 +131,7 @@ for c in "$A" "$B"; do
         apt-get install -y -q --no-install-recommends /debs/*.deb' >"$EV/apt-install-${c#om-e2e-}.log" 2>&1 \
         || { tail -n 40 "$EV/apt-install-${c#om-e2e-}.log"; fail "apt install in $c"; }
     docker exec "$c" dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' \
-        oceanmail-station oceanmail-station-mail oceanmail-station-radio oceanmail-hermes-uucpd uucp mercury postfix \
+        oceanmail-station oceanmail-station-mail oceanmail-station-radio mercury postfix \
         | tee "$EV/installed-${c#om-e2e-}.txt"
     docker exec "$c" systemctl is-enabled oceanmail-station.service oceanmail-ocp.service \
         || fail "package did not enable its units in $c"

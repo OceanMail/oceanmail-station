@@ -3,13 +3,10 @@
 # the host architecture (arm64 on the mounted Station, amd64 for gateways).
 #
 #   oceanmail-station          Rust Station service + evidence tools + unit
-#   oceanmail-hermes-uucpd     HERMES uucpd/uuport at the exact pin with the
-#                              tracked retirement patch + unit
-#   oceanmail-station-radio    rigctld/Mercury/uucpd units and configuration
-#                              (Architecture: all; depends on mercury, uucp,
+#   oceanmail-station-radio    rigctld/Mercury units and configuration
+#                              (Architecture: all; depends on mercury,
 #                              libhamlib-utils)
-#   uucp (Rhizomatica fork)    with BUILD_UUCP=1, via the fork's own debian/
-#   oceanmail-station-mail     setup/peer tools, rmail, UUCP poll timer
+#   oceanmail-station-mail     setup/peer/doctor tools, OCP mail link unit
 #                              (Architecture: all)
 #   mercury (CLI daemon)       with BUILD_MERCURY=1, upstream `make install` at
 #                              the exact pin (upstream v1.9.27 publishes no
@@ -26,10 +23,6 @@ OUT="$(cd "$OUT" && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-HERMES_NET_SHA=bf57ef14306b5788cdd1d3c2247d6552a631521c
-HERMES_PATCH="$REPO_ROOT/lab/phase1/hermes-vara-discard-stale-data.patch"
-HERMES_PATCH_SHA256=1e3b7adb501722f3535e5e6c2df5352a53ac557260bc0f11fc87a505adbe6270
-UUCP_SHA=7d078eace86a18c8b861155777e40fcfbfd99c87
 MERCURY_MIN_VERSION=1.9.27
 MERCURY_TAG=v1.9.27
 MERCURY_SHA=2433fa0d2141af4671b5b0d0391566667720c1c5
@@ -116,7 +109,7 @@ section "oceanmail-station $STATION_VERSION-$DEB_REVISION ($ARCH, git $GIT_REV)"
 cargo build --release --locked --manifest-path "$REPO_ROOT/Cargo.toml"
 R="$WORK/oceanmail-station"
 install_common "$R" oceanmail-station
-for bin in oceanmail-station oceanmail-ocp oceanmail-uucp-evidence oceanmail-remote-receipt-evidence oceanmail-returned-receipt-evidence oceanmail-device-pairing; do
+for bin in oceanmail-station oceanmail-ocp oceanmail-device-pairing; do
     install -D -m 0755 "$REPO_ROOT/target/release/$bin" "$R/usr/bin/$bin"
 done
 install -D -m 0644 "$PKG_DIR/units/oceanmail-station.service" "$R/usr/lib/systemd/system/oceanmail-station.service"
@@ -177,51 +170,12 @@ chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
 dsh_postrm "$R" oceanmail-station.service
 build_deb "$R"
 
-# ---------------------------------------------------------------- HERMES uucpd
-HERMES_VERSION="0.0~git${HERMES_NET_SHA:0:7}-$DEB_REVISION"
-section "oceanmail-hermes-uucpd $HERMES_VERSION ($ARCH)"
-test "$(sha256sum "$HERMES_PATCH" | cut -d' ' -f1)" = "$HERMES_PATCH_SHA256"
-git clone --quiet https://github.com/Rhizomatica/hermes-net.git "$WORK/hermes-net"
-git -C "$WORK/hermes-net" checkout --quiet --detach "$HERMES_NET_SHA"
-test "$(git -C "$WORK/hermes-net" rev-parse HEAD)" = "$HERMES_NET_SHA"
-git -C "$WORK/hermes-net" apply --check "$HERMES_PATCH"
-git -C "$WORK/hermes-net" apply "$HERMES_PATCH"
-make -C "$WORK/hermes-net/uucpd" clean >/dev/null
-make -C "$WORK/hermes-net/uucpd"
-R="$WORK/oceanmail-hermes-uucpd"
-install_common "$R" oceanmail-hermes-uucpd
-install -D -m 0755 "$WORK/hermes-net/uucpd/uucpd" "$R/usr/bin/uucpd"
-install -D -m 0755 "$WORK/hermes-net/uucpd/uuport" "$R/usr/bin/uuport"
-D="$R/usr/share/doc/oceanmail-hermes-uucpd"
-install -m 0644 "$WORK/hermes-net/uucpd/LICENSE" "$D/LICENSE"
-install -m 0644 "$HERMES_PATCH" "$D/hermes-vara-discard-stale-data.patch"
-install -m 0644 "$REPO_ROOT/lab/phase1/HERMES_PATCH_NOTICE.md" "$D/HERMES_PATCH_NOTICE.md"
-printf '%s\n' "$HERMES_NET_SHA" > "$D/hermes-net.sha"
-printf '%s  hermes-vara-discard-stale-data.patch\n' "$HERMES_PATCH_SHA256" > "$D/patch.sha256"
-cat > "$R/DEBIAN/control" <<CONTROL
-Package: oceanmail-hermes-uucpd
-Version: $HERMES_VERSION
-Architecture: $ARCH
-Maintainer: $MAINTAINER
-Section: net
-Priority: optional
-Depends: $(shlib_depends "$R/usr/bin/uucpd" "$R/usr/bin/uuport"), uucp (>= 1.07-39), psmisc
-Conflicts: uucpd
-Replaces: uucpd
-Provides: uucpd
-Description: HERMES uucpd/uuport for OceanMail Station (pinned, patched)
- Rhizomatica hermes-net uucpd and uuport at $HERMES_NET_SHA with
- OceanMail's tracked session-retirement patch. Only uucpd/uuport are
- shipped; the rest of hermes-net is not. See HERMES_PATCH_NOTICE.md.
-CONTROL
-build_deb "$R"
-
 # ---------------------------------------------------------------- radio units
 RADIO_VERSION="$STATION_VERSION-$DEB_REVISION"
 section "oceanmail-station-radio $RADIO_VERSION (all)"
 R="$WORK/oceanmail-station-radio"
 install_common "$R" oceanmail-station-radio
-for unit in oceanmail-rigctld oceanmail-mercury oceanmail-uucpd; do
+for unit in oceanmail-rigctld oceanmail-mercury; do
     install -D -m 0644 "$PKG_DIR/units/$unit.service" "$R/usr/lib/systemd/system/$unit.service"
     install -D -m 0644 "$PKG_DIR/etc/$unit.default" "$R/etc/default/$unit"
 done
@@ -234,7 +188,7 @@ m oceanmail-radio dialout
 m oceanmail-radio audio
 SYSUSERS
 printf '%s\n' /etc/default/oceanmail-rigctld /etc/default/oceanmail-mercury \
-    /etc/default/oceanmail-uucpd /etc/oceanmail/mercury.ini > "$R/DEBIAN/conffiles"
+    /etc/oceanmail/mercury.ini > "$R/DEBIAN/conffiles"
 cat > "$R/DEBIAN/control" <<CONTROL
 Package: oceanmail-station-radio
 Version: $RADIO_VERSION
@@ -242,12 +196,12 @@ Architecture: all
 Maintainer: $MAINTAINER
 Section: hamradio
 Priority: optional
-Depends: oceanmail-hermes-uucpd, mercury (>= ${MERCURY_MIN_VERSION}~), libhamlib-utils, uucp (>= 1.07-39), postfix, systemd
-Description: OceanMail Station radio services (rigctld, Mercury, uucpd)
+Depends: mercury (>= ${MERCURY_MIN_VERSION}~), libhamlib-utils, systemd
+Description: OceanMail Station radio services (rigctld, Mercury)
  systemd units and configuration for the onboard Station radio path:
- rigctld is the sole owner of the radio's CAT serial port, Mercury keys PTT
- through it over Hamlib NET, and HERMES uucpd carries UUCP over Mercury's
- TNC. Nothing starts until the owner configures the radio and creates
+ rigctld is the sole owner of the radio's CAT serial port and Mercury keys
+ PTT through it over Hamlib NET. The OCP mail link (oceanmail-station-mail)
+ is Mercury's TNC client. Nothing starts until the owner configures the radio and creates
  /etc/oceanmail/radio.configured. Ports are restricted to localhost.
 CONTROL
 cat > "$R/DEBIAN/postinst" <<'POSTINST'
@@ -256,18 +210,13 @@ set -e
 if [ "$1" = configure ]; then
     systemd-sysusers oceanmail-station-radio.conf || true
     systemctl daemon-reload >/dev/null 2>&1 || true
-    # On upgrade, restart uucpd only if it is already running, so it picks up
-    # the new unit's user and sandbox. Stopped units stay stopped.
-    if [ -n "$2" ]; then
-        systemctl try-restart oceanmail-uucpd.service >/dev/null 2>&1 || true
-    fi
 fi
 POSTINST
 cat > "$R/DEBIAN/prerm" <<'PRERM'
 #!/bin/sh
 set -e
 if [ "$1" = remove ]; then
-    for u in oceanmail-uucpd oceanmail-mercury oceanmail-rigctld; do
+    for u in oceanmail-mercury oceanmail-rigctld; do
         systemctl stop "$u.service" >/dev/null 2>&1 || true
         systemctl disable "$u.service" >/dev/null 2>&1 || true
     done
@@ -284,11 +233,10 @@ install_common "$R" oceanmail-station-mail
 install -D -m 0755 "$PKG_DIR/mail/oceanmail-station-setup" "$R/usr/sbin/oceanmail-station-setup"
 install -D -m 0755 "$PKG_DIR/mail/oceanmail-peer" "$R/usr/sbin/oceanmail-peer"
 install -D -m 0755 "$PKG_DIR/mail/oceanmail-station-doctor" "$R/usr/sbin/oceanmail-station-doctor"
-install -D -m 0755 "$PKG_DIR/mail/rmail" "$R/usr/lib/oceanmail/rmail"
 for page in oceanmail-station-setup oceanmail-peer oceanmail-station-doctor; do
     install_man8 "$R" "$page"
 done
-for unit in oceanmail-ocp.service oceanmail-uucp-poll.service oceanmail-uucp-poll.timer; do
+for unit in oceanmail-ocp.service; do
     install -D -m 0644 "$PKG_DIR/units/$unit" "$R/usr/lib/systemd/system/$unit"
 done
 install -D -m 0644 "$PKG_DIR/etc/oceanmail-ocp.default" "$R/etc/default/oceanmail-ocp"
@@ -301,7 +249,7 @@ Architecture: all
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, uucp (>= 1.07-39), systemd, init-system-helpers
+Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, systemd, init-system-helpers
 Description: OceanMail Station mail path (Postfix to OCP over Mercury)
  Wires Postfix to OCP (OceanMail Custody Protocol) over the Mercury TNC,
  the mail path between Stations. oceanmail-station-setup sets the
@@ -310,8 +258,7 @@ Description: OceanMail Station mail path (Postfix to OCP over Mercury)
  known peers and calls a peer when mail is queued for it; every call sends
  queued mail and pulls the peer's mail for this Station. Received mail is
  handed to the local Postfix. Postfix listens on loopback only; LAN
- submission is not configured. The earlier UUCP path (uucp-poll timer,
- rmail) is still shipped but no longer enabled; it will be removed.
+ submission is not configured.
 CONTROL
 {
 cat <<'POSTINST'
@@ -325,33 +272,9 @@ if [ "$1" = configure ]; then
 POSTINST
 dsh_postinst oceanmail-ocp.service
 cat <<'POSTINST'
-    # Upgrade of a configured Station from the UUCP path: move every UUCP peer
-    # route to OCP (same peer, same domains), add the ocp pipe and turn the
-    # OCP link on before UUCP is retired, so outbound mail keeps a transport.
-    T=/etc/postfix/oceanmail-transport
-    if [ -f /etc/oceanmail/station.conf ] && [ -f "$T" ] && grep -q '[[:space:]]uucp:' "$T"; then
-        for p in $(awk '$2 ~ /^uucp:/ {sub(/^uucp:/, "", $2); print $2}' "$T" | sort -u); do
-            printf '%s' "$p" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$' || continue
-            install -d -o oceanmail -g oceanmail -m 0750 "/var/spool/oceanmail/ocp/out/$p"
-        done
-        sed -i 's/^\([^#[:space:]][^[:space:]]*[[:space:]]\{1,\}\)uucp:/\1ocp:/' "$T"
-        postmap "$T" || true
-        if [ -z "$(postconf -M ocp/unix 2>/dev/null)" ]; then
-            postconf -M 'ocp/unix=ocp unix - n n - - pipe flags=q user=oceanmail argv=/usr/bin/oceanmail-ocp enqueue /var/spool/oceanmail/ocp $nexthop $sender $recipient' || true
-        fi
-        systemctl reload postfix.service >/dev/null 2>&1 || true
-        deb-systemd-helper enable oceanmail-ocp.service >/dev/null 2>&1 || true
-        # Mercury serves one TNC client: the OCP link replaces uucpd.
-        systemctl disable oceanmail-uucpd.service >/dev/null 2>&1 || true
-    fi
     if [ "$(systemctl is-enabled oceanmail-ocp.service 2>/dev/null || true)" = enabled ]; then
-        # Starting it stops oceanmail-uucpd (Conflicts=); mail already in the
-        # UUCP spool stays there (uustat -a).
         systemctl restart oceanmail-ocp.service >/dev/null 2>&1 || true
     fi
-    # The UUCP poll timer is retired (unit still shipped until UUCP is removed).
-    deb-systemd-helper disable oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
-    systemctl disable --now oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
 fi
 POSTINST
 } > "$R/DEBIAN/postinst"
@@ -359,22 +282,12 @@ cat > "$R/DEBIAN/prerm" <<'PRERM'
 #!/bin/sh
 set -e
 if [ "$1" = remove ]; then
-    systemctl stop oceanmail-ocp.service oceanmail-uucp-poll.timer oceanmail-uucp-poll.service >/dev/null 2>&1 || true
+    systemctl stop oceanmail-ocp.service >/dev/null 2>&1 || true
 fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
-dsh_postrm "$R" oceanmail-ocp.service oceanmail-uucp-poll.timer
+dsh_postrm "$R" oceanmail-ocp.service
 build_deb "$R"
-
-# ---------------------------------------------------------------- uucp fork
-if [ "${BUILD_UUCP:-0}" = 1 ]; then
-    section "uucp (Rhizomatica fork $UUCP_SHA, $ARCH)"
-    git clone --quiet https://github.com/Rhizomatica/uucp.git "$WORK/uucp"
-    git -C "$WORK/uucp" checkout --quiet --detach "$UUCP_SHA"
-    test "$(git -C "$WORK/uucp" rev-parse HEAD)" = "$UUCP_SHA"
-    (cd "$WORK/uucp" && dpkg-buildpackage -b -us -uc >/dev/null)
-    cp "$WORK"/uucp_*.deb "$OUT/"
-fi
 
 # ---------------------------------------------------------------- mercury
 if [ "${BUILD_MERCURY:-0}" = 1 ]; then

@@ -460,7 +460,6 @@ def main() -> int:
             'No RF, GUI, Windows, macOS or ARM runtime evidence.',
             'LLVM coverage measures Rust tests, not no-radio Docker workflows or Python-driven HTTP execution.',
             'Semgrep rules are limited syntactic review leads, not a complete security audit.',
-            'Upstream HERMES patch is inventoried/hashed, excluded from owned-source lint and coverage.',
             'Docker base-image/apt/upstream dependency advisories are not covered by Cargo/pip audits.',
             'Direct tool pins and captured resolutions are not complete transitive reproducibility.',
         ],
@@ -580,11 +579,6 @@ def main() -> int:
                         + ['test', '--locked', *selector, '--', '--format', 'pretty'],
                         'rust-tests',
                     )
-    check(
-        'readiness-tests',
-        ['python3', 'scripts/test-phase4i-snapshot-readiness.py', '-v'],
-        'python-tests',
-    )
     built = check(
         'auth-build', cargo + ['build', '--locked', '--message-format=json'], 'cargo'
     )

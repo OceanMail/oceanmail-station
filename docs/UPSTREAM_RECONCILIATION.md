@@ -1,5 +1,10 @@
 # HERMES / Mercury reconciliation — 2026-09-26
 
+> **Historical.** The Station runs on OCP only since 2026-12-08. HERMES
+> (`uucpd`/`uuport`/`uuxcomp`), its temporary patch and the Taylor UUCP fork
+> were removed; files named below are in Git history. Mercury remains, at the
+> pin in [UPSTREAM_BASELINE.md](UPSTREAM_BASELINE.md).
+
 These inputs merged on 2026-09-26 in
 [Station PR #3](https://github.com/OceanMail/oceanmail-station/pull/3), based on
 public main `77974bc617b07a707e9381399477eae93061f645`. The public PR records

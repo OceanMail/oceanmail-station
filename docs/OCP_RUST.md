@@ -1,6 +1,6 @@
 # OCP 0.1 in the Station (Rust, prototype)
 
-Status: **prototype, off by default.** UUCP (HERMES/Taylor) remains the running mail path (ADR-014 Acceptance). Wire format: `oceanmail-project` `docs/specifications/ocp-draft.md`. Wire-compatible with the Python S0 prototype `lab/s0-sim/ocp.py`.
+Status: **prototype (0.x).** `oceanmail-ocp station` (unit `oceanmail-ocp.service`) is the Station's only mail path since #93; UUCP was removed. The in-daemon responder below stays a lab switch, off by default. Wire format: `oceanmail-project` `docs/specifications/ocp-draft.md`. Wire-compatible with the Python S0 prototype `lab/s0-sim/ocp.py`.
 
 Analogy: Mercury is the courier van that signs for every box; OCP is the packing list, the "send me these" note and the receipt slip.
 
@@ -53,7 +53,7 @@ reliable stream.
 | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
 | `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store; a larger one not already held gets `CUSTODY 2`. Not the ADR-016 network size limits, which are set later from measurement |
 
-A bad value fails startup. With `responder`, items that get custody are **held in the store, not delivered** to any mailbox: the hand-off from OCP store to mail delivery, and what feeds the caller side's queue, are not decided yet. Mercury serves one TNC client, so do not run the OCP responder and HERMES uucpd on the same modem.
+A bad value fails startup. With `responder`, items that get custody are **held in the store, not delivered** to any mailbox: the hand-off from OCP store to mail delivery, and what feeds the caller side's queue, are not decided yet. Mercury serves one TNC client, so do not run the in-daemon responder and `oceanmail-ocp.service` on the same modem.
 
 ## Measurement (ADR-014 rule 6)
 

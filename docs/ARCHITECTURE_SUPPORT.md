@@ -38,8 +38,6 @@ the aarch64 CI job still passes.
 
 ## Not yet covered
 
-The laboratory Docker images under `lab/` build on `debian`/x86 base images and
-have not yet been validated or published for arm64. Running the full no-radio
-lab acceptance on ARM (multi-arch base images, building HERMES `uucpd`/`uuxcomp`
-for arm64) is tracked as separate follow-up work; this document covers the
-Station Rust components only.
+The boat packages and the two-Station OCP mail test run on native arm64
+runners (`station-debs.yml`). Other laboratory images under `lab/` are not
+validated for arm64; this document covers the Station Rust components.
