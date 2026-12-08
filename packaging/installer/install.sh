@@ -150,20 +150,14 @@ printf 'deb [trusted=yes] file:%s ./\n' "$REPO" >"$LIST"
 # Only the bundle is used as a source, so this works on a boat with no
 # internet and never pulls a different version from elsewhere.
 APT_OPTS="-o Dir::Etc::SourceList=$LIST -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0"
-# A previous install held uucp; release it so a newer bundled uucp can be
-# installed (apt-get -y refuses to change held packages). Held again below.
-apt-mark unhold uucp >>"$LOG" 2>&1 || true
 # shellcheck disable=SC2086
 {
     apt-get $APT_OPTS update
     apt-get $APT_OPTS install -y --no-install-recommends \
-        oceanmail-station oceanmail-station-mail oceanmail-station-radio oceanmail-hermes-uucpd mercury uucp curl
+        oceanmail-station oceanmail-station-mail oceanmail-station-radio mercury curl
 } >>"$LOG" 2>&1 || { tail -n 30 "$LOG" >&2; die "package installation failed; see $LOG"; }
-# The Station needs the Rhizomatica UUCP fork; keep Debian's uucp from
-# replacing it on a later apt upgrade.
-apt-mark hold uucp >>"$LOG" 2>&1
 dpkg-query -W -f '  ${Package} ${Version}\n' oceanmail-station oceanmail-station-mail \
-    oceanmail-station-radio oceanmail-hermes-uucpd mercury uucp postfix
+    oceanmail-station-radio mercury postfix
 
 [ "$PACKAGES_ONLY" = 0 ] || { say ""; say "Packages installed. Set up with: oceanmail-station-setup (man 8 oceanmail-station-setup)"; exit 0; }
 

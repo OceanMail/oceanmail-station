@@ -6,8 +6,8 @@
   mercury_tnc.py listen --port P --mycall B -- CMD...   (spawns CMD per call,
                                                          its stdin/stdout = link)
 
-`call` is what NNCP's "|command" address runs (nncp-call). `listen` keeps a
-listener up and runs one CMD (e.g. `nncp-daemon -ucspi`) per inbound session.
+`call` runs as the caller's link. `listen` keeps a listener up and runs one
+CMD (e.g. `ocp.py recv`) per inbound session.
 Teardown: when the local program closes its output, the adapter sends
 DISCONNECT and waits for DISCONNECTED (Mercury >= 1.9.23: one notice).
 Lab use only (S0 simulator).

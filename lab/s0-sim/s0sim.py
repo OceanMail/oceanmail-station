@@ -18,9 +18,8 @@ noise floor except during a real collision (two neighbours keyed at once),
 where both links' noise adds, as it would on air.
 
 Time: the sim owns virtual time (20 ms per block) and paces it to wall clock
-(speed 1.0 by default), because the transports on top of Mercury (UUCP, NNCP,
-the thin layer) run on wall-clock timers. Lateness against wall clock is
-recorded; a run with large lateness is flagged, not hidden.
+(speed 1.0 by default), because the transport on top of Mercury (OCP) runs
+on wall-clock timers. Lateness against wall clock is recorded; a run with large lateness is flagged, not hidden.
 
 Control: a line-oriented UNIX socket (--control) accepts
     blackout <a-b|all> <seconds>   feed silence into the link(s): the far end

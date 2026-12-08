@@ -6,13 +6,11 @@ Debian packages under systemd; containers are for the lab only.
 | Package | Arch | Contents |
 | --- | --- | --- |
 | `oceanmail-station` | amd64/arm64 | Station service, evidence tools, `oceanmail-station.service`, `oceanmail` user |
-| `oceanmail-hermes-uucpd` | amd64/arm64 | HERMES `uucpd`/`uuport` at the exact pin with the tracked retirement patch (only these two binaries) |
-| `oceanmail-station-radio` | all | `oceanmail-rigctld`, `oceanmail-mercury`, `oceanmail-uucpd` units, `/etc/oceanmail/mercury.ini`, `oceanmail-radio` user |
-| `oceanmail-station-mail` | all | `oceanmail-station-setup`, `oceanmail-peer`, `oceanmail-ocp.service` (OCP mail link); the old UUCP `rmail` and `oceanmail-uucp-poll.timer` are shipped but not enabled |
-| `uucp` | amd64/arm64 | Rhizomatica Taylor UUCP fork, built from its own `debian/` (`BUILD_UUCP=1`) |
+| `oceanmail-station-radio` | all | `oceanmail-rigctld`, `oceanmail-mercury` units, `/etc/oceanmail/mercury.ini`, `oceanmail-radio` user |
+| `oceanmail-station-mail` | all | `oceanmail-station-setup`, `oceanmail-peer`, `oceanmail-station-doctor`, `oceanmail-ocp.service` (OCP mail link) |
 | `mercury` | amd64/arm64 | Unmodified Rhizomatica Mercury v1.9.27 CLI daemon via upstream `make install` (`BUILD_MERCURY=1`). Upstream v1.9.27 publishes no Linux `.deb`, and its `debian/` also builds the Go GUI |
 
-Build on Debian 13 with Rust 1.98.1: `BUILD_UUCP=1 BUILD_MERCURY=1 packaging/build-debs.sh OUT_DIR`.
+Build on Debian 13 with Rust 1.98.1: `BUILD_MERCURY=1 packaging/build-debs.sh OUT_DIR`.
 CI (`station-debs.yml`) builds on native amd64 and arm64 runners and runs
 `packaging/ci-install-smoke.sh` in a fresh Debian 13 container.
 
@@ -33,7 +31,7 @@ sudo sh oceanmail-station-installer-VERSION-ARCH.run --yes \
 
 It checks it is on Debian 13 of the right architecture with systemd, verifies
 its own checksum, installs from the bundle only (never from other sources),
-holds `uucp` at the Rhizomatica fork, runs `oceanmail-station-setup` and
+runs `oceanmail-station-setup` and
 `oceanmail-peer`, and finishes with `oceanmail-station-doctor`. Running it
 again upgrades the packages and keeps the setup. The radio is set up after
 with `oceanmail-radio-setup`. Build it with
@@ -48,7 +46,7 @@ radio CAT serial <- oceanmail-rigctld (sole serial owner, 127.0.0.1:4532)
                         ^ Hamlib NET (model 2) PTT
 radio audio <-> oceanmail-mercury (TNC 127.0.0.1:8300; other hosts refused)
                         ^ VARA-compatible TNC
-               oceanmail-uucpd (-o none: never keys the radio)  <- uucico/uuport
+               oceanmail-ocp.service (OCP link; never keys the radio)  <- OCP spool <- Postfix ocp pipe
 Postfix <- oceanmail-station (queue observer, loopback API)
 ```
 
@@ -88,8 +86,7 @@ oceanmail-peer add gw1 --mail-domain <gateway domain> --default-route
 ```
 
 `oceanmail-station-setup` records the Grid name (the call sign, stored
-lowercase per ADR-011) as the UUCP node name, points UUCP's `HFP` port at
-HERMES `uuport -c \Z` (one uucpd serves every peer), sets Postfix to deliver
+lowercase per ADR-011; OCP's call sign), sets Postfix to deliver
 the Station's own domain locally, listen on 127.0.0.1 only and route other
 domains through `transport_maps`. The Grid name is fixed after setup; a
 second run with another name is refused without `--force`.
@@ -107,8 +104,8 @@ mail is queued for it (`--poll-s`, default 30 s) or a pull is due
 (`--pull-s`, default 3600 s). Every call is an OCP 0.2 two-way session: queued
 mail goes out and everything the peer has queued for this Station is pulled
 in the same call. Received items are handed to Postfix with `sendmail`
-(logged as `handed_to_postfix`, not delivery). It conflicts with
-`oceanmail-uucpd.service` (Mercury serves one TNC client). Nothing starts
+(logged as `handed_to_postfix`, not delivery). Mercury serves one TNC
+client, and this is it. Nothing starts
 before `/etc/oceanmail/radio.configured` exists. Settings:
 `/etc/default/oceanmail-ocp`.
 

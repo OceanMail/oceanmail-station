@@ -46,7 +46,7 @@ The client may operate:
 
 OceanMail Station is the vessel/onboard persistent communications and synchronization service. It is independent of any individual user's laptop and should be able to run autonomously on a headless Linux system.
 
-The Station owns OceanMail communications policy/state, background work, transport correlation/evidence, local synchronization state, and vessel-level network observations. It coordinates and observes durable mail/store-and-forward state provided by Postfix, Taylor UUCP, mailbox storage, and later transports rather than duplicating those authoritative payload stores merely to create an OceanMail queue.
+The Station owns OceanMail communications policy/state, background work, transport correlation/evidence, local synchronization state, and vessel-level network observations. It coordinates and observes durable mail/store-and-forward state provided by Postfix, the OCP spool, mailbox storage, and later transports rather than duplicating those authoritative payload stores merely to create an OceanMail queue.
 
 ### OceanMail Server
 
@@ -381,8 +381,8 @@ OceanMail Station has two major functional planes connected through a small Stat
     -----------------------          --------------------
     SMTP/Postfix                     station/peer discovery
     Dovecot/mailbox storage          topology/observations
-    HERMES uuxcomp/crmail            relay policy
-    Taylor UUCP                      gateway policy
+    OCP (custody, spool)             relay policy
+                                     gateway policy
     Mercury                          OChat Grid behavior
     durable store/queue coordination reputation/telemetry
     HF/IP/future VHF                 map/network statistics
@@ -395,7 +395,7 @@ The distinction is policy versus execution:
 - the **STORE / TRANSPORT Plane** coordinates durable mail/store-and-forward state and performs accepted transfers using the available transport machinery;
 - upstream HERMES, Mercury, UUCP, Postfix, Dovecot, and later transport/store adapters should not absorb OceanMail-specific relay, gateway, OChat, reputation, or network-policy logic merely for convenience.
 
-The STORE / TRANSPORT Plane treats Postfix, Taylor UUCP, Dovecot/mailbox storage, and later transport stores as authoritative for the payloads they hold. OceanMail-owned Station state may persist correlation mappings, policy decisions, evidence, budgets, and other metadata, but must not create a parallel payload queue when an existing durable store already provides the authoritative transfer state.
+The STORE / TRANSPORT Plane treats Postfix, the OCP spool, Dovecot/mailbox storage, and later transport stores as authoritative for the payloads they hold. OceanMail-owned Station state may persist correlation mappings, policy decisions, evidence, budgets, and other metadata, but must not create a parallel payload queue when an existing durable store already provides the authoritative transfer state.
 
 Examples of GRID/CONTROL-to-STORE/TRANSPORT decisions include selecting a useful peer/gateway, accepting relay custody, applying Emergency precedence and ordinary fairness, and deciding whether local resource policy permits a transfer. STORE/TRANSPORT reports evidence back to GRID/CONTROL, such as bytes moved, peer/link used, success/failure, timestamps, and measurable link quality.
 

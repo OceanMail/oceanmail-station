@@ -22,8 +22,8 @@ The organization role split and architecture-escalation process are defined by `
 ## Station boundaries
 
 - Preserve the STORE / TRANSPORT versus GRID / CONTROL separation in `docs/STATION_ARCHITECTURE.md`.
-- Do not duplicate authoritative payload stores/queues already owned by Postfix, Taylor UUCP, Dovecot/mailbox storage, HERMES/Mercury, or later accepted store/transport components.
-- HERMES and Mercury remain upstream-first dependencies. Keep exact accepted pins and downstream integration deltas explicit, narrow, auditable, provenance-tracked, and license-preserving.
+- Do not duplicate authoritative payload stores/queues already owned by Postfix, the OCP spool, Dovecot/mailbox storage, Mercury, or later accepted store/transport components.
+- Mercury remains an upstream-first dependency. Keep exact accepted pins and downstream integration deltas explicit, narrow, auditable, provenance-tracked, and license-preserving.
 - Do not start physical-radio Phase 5 work without explicit owner/project-lead authorization.
 
 ## Current mail policy
@@ -48,10 +48,10 @@ The organization role split and architecture-escalation process are defined by `
 Never claim stronger evidence than the source proves.
 
 - `left_postfix_queue` is Postfix disappearance only.
-- `uucp_job_created` proves exact queued Taylor work only.
+- OCP custody (`custody-given.jsonl`) proves the next hop holds a fingerprint-verified durable copy only; `handed_to_postfix` is not delivery.
 - caller/process success is not remote receipt.
 - `remote_mailbox_receipt_observed` is exact far-side mailbox evidence, not human-read status.
-- Phase 4I `returned_remote_receipt_observed` proves returned laboratory receipt arrival/validation/correlation at trust `lab_peer_transport_unverified`; it is not production cryptographic peer authentication.
+- `returned_remote_receipt_observed` has no recorder since the UUCP removal; it must stay empty until one exists, and lab receipts are never production cryptographic peer authentication.
 
 ## Security/API discipline
 

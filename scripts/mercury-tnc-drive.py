@@ -31,8 +31,7 @@ B_CTRL, B_DATA = 8400, 8401
 PAYLOAD = int(os.environ.get("PAYLOAD", "1024"))
 TIMEOUT = float(os.environ.get("TIMEOUT", "180"))
 NOTICES = int(os.environ.get("DISCONNECT_NOTICES", "1"))
-# Matches HERMES uucpd's 90 s no-DISCONNECTED fallback: a lab teardown slower
-# than this would also be misjudged by uucpd.
+# A clean lab teardown at fast rungs ends well inside 90 s; slower is a failure.
 TEARDOWN_TIMEOUT = float(os.environ.get("TEARDOWN_TIMEOUT", "90"))
 if NOTICES not in (1, 2):
     sys.exit("DISCONNECT_NOTICES must be 1 or 2")
@@ -79,7 +78,7 @@ def disconnected(line):
 
 def teardown(a, b):
     started = time.monotonic()
-    # One deadline for both peers: HERMES falls back after its own fixed
+    # One deadline for both peers: a TNC client falls back after its own fixed
     # bound, so B's wait must not extend the time A is allowed.
     deadline = started + TEARDOWN_TIMEOUT
 

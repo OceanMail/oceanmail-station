@@ -14,7 +14,7 @@ oceanmail-peer \- manage the Stations this Station exchanges mail with
 .B oceanmail-peer list
 .SH DESCRIPTION
 .B oceanmail-peer
-adds and removes the other Stations that mail is exchanged with over UUCP.
+adds and removes the other Stations that mail is exchanged with over OCP.
 Peers are named by Grid name.
 Each mail domain has exactly one next hop; addresses never carry routes.
 .PP
@@ -24,15 +24,15 @@ first, and run this tool as root.
 .SH COMMANDS
 .TP
 .BI add " GRID-NAME " \-\-mail-domain " DOMAIN"
-Write a UUCP system entry for
+Create the OCP queue for
 .I GRID-NAME
 and route
 .I DOMAIN
 to it in Postfix.
-Calls go through port HFP, that is HERMES uuport, uucpd and the modem.
-The only command the peer may run on this Station is
-.BR rmail ,
-which can only deliver mail.
+.B oceanmail-ocp.service
+answers calls only from peers that have a queue, and calls a peer when
+mail is queued for it.
+Received items are handed to the local Postfix.
 .TP
 .B \-\-default-route
 With
@@ -40,14 +40,16 @@ With
 also send all other non-local mail to this peer, for a gateway Station.
 .TP
 .BI remove " GRID-NAME"
-Delete the peer's UUCP entry and its mail routes.
+Delete the peer's mail routes and move its queue out of use.
+Mail still queued for it is kept under
+.IR /var/spool/oceanmail/ocp/removed/ .
 .TP
 .B list
 Show the configured peers.
 .SH FILES
 .TP
-.I /etc/uucp/sys
-One marked block per peer.
+.I /var/spool/oceanmail/ocp/out/
+One queue directory per peer; this is the peer list.
 .TP
 .I /etc/postfix/oceanmail-transport
 Mail routes; rebuilt with

@@ -1,11 +1,18 @@
-FROM oceanmail-mail-lab:phase2b
+FROM debian:trixie
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends dovecot-imapd \
-    && usermod -a -G mail bob \
+RUN printf '%s\n' \
+       'postfix postfix/mailname string station.test' \
+       'postfix postfix/main_mailer_type select Local only' \
+       | debconf-set-selections \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postfix dovecot-imapd procps ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+RUN id bob >/dev/null 2>&1 || useradd --create-home --shell /usr/sbin/nologin bob \
+    && id alice >/dev/null 2>&1 || useradd --create-home --shell /usr/sbin/nologin alice \
+    && usermod -a -G mail bob
 
 RUN test -x /usr/sbin/postfix \
     && test -x /usr/sbin/dovecot \

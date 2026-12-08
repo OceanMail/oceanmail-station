@@ -23,7 +23,7 @@ with no SQLite or path detail).
 | Route | Permission | Scope |
 | --- | --- | --- |
 | `GET /api/v1/link` | `station_status_read` | Vessel-wide link and radio summary. No message content or addresses. |
-| `GET /api/v1/link/attempts?remote_system=&limit=` | `station_status_read` | Transport attempt records with their events, newest first. `limit` 1..=500, default 50. |
+| `GET /api/v1/link/attempts?remote_system=&limit=` | `station_status_read` | Transport attempt records; empty until an OCP session recorder feeds the Station database. `limit` 1..=500, default 50. |
 | `GET /api/v1/messages/{observation_id}/evidence` | `outbound_evidence_read` | Evidence trail for one observed outbound job. |
 | `GET /api/v1/messages/evidence?message_id=` | `outbound_evidence_read` | Same trail, looked up through the recorded Message-ID map. |
 
@@ -99,11 +99,9 @@ The trail always lists these steps in this order:
 | --- | --- | --- | --- |
 | `accepted_into_station_postfix` | daemon queue observer | job seen in local Postfix | any transfer |
 | `left_postfix_queue` | daemon queue observer | job disappeared between two observations | why it left; handoff; transmission |
-| `uucp_job_created` | `oceanmail-uucp-evidence record` | exact Taylor UUCP job queued | transfer |
-| `queued_at_transport_attempt_start` | `oceanmail-uucp-evidence attempt-snapshot` | mapped job was queued when a uucico attempt began | that it was sent in that attempt |
 | `sent_over_link` | **none** | nothing | always empty |
-| `remote_mailbox_receipt_observed` | `oceanmail-remote-receipt-evidence` | exact message in far-side mailbox (lab) | human reading |
-| `returned_remote_receipt_observed` | `oceanmail-returned-receipt-evidence` | returned receipt validated and correlated; `trust_state` is `lab_peer_transport_unverified` | production peer authentication; reading |
+| `remote_mailbox_receipt_observed` | **none** (the UUCP-era lab recorder was removed) | nothing | always empty |
+| `returned_remote_receipt_observed` | **none** (the UUCP-era lab recorder was removed) | nothing | always empty |
 | `read_by_recipient` | **none** | nothing | always empty |
 
 - A step is `recorded: true` only when its own recorder wrote a row for this
@@ -114,17 +112,20 @@ The trail always lists these steps in this order:
   Station (table absent), which is different from "ran, no row".
 - `strongest_recorded_step` is the last recorded step in list order. Earlier
   steps may still be empty; they are not implied.
-- The attempt record shows `attempt_process_outcome` as recorded. Process
-  success is not receipt.
+- Rows left in tables of the removed UUCP-era recorders are never read.
+- The OCP link keeps its custody records in its spool
+  (`custody-given.jsonl`, `custody-received.jsonl`, `handed-to-postfix.jsonl`).
+  The trail does not read them yet, and the Message-ID index
+  (`observed_message_identities`) has no recorder now, so Message-ID lookup
+  finds only rows an earlier recorder wrote.
 
 ## Link and radio
 
-`/api/v1/link` groups transport attempts by remote UUCP system:
-`attempts_recorded`, `attempts_without_finish`, last start/finish, last process
-success and failure, last `transport_progress_observed` event. An attempt with
-no recorded finish is reported as `no_finish_recorded`, not "connected"; a
-crashed caller leaves the same state. An unknown recorded outcome is reported
-as a failure, never a success.
+`/api/v1/link` reports `transport_recorder_present: false` and an empty
+`remote_systems` list, and `/api/v1/link/attempts` an empty `attempts` list:
+the OCP link records its sessions in its spool, not in the Station database,
+and this API does not read them yet. An empty list is not proof that no call
+happened. (The UUCP caller-attempt recorder this view used was removed.)
 
 `radio` comes from an optional read-only Hamlib `rigctld` observer
 (`src/radio_observer.rs`):
@@ -143,8 +144,8 @@ as a failure, never a success.
 - Radio state is not message evidence.
 
 `not_available` lists what the link view cannot show today: Mercury modem
-state (HERMES owns Mercury's control port), per-message RF transmission, and
-Grid peer state.
+state (the OCP link owns Mercury's control port), OCP session records,
+per-message RF transmission, and Grid peer state.
 
 ## Validation
 
@@ -155,17 +156,17 @@ python3 scripts/test-status-api.py
 ```
 
 STATIC / UNIT: trail never infers empty steps from later ones; reappeared is
-not departure; absent recorder tables; attempt states including unknown
-outcome; auth before lookup (missing DB still yields 401/403); role does not
+not departure; rows in removed recorder tables are ignored; steps without a
+recorder stay empty; auth before lookup (missing DB still yields 401/403); role does not
 grant; rigctld parser fail-closed cases; only `get_*` commands sent to a fake
 rigctld; non-loopback rigctld address rejected.
 
 INTEGRATION: real Station process with fake postqueue and fake rigctld;
-evidence written by the real recorder binaries; daemon-observed Postfix
-departure; Message-ID lookup; observer failure keeps the stale snapshot and
+daemon-observed Postfix departure; Message-ID lookup from one test-written
+identity row; link view reports no recorder; observer failure keeps the stale snapshot and
 reports the error; no secret in logs/SQLite. A manual check against Hamlib
 4.5.5 `rigctld -m 1` (dummy rig) on 2026-12-05 returned frequency and mode
 and `get_ptt: RPRT -11`, which the API reports as `ptt_active: null`.
 
-LIVE / PRODUCT: none. No real radio, modem, HERMES/Mercury session, Desktop GUI
+LIVE / PRODUCT: none. No real radio, modem, Mercury session, Desktop GUI
 or LAN service was exercised.

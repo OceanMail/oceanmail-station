@@ -8,8 +8,12 @@
 //! - Each trail step is filled only from its own recorder's rows.
 //! - A step with no row stays `recorded: false`, even when a later step is
 //!   recorded. Nothing is inferred backwards or forwards.
-//! - Steps with no recorder at all (`sent_over_link`, `read_by_recipient`)
-//!   are always empty and say so.
+//! - Steps with no recorder at all (`sent_over_link`,
+//!   `remote_mailbox_receipt_observed`, `returned_remote_receipt_observed`,
+//!   `read_by_recipient`) are always empty and say so.
+//! - The OCP link (`oceanmail-ocp station`) keeps its session and custody
+//!   records in its spool, not in this database; this API does not read them
+//!   yet, so link attempts are reported as not recorded.
 
 use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, StationPermission};
 use crate::radio_observer::SharedRadioObservation;
@@ -137,190 +141,35 @@ fn db<T>(result: rusqlite::Result<T>) -> Result<T, StatusError> {
 
 // ---------------------------------------------------------------- link
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct AttemptEvent {
-    pub event_id: i64,
-    pub observed_at_unix: i64,
-    pub event_type: String,
-    pub evidence_source: Option<String>,
-    pub metric_name: Option<String>,
-    pub metric_value: Option<i64>,
-    pub detail: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct TransportAttempt {
-    pub attempt_id: String,
-    pub remote_system: String,
-    pub adapter: String,
-    pub started_at_unix: i64,
-    pub finished_at_unix: Option<i64>,
-    pub process_exit_code: Option<i64>,
-    /// `no_finish_recorded` | `process_exit_success` | `process_exit_failure`.
-    /// `no_finish_recorded` is not "connected": a crashed caller never records
-    /// a finish. Process success is not remote receipt.
-    pub recorded_state: String,
-    pub mapped_jobs_queued_at_start: i64,
-    pub events: Vec<AttemptEvent>,
-}
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct RemoteSystemLink {
-    pub remote_system: String,
-    pub attempts_recorded: i64,
-    pub attempts_without_finish: i64,
-    pub last_started_at_unix: i64,
-    pub last_finished_at_unix: Option<i64>,
-    pub last_process_success_at_unix: Option<i64>,
-    pub last_process_failure_at_unix: Option<i64>,
-    pub last_progress_at_unix: Option<i64>,
-}
-
 #[derive(Debug, Serialize)]
 pub struct LinkSummary {
     pub source: &'static str,
     pub observed_at_unix: i64,
+    /// No link recorder writes to the Station database (see LINK_NOTE).
     pub transport_recorder_present: bool,
-    pub remote_systems: Vec<RemoteSystemLink>,
+    /// Always empty until an OCP session recorder feeds this database.
+    pub remote_systems: Vec<Value>,
     pub radio: Value,
     pub not_available: Vec<&'static str>,
     pub note: &'static str,
 }
 
-const LINK_NOTE: &str = "Transport attempts are Taylor UUCP caller (uucico) process records. \
-Process success is not remote receipt; an attempt without a recorded finish is not proof of a live link.";
+const LINK_NOTE: &str = "The Station's link is OCP over Mercury (oceanmail-ocp.service). It records \
+sessions and custody in its spool (custody-given.jsonl, custody-received.jsonl, handed-to-postfix.jsonl), \
+not in the Station database, and this API does not read them yet. No attempt listed is not proof of no link.";
 
 const LINK_GAPS: &[&str] = &[
-    "mercury_modem_state: HERMES owns the Mercury control port; Station has no read path yet",
+    "ocp_session_records: OCP sessions and custody are in the OCP spool; this API does not read them yet",
+    "mercury_modem_state: the OCP link owns the Mercury control port; Station has no read path yet",
     "per_message_rf_transmission: no recorder proves a given message crossed the link",
     "grid_peer_state: GRID/CONTROL peer observations are not implemented",
 ];
-
-pub fn load_link_systems(connection: &Connection) -> Result<Vec<RemoteSystemLink>, StatusError> {
-    if !table_present(connection, "observed_uucp_transport_attempts")? {
-        return Ok(Vec::new());
-    }
-    let events = table_present(connection, "observed_uucp_transport_attempt_events")?;
-    let progress = if events {
-        "(SELECT MAX(e.observed_at_unix) FROM observed_uucp_transport_attempt_events e\n\
-           JOIN observed_uucp_transport_attempts a2 ON a2.attempt_id = e.attempt_id\n\
-          WHERE a2.remote_system = a.remote_system\n\
-            AND e.event_type = 'transport_progress_observed')"
-    } else {
-        "NULL"
-    };
-    let sql = format!(
-        "SELECT a.remote_system, COUNT(*),\n\
-                SUM(CASE WHEN a.finished_at_unix IS NULL THEN 1 ELSE 0 END),\n\
-                MAX(a.started_at_unix), MAX(a.finished_at_unix),\n\
-                MAX(CASE WHEN a.process_outcome = 'process_exit_success' THEN a.finished_at_unix END),\n\
-                MAX(CASE WHEN a.process_outcome = 'process_exit_failure' THEN a.finished_at_unix END),\n\
-                {progress}\n\
-         FROM observed_uucp_transport_attempts a\n\
-         GROUP BY a.remote_system ORDER BY a.remote_system"
-    );
-    let mut statement = db(connection.prepare(&sql))?;
-    let rows = db(statement.query_map([], |row| {
-        Ok(RemoteSystemLink {
-            remote_system: row.get(0)?,
-            attempts_recorded: row.get(1)?,
-            attempts_without_finish: row.get(2)?,
-            last_started_at_unix: row.get(3)?,
-            last_finished_at_unix: row.get(4)?,
-            last_process_success_at_unix: row.get(5)?,
-            last_process_failure_at_unix: row.get(6)?,
-            last_progress_at_unix: row.get(7)?,
-        })
-    }))?;
-    db(rows.collect())
-}
-
-fn recorded_state(outcome: Option<&str>) -> String {
-    match outcome {
-        None => "no_finish_recorded",
-        Some("process_exit_success") => "process_exit_success",
-        // Anything else recorded as an outcome is a failure or unknown; never success.
-        Some(_) => "process_exit_failure",
-    }
-    .to_string()
-}
-
-pub fn load_attempts(
-    connection: &Connection,
-    remote_system: Option<&str>,
-    limit: usize,
-) -> Result<Vec<TransportAttempt>, StatusError> {
-    if !table_present(connection, "observed_uucp_transport_attempts")? {
-        return Ok(Vec::new());
-    }
-    let jobs = table_present(connection, "observed_uucp_attempt_jobs")?;
-    let job_count = if jobs {
-        "(SELECT COUNT(*) FROM observed_uucp_attempt_jobs j WHERE j.attempt_id = a.attempt_id)"
-    } else {
-        "0"
-    };
-    let sql = format!(
-        "SELECT a.attempt_id, a.remote_system, a.adapter, a.started_at_unix,\n\
-                a.finished_at_unix, a.process_exit_code, a.process_outcome, {job_count}\n\
-         FROM observed_uucp_transport_attempts a\n\
-         WHERE (?1 IS NULL OR a.remote_system = ?1)\n\
-         ORDER BY a.started_at_unix DESC, a.attempt_id DESC LIMIT ?2"
-    );
-    let mut statement = db(connection.prepare(&sql))?;
-    let rows = db(
-        statement.query_map(params![remote_system, limit as i64], |row| {
-            let outcome: Option<String> = row.get(6)?;
-            Ok(TransportAttempt {
-                attempt_id: row.get(0)?,
-                remote_system: row.get(1)?,
-                adapter: row.get(2)?,
-                started_at_unix: row.get(3)?,
-                finished_at_unix: row.get(4)?,
-                process_exit_code: row.get(5)?,
-                recorded_state: recorded_state(outcome.as_deref()),
-                mapped_jobs_queued_at_start: row.get(7)?,
-                events: Vec::new(),
-            })
-        }),
-    )?;
-    let mut attempts: Vec<TransportAttempt> = db(rows.collect())?;
-    if table_present(connection, "observed_uucp_transport_attempt_events")? {
-        let mut statement = db(connection.prepare(
-            "SELECT event_id, observed_at_unix, event_type, evidence_source,\n\
-                    metric_name, metric_value, detail\n\
-             FROM observed_uucp_transport_attempt_events\n\
-             WHERE attempt_id = ?1 ORDER BY event_id",
-        ))?;
-        for attempt in &mut attempts {
-            let rows = db(statement.query_map(params![attempt.attempt_id], |row| {
-                Ok(AttemptEvent {
-                    event_id: row.get(0)?,
-                    observed_at_unix: row.get(1)?,
-                    event_type: row.get(2)?,
-                    evidence_source: row.get(3)?,
-                    metric_name: row.get(4)?,
-                    metric_value: row.get(5)?,
-                    detail: row.get(6)?,
-                })
-            }))?;
-            attempt.events = db(rows.collect())?;
-        }
-    }
-    Ok(attempts)
-}
 
 async fn link_summary(
     State(state): State<StatusApiState>,
     headers: HeaderMap,
 ) -> Result<Response, StatusError> {
     authorize(&state, &headers, StationPermission::StationStatusRead)?;
-    let db_path = state.db_path.clone();
-    let (present, systems) = blocking(move || {
-        let connection = open(&db_path)?;
-        let present = table_present(&connection, "observed_uucp_transport_attempts")?;
-        Ok((present, load_link_systems(&connection)?))
-    })
-    .await?;
     let now = crate::now_unix();
     let radio = state.radio.read().await.clone();
     let mut radio = serde_json::to_value(&radio).map_err(|_| StatusError::Unavailable)?;
@@ -332,8 +181,8 @@ async fn link_summary(
         LinkSummary {
             source: "station-sqlite-transport-evidence",
             observed_at_unix: now,
-            transport_recorder_present: present,
-            remote_systems: systems,
+            transport_recorder_present: false,
+            remote_systems: Vec::new(),
             radio,
             not_available: LINK_GAPS.to_vec(),
             note: LINK_NOTE,
@@ -363,17 +212,11 @@ async fn link_attempts(
             return Err(StatusError::BadRequest("invalid remote_system"));
         }
     }
-    let db_path = state.db_path.clone();
-    let attempts = blocking(move || {
-        let connection = open(&db_path)?;
-        load_attempts(&connection, query.remote_system.as_deref(), limit)
-    })
-    .await?;
     Ok(private_response(
         json!({
             "source": "station-sqlite-transport-evidence",
             "limit": limit,
-            "attempts": attempts,
+            "attempts": [],
             "note": LINK_NOTE,
         }),
         StatusCode::OK,
@@ -386,8 +229,6 @@ async fn link_attempts(
 pub const TRAIL_STEPS: &[&str] = &[
     "accepted_into_station_postfix",
     "left_postfix_queue",
-    "uucp_job_created",
-    "queued_at_transport_attempt_start",
     "sent_over_link",
     "remote_mailbox_receipt_observed",
     "returned_remote_receipt_observed",
@@ -449,19 +290,6 @@ const SPECS: &[StepSpec] = &[
         does_not_prove: "Why it left: not handoff, transmission, delivery or success.",
     },
     StepSpec {
-        step: "uucp_job_created",
-        table: Some("observed_uucp_jobs"),
-        proves: "An exact Taylor UUCP job was queued for this message and remote system.",
-        does_not_prove: "Any transfer over the link.",
-    },
-    StepSpec {
-        step: "queued_at_transport_attempt_start",
-        table: Some("observed_uucp_attempt_jobs"),
-        proves: "The mapped UUCP job was queued when a system-level uucico attempt began.",
-        does_not_prove:
-            "That this job was transmitted in that attempt; attempt process success is not receipt.",
-    },
-    StepSpec {
         step: "sent_over_link",
         table: None,
         proves: "Nothing: Station has no per-message transmission recorder.",
@@ -469,17 +297,16 @@ const SPECS: &[StepSpec] = &[
     },
     StepSpec {
         step: "remote_mailbox_receipt_observed",
-        table: Some("observed_remote_receipts"),
-        proves: "The exact message was observed in the far-side mailbox (laboratory recorder).",
-        does_not_prove: "That a person read it.",
+        table: None,
+        proves: "Nothing: Station has no far-side mailbox recorder for the OCP link.",
+        does_not_prove:
+            "Always empty until such a recorder exists; OCP custody is not mailbox receipt.",
     },
     StepSpec {
         step: "returned_remote_receipt_observed",
-        table: Some("observed_returned_receipts"),
-        proves:
-            "A returned receipt arrived, validated structurally and correlated to this message.",
-        does_not_prove:
-            "Production cryptographic peer authentication (see trust_state) or human reading.",
+        table: None,
+        proves: "Nothing: Station has no returned-receipt recorder for the OCP link.",
+        does_not_prove: "Always empty until such a recorder exists; never implies human reading.",
     },
     StepSpec {
         step: "read_by_recipient",
@@ -542,67 +369,6 @@ fn step_records(
                 "last_delivery_state",
             ],
         )?,
-        "uucp_job_created" => rows_as_json(
-            connection,
-            "SELECT observed_at_unix, remote_system, uucp_job_id, queued_bytes\n\
-             FROM observed_uucp_jobs WHERE observation_id = ?1\n\
-             ORDER BY observed_at_unix, remote_system, uucp_job_id",
-            observation_id,
-            &[
-                "observed_at_unix",
-                "remote_system",
-                "uucp_job_id",
-                "queued_bytes",
-            ],
-        )?,
-        "queued_at_transport_attempt_start" => rows_as_json(
-            connection,
-            "SELECT a.started_at_unix, j.attempt_id, j.remote_system, j.uucp_job_id,\n\
-                    j.relationship, a.finished_at_unix, a.process_outcome\n\
-             FROM observed_uucp_attempt_jobs j\n\
-             JOIN observed_uucp_transport_attempts a ON a.attempt_id = j.attempt_id\n\
-             WHERE j.observation_id = ?1 ORDER BY a.started_at_unix, j.attempt_id",
-            observation_id,
-            &[
-                "observed_at_unix",
-                "attempt_id",
-                "remote_system",
-                "uucp_job_id",
-                "relationship",
-                "attempt_finished_at_unix",
-                "attempt_process_outcome",
-            ],
-        )?,
-        "remote_mailbox_receipt_observed" => rows_as_json(
-            connection,
-            "SELECT observed_at_unix, remote_system, uucp_job_id, receipt_kind, evidence_source\n\
-             FROM observed_remote_receipts WHERE observation_id = ?1\n\
-             ORDER BY observed_at_unix, remote_system",
-            observation_id,
-            &[
-                "observed_at_unix",
-                "remote_system",
-                "uucp_job_id",
-                "receipt_kind",
-                "evidence_source",
-            ],
-        )?,
-        "returned_remote_receipt_observed" => rows_as_json(
-            connection,
-            "SELECT observed_at_unix, remote_system, uucp_job_id, receipt_kind,\n\
-                    evidence_source, trust_state\n\
-             FROM observed_returned_receipts WHERE observation_id = ?1\n\
-             ORDER BY observed_at_unix, remote_system",
-            observation_id,
-            &[
-                "observed_at_unix",
-                "remote_system",
-                "uucp_job_id",
-                "receipt_kind",
-                "evidence_source",
-                "trust_state",
-            ],
-        )?,
         _ => Vec::new(),
     })
 }
@@ -652,14 +418,7 @@ pub fn load_evidence_trail(
             Some(table) => table_present(connection, table)?,
             None => false,
         };
-        // Join-based steps need their partner tables too.
-        let partners_present = match spec.step {
-            "queued_at_transport_attempt_start" => {
-                table_present(connection, "observed_uucp_transport_attempts")?
-            }
-            _ => true,
-        };
-        let mut records = if table_present_now && partners_present {
+        let mut records = if table_present_now {
             step_records(connection, spec.step, observation_id, first_seen)?
         } else {
             Vec::new()
@@ -938,7 +697,7 @@ mod tests {
         (root, db)
     }
 
-    /// Mirrors the recorder schemas (lib.rs and src/bin/*-evidence.rs).
+    /// Mirrors the recorder schemas in lib.rs.
     fn full_schema(connection: &Connection) {
         connection
             .execute_batch(
@@ -949,26 +708,8 @@ mod tests {
                  CREATE TABLE observed_outbound_events (event_id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
                    observation_id TEXT, observed_at_unix INTEGER, event_type TEXT, queue_name TEXT,\n\
                    delivery_state TEXT);\n\
-                 CREATE TABLE observed_uucp_jobs (remote_system TEXT, uucp_job_id TEXT,\n\
-                   observation_id TEXT, postfix_queue_id TEXT, uucp_command TEXT,\n\
-                   queued_bytes INTEGER, observed_at_unix INTEGER);\n\
-                 CREATE TABLE observed_uucp_transport_attempts (attempt_id TEXT PRIMARY KEY,\n\
-                   remote_system TEXT, adapter TEXT, started_at_unix INTEGER,\n\
-                   finished_at_unix INTEGER, process_exit_code INTEGER, process_outcome TEXT);\n\
-                 CREATE TABLE observed_uucp_attempt_jobs (attempt_id TEXT, remote_system TEXT,\n\
-                   uucp_job_id TEXT, observation_id TEXT, relationship TEXT);\n\
-                 CREATE TABLE observed_uucp_transport_attempt_events (event_id INTEGER PRIMARY KEY\n\
-                   AUTOINCREMENT, attempt_id TEXT, observed_at_unix INTEGER, event_type TEXT,\n\
-                   evidence_source TEXT, metric_name TEXT, metric_value INTEGER, detail TEXT);\n\
-                 CREATE TABLE observed_remote_receipts (observation_id TEXT, postfix_queue_id TEXT,\n\
-                   remote_system TEXT, uucp_job_id TEXT, message_id TEXT, receipt_kind TEXT,\n\
-                   evidence_source TEXT, observed_at_unix INTEGER);\n\
                  CREATE TABLE observed_message_identities (message_id TEXT PRIMARY KEY,\n\
-                   observation_id TEXT UNIQUE, postfix_queue_id TEXT, observed_at_unix INTEGER);\n\
-                 CREATE TABLE observed_returned_receipts (message_id TEXT, observation_id TEXT,\n\
-                   postfix_queue_id TEXT, remote_system TEXT, uucp_job_id TEXT, receipt_kind TEXT,\n\
-                   evidence_source TEXT, trust_state TEXT, artifact_json TEXT,\n\
-                   observed_at_unix INTEGER);",
+                   observation_id TEXT UNIQUE, postfix_queue_id TEXT, observed_at_unix INTEGER);",
             )
             .unwrap();
     }
@@ -1032,41 +773,30 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// The core rule: a later recorded step never fills an earlier empty one.
+    /// Tables left behind by the removed UUCP-era laboratory recorders are
+    /// never read: their rows fill no step, and no step is inferred.
     #[test]
-    fn later_evidence_never_fills_earlier_empty_steps() {
+    fn rows_in_removed_recorder_tables_are_ignored() {
         let (root, db) = temp_db();
         let connection = Connection::open(&db).unwrap();
         full_schema(&connection);
         insert_job(&connection, 1);
         connection
-            .execute(
-                "INSERT INTO observed_returned_receipts VALUES ('<m@a.test>', ?1, 'ABC123', 'stationb',\n\
-                 'J1', 'mailbox_message_present', 'lab', 'lab_peer_transport_unverified', '{}', 300)",
-                params![OBS],
-            )
+            .execute_batch(&format!(
+                "CREATE TABLE observed_remote_receipts (observation_id TEXT, postfix_queue_id TEXT,\n\
+                   remote_system TEXT, uucp_job_id TEXT, message_id TEXT, receipt_kind TEXT,\n\
+                   evidence_source TEXT, observed_at_unix INTEGER);\n\
+                 INSERT INTO observed_remote_receipts VALUES ('{OBS}', 'ABC123', 'stationb', 'J1',\n\
+                   '<m@a.test>', 'mailbox_message_present', 'lab', 210);"
+            ))
             .unwrap();
         let trail = load_evidence_trail(&connection, OBS).unwrap().unwrap();
         assert_eq!(
             trail.strongest_recorded_step,
-            Some("returned_remote_receipt_observed")
+            Some("accepted_into_station_postfix")
         );
-        for name in [
-            "left_postfix_queue",
-            "uucp_job_created",
-            "queued_at_transport_attempt_start",
-            "sent_over_link",
-            "remote_mailbox_receipt_observed",
-            "read_by_recipient",
-        ] {
-            assert!(!step(&trail, name).recorded, "{name} was inferred");
-        }
-        let returned = step(&trail, "returned_remote_receipt_observed");
-        assert_eq!(
-            returned.records[0]["trust_state"],
-            "lab_peer_transport_unverified"
-        );
-        assert_eq!(returned.first_observed_at_unix, Some(300));
+        let s = step(&trail, "remote_mailbox_receipt_observed");
+        assert!(!s.recorded && !s.recorder_exists && !s.recorder_table_present);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1077,38 +807,26 @@ mod tests {
         full_schema(&connection);
         insert_job(&connection, 0);
         connection
-            .execute_batch(&format!(
+            .execute(
                 "INSERT INTO observed_outbound_events(observation_id, observed_at_unix, event_type)\n\
-                   VALUES ('{OBS}', 120, 'left_postfix_queue');\n\
-                 INSERT INTO observed_uucp_jobs VALUES ('stationb', 'J1', '{OBS}', 'ABC123', 'rmail', 900, 115);\n\
-                 INSERT INTO observed_uucp_transport_attempts VALUES ('A1', 'stationb', 'hermes', 130, 200, 0, 'process_exit_success');\n\
-                 INSERT INTO observed_uucp_attempt_jobs VALUES ('A1', 'stationb', 'J1', '{OBS}', 'queued_at_attempt_start');\n\
-                 INSERT INTO observed_remote_receipts VALUES ('{OBS}', 'ABC123', 'stationb', 'J1', '<m@a.test>', 'mailbox_message_present', 'lab', 210);"
-            ))
+                 VALUES (?1, 120, 'left_postfix_queue')",
+                params![OBS],
+            )
             .unwrap();
         let trail = load_evidence_trail(&connection, OBS).unwrap().unwrap();
-        for name in ["sent_over_link", "read_by_recipient"] {
+        for name in [
+            "sent_over_link",
+            "remote_mailbox_receipt_observed",
+            "returned_remote_receipt_observed",
+            "read_by_recipient",
+        ] {
             let s = step(&trail, name);
             assert!(!s.recorded && !s.recorder_exists && s.records.is_empty());
         }
-        assert!(step(&trail, "left_postfix_queue").recorded);
-        assert_eq!(
-            step(&trail, "left_postfix_queue").first_observed_at_unix,
-            Some(120)
-        );
-        assert!(step(&trail, "uucp_job_created").recorded);
-        let attempt = step(&trail, "queued_at_transport_attempt_start");
-        assert!(attempt.recorded);
-        assert_eq!(
-            attempt.records[0]["attempt_process_outcome"],
-            "process_exit_success"
-        );
-        assert!(step(&trail, "remote_mailbox_receipt_observed").recorded);
-        assert!(!step(&trail, "returned_remote_receipt_observed").recorded);
-        assert_eq!(
-            trail.strongest_recorded_step,
-            Some("remote_mailbox_receipt_observed")
-        );
+        let left = step(&trail, "left_postfix_queue");
+        assert!(left.recorded);
+        assert_eq!(left.first_observed_at_unix, Some(120));
+        assert_eq!(trail.strongest_recorded_step, Some("left_postfix_queue"));
         assert!(!trail.currently_present_in_postfix);
         let _ = fs::remove_dir_all(root);
     }
@@ -1134,69 +852,14 @@ mod tests {
     }
 
     #[test]
-    fn postfix_only_database_reports_absent_recorders() {
+    fn postfix_only_database_has_both_postfix_recorders() {
         let (root, db) = temp_db();
         crate::initialize_station(&db, "status-test").unwrap();
         let connection = Connection::open(&db).unwrap();
         insert_job(&connection, 1);
         let trail = load_evidence_trail(&connection, OBS).unwrap().unwrap();
-        assert!(!step(&trail, "uucp_job_created").recorder_table_present);
-        assert!(step(&trail, "uucp_job_created").recorder_exists);
-        assert!(load_attempts(&connection, None, 10).unwrap().is_empty());
-        assert!(load_link_systems(&connection).unwrap().is_empty());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn link_summary_and_attempt_states() {
-        let (root, db) = temp_db();
-        let connection = Connection::open(&db).unwrap();
-        full_schema(&connection);
-        connection
-            .execute_batch(
-                "INSERT INTO observed_uucp_transport_attempts VALUES ('A1','stationb','hermes',100,150,0,'process_exit_success');\n\
-                 INSERT INTO observed_uucp_transport_attempts VALUES ('A2','stationb','hermes',200,260,1,'process_exit_failure');\n\
-                 INSERT INTO observed_uucp_transport_attempts VALUES ('A3','stationb','hermes',300,NULL,NULL,NULL);\n\
-                 INSERT INTO observed_uucp_transport_attempts VALUES ('A4','stationc','hermes',50,NULL,NULL,'weird');\n\
-                 INSERT INTO observed_uucp_transport_attempt_events(attempt_id, observed_at_unix, event_type, metric_name, metric_value)\n\
-                   VALUES ('A1', 120, 'transport_progress_observed', 'bytes', 512);",
-            )
-            .unwrap();
-        let systems = load_link_systems(&connection).unwrap();
-        assert_eq!(systems.len(), 2);
-        let b = &systems[0];
-        assert_eq!(b.remote_system, "stationb");
-        assert_eq!(b.attempts_recorded, 3);
-        assert_eq!(b.attempts_without_finish, 1);
-        assert_eq!(b.last_started_at_unix, 300);
-        assert_eq!(b.last_process_success_at_unix, Some(150));
-        assert_eq!(b.last_process_failure_at_unix, Some(260));
-        assert_eq!(b.last_progress_at_unix, Some(120));
-        assert_eq!(systems[1].last_progress_at_unix, None);
-
-        let attempts = load_attempts(&connection, None, 10).unwrap();
-        assert_eq!(
-            attempts
-                .iter()
-                .map(|a| a.attempt_id.as_str())
-                .collect::<Vec<_>>(),
-            ["A3", "A2", "A1", "A4"]
-        );
-        assert_eq!(attempts[0].recorded_state, "no_finish_recorded");
-        assert_eq!(attempts[1].recorded_state, "process_exit_failure");
-        assert_eq!(attempts[2].recorded_state, "process_exit_success");
-        assert_eq!(attempts[2].events.len(), 1);
-        assert_eq!(
-            attempts[3].recorded_state, "process_exit_failure",
-            "unknown outcome is never success"
-        );
-        assert_eq!(
-            load_attempts(&connection, Some("stationc"), 10)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(load_attempts(&connection, None, 2).unwrap().len(), 2);
+        assert!(step(&trail, "left_postfix_queue").recorder_table_present);
+        assert!(step(&trail, "left_postfix_queue").recorder_exists);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1326,7 +989,8 @@ mod tests {
         let value = body(response).await;
         assert_eq!(value["radio"]["observer"], "not_configured");
         assert_eq!(value["radio"]["last_snapshot_age_seconds"], Value::Null);
-        assert_eq!(value["transport_recorder_present"], true);
+        assert_eq!(value["transport_recorder_present"], false);
+        assert!(value["remote_systems"].as_array().unwrap().is_empty());
 
         let value = body(
             evidence_by_observation_id(State(state.clone()), ApiPath(OBS.into()), bearer(&token))

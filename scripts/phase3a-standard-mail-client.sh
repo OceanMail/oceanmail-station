@@ -5,11 +5,7 @@
 
 set -euo pipefail
 
-PHASE1_IMAGE="${PHASE1_IMAGE:-oceanmail-uucp-lab:phase1}"
-PHASE2_IMAGE="${PHASE2_IMAGE:-oceanmail-mail-lab:phase2}"
-PHASE2B_IMAGE="${PHASE2B_IMAGE:-oceanmail-mail-lab:phase2b}"
 PHASE3_IMAGE="${PHASE3_IMAGE:-oceanmail-mail-client-lab:phase3}"
-HERMES_NET_SHA="bf57ef14306b5788cdd1d3c2247d6552a631521c"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_BASE="${LOG_BASE:-$HOME/oceanmail-logs}"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -47,32 +43,6 @@ printf 'Message-ID: %s\n' "$MESSAGE_ID"
 printf 'Evidence directory: %s\n' "$RUN_DIR"
 
 section "Build station images"
-if ! docker build \
-    --build-arg "HERMES_NET_SHA=$HERMES_NET_SHA" \
-    -f "$REPO_ROOT/lab/phase1/Dockerfile" \
-    -t "$PHASE1_IMAGE" "$REPO_ROOT" >"$RUN_DIR/phase1-image-build.log" 2>&1; then
-    printf 'ERROR: Phase 1 image build failed\n' >&2
-    tail -n 120 "$RUN_DIR/phase1-image-build.log" >&2
-    exit 2
-fi
-
-if ! docker build \
-    -f "$REPO_ROOT/lab/phase2/Dockerfile" \
-    -t "$PHASE2_IMAGE" "$REPO_ROOT" >"$RUN_DIR/phase2-image-build.log" 2>&1; then
-    printf 'ERROR: Phase 2 image build failed\n' >&2
-    tail -n 120 "$RUN_DIR/phase2-image-build.log" >&2
-    exit 2
-fi
-
-if ! docker build \
-    --build-arg "HERMES_NET_SHA=$HERMES_NET_SHA" \
-    -f "$REPO_ROOT/lab/phase2b/Dockerfile" \
-    -t "$PHASE2B_IMAGE" "$REPO_ROOT" >"$RUN_DIR/phase2b-image-build.log" 2>&1; then
-    printf 'ERROR: Phase 2B image build failed\n' >&2
-    tail -n 160 "$RUN_DIR/phase2b-image-build.log" >&2
-    exit 2
-fi
-
 if ! docker build \
     -f "$REPO_ROOT/lab/phase3/Dockerfile" \
     -t "$PHASE3_IMAGE" "$REPO_ROOT" >"$RUN_DIR/phase3-image-build.log" 2>&1; then

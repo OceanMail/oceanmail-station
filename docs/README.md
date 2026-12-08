@@ -34,8 +34,8 @@ Historical handoff files remain useful for evidence lineage and design history, 
 - [`CURRENT_STATUS.md`](CURRENT_STATUS.md) — live phase status, accepted evidence boundary, current next work, maintenance findings, and workflow conventions.
 - [`STATION_ARCHITECTURE.md`](STATION_ARCHITECTURE.md) — current STORE / TRANSPORT and GRID / CONTROL architecture and proof boundaries.
 - [`PHASE4_STORAGE_SECURITY.md`](PHASE4_STORAGE_SECURITY.md) — accepted Phase 4 encryption-at-rest, user-key-separation, and production storage security gate.
-- [`UPSTREAM_BASELINE.md`](UPSTREAM_BASELINE.md) — HERMES/Mercury upstream baseline and exact dependencies/research basis.
-- [`PHASE1_UUCP_LAB.md`](PHASE1_UUCP_LAB.md) — Phase 1 UUCP/HERMES/Mercury laboratory design and acceptance scope.
+- [`UPSTREAM_BASELINE.md`](UPSTREAM_BASELINE.md) — Mercury upstream baseline, removed HERMES/UUCP inputs, and research basis.
+- [`OCP_RUST.md`](OCP_RUST.md) — the Station's OCP implementation (mail path since #93).
 - [`testing-hardware-acquisition-plan.md`](testing-hardware-acquisition-plan.md) — current staged validation/hardware-acquisition planning from virtual testing through RF and maritime field trials. It is a plan, **not authorization to start physical-radio Phase 5**, and its RF/unattended language is qualified by the U.S. HF regulatory constraints below.
 - [`PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md) — Station-specific privacy/history/licensing/provenance gates that must be reviewed before any repository publication decision.
 - [`OCEANMAIL_0_2_PRODUCT_STATION_DECISIONS.md`](OCEANMAIL_0_2_PRODUCT_STATION_DECISIONS.md) — Station-specific Client/Station/Server and management decisions, subject to the project-spine decision ledger where program-level semantics have since been centralized.
@@ -59,7 +59,7 @@ The Server remains authoritative for global service accounting and earned-credit
 This repository may define:
 
 - Station service architecture and APIs;
-- HERMES/Mercury/UUCP integration;
+- OCP and Mercury integration;
 - radio/link adapters and control;
 - Station-local persistence/queue observation/evidence state;
 - management API/web implementation;

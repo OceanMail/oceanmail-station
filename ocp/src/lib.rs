@@ -9,9 +9,10 @@
 //! `docs/specifications/ocp-draft.md` (ADR-014). Wire-compatible with the
 //! Python S0 prototype `lab/s0-sim/ocp.py`.
 //!
-//! **Off by default.** UUCP (HERMES/Taylor) stays the running mail path
-//! until OCP is switched on (ADR-014 Acceptance). Nothing in the daemon uses
-//! this module unless `OCEANMAIL_OCP` is set (see [`OcpConfig::from_env`]).
+//! The Station's mail path is the `oceanmail-ocp station` service (station
+//! #93). The in-daemon responder below is a lab switch, off by default:
+//! nothing in the daemon uses it unless `OCEANMAIL_OCP` is set (see
+//! [`OcpConfig::from_env`]).
 //!
 //! Analogy: Mercury is the courier van that signs for every box; this module
 //! is the packing list, the "send me these" note and the receipt slip.
@@ -29,7 +30,7 @@ use std::{collections::HashMap, path::PathBuf, time::Duration};
 /// What the daemon does with OCP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcpMode {
-    /// Default: no OCP at all. UUCP stays the mail path.
+    /// Default: no in-daemon responder (oceanmail-ocp.service carries mail).
     Off,
     /// Run an OCP responder on the Mercury TNC and hold received items in
     /// the OCP store. Received items are **not** handed to mail delivery

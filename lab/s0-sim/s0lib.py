@@ -301,3 +301,19 @@ def delta(a, b, run_dir=None):
         "tnc_bytes": data,
         "occupancy_s": occupancy(run_dir, a["sim"]["block"], b["sim"]["block"]) if run_dir else None,
     }
+
+
+def drop_watcher(lab, node, expected, frac, blackout_s, state):
+    """Black out the channel once `node` (the receiver) has been handed
+    frac*expected bytes by its Mercury, i.e. bytes that really crossed the
+    simulated air. Bytes the sender has merely queued into Mercury do not count."""
+    base = lab.proxies[node]["data"].counters()["down"]
+    target = base + int(expected * frac)
+    while not state.get("done"):
+        now = lab.proxies[node]["data"].counters()["down"]
+        if now >= target:
+            state["drop_at_rx_bytes"] = now - base
+            state["drop_wall"] = time.time()
+            state["reply"] = lab.sim_cmd("blackout all %d" % blackout_s)
+            return
+        time.sleep(0.05)

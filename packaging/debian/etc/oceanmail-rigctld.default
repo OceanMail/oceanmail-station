@@ -4,7 +4,7 @@
 #
 # Run `rigctl -l` for model numbers. After filling this in:
 #   touch /etc/oceanmail/radio.configured
-#   systemctl enable --now oceanmail-rigctld oceanmail-mercury oceanmail-uucpd
+#   systemctl enable --now oceanmail-rigctld oceanmail-mercury oceanmail-ocp
 #RIGCTLD_MODEL=
 #RIGCTLD_DEVICE=/dev/ttyUSB0
 #RIGCTLD_SPEED=

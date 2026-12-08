@@ -12,12 +12,6 @@
   "pythonPlatform": "Linux",
   "executionEnvironments": [
     {
-      "root": "../scripts/hermes-session-regression",
-      "extraPaths": [
-        "../scripts/hermes-session-regression"
-      ]
-    },
-    {
       "root": ".."
     }
   ]

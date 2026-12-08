@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Run a matrix of S0 simulator runs in parallel lab slots.
 
-Each run is one subprocess (arm_c1.py or arm_nncp.py) with its own ports,
+Each run is one subprocess (arm_m0.py or arm_c4.py) with its own ports,
 sim, Mercury pair and transport state. Results land as one JSON per run in
 --out-dir; runs whose JSON already exists are skipped, so a matrix can be
 resumed.
 
-  run_matrix.py --arms c1,nncp --workloads small,attach --profiles good,poor \
+  run_matrix.py --arms c4,m0 --workloads small,attach --profiles good,poor \
       --reps 3 --parallel 4 --out-dir results/
 """
 import argparse
@@ -20,16 +20,15 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = {"c1": "arm_c1.py", "nncp": "arm_nncp.py", "m0": "arm_m0.py", "c4": "arm_c4.py", "c4rs": "arm_c4.py"}
-PREFIX = {"c1": "c1", "nncp": "e3", "m0": "m0", "c4": "c4", "c4rs": "c4"}
-COMP = {"c1": "uuxcomp-like", "nncp": "nncp-native", "m0": "uuxcomp-like", "c4": "uuxcomp-like",
-        "c4rs": "uuxcomp-like"}
+SCRIPT = {"m0": "arm_m0.py", "c4": "arm_c4.py", "c4rs": "arm_c4.py"}
+PREFIX = {"m0": "m0", "c4": "c4", "c4rs": "c4"}
+COMP = {"m0": "uuxcomp-like", "c4": "uuxcomp-like", "c4rs": "uuxcomp-like"}
 # c4rs: arm C4 with the Station's Rust OCP (oceanmail-ocp, needs --ocp-bin)
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--arms", default="c1")
+    p.add_argument("--arms", default="c4,m0")
     p.add_argument("--workloads", default="small,medium,attach,burst20")
     p.add_argument("--profiles", default="good,moderate,poor")
     p.add_argument("--reps", type=int, default=3)

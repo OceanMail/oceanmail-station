@@ -9,23 +9,19 @@
 # add      creates GRID-NAME's OCP queue and routes DOMAIN to it in Postfix
 #          (transport ocp:GRID-NAME). Only known peers may call this Station.
 #          --default-route also sends all other non-local mail to this peer
-#          (a gateway Station). A UUCP system block is still written for the
-#          old UUCP path (not enabled; to be removed).
+#          (a gateway Station).
 # remove   deletes both again.
 #
 # Peers are named by Grid name (ADR-011). Addresses never carry routes
 # (ADR-011 section 5): DOMAIN -> one next hop.
 set -eu
 
-UUCP_SYS=/etc/uucp/sys
 TRANSPORT=/etc/postfix/oceanmail-transport
 OCP_SPOOL=/var/spool/oceanmail/ocp
 CONF=/etc/oceanmail/station.conf
-BEGIN='# >>> oceanmail-peer'
-END='# <<< oceanmail-peer'
 
 die() { printf 'oceanmail-peer: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 valid_grid_name() {
     printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$'
@@ -48,14 +44,9 @@ reload_postfix() {
     fi
 }
 
-strip_peer() { # name: remove its sys block and transport lines
+strip_peer() { # name: remove its transport lines
     tmp="$(mktemp)"
-    awk -v b="$BEGIN $1" -v e="$END $1" '
-        $0 == b {skip=1; next}
-        $0 == e {skip=0; next}
-        !skip {print}' "$UUCP_SYS" >"$tmp"
-    cat "$tmp" >"$UUCP_SYS"
-    awk -v u="uucp:$1" -v o="ocp:$1" '$2 != u && $2 != o {print}' "$TRANSPORT" >"$tmp"
+    awk -v o="ocp:$1" '$2 != o {print}' "$TRANSPORT" >"$tmp"
     cat "$tmp" >"$TRANSPORT"
     rm -f "$tmp"
 }
@@ -88,22 +79,6 @@ add)
         die "$DOMAIN is already routed to another peer; remove that peer first"
     fi
     strip_peer "$NAME"
-    cat >>"$UUCP_SYS" <<EOF
-$BEGIN $NAME
-system $NAME
-call-login *
-call-password *
-time any
-port HFP
-chat "" \\r
-local-send /
-remote-send ~
-local-receive ~
-remote-receive ~
-command-path /usr/lib/oceanmail
-commands rmail
-$END $NAME
-EOF
     install -d -o oceanmail -g oceanmail -m 0750 "$OCP_SPOOL" "$OCP_SPOOL/out" "$OCP_SPOOL/out/$NAME"
     printf '%s ocp:%s\n' "$DOMAIN" "$NAME" >>"$TRANSPORT"
     if [ "$DEFAULT" = 1 ]; then
@@ -118,7 +93,7 @@ remove)
     need_setup
     NAME="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
     valid_grid_name "$NAME" || usage
-    grep -qx "$BEGIN $NAME" "$UUCP_SYS" || [ -d "$OCP_SPOOL/out/$NAME" ] || die "no such peer: $NAME"
+    [ -d "$OCP_SPOOL/out/$NAME" ] || die "no such peer: $NAME"
     strip_peer "$NAME"
     reload_postfix
     # The queue directory is the OCP peer registry: move it out of out/ so
@@ -132,8 +107,11 @@ remove)
     printf 'Peer %s removed. Mail that was still queued for it is kept under %s/removed/.\n' "$NAME" "$OCP_SPOOL"
     ;;
 list)
-    [ -f "$UUCP_SYS" ] || exit 0
-    sed -n "s/^$BEGIN //p" "$UUCP_SYS" | while read -r name; do
+    # The queue directories are the OCP peer registry.
+    [ -d "$OCP_SPOOL/out" ] || exit 0
+    for d in "$OCP_SPOOL"/out/*/; do
+        [ -d "$d" ] || continue
+        name="$(basename "$d")"
         domains="$(awk -v t="ocp:$name" '$2 == t {printf "%s%s", sep, $1; sep=","}' "$TRANSPORT" 2>/dev/null)"
         printf '%s\t%s\n' "$name" "${domains:--}"
     done

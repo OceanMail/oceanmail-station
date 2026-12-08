@@ -6,8 +6,8 @@ Debian/Linux is the default development and integration environment for OceanMai
 
 Use Debian/Linux by default for:
 
-- HERMES/Mercury integration;
-- Taylor UUCP, `uucpd`, `uuxcomp`, Postfix/Dovecot lab paths;
+- OCP/Mercury integration;
+- Postfix/Dovecot lab paths;
 - Hamlib/radio-control work;
 - modem/channel simulation and later physical-radio integration;
 - Station service/API/backend work;

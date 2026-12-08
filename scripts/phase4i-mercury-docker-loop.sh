@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Control the disposable containerized two-peer Mercury/Pulse loop used by
-# self-hosted Phase 4I CI. Host networking preserves the canonical HERMES
+# the packaged two-Station mail test. Host networking preserves the canonical TNC
 # endpoints while keeping PulseAudio and Mercury build/runtime dependencies out
 # of the runner host.
 

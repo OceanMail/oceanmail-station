@@ -144,7 +144,7 @@ impl Default for StationCapabilities {
             mail_submission: "smtp",
             mail_retrieval: "imap",
             outbound_queue_observation: "postfix-json-lines",
-            constrained_transport: "hermes-mercury",
+            constrained_transport: "ocp-mercury",
             queue_mutation: false,
             api_authentication: false,
             lan_exposure: false,

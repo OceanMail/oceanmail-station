@@ -1,13 +1,11 @@
 # OceanMail Station — 0.2 Architecture
 
-> Dependency reconciliation proposed on 2026-09-26; HERMES pin
-> refreshed 2026-12-04 to `bf57ef14306b5788cdd1d3c2247d6552a631521c` with an isolated temporary retirement
-> patch, and unmodified Mercury v1.9.27 `2433fa0d2141af4671b5b0d0391566667720c1c5` (refreshed 2026-12-04).
-> [Current inputs, regression and acceptance gates](UPSTREAM_RECONCILIATION.md)
-> supersede dependency selection below; older phase evidence remains historical.
+> 2026-12-08: the Station runs on OCP only (project ADR-014; station #93 and
+> the UUCP removal). Mercury stays unmodified at v1.9.27. Proof-phase sections
+> below describe the UUCP-era proofs historically.
 
 
-Status: **no-radio proofs complete through Phase 4I; physical-radio Phase 5 is held pending hardware and explicit authorization.**
+Status: **no-radio proofs complete through Phase 4I (over UUCP); the Station now runs on OCP; physical-radio Phase 5 is held pending hardware and explicit authorization.**
 
 For live implementation status and continuation instructions, see [`CURRENT_STATUS.md`](CURRENT_STATUS.md).
 
@@ -15,9 +13,9 @@ For accepted product/deployment boundaries, relay/gateway semantics, and Client/
 
 ## Architectural boundary
 
-OceanMail Station is not an HF modem and is not a replacement for HERMES networking.
+OceanMail Station is not an HF modem; Mercury owns modem, ARQ and keying.
 
-The proven mail path is:
+The mail path (integration-tested from the boat packages, no radio) is:
 
 ```text
 standards-based mail client
@@ -26,10 +24,9 @@ SMTP submission
       |
 Postfix
       |
-HERMES uuxcomp
+ocp pipe -> OCP disk queue
       |
-Taylor UUCP
-(uucico -> uuport -> uucpd)
+oceanmail-ocp.service (OCP 0.2 two-way call)
       |
 VARA-compatible TNC interface
       |
@@ -37,16 +34,16 @@ Mercury
       |
 simulated constrained channel / later physical HF
       |
-Mercury + HERMES + UUCP
+Mercury -> oceanmail-ocp.service
       |
-crmail / Postfix
+sendmail / Postfix
       |
 authenticated IMAP / Dovecot
       |
 standards-based mail client
 ```
 
-SMTP and IMAP do not traverse the constrained link. They are ordinary client/local-service boundaries around a compressed/store-forward middle.
+SMTP and IMAP do not traverse the constrained link. They are ordinary client/local-service boundaries around a store-and-forward custody middle.
 
 OceanMail-owned code should concentrate on:
 
@@ -55,7 +52,7 @@ OceanMail-owned code should concentrate on:
 - observation/correlation of authoritative queue/store state;
 - Emergency/Ordinary scheduling, budget, relay, and gateway policy;
 - user-facing evidence/delivery state;
-- translation between OceanMail semantics and proven mail/HERMES boundaries;
+- the OCP custody protocol and the translation between OceanMail semantics and mail/Mercury boundaries;
 - diagnostics/resource accounting;
 - GRID / CONTROL state and network intelligence;
 - web/client management integration.
@@ -66,8 +63,7 @@ It should not duplicate:
 - modem adaptation;
 - retransmission framing;
 - radio keying;
-- generic UUCP behavior;
-- authoritative payload queues/stores already provided by Postfix, Taylor UUCP, Dovecot/mailbox storage, or future store/transport components;
+- authoritative payload queues/stores already provided by Postfix, the OCP spool, Dovecot/mailbox storage, or future store/transport components;
 - ordinary desktop mail composition/storage merely for its own sake.
 
 ## Internal functional split: STORE / TRANSPORT Plane and GRID / CONTROL Plane
@@ -90,8 +86,8 @@ OceanMail Station has two major functional responsibilities that remain logicall
     -----------------------          --------------------
     SMTP/Postfix                     station/peer discovery
     Dovecot/mailbox storage          topology/observations
-    HERMES uuxcomp/crmail            relay policy
-    Taylor UUCP                      gateway policy
+    OCP (custody, spool)             relay policy
+                                     gateway policy
     Mercury                          OChat Grid behavior
     durable store coordination       reputation/telemetry
     HF/IP/future VHF                 maps/network statistics
@@ -175,12 +171,11 @@ Current conservative rules:
 
 - Postfix `active` = selected for delivery, not transmitted;
 - `left_postfix_queue` = disappeared from Postfix, not delivered;
-- `uucp_job_created` = exact queued Taylor UUCP work exists, not transmitted;
-- `queued_at_attempt_start` = exact mapped job was queued when a system-level `uucico` attempt began, not proof that it sent bytes;
-- `transport_progress_observed` with Mercury `rx_total_bytes` = measured system/link progress during that attempt, not per-message byte attribution and not receipt;
-- `uucico_attempt_finished` = caller process completion only; exit 0 is not automatically remote receipt;
+- OCP `CUSTODY` given (`custody-given.jsonl`) = the next hop holds a fingerprint-verified durable copy, not delivered;
+- OCP `handed_to_postfix` = the receiving Station gave the item to its local Postfix, not delivered to a mailbox;
+- link progress from Mercury's falling `BUFFER` = the peer's ARQ confirmed bytes, not per-message receipt;
 - `remote_mailbox_receipt_observed` = the exact RFC `Message-ID` was proven present in the specified far-side mailbox after receive-side processing; it is stronger than sender-side transport success but is not proof that a human read the message;
-- `returned_remote_receipt_observed` = the origin Station received and structurally validated the returned Phase 4I laboratory receipt, correlated it to the original local observation/message/Taylor job, and persisted that evidence. Accepted trust is exactly `lab_peer_transport_unverified`; this is not production cryptographic peer authentication and not human-read proof.
+- `returned_remote_receipt_observed` = (UUCP-era Phase 4I laboratory evidence, trust `lab_peer_transport_unverified`; its recorder was removed with UUCP and the step stays empty until an OCP-era recorder exists). Never production cryptographic peer authentication or human-read proof.
 
 A successful local transmit/process exit is never automatically equivalent to confirmed remote receipt.
 
@@ -190,11 +185,11 @@ A successful local transmit/process exit is never automatically equivalent to co
 
 Pinned Mercury `v1.9.13` / `4eac25e06a0c88996621bc74af5b7b2f0d353848` builds and exchanges deterministic data through loopsim/ALSA without radio hardware.
 
-### Phase 1 — two-station store-forward proof — COMPLETE
+### Phase 1 — two-station store-forward proof — COMPLETE (UUCP, historical)
 
 Proved Taylor UUCP/HERMES durable job retention, interruption, exact retry, and partial-progress reuse. The canonical Phase 1C `rx_total` parser is now Debian/mawk portable.
 
-### Phase 2 — RFC mail semantics + HERMES compression — COMPLETE
+### Phase 2 — RFC mail semantics + HERMES compression — COMPLETE (UUCP, historical)
 
 Proved Postfix -> HERMES `uuxcomp` -> Taylor UUCP -> HERMES/Mercury -> `crmail` -> Postfix/mailbox.
 
@@ -220,23 +215,23 @@ Persistent `first_seen`, `queue_state_changed`, `left_postfix_queue`, and `reapp
 
 Background polling with explicit observer health/failure state; observer failure cannot fabricate an empty queue.
 
-### Phase 4E — deterministic Postfix -> Taylor job correlation — COMPLETE
+### Phase 4E — deterministic Postfix -> Taylor job correlation — COMPLETE (UUCP, historical; tools removed 2026-12-08)
 
 Postfix authoritative queue ID is carried into an OceanMail-owned HERMES `uuxcomp` boundary; Taylor's own `uux -j` job ID is captured/verified and durably correlated.
 
-### Phase 4F — Taylor caller-attempt evidence — COMPLETE
+### Phase 4F — Taylor caller-attempt evidence — COMPLETE (UUCP, historical; tools removed 2026-12-08)
 
 Historical implementation included in the initial public snapshot.
 
 Proved a real system-level `uucico` caller attempt, exact queued-job snapshot, no-link failure with job retention, conservative process semantics, and restart durability.
 
-### Phase 4G — simulated Mercury progress evidence — COMPLETE
+### Phase 4G — simulated Mercury progress evidence — COMPLETE (UUCP, historical; tools removed 2026-12-08)
 
 Historical implementation included in the initial public snapshot.
 
 Proved exact mapping -> caller attempt -> measured remote-side Mercury progress, followed by forced link loss with the exact Taylor job retained and no remote mailbox delivery.
 
-### Phase 4H — far-side mailbox receipt evidence — COMPLETE
+### Phase 4H — far-side mailbox receipt evidence — COMPLETE (UUCP, historical; tools removed 2026-12-08)
 
 Historical implementation included in the initial public snapshot.
 
@@ -253,7 +248,7 @@ Accepted verification workstation run proved:
 - durable receipt mapping across Station restart;
 - no physical radio usage.
 
-### Phase 4I — returned receipt evidence — COMPLETE
+### Phase 4I — returned receipt evidence — COMPLETE (UUCP, historical; tools removed 2026-12-08)
 
 Historical implementation included in the initial public snapshot.
 
