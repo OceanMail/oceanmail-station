@@ -587,9 +587,15 @@ impl Outbox {
     }
 }
 
+/// Lab `recv`/`listen`: custody given goes to `--store DIR/../custody-given.jsonl`
+/// (the S0 harness reads it there).
 fn record_given(store_dir: &Path, rep: &ResponderReport) {
-    let clog = store_dir.join("..").join("custody-given.jsonl");
-    if let Err(e) = oceanmail_station::ocp::append_custody_given(&clog, rep) {
+    record_given_at(&store_dir.join("..").join("custody-given.jsonl"), rep);
+}
+
+/// Append the custody a responder session gave to `clog` and log the session.
+fn record_given_at(clog: &Path, rep: &ResponderReport) {
+    if let Err(e) = oceanmail_station::ocp::append_custody_given(clog, rep) {
         log("recv", &format!("cannot write {}: {e}", clog.display()));
     }
     log(
@@ -764,6 +770,57 @@ fn parse_mail_item(item: &[u8]) -> Result<(String, Vec<String>, &[u8]), String> 
     Ok((sender, rcpts, &item[end + 2..]))
 }
 
+/// Longest Message-ID recorded in spool evidence (RFC 5322 line limit).
+const MAX_MESSAGE_ID_BYTES: usize = 998;
+
+/// The RFC 5322 Message-ID of `msg`, for correlating spool evidence with a
+/// user's message. Only the header block is read (up to the first empty
+/// line): the first `Message-ID` header, name matched case-insensitively,
+/// folded lines unfolded, surrounding whitespace trimmed, the value otherwise
+/// verbatim. `None` when absent, empty, over `MAX_MESSAGE_ID_BYTES` or not
+/// UTF-8. A correlation key only: not authentication, authorization or
+/// delivery evidence.
+fn message_id(msg: &[u8]) -> Option<String> {
+    let mut value: Option<Vec<u8>> = None;
+    for line in msg.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if matches!(line[0], b' ' | b'\t') {
+            // Continuation of the previous header; unfolding drops only the
+            // line break.
+            if let Some(v) = value.as_mut() {
+                v.extend_from_slice(line);
+            }
+            continue;
+        }
+        if value.is_some() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            if line[..colon].eq_ignore_ascii_case(b"Message-ID") {
+                value = Some(line[colon + 1..].to_vec());
+            }
+        }
+    }
+    let value = String::from_utf8(value?).ok()?;
+    let value = value.trim();
+    if value.is_empty() || value.len() > MAX_MESSAGE_ID_BYTES {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// Add `message_id` to a spool evidence record when it is known; the field
+/// is omitted (not null, not empty) otherwise.
+fn with_message_id(mut rec: serde_json::Value, id: Option<String>) -> serde_json::Value {
+    if let Some(id) = id {
+        rec["message_id"] = serde_json::Value::String(id);
+    }
+    rec
+}
+
 fn do_enqueue(argv: &[String]) -> u8 {
     use std::io::Read;
     let [spool, peer, sender, rcpts @ ..] = argv else {
@@ -855,6 +912,12 @@ impl Spool {
     }
     fn delivered(&self) -> PathBuf {
         self.root.join("delivered")
+    }
+    /// Station mode: every custody-given record, from the caller path and
+    /// the responder path alike, goes here (station #100). Readers such as
+    /// the status API look only under `state/`.
+    fn given_log(&self) -> PathBuf {
+        self.state().join("custody-given.jsonl")
     }
 
     /// Known peers: one directory per peer under out/.
@@ -953,8 +1016,11 @@ impl Spool {
                     }
                     jlog(
                         &self.state().join("handed-to-postfix.jsonl"),
-                        serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
-                                           "evidence": "handed_to_postfix"}),
+                        with_message_id(
+                            serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
+                                               "evidence": "handed_to_postfix"}),
+                            message_id(msg),
+                        ),
                     );
                     log(
                         "deliver",
@@ -1112,6 +1178,11 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     }
 }
 
+/// Record what one answered (responder) session settled in Station mode.
+fn record_answer(spool: &Spool, rep: &ResponderReport) {
+    record_given_at(&spool.given_log(), rep);
+}
+
 /// Answer an inbound session from `peer`: responder with its outbox when it
 /// is a known peer, else disconnect at once. `Err` means the TNC is lost.
 async fn answer(
@@ -1139,7 +1210,7 @@ async fn answer(
         let data = t.data().map_err(|e| log("station", &e.to_string()))?;
         let (r, w) = data.split();
         let rep = Outbox::respond(Some(&outbox), rcfg, store, signals, r, w).await;
-        record_given(&spool.inbox(), &rep);
+        record_answer(spool, &rep);
         last_call.insert(peer.to_string(), std::time::Instant::now());
         Duration::from_secs(600)
     };
@@ -1148,6 +1219,49 @@ async fn answer(
         .map_err(|e| log("station", &e.to_string()))?;
     spool.deliver_pending(store).await;
     Ok(())
+}
+
+/// Record what one caller session settled: custody received per offered
+/// item (moving stored items to sent/), and custody given per pulled item.
+fn record_call(
+    spool: &Spool,
+    peer: &str,
+    names: &[String],
+    items: &[OutItem],
+    rep: &session::CallerReport,
+) {
+    let queue = spool.out(peer);
+    let clog = spool.state().join("custody-received.jsonl");
+    for (i, st) in rep.custody.iter().enumerate() {
+        if let Some(st) = st {
+            let id = parse_mail_item(&items[i].data)
+                .ok()
+                .and_then(|(_, _, msg)| message_id(msg));
+            jlog(
+                &clog,
+                with_message_id(
+                    serde_json::json!({"peer": peer, "name": names[i],
+                        "fp": hex(&items[i].entry().fp), "status": *st as u8}),
+                    id,
+                ),
+            );
+            if *st == session_stored() {
+                let sent = spool.sent(peer);
+                let _ = fs::create_dir_all(&sent);
+                if let Err(e) = fs::rename(queue.join(&names[i]), sent.join(&names[i])) {
+                    log("station", &format!("{}: {e}", names[i]));
+                }
+            }
+        }
+    }
+    let glog = spool.given_log();
+    for e in &rep.custody_given {
+        jlog(
+            &glog,
+            serde_json::json!({"peer": peer, "fp": e.fp, "status": e.status as u8,
+                "repeat": e.repeat, "direction": "pulled"}),
+        );
+    }
 }
 
 /// One caller session on an established link: offer the peer's queue,
@@ -1182,31 +1296,7 @@ async fn call_peer(
                 return 2;
             }
         };
-    let clog = spool.state().join("custody-received.jsonl");
-    for (i, st) in rep.custody.iter().enumerate() {
-        if let Some(st) = st {
-            jlog(
-                &clog,
-                serde_json::json!({"peer": peer, "name": names[i],
-                    "fp": hex(&items[i].entry().fp), "status": *st as u8}),
-            );
-            if *st == session_stored() {
-                let sent = spool.sent(peer);
-                let _ = fs::create_dir_all(&sent);
-                if let Err(e) = fs::rename(queue.join(&names[i]), sent.join(&names[i])) {
-                    log("station", &format!("{}: {e}", names[i]));
-                }
-            }
-        }
-    }
-    let glog = spool.state().join("custody-given.jsonl");
-    for e in &rep.custody_given {
-        jlog(
-            &glog,
-            serde_json::json!({"peer": peer, "fp": e.fp, "status": e.status as u8,
-                "repeat": e.repeat, "direction": "pulled"}),
-        );
-    }
+    record_call(spool, peer, &names, &items, &rep);
     log(
         "station",
         &format!(
@@ -1255,10 +1345,204 @@ mod mail_item_tests {
     }
 
     #[test]
+    fn message_id_present() {
+        let m = b"From: a@x.test\r\nMessage-ID: <1@x.test>\r\nSubject: s\r\n\r\nbody\r\n";
+        assert_eq!(message_id(m).as_deref(), Some("<1@x.test>"));
+        // First one wins; LF-only line ends work too.
+        let m = b"Message-ID: <a@x>\nMessage-ID: <b@x>\n\nbody\n";
+        assert_eq!(message_id(m).as_deref(), Some("<a@x>"));
+    }
+
+    #[test]
+    fn message_id_name_case_insensitive() {
+        let m = b"message-id:   <low@x.test>  \n\nbody\n";
+        assert_eq!(message_id(m).as_deref(), Some("<low@x.test>"));
+        let m = b"MESSAGE-ID: <up@x.test>\n\nbody\n";
+        assert_eq!(message_id(m).as_deref(), Some("<up@x.test>"));
+    }
+
+    #[test]
+    fn message_id_folded() {
+        let m = b"Subject: s\r\nMessage-ID:\r\n <fold@x.test>\r\nTo: b@y\r\n\r\nbody";
+        assert_eq!(message_id(m).as_deref(), Some("<fold@x.test>"));
+        // Unfolding keeps the whitespace that starts the continuation line.
+        let m = b"Message-ID: <a\n\tb@x>\n\nbody";
+        assert_eq!(message_id(m).as_deref(), Some("<a\tb@x>"));
+        // A folded line of another header does not extend Message-ID.
+        let m = b"Message-ID: <a@x>\nSubject: one\n two\n\nbody";
+        assert_eq!(message_id(m).as_deref(), Some("<a@x>"));
+    }
+
+    #[test]
+    fn message_id_only_in_body_is_not_recorded() {
+        let m = b"Subject: s\n\nMessage-ID: <body@x.test>\n";
+        assert_eq!(message_id(m), None);
+        let m = b"\r\nMessage-ID: <body@x.test>\r\n";
+        assert_eq!(message_id(m), None);
+    }
+
+    #[test]
+    fn message_id_absent_or_empty() {
+        assert_eq!(message_id(b"Subject: s\n\nbody\n"), None);
+        assert_eq!(message_id(b""), None);
+        assert_eq!(message_id(b"Message-ID:   \n\nbody"), None);
+        assert_eq!(message_id(b"X-Message-ID: <x@x>\n\nbody"), None);
+    }
+
+    #[test]
+    fn message_id_over_long_dropped() {
+        let ok = format!("<{}@x>", "a".repeat(MAX_MESSAGE_ID_BYTES - 4));
+        assert_eq!(ok.len(), MAX_MESSAGE_ID_BYTES);
+        let m = format!("Message-ID: {ok}\n\nbody");
+        assert_eq!(message_id(m.as_bytes()), Some(ok));
+        let long = format!("<{}@x>", "a".repeat(MAX_MESSAGE_ID_BYTES - 3));
+        let m = format!("Message-ID: {long}\n\nbody");
+        assert_eq!(message_id(m.as_bytes()), None);
+    }
+
+    #[test]
+    fn message_id_non_utf8_dropped() {
+        assert_eq!(message_id(b"Message-ID: <\xff@x>\n\nbody"), None);
+        // Non-UTF-8 elsewhere in the headers does not matter.
+        let m = b"Subject: \xff\nMessage-ID: <ok@x>\n\nbody";
+        assert_eq!(message_id(m).as_deref(), Some("<ok@x>"));
+    }
+
+    #[test]
+    fn evidence_record_field_omitted_when_unknown() {
+        let r = with_message_id(serde_json::json!({"fp": "00"}), None);
+        assert!(r.get("message_id").is_none());
+        let r = with_message_id(serde_json::json!({"fp": "00"}), Some("<a@x>".into()));
+        assert_eq!(r["message_id"], "<a@x>");
+        // From a mail item, as the caller path does.
+        let item = mail_item("a@x.test", &["b@y.test".into()], b"Message-ID: <i@x>\n\nb");
+        let id = parse_mail_item(&item)
+            .ok()
+            .and_then(|(_, _, m)| message_id(m));
+        assert_eq!(id.as_deref(), Some("<i@x>"));
+    }
+
+    #[test]
     fn peer_names() {
         assert!(valid_peer("testb"));
         assert!(!valid_peer("../etc"));
         assert!(!valid_peer("TestB"));
         assert!(!valid_peer(""));
+    }
+}
+
+#[cfg(test)]
+mod station_custody_given_tests {
+    use super::*;
+
+    fn test_spool(tag: &str, peer: &str) -> Spool {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-given-{}-{nanos}-{tag}",
+            std::process::id()
+        ));
+        let spool = Spool {
+            root,
+            sendmail: "/bin/false".into(),
+        };
+        for d in [spool.out(peer), spool.inbox(), spool.state()] {
+            fs::create_dir_all(d).unwrap();
+        }
+        spool
+    }
+
+    fn given_records(spool: &Spool) -> Vec<serde_json::Value> {
+        fs::read_to_string(spool.given_log())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// Station #100: one Station-mode exchange with mail in both directions.
+    /// The caller pulls an item (caller path) and the responder accepts one
+    /// (responder path). Both custody-given records must land in
+    /// `state/custody-given.jsonl`, and nothing at the spool root. The
+    /// session runs over an in-memory link; `record_call` and `record_answer`
+    /// are the calls `call_peer` and `answer` make after a session.
+    #[tokio::test]
+    async fn station_mode_writes_all_custody_given_under_state() {
+        let a = test_spool("a", "B");
+        let b = test_spool("b", "A");
+        fs::write(
+            a.out("B").join("m1"),
+            mail_item(
+                "a@a.test",
+                &["b@b.test".into()],
+                b"Subject: to B\n\nhello\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            b.out("A").join("m2"),
+            mail_item(
+                "b@b.test",
+                &["a@a.test".into()],
+                b"Subject: to A\n\nhello\n",
+            ),
+        )
+        .unwrap();
+        let store_a = ItemStore::open(a.inbox()).unwrap();
+        let store_b = ItemStore::open(b.inbox()).unwrap();
+        let ccfg = CallerConfig::new("A", 1, false);
+        let rcfg = ResponderConfig::new("B", 1, false);
+        let (names, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        let outbox = Outbox {
+            dir: b.out("A"),
+            sent: b.sent("A"),
+        };
+
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (xr, xw) = tokio::io::split(x);
+        let (yr, yw) = tokio::io::split(y);
+        let (crep, rrep) = tokio::join!(
+            session::call_exchange(
+                &ccfg,
+                &items,
+                Some(Inbox::all(&store_a)),
+                LinkSignals::default(),
+                xr,
+                xw
+            ),
+            Outbox::respond(
+                Some(&outbox),
+                &rcfg,
+                &store_b,
+                LinkSignals::default(),
+                yr,
+                yw
+            )
+        );
+        let crep = crep.expect("items accepted");
+        assert_eq!(crep.custody_given.len(), 1, "caller pulled one item");
+        assert_eq!(rrep.custody_given.len(), 1, "responder accepted one item");
+
+        record_call(&a, "B", &names, &items, &crep);
+        record_answer(&b, &rrep);
+
+        let pulled = given_records(&a);
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0]["peer"], "B");
+        assert_eq!(pulled[0]["direction"], "pulled");
+        let accepted = given_records(&b);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0]["peer"], "A");
+        assert_eq!(accepted[0]["impl"], "rust");
+        assert_eq!(accepted[0]["direction"], "answered");
+        for spool in [&a, &b] {
+            assert!(
+                !spool.root.join("custody-given.jsonl").exists(),
+                "no custody-given log at the spool root"
+            );
+            let _ = fs::remove_dir_all(&spool.root);
+        }
     }
 }
