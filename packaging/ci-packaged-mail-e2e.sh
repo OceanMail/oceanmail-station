@@ -312,8 +312,25 @@ Subject: Power cut
 Queued in UUCP when the Station lost power. Lab channel only.
 EOF
 wait_for 60 "power-cut mail handed to UUCP" ina sh -c 'find /var/spool/uucp -type f -name "C.*" | grep -q .'
-wait_for 30 "Station observer saw the power-cut mail leave Postfix" ina sh -c \
-    "curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q 'left_postfix_queue'"
+# Bind the evidence to this message: its own Postfix queue ID, not any
+# older record for the same recipient.
+pc_qid() {
+    ina sh -c 'journalctl --no-pager -o cat 2>/dev/null; cat /var/log/mail.log 2>/dev/null' \
+        | grep -F "message-id=$PC_ID" \
+        | sed -n 's/.*: \([0-9A-Za-z]\{5,\}\): message-id=.*/\1/p' | head -n 1
+}
+pc_qid_known() { [ -n "$(pc_qid)" ]; }
+wait_for 30 "Postfix logged the power-cut mail's queue ID" pc_qid_known
+PC_QID="$(pc_qid)"
+[ -n "$PC_QID" ] || fail "no Postfix queue ID for the power-cut mail"
+printf '%s\n' "$PC_QID" >"$EV/powercut-queue-id.txt"
+pc_job_left() { # the power-cut job, by queue ID, has left_postfix_queue evidence
+    ina curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | python3 -c '
+import json, sys
+jobs = [j for j in json.load(sys.stdin)["jobs"] if j["queue_id"] == sys.argv[1]]
+sys.exit(0 if jobs and jobs[0]["evidence_state"] == "left_postfix_queue" else 1)' "$PC_QID"
+}
+wait_for 30 "Station observer saw the power-cut mail ($PC_QID) leave Postfix" pc_job_left
 ina sh -c 'find /var/spool/uucp -type f -name "C.*"' >"$EV/powercut-before.txt"
 docker kill "$A" >/dev/null
 docker start "$A" >/dev/null
@@ -324,7 +341,7 @@ ina systemctl is-active --quiet oceanmail-uucp-poll.timer || fail "call timer no
 ina sh -c 'find /var/spool/uucp -type f -name "C.*"' >"$EV/powercut-after.txt"
 cmp -s "$EV/powercut-before.txt" "$EV/powercut-after.txt" || fail "UUCP job changed across the power cut"
 ina sh -c "curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history" >"$EV/powercut-history.json"
-grep -q 'bob@stationb.test' "$EV/powercut-history.json" || fail "Station evidence lost across the power cut"
+pc_job_left || fail "Station evidence for the power-cut mail ($PC_QID) lost across the power cut"
 sleep 5
 link_idle
 timeout "$SESSION_TIMEOUT" docker exec "$A" systemctl start oceanmail-uucp-poll.service \

@@ -93,12 +93,16 @@ else
     warn "radio not configured: no calls are made until it is"
     hint "configure /etc/default/oceanmail-rigctld and mercury.ini, then: touch $RADIO_FLAG"
 fi
-if [ "$(systemctl is-enabled oceanmail-uucp-poll.timer 2>/dev/null || true)" = enabled ]; then
-    NEXT="$(systemctl show -P NextElapseUSecRealtime oceanmail-uucp-poll.timer 2>/dev/null || true)"
-    ok "call timer enabled${NEXT:+ (next pass $NEXT)}"
-else
+if [ "$(systemctl is-enabled oceanmail-uucp-poll.timer 2>/dev/null || true)" != enabled ]; then
     bad "call timer (oceanmail-uucp-poll.timer) is not enabled"
     hint "systemctl enable --now oceanmail-uucp-poll.timer"
+elif [ "$(systemctl is-active oceanmail-uucp-poll.timer 2>/dev/null || true)" != active ]; then
+    # Enabled only means "start at boot"; no calls are scheduled until it runs.
+    bad "call timer (oceanmail-uucp-poll.timer) is enabled but not running"
+    hint "systemctl restart oceanmail-uucp-poll.timer; journalctl -u oceanmail-uucp-poll.timer -n 50"
+else
+    NEXT="$(systemctl show -P NextElapseUSecRealtime oceanmail-uucp-poll.timer 2>/dev/null || true)"
+    ok "call timer running${NEXT:+ (next pass $NEXT)}"
 fi
 
 # ---------------------------------------------------------------- Postfix
