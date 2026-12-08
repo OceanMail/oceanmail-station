@@ -164,6 +164,10 @@ pub struct ResponderReport {
     /// 0.2: custody the caller recorded for our outbound items, by index
     /// into the outbound list; `None` = no record, offer again next call.
     pub outbound_custody: Vec<Option<CustodyStatus>>,
+    /// Custody received for our OFFER, by OFFER index (mapped onto
+    /// `outbound_custody` when the session ends).
+    #[serde(skip)]
+    back_custody: Vec<Option<CustodyStatus>>,
     /// Item bytes we framed into ITEM messages (0.2 return direction).
     pub item_bytes_sent: u64,
     /// PROGRESS messages received / sent.
@@ -237,6 +241,9 @@ struct Link<R, W> {
     w: W,
     /// Negotiated version; 0.1 until both HELLOs are seen.
     version: Version,
+    /// Bytes read from the peer while we were writing (see [`Link::send`]);
+    /// every read takes these first.
+    rx_buf: std::collections::VecDeque<u8>,
     last_rx: Arc<Mutex<Instant>>,
     last_tx: Instant,
     phase: Arc<Mutex<&'static str>>,
@@ -251,6 +258,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
             r,
             w,
             version: wire::V0_1,
+            rx_buf: std::collections::VecDeque::new(),
             last_rx: Arc::new(Mutex::new(Instant::now())),
             last_tx: Instant::now(),
             phase: Arc::new(Mutex::new("hello")),
@@ -285,14 +293,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
     }
 
     /// Fill `buf` from the link; `false` when the link closed first.
+    /// Some bytes from the link, taking bytes drained during a send first.
+    async fn read_some(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.rx_buf.is_empty() {
+            let n = buf.len().min(self.rx_buf.len());
+            for (d, s) in buf.iter_mut().zip(self.rx_buf.drain(..n)) {
+                *d = s;
+            }
+            return Ok(n);
+        }
+        self.r.read(buf).await
+    }
+
     async fn read_exact_or_eof(&mut self, buf: &mut [u8]) -> Step<bool> {
         let mut got = 0;
         while got < buf.len() {
-            let n = self
-                .r
-                .read(&mut buf[got..])
-                .await
-                .map_err(|e| self.io_stop(e))?;
+            let n = match self.read_some(&mut buf[got..]).await {
+                Ok(n) => n,
+                Err(e) => return Err(self.io_stop(e)),
+            };
             if n == 0 {
                 return Ok(false);
             }
@@ -360,8 +379,36 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         Ok((t, body))
     }
 
+    /// Write `bytes`, reading the peer's bytes into `rx_buf` meanwhile, so a
+    /// peer that writes while we write (PROGRESS during an ITEM stream) can
+    /// never block on a full reverse buffer and stall both sides.
     async fn send(&mut self, bytes: &[u8]) -> Step<()> {
-        self.w.write_all(bytes).await.map_err(|e| self.io_stop(e))?;
+        enum Ev {
+            W(std::io::Result<usize>),
+            R(std::io::Result<usize>),
+        }
+        const RX_BUF_MAX: usize = 1 << 20;
+        let mut off = 0;
+        let mut tmp = [0u8; 1024];
+        let mut rx_open = true;
+        while off < bytes.len() {
+            let can_read = rx_open && self.rx_buf.len() < RX_BUF_MAX;
+            let ev = tokio::select! {
+                r = self.w.write(&bytes[off..]) => Ev::W(r),
+                r = self.r.read(&mut tmp), if can_read => Ev::R(r),
+            };
+            match ev {
+                Ev::W(Ok(0)) => return Err(self.io_stop(std::io::ErrorKind::WriteZero.into())),
+                Ev::W(Ok(n)) => off += n,
+                Ev::W(Err(e)) => return Err(self.io_stop(e)),
+                // EOF or a read error: stop draining; the next recv sees it.
+                Ev::R(Ok(0)) | Ev::R(Err(_)) => rx_open = false,
+                Ev::R(Ok(n)) => {
+                    self.rx_buf.extend(&tmp[..n]);
+                    self.touch_rx();
+                }
+            }
+        }
         self.last_tx = Instant::now();
         Ok(())
     }
@@ -598,7 +645,7 @@ where
                 let mut at = offset;
                 while at < end {
                     let want = ((end - at) as usize).min(buf.len());
-                    let n = match link.r.read(&mut buf[..want]).await {
+                    let n = match link.read_some(&mut buf[..want]).await {
                         Ok(n) => n,
                         Err(er) => return Err(link.io_stop(er)),
                     };
@@ -682,7 +729,8 @@ async fn send_wanted<R, W>(
     prefix: Vec<u8>,
     items: &[&OutItem],
     wants: &[WantEntry],
-) -> Step<u64>
+    sent: &mut u64,
+) -> Step<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -691,7 +739,6 @@ where
     // Send each batch through the normal link path so the session guard
     // can interrupt a stalled transfer.
     const BATCH_BYTES: usize = 64 * 1024;
-    let mut sent = 0u64;
     let mut burst = prefix;
     for w in wants {
         let data = &items[w.index as usize].data;
@@ -711,7 +758,7 @@ where
                     burst.clear();
                 }
                 burst.extend(frame);
-                sent += (e - o) as u64;
+                *sent += (e - o) as u64;
                 o = e;
             }
         }
@@ -719,7 +766,7 @@ where
     burst.extend(wire::encode_empty(wire::END));
     link.send(&burst).await?;
     link.flush().await?;
-    Ok(sent)
+    Ok(())
 }
 
 /// Apply one CUSTODY message to `custody` (by offer index), validating the
@@ -885,6 +932,7 @@ where
         declined: 0,
         outbound_offered: Vec::new(),
         outbound_custody: vec![None; outbound.len()],
+        back_custody: Vec::new(),
         item_bytes_sent: 0,
         progress_received: 0,
         progress_sent: 0,
@@ -899,6 +947,7 @@ where
         p = guard_wait(last_rx, signals.progress, guard, phase.clone()) => Err(Stop(SessionEnd::GuardTimeout { phase: p })),
         _ = lost_wait(signals.lost) => Err(Stop(SessionEnd::LinkClosed { phase: current(&phase) })),
     };
+    settle_back(&mut rep);
     rep.end = match outcome {
         Ok(()) => SessionEnd::Complete,
         Err(Stop(end)) => end,
@@ -997,7 +1046,7 @@ where
     link.send(&out).await?;
     link.flush().await?;
 
-    let mut back_custody: Vec<Option<CustodyStatus>> = vec![None; back.len()];
+    rep.back_custody = vec![None; back.len()];
     let mut back_wants = Vec::new();
     if v >= wire::V0_2 {
         // The caller's answer to our OFFER comes before its items.
@@ -1005,7 +1054,7 @@ where
         back_wants = loop {
             let (t, body) = link.recv().await?;
             match t {
-                wire::CUSTODY => apply_custody(link, &mut back_custody, &body).await?,
+                wire::CUSTODY => apply_custody(link, &mut rep.back_custody, &body).await?,
                 wire::WANT => match wire::decode_want(&body) {
                     Ok(w) => break w,
                     Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad WANT").await),
@@ -1030,13 +1079,7 @@ where
         &mut rep.progress_sent,
     )
     .await;
-    let done = match done {
-        Ok(d) => d,
-        Err(stop) => {
-            settle_back(rep, &back_custody);
-            return Err(stop);
-        }
-    };
+    let done = done?;
 
     // CUSTODY (always sent, possibly empty, as in the prototype)
     link.set_phase("custody");
@@ -1047,25 +1090,18 @@ where
     if v >= wire::V0_2 {
         // Roles swap in the same call: our items follow our CUSTODY.
         link.set_phase("return-items");
-        let sent = send_wanted(link, custody, &back, &back_wants).await;
-        rep.item_bytes_sent = *sent.as_ref().unwrap_or(&0);
-        if let Err(stop) = sent {
-            settle_back(rep, &back_custody);
-            return Err(stop);
-        }
+        send_wanted(link, custody, &back, &back_wants, &mut rep.item_bytes_sent).await?;
         link.set_phase("return-custody");
         let sizes: Vec<u64> = back.iter().map(|it| it.data.len() as u64).collect();
         let mut progress = vec![None; back.len()];
-        let r = await_custody(
+        await_custody(
             link,
-            &mut back_custody,
+            &mut rep.back_custody,
             &sizes,
             &mut progress,
             &mut rep.progress_received,
         )
-        .await;
-        settle_back(rep, &back_custody);
-        r?;
+        .await?;
     } else {
         link.send(&custody).await?;
         link.flush().await?;
@@ -1079,9 +1115,11 @@ where
     }
 }
 
-/// Map custody for our offered-back items onto the outbound list.
-fn settle_back(rep: &mut ResponderReport, back_custody: &[Option<CustodyStatus>]) {
-    for (k, st) in back_custody.iter().enumerate() {
+/// Map custody for our offered-back items onto the outbound list. Run
+/// after the session future ends, however it ended (also when the guard or
+/// a link loss cancelled it), so no received record is lost.
+fn settle_back(rep: &mut ResponderReport) {
+    for (k, st) in rep.back_custody.iter().enumerate() {
         if let Some(&i) = rep.outbound_offered.get(k) {
             rep.outbound_custody[i] = *st;
         }
@@ -1347,7 +1385,7 @@ where
     }
 
     link.set_phase("items");
-    rep.item_bytes_sent = send_wanted(link, prefix, &refs, &wants).await?;
+    send_wanted(link, prefix, &refs, &wants, &mut rep.item_bytes_sent).await?;
 
     link.set_phase("custody");
     let sizes: Vec<u64> = items.iter().map(|it| it.data.len() as u64).collect();

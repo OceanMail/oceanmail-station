@@ -1098,7 +1098,7 @@ async fn return_direction_drop_resumes_from_streamed_bytes() {
     let (br, bw) = split(resp_end);
     throttle(ma_r, mb_w, 1 << 16, Duration::ZERO, None);
     throttle(mb_r, ma_w, 1 << 16, Duration::ZERO, Some(11_000));
-    let (c, _r) = tokio::join!(
+    let (c, r) = tokio::join!(
         call_exchange(
             &ccfg,
             &[],
@@ -1128,6 +1128,8 @@ async fn return_direction_drop_resumes_from_streamed_bytes() {
     // Everything that arrived is kept except frame headers: more than the
     // one whole 8 KiB ITEM a frame-at-a-time receiver would keep.
     assert!(kept > 8192 && kept < 11_000, "kept {kept}");
+    // Bytes framed before the drop are still counted (review finding).
+    assert!(r.item_bytes_sent > kept, "sent {}", r.item_bytes_sent);
 
     // Next call resumes from the kept length.
     let (c, r) = exchange(
@@ -1142,6 +1144,108 @@ async fn return_direction_drop_resumes_from_streamed_bytes() {
     assert_eq!(c.end, SessionEnd::Complete);
     assert_eq!(r.item_bytes_sent, 20_000 - kept);
     assert_eq!(cstore.read_complete(&fp).unwrap(), down[0].data);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn frequent_progress_on_small_buffers_does_not_deadlock() {
+    // Review finding: PROGRESS written while the peer is still writing
+    // ITEMs must not fill the reverse buffer and stall both sides.
+    let (cd, rd) = (temp_dir("dl-c"), temp_dir("dl-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let up = vec![item(200_000, 1, 1)];
+    let down = vec![item(200_000, 2, 1)];
+    let mut ccfg = CallerConfig::new("BOAT", 1, false);
+    ccfg.progress_every = Duration::ZERO;
+    ccfg.guard = Duration::from_secs(5);
+    let mut rcfg = ResponderConfig::new("SHORE", 1, false);
+    rcfg.progress_every = Duration::ZERO;
+    rcfg.idle_guard = Duration::from_secs(5);
+    let (a, b) = duplex(64);
+    let (ar, aw) = split(a);
+    let (br, bw) = split(b);
+    let (c, r) = tokio::join!(
+        call_exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore)),
+            LinkSignals::default(),
+            ar,
+            aw
+        ),
+        respond_exchange(
+            &rcfg,
+            Inbox::all(&rstore),
+            &down,
+            LinkSignals::default(),
+            br,
+            bw
+        )
+    );
+    let c = c.unwrap();
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.end, SessionEnd::Complete);
+    assert!(c.all_stored());
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+    assert!(c.progress_received > 10 && r.progress_received > 10);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn return_custody_survives_a_cancelled_session() {
+    // Review finding: CUSTODY for our return items that arrived before the
+    // session was cut must reach the report. The caller already holds the
+    // responder's item, says so, then the link is lost.
+    let (cd, rd) = (temp_dir("cc-c"), temp_dir("cc-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let down = vec![item(300, 2, 1)];
+    let ccfg = CallerConfig::new("BOAT", 1, false);
+    let rcfg = ResponderConfig::new("SHORE", 1, false);
+    let (_, r) = exchange(
+        &ccfg,
+        &[],
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+
+    // Hand-built caller: HELLO+OFFER(one item), then CUSTODY(r) held +
+    // WANT(r) empty, then the start of an ITEM and silence; the guard ends it.
+    let it = item(5_000, 9, 1);
+    let mut input = Hello {
+        versions: vec![wire::V0_2],
+        caps: vec![],
+        station: "BOAT".into(),
+        band: 1,
+        sealing: false,
+    }
+    .encode();
+    input.extend(wire::encode_offer(&[it.entry()]));
+    input.extend(wire::encode_custody(&[(0, CustodyStatus::Stored)]));
+    input.extend(wire::encode_want(&[]));
+    input.extend(&wire::encode_item(0, 0, &it.data)[..50]);
+    let (mut peer, ours) = duplex(1 << 16);
+    peer.write_all(&input).await.unwrap();
+    let (or, ow) = split(ours);
+    let mut rcfg = rcfg.clone();
+    rcfg.idle_guard = Duration::from_millis(200);
+    let r = respond_exchange(
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+        LinkSignals::default(),
+        or,
+        ow,
+    )
+    .await;
+    assert_eq!(r.end, SessionEnd::GuardTimeout { phase: "items" });
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+    drop(peer);
     cleanup(&cd);
     cleanup(&rd);
 }
