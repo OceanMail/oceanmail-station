@@ -14,7 +14,7 @@ This file does not independently interpret or settle FCC law. If it conflicts wi
 
 ### Physical-radio gate remains closed
 
-Station's no-radio HERMES/Mercury proof does not authorize RF operation. Physical-radio Phase 5 remains held until the owner/project lead approves a defined hardware, frequency, emission, power, location, operator/license, and test scope supported by the required regulatory evidence.
+Station's no-radio proofs (HERMES/UUCP over Mercury through Phase 4I; OCP over Mercury since 2026-12-08) do not authorize RF operation. Physical-radio Phase 5 remains held until the owner/project lead approves a defined hardware, frequency, emission, power, location, operator/license, and test scope supported by the required regulatory evidence.
 
 A successful conducted bench setup, modem loopback, or certified radio does not by itself clear over-the-air operation.
 
@@ -73,11 +73,11 @@ For any physical test or supported production profile, preserve enough metadata 
 
 Fail closed for transmit if the active profile requires regulatory facts that are unknown or inconsistent with the approved test/deployment scope.
 
-## Mercury / HERMES evidence needed before RF claims
+## Mercury / OCP evidence needed before RF claims
 
 Mercury remains the preferred upstream HF modem baseline, but upstream technical capability is not Part 80 authorization.
 
-Before a physical-radio acceptance claim, preserve the exact Mercury/HERMES pin and evidence for the configuration actually transmitted, including:
+Before a physical-radio acceptance claim, preserve the exact Mercury pin, the OCP version and evidence for the configuration actually transmitted, including:
 
 - configured channel bandwidth;
 - control and payload modes used;

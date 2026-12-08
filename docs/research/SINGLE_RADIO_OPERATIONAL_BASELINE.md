@@ -2,7 +2,7 @@
 
 - **Status:** Retained Station constraint / future scheduler research
 - **Origin:** 2026-09-01 Station/RF design discussion
-- **Boundary:** additive to the current HERMES/Mercury proof path; does not authorize physical-radio Phase 5.
+- **Boundary:** additive to the current OCP-over-Mercury Station path (HERMES/UUCP removed 2026-12-08, [#94](https://github.com/OceanMail/oceanmail-station/pull/94)); does not authorize physical-radio Phase 5.
 
 ## Retained constraint
 

@@ -67,6 +67,44 @@ The Python prototype `ocp.py` stays at 0.1. CI: `s0-sim.yml` smoke runs a
 two-way good/small run on PRs; dispatch `job=c4-v02` for poor-channel,
 forced-drop and two-way runs. SIMULATOR evidence only.
 
+## Calling and contention (S0 backlog)
+
+`arm_calls.py` runs the two S0 backlog scenarios of the measurement plan
+(section 5.5). SIMULATOR evidence only. Results use schema
+`oceanmail-s0-calls-1`, not the arm result schema, so `summarize.py` skips them.
+
+```sh
+sudo -E python3 lab/s0-sim/arm_calls.py call-cost --profile poor --snr-db -3 --calls 30 --out cc.json
+sudo -E python3 lab/s0-sim/arm_calls.py contention --boats 4 --hidden --backoff-s 30 \
+    --ocp-bin target/release/oceanmail-ocp --out ct.json
+```
+
+- **`call-cost`**: one boat calls one shore Station `--calls` times with
+  Mercury's own connect call (raw TNC `CONNECT`, no mail, then `DISCONNECT`).
+  Emits per call and in total: `miss_rate`, `connect_s_median` / `connect_s_p90`
+  (virtual time from `CONNECT` to `CONNECTED`), and caller/shore airtime per
+  connected and per missed call. `--snr-db` overrides the profile's in-burst
+  SNR3k and keeps its multipath/Doppler preset, for the sweep below `poor`.
+- **`contention`**: `--boats` N boats, each with one small mail, call one shore
+  Station (`oceanmail-ocp listen`) inside one `--window-s` window (default
+  300 s) with `oceanmail-ocp send`. `--hidden` gives each boat a link to the
+  shore only, so boats cannot hear each other; without it every pair of boats
+  is linked too. `--backoff-s B` adds a random start delay in 0..B and a random
+  retry delay that doubles up to 8B; 0 means all boats call at once and redial
+  1 s after a failure. Emits `completed_sessions_in_window`,
+  `time_to_first_connect_s`, `wasted_airtime_s` (definitions are in the result's
+  `definitions` object) and a per-boat attempt list.
+
+Limits, beyond those below: a collision is two neighbours' channel outputs
+summed at the listener, so capture effect follows the audio model only. Mercury
+at this pin decides for itself whether to key while it hears a signal; the
+harness adds no listen-before-transmit of its own. A failed `oceanmail-ocp
+send` call returns only after the adapter's 120 s connect timeout, so a boat
+gets few redials in a 300 s window. With 8 audible boats the simulator runs 72
+channel processes and may fall behind real time; `late_blocks` and
+`max_late_ms` show it. CI: dispatch `job=call-cost` or `job=contention` with
+`calls_size=smoke` (default) or `full`.
+
 ## Removed arms
 
 Arm C1 (UUCP + HERMES uucpd), arm E3 (NNCP) and the UUCP/NNCP 64-hop loopback chain were removed when the Station moved to OCP only (both transports were dropped on 2026-12-07). Their results stay in `oceanmail-research` (`s0-results-2026-12-05/`) and in this repository's history.

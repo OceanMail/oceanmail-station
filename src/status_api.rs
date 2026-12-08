@@ -11,9 +11,12 @@
 //! - Steps with no recorder at all (`sent_over_link`,
 //!   `remote_mailbox_receipt_observed`, `returned_remote_receipt_observed`,
 //!   `read_by_recipient`) are always empty and say so.
-//! - The OCP link (`oceanmail-ocp station`) keeps its session and custody
-//!   records in its spool, not in this database; this API does not read them
-//!   yet, so link attempts are reported as not recorded.
+//! - The OCP link (`oceanmail-ocp station`) keeps its custody and hand-off
+//!   records in its spool state directory, not in this database. This API
+//!   reads them read-only and bounded (see `scan_ocp_spool`): aggregate counts
+//!   in the link view, and per-message OCP steps joined by Message-ID and
+//!   fingerprint in the evidence trail. It never writes to the spool.
+//!   Session attempts are still not recorded anywhere this API can read.
 
 use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, StationPermission};
 use crate::radio_observer::SharedRadioObservation;
@@ -27,7 +30,9 @@ use axum::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_ATTEMPT_LIMIT: usize = 50;
 pub const MAX_ATTEMPT_LIMIT: usize = 500;
@@ -36,6 +41,8 @@ const MAX_ID_LEN: usize = 512;
 #[derive(Clone)]
 pub struct StatusApiState {
     pub db_path: PathBuf,
+    /// OCP spool state directory (`OCEANMAIL_OCP_STATE_DIR`), read-only.
+    pub ocp_state_dir: PathBuf,
     pub auth: LabAuth,
     pub radio: SharedRadioObservation,
 }
@@ -145,21 +152,28 @@ fn db<T>(result: rusqlite::Result<T>) -> Result<T, StatusError> {
 pub struct LinkSummary {
     pub source: &'static str,
     pub observed_at_unix: i64,
-    /// No link recorder writes to the Station database (see LINK_NOTE).
+    /// True only when the OCP spool state directory exists and is readable.
+    /// It says the recorder's directory is there, not that a link worked.
     pub transport_recorder_present: bool,
-    /// Always empty until an OCP session recorder feeds this database.
+    /// Always empty: the link view carries no peer-correlated detail.
     pub remote_systems: Vec<Value>,
+    /// Aggregate counts per OCP evidence kind. No sender, recipient,
+    /// Message-ID, fingerprint or peer.
+    pub ocp_spool: OcpLinkView,
     pub radio: Value,
     pub not_available: Vec<&'static str>,
     pub note: &'static str,
 }
 
 const LINK_NOTE: &str = "The Station's link is OCP over Mercury (oceanmail-ocp.service). It records \
-sessions and custody in its spool (custody-given.jsonl, custody-received.jsonl, handed-to-postfix.jsonl), \
-not in the Station database, and this API does not read them yet. No attempt listed is not proof of no link.";
+custody and hand-off in its spool state directory (custody-received.jsonl, custody-given.jsonl, \
+handed-to-postfix.jsonl), not in the Station database. ocp_spool gives aggregate counts from those \
+files only: custody is a fingerprint-verified durable copy at the next hop, and handed_to_postfix is \
+a local hand-off; neither is delivery, mailbox receipt or reading. Session attempts are not recorded, \
+so an empty attempt list is not proof of no link.";
 
 const LINK_GAPS: &[&str] = &[
-    "ocp_session_records: OCP sessions and custody are in the OCP spool; this API does not read them yet",
+    "ocp_session_records: the OCP spool has no session or attempt log; only custody and hand-off counts are shown",
     "mercury_modem_state: the OCP link owns the Mercury control port; Station has no read path yet",
     "per_message_rf_transmission: no recorder proves a given message crossed the link",
     "grid_peer_state: GRID/CONTROL peer observations are not implemented",
@@ -171,6 +185,8 @@ async fn link_summary(
 ) -> Result<Response, StatusError> {
     authorize(&state, &headers, StationPermission::StationStatusRead)?;
     let now = crate::now_unix();
+    let ocp_dir = state.ocp_state_dir.clone();
+    let ocp = blocking(move || Ok(scan_ocp_spool(&ocp_dir))).await?;
     let radio = state.radio.read().await.clone();
     let mut radio = serde_json::to_value(&radio).map_err(|_| StatusError::Unavailable)?;
     let age = radio["last_snapshot"]["observed_at_unix"]
@@ -181,8 +197,9 @@ async fn link_summary(
         LinkSummary {
             source: "station-sqlite-transport-evidence",
             observed_at_unix: now,
-            transport_recorder_present: false,
+            transport_recorder_present: ocp.readable,
             remote_systems: Vec::new(),
+            ocp_spool: ocp.link_view(),
             radio,
             not_available: LINK_GAPS.to_vec(),
             note: LINK_NOTE,
@@ -227,9 +244,12 @@ async fn link_attempts(
 
 /// The fixed step order. Order is presentation only: it never fills a step.
 pub const TRAIL_STEPS: &[&str] = &[
+    "ocp_custody_given",
+    "handed_to_postfix",
     "accepted_into_station_postfix",
     "left_postfix_queue",
     "sent_over_link",
+    "ocp_custody_received_by_next_hop",
     "remote_mailbox_receipt_observed",
     "returned_remote_receipt_observed",
     "read_by_recipient",
@@ -242,7 +262,8 @@ pub struct TrailStep {
     pub first_observed_at_unix: Option<i64>,
     /// Station has a recorder for this step at all.
     pub recorder_exists: bool,
-    /// The recorder's table exists in this Station's state database.
+    /// The recorder's table exists in this Station's state database, or for
+    /// an OCP step, its spool file exists in the readable state directory.
     pub recorder_table_present: bool,
     pub proves: &'static str,
     pub does_not_prove: &'static str,
@@ -267,50 +288,81 @@ pub struct EvidenceTrail {
 
 const TRAIL_NOTE: &str = "Each step is filled only from its own recorded evidence. An empty step means \
 no record, never 'probably happened'. Postfix departure is not transmission; process success is not \
-receipt; far-side mailbox receipt is not human reading.";
+receipt; far-side mailbox receipt is not human reading. OCP steps are joined by Message-ID \
+(a correlation key, not proof of identity) and by fingerprint.";
+
+#[derive(Clone, Copy)]
+enum Recorder {
+    Table(&'static str),
+    Ocp(OcpKind),
+    None,
+}
 
 struct StepSpec {
     step: &'static str,
-    table: Option<&'static str>,
+    recorder: Recorder,
     proves: &'static str,
     does_not_prove: &'static str,
 }
 
 const SPECS: &[StepSpec] = &[
     StepSpec {
+        step: "ocp_custody_given",
+        recorder: Recorder::Ocp(OcpKind::CustodyGiven),
+        proves:
+            "This Station took fingerprint-verified durable custody of the item from an OCP peer \
+(custody-given.jsonl, status stored).",
+        does_not_prove: "Delivery, mailbox receipt or reading.",
+    },
+    StepSpec {
+        step: "handed_to_postfix",
+        recorder: Recorder::Ocp(OcpKind::HandedToPostfix),
+        proves:
+            "The OCP link handed the received item to the local Postfix (handed-to-postfix.jsonl).",
+        does_not_prove: "Delivery, mailbox receipt or reading: a local hand-off only.",
+    },
+    StepSpec {
         step: "accepted_into_station_postfix",
-        table: Some("observed_outbound_jobs"),
+        recorder: Recorder::Table("observed_outbound_jobs"),
         proves: "The Station queue observer saw this job in the local Postfix queue.",
         does_not_prove: "Any transmission, transfer or delivery.",
     },
     StepSpec {
         step: "left_postfix_queue",
-        table: Some("observed_outbound_events"),
+        recorder: Recorder::Table("observed_outbound_events"),
         proves: "The job disappeared from the local Postfix queue between two observations.",
         does_not_prove: "Why it left: not handoff, transmission, delivery or success.",
     },
     StepSpec {
         step: "sent_over_link",
-        table: None,
+        recorder: Recorder::None,
         proves: "Nothing: Station has no per-message transmission recorder.",
         does_not_prove: "Always empty until a per-message link recorder exists.",
     },
     StepSpec {
+        step: "ocp_custody_received_by_next_hop",
+        recorder: Recorder::Ocp(OcpKind::CustodyReceived),
+        proves: "The next hop reported fingerprint-verified durable custody of the item \
+(custody-received.jsonl, status stored).",
+        does_not_prove:
+            "Delivery, mailbox receipt or reading; the next hop may not be the destination.",
+    },
+    StepSpec {
         step: "remote_mailbox_receipt_observed",
-        table: None,
+        recorder: Recorder::None,
         proves: "Nothing: Station has no far-side mailbox recorder for the OCP link.",
         does_not_prove:
             "Always empty until such a recorder exists; OCP custody is not mailbox receipt.",
     },
     StepSpec {
         step: "returned_remote_receipt_observed",
-        table: None,
+        recorder: Recorder::None,
         proves: "Nothing: Station has no returned-receipt recorder for the OCP link.",
         does_not_prove: "Always empty until such a recorder exists; never implies human reading.",
     },
     StepSpec {
         step: "read_by_recipient",
-        table: None,
+        recorder: Recorder::None,
         proves: "Nothing: OceanMail has no read-receipt evidence source.",
         does_not_prove: "Always empty; no step implies reading.",
     },
@@ -373,10 +425,78 @@ fn step_records(
     })
 }
 
-/// `None` when the observation is unknown.
+/// One OCP step from the spool records matched to a message. A custody step
+/// is recorded only by a status stored (0) record; mismatch or refused
+/// records alone do not fill it.
+fn ocp_trail_step(
+    spec: &StepSpec,
+    kind: OcpKind,
+    ocp: &OcpSpoolScan,
+    matched: &[&OcpRecord],
+    message_id: &str,
+) -> TrailStep {
+    let stored = |r: &OcpRecord| !kind.is_custody() || r.status == Some(OCP_STATUS_STORED);
+    let of_kind: Vec<&OcpRecord> = matched.iter().copied().filter(|r| r.kind == kind).collect();
+    let recorded = of_kind.iter().any(|r| stored(r));
+    TrailStep {
+        step: spec.step,
+        recorded,
+        first_observed_at_unix: of_kind
+            .iter()
+            .filter(|r| stored(r))
+            .map(|r| r.ts.floor() as i64)
+            .min(),
+        recorder_exists: true,
+        recorder_table_present: ocp.file_present(kind),
+        proves: spec.proves,
+        does_not_prove: spec.does_not_prove,
+        records: if recorded {
+            of_kind.iter().map(|r| r.trail_json(message_id)).collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+const OCP_ONLY_NOTE: &str = "No Postfix observation is recorded for this Message-ID, so only the OCP spool steps are shown, matched on the Message-ID in the spool records (and by fingerprint from those). Message-ID is a correlation key, not proof of identity: a different item carrying the same Message-ID would match too. An empty step means no record, never 'probably happened'. OCP custody is not delivery, mailbox receipt or reading.";
+
+/// Vessel-wide lookup of spool records by Message-ID when no observation is
+/// recorded for it. `None` when no OCP step has a record. Never used on the
+/// per-account routes: spool records carry no account binding.
+pub fn ocp_spool_only_trail(ocp: &OcpSpoolScan, message_id: &str) -> Option<Value> {
+    let matched = ocp.matches(Some(message_id));
+    let steps: Vec<TrailStep> = SPECS
+        .iter()
+        .filter_map(|spec| match spec.recorder {
+            Recorder::Ocp(kind) => Some(ocp_trail_step(spec, kind, ocp, &matched, message_id)),
+            _ => None,
+        })
+        .collect();
+    let strongest = steps.iter().rev().find(|s| s.recorded).map(|s| s.step)?;
+    Some(json!({
+        "source": "ocp-spool-only",
+        "observation_id": Value::Null,
+        "message_id": message_id,
+        "postfix_observation_recorded": false,
+        "strongest_recorded_step": strongest,
+        "steps": steps,
+        "note": OCP_ONLY_NOTE,
+    }))
+}
+
+/// `None` when the observation is unknown. OCP steps stay empty (no spool).
 pub fn load_evidence_trail(
     connection: &Connection,
     observation_id: &str,
+) -> Result<Option<EvidenceTrail>, StatusError> {
+    load_evidence_trail_with_ocp(connection, observation_id, &OcpSpoolScan::absent())
+}
+
+/// As `load_evidence_trail`, with OCP steps filled from one spool scan.
+pub fn load_evidence_trail_with_ocp(
+    connection: &Connection,
+    observation_id: &str,
+    ocp: &OcpSpoolScan,
 ) -> Result<Option<EvidenceTrail>, StatusError> {
     if !table_present(connection, "observed_outbound_jobs")? {
         return Ok(None);
@@ -412,23 +532,36 @@ pub fn load_evidence_trail(
         None
     };
 
+    let ocp_matches = ocp.matches(message_id.as_deref());
     let mut steps = Vec::with_capacity(SPECS.len());
     for spec in SPECS {
-        let table_present_now = match spec.table {
-            Some(table) => table_present(connection, table)?,
-            None => false,
+        if let Recorder::Ocp(kind) = spec.recorder {
+            steps.push(ocp_trail_step(
+                spec,
+                kind,
+                ocp,
+                &ocp_matches,
+                message_id.as_deref().unwrap_or(""),
+            ));
+            continue;
+        }
+        let table_present_now = match spec.recorder {
+            Recorder::Table(table) => table_present(connection, table)?,
+            _ => false,
         };
-        let mut records = if table_present_now {
-            step_records(connection, spec.step, observation_id, first_seen)?
-        } else {
-            Vec::new()
+        let mut records = match spec.recorder {
+            Recorder::Table(_) if table_present_now => {
+                step_records(connection, spec.step, observation_id, first_seen)?
+            }
+            _ => Vec::new(),
         };
         // left_postfix_queue: a 'reappeared' row alone is not a departure.
-        let recorded = match spec.step {
-            "left_postfix_queue" => records
+        let recorded = if spec.step == "left_postfix_queue" {
+            records
                 .iter()
-                .any(|r| r["event_type"] == "left_postfix_queue"),
-            _ => !records.is_empty(),
+                .any(|r| r["event_type"] == "left_postfix_queue")
+        } else {
+            !records.is_empty()
         };
         if !recorded {
             records.clear();
@@ -444,7 +577,7 @@ pub fn load_evidence_trail(
             step: spec.step,
             recorded,
             first_observed_at_unix: first,
-            recorder_exists: spec.table.is_some(),
+            recorder_exists: !matches!(spec.recorder, Recorder::None),
             recorder_table_present: table_present_now,
             proves: spec.proves,
             does_not_prove: spec.does_not_prove,
@@ -477,9 +610,11 @@ async fn trail_response(
     observation_id: String,
 ) -> Result<Response, StatusError> {
     let db_path = state.db_path.clone();
+    let ocp_dir = state.ocp_state_dir.clone();
     let trail = blocking(move || {
         let connection = open(&db_path)?;
-        load_evidence_trail(&connection, &observation_id)
+        let ocp = scan_ocp_spool(&ocp_dir);
+        load_evidence_trail_with_ocp(&connection, &observation_id, &ocp)
     })
     .await?
     .ok_or(StatusError::NotFound)?;
@@ -504,6 +639,8 @@ pub struct MessageIdQuery {
 }
 
 /// Lookup by RFC 5322 Message-ID through the recorded message identity map.
+/// When the map has no observation for it, the OCP spool is searched for
+/// records carrying that Message-ID (vessel-wide route only).
 /// Message-ID is a correlation key here, never an authorization scope.
 async fn evidence_by_message_id(
     State(state): State<StatusApiState>,
@@ -516,6 +653,8 @@ async fn evidence_by_message_id(
         .filter(|m| valid_lookup_id(m))
         .ok_or(StatusError::BadRequest("message_id required"))?;
     let db_path = state.db_path.clone();
+    let ocp_dir = state.ocp_state_dir.clone();
+    let lookup = message_id.clone();
     let observation_id = blocking(move || {
         let connection = open(&db_path)?;
         if !table_present(&connection, "observed_message_identities")? {
@@ -524,14 +663,20 @@ async fn evidence_by_message_id(
         db(connection
             .query_row(
                 "SELECT observation_id FROM observed_message_identities WHERE message_id = ?1",
-                params![message_id],
+                params![lookup],
                 |row| row.get::<_, String>(0),
             )
             .optional())
     })
-    .await?
-    .ok_or(StatusError::NotFound)?;
-    trail_response(state, observation_id).await
+    .await?;
+    if let Some(observation_id) = observation_id {
+        return trail_response(state, observation_id).await;
+    }
+    let spool_only =
+        blocking(move || Ok(ocp_spool_only_trail(&scan_ocp_spool(&ocp_dir), &message_id)))
+            .await?
+            .ok_or(StatusError::NotFound)?;
+    Ok(private_response(spool_only, StatusCode::OK))
 }
 
 // ---------------------------------------------------------------- per account
@@ -557,6 +702,7 @@ fn account_trail(
     connection: &Connection,
     account_id: &str,
     observation_id: &str,
+    ocp_dir: &Path,
 ) -> Result<Option<Value>, StatusError> {
     let binding = db(crate::submission::submission_binding(
         connection,
@@ -565,7 +711,9 @@ fn account_trail(
     let Some(binding) = binding.filter(|b| b.account_id == account_id) else {
         return Ok(None);
     };
-    let Some(trail) = load_evidence_trail(connection, observation_id)? else {
+    // The spool is read only after the account binding matched.
+    let ocp = scan_ocp_spool(ocp_dir);
+    let Some(trail) = load_evidence_trail_with_ocp(connection, observation_id, &ocp)? else {
         return Ok(None);
     };
     let mut value = serde_json::to_value(trail).map_err(|_| StatusError::Unavailable)?;
@@ -579,9 +727,10 @@ async fn account_trail_response(
     observation_id: String,
 ) -> Result<Response, StatusError> {
     let db_path = state.db_path.clone();
+    let ocp_dir = state.ocp_state_dir.clone();
     let trail = blocking(move || {
         let connection = open(&db_path)?;
-        account_trail(&connection, &account_id, &observation_id)
+        account_trail(&connection, &account_id, &observation_id, &ocp_dir)
     })
     .await?
     .ok_or(StatusError::NotFound)?;
@@ -649,6 +798,7 @@ async fn account_sent(
         .unwrap_or(DEFAULT_ATTEMPT_LIMIT)
         .clamp(1, MAX_ATTEMPT_LIMIT);
     let db_path = state.db_path.clone();
+    let ocp_dir = state.ocp_state_dir.clone();
     let body = blocking(move || {
         let connection = open(&db_path)?;
         let ids = db(crate::submission::observations_for_account(
@@ -656,9 +806,15 @@ async fn account_sent(
             &account_id,
             limit,
         ))?;
+        // One bounded spool scan per request, not per message.
+        let ocp = if ids.is_empty() {
+            OcpSpoolScan::absent()
+        } else {
+            scan_ocp_spool(&ocp_dir)
+        };
         let mut messages = Vec::with_capacity(ids.len());
         for observation_id in ids {
-            if let Some(trail) = load_evidence_trail(&connection, &observation_id)? {
+            if let Some(trail) = load_evidence_trail_with_ocp(&connection, &observation_id, &ocp)? {
                 messages.push(json!({
                     "observation_id": trail.observation_id,
                     "message_id": trail.message_id,
@@ -677,6 +833,305 @@ async fn account_sent(
     })
     .await?;
     Ok(private_response(body, StatusCode::OK))
+}
+
+// ---------------------------------------------------------------- OCP spool
+
+/// Environment variable naming the OCP spool state directory.
+pub const OCP_STATE_DIR_ENV: &str = "OCEANMAIL_OCP_STATE_DIR";
+/// State directory of the packaged `oceanmail-ocp station --spool
+/// /var/spool/oceanmail/ocp` unit.
+pub const DEFAULT_OCP_STATE_DIR: &str = "/var/spool/oceanmail/ocp/state";
+/// Per file and request: only the newest bytes up to this cap are read.
+pub const MAX_OCP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Per file and request: only the newest lines up to this cap are parsed.
+pub const MAX_OCP_LINES: usize = 20_000;
+/// Same cap the OCP daemon applies to `message_id` (#95).
+const MAX_OCP_MESSAGE_ID_BYTES: usize = 998;
+const MAX_OCP_FIELD_BYTES: usize = 256;
+const OCP_STATUS_STORED: u8 = 0;
+
+/// `OCEANMAIL_OCP_STATE_DIR`, or the packaged default.
+pub fn ocp_state_dir_from_env() -> PathBuf {
+    std::env::var_os(OCP_STATE_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_OCP_STATE_DIR))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OcpKind {
+    /// Written by the Station as caller: the next hop took custody.
+    CustodyReceived,
+    /// Written when this Station took custody of a pulled item.
+    CustodyGiven,
+    /// Written when a received item was handed to the local Postfix.
+    HandedToPostfix,
+}
+
+const OCP_KINDS: [OcpKind; 3] = [
+    OcpKind::CustodyReceived,
+    OcpKind::CustodyGiven,
+    OcpKind::HandedToPostfix,
+];
+
+impl OcpKind {
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::CustodyReceived => "custody-received.jsonl",
+            Self::CustodyGiven => "custody-given.jsonl",
+            Self::HandedToPostfix => "handed-to-postfix.jsonl",
+        }
+    }
+    fn is_custody(self) -> bool {
+        !matches!(self, Self::HandedToPostfix)
+    }
+}
+
+/// One parsed spool line. Sender and recipients are never kept.
+#[derive(Debug, Clone)]
+pub struct OcpRecord {
+    kind: OcpKind,
+    fp: String,
+    message_id: Option<String>,
+    peer: Option<String>,
+    status: Option<u8>,
+    ts: f64,
+}
+
+impl OcpRecord {
+    /// `message_id` is the key the lookup used. A record that carries a
+    /// different (or no) Message-ID was matched through its fingerprint.
+    fn trail_json(&self, message_id: &str) -> Value {
+        let mut v = json!({
+            "observed_at_unix": self.ts.floor() as i64,
+            "fp": self.fp,
+            "evidence_source": format!("ocp-spool:{}", self.kind.file_name()),
+            "joined_by": if self.message_id.as_deref() == Some(message_id) { "message_id" } else { "fingerprint" },
+        });
+        if let Some(peer) = &self.peer {
+            v["peer"] = json!(peer);
+        }
+        if let Some(status) = self.status {
+            v["status"] = json!(status);
+        }
+        v
+    }
+}
+
+/// Aggregate view of one spool file. Counts cover only the lines read.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct OcpKindSummary {
+    pub file_present: bool,
+    pub records: usize,
+    /// Custody kinds only: records with status stored (0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custody_stored: Option<usize>,
+    pub malformed_lines: usize,
+    /// True when the byte or line cap cut older lines off.
+    pub truncated: bool,
+    pub latest_record_at_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OcpLinkView {
+    pub state_dir_readable: bool,
+    pub custody_received: OcpKindSummary,
+    pub custody_given: OcpKindSummary,
+    pub handed_to_postfix: OcpKindSummary,
+    pub max_bytes_read_per_file: u64,
+    pub max_lines_read_per_file: usize,
+}
+
+/// One bounded, read-only pass over the three spool files.
+#[derive(Debug, Clone)]
+pub struct OcpSpoolScan {
+    pub readable: bool,
+    summaries: [OcpKindSummary; 3],
+    records: Vec<OcpRecord>,
+}
+
+impl OcpSpoolScan {
+    pub fn absent() -> Self {
+        Self {
+            readable: false,
+            summaries: Default::default(),
+            records: Vec::new(),
+        }
+    }
+
+    fn index(kind: OcpKind) -> usize {
+        OCP_KINDS.iter().position(|k| *k == kind).unwrap_or(0)
+    }
+
+    pub fn summary(&self, kind: OcpKind) -> &OcpKindSummary {
+        &self.summaries[Self::index(kind)]
+    }
+
+    fn file_present(&self, kind: OcpKind) -> bool {
+        self.summary(kind).file_present
+    }
+
+    pub fn link_view(&self) -> OcpLinkView {
+        OcpLinkView {
+            state_dir_readable: self.readable,
+            custody_received: self.summary(OcpKind::CustodyReceived).clone(),
+            custody_given: self.summary(OcpKind::CustodyGiven).clone(),
+            handed_to_postfix: self.summary(OcpKind::HandedToPostfix).clone(),
+            max_bytes_read_per_file: MAX_OCP_FILE_BYTES,
+            max_lines_read_per_file: MAX_OCP_LINES,
+        }
+    }
+
+    /// Records for one message: those carrying its Message-ID, plus records
+    /// of any kind with a fingerprint seen on one of those. Without a
+    /// Message-ID there is no key, so nothing matches.
+    fn matches(&self, message_id: Option<&str>) -> Vec<&OcpRecord> {
+        let Some(message_id) = message_id else {
+            return Vec::new();
+        };
+        let fps: HashSet<&str> = self
+            .records
+            .iter()
+            .filter(|r| r.message_id.as_deref() == Some(message_id))
+            .map(|r| r.fp.as_str())
+            .collect();
+        self.records
+            .iter()
+            .filter(|r| r.message_id.as_deref() == Some(message_id) || fps.contains(r.fp.as_str()))
+            .collect()
+    }
+}
+
+pub fn scan_ocp_spool(dir: &Path) -> OcpSpoolScan {
+    scan_ocp_spool_bounded(dir, MAX_OCP_FILE_BYTES, MAX_OCP_LINES)
+}
+
+pub fn scan_ocp_spool_bounded(dir: &Path, max_bytes: u64, max_lines: usize) -> OcpSpoolScan {
+    let mut scan = OcpSpoolScan::absent();
+    // "Readable" means the directory can be listed; a missing or unreadable
+    // directory reports no recorder rather than zero records.
+    if std::fs::read_dir(dir).is_err() {
+        return scan;
+    }
+    scan.readable = true;
+    for kind in OCP_KINDS {
+        let (summary, records) = scan_file(&dir.join(kind.file_name()), kind, max_bytes, max_lines);
+        scan.summaries[OcpSpoolScan::index(kind)] = summary;
+        scan.records.extend(records);
+    }
+    scan
+}
+
+fn scan_file(
+    path: &Path,
+    kind: OcpKind,
+    max_bytes: u64,
+    max_lines: usize,
+) -> (OcpKindSummary, Vec<OcpRecord>) {
+    let mut summary = OcpKindSummary {
+        custody_stored: kind.is_custody().then_some(0),
+        ..Default::default()
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (summary, Vec::new());
+    };
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return (summary, Vec::new());
+    }
+    summary.file_present = true;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return (summary, Vec::new());
+    }
+    let mut bytes = Vec::new();
+    // take(): the file may grow while it is read.
+    if file.take(max_bytes).read_to_end(&mut bytes).is_err() {
+        return (summary, Vec::new());
+    }
+    let mut body: &[u8] = &bytes;
+    if start > 0 {
+        summary.truncated = true;
+        // Drop the partial first line the seek landed in.
+        body = match body.iter().position(|b| *b == b'\n') {
+            Some(i) => &body[i + 1..],
+            None => &[],
+        };
+    }
+    let mut lines: Vec<&[u8]> = body.split(|b| *b == b'\n').collect();
+    // A complete file ends with '\n', leaving one empty tail piece.
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    if lines.len() > max_lines {
+        summary.truncated = true;
+        lines.drain(..lines.len() - max_lines);
+    }
+    let mut records = Vec::new();
+    for line in lines {
+        match parse_ocp_line(line, kind) {
+            Some(record) => {
+                summary.records += 1;
+                if record.status == Some(OCP_STATUS_STORED) {
+                    if let Some(n) = summary.custody_stored.as_mut() {
+                        *n += 1;
+                    }
+                }
+                let at = record.ts.floor() as i64;
+                summary.latest_record_at_unix =
+                    Some(summary.latest_record_at_unix.map_or(at, |l| l.max(at)));
+                records.push(record);
+            }
+            None => summary.malformed_lines += 1,
+        }
+    }
+    (summary, records)
+}
+
+fn short_text(value: &Value, max: usize) -> Option<String> {
+    let s = value.as_str()?;
+    (!s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)).then(|| s.to_string())
+}
+
+/// `None` for any line that is not a well-formed record of `kind`.
+fn parse_ocp_line(line: &[u8], kind: OcpKind) -> Option<OcpRecord> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    let object = value.as_object()?;
+    let ts = object
+        .get("ts")?
+        .as_f64()
+        .filter(|t| t.is_finite() && *t >= 0.0)?;
+    let fp = short_text(object.get("fp")?, MAX_OCP_FIELD_BYTES)
+        .filter(|f| f.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let status = if kind.is_custody() {
+        Some(u8::try_from(object.get("status")?.as_u64()?).ok()?)
+    } else {
+        if object.get("evidence")?.as_str()? != "handed_to_postfix" {
+            return None;
+        }
+        None
+    };
+    let peer = match object.get("peer") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(short_text(v, MAX_OCP_FIELD_BYTES)?),
+    };
+    // Optional (#95). Only compared, never echoed, so any characters are
+    // kept (an unfolded header may hold a tab). An unusable value drops the
+    // field, not the record: the record still joins by fingerprint.
+    let message_id = object
+        .get("message_id")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty() && m.len() <= MAX_OCP_MESSAGE_ID_BYTES)
+        .map(str::to_string);
+    Some(OcpRecord {
+        kind,
+        fp: fp.to_ascii_lowercase(),
+        message_id,
+        peer,
+        status,
+        ts,
+    })
 }
 
 #[cfg(test)]
@@ -764,7 +1219,12 @@ mod tests {
             trail.strongest_recorded_step,
             Some("accepted_into_station_postfix")
         );
-        for s in &trail.steps[1..] {
+        // Step order now starts with the inbound OCP steps; select by name.
+        for s in trail
+            .steps
+            .iter()
+            .filter(|s| s.step != "accepted_into_station_postfix")
+        {
             assert!(!s.recorded, "{} must be empty", s.step);
             assert!(s.records.is_empty());
             assert_eq!(s.first_observed_at_unix, None);
@@ -893,6 +1353,7 @@ mod tests {
         (
             StatusApiState {
                 db_path,
+                ocp_state_dir: PathBuf::from("/nonexistent/oceanmail/ocp/state"),
                 auth,
                 radio: Arc::new(RwLock::new(RadioObservation::not_configured())),
             },
@@ -1126,6 +1587,598 @@ mod tests {
         let other = body(sent("carol").await.unwrap()).await;
         assert!(other["messages"].as_array().unwrap().is_empty());
         let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // ------------------------------------------------------------ OCP spool
+
+    const MID: &str = "<m@a.test>";
+    const FP_OUT: &str = "aa11";
+    const FP_IN: &str = "bb22";
+
+    fn spool_dir(root: &std::path::Path) -> PathBuf {
+        let dir = root.join("ocp-state");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_lines(dir: &std::path::Path, file: &str, lines: &[String]) {
+        let mut body = lines.join("\n");
+        body.push('\n');
+        fs::write(dir.join(file), body).unwrap();
+    }
+
+    /// A relayed message: pulled in (custody given, no message_id), handed to
+    /// Postfix (with message_id), then sent on (custody received, with
+    /// message_id). Plus one unrelated record and malformed lines.
+    fn write_relay_fixture(dir: &std::path::Path) {
+        write_lines(
+            dir,
+            "custody-given.jsonl",
+            &[
+                json!({"peer": "stationc", "fp": FP_IN, "status": 0, "repeat": false,
+                       "direction": "pulled", "ts": 90.5})
+                .to_string(),
+                json!({"peer": "stationc", "fp": "cc33", "status": 0, "repeat": false,
+                       "direction": "pulled", "ts": 91.0})
+                .to_string(),
+            ],
+        );
+        write_lines(
+            dir,
+            "handed-to-postfix.jsonl",
+            &[
+                json!({"fp": FP_IN, "sender": "alice@a.test", "rcpts": ["bob@b.test"],
+                       "evidence": "handed_to_postfix", "message_id": MID, "ts": 95.0})
+                .to_string(),
+                "not json".to_string(),
+                json!({"fp": "zz", "evidence": "handed_to_postfix", "ts": 96.0}).to_string(),
+            ],
+        );
+        write_lines(
+            dir,
+            "custody-received.jsonl",
+            &[
+                json!({"peer": "stationb", "name": "q1", "fp": FP_OUT, "status": 2,
+                       "message_id": MID, "ts": 140.0})
+                .to_string(),
+                json!({"peer": "stationb", "name": "q1", "fp": FP_OUT, "status": 0,
+                       "message_id": MID, "ts": 150.25})
+                .to_string(),
+                json!({"peer": "stationb", "name": "q2", "fp": "dd44", "status": 0,
+                       "ts": 151.0})
+                .to_string(),
+                json!({"peer": "stationb", "fp": FP_OUT, "status": "stored", "ts": 152.0})
+                    .to_string(),
+            ],
+        );
+    }
+
+    fn insert_identity(connection: &Connection) {
+        connection
+            .execute(
+                "INSERT INTO observed_message_identities VALUES (?1, ?2, 'ABC123', 105)",
+                params![MID, OBS],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn unusual_message_id_values_keep_the_record() {
+        let (root, _db) = temp_db();
+        let dir = spool_dir(&root);
+        let long = "x".repeat(MAX_OCP_MESSAGE_ID_BYTES + 1);
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[
+                // Unfolded header with a tab, as #95 records it.
+                json!({"fp": "a1", "status": 0, "message_id": "<a\tb@x>", "ts": 1.0}).to_string(),
+                json!({"fp": "a2", "status": 0, "message_id": long, "ts": 2.0}).to_string(),
+                json!({"fp": "a3", "status": 0, "message_id": 7, "ts": 3.0}).to_string(),
+            ],
+        );
+        let scan = scan_ocp_spool(&dir);
+        let s = scan.summary(OcpKind::CustodyReceived);
+        assert_eq!((s.records, s.malformed_lines), (3, 0));
+        assert_eq!(scan.matches(Some("<a\tb@x>")).len(), 1);
+        assert_eq!(scan.matches(Some(&long)).len(), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_spool_directory_is_no_recorder() {
+        let (root, _db) = temp_db();
+        let scan = scan_ocp_spool(&root.join("absent"));
+        assert!(!scan.readable);
+        let view = scan.link_view();
+        assert!(!view.state_dir_readable);
+        assert!(!view.custody_received.file_present);
+        assert_eq!(view.custody_received.records, 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn empty_and_absent_spool_files_count_nothing() {
+        let (root, _db) = temp_db();
+        let dir = spool_dir(&root);
+        fs::write(dir.join("custody-received.jsonl"), "").unwrap();
+        let scan = scan_ocp_spool(&dir);
+        assert!(scan.readable);
+        let received = scan.summary(OcpKind::CustodyReceived);
+        assert!(received.file_present);
+        assert_eq!(
+            (
+                received.records,
+                received.custody_stored,
+                received.malformed_lines
+            ),
+            (0, Some(0), 0)
+        );
+        assert_eq!(received.latest_record_at_unix, None);
+        assert!(!scan.summary(OcpKind::CustodyGiven).file_present);
+        assert!(!scan.summary(OcpKind::HandedToPostfix).file_present);
+        assert_eq!(scan.summary(OcpKind::HandedToPostfix).custody_stored, None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn valid_records_are_counted_and_malformed_lines_skipped() {
+        let (root, _db) = temp_db();
+        let dir = spool_dir(&root);
+        write_relay_fixture(&dir);
+        let scan = scan_ocp_spool(&dir);
+        let received = scan.summary(OcpKind::CustodyReceived);
+        // status "stored" (a string) is malformed, not custody.
+        assert_eq!(
+            (
+                received.records,
+                received.custody_stored,
+                received.malformed_lines
+            ),
+            (3, Some(2), 1)
+        );
+        assert_eq!(received.latest_record_at_unix, Some(151));
+        let handed = scan.summary(OcpKind::HandedToPostfix);
+        // "not json" and fp "zz" (not hex) are malformed.
+        assert_eq!((handed.records, handed.malformed_lines), (1, 2));
+        let given = scan.summary(OcpKind::CustodyGiven);
+        assert_eq!((given.records, given.custody_stored), (2, Some(2)));
+        assert!(!received.truncated && !handed.truncated && !given.truncated);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn oversized_spool_file_is_read_only_up_to_the_caps() {
+        let (root, _db) = temp_db();
+        let dir = spool_dir(&root);
+        let lines: Vec<String> = (0..1000)
+            .map(|i| {
+                json!({"peer": "stationb", "fp": format!("{i:04x}"), "status": 0,
+                       "ts": 1000 + i})
+                .to_string()
+            })
+            .collect();
+        write_lines(&dir, "custody-received.jsonl", &lines);
+        let len = fs::metadata(dir.join("custody-received.jsonl"))
+            .unwrap()
+            .len();
+
+        // Byte cap: the newest lines survive, the cut first line is dropped.
+        let scan = scan_ocp_spool_bounded(&dir, 4096, MAX_OCP_LINES);
+        let s = scan.summary(OcpKind::CustodyReceived);
+        assert!(len > 4096);
+        assert!(s.truncated);
+        assert!(s.records > 0 && s.records < 1000);
+        assert_eq!(s.malformed_lines, 0, "a cut partial line is not counted");
+        assert_eq!(s.latest_record_at_unix, Some(1999));
+
+        // Line cap.
+        let scan = scan_ocp_spool_bounded(&dir, MAX_OCP_FILE_BYTES, 10);
+        let s = scan.summary(OcpKind::CustodyReceived);
+        assert!(s.truncated);
+        assert_eq!((s.records, s.latest_record_at_unix), (10, Some(1999)));
+
+        // Within both caps nothing is cut.
+        let s = scan_ocp_spool(&dir);
+        assert!(!s.summary(OcpKind::CustodyReceived).truncated);
+        assert_eq!(s.summary(OcpKind::CustodyReceived).records, 1000);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trail_joins_ocp_records_by_message_id_and_fingerprint() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        write_relay_fixture(&dir);
+        let connection = Connection::open(&db).unwrap();
+        full_schema(&connection);
+        insert_job(&connection, 0);
+        insert_identity(&connection);
+        let scan = scan_ocp_spool(&dir);
+        let trail = load_evidence_trail_with_ocp(&connection, OBS, &scan)
+            .unwrap()
+            .unwrap();
+
+        // custody-given has no message_id: joined through the fingerprint
+        // of the handed_to_postfix record that has one. cc33 is not joined.
+        let given = step(&trail, "ocp_custody_given");
+        assert!(given.recorded && given.recorder_exists && given.recorder_table_present);
+        assert_eq!(given.records.len(), 1);
+        assert_eq!(given.records[0]["fp"], FP_IN);
+        assert_eq!(given.records[0]["joined_by"], "fingerprint");
+        assert_eq!(given.first_observed_at_unix, Some(90));
+
+        let handed = step(&trail, "handed_to_postfix");
+        assert!(handed.recorded);
+        assert_eq!(handed.records[0]["joined_by"], "message_id");
+        // No addresses copied from the spool into step records.
+        assert!(handed.records[0].get("sender").is_none());
+        assert!(handed.records[0].get("rcpts").is_none());
+
+        // The refused attempt is listed, but the first custody is the stored one.
+        let received = step(&trail, "ocp_custody_received_by_next_hop");
+        assert!(received.recorded);
+        assert_eq!(received.records.len(), 2);
+        assert_eq!(received.first_observed_at_unix, Some(150));
+        assert!(received.records.iter().all(|r| r["fp"] == FP_OUT));
+
+        assert_eq!(
+            trail.strongest_recorded_step,
+            Some("ocp_custody_received_by_next_hop")
+        );
+        // Custody at the next hop does not fill any later or link step.
+        for name in [
+            "sent_over_link",
+            "remote_mailbox_receipt_observed",
+            "returned_remote_receipt_observed",
+            "read_by_recipient",
+        ] {
+            assert!(!step(&trail, name).recorded, "{name}");
+        }
+        // The vessel-wide wrapper without a spool stays as before.
+        let plain = load_evidence_trail(&connection, OBS).unwrap().unwrap();
+        assert!(!step(&plain, "ocp_custody_received_by_next_hop").recorded);
+        assert_eq!(
+            plain.strongest_recorded_step,
+            Some("accepted_into_station_postfix")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn joined_by_names_the_key_that_matched_and_mismatch_is_not_custody() {
+        let (root, _db) = temp_db();
+        let dir = spool_dir(&root);
+        write_lines(
+            &dir,
+            "handed-to-postfix.jsonl",
+            &[
+                json!({"fp": FP_IN, "evidence": "handed_to_postfix", "message_id": MID, "ts": 95.0})
+                    .to_string(),
+            ],
+        );
+        // Same fingerprint, but this record carries another Message-ID: it is
+        // matched through the fingerprint, and must say so.
+        write_lines(
+            &dir,
+            "custody-given.jsonl",
+            &[
+                json!({"peer": "stationc", "fp": FP_IN, "status": 0, "message_id": "<x@c.test>",
+                       "direction": "answered", "ts": 90.0})
+                .to_string(),
+            ],
+        );
+        // Mismatch (1) only: listed nowhere, and not custody.
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[
+                json!({"peer": "stationb", "fp": FP_OUT, "status": 1, "message_id": MID, "ts": 140.0})
+                    .to_string(),
+            ],
+        );
+        let scan = scan_ocp_spool(&dir);
+        let trail = ocp_spool_only_trail(&scan, MID).unwrap();
+        let step = |name: &str| {
+            trail["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["step"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            step("handed_to_postfix")["records"][0]["joined_by"],
+            "message_id"
+        );
+        assert_eq!(
+            step("ocp_custody_given")["records"][0]["joined_by"],
+            "fingerprint"
+        );
+        let received = step("ocp_custody_received_by_next_hop");
+        assert_eq!(received["recorded"], false);
+        assert!(received["records"].as_array().unwrap().is_empty());
+        assert_eq!(trail["strongest_recorded_step"], "handed_to_postfix");
+
+        // A Message-ID whose only record is a mismatch has no recorded step.
+        fs::remove_file(dir.join("handed-to-postfix.jsonl")).unwrap();
+        assert!(ocp_spool_only_trail(&scan_ocp_spool(&dir), MID).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn records_without_message_id_or_custody_do_not_fill_steps() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        // Pre-#95 records: no message_id anywhere; and a refused-only item.
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[
+                json!({"peer": "stationb", "fp": FP_OUT, "status": 0, "ts": 150.0}).to_string(),
+                json!({"peer": "stationb", "fp": "ee55", "status": 2, "message_id": "<r@a.test>",
+                       "ts": 151.0})
+                .to_string(),
+            ],
+        );
+        let connection = Connection::open(&db).unwrap();
+        full_schema(&connection);
+        insert_job(&connection, 1);
+        let scan = scan_ocp_spool(&dir);
+
+        // Observation without a recorded Message-ID: no key, nothing joined.
+        let trail = load_evidence_trail_with_ocp(&connection, OBS, &scan)
+            .unwrap()
+            .unwrap();
+        let received = step(&trail, "ocp_custody_received_by_next_hop");
+        assert!(!received.recorded && received.records.is_empty());
+        assert!(received.recorder_exists && received.recorder_table_present);
+        // No custody-given file: the recorder has not run here.
+        assert!(!step(&trail, "ocp_custody_given").recorder_table_present);
+
+        // A Message-ID whose only record is refused: not custody.
+        connection
+            .execute(
+                "INSERT INTO observed_message_identities VALUES ('<r@a.test>', ?1, 'ABC123', 105)",
+                params![OBS],
+            )
+            .unwrap();
+        let trail = load_evidence_trail_with_ocp(&connection, OBS, &scan)
+            .unwrap()
+            .unwrap();
+        let received = step(&trail, "ocp_custody_received_by_next_hop");
+        assert!(!received.recorded && received.records.is_empty());
+        assert_eq!(received.first_observed_at_unix, None);
+        assert_eq!(
+            trail.strongest_recorded_step,
+            Some("accepted_into_station_postfix")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn link_view_reads_spool_without_message_detail() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        write_relay_fixture(&dir);
+        let (mut state, token, auth_dir) = state_with(&["station_status_read"], db.clone());
+        state.ocp_state_dir = dir.clone();
+        let value = body(
+            link_summary(State(state.clone()), bearer(&token))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(value["transport_recorder_present"], true);
+        assert!(value["remote_systems"].as_array().unwrap().is_empty());
+        assert_eq!(value["ocp_spool"]["custody_received"]["custody_stored"], 2);
+        assert_eq!(value["ocp_spool"]["handed_to_postfix"]["records"], 1);
+        let text = value.to_string();
+        for leak in [
+            "alice@a.test",
+            "bob@b.test",
+            MID,
+            FP_OUT,
+            FP_IN,
+            "stationb",
+            "stationc",
+            "ocp-state",
+        ] {
+            assert!(!text.contains(leak), "link view leaks {leak}");
+        }
+
+        // Missing directory: no recorder.
+        state.ocp_state_dir = root.join("absent");
+        let value = body(link_summary(State(state), bearer(&token)).await.unwrap()).await;
+        assert_eq!(value["transport_recorder_present"], false);
+        assert_eq!(value["ocp_spool"]["state_dir_readable"], false);
+        let _ = fs::remove_dir_all(auth_dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Station #96 option 2: with no recorded observation for a Message-ID,
+    /// the vessel-wide route answers from the spool; per-account routes don't.
+    #[tokio::test]
+    async fn vessel_wide_message_id_lookup_falls_back_to_the_spool() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        write_relay_fixture(&dir);
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[
+                json!({"peer": "stationb", "fp": "ee55", "status": 2, "message_id": "<r@a.test>",
+                       "ts": 10.0})
+                .to_string(),
+            ],
+        );
+        let (mut state, token, auth_dir) = state_with(&["outbound_evidence_read"], db.clone());
+        state.ocp_state_dir = dir.clone();
+        let query = |m: &str| {
+            Query(MessageIdQuery {
+                message_id: Some(m.into()),
+            })
+        };
+
+        // Refused-only and unknown Message-IDs: nothing recorded, not found.
+        for m in ["<r@a.test>", "<nobody@a.test>"] {
+            assert_eq!(
+                status_of(
+                    evidence_by_message_id(State(state.clone()), query(m), bearer(&token)).await
+                ),
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        // The fixture was replaced above; write it again for the match.
+        write_relay_fixture(&dir);
+        let value = body(
+            evidence_by_message_id(State(state.clone()), query(MID), bearer(&token))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(value["source"], "ocp-spool-only");
+        assert!(value["observation_id"].is_null());
+        assert_eq!(value["postfix_observation_recorded"], false);
+        assert_eq!(value["message_id"], MID);
+        assert_eq!(
+            value["strongest_recorded_step"],
+            "ocp_custody_received_by_next_hop"
+        );
+        let steps = value["steps"].as_array().unwrap();
+        let names: Vec<&str> = steps.iter().map(|s| s["step"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "ocp_custody_given",
+                "handed_to_postfix",
+                "ocp_custody_received_by_next_hop"
+            ]
+        );
+        assert!(steps.iter().all(|s| s["recorded"] == true));
+        assert_eq!(steps[0]["records"][0]["joined_by"], "fingerprint");
+        assert_eq!(steps[2]["first_observed_at_unix"], 150);
+        // Refused record listed next to the stored one; unrelated items absent.
+        assert_eq!(steps[2]["records"].as_array().unwrap().len(), 2);
+        let text = value.to_string();
+        for leak in ["alice@a.test", "bob@b.test", "cc33", "dd44", "ocp-state"] {
+            assert!(!text.contains(leak), "spool-only trail leaks {leak}");
+        }
+
+        // No spool directory: not found, same as an unknown Message-ID.
+        state.ocp_state_dir = root.join("absent");
+        assert_eq!(
+            status_of(
+                evidence_by_message_id(State(state.clone()), query(MID), bearer(&token)).await
+            ),
+            StatusCode::NOT_FOUND
+        );
+
+        // The permission is still required.
+        state.ocp_state_dir = dir.clone();
+        let (state2, token2, auth_dir2) = state_with(&["station_status_read"], db);
+        let mut state2 = state2;
+        state2.ocp_state_dir = dir;
+        assert_eq!(
+            status_of(evidence_by_message_id(State(state2), query(MID), bearer(&token2)).await),
+            StatusCode::FORBIDDEN
+        );
+        let _ = fs::remove_dir_all(auth_dir);
+        let _ = fs::remove_dir_all(auth_dir2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn ocp_steps_follow_the_account_grant_and_binding() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        write_relay_fixture(&dir);
+        {
+            let connection = Connection::open(&db).unwrap();
+            full_schema(&connection);
+            insert_job(&connection, 0);
+            insert_identity(&connection);
+        }
+        crate::submission::store_record(
+            &db,
+            &crate::submission::SubmissionRecord {
+                queue_id: "ABC123".into(),
+                account_id: "alice".into(),
+                sasl_method: Some("PLAIN".into()),
+            },
+            1_700_000_004,
+        )
+        .unwrap();
+        let grants = serde_json::json!([
+            {"account_id": "alice", "permissions": ["sent_evidence_read"]},
+            {"account_id": "carol", "permissions": ["sent_evidence_read"]}
+        ]);
+        let (mut state, token, auth_dir) = state_with_grants(&[], grants, db.clone());
+        state.ocp_state_dir = dir.clone();
+        let by_obs = |account: &str| {
+            account_evidence_by_observation_id(
+                State(state.clone()),
+                ApiPath((account.to_string(), OBS.to_string())),
+                bearer(&token),
+            )
+        };
+        let by_mid = |account: &str| {
+            account_evidence_by_message_id(
+                State(state.clone()),
+                ApiPath(account.to_string()),
+                Query(MessageIdQuery {
+                    message_id: Some(MID.into()),
+                }),
+                bearer(&token),
+            )
+        };
+        let value = body(by_obs("alice").await.unwrap()).await;
+        let steps = value["steps"].as_array().unwrap();
+        let received = steps
+            .iter()
+            .find(|s| s["step"] == "ocp_custody_received_by_next_hop")
+            .unwrap();
+        assert_eq!(received["recorded"], true);
+        assert_eq!(
+            value["strongest_recorded_step"],
+            "ocp_custody_received_by_next_hop"
+        );
+
+        // Granted account that did not submit it, and an ungranted account:
+        // no trail and no OCP steps, by observation id or by Message-ID.
+        assert_eq!(status_of(by_obs("carol").await), StatusCode::NOT_FOUND);
+        assert_eq!(status_of(by_mid("carol").await), StatusCode::NOT_FOUND);
+        assert_eq!(status_of(by_obs("dave").await), StatusCode::FORBIDDEN);
+        assert_eq!(status_of(by_mid("dave").await), StatusCode::FORBIDDEN);
+
+        let list = body(
+            account_sent(
+                State(state.clone()),
+                ApiPath("alice".into()),
+                Query(SentQuery { limit: None }),
+                bearer(&token),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            list["messages"][0]["strongest_recorded_step"],
+            "ocp_custody_received_by_next_hop"
+        );
+
+        // Without a recorded observation for the Message-ID, the per-account
+        // route has no spool fallback, even for the submitting account: a
+        // spool record carries no account binding.
+        Connection::open(&db)
+            .unwrap()
+            .execute("DELETE FROM observed_message_identities", [])
+            .unwrap();
+        assert_eq!(status_of(by_mid("alice").await), StatusCode::NOT_FOUND);
+        let _ = fs::remove_dir_all(auth_dir);
         let _ = fs::remove_dir_all(root);
     }
 }

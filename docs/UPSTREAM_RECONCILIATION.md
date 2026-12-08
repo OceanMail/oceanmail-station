@@ -127,5 +127,5 @@ Any fresh acceptance failure must be investigated before that conclusion is fina
 
 The remaining reason unmodified upstream cannot be selected is the reproducible
 HERMES lifecycle/TCP defects. Removal criteria are in the
-[patch notice](../lab/phase1/HERMES_PATCH_NOTICE.md): upstream must pass unmodified,
+[patch notice](https://github.com/OceanMail/oceanmail-station/blob/7de95a82422f991997ec047d677655ba799b41ac/lab/phase1/HERMES_PATCH_NOTICE.md) (removed in #94; link is to the last commit that had it): upstream must pass unmodified,
 then remove patch/application, retain regressions, and rerun combined acceptance.
