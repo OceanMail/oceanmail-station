@@ -324,3 +324,5 @@ fi
 section "Built"
 ls -l "$OUT"
 (cd "$OUT" && sha256sum ./*.deb)
+
+# throwaway CI verification for #106
