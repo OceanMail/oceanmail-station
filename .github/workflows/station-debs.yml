@@ -15,6 +15,9 @@ on:
       - "Cargo.lock"
       - "rust-toolchain*"
       - "lab/phase1/**"
+      - "lab/phase4i-mercury/**"
+      - "scripts/phase4i-mercury-container-entrypoint.sh"
+      - "scripts/phase4i-mercury-docker-loop.sh"
   push:
     branches: [main]
     paths:
@@ -26,6 +29,9 @@ on:
       - "Cargo.lock"
       - "rust-toolchain*"
       - "lab/phase1/**"
+      - "lab/phase4i-mercury/**"
+      - "scripts/phase4i-mercury-container-entrypoint.sh"
+      - "scripts/phase4i-mercury-docker-loop.sh"
   workflow_dispatch:
 
 permissions:
