@@ -58,14 +58,16 @@ done
 
 # Questions go to the terminal when there is one, else to stdin/stdout.
 if [ "$YES" = 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ] && (: </dev/tty) 2>/dev/null; then
-    TTY_IN=/dev/tty
+    exec 3</dev/tty
 else
-    TTY_IN=/dev/stdin
+    # Reuse the inherited stdin: reopening /dev/stdin would restart a
+    # redirected answers file from the top for every question.
+    exec 3<&0
 fi
 ask() { # var prompt [default]
     [ "$YES" = 0 ] || die "missing answer for: $2 (give it as an option with --yes)"
     if [ -n "${3:-}" ]; then printf '%s [%s]: ' "$2" "$3"; else printf '%s: ' "$2"; fi
-    IFS= read -r answer <"$TTY_IN" || answer=""
+    IFS= read -r answer <&3 || answer=""
     [ -n "$answer" ] || answer="${3:-}"
     eval "$1=\$answer"
 }
@@ -148,6 +150,9 @@ printf 'deb [trusted=yes] file:%s ./\n' "$REPO" >"$LIST"
 # Only the bundle is used as a source, so this works on a boat with no
 # internet and never pulls a different version from elsewhere.
 APT_OPTS="-o Dir::Etc::SourceList=$LIST -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0"
+# A previous install held uucp; release it so a newer bundled uucp can be
+# installed (apt-get -y refuses to change held packages). Held again below.
+apt-mark unhold uucp >>"$LOG" 2>&1 || true
 # shellcheck disable=SC2086
 {
     apt-get $APT_OPTS update
