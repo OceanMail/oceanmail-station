@@ -76,7 +76,15 @@ dsh_postinst() { # units...
     local u
     for u in "$@"; do cat <<SNIPPET
     deb-systemd-helper unmask '$u' >/dev/null || true
-    if deb-systemd-helper --quiet was-enabled '$u'; then
+    if [ -n "\$2" ] && [ ! -e '/var/lib/systemd/deb-systemd-helper-enabled/$u.dsh-also' ]; then
+        # Upgrade from a version that used systemctl directly: no helper
+        # state yet, so keep the admin's current enable/disable choice.
+        if systemctl --quiet is-enabled '$u' 2>/dev/null; then
+            deb-systemd-helper enable '$u' >/dev/null || true
+        else
+            deb-systemd-helper update-state '$u' >/dev/null || true
+        fi
+    elif deb-systemd-helper --quiet was-enabled '$u'; then
         deb-systemd-helper enable '$u' >/dev/null || true
     else
         deb-systemd-helper update-state '$u' >/dev/null || true
