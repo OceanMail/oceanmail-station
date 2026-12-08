@@ -530,20 +530,9 @@ impl StationTnc {
     pub async fn end_session(&mut self, drain_limit: Duration) -> io::Result<()> {
         self.ctl.drain_and_disconnect(drain_limit).await;
         drop(self.data.take());
-        for _ in 0..60 {
-            match open_data(self.port).await {
-                Ok(d) if !refused_by_peer(&d).await => {
-                    self.data = Some(d);
-                    self.ctl.send("LISTEN ON").await?;
-                    return Ok(());
-                }
-                _ => sleep(Duration::from_secs(1)).await,
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "could not reopen the TNC data port",
-        ))
+        // open_data retries while Mercury still refuses (holds the old one).
+        self.data = Some(open_data(self.port).await?);
+        self.ctl.send("LISTEN ON").await
     }
 }
 
