@@ -179,11 +179,12 @@ printf 'PASS: packaged oceanmail-ocp services connected to the lab modem\n'
 
 # One TNC client per Station answers and places calls. Each session's end
 # is logged as "teardown:"; wait until every CONNECTED has its teardown.
+# Counted per boot (-b): the journal is persistent across the power cut.
 link_idle() {
     local c
     for c in "$A" "$B"; do
         wait_for 120 "oceanmail-ocp in $c finished the previous link" docker exec "$c" sh -c \
-            '[ "$(journalctl -u oceanmail-ocp --no-pager -o cat | grep -c "CONNECTED ")" -le "$(journalctl -u oceanmail-ocp --no-pager -o cat | grep -c "teardown:")" ]'
+            '[ "$(journalctl -b -u oceanmail-ocp --no-pager -o cat | grep -c "CONNECTED ")" -le "$(journalctl -b -u oceanmail-ocp --no-pager -o cat | grep -c "teardown:")" ]'
     done
     sleep 10 # the lab modem needs ~10 s to tear a link down
 }
@@ -286,6 +287,103 @@ if printf 'x\n' | docker exec -i "$A" /usr/bin/oceanmail-ocp enqueue "$SPOOL" te
     fail "enqueue accepted an option-shaped recipient"
 fi
 printf 'PASS: enqueue refuses unknown peers and option-shaped recipients\n'
+
+section "Least privilege"
+for c in "$A" "$B"; do
+    u="$(docker exec "$c" ps -o user= -C oceanmail-ocp | head -n1 | tr -d ' ')"
+    [ "$u" = oceanmail ] || fail "oceanmail-ocp in $c runs as '$u', expected oceanmail"
+done
+printf 'PASS: the OCP link (and the sendmail it starts) runs as oceanmail, not root\n'
+
+section "Administrator health check"
+for c in "$A" "$B"; do
+    docker exec "$c" oceanmail-station-doctor | tee "$EV/doctor-${c#om-e2e-}.txt" \
+        || fail "oceanmail-station-doctor reported a problem on $c"
+done
+grep -q '^OK    no mail waiting in OCP' "$EV/doctor-testa.txt" || fail "doctor did not report an empty OCP queue"
+grep -q '^OK    peer testb carries mail for stationb.test' "$EV/doctor-testa.txt" || fail "doctor did not list the peer"
+grep -q '^OK    OCP link connected to the Mercury TNC' "$EV/doctor-testa.txt" || fail "doctor did not see the OCP link on the lab modem"
+# A Station with a stopped service must FAIL, not pass.
+inb systemctl stop oceanmail-station.service
+if inb oceanmail-station-doctor >"$EV/doctor-testb-stopped.txt" 2>&1; then
+    fail "doctor passed with the Station service stopped"
+fi
+grep -q '^FAIL  Station service' "$EV/doctor-testb-stopped.txt" || fail "doctor did not name the stopped service"
+inb systemctl start oceanmail-station.service
+printf 'PASS: oceanmail-station-doctor passes a working Station and fails a broken one\n'
+
+section "Power cut with mail waiting in OCP"
+# ADR: abrupt power removal is a supported operating condition. Queue mail
+# for testb, cut testa's power (SIGKILL to the whole container, no shutdown),
+# boot it again, and check nothing was lost and the mail still goes.
+PC_ID="<packaged-e2e-powercut-$RUN_ID@stationa.test>"
+link_idle
+# B answers but does not dial; A's link is stopped so the mail waits queued.
+ina systemctl stop oceanmail-ocp.service
+ina sh -ec 'postconf -e "defer_transports = ocp"; postfix reload' >/dev/null
+submit "$A" alice@stationa.test bob@stationb.test "$PC_ID" "Power cut" powercut
+# Bind the evidence to this message: its own Postfix queue ID.
+pc_qid() {
+    { ina sh -c 'journalctl --no-pager -o cat 2>/dev/null; cat /var/log/mail.log 2>/dev/null; true' \
+        | grep -F "message-id=$PC_ID" \
+        | sed -n 's/^\(.*[: ]\)\{0,1\}\([0-9A-Za-z]\{5,\}\): message-id=.*/\2/p' | head -n 1; } || true
+}
+pc_qid_known() { [ -n "$(pc_qid)" ]; }
+wait_for 30 "Postfix logged the power-cut mail's queue ID" pc_qid_known
+PC_QID="$(pc_qid)"
+[ -n "$PC_QID" ] || fail "no Postfix queue ID for the power-cut mail"
+printf '%s\n' "$PC_QID" >"$EV/powercut-queue-id.txt"
+pc_job_state() { # evidence state of the power-cut job, by queue ID (exit 1 if absent)
+    ina curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | python3 -c '
+import json, sys
+jobs = [j for j in json.load(sys.stdin)["jobs"] if j["queue_id"] == sys.argv[1]]
+print(jobs[0]["evidence_state"] if jobs else "")
+sys.exit(0 if jobs else 1)' "$PC_QID"
+}
+pc_job_seen() { pc_job_state >/dev/null; }
+pc_job_left() { [ "$(pc_job_state || true)" = left_postfix_queue ]; }
+wait_for 30 "Station observer saw the power-cut mail ($PC_QID) in Postfix" pc_job_seen
+ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
+wait_for 60 "power-cut mail queued for OCP" queued "$A" testb 1
+wait_for 30 "Station observer saw the power-cut mail ($PC_QID) leave Postfix" pc_job_left
+ina sh -c "cd $SPOOL/out/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/powercut-before.txt"
+docker kill "$A" >/dev/null
+docker start "$A" >/dev/null
+wait_for 90 "systemd back in $A after the power cut" ina sh -c 'systemctl is-system-running 2>/dev/null | grep -Eq "running|degraded"'
+wait_for 60 "Station API back after the power cut" ina curl -fsS http://127.0.0.1:8080/api/v1/health
+# The link was stopped before the cut but is enabled: it comes back at boot.
+wait_for 60 "OCP link back after the power cut" ina systemctl is-active --quiet oceanmail-ocp.service
+wait_for 120 "far-side mailbox has the power-cut mail" inb grep -qF "$PC_ID" /var/mail/bob
+ina sh -c "cd $SPOOL/sent/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/powercut-sent.txt"
+grep -qFf "$EV/powercut-before.txt" "$EV/powercut-sent.txt" || fail "queued item changed across the power cut"
+pc_job_left || fail "Station evidence for the power-cut mail ($PC_QID) lost across the power cut"
+printf 'PASS: mail queued for OCP survived a power cut and was delivered after boot\n'
+
+section "Package lifecycle: remove, reinstall, admin choices kept"
+ina sh -ec 'apt-get remove -y -q oceanmail-station-mail' >"$EV/lifecycle-remove.log" 2>&1 \
+    || fail "apt-get remove oceanmail-station-mail failed"
+ina test ! -e /usr/lib/systemd/system/oceanmail-ocp.service || fail "OCP unit left after remove"
+ina test -f /etc/oceanmail/station.conf || fail "remove deleted the Station's setup"
+ina sh -ec 'apt-get install -y -q --no-install-recommends /debs/oceanmail-station-mail_*.deb' \
+    >"$EV/lifecycle-reinstall.log" 2>&1 || fail "reinstall of oceanmail-station-mail failed"
+[ "$(ina systemctl is-enabled oceanmail-ocp.service)" = enabled ] || fail "OCP link not enabled after remove + reinstall"
+wait_for 30 "OCP link running after remove + reinstall" ina systemctl is-active --quiet oceanmail-ocp.service
+ina oceanmail-station-doctor --quiet >"$EV/doctor-testa-reinstalled.txt" || fail "doctor failed after reinstall"
+# An administrator who turned the link off keeps it off across a reinstall.
+inb systemctl disable --now oceanmail-ocp.service >/dev/null 2>&1
+inb sh -ec 'apt-get install -y -q --reinstall --no-install-recommends /debs/oceanmail-station-mail_*.deb' \
+    >"$EV/lifecycle-reinstall-b.log" 2>&1 || fail "reinstall on testb failed"
+[ "$(inb systemctl is-enabled oceanmail-ocp.service)" = disabled ] || fail "reinstall re-enabled an OCP link the admin disabled"
+# The Station service the same way: remove both packages, reinstall.
+inb sh -ec 'apt-get remove -y -q oceanmail-station-mail oceanmail-station' >"$EV/lifecycle-remove-b.log" 2>&1 \
+    || fail "apt-get remove oceanmail-station failed"
+inb test -d /var/lib/oceanmail-station || fail "remove deleted the Station's state"
+inb sh -ec 'apt-get install -y -q --no-install-recommends /debs/oceanmail-station_*.deb /debs/oceanmail-station-mail_*.deb' \
+    >"$EV/lifecycle-reinstall-b2.log" 2>&1 || fail "reinstall of oceanmail-station failed"
+[ "$(inb systemctl is-enabled oceanmail-station.service)" = enabled ] || fail "Station service not enabled after remove + reinstall"
+wait_for 30 "Station service back after reinstall" inb curl -fsS http://127.0.0.1:8080/api/v1/health
+[ "$(inb systemctl is-enabled oceanmail-ocp.service)" = disabled ] || fail "OCP link state lost across remove + reinstall"
+printf 'PASS: remove keeps setup and state; reinstall restores enabled units and keeps disabled ones off\n'
 
 collect
 section "PASS"

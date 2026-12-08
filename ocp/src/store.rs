@@ -277,7 +277,7 @@ impl ItemStore {
     }
 }
 
-fn parse_hex_fp(name: &str) -> Option<Fingerprint> {
+pub(crate) fn parse_hex_fp(name: &str) -> Option<Fingerprint> {
     if name.len() != 32 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }

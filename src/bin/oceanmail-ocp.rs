@@ -27,7 +27,7 @@
 //!                 [--progress-s 300] (0.2: PROGRESS interval while receiving)
 //!
 //! oceanmail-ocp recv   --store DIR --station NAME [--band 1] [--sealing 0]
-//!                      [--accept-bands 1] [--guard-s 900]
+//!                      [--accept-bands 1] [--guard-s 900] [--max-item-bytes N]
 //!     One responder session on stdin/stdout (run under
 //!     `mercury_tnc.py listen -- oceanmail-ocp recv ...`). Custody given is
 //!     appended to DIR/../custody-given.jsonl. OCP 0.2: with --outbox DIR
@@ -76,6 +76,51 @@ use std::{
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// S0 lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` holds each burst this
+/// session writes for that long before it reaches the TNC, to imitate the
+/// Python prototype's process-and-pump path when measuring how write timing
+/// changes Mercury's exchanges. Unset or 0 = no delay. Not read by the
+/// Station daemon.
+fn lab_write_delay() -> Duration {
+    std::env::var("OCEANMAIL_OCP_LAB_WRITE_DELAY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO)
+}
+
+/// Run one session over `data` (the TNC data socket) with `lab_write_delay`
+/// applied to what the session writes, and hand the socket back.
+async fn with_lab_delay<T, F, Fut>(data: tokio::net::TcpStream, f: F) -> (T, tokio::net::TcpStream)
+where
+    F: FnOnce(tokio::net::tcp::OwnedReadHalf, tokio::io::DuplexStream) -> Fut,
+    Fut: std::future::Future<Output = (T, tokio::net::tcp::OwnedReadHalf, tokio::io::DuplexStream)>,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let delay = lab_write_delay();
+    let (r, mut w) = data.into_split();
+    let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+    let fwd = tokio::spawn(async move {
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match theirs.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    tokio::time::sleep(delay).await;
+                    if w.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        w
+    });
+    let (out, r, ours) = f(r, ours).await;
+    drop(ours);
+    let w = fwd.await.expect("forwarder task");
+    (out, r.reunite(w).expect("same socket"))
+}
 
 fn usage() -> ExitCode {
     eprintln!("usage: oceanmail-ocp send|recv|listen [options]; see the source header");
@@ -325,19 +370,30 @@ async fn do_send(a: &Args) -> Result<u8, String> {
         }
         let mut o = tnc::CallOptions::new(port, mycall.clone(), a.req("peer")?);
         o.connect_attempts = a.num("connect-attempts", 3u32)?;
-        let Some(mut s) = tnc::call(&o).await.map_err(|e| format!("TNC: {e}"))? else {
+        let Some(s) = tnc::call(&o).await.map_err(|e| format!("TNC: {e}"))? else {
             log("send", "no session (connect failed)");
             return Ok(3);
         };
         let signals = s.ctl.signals();
         // The data stream stays open until the TNC has disconnected, as in
         // the Python adapter; only then is it dropped.
-        let (r, w) = s.data.split();
-        let rep = session::call_exchange(&cfg, &items, inbox, signals, r, w)
-            .await
-            .map_err(|e| e.to_string())?;
-        s.ctl.drain_and_disconnect(o.drain_timeout).await;
-        drop(s);
+        let tnc::CallSession { mut ctl, mut data } = s;
+        let rep = if lab_write_delay().is_zero() {
+            let (r, w) = data.split();
+            session::call_exchange(&cfg, &items, inbox, signals, r, w).await
+        } else {
+            let (rep, d) = with_lab_delay(data, |mut r, mut w| async {
+                let rep =
+                    session::call_exchange(&cfg, &items, inbox, signals, &mut r, &mut w).await;
+                (rep, r, w)
+            })
+            .await;
+            data = d;
+            rep
+        }
+        .map_err(|e| e.to_string())?;
+        ctl.drain_and_disconnect(o.drain_timeout).await;
+        drop((ctl, data));
         rep
     };
 
@@ -449,6 +505,9 @@ fn responder_config(a: &Args) -> Result<ResponderConfig, String> {
         cfg.accepted_bands = acc;
     }
     cfg.idle_guard = Duration::from_secs(a.num("guard-s", 900u64)?);
+    if a.get("max-item-bytes").is_some() {
+        cfg.max_item_bytes = Some(a.num("max-item-bytes", 0u64)?).filter(|n| *n > 0);
+    }
     cfg.versions = a.versions()?;
     cfg.progress_every = a.progress()?;
     Ok(cfg)
@@ -580,8 +639,18 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
         let (cfg, store, dir, outbox) = (&cfg, &store, &dir, outbox.as_ref());
         async move {
             let mut data = data;
-            let (r, w) = data.split();
-            let rep = Outbox::respond(outbox, cfg, store, signals, r, w).await;
+            let rep = if lab_write_delay().is_zero() {
+                let (r, w) = data.split();
+                Outbox::respond(outbox, cfg, store, signals, r, w).await
+            } else {
+                let (rep, d) = with_lab_delay(data, |mut r, mut w| async {
+                    let rep = Outbox::respond(outbox, cfg, store, signals, &mut r, &mut w).await;
+                    (rep, r, w)
+                })
+                .await;
+                data = d;
+                rep
+            };
             record_given(dir, &rep);
             data
         }
