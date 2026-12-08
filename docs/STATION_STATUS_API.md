@@ -140,8 +140,9 @@ never writes to the spool.
   observation's recorded Message-ID, or when its fingerprint `fp` equals the
   fingerprint of such a record (so `custody-given.jsonl`, which carries no
   Message-ID, joins through the matching `handed-to-postfix.jsonl` record).
-  `joined_by` says which. Without a recorded Message-ID for the observation,
-  no OCP record is joined. `message_id` in spool records is optional
+  `joined_by` says which key matched that record: `message_id` only when the
+  record itself carries the Message-ID asked for, otherwise `fingerprint`.
+  Without a recorded Message-ID for the observation, no OCP record is joined. `message_id` in spool records is optional
   (station #95 adds it); records without it join only by fingerprint.
 - **Custody.** A custody step is `recorded` only with a `status: 0` (stored)
   record. Mismatch (1) and refused (2) records are listed next to a stored one
@@ -175,9 +176,10 @@ Limits:
   spool can be joined to an observation (station #113, queue-id join).
 - Message-ID is not unique proof of identity. Spool records of a different
   item that carries the same Message-ID would be joined too.
-- Custody taken while **answering** a peer's call is written by the daemon to
-  `custody-given.jsonl` in the spool root, not the state directory, so it is
-  not read (custody taken while calling is).
+- Custody taken while **answering** a peer's call is read like custody taken
+  while calling: since station #112 the daemon writes both to
+  `state/custody-given.jsonl`. A spool written by an older daemon may still
+  hold answered-call records in the spool root; those are not read.
 
 ## Link and radio
 
@@ -212,8 +214,7 @@ no call happened. (The UUCP caller-attempt recorder this view used was removed.)
 
 `not_available` lists what the link view cannot show today: Mercury modem
 state (the OCP link owns Mercury's control port), OCP session records,
-custody taken while answering a call (see Limits above), per-message RF
-transmission, and Grid peer state.
+per-message RF transmission, and Grid peer state.
 
 ## Validation
 

@@ -174,7 +174,6 @@ so an empty attempt list is not proof of no link.";
 
 const LINK_GAPS: &[&str] = &[
     "ocp_session_records: the OCP spool has no session or attempt log; only custody and hand-off counts are shown",
-    "ocp_custody_given_when_answering: custody taken while answering a peer's call is written outside the spool state directory and is not counted",
     "mercury_modem_state: the OCP link owns the Mercury control port; Station has no read path yet",
     "per_message_rf_transmission: no recorder proves a given message crossed the link",
     "grid_peer_state: GRID/CONTROL peer observations are not implemented",
@@ -434,6 +433,7 @@ fn ocp_trail_step(
     kind: OcpKind,
     ocp: &OcpSpoolScan,
     matched: &[&OcpRecord],
+    message_id: &str,
 ) -> TrailStep {
     let stored = |r: &OcpRecord| !kind.is_custody() || r.status == Some(OCP_STATUS_STORED);
     let of_kind: Vec<&OcpRecord> = matched.iter().copied().filter(|r| r.kind == kind).collect();
@@ -451,7 +451,7 @@ fn ocp_trail_step(
         proves: spec.proves,
         does_not_prove: spec.does_not_prove,
         records: if recorded {
-            of_kind.iter().map(|r| r.trail_json()).collect()
+            of_kind.iter().map(|r| r.trail_json(message_id)).collect()
         } else {
             Vec::new()
         },
@@ -468,7 +468,7 @@ pub fn ocp_spool_only_trail(ocp: &OcpSpoolScan, message_id: &str) -> Option<Valu
     let steps: Vec<TrailStep> = SPECS
         .iter()
         .filter_map(|spec| match spec.recorder {
-            Recorder::Ocp(kind) => Some(ocp_trail_step(spec, kind, ocp, &matched)),
+            Recorder::Ocp(kind) => Some(ocp_trail_step(spec, kind, ocp, &matched, message_id)),
             _ => None,
         })
         .collect();
@@ -536,7 +536,13 @@ pub fn load_evidence_trail_with_ocp(
     let mut steps = Vec::with_capacity(SPECS.len());
     for spec in SPECS {
         if let Recorder::Ocp(kind) = spec.recorder {
-            steps.push(ocp_trail_step(spec, kind, ocp, &ocp_matches));
+            steps.push(ocp_trail_step(
+                spec,
+                kind,
+                ocp,
+                &ocp_matches,
+                message_id.as_deref().unwrap_or(""),
+            ));
             continue;
         }
         let table_present_now = match spec.recorder {
@@ -894,12 +900,14 @@ pub struct OcpRecord {
 }
 
 impl OcpRecord {
-    fn trail_json(&self) -> Value {
+    /// `message_id` is the key the lookup used. A record that carries a
+    /// different (or no) Message-ID was matched through its fingerprint.
+    fn trail_json(&self, message_id: &str) -> Value {
         let mut v = json!({
             "observed_at_unix": self.ts.floor() as i64,
             "fp": self.fp,
             "evidence_source": format!("ocp-spool:{}", self.kind.file_name()),
-            "joined_by": if self.message_id.is_some() { "message_id" } else { "fingerprint" },
+            "joined_by": if self.message_id.as_deref() == Some(message_id) { "message_id" } else { "fingerprint" },
         });
         if let Some(peer) = &self.peer {
             v["peer"] = json!(peer);
@@ -1835,6 +1843,68 @@ mod tests {
             plain.strongest_recorded_step,
             Some("accepted_into_station_postfix")
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn joined_by_names_the_key_that_matched_and_mismatch_is_not_custody() {
+        let (root, _db) = temp_db();
+        let dir = spool_dir(&root);
+        write_lines(
+            &dir,
+            "handed-to-postfix.jsonl",
+            &[
+                json!({"fp": FP_IN, "evidence": "handed_to_postfix", "message_id": MID, "ts": 95.0})
+                    .to_string(),
+            ],
+        );
+        // Same fingerprint, but this record carries another Message-ID: it is
+        // matched through the fingerprint, and must say so.
+        write_lines(
+            &dir,
+            "custody-given.jsonl",
+            &[
+                json!({"peer": "stationc", "fp": FP_IN, "status": 0, "message_id": "<x@c.test>",
+                       "direction": "answered", "ts": 90.0})
+                .to_string(),
+            ],
+        );
+        // Mismatch (1) only: listed nowhere, and not custody.
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[
+                json!({"peer": "stationb", "fp": FP_OUT, "status": 1, "message_id": MID, "ts": 140.0})
+                    .to_string(),
+            ],
+        );
+        let scan = scan_ocp_spool(&dir);
+        let trail = ocp_spool_only_trail(&scan, MID).unwrap();
+        let step = |name: &str| {
+            trail["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["step"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            step("handed_to_postfix")["records"][0]["joined_by"],
+            "message_id"
+        );
+        assert_eq!(
+            step("ocp_custody_given")["records"][0]["joined_by"],
+            "fingerprint"
+        );
+        let received = step("ocp_custody_received_by_next_hop");
+        assert_eq!(received["recorded"], false);
+        assert!(received["records"].as_array().unwrap().is_empty());
+        assert_eq!(trail["strongest_recorded_step"], "handed_to_postfix");
+
+        // A Message-ID whose only record is a mismatch has no recorded step.
+        fs::remove_file(dir.join("handed-to-postfix.jsonl")).unwrap();
+        assert!(ocp_spool_only_trail(&scan_ocp_spool(&dir), MID).is_none());
         let _ = fs::remove_dir_all(root);
     }
 
