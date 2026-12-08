@@ -64,9 +64,16 @@ async fn main() -> Result<(), AnyError> {
     let bind_value = env::var("OCEANMAIL_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     let bind = parse_loopback_bind(&bind_value)?;
 
+    // Provisional scheduler/repair/radio-borrow values (docs/STATION_POLICY_DEFAULTS.md).
+    // A bad override stops the daemon here, naming the variable.
+    let policy = oceanmail_station::station_policy::StationPolicy::from_env()?;
+
     let db_path = default_state_db_path();
     let station_name = default_station_name();
     let station = initialize_station(&db_path, &station_name)?;
+    // Create the scheduler/repair tables and load them once. A failed load is
+    // "state unknown", never empty; nothing dispatches from it yet.
+    let scheduling_state = oceanmail_station::scheduling_state::open(&db_path, policy.repair)?;
     // Only runtime-provisioned laboratory credentials; never stored in Station SQLite.
     // parse_loopback_bind above remains mandatory even when auth is configured.
     let auth = LabAuth::from_runtime_file(
@@ -225,6 +232,8 @@ async fn main() -> Result<(), AnyError> {
         .layer(Extension(observer_status));
 
     let listener = TcpListener::bind(bind).await?;
+    eprintln!("oceanmail-station {}", policy.summary());
+    eprintln!("oceanmail-station {}", scheduling_state.summary());
     eprintln!(
         "oceanmail-station {} listening on http://{} station_id={} state_db={} postqueue={} queue_poll_seconds={} production_storage_ready=false application_storage_encryption=false per_user_key_separation=false",
         env!("CARGO_PKG_VERSION"),

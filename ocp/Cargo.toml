@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 publish = false
-description = "OCP (OceanMail Custody Protocol) 0.x prototype: wire format, sessions, custody store and Mercury TNC client (ADR-014, ADR-020)"
+description = "OCP (OceanMail Custody Protocol) 0.1/0.2 prototype: wire format, sessions, custody store and Mercury TNC client (ADR-014, ADR-020)"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
