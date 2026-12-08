@@ -6,6 +6,8 @@
 #OCEANMAIL_TLS_SANS=oceanmail-station.boat,192.168.4.1
 #OCEANMAIL_STATION_NAME=
 #OCEANMAIL_QUEUE_POLL_SECONDS=5
+# Kill a hung `postqueue -j` after this many seconds (failed observation).
+#OCEANMAIL_POSTQUEUE_TIMEOUT_SECONDS=30
 # ADR-013 account grants: the Station's own IMAP service on loopback, used
 # only to check a crew member's mail password once; never stored.
 #OCEANMAIL_IMAP_VERIFY_ADDR=127.0.0.1:143
