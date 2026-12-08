@@ -7,7 +7,9 @@ name: Station Debian packages (amd64 + native arm64)
 
 on:
   # Every PR: this workflow carries the required "phase4i" check (gate job at
-  # the end), so it has no path filter.
+  # the end), so it has no path filter. A PR whose every changed file is
+  # docs/** or a top-level *.md skips the package jobs (see "changes"); the
+  # gate still reports. Pushes to main and manual runs always do the full run.
   pull_request:
   push:
     branches: [main]
@@ -21,8 +23,49 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    # Decides whether this is a docs-only pull request. The answer is "true"
+    # only when the event is a pull request, the file list is complete, and
+    # every changed path (old and new name of a rename) is under docs/ or is a
+    # top-level *.md. Anything else, including an error here, means full run:
+    # the gate below fails closed if this job does not succeed.
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - name: Classify changed files
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          set -euo pipefail
+          docs_only=false
+          if [ "$EVENT_NAME" = pull_request ]; then
+            gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
+              --jq '.[] | {filename, previous_filename}' > files.jsonl
+            listed="$(jq -s 'length' files.jsonl)"
+            printf 'pull request reports %s changed files; listed %s\n' "$PR_CHANGED_FILES" "$listed"
+            jq -r '.filename, (.previous_filename // empty) | @json' files.jsonl
+            if [ "$listed" -gt 0 ] && [ "$listed" = "$PR_CHANGED_FILES" ]; then
+              docs_only="$(jq -s '[.[] | .filename, (.previous_filename // empty)]
+                | all(test("^docs/.|^[^/]+\\.md$"))' files.jsonl)"
+            fi
+          fi
+          test "$docs_only" = true || docs_only=false
+          printf 'docs_only=%s\n' "$docs_only" | tee -a "$GITHUB_OUTPUT"
+
   debs:
     name: build + install smoke (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -146,14 +189,31 @@ jobs:
     # UUCP returned-receipt acceptance; since the Station runs on OCP only it
     # is this gate: both architectures built, installed and passed the
     # two-Station OCP mail test from packages. INTEGRATION only; no radio.
+    # A docs-only pull request (see "changes") passes without the package
+    # jobs. The gate always reports and fails closed: "changes" must succeed,
+    # and unless it said docs-only on a pull request, both jobs must succeed.
     name: phase4i
-    needs: [debs, packaged-mail]
+    needs: [changes, debs, packaged-mail]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Packages and two-Station OCP mail passed on amd64 and arm64
+      - name: Packages and two-Station OCP mail passed on amd64 and arm64, or docs-only PR
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          DEBS: ${{ needs.debs.result }}
+          PACKAGED_MAIL: ${{ needs.packaged-mail.result }}
         run: |
-          printf 'debs: %s, packaged-mail: %s\n' "${{ needs.debs.result }}" "${{ needs.packaged-mail.result }}"
-          test "${{ needs.debs.result }}" = success
-          test "${{ needs.packaged-mail.result }}" = success
+          printf 'event: %s, changes: %s, docs_only: %s, debs: %s, packaged-mail: %s\n' \
+            "$EVENT_NAME" "$CHANGES" "$DOCS_ONLY" "$DEBS" "$PACKAGED_MAIL"
+          test "$CHANGES" = success
+          if [ "$EVENT_NAME" = pull_request ] && [ "$DOCS_ONLY" = true ]; then
+            test "$DEBS" = skipped
+            test "$PACKAGED_MAIL" = skipped
+            echo "Docs-only pull request: package build and two-Station mail test not run."
+            exit 0
+          fi
+          test "$DEBS" = success
+          test "$PACKAGED_MAIL" = success
