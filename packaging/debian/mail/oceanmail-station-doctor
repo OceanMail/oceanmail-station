@@ -10,13 +10,13 @@
 # is broken (for example a queued message waiting for the next call).
 #
 # Evidence words follow the Station's own rules: a message that left the
-# Postfix queue for UUCP is "handed to UUCP", not sent or delivered.
+# Postfix queue for OCP is "queued for OCP", not sent or delivered.
 set -u
 
 CONF=/etc/oceanmail/station.conf
 RADIO_FLAG=/etc/oceanmail/radio.configured
 TRANSPORT=/etc/postfix/oceanmail-transport
-SPOOL=/var/spool/uucp
+OCP_SPOOL=/var/spool/oceanmail/ocp
 QUIET=0
 FAILS=0
 WARNS=0
@@ -33,7 +33,7 @@ warn() { WARNS=$((WARNS + 1)); printf 'WARN  %s\n' "$*"; }
 bad()  { FAILS=$((FAILS + 1)); printf 'FAIL  %s\n' "$*"; }
 hint() { printf '      %s\n' "$*"; }
 
-[ "$(id -u)" = 0 ] || { printf 'oceanmail-station-doctor: run as root (it reads the UUCP spool)\n' >&2; exit 2; }
+[ "$(id -u)" = 0 ] || { printf 'oceanmail-station-doctor: run as root (it reads the OCP spool)\n' >&2; exit 2; }
 
 unit_state() { systemctl is-active "$1" 2>/dev/null || true; }
 unit_masked() { [ "$(systemctl is-enabled "$1" 2>/dev/null || true)" = masked ]; }
@@ -42,14 +42,14 @@ unit_running() { # active and not masked (masked: provided outside the packages)
     ! unit_masked "$1" && [ "$(unit_state "$1")" = active ]
 }
 
-tnc_port() { # Mercury TNC control port, as uucpd is told it (-p), else 8300
-    p="$(sed -n 's/^UUCPD_OPTS=//p' /etc/default/oceanmail-uucpd 2>/dev/null | tail -n1 \
-        | tr -d '"' | sed -n 's/.*-p[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
-    printf '%s' "${p:-8300}"
+tnc_port() { # Mercury TNC control port, as the OCP link is told it, else 8300
+    p="$(sed -n 's/^OCP_TNC_PORT=//p' /etc/default/oceanmail-ocp 2>/dev/null | tail -n1 | tr -d '"')"
+    case "$p" in ''|*[!0-9]*) p=8300 ;; esac
+    printf '%s' "$p"
 }
 
 # Read-only checks that the radio chain is wired together: rigctld answers,
-# Mercury listens, uucpd holds its TNC connection. Nothing here keys the
+# Mercury listens, the OCP link holds its TNC connection. Nothing here keys the
 # transmitter or changes the radio's settings.
 radio_links() {
     if unit_running oceanmail-rigctld.service && command -v rigctl >/dev/null 2>&1; then
@@ -71,12 +71,12 @@ radio_links() {
             hint "journalctl -u oceanmail-mercury -n 50 (sound card settings?)"
         fi
     fi
-    if unit_running oceanmail-uucpd.service; then
+    if unit_running oceanmail-ocp.service; then
         if ss -Htn state established "( dport = :$PORT )" 2>/dev/null | grep -q .; then
-            ok "uucpd connected to the Mercury TNC"
+            ok "OCP link connected to the Mercury TNC"
         else
-            bad "uucpd is not connected to the Mercury TNC on port $PORT"
-            hint "journalctl -u oceanmail-uucpd -n 50"
+            bad "OCP link is not connected to the Mercury TNC on port $PORT"
+            hint "journalctl -u oceanmail-ocp -n 50"
         fi
     fi
 }
@@ -90,11 +90,6 @@ if [ -f "$CONF" ]; then
 fi
 if [ -n "$GRID" ] && [ -n "$DOMAIN" ]; then
     ok "Station $GRID, local mail domain $DOMAIN"
-    NODE="$(sed -n 's/^nodename[[:space:]]\{1,\}//p' /etc/uucp/config 2>/dev/null | head -n1)"
-    if [ "$NODE" != "$GRID" ]; then
-        bad "UUCP node name is '${NODE:-unset}', expected $GRID"
-        hint "re-run: oceanmail-station-setup --grid-name $GRID --mail-domain $DOMAIN --force"
-    fi
 else
     bad "Station not set up (no Grid name or mail domain)"
     hint "run: oceanmail-station-setup --grid-name CALLSIGN --mail-domain DOMAIN"
@@ -122,7 +117,7 @@ case "$(unit_state oceanmail-station.service)" in
 esac
 if [ -f "$RADIO_FLAG" ]; then
     ok "radio marked configured ($RADIO_FLAG)"
-    for u in oceanmail-rigctld oceanmail-mercury oceanmail-uucpd; do
+    for u in oceanmail-rigctld oceanmail-mercury oceanmail-ocp; do
         if unit_masked "$u.service"; then
             ok "$u masked (provided outside this package)"
             continue
@@ -137,28 +132,21 @@ else
     warn "radio not configured: no calls are made until it is"
     hint "set it up with oceanmail-radio-setup (man 8 oceanmail-radio-setup), then: oceanmail-radio-setup --enable"
 fi
-if [ "$(systemctl is-enabled oceanmail-uucp-poll.timer 2>/dev/null || true)" != enabled ]; then
-    bad "call timer (oceanmail-uucp-poll.timer) is not enabled"
-    hint "systemctl enable --now oceanmail-uucp-poll.timer"
-elif [ "$(systemctl is-active oceanmail-uucp-poll.timer 2>/dev/null || true)" != active ]; then
-    # Enabled only means "start at boot"; no calls are scheduled until it runs.
-    bad "call timer (oceanmail-uucp-poll.timer) is enabled but not running"
-    hint "systemctl restart oceanmail-uucp-poll.timer; journalctl -u oceanmail-uucp-poll.timer -n 50"
-else
-    NEXT="$(systemctl show -P NextElapseUSecRealtime oceanmail-uucp-poll.timer 2>/dev/null || true)"
-    ok "call timer running${NEXT:+ (next pass $NEXT)}"
+if [ "$(systemctl is-enabled oceanmail-ocp.service 2>/dev/null || true)" != enabled ]; then
+    bad "OCP mail link (oceanmail-ocp.service) is not enabled"
+    hint "systemctl enable --now oceanmail-ocp.service"
 fi
 
 # ---------------------------------------------------------------- Postfix
 if [ -n "$DOMAIN" ]; then
     case "$(postconf -h transport_maps 2>/dev/null)" in
-        *oceanmail-transport*) ok "Postfix routes peer domains through UUCP" ;;
+        *oceanmail-transport*) ok "Postfix routes peer domains through OCP" ;;
         *) bad "Postfix transport_maps does not use $TRANSPORT"; hint "re-run oceanmail-station-setup --force" ;;
     esac
-    if [ -n "$(postconf -M uucp/unix 2>/dev/null)" ]; then
-        ok "Postfix uucp transport present"
+    if [ -n "$(postconf -M ocp/unix 2>/dev/null)" ]; then
+        ok "Postfix ocp transport present"
     else
-        bad "Postfix master.cf has no uucp transport"
+        bad "Postfix master.cf has no ocp transport"
         hint "re-run oceanmail-station-setup --force"
     fi
 fi
@@ -179,36 +167,28 @@ if command -v postqueue >/dev/null 2>&1; then
     fi
 fi
 
-# ------------------------------------------------------------------ UUCP
-if command -v uustat >/dev/null 2>&1; then
-    if ! UUSTAT="$(uustat -a 2>/dev/null)"; then
-        bad "cannot read the UUCP queue (uustat -a failed)"
-        hint "check /etc/uucp and /var/spool/uucp permissions; journalctl -u oceanmail-uucpd"
-        JOBS=unknown
+# ------------------------------------------------------------------- OCP
+if [ -d "$OCP_SPOOL/out" ]; then
+    JOBS="$(find "$OCP_SPOOL/out" -mindepth 2 -maxdepth 2 -type f ! -name '.*' 2>/dev/null | wc -l)"
+    if [ "$JOBS" = 0 ]; then
+        ok "no mail waiting in OCP"
     else
-        JOBS="$(printf '%s' "$UUSTAT" | grep -c . || true)"
+        warn "$JOBS message(s) queued for OCP, waiting for a call (not yet sent)"
+        find "$OCP_SPOOL/out" -mindepth 2 -maxdepth 2 -type f ! -name '.*' 2>/dev/null \
+            | sed "s|^$OCP_SPOOL/out/||" | head -n 5 | while read -r line; do hint "$line"; done
     fi
-    if [ "$JOBS" = unknown ]; then
-        :
-    elif [ "$JOBS" = 0 ]; then
-        ok "no mail waiting in UUCP"
-    else
-        warn "$JOBS UUCP job(s) waiting for a call (handed to UUCP, not yet sent)"
-        printf '%s\n' "$UUSTAT" | head -n 5 | while read -r line; do hint "$line"; done
-    fi
-    uustat -m 2>/dev/null | while read -r line; do
-        case "$line" in
-            *"Conversation complete"*|*"Call complete"*|*"never called"*|*"Never called"*) ok "last call: $line" ;;
-            ?*) printf 'WARN  last call: %s\n' "$line" ;;
-        esac
-    done
 fi
-FAILED="$(find "$SPOOL/.Failed" -type f -name 'X.*' 2>/dev/null | wc -l)"
-if [ "$FAILED" -gt 0 ]; then
-    warn "$FAILED incoming request(s) failed and were kept in $SPOOL/.Failed"
-    hint "uucp mailed the details to the uucp user; journalctl -t oceanmail-rmail shows refusals"
+LAST="$(journalctl -u oceanmail-ocp --no-pager -o cat 2>/dev/null | grep -E 'call [a-z0-9-]+: (rc=|no session)' | tail -n 1)"
+[ -z "$LAST" ] || case "$LAST" in
+    *rc=0*) ok "last call: $LAST" ;;
+    *) printf 'WARN  last call: %s\n' "$LAST" ;;
+esac
+SET_ASIDE="$(find "$OCP_SPOOL/delivered" -name '*.rejected' 2>/dev/null | wc -l)"
+if [ "$SET_ASIDE" -gt 0 ]; then
+    warn "$SET_ASIDE received item(s) were not mail and were set aside"
+    hint "ls $OCP_SPOOL/delivered/*.rejected; journalctl -u oceanmail-ocp"
 else
-    ok "no failed incoming requests"
+    ok "no received items set aside"
 fi
 
 # ----------------------------------------------------------- Station API

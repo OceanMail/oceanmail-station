@@ -74,11 +74,11 @@ grep -qx 'grid_name=kl7tst' "$EV/setup-flags.txt" || fail "grid name not set"
 docker exec "$C1" oceanmail-peer list | tee "$EV/peers-flags.txt"
 grep -q '^wde2' "$EV/peers-flags.txt" && grep -q '^shore1' "$EV/peers-flags.txt" || fail "peers missing"
 docker exec "$C1" postconf -h transport_maps >/dev/null
-docker exec "$C1" grep -q 'uucp:shore1' /etc/postfix/oceanmail-transport || fail "gateway route missing"
+docker exec "$C1" grep -q 'ocp:shore1' /etc/postfix/oceanmail-transport || fail "gateway route missing"
 for u in postfix oceanmail-station; do
     docker exec "$C1" systemctl is-active --quiet "$u.service" || fail "$u not running"
 done
-docker exec "$C1" systemctl is-enabled --quiet oceanmail-uucp-poll.timer || fail "poll timer not enabled"
+docker exec "$C1" systemctl is-enabled --quiet oceanmail-ocp.service || fail "OCP link not enabled"
 grep -q '^OK    Station API answers on loopback' "$EV/install-flags.txt" || fail "health check did not see the API"
 grep -q 'Mail path ready' "$EV/install-flags.txt" || fail "health check did not pass"
 printf 'PASS: offline non-interactive install sets up a working Station\n'
@@ -91,7 +91,7 @@ docker exec -i "$C2" sh /opt/installer.run <"$EV/answers.txt" 2>&1 | tee "$EV/in
 GRID="$(docker exec "$C2" sed -n 's/^grid_name=//p' /etc/oceanmail/station.conf)"
 printf 'interim Grid name: %s\n' "$GRID"
 printf '%s' "$GRID" | grep -Eq '^seawitch-[a-z0-9]{4}$' || fail "boat name did not give an interim Grid name"
-docker exec "$C2" grep -q 'uucp:shore1' /etc/postfix/oceanmail-transport || fail "gateway not set from the answers"
+docker exec "$C2" grep -q 'ocp:shore1' /etc/postfix/oceanmail-transport || fail "gateway not set from the answers"
 docker exec "$C2" oceanmail-peer list >"$EV/peers-asked.txt"
 grep -q '^wde2' "$EV/peers-asked.txt" || fail "peer not set from the answers"
 printf 'PASS: interactive install from answers\n'
