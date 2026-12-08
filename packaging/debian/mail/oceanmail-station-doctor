@@ -38,6 +38,49 @@ hint() { printf '      %s\n' "$*"; }
 unit_state() { systemctl is-active "$1" 2>/dev/null || true; }
 unit_masked() { [ "$(systemctl is-enabled "$1" 2>/dev/null || true)" = masked ]; }
 
+unit_running() { # active and not masked (masked: provided outside the packages)
+    ! unit_masked "$1" && [ "$(unit_state "$1")" = active ]
+}
+
+tnc_port() { # Mercury TNC control port, as uucpd is told it (-p), else 8300
+    p="$(sed -n 's/^UUCPD_OPTS=//p' /etc/default/oceanmail-uucpd 2>/dev/null | tail -n1 \
+        | tr -d '"' | sed -n 's/.*-p[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+    printf '%s' "${p:-8300}"
+}
+
+# Read-only checks that the radio chain is wired together: rigctld answers,
+# Mercury listens, uucpd holds its TNC connection. Nothing here keys the
+# transmitter or changes the radio's settings.
+radio_links() {
+    if unit_running oceanmail-rigctld.service && command -v rigctl >/dev/null 2>&1; then
+        FREQ="$(timeout 10 rigctl -m 2 -r 127.0.0.1:4532 f 2>/dev/null | head -n1)"
+        case "$FREQ" in
+            ''|*[!0-9]*) bad "rigctld runs but the radio does not answer"
+                         hint "oceanmail-radio-setup --test; check the CAT cable, speed and that the radio is on" ;;
+            *) ok "radio answers through rigctld ($FREQ Hz)" ;;
+        esac
+    fi
+    command -v ss >/dev/null 2>&1 || return 0
+    # ss filters by port; -H drops the header, so any line is a match.
+    PORT="$(tnc_port)"
+    if unit_running oceanmail-mercury.service; then
+        if ss -Hltn "( sport = :$PORT )" 2>/dev/null | grep -q .; then
+            ok "Mercury TNC listening on port $PORT"
+        else
+            bad "Mercury runs but nothing listens on TNC port $PORT"
+            hint "journalctl -u oceanmail-mercury -n 50 (sound card settings?)"
+        fi
+    fi
+    if unit_running oceanmail-uucpd.service; then
+        if ss -Htn state established "( dport = :$PORT )" 2>/dev/null | grep -q .; then
+            ok "uucpd connected to the Mercury TNC"
+        else
+            bad "uucpd is not connected to the Mercury TNC on port $PORT"
+            hint "journalctl -u oceanmail-uucpd -n 50"
+        fi
+    fi
+}
+
 # ------------------------------------------------------------- identity
 GRID=""
 DOMAIN=""
@@ -89,9 +132,10 @@ if [ -f "$RADIO_FLAG" ]; then
             *) bad "$u is not running"; hint "journalctl -u $u -n 50" ;;
         esac
     done
+    radio_links
 else
     warn "radio not configured: no calls are made until it is"
-    hint "configure /etc/default/oceanmail-rigctld and mercury.ini, then: touch $RADIO_FLAG"
+    hint "set it up with oceanmail-radio-setup (man 8 oceanmail-radio-setup), then: oceanmail-radio-setup --enable"
 fi
 if [ "$(systemctl is-enabled oceanmail-uucp-poll.timer 2>/dev/null || true)" != enabled ]; then
     bad "call timer (oceanmail-uucp-poll.timer) is not enabled"
