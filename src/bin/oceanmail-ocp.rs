@@ -1536,7 +1536,7 @@ mod station_custody_given_tests {
         assert_eq!(accepted.len(), 1);
         assert_eq!(accepted[0]["peer"], "A");
         assert_eq!(accepted[0]["impl"], "rust");
-        assert!(accepted[0].get("direction").is_none());
+        assert_eq!(accepted[0]["direction"], "answered");
         for spool in [&a, &b] {
             assert!(
                 !spool.root.join("custody-given.jsonl").exists(),

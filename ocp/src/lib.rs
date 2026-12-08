@@ -173,7 +173,9 @@ impl OcpConfig {
 
 /// Append the custody records a responder gave to a JSON-lines log, one
 /// fsynced line each. Field names follow the prototype's
-/// `custody-given.jsonl` (`peer`, `fp`, `status`, `repeat`, `ts`).
+/// `custody-given.jsonl` (`peer`, `fp`, `status`, `repeat`, `ts`), plus
+/// `impl` and `direction` (`answered`: custody given while answering a
+/// call, as opposed to the Station caller path's `pulled`).
 pub fn append_custody_given(
     path: &std::path::Path,
     rep: &session::ResponderReport,
@@ -195,6 +197,7 @@ pub fn append_custody_given(
             "status": e.status as u8,
             "repeat": e.repeat,
             "impl": "rust",
+            "direction": "answered",
             "ts": ts,
         });
         lines.push_str(&format!("{rec}\n"));
