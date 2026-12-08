@@ -28,6 +28,7 @@ pub mod delivery_approval;
 pub mod devices;
 pub mod lan_tls;
 pub mod lease;
+pub use oceanmail_ocp as ocp;
 pub mod radio_observer;
 pub mod route_admission;
 pub mod scheduler_store;
