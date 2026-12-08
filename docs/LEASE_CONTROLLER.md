@@ -73,8 +73,8 @@ grant. Consecutive no-progress/false-progress outcomes back off (doubling,
 capped, explicit required tuning); real strictly-advancing progress resets
 the count; losing a previously-established route grants no amnesty. State is
 keyed by `RouteId`, not connection identity, so reconnecting does not reset
-allowance, and the tracker has no memory across a process restart — that is
-stated as an honest limitation, not silently assumed safe.
+allowance. The tracker itself lives in memory; `snapshot`/`restore` and
+`scheduler_store.rs` carry it across a process restart (below).
 
 ## Band 2 fair selection (`band2_fairness.rs`)
 
@@ -154,8 +154,28 @@ files; `cargo clippy --all-targets --locked` reported no new warnings from
 them. The existing Phase 4J workflow runs the full suite and checks each new
 file's format alongside `auth.rs`/`lease.rs`.
 
-Remaining follow-on work: persistent (restart-durable) fairness/backoff
-storage — everything above is explicitly in-memory-only and says so;
+## Restart-durable ledgers (`scheduler_store.rs`)
+
+`RouteAttemptTracker::snapshot`/`restore` and `FairnessLedger::snapshot`/
+`restore` detach both trackers from the process's monotonic clock;
+`scheduler_store::save`/`load` keep the snapshots in two tables of the
+Station's SQLite state database. `save` replaces the whole state in one
+transaction (a power cut leaves the old or the new state, never a mix), and
+refuses a route or scope listed twice. `load` returns `Corrupt` for any row
+it cannot read back exactly; a caller must then treat the state as unknown,
+not as empty, since empty history admits every route.
+
+Time the Station spent stopped is credited to no one: owed backoff is owed
+again in full from the restore, and fairness usage does not decay while
+stopped. A boat's wall clock can be wrong or jump at boot; crediting downtime
+from it would end backoff early or forgive usage, which is the fresh
+allowance a restart must not mint. Owed backoff is capped at the current
+policy's cap on restore. Numbers are stored as decimal text so u64 progress
+markers and u128 usage totals round-trip exactly. Nothing in the daemon
+calls this yet.
+
+Remaining follow-on work: wiring the stored ledgers into a real dispatcher
+(save after each recorded outcome or turn, restore at start);
 capacity-tier (ADR-007) integration into classification/cost, which does not
 exist yet; authenticated Server-promotion and Emergency-authorization
 implementations, which `classify.rs` deliberately stops short of (it only
