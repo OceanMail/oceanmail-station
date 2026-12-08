@@ -91,7 +91,7 @@ Remaining scheduler work needs public tracking and separately scoped implementat
 2. Available API work — account-scoped Available manifest, retrieval intent, and working-ledger API after production authentication;
 3. [ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md) follow-on (remaining scope above): classification, admission/backoff, Band 2 fairness, and a composed no-radio harness are implemented and unit-tested, with restart-durable snapshot storage that credits no downtime; daemon use of that storage, wiring of ADR-007 capacity classification and cost, real single-radio channel/check-in behavior, and daemon transport dispatch remain outstanding;
 4. production storage encryption and per-user key separation;
-5. OCP (ADR-014) — the status API reads OCP spool custody/hand-off records read-only (link counts; evidence-trail steps joined by Message-ID and fingerprint, empty until Postfix observations have a Message-ID recorder; no session records); then the production implementation decision per ADR-014;
+5. OCP (ADR-014) — the status API reads OCP spool custody/hand-off records read-only (link counts; evidence-trail steps joined by Message-ID and fingerprint, empty on an observation until the spool can be joined to it; a vessel-wide Message-ID lookup answers from the spool alone; no session records); then the production implementation decision per ADR-014;
 6. scheduler/resource accounting, Grid/control state, relay/gateway execution, and API expansion as separately bounded phases;
 7. physical-radio validation only after explicit Phase 5 authorization.
 

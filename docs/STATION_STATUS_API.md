@@ -25,7 +25,7 @@ with no SQLite or path detail).
 | `GET /api/v1/link` | `station_status_read` | Vessel-wide link and radio summary. No message content or addresses. |
 | `GET /api/v1/link/attempts?remote_system=&limit=` | `station_status_read` | Transport attempt records; empty, because the OCP link records no sessions or attempts. `limit` 1..=500, default 50. |
 | `GET /api/v1/messages/{observation_id}/evidence` | `outbound_evidence_read` | Evidence trail for one observed outbound job. |
-| `GET /api/v1/messages/evidence?message_id=` | `outbound_evidence_read` | Same trail, looked up through the recorded Message-ID map. |
+| `GET /api/v1/messages/evidence?message_id=` | `outbound_evidence_read` | Same trail, looked up through the recorded Message-ID map. With no observation recorded for the Message-ID, an OCP-spool-only trail (see below). |
 
 `outbound_evidence_read` is a new, **vessel-wide** permission: the trail
 contains sender and recipient addresses of any observed job. It is an
@@ -154,13 +154,25 @@ never writes to the spool.
   for the per-account routes the account grant plus the submission binding.
   The spool is read only after the binding matched. Message-ID is a
   correlation key, never an authorization scope.
+- **Spool-only lookup (vessel-wide route only).** When
+  `GET /api/v1/messages/evidence?message_id=` finds no observation for the
+  Message-ID, it searches the spool records for that Message-ID with the same
+  join. If at least one OCP step has a record, the answer is `200` with
+  `source: "ocp-spool-only"`, `observation_id: null`,
+  `postfix_observation_recorded: false`, the `message_id` asked for,
+  `strongest_recorded_step`, and only the three OCP steps. It carries no queue
+  id, sender or recipients. Otherwise `404`. The per-account
+  `/accounts/{account_id}/messages/evidence?message_id=` route has no such
+  fallback: a spool record carries no Postfix queue id or account binding, so
+  answering on the Message-ID alone would make it an authorization scope.
 
 Limits:
 
 - `observed_message_identities` has no recorder since the UUCP removal, so
   on a current Station an observation has no recorded Message-ID and the OCP
-  steps stay empty. They fill once a Message-ID recorder for Postfix
-  observations exists.
+  steps of an observation's trail stay empty; the vessel-wide Message-ID
+  lookup then answers from the spool alone. Per-account trails fill once the
+  spool can be joined to an observation (station #113, queue-id join).
 - Message-ID is not unique proof of identity. Spool records of a different
   item that carries the same Message-ID would be joined too.
 - Custody taken while **answering** a peer's call is written by the daemon to
@@ -218,7 +230,8 @@ grant; OCP spool fixtures (missing directory, empty files, valid records,
 malformed lines, records with and without `message_id`, byte and line caps);
 custody needs status stored; link view leaks no sender, recipient,
 Message-ID, fingerprint or peer; another account and an ungranted principal get
-no OCP steps; rigctld parser fail-closed cases; only `get_*` commands sent to a fake
+no OCP steps; the vessel-wide Message-ID lookup falls back to the spool and the
+per-account one does not; rigctld parser fail-closed cases; only `get_*` commands sent to a fake
 rigctld; non-loopback rigctld address rejected.
 
 INTEGRATION: real Station process with fake postqueue and fake rigctld;

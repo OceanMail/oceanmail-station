@@ -316,6 +316,31 @@ class StatusApiAcceptance(unittest.TestCase):
         for leak in (MESSAGE_ID, "ab12", "stationb", str(state)):
             self.assertNotIn(leak, text)
 
+    def test_message_id_lookup_falls_back_to_ocp_spool_vessel_wide_only(self):
+        other = "<spool-only@boat.oceanmail.invalid>"
+        state = self.root / "ocp-state"
+        state.mkdir()
+        (state / "handed-to-postfix.jsonl").write_text(json.dumps(
+            {"fp": "cd34", "sender": "a@a.invalid", "rcpts": ["b@b.invalid"],
+             "evidence": "handed_to_postfix", "message_id": other, "ts": 1700000200.0}) + "\n")
+        (state / "custody-given.jsonl").write_text(json.dumps(
+            {"peer": "stationc", "fp": "cd34", "status": 0, "ts": 1700000190.0}) + "\n")
+        path = "/api/v1/messages/evidence?message_id=" + urllib.parse.quote(other)
+        status, trail, _ = self.request(path, "evidence")
+        self.assertEqual(status, 200)
+        self.assertEqual((trail["source"], trail["observation_id"]), ("ocp-spool-only", None))
+        self.assertEqual(trail["strongest_recorded_step"], "handed_to_postfix")
+        self.assertTrue(steps_recorded(trail, "ocp_custody_given"))
+        self.assertFalse(steps_recorded(trail, "ocp_custody_received_by_next_hop"))
+        text = json.dumps(trail)
+        for leak in ("a@a.invalid", "b@b.invalid", str(state)):
+            self.assertNotIn(leak, text)
+        # Wrong permission, and a Message-ID in neither the map nor the spool.
+        self.assertEqual(self.request(path, "status")[0], 403)
+        self.assertEqual(self.request(
+            "/api/v1/messages/evidence?message_id=" + urllib.parse.quote("<none@x.invalid>"),
+            "evidence")[0], 404)
+
 
 def steps_recorded(trail, name):
     return any(s["step"] == name and s["recorded"] for s in trail["steps"])

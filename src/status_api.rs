@@ -426,6 +426,64 @@ fn step_records(
     })
 }
 
+/// One OCP step from the spool records matched to a message. A custody step
+/// is recorded only by a status stored (0) record; mismatch or refused
+/// records alone do not fill it.
+fn ocp_trail_step(
+    spec: &StepSpec,
+    kind: OcpKind,
+    ocp: &OcpSpoolScan,
+    matched: &[&OcpRecord],
+) -> TrailStep {
+    let stored = |r: &OcpRecord| !kind.is_custody() || r.status == Some(OCP_STATUS_STORED);
+    let of_kind: Vec<&OcpRecord> = matched.iter().copied().filter(|r| r.kind == kind).collect();
+    let recorded = of_kind.iter().any(|r| stored(r));
+    TrailStep {
+        step: spec.step,
+        recorded,
+        first_observed_at_unix: of_kind
+            .iter()
+            .filter(|r| stored(r))
+            .map(|r| r.ts.floor() as i64)
+            .min(),
+        recorder_exists: true,
+        recorder_table_present: ocp.file_present(kind),
+        proves: spec.proves,
+        does_not_prove: spec.does_not_prove,
+        records: if recorded {
+            of_kind.iter().map(|r| r.trail_json()).collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+const OCP_ONLY_NOTE: &str = "No Postfix observation is recorded for this Message-ID, so only the OCP spool steps are shown, matched on the Message-ID in the spool records (and by fingerprint from those). Message-ID is a correlation key, not proof of identity: a different item carrying the same Message-ID would match too. An empty step means no record, never 'probably happened'. OCP custody is not delivery, mailbox receipt or reading.";
+
+/// Vessel-wide lookup of spool records by Message-ID when no observation is
+/// recorded for it. `None` when no OCP step has a record. Never used on the
+/// per-account routes: spool records carry no account binding.
+pub fn ocp_spool_only_trail(ocp: &OcpSpoolScan, message_id: &str) -> Option<Value> {
+    let matched = ocp.matches(Some(message_id));
+    let steps: Vec<TrailStep> = SPECS
+        .iter()
+        .filter_map(|spec| match spec.recorder {
+            Recorder::Ocp(kind) => Some(ocp_trail_step(spec, kind, ocp, &matched)),
+            _ => None,
+        })
+        .collect();
+    let strongest = steps.iter().rev().find(|s| s.recorded).map(|s| s.step)?;
+    Some(json!({
+        "source": "ocp-spool-only",
+        "observation_id": Value::Null,
+        "message_id": message_id,
+        "postfix_observation_recorded": false,
+        "strongest_recorded_step": strongest,
+        "steps": steps,
+        "note": OCP_ONLY_NOTE,
+    }))
+}
+
 /// `None` when the observation is unknown. OCP steps stay empty (no spool).
 pub fn load_evidence_trail(
     connection: &Connection,
@@ -477,33 +535,27 @@ pub fn load_evidence_trail_with_ocp(
     let ocp_matches = ocp.matches(message_id.as_deref());
     let mut steps = Vec::with_capacity(SPECS.len());
     for spec in SPECS {
+        if let Recorder::Ocp(kind) = spec.recorder {
+            steps.push(ocp_trail_step(spec, kind, ocp, &ocp_matches));
+            continue;
+        }
         let table_present_now = match spec.recorder {
             Recorder::Table(table) => table_present(connection, table)?,
-            Recorder::Ocp(kind) => ocp.file_present(kind),
-            Recorder::None => false,
+            _ => false,
         };
         let mut records = match spec.recorder {
             Recorder::Table(_) if table_present_now => {
                 step_records(connection, spec.step, observation_id, first_seen)?
             }
-            Recorder::Ocp(kind) => ocp_matches
-                .iter()
-                .filter(|r| r.kind == kind)
-                .map(|r| r.trail_json())
-                .collect(),
             _ => Vec::new(),
         };
         // left_postfix_queue: a 'reappeared' row alone is not a departure.
-        // OCP custody: only status stored (0) is custody; mismatch/refused
-        // records alone do not fill the step.
-        let recorded = match spec.recorder {
-            _ if spec.step == "left_postfix_queue" => records
+        let recorded = if spec.step == "left_postfix_queue" {
+            records
                 .iter()
-                .any(|r| r["event_type"] == "left_postfix_queue"),
-            Recorder::Ocp(kind) if kind.is_custody() => {
-                records.iter().any(|r| r["status"] == OCP_STATUS_STORED)
-            }
-            _ => !records.is_empty(),
+                .any(|r| r["event_type"] == "left_postfix_queue")
+        } else {
+            !records.is_empty()
         };
         if !recorded {
             records.clear();
@@ -512,10 +564,6 @@ pub fn load_evidence_trail_with_ocp(
             .iter()
             .filter(|r| {
                 spec.step != "left_postfix_queue" || r["event_type"] == "left_postfix_queue"
-            })
-            .filter(|r| match spec.recorder {
-                Recorder::Ocp(kind) if kind.is_custody() => r["status"] == OCP_STATUS_STORED,
-                _ => true,
             })
             .filter_map(|r| r["observed_at_unix"].as_i64())
             .min();
@@ -585,6 +633,8 @@ pub struct MessageIdQuery {
 }
 
 /// Lookup by RFC 5322 Message-ID through the recorded message identity map.
+/// When the map has no observation for it, the OCP spool is searched for
+/// records carrying that Message-ID (vessel-wide route only).
 /// Message-ID is a correlation key here, never an authorization scope.
 async fn evidence_by_message_id(
     State(state): State<StatusApiState>,
@@ -597,6 +647,8 @@ async fn evidence_by_message_id(
         .filter(|m| valid_lookup_id(m))
         .ok_or(StatusError::BadRequest("message_id required"))?;
     let db_path = state.db_path.clone();
+    let ocp_dir = state.ocp_state_dir.clone();
+    let lookup = message_id.clone();
     let observation_id = blocking(move || {
         let connection = open(&db_path)?;
         if !table_present(&connection, "observed_message_identities")? {
@@ -605,14 +657,20 @@ async fn evidence_by_message_id(
         db(connection
             .query_row(
                 "SELECT observation_id FROM observed_message_identities WHERE message_id = ?1",
-                params![message_id],
+                params![lookup],
                 |row| row.get::<_, String>(0),
             )
             .optional())
     })
-    .await?
-    .ok_or(StatusError::NotFound)?;
-    trail_response(state, observation_id).await
+    .await?;
+    if let Some(observation_id) = observation_id {
+        return trail_response(state, observation_id).await;
+    }
+    let spool_only =
+        blocking(move || Ok(ocp_spool_only_trail(&scan_ocp_spool(&ocp_dir), &message_id)))
+            .await?
+            .ok_or(StatusError::NotFound)?;
+    Ok(private_response(spool_only, StatusCode::OK))
 }
 
 // ---------------------------------------------------------------- per account
@@ -1870,6 +1928,99 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Station #96 option 2: with no recorded observation for a Message-ID,
+    /// the vessel-wide route answers from the spool; per-account routes don't.
+    #[tokio::test]
+    async fn vessel_wide_message_id_lookup_falls_back_to_the_spool() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        write_relay_fixture(&dir);
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[
+                json!({"peer": "stationb", "fp": "ee55", "status": 2, "message_id": "<r@a.test>",
+                       "ts": 10.0})
+                .to_string(),
+            ],
+        );
+        let (mut state, token, auth_dir) = state_with(&["outbound_evidence_read"], db.clone());
+        state.ocp_state_dir = dir.clone();
+        let query = |m: &str| {
+            Query(MessageIdQuery {
+                message_id: Some(m.into()),
+            })
+        };
+
+        // Refused-only and unknown Message-IDs: nothing recorded, not found.
+        for m in ["<r@a.test>", "<nobody@a.test>"] {
+            assert_eq!(
+                status_of(
+                    evidence_by_message_id(State(state.clone()), query(m), bearer(&token)).await
+                ),
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        // The fixture was replaced above; write it again for the match.
+        write_relay_fixture(&dir);
+        let value = body(
+            evidence_by_message_id(State(state.clone()), query(MID), bearer(&token))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(value["source"], "ocp-spool-only");
+        assert!(value["observation_id"].is_null());
+        assert_eq!(value["postfix_observation_recorded"], false);
+        assert_eq!(value["message_id"], MID);
+        assert_eq!(
+            value["strongest_recorded_step"],
+            "ocp_custody_received_by_next_hop"
+        );
+        let steps = value["steps"].as_array().unwrap();
+        let names: Vec<&str> = steps.iter().map(|s| s["step"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "ocp_custody_given",
+                "handed_to_postfix",
+                "ocp_custody_received_by_next_hop"
+            ]
+        );
+        assert!(steps.iter().all(|s| s["recorded"] == true));
+        assert_eq!(steps[0]["records"][0]["joined_by"], "fingerprint");
+        assert_eq!(steps[2]["first_observed_at_unix"], 150);
+        // Refused record listed next to the stored one; unrelated items absent.
+        assert_eq!(steps[2]["records"].as_array().unwrap().len(), 2);
+        let text = value.to_string();
+        for leak in ["alice@a.test", "bob@b.test", "cc33", "dd44", "ocp-state"] {
+            assert!(!text.contains(leak), "spool-only trail leaks {leak}");
+        }
+
+        // No spool directory: not found, same as an unknown Message-ID.
+        state.ocp_state_dir = root.join("absent");
+        assert_eq!(
+            status_of(
+                evidence_by_message_id(State(state.clone()), query(MID), bearer(&token)).await
+            ),
+            StatusCode::NOT_FOUND
+        );
+
+        // The permission is still required.
+        state.ocp_state_dir = dir.clone();
+        let (state2, token2, auth_dir2) = state_with(&["station_status_read"], db);
+        let mut state2 = state2;
+        state2.ocp_state_dir = dir;
+        assert_eq!(
+            status_of(evidence_by_message_id(State(state2), query(MID), bearer(&token2)).await),
+            StatusCode::FORBIDDEN
+        );
+        let _ = fs::remove_dir_all(auth_dir);
+        let _ = fs::remove_dir_all(auth_dir2);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn ocp_steps_follow_the_account_grant_and_binding() {
         let (root, db) = temp_db();
@@ -1948,6 +2099,15 @@ mod tests {
             list["messages"][0]["strongest_recorded_step"],
             "ocp_custody_received_by_next_hop"
         );
+
+        // Without a recorded observation for the Message-ID, the per-account
+        // route has no spool fallback, even for the submitting account: a
+        // spool record carries no account binding.
+        Connection::open(&db)
+            .unwrap()
+            .execute("DELETE FROM observed_message_identities", [])
+            .unwrap();
+        assert_eq!(status_of(by_mid("alice").await), StatusCode::NOT_FOUND);
         let _ = fs::remove_dir_all(auth_dir);
         let _ = fs::remove_dir_all(root);
     }
