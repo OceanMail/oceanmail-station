@@ -1,0 +1,163 @@
+name: OCP 0.1 Rust (interop + S0 simulator)
+
+# Rust OCP 0.1 (crate ocp/, binary oceanmail-ocp) checked against the Python S0
+# prototype (lab/s0-sim/ocp.py):
+#   interop - both implementations over a pipe, both directions. INTEGRATION.
+#   s0      - arm C4 over Mercury + the simulated HF channel with the Rust
+#             implementation, and the Python prototype on the same seed.
+#             A smoke check (Rust must complete), not a comparison: airtime
+#             for one seed varies run to run with Mercury's turn timing, so
+#             compare only over many seeds (run_matrix.py --arms c4,c4rs).
+#             SIMULATOR only: never on-air evidence.
+# Unit tests run in rust-cross-arch.yml (cargo test --all-targets).
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "ocp/**"
+      - "src/bin/oceanmail-ocp.rs"
+      - "tests/ocp_python_interop.rs"
+      - "lab/s0-sim/ocp.py"
+      - "lab/s0-sim/arm_c4.py"
+      - "lab/s0-sim/run_matrix.py"
+      - "lab/s0-sim/mercury_tnc.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ocp-rust.yml"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "S0 channel profile (good, moderate, poor, ...)"
+        default: "good"
+      workload:
+        description: "S0 workload (small, medium, attach, burst20)"
+        default: "small"
+      hops:
+        description: "hops in the chain"
+        default: "1"
+      seed:
+        description: "seeds, space separated"
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocp-rust-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: 1.98.1
+
+jobs:
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install pinned ephemeral Rust toolchain
+        run: |
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          export CARGO_HOME="$RUNNER_TEMP/cargo"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: OCP unit tests
+        run: cargo test --locked -p oceanmail-ocp --lib
+      - name: Rust <-> Python prototype interop (INTEGRATION, no radio)
+        run: |
+          python3 --version
+          cargo test --locked --test ocp_python_interop -- --ignored --test-threads=1
+
+  s0:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install pinned ephemeral Rust toolchain
+        run: |
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          export CARGO_HOME="$RUNNER_TEMP/cargo"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Build oceanmail-ocp
+        run: |
+          cargo build --locked --release --bin oceanmail-ocp
+          install -m 0755 target/release/oceanmail-ocp "$RUNNER_TEMP/oceanmail-ocp"
+      - name: Build pinned S0 toolchain (Mercury, channel model)
+        run: |
+          sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
+          cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
+      - name: C4 with the Rust implementation, then the Python prototype (SIMULATOR)
+        env:
+          PROFILE: ${{ inputs.profile || 'good' }}
+          WORKLOAD: ${{ inputs.workload || 'small' }}
+          HOPS: ${{ inputs.hops || '1' }}
+          SEEDS: ${{ inputs.seed || '1' }}
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          mkdir -p "$RUNNER_TEMP/s0res"
+          # Only the Rust runs gate this job; the Python runs are the comparison.
+          rc=0
+          for SEED in $SEEDS; do
+            for impl in rust python; do
+              out="$RUNNER_TEMP/s0res/c4-$impl-$PROFILE-$WORKLOAD-h$HOPS-s$SEED.json"
+              sudo -E python3 lab/s0-sim/arm_c4.py --impl "$impl" --ocp-bin "$RUNNER_TEMP/oceanmail-ocp" \
+                --profile "$PROFILE" --workload "$WORKLOAD" --hops "$HOPS" --seed "$SEED" \
+                --out "$out" > "${out%.json}.log" 2>&1 || { [ "$impl" = rust ] && rc=1; true; }
+              # keep sender and listener logs: they show why a session ended
+              case "$impl" in rust) sfx=-rs;; rust-caller) sfx=-rsc;; rust-responder) sfx=-rsr;; *) sfx="";; esac
+              run="/tmp/s0runs/c4-$PROFILE-$WORKLOAD-uuxcomp-like-h$HOPS-s$SEED$sfx"
+              mkdir -p "$RUNNER_TEMP/s0res/logs-$impl-s$SEED"
+              sudo sh -c "for d in $run/ocp-N*; do for f in \$d/*.log; do cp \$f '$RUNNER_TEMP/s0res/logs-$impl-s$SEED/'\$(basename \$d)-\$(basename \$f); done; done" || true
+              sudo sh -c "cp $run/tnc-*-ctl.log '$RUNNER_TEMP/s0res/logs-$impl-s$SEED/'" || true
+              if [ "$impl" = rust ] && [ -f "$out" ]; then
+                python3 -c "import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r['completion']==1.0 else 1)" "$out" || rc=1
+              fi
+            done
+          done
+          sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+          # Print the comparison into the job log (artifacts may be unreachable for reviewers).
+          for f in "$RUNNER_TEMP"/s0res/c4-*.json; do
+            python3 - "$f" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          assert r["evidence_level"] == "SIMULATOR"
+          t = r.get("total", {})
+          print(sys.argv[1].rsplit("/", 1)[-1], r["implementation"], "completion", r["completion"],
+                "airtime_s/KB", r["airtime_s_per_delivered_kb"], "airtime_total_s", t.get("airtime_total_s"),
+                "tnc_up/object", r.get("tnc_up_per_object"),
+                "attempts", [[(x["rc"], x["wall_s"]) for x in h["attempts"]] for h in r.get("hop_results", [])])
+          PY
+          done
+          # TNC control lines as the counting proxy saw them (time, direction, line), first seed
+          for f in "$RUNNER_TEMP"/s0res/logs-*-s1/tnc-N0-ctl.log; do
+            [ -f "$f" ] && { echo "== $f"; grep -v IAMALIVE "$f" | head -n 60; }
+          done
+          for d in "$RUNNER_TEMP"/s0res/logs-*; do
+            for f in "$d"/*sender*.log "$d"/*caller-tnc.log "$d"/*listener.log; do
+              [ -f "$f" ] && { echo "== $f"; tail -n 8 "$f"; }
+            done
+          done
+          exit $rc
+      - name: Summarize
+        if: always()
+        run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: s0-c4-rust-${{ github.run_id }}
+          path: ${{ runner.temp }}/s0res
+          retention-days: 30
