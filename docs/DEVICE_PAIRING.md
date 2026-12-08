@@ -177,6 +177,12 @@ DELETE /api/v1/devices/self/accounts/{account}
   answer 429 until the window passes.
 - Grants are stored per device (`device_account_grants`), re-read on every
   request, and deleted when the device is revoked. A device may remove its own.
+- The account holder may list and remove every device granted to their
+  account (owner decision 2026-12-08): from any paired device,
+  `POST /api/v1/devices/self/accounts/{account}/grants` and
+  `POST /api/v1/devices/self/accounts/{account}/grants/{device_id}/remove`,
+  each with `{"password": ...}` checked like adding a grant (same lockout).
+  Removal by the holder is logged with actor `account_holder`.
 - `sent_evidence_read` is granted but no account-scoped evidence route exists
   yet: that needs the SMTP submission account recorded per message (slice 3b).
 
