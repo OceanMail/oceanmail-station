@@ -547,7 +547,9 @@ fn plan_wants(
             // Every byte arrived but the session broke before verification,
             // or a zero-length item. A mismatch discards and re-wants.
             let st = store.finish_offered(e)?;
-            if st == CustodyStatus::Refused || (st == CustodyStatus::Stored && e.size == 0) {
+            // A zero-length item is settled here either way: CUSTODY 0 only
+            // when its fingerprint is that of the empty string, else 1.
+            if st == CustodyStatus::Refused || e.size == 0 {
                 p.initial.push((i, st, false));
                 continue;
             }

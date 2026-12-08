@@ -1252,3 +1252,27 @@ async fn return_custody_survives_a_cancelled_session() {
     cleanup(&cd);
     cleanup(&rd);
 }
+
+#[tokio::test]
+async fn zero_length_item_with_wrong_fingerprint_is_a_mismatch() {
+    let dir = temp_dir("zfp");
+    let store = ItemStore::open(&dir).unwrap();
+    let bad = OfferEntry {
+        fp: [9; 16],
+        size: 0,
+        band: 1,
+        flags: 0,
+    };
+    let mut input = hello("N0", 1, false);
+    input.extend(wire::encode_offer(&[bad]));
+    input.extend(wire::encode_empty(wire::END));
+    let rcfg = ResponderConfig::new("N1", 1, false);
+    let (rep, out) = responder_on_bytes(&rcfg, &store, &input).await;
+    assert_eq!(rep.wanted, 0);
+    assert_eq!(rep.custody_given[0].status, CustodyStatus::Mismatch);
+    assert_eq!(
+        wire::decode_custody(&out[1].1).unwrap(),
+        vec![(0, CustodyStatus::Mismatch)]
+    );
+    cleanup(&dir);
+}
