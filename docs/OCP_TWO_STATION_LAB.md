@@ -136,9 +136,11 @@ What they do:
   makes the peer the next hop for all other non-local mail (a gateway).
 
 Then point the OCP link at this Station's lab modem, mark the radio as
-configured (the lab modem replaces it), and mask the radio units, which
-would otherwise try to drive real hardware
-(`packaging/ci-packaged-mail-e2e.sh:146-155`). On Station A (use `8400` on
+configured (the lab modem replaces it), mask the radio units, which
+would otherwise try to drive real hardware, and make the Station's queue
+observer poll Postfix every second instead of every 5 s
+(`packaging/ci-packaged-mail-e2e.sh:146-155`,
+`packaging/debian/etc/oceanmail-station.default:8`). On Station A (use `8400` on
 Station B):
 
 ```sh
@@ -148,6 +150,7 @@ OCP_TNC_PORT=8300
 OCEANMAIL_TNC_HOST=$GATEWAY
 OCP_OPTS="--poll-s 5 --pull-s 0"
 EOF
+echo 'OCEANMAIL_QUEUE_POLL_SECONDS=1' >>/etc/default/oceanmail-station
 touch /etc/oceanmail/radio.configured
 useradd --create-home --shell /usr/sbin/nologin alice    # bob on Station B
 systemctl restart oceanmail-station.service oceanmail-ocp.service
@@ -215,6 +218,16 @@ the masked radio units as `masked (provided outside this package)`
 
 ## 6. Send mail and follow it
 
+First hold the `ocp` transport in Postfix on Station A, so the Station's
+queue observer sees the message before Postfix hands it to the OCP pipe.
+Without the hold, Postfix can hand a small message on between two observer
+polls, and the history check in section 8 then shows no entry even though
+the exchange worked (`packaging/ci-packaged-mail-e2e.sh:233-240`):
+
+```sh
+postconf -e "defer_transports = ocp"; postfix reload
+```
+
 Send from Station A (`packaging/ci-packaged-mail-e2e.sh:192-205`):
 
 ```sh
@@ -227,6 +240,15 @@ Subject: two-Station lab
 
 Lab channel only. Not on air.
 EOF
+```
+
+Wait until the observer has seen it, then release the hold and flush the
+queue (`packaging/ci-packaged-mail-e2e.sh:237-240`):
+
+```sh
+until curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history \
+    | grep -q bob@stationb.test; do sleep 1; done
+postconf -e "defer_transports ="; postfix reload; postqueue -f
 ```
 
 What happens, and where to look:
@@ -249,9 +271,31 @@ What happens, and where to look:
    `state/handed-to-postfix.jsonl` (`src/bin/oceanmail-ocp.rs:1002-1031`).
 5. Postfix B delivers to the local mailbox: `grep lab-1 /var/mail/bob`.
 
-A reply from B to A comes back inside A's next call: B queues it, and A pulls
-it (`pulled 1`) even when B never dials
-(`packaging/ci-packaged-mail-e2e.sh:253-280`).
+### A reply pulled inside A's call
+
+With `--pull-s 0`, A calls only when it has outbound mail, and B calls A
+itself when B has mail. So queuing a reply on B alone does not make A pull
+it: under the section 4 settings B dials A within `--poll-s`. To see the
+reply come back inside one call from A, follow the CI flow
+(`packaging/ci-packaged-mail-e2e.sh:253-280`):
+
+1. On B, stop B from calling, so it only answers:
+   `sed -i 's/^OCP_OPTS=.*/OCP_OPTS="--poll-s 100000 --pull-s 0"/' /etc/default/oceanmail-ocp`,
+   then `systemctl restart oceanmail-ocp.service` and wait for a new
+   `: listening` line in its journal.
+2. On A, `systemctl stop oceanmail-ocp.service`.
+3. On B, send the reply from `bob@stationb.test` to `alice@stationa.test`
+   with `sendmail` as above, and check that it waits in
+   `/var/spool/oceanmail/ocp/out/testa/`.
+4. On A, send a second message to `bob@stationb.test` and check that it
+   waits in `/var/spool/oceanmail/ocp/out/testb/`. A only calls when it has
+   mail to send.
+5. On A, `systemctl start oceanmail-ocp.service`. A's one call delivers the
+   second message and pulls the reply: A's journal shows
+   `call testb: complete ... custody 1/1 pulled 1`, B's journal shows no
+   `call testa: rc=` line, and `grep <reply Message-ID> /var/mail/alice`
+   finds the reply.
+6. Put B's `OCP_OPTS` back to `"--poll-s 5 --pull-s 0"` and restart its link.
 
 ## 7. Where the spool and the evidence live
 
