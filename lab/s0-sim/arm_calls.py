@@ -251,7 +251,6 @@ def run_contention(a):
             threads.append(th)
         for th in threads:
             th.join(a.window_s + a.overrun_s + 60)
-        b_window_end = snap0["sim"]["block"] + int(a.window_s / BLOCK_S)
         lab.wait_quiet(4, 120)
         snap1 = lab.snapshot()
         total = s0lib.delta(snap0, snap1, run_dir)
@@ -265,7 +264,10 @@ def run_contention(a):
         for b in boats:
             att = out.get(b, [])
             won = [x for x in att if x["custody"]]
-            in_window = bool(won) and won[0]["b1"] <= b_window_end and expected[b] in held
+            # The window is a wall-clock deadline (boat_loop closes it on wall
+            # time). The sim is paced to wall clock; if it fell behind, wall
+            # time is the later of the two, so wall time decides.
+            in_window = bool(won) and won[0]["end_s"] <= a.window_s and expected[b] in held
             # First CONNECTED the boat's Mercury reported (TNC control line).
             conn = [w - t_start for (w, d, line) in lab.proxies[b]["ctl"].lines
                     if d == "down" and line.startswith("CONNECTED") and w >= t_start]

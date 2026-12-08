@@ -435,7 +435,9 @@ jobs:
             sudo rm -rf /tmp/s0runs/callcost-*
           done
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
-          for f in "$RUNNER_TEMP"/s0res/callcost-*.json; do
+          # every requested seed must have produced a valid result
+          for SEED in $SEEDS; do
+            f="$RUNNER_TEMP/s0res/callcost-$PROFILE-snr$SNR-s$SEED.json"
             python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['calls_made']==r['calls_planned'] and r['miss_rate'] is not None, r" "$f"
           done
       - name: Results into the job log (base64 tar.gz between markers)
@@ -491,7 +493,9 @@ jobs:
             sudo rm -rf /tmp/s0runs/contention-*
           done
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
-          for f in "$RUNNER_TEMP"/s0res/contention-*.json; do
+          # every requested seed must have produced a valid result
+          for SEED in $SEEDS; do
+            f="$RUNNER_TEMP/s0res/contention-b$BOATS-$HEAR-bo$BACKOFF-s$SEED.json"
             python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['completed_sessions_in_window'] is not None and r['wasted_airtime_s'] is not None, r" "$f"
           done
       - name: Results into the job log (base64 tar.gz between markers)
