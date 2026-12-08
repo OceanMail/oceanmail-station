@@ -104,15 +104,53 @@ fn store_grant(
             now
         ],
     )?;
+    log_grant_event(
+        &connection,
+        device_id,
+        account_id,
+        now,
+        "account_grant_added",
+    )?;
     Ok(())
 }
 
-fn remove_grant(db: &Path, device_id: &str, account_id: &str) -> rusqlite::Result<bool> {
+fn remove_grant(db: &Path, device_id: &str, account_id: &str, now: i64) -> rusqlite::Result<bool> {
     let connection = open(db)?;
-    Ok(connection.execute(
+    let removed = connection.execute(
         "DELETE FROM device_account_grants WHERE device_id = ?1 AND account_id = ?2",
         params![device_id, account_id],
-    )? > 0)
+    )? > 0;
+    if removed {
+        log_grant_event(
+            &connection,
+            device_id,
+            account_id,
+            now,
+            "account_grant_removed",
+        )?;
+    }
+    Ok(removed)
+}
+
+/// Grant changes go to the device event log like pairing and revocation:
+/// device and account only, never the credential.
+fn log_grant_event(
+    connection: &Connection,
+    device_id: &str,
+    account_id: &str,
+    now: i64,
+    event: &str,
+) -> rusqlite::Result<()> {
+    crate::devices::initialize_device_schema(connection)?;
+    crate::devices::log_event(
+        connection,
+        Some(device_id),
+        None,
+        now,
+        event,
+        "device",
+        Some(account_id),
+    )
 }
 
 // ---------------------------------------------------------------- IMAP check
@@ -216,7 +254,7 @@ impl ImapVerifier {
                 break Ok(true);
             }
             if line.starts_with("a1 NO") {
-                break Ok(false);
+                break no_response(&line);
             }
             if line.starts_with("a1 ") {
                 break Err(VerifyError::Unavailable);
@@ -239,12 +277,25 @@ impl ImapVerifier {
                 return Ok(true);
             }
             if line.starts_with("a1 NO") {
-                return Ok(false);
+                return no_response(&line);
             }
             if line.starts_with("a1 ") {
                 return Err(VerifyError::Unavailable);
             }
         }
+    }
+}
+
+/// A tagged `NO`: a rejected credential, unless its response code says the
+/// mail store itself cannot check it now (RFC 5530), which is not the
+/// user's fault and must not count as a failed attempt.
+fn no_response(line: &str) -> Result<bool, VerifyError> {
+    const NOT_THE_USER: [&str; 3] = ["[UNAVAILABLE]", "[PRIVACYREQUIRED]", "[SERVERBUG]"];
+    let upper = line.to_ascii_uppercase();
+    if NOT_THE_USER.iter().any(|code| upper.contains(code)) {
+        Err(VerifyError::Unavailable)
+    } else {
+        Ok(false)
     }
 }
 
@@ -341,6 +392,9 @@ async fn add_own(
             AccountPermission::SentEvidenceRead,
         ]
     });
+    let mut permissions = permissions;
+    permissions.sort_by_key(|p| format!("{p:?}"));
+    permissions.dedup();
     if permissions.is_empty() {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
@@ -384,7 +438,7 @@ async fn remove_own(
         Ok(id) => id,
         Err(err) => return err.into_response(),
     };
-    match remove_grant(&state.db_path, &device_id, &account_id) {
+    match remove_grant(&state.db_path, &device_id, &account_id, crate::now_unix()) {
         Ok(removed) => private_response(
             json!({ "account_id": account_id, "removed": removed }),
             StatusCode::OK,
@@ -491,6 +545,22 @@ mod tests {
     }
 
     #[test]
+    fn server_side_no_is_unavailable_not_rejected() {
+        assert!(matches!(
+            no_response("a1 NO [UNAVAILABLE] backend down"),
+            Err(VerifyError::Unavailable)
+        ));
+        assert!(matches!(
+            no_response("a1 NO [serverbug] oops"),
+            Err(VerifyError::Unavailable)
+        ));
+        assert!(matches!(
+            no_response("a1 NO [AUTHENTICATIONFAILED] bad"),
+            Ok(false)
+        ));
+    }
+
+    #[test]
     fn grants_store_load_and_remove() {
         let root = std::env::temp_dir().join(format!("oceanmail-grants-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -506,7 +576,7 @@ mod tests {
         let grants = load_account_grants(&db, "dev-1").unwrap();
         assert_eq!(grants.len(), 1);
         assert!(load_account_grants(&db, "dev-2").unwrap().is_empty());
-        assert!(remove_grant(&db, "dev-1", "alice").unwrap());
+        assert!(remove_grant(&db, "dev-1", "alice", 0).unwrap());
         assert!(load_account_grants(&db, "dev-1").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
