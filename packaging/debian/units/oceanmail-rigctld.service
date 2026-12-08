@@ -23,6 +23,20 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# Sandboxing that leaves the serial port and sound card reachable. Not
+# PrivateDevices, ProtectClock or ProtectKernelLogs: each turns on a device
+# allow-list that would hide the CAT port and the sound card.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=yes
 IPAddressDeny=any
 IPAddressAllow=localhost
 

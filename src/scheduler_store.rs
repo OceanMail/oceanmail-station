@@ -24,7 +24,8 @@
 //! Numbers are stored as decimal text so u64 markers and u128 nanosecond
 //! totals round-trip exactly; SQLite integers are signed 64-bit.
 //!
-//! Nothing in the daemon calls this yet; transport dispatch is not wired to
+//! The daemon only creates the tables and loads them once at start
+//! ([`crate::scheduling_state`]); transport dispatch is not wired to
 //! the scheduler (see `docs/LEASE_CONTROLLER.md`).
 
 use crate::band2_fairness::{FairnessSnapshot, FairnessSnapshotEntry, Group, Scope};

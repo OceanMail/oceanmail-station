@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! OCP 0.1 — OceanMail Custody Protocol, Rust implementation (prototype).
+//! OCP 0.1 and 0.2 — OceanMail Custody Protocol, Rust implementation (prototype).
+//!
+//! 0.2 adds the two-way exchange (both sides offer and want in one call),
+//! receiver PROGRESS, and is negotiated in HELLO; a 0.1 peer gets a 0.1
+//! session.
 //!
 //! Wire format and session: `oceanmail-project`
 //! `docs/specifications/ocp-draft.md` (ADR-014). Wire-compatible with the
@@ -47,6 +51,8 @@ pub struct OcpConfig {
     /// Fixed deployment setting (ADR-009): Band 2 is sealed.
     pub sealing: bool,
     pub guard: Duration,
+    /// Largest item taken into the store; larger ones get CUSTODY 2.
+    pub max_item_bytes: Option<u64>,
 }
 
 pub const ENV_MODE: &str = "OCEANMAIL_OCP";
@@ -66,6 +72,7 @@ impl OcpConfig {
     /// | `OCEANMAIL_OCP_ACCEPT_BANDS` | the HELLO band | comma list, e.g. `0,1,3` |
     /// | `OCEANMAIL_OCP_SEALING` | required when on | `0` or `1`; must match the deployment |
     /// | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
+    /// | `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store |
     pub fn from_env(state_dir: &std::path::Path) -> Result<Self, String> {
         let vars: HashMap<String, String> = std::env::vars()
             .filter(|(k, _)| k.starts_with(ENV_MODE))
@@ -119,6 +126,15 @@ impl OcpConfig {
                     .ok_or_else(|| format!("OCEANMAIL_OCP_GUARD_SECONDS={v:?}: bad value"))?,
             ),
         };
+        let max_item_bytes = match get("OCEANMAIL_OCP_MAX_ITEM_BYTES") {
+            None => None,
+            Some(v) => Some(
+                v.parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("OCEANMAIL_OCP_MAX_ITEM_BYTES={v:?}: bad value"))?,
+            ),
+        };
         let mycall = get("OCEANMAIL_OCP_MYCALL").unwrap_or_default();
         let store_dir = get("OCEANMAIL_OCP_STORE")
             .map(PathBuf::from)
@@ -141,6 +157,7 @@ impl OcpConfig {
             accepted_bands,
             sealing: sealing.unwrap_or(false),
             guard,
+            max_item_bytes,
         })
     }
 
@@ -148,6 +165,7 @@ impl OcpConfig {
         let mut c = session::ResponderConfig::new(self.mycall.clone(), self.band, self.sealing);
         c.accepted_bands = self.accepted_bands;
         c.idle_guard = self.guard;
+        c.max_item_bytes = self.max_item_bytes;
         c
     }
 }
@@ -236,5 +254,9 @@ fn parse_band(v: &str) -> Result<u8, String> {
         .ok_or_else(|| format!("band {v:?}: expected 0-3"))
 }
 
+#[cfg(test)]
+mod conformance;
+#[cfg(test)]
+mod robustness;
 #[cfg(test)]
 mod tests;
