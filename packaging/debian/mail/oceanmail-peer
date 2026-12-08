@@ -1,0 +1,133 @@
+#!/bin/sh
+# oceanmail-peer: manage the Stations this Station exchanges mail with over
+# the running UUCP path.
+#
+#   oceanmail-peer add GRID-NAME --mail-domain DOMAIN [--default-route]
+#   oceanmail-peer remove GRID-NAME
+#   oceanmail-peer list
+#
+# add      writes a UUCP system block for GRID-NAME (calls go through port HFP,
+#          i.e. HERMES uuport/uucpd and the modem) and routes DOMAIN to it in
+#          Postfix. --default-route also sends all other non-local mail to this
+#          peer (a gateway Station). The only command a peer may run here is
+#          rmail, and it can only deliver mail.
+# remove   deletes both again.
+#
+# Peers are named by Grid name (ADR-011). Addresses never carry routes
+# (ADR-011 section 5): DOMAIN -> one next hop.
+set -eu
+
+UUCP_SYS=/etc/uucp/sys
+TRANSPORT=/etc/postfix/oceanmail-transport
+CONF=/etc/oceanmail/station.conf
+BEGIN='# >>> oceanmail-peer'
+END='# <<< oceanmail-peer'
+
+die() { printf 'oceanmail-peer: %s\n' "$1" >&2; exit 1; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+
+valid_grid_name() {
+    printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$'
+}
+valid_domain() {
+    printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+}
+
+need_setup() {
+    [ -f "$CONF" ] || die "run oceanmail-station-setup first"
+    [ "$(id -u)" = 0 ] || die "run as root"
+}
+
+reload_postfix() {
+    postmap "$TRANSPORT"
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl reload postfix.service >/dev/null 2>&1 || true
+    elif postfix status >/dev/null 2>&1; then
+        postfix reload >/dev/null 2>&1 || true
+    fi
+}
+
+strip_peer() { # name: remove its sys block and transport lines
+    tmp="$(mktemp)"
+    awk -v b="$BEGIN $1" -v e="$END $1" '
+        $0 == b {skip=1; next}
+        $0 == e {skip=0; next}
+        !skip {print}' "$UUCP_SYS" >"$tmp"
+    cat "$tmp" >"$UUCP_SYS"
+    awk -v t="uucp:$1" '$2 != t {print}' "$TRANSPORT" >"$tmp"
+    cat "$tmp" >"$TRANSPORT"
+    rm -f "$tmp"
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+add)
+    need_setup
+    NAME="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+    [ $# -gt 0 ] && shift
+    DOMAIN=""
+    DEFAULT=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --mail-domain) DOMAIN="$(printf '%s' "${2:-}" | tr 'A-Z' 'a-z')"; shift 2 ;;
+            --mail-domain=*) DOMAIN="$(printf '%s' "${1#*=}" | tr 'A-Z' 'a-z')"; shift ;;
+            --default-route) DEFAULT=1; shift ;;
+            *) usage ;;
+        esac
+    done
+    valid_grid_name "$NAME" || die "peer must be a Grid name: [a-z0-9-], 1-32 characters (ADR-011)"
+    valid_domain "$DOMAIN" || die "--mail-domain DOMAIN is required and must be a domain name"
+    SELF="$(sed -n 's/^grid_name=//p' "$CONF")"
+    [ "$NAME" != "$SELF" ] || die "a Station cannot peer with itself"
+    LOCAL="$(sed -n 's/^mail_domain=//p' "$CONF")"
+    [ "$DOMAIN" != "$LOCAL" ] || die "$DOMAIN is this Station's own mail domain"
+    # The same domain must not point at two next hops.
+    if awk -v d="$DOMAIN" -v t="uucp:$NAME" '$1 == d && $2 != t {f=1} END {exit !f}' "$TRANSPORT"; then
+        die "$DOMAIN is already routed to another peer; remove that peer first"
+    fi
+    strip_peer "$NAME"
+    cat >>"$UUCP_SYS" <<EOF
+$BEGIN $NAME
+system $NAME
+call-login *
+call-password *
+time any
+port HFP
+chat "" \\r
+local-send /
+remote-send ~
+local-receive ~
+remote-receive ~
+command-path /usr/lib/oceanmail
+commands rmail
+$END $NAME
+EOF
+    printf '%s uucp:%s\n' "$DOMAIN" "$NAME" >>"$TRANSPORT"
+    if [ "$DEFAULT" = 1 ]; then
+        awk '$1 != "*" {print}' "$TRANSPORT" >"$TRANSPORT.tmp" && cat "$TRANSPORT.tmp" >"$TRANSPORT" && rm -f "$TRANSPORT.tmp"
+        printf '* uucp:%s\n' "$NAME" >>"$TRANSPORT"
+    fi
+    reload_postfix
+    printf 'Peer %s added: mail for %s%s goes to it over UUCP.\n' "$NAME" "$DOMAIN" \
+        "$([ "$DEFAULT" = 1 ] && printf ' (and all other non-local mail)')"
+    ;;
+remove)
+    need_setup
+    NAME="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+    valid_grid_name "$NAME" || usage
+    grep -qx "$BEGIN $NAME" "$UUCP_SYS" || die "no such peer: $NAME"
+    strip_peer "$NAME"
+    reload_postfix
+    printf 'Peer %s removed. Mail already queued in UUCP for it stays queued (uustat -s %s).\n' "$NAME" "$NAME"
+    ;;
+list)
+    [ -f "$UUCP_SYS" ] || exit 0
+    sed -n "s/^$BEGIN //p" "$UUCP_SYS" | while read -r name; do
+        domains="$(awk -v t="uucp:$name" '$2 == t {printf "%s%s", sep, $1; sep=","}' "$TRANSPORT" 2>/dev/null)"
+        printf '%s\t%s\n' "$name" "${domains:--}"
+    done
+    ;;
+-h|--help) usage 0 ;;
+*) usage ;;
+esac
