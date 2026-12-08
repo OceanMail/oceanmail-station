@@ -65,6 +65,20 @@ S0 airtime for small objects (good/small) is sensitive to the sub-second phase o
 
 Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a session writes to the TNC. 40 ms and 150 ms changed nothing in the runs above.
 
+## Station spool evidence records
+
+`oceanmail-ocp station` appends one JSON line per event under its `--state` directory. Each record has `ts`.
+
+| File | Written by | Fields |
+|---|---|---|
+| `custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, optional `message_id` |
+| `custody-given.jsonl` | caller path, per item pulled from the peer | `peer`, `fp`, `status`, `repeat`, `direction` |
+| `handed-to-postfix.jsonl` | `deliver_pending`, per item handed to Postfix | `fp`, `sender`, `rcpts`, `evidence` (`handed_to_postfix`), optional `message_id` |
+
+`message_id` (station #95) is the RFC 5322 Message-ID of the mail item's message. It comes from the header block only, up to the first empty line. The first `Message-ID` header is used, with the name matched case-insensitively and folded lines unfolded. Surrounding whitespace is trimmed, and the value is otherwise kept verbatim. The field is **omitted** (never null or empty) when the header is absent or empty, longer than 998 bytes, not valid UTF-8, or the item is not an `OCEANMAIL-MAIL 1` item. Readers must tolerate its absence, which includes records written before this field existed.
+
+`message_id` is a **correlation key only**. It lets the status API match a user's message to OCP evidence. It is not authentication or authorization, because anyone who writes a message chooses its Message-ID and two messages may share one. It is not delivery evidence either: the evidence is still the record's own meaning (custody by fingerprint, or hand-off to Postfix).
+
 ## Evidence
 
 - Custody = "the next hop holds a fingerprint-verified durable copy" (ADR-005). Never delivered, never read.

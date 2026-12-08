@@ -764,6 +764,57 @@ fn parse_mail_item(item: &[u8]) -> Result<(String, Vec<String>, &[u8]), String> 
     Ok((sender, rcpts, &item[end + 2..]))
 }
 
+/// Longest Message-ID recorded in spool evidence (RFC 5322 line limit).
+const MAX_MESSAGE_ID_BYTES: usize = 998;
+
+/// The RFC 5322 Message-ID of `msg`, for correlating spool evidence with a
+/// user's message. Only the header block is read (up to the first empty
+/// line): the first `Message-ID` header, name matched case-insensitively,
+/// folded lines unfolded, surrounding whitespace trimmed, the value otherwise
+/// verbatim. `None` when absent, empty, over `MAX_MESSAGE_ID_BYTES` or not
+/// UTF-8. A correlation key only: not authentication, authorization or
+/// delivery evidence.
+fn message_id(msg: &[u8]) -> Option<String> {
+    let mut value: Option<Vec<u8>> = None;
+    for line in msg.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if matches!(line[0], b' ' | b'\t') {
+            // Continuation of the previous header; unfolding drops only the
+            // line break.
+            if let Some(v) = value.as_mut() {
+                v.extend_from_slice(line);
+            }
+            continue;
+        }
+        if value.is_some() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            if line[..colon].eq_ignore_ascii_case(b"Message-ID") {
+                value = Some(line[colon + 1..].to_vec());
+            }
+        }
+    }
+    let value = String::from_utf8(value?).ok()?;
+    let value = value.trim();
+    if value.is_empty() || value.len() > MAX_MESSAGE_ID_BYTES {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// Add `message_id` to a spool evidence record when it is known; the field
+/// is omitted (not null, not empty) otherwise.
+fn with_message_id(mut rec: serde_json::Value, id: Option<String>) -> serde_json::Value {
+    if let Some(id) = id {
+        rec["message_id"] = serde_json::Value::String(id);
+    }
+    rec
+}
+
 fn do_enqueue(argv: &[String]) -> u8 {
     use std::io::Read;
     let [spool, peer, sender, rcpts @ ..] = argv else {
@@ -953,8 +1004,11 @@ impl Spool {
                     }
                     jlog(
                         &self.state().join("handed-to-postfix.jsonl"),
-                        serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
-                                           "evidence": "handed_to_postfix"}),
+                        with_message_id(
+                            serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
+                                               "evidence": "handed_to_postfix"}),
+                            message_id(msg),
+                        ),
                     );
                     log(
                         "deliver",
@@ -1185,10 +1239,16 @@ async fn call_peer(
     let clog = spool.state().join("custody-received.jsonl");
     for (i, st) in rep.custody.iter().enumerate() {
         if let Some(st) = st {
+            let id = parse_mail_item(&items[i].data)
+                .ok()
+                .and_then(|(_, _, msg)| message_id(msg));
             jlog(
                 &clog,
-                serde_json::json!({"peer": peer, "name": names[i],
-                    "fp": hex(&items[i].entry().fp), "status": *st as u8}),
+                with_message_id(
+                    serde_json::json!({"peer": peer, "name": names[i],
+                        "fp": hex(&items[i].entry().fp), "status": *st as u8}),
+                    id,
+                ),
             );
             if *st == session_stored() {
                 let sent = spool.sent(peer);
@@ -1252,6 +1312,84 @@ mod mail_item_tests {
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 2\nfrom a@x\nrcpt b@y\n\nx").is_err());
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx").is_err());
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom -f@x\nrcpt b@y\n\nx").is_err());
+    }
+
+    #[test]
+    fn message_id_present() {
+        let m = b"From: a@x.test\r\nMessage-ID: <1@x.test>\r\nSubject: s\r\n\r\nbody\r\n";
+        assert_eq!(message_id(m).as_deref(), Some("<1@x.test>"));
+        // First one wins; LF-only line ends work too.
+        let m = b"Message-ID: <a@x>\nMessage-ID: <b@x>\n\nbody\n";
+        assert_eq!(message_id(m).as_deref(), Some("<a@x>"));
+    }
+
+    #[test]
+    fn message_id_name_case_insensitive() {
+        let m = b"message-id:   <low@x.test>  \n\nbody\n";
+        assert_eq!(message_id(m).as_deref(), Some("<low@x.test>"));
+        let m = b"MESSAGE-ID: <up@x.test>\n\nbody\n";
+        assert_eq!(message_id(m).as_deref(), Some("<up@x.test>"));
+    }
+
+    #[test]
+    fn message_id_folded() {
+        let m = b"Subject: s\r\nMessage-ID:\r\n <fold@x.test>\r\nTo: b@y\r\n\r\nbody";
+        assert_eq!(message_id(m).as_deref(), Some("<fold@x.test>"));
+        // Unfolding keeps the whitespace that starts the continuation line.
+        let m = b"Message-ID: <a\n\tb@x>\n\nbody";
+        assert_eq!(message_id(m).as_deref(), Some("<a\tb@x>"));
+        // A folded line of another header does not extend Message-ID.
+        let m = b"Message-ID: <a@x>\nSubject: one\n two\n\nbody";
+        assert_eq!(message_id(m).as_deref(), Some("<a@x>"));
+    }
+
+    #[test]
+    fn message_id_only_in_body_is_not_recorded() {
+        let m = b"Subject: s\n\nMessage-ID: <body@x.test>\n";
+        assert_eq!(message_id(m), None);
+        let m = b"\r\nMessage-ID: <body@x.test>\r\n";
+        assert_eq!(message_id(m), None);
+    }
+
+    #[test]
+    fn message_id_absent_or_empty() {
+        assert_eq!(message_id(b"Subject: s\n\nbody\n"), None);
+        assert_eq!(message_id(b""), None);
+        assert_eq!(message_id(b"Message-ID:   \n\nbody"), None);
+        assert_eq!(message_id(b"X-Message-ID: <x@x>\n\nbody"), None);
+    }
+
+    #[test]
+    fn message_id_over_long_dropped() {
+        let ok = format!("<{}@x>", "a".repeat(MAX_MESSAGE_ID_BYTES - 4));
+        assert_eq!(ok.len(), MAX_MESSAGE_ID_BYTES);
+        let m = format!("Message-ID: {ok}\n\nbody");
+        assert_eq!(message_id(m.as_bytes()), Some(ok));
+        let long = format!("<{}@x>", "a".repeat(MAX_MESSAGE_ID_BYTES - 3));
+        let m = format!("Message-ID: {long}\n\nbody");
+        assert_eq!(message_id(m.as_bytes()), None);
+    }
+
+    #[test]
+    fn message_id_non_utf8_dropped() {
+        assert_eq!(message_id(b"Message-ID: <\xff@x>\n\nbody"), None);
+        // Non-UTF-8 elsewhere in the headers does not matter.
+        let m = b"Subject: \xff\nMessage-ID: <ok@x>\n\nbody";
+        assert_eq!(message_id(m).as_deref(), Some("<ok@x>"));
+    }
+
+    #[test]
+    fn evidence_record_field_omitted_when_unknown() {
+        let r = with_message_id(serde_json::json!({"fp": "00"}), None);
+        assert!(r.get("message_id").is_none());
+        let r = with_message_id(serde_json::json!({"fp": "00"}), Some("<a@x>".into()));
+        assert_eq!(r["message_id"], "<a@x>");
+        // From a mail item, as the caller path does.
+        let item = mail_item("a@x.test", &["b@y.test".into()], b"Message-ID: <i@x>\n\nb");
+        let id = parse_mail_item(&item)
+            .ok()
+            .and_then(|(_, _, m)| message_id(m));
+        assert_eq!(id.as_deref(), Some("<i@x>"));
     }
 
     #[test]
