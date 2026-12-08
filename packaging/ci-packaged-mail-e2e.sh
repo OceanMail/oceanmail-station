@@ -50,7 +50,7 @@ collect() {
         mkdir -p "$d"
         docker exec "$c" journalctl --no-pager -o short-precise >"$d/journal.txt" 2>&1
         docker exec "$c" journalctl -u oceanmail-ocp --no-pager -o short-precise >"$d/ocp-journal.txt" 2>&1
-        docker exec "$c" sh -c "find $SPOOL -type f | sort; cat $SPOOL/state/*.jsonl $SPOOL/in/custody-given.jsonl 2>/dev/null" >"$d/ocp-spool.txt" 2>&1
+        docker exec "$c" sh -c "find $SPOOL -type f | sort; cat $SPOOL/state/*.jsonl 2>/dev/null" >"$d/ocp-spool.txt" 2>&1
         docker exec "$c" sh -c 'cat /var/log/mail.log 2>/dev/null; journalctl -u postfix@- --no-pager 2>/dev/null' >"$d/postfix.txt" 2>&1
         docker exec "$c" postqueue -p >"$d/postqueue-final.txt" 2>&1
         docker exec "$c" systemctl --no-pager status 'oceanmail-*' postfix >"$d/systemctl-status.txt" 2>&1
