@@ -217,6 +217,7 @@ for unit in oceanmail-rigctld oceanmail-mercury oceanmail-uucpd; do
     install -D -m 0644 "$PKG_DIR/etc/$unit.default" "$R/etc/default/$unit"
 done
 install -D -m 0644 "$PKG_DIR/etc/mercury.ini" "$R/etc/oceanmail/mercury.ini"
+install -D -m 0755 "$PKG_DIR/radio/oceanmail-radio-setup" "$R/usr/sbin/oceanmail-radio-setup"
 install -D -m 0644 /dev/stdin "$R/usr/lib/sysusers.d/oceanmail-station-radio.conf" <<'SYSUSERS'
 u oceanmail-radio - "OceanMail radio (rigctld, Mercury)" /nonexistent
 m oceanmail-radio dialout

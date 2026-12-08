@@ -29,7 +29,24 @@ Postfix <- oceanmail-station (queue observer, loopback API)
 
 `oceanmail-station` is enabled on install. The radio units do nothing until
 the owner fills in `/etc/default/oceanmail-rigctld` (and audio devices in
-`/etc/default/oceanmail-mercury`) and creates `/etc/oceanmail/radio.configured`.
+`/etc/default/oceanmail-mercury`) and creates `/etc/oceanmail/radio.configured`,
+or lets `oceanmail-radio-setup` do it:
+
+```sh
+oceanmail-radio-setup --list-rigs icom            # Hamlib model numbers
+oceanmail-radio-setup --list-audio                # Mercury's sound devices
+oceanmail-radio-setup --rig-model 30002 --cat-device /dev/serial/by-id/... \
+    --cat-speed 4800 --audio-in plughw:1,0 --audio-out plughw:1,0 --profile r1
+oceanmail-radio-setup --test                      # reads frequency and mode only
+oceanmail-radio-setup --enable                    # radio services on (--disable: off)
+```
+
+It checks the model exists in Hamlib, refuses model 2 (NET rigctl, which is
+how Mercury reaches rigctld), and refuses a CAT device that is not a serial
+device. `--test` reads the rig's frequency and mode, through rigctld when it
+is running; nothing in the tool keys the transmitter, retunes, or powers the
+radio on or off. `--profile` records the ADR-012 radio profile in
+`/etc/oceanmail/radio.conf`; nothing reads it yet.
 Mercury listens on every interface upstream; its unit restricts it to
 localhost with `IPAddressAllow=localhost`, so devices on the boat Wi-Fi cannot
 reach the TNC.

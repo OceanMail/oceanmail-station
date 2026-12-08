@@ -71,6 +71,28 @@ curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/observer | tee "$EV/obser
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("last_success_at_unix"), d' "$EV/observer.json" \
     || fail "queue observer could not read postqueue as oceanmail with NoNewPrivileges"
 
+section "Radio setup tool (Hamlib dummy rig, read only)"
+oceanmail-radio-setup --list-rigs dummy | tee "$EV/radio-list.txt" | grep -q 'Dummy' || fail "--list-rigs found no dummy rig"
+if oceanmail-radio-setup --rig-model 999999 --cat-device /dev/null 2>"$EV/radio-bad-model.txt"; then
+    fail "radio setup accepted an unknown Hamlib model"
+fi
+if oceanmail-radio-setup --rig-model 2 --cat-device /dev/null 2>"$EV/radio-net-model.txt"; then
+    fail "radio setup accepted Hamlib NET rigctl as the radio"
+fi
+if oceanmail-radio-setup --rig-model 1 --cat-device /tmp 2>"$EV/radio-bad-device.txt"; then
+    fail "radio setup accepted a directory as the CAT device"
+fi
+oceanmail-radio-setup --rig-model 1 --cat-device /dev/null --cat-speed 4800 --profile R1 \
+    --sound-system alsa --audio-in plughw:1,0 --audio-out plughw:1,0
+oceanmail-radio-setup --show | tee "$EV/radio-show.txt"
+grep -qx 'RIGCTLD_MODEL=1' "$EV/radio-show.txt" || fail "model not saved"
+grep -qx 'radio_profile=r1' "$EV/radio-show.txt" || fail "profile not saved"
+grep -qx 'MERCURY_INPUT=plughw:1,0' "$EV/radio-show.txt" || fail "audio input not saved"
+grep -c '^RIGCTLD_MODEL=' /etc/default/oceanmail-rigctld | grep -qx 1 || fail "model written twice"
+oceanmail-radio-setup --test | tee "$EV/radio-test.txt"
+grep -q '^Radio answers: [0-9]* Hz' "$EV/radio-test.txt" || fail "--test did not read the dummy rig"
+printf 'PASS: radio setup saves and validates settings and reads the rig without changing it\n'
+
 section "Radio chain: rigctld (dummy) -> Mercury (null audio) -> uucpd"
 setpriv --reuid oceanmail-radio --regid oceanmail-radio --init-groups --no-new-privs \
     /usr/bin/rigctld -m 1 -T 127.0.0.1 -t 4532 >"$EV/rigctld.log" 2>&1 &
