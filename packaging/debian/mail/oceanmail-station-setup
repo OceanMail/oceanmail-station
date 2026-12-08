@@ -206,4 +206,4 @@ fi
 
 printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRID_NAME" | tr 'a-z' 'A-Z')"
 printf 'Local mail domain: %s\n' "$MAIL_DOMAIN"
-printf 'Next: oceanmail-peer add PEER --mail-domain DOMAIN, then configure the radio (see /etc/default/oceanmail-rigctld).\n'
+printf 'Next: oceanmail-peer add PEER --mail-domain DOMAIN, then set up the radio with oceanmail-radio-setup (man 8 oceanmail-radio-setup).\n'

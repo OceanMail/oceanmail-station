@@ -89,9 +89,16 @@ This is read-only.
 .B \-\-enable
 Mark the radio as configured and enable and start rigctld, Mercury and
 HERMES uucpd.
+It also lets the Station service read the radio's frequency, mode and
+transmit state from rigctld for its status page
+.RB ( OCEANMAIL_RIGCTLD_ADDR
+in
+.IR /etc/default/oceanmail-station ),
+using read commands only, and restarts the Station service.
 .TP
 .B \-\-disable
-Stop and disable those services.
+Stop and disable those services, and turn the Station's radio reading off
+again.
 .TP
 .B \-\-show
 Print the current radio settings.

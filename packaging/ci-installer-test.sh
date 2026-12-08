@@ -105,6 +105,30 @@ docker exec "$C1" oceanmail-peer list >"$EV/peers-rerun.txt"
 grep -q '^shore1' "$EV/peers-rerun.txt" || fail "re-run lost a peer"
 printf 'PASS: re-run keeps the Station as it was\n'
 
+section "Radio setup turns the Station's radio reading on and off"
+# Hamlib's dummy rig (model 1) stands in for a radio; /dev/null is a
+# character device. Mercury has no sound card here, which does not matter:
+# only the Station service's environment is checked.
+docker exec "$C1" oceanmail-radio-setup --rig-model 1 --cat-device /dev/null >"$EV/radio-set.txt" 2>&1 \
+    || { cat "$EV/radio-set.txt"; fail "radio setup refused the dummy rig"; }
+docker exec "$C1" oceanmail-radio-setup --enable >"$EV/radio-enable.txt" 2>&1 \
+    || { cat "$EV/radio-enable.txt"; fail "radio --enable failed"; }
+wait_for 30 "Station service back after --enable" docker exec "$C1" systemctl is-active --quiet oceanmail-station.service
+station_env() {
+    docker exec "$C1" sh -c 'tr "\0" "\n" </proc/$(systemctl show -P MainPID oceanmail-station.service)/environ'
+}
+station_env >"$EV/station-env-enabled.txt"
+grep -qx 'OCEANMAIL_RIGCTLD_ADDR=127.0.0.1:4532' "$EV/station-env-enabled.txt" \
+    || fail "Station service does not read the radio after --enable"
+wait_for 30 "rigctld running" docker exec "$C1" systemctl is-active --quiet oceanmail-rigctld.service
+docker exec "$C1" oceanmail-radio-setup --disable >"$EV/radio-disable.txt" 2>&1 || fail "radio --disable failed"
+wait_for 30 "Station service back after --disable" docker exec "$C1" systemctl is-active --quiet oceanmail-station.service
+station_env >"$EV/station-env-disabled.txt"
+if grep -q '^OCEANMAIL_RIGCTLD_ADDR=' "$EV/station-env-disabled.txt"; then
+    fail "Station service still reads the radio after --disable"
+fi
+printf 'PASS: radio --enable/--disable switch the Station radio observer\n'
+
 section "Damaged download is refused"
 docker exec "$C1" sh -c 'cp /opt/installer.run /tmp/bad.run && printf x >>/tmp/bad.run'
 if docker exec "$C1" sh /tmp/bad.run --yes >"$EV/damaged.txt" 2>&1; then
