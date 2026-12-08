@@ -522,6 +522,7 @@ fn plan_wants(
     store: &ItemStore,
     offer: &[OfferEntry],
     sealing: bool,
+    max_item_bytes: Option<u64>,
     select: Select<'_>,
 ) -> std::io::Result<Plan> {
     let mut p = Plan::default();
@@ -557,6 +558,9 @@ fn plan_wants(
         if store.is_complete(&e.fp) {
             let status = store.confirm_offered(e)?;
             p.initial.push((i, status, status == CustodyStatus::Stored));
+        } else if max_item_bytes.is_some_and(|max| e.size > max) {
+            // Over this side's store size limit: refused, never wanted.
+            p.initial.push((i, CustodyStatus::Refused, false));
         } else if !select(e) {
             p.declined += 1 + p.followers.get(&i).map_or(0, Vec::len);
         } else {
@@ -865,6 +869,11 @@ pub struct ResponderConfig {
     /// 0.2: send PROGRESS at most this often while receiving items.
     pub progress_every: Duration,
     pub versions: Vec<Version>,
+    /// Largest item this responder will take into its store. A larger item
+    /// it does not already hold gets CUSTODY 2 (refused) and is not wanted.
+    /// `None` = no limit (the prototype has none). The network-wide message
+    /// size limits of ADR-016 are separate and not set here.
+    pub max_item_bytes: Option<u64>,
 }
 
 impl ResponderConfig {
@@ -881,6 +890,7 @@ impl ResponderConfig {
             idle_guard: DEFAULT_GUARD,
             progress_every: DEFAULT_PROGRESS_EVERY,
             versions: wire::SUPPORTED_VERSIONS.to_vec(),
+            max_item_bytes: None,
         }
     }
 
@@ -1012,7 +1022,14 @@ where
         return Err(link.fail(wire::ERR_BAND_REFUSED, "band refused").await);
     }
     rep.offered = offer.len();
-    let mut plan = plan_wants(inbox.store, &offer, cfg.sealing, inbox.select).map_err(io_stop)?;
+    let mut plan = plan_wants(
+        inbox.store,
+        &offer,
+        cfg.sealing,
+        cfg.max_item_bytes,
+        inbox.select,
+    )
+    .map_err(io_stop)?;
     rep.wanted = plan.wants.len();
     rep.declined = plan.declined;
 
@@ -1369,7 +1386,9 @@ where
         }
         rep.peer_offered = offer.len();
         let plan = match inbox {
-            Some(ib) => plan_wants(ib.store, &offer, cfg.sealing, ib.select).map_err(io_stop)?,
+            Some(ib) => {
+                plan_wants(ib.store, &offer, cfg.sealing, None, ib.select).map_err(io_stop)?
+            }
             None => Plan {
                 declined: offer.len(),
                 ..Plan::default()
