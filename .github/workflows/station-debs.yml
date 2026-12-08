@@ -6,8 +6,26 @@ name: Station Debian packages (amd64 + native arm64)
 
 on:
   pull_request:
+    paths:
+      - ".github/workflows/station-debs.yml"
+      - "packaging/**"
+      - "src/**"
+      - "ocp/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - "lab/phase1/**"
   push:
     branches: [main]
+    paths:
+      - ".github/workflows/station-debs.yml"
+      - "packaging/**"
+      - "src/**"
+      - "ocp/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - "lab/phase1/**"
   workflow_dispatch:
 
 permissions:
