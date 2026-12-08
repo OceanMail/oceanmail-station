@@ -352,11 +352,11 @@ async fn wrong_ca_and_plain_http_are_refused() {
     let _ = tokio::time::timeout(Duration::from_secs(12), tcp.read_to_end(&mut raw)).await;
     assert!(!String::from_utf8_lossy(&raw).contains("HTTP/1.1 200"));
 
-    // Loopback plain-HTTP listener is unchanged.
+    // Loopback plain-HTTP listener is unchanged (health is its public route).
     let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.http_port))
         .await
         .unwrap();
-    tcp.write_all(b"GET /api/v1/station HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    tcp.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
     let mut raw = Vec::new();

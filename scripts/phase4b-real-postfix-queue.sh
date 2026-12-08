@@ -7,6 +7,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Loopback diagnostic routes need a station_status_read credential (#116).
+# shellcheck source=scripts/lab-auth.sh
+. "$REPO_ROOT/scripts/lab-auth.sh"
+lab_auth_setup
 LOG_BASE="${LOG_BASE:-$HOME/oceanmail-logs}"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_DIR="$LOG_BASE/phase4b-real-postfix-$RUN_ID"
@@ -155,8 +159,8 @@ start_service() {
 
 section "Start Station service against empty real Postfix queue"
 start_service
-curl -fsS "http://$BIND/api/v1/station" | tee "$RUN_DIR/station.json"
-curl -fsS "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-empty.json"
+lab_curl "http://$BIND/api/v1/station" | tee "$RUN_DIR/station.json"
+lab_curl "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-empty.json"
 python3 - "$RUN_DIR/queue-empty.json" <<'PY'
 import json, pathlib, sys
 queue = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -208,10 +212,10 @@ docker exec "$POSTFIX_NAME" /usr/sbin/postqueue -p | tee "$RUN_DIR/postqueue-rea
 printf 'PASS: real Postfix reports the message in its deferred queue\n'
 
 section "Compare Station API normalization with raw real Postfix JSON"
-curl -fsS "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-api-first.json"
+lab_curl "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-api-first.json"
 sleep 1
-curl -fsS "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-api-second.json"
-curl -fsS "http://$BIND/api/v1/security/storage" | tee "$RUN_DIR/storage-security.json"
+lab_curl "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-api-second.json"
+lab_curl "http://$BIND/api/v1/security/storage" | tee "$RUN_DIR/storage-security.json"
 
 python3 - \
     "$RUN_DIR/station.json" \

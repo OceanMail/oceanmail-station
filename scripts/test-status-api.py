@@ -198,7 +198,7 @@ class StatusApiAcceptance(unittest.TestCase):
             )
 
     def observation_id(self):
-        _, station, _ = self.request("/api/v1/station")
+        _, station, _ = self.request("/api/v1/station", "status")
         return f"{station['station_id']}:postfix:ABC123:1700000000"
 
     def trail(self, observation_id):
