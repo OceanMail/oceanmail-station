@@ -256,6 +256,11 @@ set -e
 if [ "$1" = configure ]; then
     systemd-sysusers oceanmail-station-radio.conf || true
     systemctl daemon-reload >/dev/null 2>&1 || true
+    # On upgrade, restart uucpd only if it is already running, so it picks up
+    # the new unit's user and sandbox. Stopped units stay stopped.
+    if [ -n "$2" ]; then
+        systemctl try-restart oceanmail-uucpd.service >/dev/null 2>&1 || true
+    fi
 fi
 POSTINST
 cat > "$R/DEBIAN/prerm" <<'PRERM'
