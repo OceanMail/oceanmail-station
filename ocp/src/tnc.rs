@@ -216,6 +216,20 @@ async fn open_data(port: u16) -> io::Result<TcpStream> {
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TNC data connect"))?
 }
 
+/// Mercury accepts and at once closes a data connection it refuses (another
+/// client still holds the port), so a connect that succeeds is checked for
+/// that before it is used (same check as `mercury_tnc.py::open_data`).
+async fn refused_by_peer(d: &TcpStream) -> bool {
+    sleep(Duration::from_millis(500)).await;
+    let mut b = [0u8; 1];
+    match timeout(Duration::from_millis(50), d.peek(&mut b)).await {
+        Err(_) => false,    // open, nothing to read yet
+        Ok(Ok(0)) => true,  // closed by Mercury
+        Ok(Ok(_)) => false, // data waiting
+        Ok(Err(_)) => true, // reset
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CallOptions {
     pub port: u16,
@@ -321,9 +335,16 @@ where
                 let mut reopened = None;
                 for _ in 0..60 {
                     match open_data(port).await {
-                        Ok(d) => {
+                        Ok(d) if !refused_by_peer(&d).await => {
                             reopened = Some(d);
                             break;
+                        }
+                        Ok(_) => {
+                            eprintln!(
+                                "[ocp tnc {}] data port refused the connection; retrying",
+                                ts()
+                            );
+                            sleep(Duration::from_secs(1)).await
                         }
                         Err(_) => sleep(Duration::from_secs(1)).await,
                     }

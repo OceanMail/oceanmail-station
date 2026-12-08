@@ -131,7 +131,8 @@ def main():
                 # relay forwards what it holds custody of
                 st = os.path.join(dirs[src], "store")
                 for f in sorted(os.listdir(st)):
-                    if not f.endswith(".part"):
+                    # .meta sidecars (Rust store) describe an item; they are not items
+                    if not f.endswith((".part", ".meta")):
                         shutil.copy(os.path.join(st, f), os.path.join(dirs[src], "queue", f))
             hs = lab.snapshot()
             if a.drop_at is not None and h == 0:
