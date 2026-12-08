@@ -16,6 +16,31 @@ Build on Debian 13 with Rust 1.98.1: `BUILD_UUCP=1 BUILD_MERCURY=1 packaging/bui
 CI (`station-debs.yml`) builds on native amd64 and arm64 runners and runs
 `packaging/ci-install-smoke.sh` in a fresh Debian 13 container.
 
+## Installing a Station: the offline installer
+
+CI builds one self-extracting installer per architecture,
+`oceanmail-station-installer-VERSION-ARCH.run` (artifact
+`oceanmail-station-installer-amd64` / `-arm64` of the Station packages
+workflow). It carries the Station packages and every package they need that
+a standard Debian 13 install lacks, as a local apt repository, so it installs
+with no network:
+
+```sh
+sudo sh oceanmail-station-installer-VERSION-ARCH.run          # asks the questions
+sudo sh oceanmail-station-installer-VERSION-ARCH.run --yes \
+    --grid-name CALLSIGN --mail-domain DOMAIN --peer NAME=DOMAIN --gateway NAME=DOMAIN
+```
+
+It checks it is on Debian 13 of the right architecture with systemd, verifies
+its own checksum, installs from the bundle only (never from other sources),
+holds `uucp` at the Rhizomatica fork, runs `oceanmail-station-setup` and
+`oceanmail-peer`, and finishes with `oceanmail-station-doctor`. Running it
+again upgrades the packages and keeps the setup. The radio is set up after
+with `oceanmail-radio-setup`. Build it with
+`packaging/build-installer.sh DEBS_DIR OUT_DIR` in a Debian 13 container of
+the target architecture; `packaging/ci-installer-test.sh` installs it in a
+minimal Debian 13 under systemd with `--network none`.
+
 ## Service layout
 
 ```text
@@ -29,12 +54,32 @@ Postfix <- oceanmail-station (queue observer, loopback API)
 
 `oceanmail-station` is enabled on install. The radio units do nothing until
 the owner fills in `/etc/default/oceanmail-rigctld` (and audio devices in
-`/etc/default/oceanmail-mercury`) and creates `/etc/oceanmail/radio.configured`.
+`/etc/default/oceanmail-mercury`) and creates `/etc/oceanmail/radio.configured`,
+or lets `oceanmail-radio-setup` do it:
+
+```sh
+oceanmail-radio-setup --list-rigs icom            # Hamlib model numbers
+oceanmail-radio-setup --list-audio                # Mercury's sound devices
+oceanmail-radio-setup --rig-model 30002 --cat-device /dev/serial/by-id/... \
+    --cat-speed 4800 --audio-in plughw:1,0 --audio-out plughw:1,0 --profile r1
+oceanmail-radio-setup --test                      # reads frequency and mode only
+oceanmail-radio-setup --enable                    # radio services on (--disable: off)
+```
+
+It checks the model exists in Hamlib, refuses model 2 (NET rigctl, which is
+how Mercury reaches rigctld), and refuses a CAT device that is not a serial
+device. `--test` reads the rig's frequency and mode, through rigctld when it
+is running; nothing in the tool keys the transmitter, retunes, or powers the
+radio on or off. `--profile` records the ADR-012 radio profile in
+`/etc/oceanmail/radio.conf`; nothing reads it yet.
 Mercury listens on every interface upstream; its unit restricts it to
 localhost with `IPAddressAllow=localhost`, so devices on the boat Wi-Fi cannot
 reach the TNC.
 
 ## Setting up the mail path
+
+Each administrator tool has a manual page: `man 8 oceanmail-station-setup`,
+`oceanmail-peer`, `oceanmail-station-doctor` and `oceanmail-radio-setup`.
 
 ```sh
 oceanmail-station-setup --grid-name WKRP --mail-domain <this Station's mail domain>
@@ -57,8 +102,22 @@ leaves the internal form of Grid addresses open, so neither tool invents a
 domain: the operator gives it.
 
 `oceanmail-uucp-poll.timer` runs one `uucico -r1` pass every 3 minutes, which
-calls each peer with queued work. Taylor UUCP's own retry wait still applies.
-Nothing is called before `/etc/oceanmail/radio.configured` exists.
+calls each peer with queued work. Taylor UUCP's own retry wait still applies:
+after a failed call to a peer it waits 10 minutes times the number of failures
+in a row before calling that peer again (`uucico -f -s PEER` calls now), and
+after 26 failures in a row it stops calling for a day. A successful call
+resets both. Nothing is called before `/etc/oceanmail/radio.configured` exists.
+
+`oceanmail-station-doctor` (run as root) checks the whole mail path in one
+screen: setup, peers, services, the call timer, Postfix routing and queue,
+mail waiting in UUCP, the last call to each peer, failed incoming requests
+and the Station API. Each line is OK, WARN or FAIL; it exits 1 on any FAIL.
+It only reads.
+
+`oceanmail-uucpd` runs as the `uucp` user (so do the `uucico`, `uuxqt` and
+`rmail` it starts for incoming calls) with the usual systemd sandboxing.
+Removing a package keeps its configuration and the administrator's choice of
+enabled services; reinstalling restores both.
 
 CI (`station-debs.yml`, job `packaged-mail`) boots two Debian 13 containers
 with systemd, installs these packages with apt, sets them up with only these
