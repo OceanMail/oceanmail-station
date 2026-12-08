@@ -159,6 +159,9 @@ cat <<'POSTINST'
     # stopped it); restart picks up a new binary on upgrade.
     if [ "$(systemctl is-enabled oceanmail-station.service 2>/dev/null || true)" = enabled ]; then
         systemctl restart oceanmail-station.service >/dev/null 2>&1 || true
+    else
+        # Boot startup disabled but running: still apply the new binary.
+        systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
     fi
 fi
 POSTINST
@@ -239,7 +242,7 @@ Architecture: all
 Maintainer: $MAINTAINER
 Section: hamradio
 Priority: optional
-Depends: oceanmail-hermes-uucpd, mercury (>= ${MERCURY_MIN_VERSION}~), libhamlib-utils, uucp (>= 1.07-39), systemd
+Depends: oceanmail-hermes-uucpd, mercury (>= ${MERCURY_MIN_VERSION}~), libhamlib-utils, uucp (>= 1.07-39), postfix, systemd
 Description: OceanMail Station radio services (rigctld, Mercury, uucpd)
  systemd units and configuration for the onboard Station radio path:
  rigctld is the sole owner of the radio's CAT serial port, Mercury keys PTT

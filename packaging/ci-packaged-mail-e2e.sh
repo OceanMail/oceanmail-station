@@ -303,6 +303,9 @@ PC_ID="<packaged-e2e-powercut-$RUN_ID@stationa.test>"
 # mid-transfer (counts per boot, so a cut link would also never balance).
 link_idle
 ina systemctl stop oceanmail-uucp-poll.timer
+# Hold the uucp transport until the observer has recorded this queue ID
+# (it polls once a second), as send_and_deliver does.
+ina sh -ec 'postconf -e "defer_transports = uucp"; postfix reload' >/dev/null
 docker exec -i "$A" /usr/sbin/sendmail -i -f alice@stationa.test bob@stationb.test <<EOF
 From: <alice@stationa.test>
 To: <bob@stationb.test>
@@ -312,25 +315,31 @@ Subject: Power cut
 
 Queued in UUCP when the Station lost power. Lab channel only.
 EOF
-wait_for 60 "power-cut mail handed to UUCP" ina sh -c 'find /var/spool/uucp -type f -name "C.*" | grep -q .'
 # Bind the evidence to this message: its own Postfix queue ID, not any
-# older record for the same recipient.
+# older record for the same recipient. journalctl -o cat prints only the
+# message ("QUEUEID: message-id=..."); mail.log lines carry a prefix.
 pc_qid() {
-    ina sh -c 'journalctl --no-pager -o cat 2>/dev/null; cat /var/log/mail.log 2>/dev/null' \
+    { ina sh -c 'journalctl --no-pager -o cat 2>/dev/null; cat /var/log/mail.log 2>/dev/null; true' \
         | grep -F "message-id=$PC_ID" \
-        | sed -n 's/.*: \([0-9A-Za-z]\{5,\}\): message-id=.*/\1/p' | head -n 1
+        | sed -n 's/^\(.*[: ]\)\{0,1\}\([0-9A-Za-z]\{5,\}\): message-id=.*/\2/p' | head -n 1; } || true
 }
 pc_qid_known() { [ -n "$(pc_qid)" ]; }
 wait_for 30 "Postfix logged the power-cut mail's queue ID" pc_qid_known
 PC_QID="$(pc_qid)"
 [ -n "$PC_QID" ] || fail "no Postfix queue ID for the power-cut mail"
 printf '%s\n' "$PC_QID" >"$EV/powercut-queue-id.txt"
-pc_job_left() { # the power-cut job, by queue ID, has left_postfix_queue evidence
+pc_job_state() { # evidence state of the power-cut job, by queue ID (exit 1 if absent)
     ina curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | python3 -c '
 import json, sys
 jobs = [j for j in json.load(sys.stdin)["jobs"] if j["queue_id"] == sys.argv[1]]
-sys.exit(0 if jobs and jobs[0]["evidence_state"] == "left_postfix_queue" else 1)' "$PC_QID"
+print(jobs[0]["evidence_state"] if jobs else "")
+sys.exit(0 if jobs else 1)' "$PC_QID"
 }
+pc_job_seen() { pc_job_state >/dev/null; }
+pc_job_left() { [ "$(pc_job_state || true)" = left_postfix_queue ]; }
+wait_for 30 "Station observer saw the power-cut mail ($PC_QID) in Postfix" pc_job_seen
+ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
+wait_for 60 "power-cut mail handed to UUCP" ina sh -c 'find /var/spool/uucp -type f -name "C.*" | grep -q .'
 wait_for 30 "Station observer saw the power-cut mail ($PC_QID) leave Postfix" pc_job_left
 ina sh -c 'find /var/spool/uucp -type f -name "C.*"' >"$EV/powercut-before.txt"
 docker kill "$A" >/dev/null
