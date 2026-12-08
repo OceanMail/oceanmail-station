@@ -21,6 +21,20 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# Sandboxing that leaves the serial port and sound card reachable. Not
+# PrivateDevices, ProtectClock or ProtectKernelLogs: each turns on a device
+# allow-list that would hide the CAT port and the sound card.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# No RestrictRealtime: the modem may ask for real-time audio scheduling.
 # Mercury listens on every interface. On a boat whose Station runs a Wi-Fi AP
 # that would let any LAN device drive the transmitter, so the TNC, broadcast
 # and UI ports are reachable from this host only.
