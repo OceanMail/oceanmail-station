@@ -155,6 +155,14 @@ def run_call_cost(a):
 
 # ------------------------------------------------------------------ contention
 
+def boat_worker(a, lab, boat, dirs, t_start, t_end, rng, out, errors):
+    """Thread body: a boat that fails must fail the run, not look idle."""
+    try:
+        boat_loop(a, lab, boat, dirs, t_start, t_end, rng, out)
+    except BaseException as e:  # noqa: BLE001 - reported and re-raised by the caller
+        errors[boat] = repr(e)
+
+
 def boat_loop(a, lab, boat, dirs, t_start, t_end, rng, out):
     """One boat: dial until its mail has custody or the window closes."""
     attempts = []
@@ -247,14 +255,24 @@ def run_contention(a):
         snap0 = lab.snapshot()
         t_start = time.time()
         t_end = t_start + a.window_s
-        out, threads = {}, []
+        out, errors, threads = {}, {}, {}
         for i, b in enumerate(boats):
-            th = threading.Thread(target=boat_loop, args=(a, lab, b, dirs, t_start, t_end,
-                                                          random.Random("%d-%s" % (a.seed, b)), out), daemon=True)
+            th = threading.Thread(target=boat_worker, args=(a, lab, b, dirs, t_start, t_end,
+                                                            random.Random("%d-%s" % (a.seed, b)), out, errors),
+                                  daemon=True)
             th.start()
-            threads.append(th)
-        for th in threads:
-            th.join(a.window_s + a.overrun_s + 60)
+            threads[b] = th
+        t_join = time.time() + a.window_s + a.overrun_s + 60
+        for th in threads.values():
+            th.join(max(0.0, t_join - time.time()))
+        # A boat that crashed, hung or returned nothing is a harness failure,
+        # not a boat that made no calls: stop here (no result file).
+        bad = ["%s: %s" % (b, errors[b]) for b in boats if b in errors]
+        bad += ["%s: worker still running" % b for b in boats if threads[b].is_alive()]
+        bad += ["%s: no result" % b for b in boats if b not in out and b not in errors
+                and not threads[b].is_alive()]
+        if bad:
+            raise RuntimeError("boat worker failed (logs in %s): %s" % (run_dir, "; ".join(bad)))
         lab.wait_quiet(4, 120)
         snap1 = lab.snapshot()
         total = s0lib.delta(snap0, snap1, run_dir)
@@ -267,7 +285,7 @@ def run_contention(a):
         keyed = s0lib.keyed_intervals(run_dir, snap1["sim"]["block"])
         useful_blocks = 0
         for b in boats:
-            att = out.get(b, [])
+            att = out[b]
             won = [x for x in att if x["custody"]]
             # The window is a wall-clock deadline (boat_loop closes it on wall
             # time). The sim is paced to wall clock; if it fell behind, wall
@@ -282,8 +300,13 @@ def run_contention(a):
                 span = (won[0]["b0"], won[0]["b1"])
                 useful_spans.append(span)
                 useful_blocks += s0lib.keyed_blocks_within(keyed.get(b, []), [span])
+            # Late = the sender itself saw custody, after the deadline. A copy
+            # the shore holds with no sender-side completion is a different
+            # state (custody not confirmed to the boat) and is counted apart.
+            late = bool(won) and won[0]["end_s"] > a.window_s and expected[b] in held
             per_boat[b] = {"attempts": att, "attempts_made": len(att), "custody_at_shore": expected[b] in held,
-                           "completed_in_window": in_window,
+                           "completed_in_window": in_window, "completed_after_window": late,
+                           "shore_held_without_sender_custody": expected[b] in held and not won,
                            "first_connected_s": round(conn[0], 2) if conn else None,
                            "completed_at_s": won[0]["end_s"] if won else None,
                            "airtime_s": total["airtime_s"].get(b)}
@@ -295,8 +318,9 @@ def run_contention(a):
             "per_boat": per_boat, "total": total,
             "completed_sessions_in_window": completed,
             "completion": round(completed / a.boats, 4),
-            "sessions_completed_after_window": sum(1 for v in per_boat.values()
-                                                   if v["custody_at_shore"] and not v["completed_in_window"]),
+            "sessions_completed_after_window": sum(1 for v in per_boat.values() if v["completed_after_window"]),
+            "shore_held_without_sender_custody": sum(1 for v in per_boat.values()
+                                                     if v["shore_held_without_sender_custody"]),
             "time_to_first_connect_s": min(first_connect) if first_connect else None,
             "time_to_first_completed_session_s": min(done_at) if done_at else None,
             "time_to_all_completed_s": max(done_at) if completed == a.boats else None,
@@ -307,6 +331,10 @@ def run_contention(a):
             "wasted_airtime_fraction": round(max(0.0, total["airtime_total_s"] - useful_s)
                                              / total["airtime_total_s"], 4) if total["airtime_total_s"] else None,
             "definitions": {
+                "session_completed_after_window": "the sender saw custody (its queue emptied) at a time past "
+                                                  "the window and the shore holds the mail",
+                "shore_held_without_sender_custody": "the shore holds the mail but no send of that boat ended "
+                                                     "with custody (killed or failed after the shore stored it)",
                 "completed_session": "the boat's mail has OCP custody at the shore (fingerprint-verified in "
                                      "the shore store) and its send ended inside the window",
                 "useful_airtime": "keyed time of a boat inside its own completing send, plus keyed time of "
