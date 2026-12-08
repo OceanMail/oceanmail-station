@@ -39,7 +39,7 @@ Validate as much of OceanMail as possible before purchasing radios.
 - Use independently isolated virtual hosts when independent hosts, services, or failure domains are useful.
 - Emulate links with controlled bandwidth, latency, packet loss, outages, asymmetric paths, and reconnection.
 - Represent stations, gateways, and any later relay behavior virtually before RF implementation.
-- Use HERMES/UUCP-compatible workflows wherever practical so the virtual harness resembles the physical station architecture.
+- Use the Station's OCP-over-Mercury workflows wherever practical so the virtual harness resembles the physical station architecture.
 
 ### Required tests
 
@@ -111,7 +111,7 @@ Candidate radios should have:
 - reliable USB CAT/control support on Linux; Windows support desirable;
 - USB audio input/output strongly preferred;
 - software-controllable PTT and frequency/mode selection;
-- compatibility with the HERMES/Mercury path selected for OceanMail 0.2;
+- compatibility with the OCP-over-Mercury path selected for OceanMail 0.2 (project ADR-014; HERMES/UUCP was removed in [#94](https://github.com/OceanMail/oceanmail-station/pull/94));
 - stable operation for sustained digital-mode duty cycles;
 - adjustable transmit power, including low-power operation;
 - documented control protocol and/or mature Hamlib support;
@@ -121,7 +121,7 @@ Candidate radios should have:
 ### Required tests
 
 - Automated frequency, mode, and PTT control from the Station software stack.
-- Real Mercury/HERMES modem transmit/receive interoperability.
+- Real Mercury modem transmit/receive interoperability, carrying OCP.
 - Clean-link throughput baseline.
 - Progressive degradation using controlled attenuation.
 - Abrupt carrier loss during message transfer.
@@ -284,7 +284,7 @@ Evidence strength must continue to use the project's STATIC / UNIT, INTEGRATION,
 | First physical-radio purchase | Coax/adapters/cables | Buy to match selected radios and bench topology. |
 | Later | HF antennas/tuners | Test Stage 2 only; choose separately for fixed-site and marine tests. |
 | Later | Marine-data interface hardware | Test Stage 3 only after onboard interface inventory. |
-| Much later | PACTOR hardware | Not required for initial HERMES/Mercury development; acquire only for explicit PACTOR interoperability work. |
+| Much later | PACTOR hardware | Not required for initial OCP/Mercury development; acquire only for explicit PACTOR interoperability work. |
 | Much later | Participant station kits | Only after a supported hardware configuration emerges from local testing. |
 
 ## Immediate hardware decision
