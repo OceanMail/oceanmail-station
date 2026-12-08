@@ -72,9 +72,11 @@ Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a
 | File | Written by | Fields |
 |---|---|---|
 | `state/custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, optional `message_id` |
-| `state/custody-given.jsonl` | caller path, per item pulled from the peer | `peer`, `fp`, `status`, `repeat`, `direction` (`pulled`) |
-| `custody-given.jsonl` (spool root, not `state/`) | responder path (`record_given`, via `ocp::append_custody_given`), per item a calling peer handed over | `peer`, `fp`, `status`, `repeat`, `impl` |
+| `state/custody-given.jsonl` | caller path (`record_call`), per item pulled from the peer | `peer`, `fp`, `status`, `repeat`, `direction` (`pulled`) |
+| `state/custody-given.jsonl` (same file) | responder path (`record_answer`, via `ocp::append_custody_given`), per item a calling peer handed over | `peer`, `fp`, `status`, `repeat`, `impl`; no `direction` |
 | `state/handed-to-postfix.jsonl` | `deliver_pending`, per item handed to Postfix | `fp`, `sender`, `rcpts`, `evidence` (`handed_to_postfix`), optional `message_id` |
+
+Since station #100 every Station-mode custody-given record is in `state/custody-given.jsonl`. Before that, the responder path wrote `custody-given.jsonl` at the spool root. Old root files are not migrated or read, because no Station is installed on a boat yet. The two record shapes share the file: a record with `direction` came from the caller path, one with `impl` from the responder path. The lab `recv` and `listen` subcommands are unchanged and still write `--store DIR/../custody-given.jsonl`.
 
 `message_id` (station #95) is the RFC 5322 Message-ID of the mail item's message. It comes from the header block only, up to the first empty line. The first `Message-ID` header is used, with the name matched case-insensitively and folded lines unfolded. Surrounding whitespace is trimmed, and the value is otherwise kept verbatim. The field is **omitted** (never null or empty) when the header is absent or empty, longer than 998 bytes, not valid UTF-8, or the item is not an `OCEANMAIL-MAIL 1` item. Readers must tolerate its absence, which includes records written before this field existed.
 
