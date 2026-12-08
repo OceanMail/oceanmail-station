@@ -31,7 +31,11 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# AF_NETLINK: postqueue (Postfix's own tool, run by the queue observer)
+# enumerates local interfaces with getifaddrs(), which uses netlink; without
+# it every poll fails under systemd ("getifaddrs: Address family not
+# supported by protocol").
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # OCEANMAIL_BIND is loopback-only by code (parse_loopback_bind). The optional
 # ADR-013 TLS listener (OCEANMAIL_LAN_TLS_BIND) serves crew devices on the
 # vessel network, so private (RFC 1918 / RFC 4193) and link-local peers are
