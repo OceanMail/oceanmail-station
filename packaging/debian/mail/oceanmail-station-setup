@@ -203,7 +203,12 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     # inet_interfaces only takes effect on stop/start, not reload (Postfix
     # BASIC_CONFIGURATION_README), so restart to close non-loopback listeners.
     systemctl restart postfix.service >/dev/null 2>&1 || true
-    systemctl try-restart oceanmail-station.service oceanmail-ocp.service >/dev/null 2>&1 || true
+    systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
+    # OCP's unit needs station.conf, which may only exist now: start it if
+    # the admin enabled it (radio-setup --enable), restart it if running.
+    if systemctl is-enabled --quiet oceanmail-ocp.service 2>/dev/null; then
+        systemctl restart oceanmail-ocp.service >/dev/null 2>&1 || true
+    fi
 elif postfix status >/dev/null 2>&1; then
     postfix stop >/dev/null 2>&1 || true
     postfix start >/dev/null 2>&1 || true

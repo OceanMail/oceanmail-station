@@ -464,6 +464,9 @@ async fn do_send(a: &Args) -> Result<u8, String> {
 /// prototype's queue carries no per-item band or sealed flag, as ocp.py.
 /// Items offered per session (about 35 bytes of OFFER each).
 const MAX_BATCH: usize = 1000;
+/// Payload bytes held in memory per session; the first item always goes,
+/// so one oversized message still moves (alone) instead of blocking.
+const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 
 fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), String> {
     let mut names: Vec<String> = fs::read_dir(dir)
@@ -477,6 +480,17 @@ fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), Strin
     // One session offers at most MAX_BATCH items (oldest first), so the
     // OFFER stays far below the 1 MiB frame limit; the rest go next call.
     names.truncate(MAX_BATCH);
+    let mut total: u64 = 0;
+    let mut keep = 0;
+    for n in &names {
+        let len = fs::metadata(dir.join(n)).map_err(|e| e.to_string())?.len();
+        if keep > 0 && total.saturating_add(len) > MAX_BATCH_BYTES {
+            break;
+        }
+        total = total.saturating_add(len);
+        keep += 1;
+    }
+    names.truncate(keep);
     let mut items = Vec::with_capacity(names.len());
     for n in &names {
         let data = fs::read(dir.join(n)).map_err(|e| e.to_string())?;
