@@ -212,6 +212,23 @@ impl ItemStore {
         fs::read(self.complete_path(fp))
     }
 
+    /// Fingerprints of the complete items, sorted, without reading them
+    /// (callers that track their own progress read only what they need).
+    pub fn complete_fingerprints(&self) -> io::Result<Vec<Fingerprint>> {
+        let mut v = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let Some(fp) = entry.file_name().to_str().and_then(parse_hex_fp) else {
+                continue;
+            };
+            if entry.file_type()?.is_file() {
+                v.push(fp);
+            }
+        }
+        v.sort();
+        Ok(v)
+    }
+
     /// Every complete item this store holds custody of, sorted by
     /// fingerprint, each re-verified against its name. A relay offers these
     /// to its next hop (spec §5: the item and its fingerprint are unchanged
@@ -260,7 +277,7 @@ impl ItemStore {
     }
 }
 
-fn parse_hex_fp(name: &str) -> Option<Fingerprint> {
+pub(crate) fn parse_hex_fp(name: &str) -> Option<Fingerprint> {
     if name.len() != 32 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }

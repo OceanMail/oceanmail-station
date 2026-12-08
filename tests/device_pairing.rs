@@ -487,6 +487,48 @@ fn account_grant_needs_the_account_holders_own_mail_credential() {
 }
 
 #[test]
+fn revoking_a_device_deletes_its_account_grants() {
+    let imap = fake_imap("alice", "pw");
+    let s = start_env(&[("OCEANMAIL_IMAP_VERIFY_ADDR", format!("127.0.0.1:{imap}"))]);
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let code = console(&s, &["start"]);
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Alice tablet");
+    assert_eq!(status, 201);
+    let device_id = dev["device_id"].as_str().unwrap().to_string();
+    let token = login(&s, &device_id, &key, &station_id).unwrap();
+    let (status, _) = request(
+        &s,
+        "POST",
+        "/api/v1/devices/self/accounts",
+        Some(&token),
+        Some(json!({"account": "alice", "password": "pw"})),
+    )
+    .unwrap();
+    assert_eq!(status, 201);
+    let grants = |root: &Path| {
+        rusqlite::Connection::open(db(root))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM device_account_grants WHERE device_id = ?1",
+                [&device_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(grants(&s.root), 1);
+    console(&s, &["revoke", "--device-id", &device_id]);
+    assert_eq!(
+        grants(&s.root),
+        0,
+        "revocation must drop the device's grants"
+    );
+}
+
+#[test]
 fn account_grants_are_unavailable_without_a_mail_store() {
     let s = start();
     let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
@@ -508,4 +550,107 @@ fn account_grants_are_unavailable_without_a_mail_store() {
     .unwrap();
     assert_eq!(status, 503);
     assert_eq!(body["error"], "account_verification_not_configured");
+}
+
+#[test]
+fn account_holder_lists_and_removes_any_device_granted_to_their_account() {
+    let imap = fake_imap("alice", "pw");
+    let s = start_env(&[("OCEANMAIL_IMAP_VERIFY_ADDR", format!("127.0.0.1:{imap}"))]);
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut devices = Vec::new();
+    for (seed, label) in [(5u8, "Alice phone"), (6u8, "Alice tablet")] {
+        let code = console(&s, &["start"]);
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, label);
+        assert_eq!(status, 201);
+        let id = dev["device_id"].as_str().unwrap().to_string();
+        let token = login(&s, &id, &key, &station_id).unwrap();
+        let (status, _) = request(
+            &s,
+            "POST",
+            "/api/v1/devices/self/accounts",
+            Some(&token),
+            Some(json!({"account": "alice", "password": "pw"})),
+        )
+        .unwrap();
+        assert_eq!(status, 201);
+        devices.push((id, token));
+    }
+    let (phone, phone_token) = &devices[0];
+    let (tablet, tablet_token) = &devices[1];
+    let ctx = |token: &str| {
+        request(
+            &s,
+            "GET",
+            "/api/v1/accounts/alice/auth/context",
+            Some(token),
+            None,
+        )
+        .unwrap()
+        .0
+    };
+    assert_eq!(ctx(tablet_token), 200);
+
+    let list = |password: &str| {
+        request(
+            &s,
+            "POST",
+            "/api/v1/devices/self/accounts/alice/grants",
+            Some(phone_token),
+            Some(json!({"password": password})),
+        )
+        .unwrap()
+    };
+    assert_eq!(list("wrong").0, 403, "needs the holder's own credential");
+    let (status, body) = list("pw");
+    assert_eq!(status, 200, "{body}");
+    let listed: Vec<(&str, &str)> = body["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["device_id"].as_str().unwrap(),
+                d["label"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.contains(&(phone.as_str(), "Alice phone")));
+    assert!(listed.contains(&(tablet.as_str(), "Alice tablet")));
+
+    // From the phone, the holder removes the (lost) tablet's grant.
+    let remove = |password: &str| {
+        request(
+            &s,
+            "POST",
+            &format!("/api/v1/devices/self/accounts/alice/grants/{tablet}/remove"),
+            Some(phone_token),
+            Some(json!({"password": password})),
+        )
+        .unwrap()
+    };
+    assert_eq!(remove("wrong").0, 403);
+    assert_eq!(ctx(tablet_token), 200, "a refused removal changes nothing");
+    let (status, body) = remove("pw");
+    assert_eq!((status, body["removed"].as_bool()), (200, Some(true)));
+    assert_eq!(
+        ctx(tablet_token),
+        403,
+        "effective on the tablet's next request"
+    );
+    assert_eq!(ctx(phone_token), 200);
+    // Without a token the routes are closed.
+    let (status, _) = request(
+        &s,
+        "POST",
+        "/api/v1/devices/self/accounts/alice/grants",
+        None,
+        Some(json!({"password": "pw"})),
+    )
+    .unwrap();
+    assert_eq!(status, 401);
 }

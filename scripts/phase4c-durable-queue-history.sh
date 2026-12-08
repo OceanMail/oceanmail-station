@@ -185,9 +185,27 @@ done
     exit 1
 }
 
+# Poll queue history until the Python condition on `h` holds (60 s).
+wait_history() {
+    local out="$1" cond="$2"
+    for _ in $(seq 1 120); do
+        curl -fsS "http://$BIND/api/v1/queues/outbound/history" >"$out"
+        if python3 -c "import json,sys; h=json.load(open(sys.argv[1])); sys.exit(0 if ($cond) else 1)" "$out"; then
+            cat "$out"
+            return 0
+        fi
+        sleep 0.5
+    done
+    cat "$out"
+    echo "FAIL: queue history never reached: $cond" >&2
+    return 1
+}
+
 section "Observe real Postfix job and persist first_seen evidence"
 curl -fsS "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-present.json"
-curl -fsS "http://$BIND/api/v1/queues/outbound/history" | tee "$RUN_DIR/history-present.json"
+# The live GET is read-only (station #11): wait for the background observer
+# to persist the evidence before asserting it.
+wait_history "$RUN_DIR/history-present.json" 'len(h["jobs"]) == 1 and [e["event_type"] for e in h["events"]] == ["first_seen"]'
 python3 - "$RUN_DIR/station-first.json" "$RAW_QUEUE" "$RUN_DIR/history-present.json" <<'PY'
 import json, pathlib, sys
 station = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -214,7 +232,7 @@ if [[ -s "$RUN_DIR/postqueue-after-delete.jsonl" ]]; then
 fi
 
 curl -fsS "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-after-delete.json"
-curl -fsS "http://$BIND/api/v1/queues/outbound/history" | tee "$RUN_DIR/history-left.json"
+wait_history "$RUN_DIR/history-left.json" 'h["jobs"] and h["jobs"][0]["present_in_postfix"] is False'
 python3 - "$RUN_DIR/history-left.json" <<'PY'
 import json, pathlib, sys
 h = json.loads(pathlib.Path(sys.argv[1]).read_text())

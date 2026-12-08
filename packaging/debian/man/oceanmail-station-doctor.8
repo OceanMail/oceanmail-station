@@ -1,0 +1,64 @@
+.TH OCEANMAIL-STATION-DOCTOR 8 "December 2026" "OceanMail Station" "System Administration"
+.SH NAME
+oceanmail-station-doctor \- one-screen health check of a Station's mail path
+.SH SYNOPSIS
+.B oceanmail-station-doctor
+.RB [ \-\-quiet ]
+.SH DESCRIPTION
+.B oceanmail-station-doctor
+checks an installed Station and prints one line per check.
+It is read-only and changes nothing.
+Run it as root, because it reads the UUCP spool.
+.PP
+Each line starts with
+.BR OK ,
+.B WARN
+or
+.BR FAIL .
+WARN means mail may wait but nothing is broken, for example a message
+queued for the next call.
+FAIL lines are followed by an indented hint saying what to run.
+.PP
+It checks the Station's Grid name and mail domain, the UUCP node name,
+the configured peers, the Postfix, Station, radio and poll services,
+the Postfix mail routes and the uucp transport, the Postfix queue,
+the UUCP queue and failed jobs, and the Station API's health endpoint.
+Radio services that the administrator masked count as OK.
+.PP
+When the radio services run, it also checks that they are wired together:
+the radio answers a frequency query through rigctld, Mercury listens on its
+TNC port, and uucpd holds a connection to it.
+The TNC port is read from
+.B UUCPD_OPTS
+in
+.IR /etc/default/oceanmail-uucpd ,
+and is 8300 when not set there.
+These checks are read-only: nothing keys the transmitter or changes the
+radio's settings.
+.PP
+Words follow the Station's evidence rules: a message that left the
+Postfix queue for UUCP is reported as handed to UUCP, not as sent or
+delivered.
+.SH OPTIONS
+.TP
+.BR \-q ", " \-\-quiet
+Print only WARN and FAIL lines.
+.TP
+.BR \-h ", " \-\-help
+Print a short usage summary.
+.SH EXIT STATUS
+.TP
+.B 0
+Nothing failed (warnings are allowed).
+.TP
+.B 1
+At least one check failed.
+.TP
+.B 2
+Bad usage, or not run as root.
+.SH SEE ALSO
+.BR oceanmail-station-setup (8),
+.BR oceanmail-peer (8),
+.BR oceanmail-radio-setup (8),
+.BR uustat (1),
+.BR postqueue (1)

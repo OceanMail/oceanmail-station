@@ -170,11 +170,19 @@ DELETE /api/v1/devices/self/accounts/{account}
   never stores or logs the credential. Unset, the route answers 503
   `account_verification_not_configured`.
 - Default grant: `context_read` and `sent_evidence_read`; the request may name
-  a subset. Wrong password and unknown account both answer 403
+  a subset (duplicates are ignored). An IMAP `NO` carrying `[UNAVAILABLE]`,
+  `[PRIVACYREQUIRED]` or `[SERVERBUG]` answers 503, not 403. Adding and
+  removing a grant are logged as device events. Wrong password and unknown account both answer 403
   `account_credential_rejected`. 5 failures in 10 minutes from one device
   answer 429 until the window passes.
 - Grants are stored per device (`device_account_grants`), re-read on every
   request, and deleted when the device is revoked. A device may remove its own.
+- The account holder may list and remove every device granted to their
+  account (owner decision 2026-12-08): from any paired device,
+  `POST /api/v1/devices/self/accounts/{account}/grants` and
+  `POST /api/v1/devices/self/accounts/{account}/grants/{device_id}/remove`,
+  each with `{"password": ...}` checked like adding a grant (same lockout).
+  Removal by the holder is logged with actor `account_holder`.
 - `sent_evidence_read` is granted but no account-scoped evidence route exists
   yet: that needs the SMTP submission account recorded per message (slice 3b).
 
