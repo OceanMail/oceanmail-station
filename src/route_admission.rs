@@ -19,17 +19,16 @@
 //! detect, which is why `RouteId` is documented as a stable logical
 //! destination identity rather than a session/connection handle.
 //!
-//! This module holds no durable storage and has no memory across a process
-//! restart. A freshly constructed [`RouteAttemptTracker`] starts every
-//! route with a clean history; that is this module honestly reporting it
-//! has no memory before its own construction, not amnesty for a route it
-//! previously backed off. `docs/LEASE_CONTROLLER.md` already records
-//! restart/reconnect accounting as open production work; a caller that
-//! needs backoff to survive a restart must persist and restore this
-//! tracker's state itself. Until it does, every attempt after a restart
-//! passes through the same admission/backoff rules as any other, starting
-//! from nothing — this module never assumes a route is safe merely because
-//! its own history is empty.
+//! This module holds no durable storage itself. A freshly constructed
+//! [`RouteAttemptTracker`] starts every route with a clean history; that is
+//! this module honestly reporting it has no memory before its own
+//! construction, not amnesty for a route it previously backed off. To carry
+//! backoff across a restart, a caller takes [`RouteAttemptTracker::snapshot`],
+//! stores it (`scheduler_store`), and rebuilds with
+//! [`RouteAttemptTracker::restore`], which credits no time spent stopped.
+//! Every attempt after a restart without a restore passes through the same
+//! admission/backoff rules as any other, starting from nothing; this module
+//! never assumes a route is safe merely because its own history is empty.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -217,6 +216,77 @@ impl RouteAttemptTracker {
     }
 }
 
+/// One route's backoff state, detached from any process's monotonic clock so
+/// it can be stored and restored across a restart (see
+/// [`RouteAttemptTracker::snapshot`]). `backoff_remaining` is how much of the
+/// route's current backoff was still owed when the snapshot was taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteSnapshotEntry {
+    pub route: RouteId,
+    pub consecutive_failures: u32,
+    pub backoff_remaining: Duration,
+    pub last_progress_marker: Option<u64>,
+}
+
+/// Every route's state at one instant, sorted by route for stable storage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteAttemptSnapshot {
+    pub entries: Vec<RouteSnapshotEntry>,
+}
+
+impl RouteAttemptTracker {
+    /// Detach this tracker's state from the current process clock. Routes
+    /// with no failures, no owed backoff and no progress marker carry no
+    /// information and are left out.
+    pub fn snapshot(&self, now: Duration) -> RouteAttemptSnapshot {
+        let mut entries: Vec<RouteSnapshotEntry> = self
+            .routes
+            .iter()
+            .map(|(route, record)| RouteSnapshotEntry {
+                route: route.clone(),
+                consecutive_failures: record.consecutive_failures,
+                backoff_remaining: record
+                    .blocked_until
+                    .map(|until| until.saturating_sub(now))
+                    .unwrap_or(Duration::ZERO),
+                last_progress_marker: record.last_progress_marker,
+            })
+            .filter(|entry| {
+                entry.consecutive_failures > 0
+                    || entry.backoff_remaining > Duration::ZERO
+                    || entry.last_progress_marker.is_some()
+            })
+            .collect();
+        entries.sort_by(|a, b| a.route.cmp(&b.route));
+        RouteAttemptSnapshot { entries }
+    }
+
+    /// Rebuild a tracker from a snapshot, anchored at this process's `now`.
+    ///
+    /// Time the Station spent stopped is not credited: a route restored with
+    /// backoff still owed owes all of it again from `now`. Wall-clock time
+    /// on a boat can be wrong or jump at boot, and counting downtime from it
+    /// could end a backoff early, which is exactly the fresh allowance a
+    /// restart must not mint (ADR-008). Owed backoff is capped at the
+    /// current policy's cap, so a tightened policy applies at once.
+    pub fn restore(policy: AttemptPolicy, snapshot: &RouteAttemptSnapshot, now: Duration) -> Self {
+        let mut routes = HashMap::new();
+        for entry in &snapshot.entries {
+            let remaining = entry.backoff_remaining.min(policy.backoff_cap);
+            routes.insert(
+                entry.route.clone(),
+                RouteRecord {
+                    consecutive_failures: entry.consecutive_failures,
+                    blocked_until: (remaining > Duration::ZERO).then(|| now + remaining),
+                    last_progress_marker: entry.last_progress_marker,
+                    last_event_at: Some(now),
+                },
+            );
+        }
+        Self { policy, routes }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +314,119 @@ mod tests {
             Err(AttemptPolicyError::BackoffCapBelowBase)
         );
         assert!(AttemptPolicy::new(d(10), d(10)).is_ok());
+    }
+
+    #[test]
+    fn restart_keeps_owed_backoff_and_credits_no_downtime() {
+        let mut tracker = RouteAttemptTracker::new(policy(100, 1_000));
+        let route = "dest-a".to_string();
+        tracker
+            .record_outcome(route.clone(), d(0), AttemptOutcome::NoProgress)
+            .unwrap();
+        tracker
+            .record_outcome(route.clone(), d(10), AttemptOutcome::NoProgress)
+            .unwrap();
+        let owed = match tracker.admit(&route, d(50)) {
+            Admission::Deny { retry_not_before } => retry_not_before - d(50),
+            Admission::Admit => panic!("route should be backing off"),
+        };
+        let snap = tracker.snapshot(d(50));
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].consecutive_failures, 2);
+        assert_eq!(snap.entries[0].backoff_remaining, owed);
+
+        // The new process's clock starts near zero again; a long gap is not
+        // credited either way.
+        let restored = RouteAttemptTracker::restore(policy(100, 1_000), &snap, d(3));
+        assert_eq!(
+            restored.admit(&route, d(3)),
+            Admission::Deny {
+                retry_not_before: d(3) + owed
+            }
+        );
+        assert_eq!(restored.admit(&route, d(3) + owed), Admission::Admit);
+        assert_eq!(restored.snapshot(d(3)), snap);
+    }
+
+    #[test]
+    fn restored_failures_keep_growing_the_backoff() {
+        let mut tracker = RouteAttemptTracker::new(policy(100, 10_000));
+        let route = "dest-a".to_string();
+        for t in [0, 1, 2] {
+            tracker
+                .record_outcome(route.clone(), d(t), AttemptOutcome::NoProgress)
+                .unwrap();
+        }
+        let snap = tracker.snapshot(d(2));
+        let mut restored = RouteAttemptTracker::restore(policy(100, 10_000), &snap, d(0));
+        restored
+            .record_outcome(route.clone(), d(1_000_000), AttemptOutcome::NoProgress)
+            .unwrap();
+        let mut fresh = RouteAttemptTracker::new(policy(100, 10_000));
+        for t in [0, 1, 2, 3] {
+            fresh
+                .record_outcome(route.clone(), d(t), AttemptOutcome::NoProgress)
+                .unwrap();
+        }
+        let owed = |t: &RouteAttemptTracker, at: u64| match t.admit(&route, d(at)) {
+            Admission::Deny { retry_not_before } => retry_not_before - d(at),
+            Admission::Admit => Duration::ZERO,
+        };
+        assert_eq!(owed(&restored, 1_000_000), owed(&fresh, 3));
+    }
+
+    #[test]
+    fn restored_progress_marker_still_rejects_false_progress() {
+        let mut tracker = RouteAttemptTracker::new(policy(100, 1_000));
+        let route = "dest-a".to_string();
+        tracker
+            .record_outcome(route.clone(), d(0), AttemptOutcome::Progress { marker: 7 })
+            .unwrap();
+        let snap = tracker.snapshot(d(0));
+        let mut restored = RouteAttemptTracker::restore(policy(100, 1_000), &snap, d(0));
+        restored
+            .record_outcome(route.clone(), d(1), AttemptOutcome::Progress { marker: 7 })
+            .unwrap();
+        assert!(matches!(
+            restored.admit(&route, d(1)),
+            Admission::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn restore_caps_owed_backoff_at_the_current_policy() {
+        let snap = RouteAttemptSnapshot {
+            entries: vec![RouteSnapshotEntry {
+                route: "dest-a".into(),
+                consecutive_failures: 9,
+                backoff_remaining: d(60_000),
+                last_progress_marker: None,
+            }],
+        };
+        let restored = RouteAttemptTracker::restore(policy(100, 1_000), &snap, d(5));
+        assert_eq!(
+            restored.admit("dest-a", d(5)),
+            Admission::Deny {
+                retry_not_before: d(1_005)
+            }
+        );
+    }
+
+    #[test]
+    fn restore_rejects_clock_going_backwards_from_its_anchor() {
+        let snap = RouteAttemptSnapshot {
+            entries: vec![RouteSnapshotEntry {
+                route: "dest-a".into(),
+                consecutive_failures: 1,
+                backoff_remaining: d(100),
+                last_progress_marker: None,
+            }],
+        };
+        let mut restored = RouteAttemptTracker::restore(policy(100, 1_000), &snap, d(50));
+        assert_eq!(
+            restored.record_outcome("dest-a".into(), d(49), AttemptOutcome::NoProgress),
+            Err(AttemptError::ClockWentBackwards)
+        );
     }
 
     #[test]
@@ -491,9 +674,9 @@ mod tests {
 
     #[test]
     fn a_fresh_tracker_has_no_memory_of_a_prior_process() {
-        // Documents the restart contract: nothing here claims durable
-        // cross-restart backoff. A caller needing that must persist and
-        // restore state itself; this module never invents leniency.
+        // Documents the restart contract: a new tracker built without
+        // `restore` remembers nothing. Durable backoff comes only from
+        // snapshot/restore through `scheduler_store`.
         let mut before_restart = RouteAttemptTracker::new(policy(100, 1_000));
         before_restart
             .record_outcome("dest-a".to_string(), d(0), AttemptOutcome::NoProgress)
