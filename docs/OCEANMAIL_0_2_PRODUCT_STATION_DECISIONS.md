@@ -4,6 +4,8 @@ Status: **Accepted design direction**
 
 Date: 2026-09-04; current policy reconciled 2026-09-10.
 
+> 2026-12-08: the Station runs on OCP over Mercury only since the UUCP removal ([#94](https://github.com/OceanMail/oceanmail-station/pull/94)). HERMES/UUCP references below that are not rewritten describe the earlier proof path historically.
+
 [Desktop Decision 0009](https://github.com/OceanMail/oceanmail-desktop/blob/main/docs/decisions/0009-ordinary-mail-scheduling-and-importance.md) supersedes older normal/Priority semantics. OMail has only Emergency and Ordinary transport classes. Important is conventional message metadata and must not affect RF precedence, Station queue precedence, relay precedence, gateway/path selection, credits/quota treatment, or automatic Available retrieval order. Credits do not buy ordinary transport precedence.
 
 The [Available manifest and account authorization boundary](AVAILABLE_MANIFEST_ACCOUNT_CONTRACT.md) defines recipient-private metadata before constrained-link content transfer, including decentralized native boat-to-boat OMail without a central Server dependency. It is a logical contract, not an implemented API.
@@ -23,7 +25,7 @@ OceanMail Client
       v
 OceanMail Station                  OceanMail Server
       |                                  ^
-      | HERMES / Mercury /               |
+      | OCP over Mercury /               |
       | future transports                |
       +----------- intermittent ----------+
 ```
@@ -83,7 +85,7 @@ Example:
 
 ```text
 Captain laptop ----\
-Crew laptop --------+---- Vessel LAN/Wi-Fi ---- OceanMail Station ---- HERMES/Mercury ---- Radio
+Crew laptop --------+---- Vessel LAN/Wi-Fi ---- OceanMail Station ---- OCP/Mercury ---- Radio
 Crew laptop --------/
 ```
 
@@ -278,7 +280,7 @@ Expected long-term dashboard areas include:
 
 ### Communications
 
-- Mercury/HERMES status;
+- Mercury/OCP status;
 - radios and configured transports;
 - frequencies/channel information where applicable;
 - link measurements;
