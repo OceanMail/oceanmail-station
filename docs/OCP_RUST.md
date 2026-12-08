@@ -67,13 +67,14 @@ Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a
 
 ## Station spool evidence records
 
-`oceanmail-ocp station` appends one JSON line per event under its `--state` directory. Each record has `ts`.
+`oceanmail-ocp station --spool SPOOL` appends one JSON line per event. Paths below are relative to `SPOOL`, and each record has `ts`.
 
 | File | Written by | Fields |
 |---|---|---|
-| `custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, optional `message_id` |
-| `custody-given.jsonl` | caller path, per item pulled from the peer | `peer`, `fp`, `status`, `repeat`, `direction` |
-| `handed-to-postfix.jsonl` | `deliver_pending`, per item handed to Postfix | `fp`, `sender`, `rcpts`, `evidence` (`handed_to_postfix`), optional `message_id` |
+| `state/custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, optional `message_id` |
+| `state/custody-given.jsonl` | caller path, per item pulled from the peer | `peer`, `fp`, `status`, `repeat`, `direction` (`pulled`) |
+| `custody-given.jsonl` (spool root, not `state/`) | responder path (`record_given`, via `ocp::append_custody_given`), per item a calling peer handed over | `peer`, `fp`, `status`, `repeat`, `impl` |
+| `state/handed-to-postfix.jsonl` | `deliver_pending`, per item handed to Postfix | `fp`, `sender`, `rcpts`, `evidence` (`handed_to_postfix`), optional `message_id` |
 
 `message_id` (station #95) is the RFC 5322 Message-ID of the mail item's message. It comes from the header block only, up to the first empty line. The first `Message-ID` header is used, with the name matched case-insensitively and folded lines unfolded. Surrounding whitespace is trimmed, and the value is otherwise kept verbatim. The field is **omitted** (never null or empty) when the header is absent or empty, longer than 998 bytes, not valid UTF-8, or the item is not an `OCEANMAIL-MAIL 1` item. Readers must tolerate its absence, which includes records written before this field existed.
 
