@@ -74,3 +74,5 @@ The former OceanMail 0.1 communications architecture is preserved in historical 
 ## Source publication and licenses
 
 See [PUBLICATION.md](PUBLICATION.md) for the fresh-history boundary and historical evidence limitations. OceanMail-owned code uses **AGPL-3.0-only**; documentation uses **CC-BY-SA-4.0**. See [LICENSING.md](LICENSING.md), [LICENSE](LICENSE), and [LICENSE-DOCS](LICENSE-DOCS). Third-party terms remain unchanged.
+
+<!-- throwaway CI verification for #106 -->

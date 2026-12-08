@@ -23,3 +23,5 @@ Protected main requires phase3a, phase4i and auth. Since the UUCP removal
 and the two-Station OCP mail test passed on amd64 and arm64. Exact-head hosted validation
 and an end-to-end external non-write fork test are separate evidence. The latter
 remains unverified; source publication does not imply it passed.
+
+<!-- throwaway CI verification for #106 -->
