@@ -249,14 +249,32 @@ cat > "$R/DEBIAN/postinst" <<'POSTINST'
 set -e
 if [ "$1" = configure ]; then
     systemd-sysusers oceanmail-station.conf || true
-    install -d -o oceanmail -g oceanmail -m 0750 /var/spool/oceanmail /var/spool/oceanmail/ocp
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    # OCP is the mail path; the UUCP poll timer is no longer enabled.
-    systemctl disable --now oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
-    if [ -z "$2" ]; then
-        systemctl enable oceanmail-ocp.service >/dev/null 2>&1 || true
+    install -d -o oceanmail -g oceanmail -m 0750 /var/spool/oceanmail /var/spool/oceanmail/ocp \
+        /var/spool/oceanmail/ocp/out
+    # Upgrade of a configured Station: move every UUCP peer route to OCP
+    # (same peer, same domains) and add the ocp pipe before UUCP is retired,
+    # so outbound mail keeps a working transport.
+    T=/etc/postfix/oceanmail-transport
+    if [ -f /etc/oceanmail/station.conf ] && [ -f "$T" ]; then
+        for p in $(awk '$2 ~ /^uucp:/ {sub(/^uucp:/, "", $2); print $2}' "$T" | sort -u); do
+            printf '%s' "$p" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$' || continue
+            install -d -o oceanmail -g oceanmail -m 0750 "/var/spool/oceanmail/ocp/out/$p"
+        done
+        sed -i 's/^\([^#[:space:]][^[:space:]]*[[:space:]]\{1,\}\)uucp:/\1ocp:/' "$T"
+        postmap "$T" || true
+        if [ -z "$(postconf -M ocp/unix 2>/dev/null)" ]; then
+            postconf -M 'ocp/unix=ocp unix - n n - - pipe flags=q user=oceanmail argv=/usr/bin/oceanmail-ocp enqueue /var/spool/oceanmail/ocp $nexthop $sender $recipient' || true
+        fi
+        systemctl reload postfix.service >/dev/null 2>&1 || true
     fi
-    systemctl try-restart oceanmail-ocp.service >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    # OCP is the mail path (new installs and upgrades). Starting it stops
+    # oceanmail-uucpd (Conflicts=; Mercury serves one TNC client); mail
+    # already in the UUCP spool stays there (uustat -a).
+    systemctl enable oceanmail-ocp.service >/dev/null 2>&1 || true
+    systemctl disable oceanmail-uucpd.service >/dev/null 2>&1 || true
+    systemctl restart oceanmail-ocp.service >/dev/null 2>&1 || true
+    systemctl disable --now oceanmail-uucp-poll.timer >/dev/null 2>&1 || true
 fi
 POSTINST
 cat > "$R/DEBIAN/prerm" <<'PRERM'

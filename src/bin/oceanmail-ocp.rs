@@ -797,25 +797,36 @@ impl Spool {
     /// file per fingerprint keeps the item in the store (so a re-offer is
     /// answered "already stored" instead of delivering twice).
     async fn deliver_pending(&self, store: &ItemStore) {
-        let (ok, bad) = match store.complete_items() {
+        let fps = match store.complete_fingerprints() {
             Ok(x) => x,
             Err(e) => {
                 log("deliver", &format!("store: {e}"));
                 return;
             }
         };
-        for p in bad {
-            log("deliver", &format!("skipping unverified {}", p.display()));
-        }
         let _ = fs::create_dir_all(self.delivered());
-        for item in ok {
-            let fp = hex(&item.fp);
+        // Markers are checked before any payload is read, so the cost per
+        // pass is one directory listing plus the pending items only.
+        for fp_bytes in fps {
+            let fp = hex(&fp_bytes);
             let done = self.delivered().join(&fp);
             let rejected = self.delivered().join(format!("{fp}.rejected"));
             if done.exists() || rejected.exists() {
                 continue;
             }
-            let (sender, rcpts, msg) = match parse_mail_item(&item.data) {
+            let data = match store.read_complete(&fp_bytes) {
+                Ok(d) if oceanmail_station::ocp::wire::fingerprint(&d) == fp_bytes => d,
+                Ok(_) => {
+                    log("deliver", &format!("{fp}: fails verification; set aside"));
+                    let _ = fs::write(&rejected, b"fingerprint mismatch\n");
+                    continue;
+                }
+                Err(e) => {
+                    log("deliver", &format!("{fp}: {e}"));
+                    continue;
+                }
+            };
+            let (sender, rcpts, msg) = match parse_mail_item(&data) {
                 Ok(x) => x,
                 Err(e) => {
                     log(
@@ -966,6 +977,9 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     spool.deliver_pending(&store).await;
                 }
                 tnc::TncEvent::Idle => {
+                    // Retry local hand-offs that failed (Postfix down) without
+                    // waiting for another radio session.
+                    spool.deliver_pending(&store).await;
                     for peer in spool.peers() {
                         let pull_due = pull_s > 0
                             && last_call
