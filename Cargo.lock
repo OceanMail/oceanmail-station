@@ -583,6 +583,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
+name = "oceanmail-ocp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "oceanmail-station"
 version = "0.2.0"
 dependencies = [
@@ -590,6 +602,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "libc",
+ "oceanmail-ocp",
  "pem",
  "rcgen",
  "rusqlite",

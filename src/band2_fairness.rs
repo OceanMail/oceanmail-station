@@ -55,11 +55,10 @@
 //! the caller's responsibility. This module does no identity verification
 //! and stores no personal data — only opaque identity strings and
 //! accounting numbers, matching the storage gate in
-//! `docs/PHASE4_STORAGE_SECURITY.md`. There is still no persistence
-//! *across a process restart*: the ledger and its decay clock both live
-//! only in memory for the process lifetime, matching
-//! `docs/LEASE_CONTROLLER.md`'s note that restart-durable accounting
-//! remains open production work.
+//! `docs/PHASE4_STORAGE_SECURITY.md`. The ledger lives in memory; to carry
+//! it across a process restart a caller stores [`FairnessLedger::snapshot`]
+//! (`scheduler_store`) and rebuilds with [`FairnessLedger::restore`], which
+//! does not decay usage for time spent stopped.
 //!
 //! Within one scope, item order follows recipient-selected Available
 //! order, except that an attachment whose body has not already been
@@ -243,6 +242,61 @@ impl FairnessLedger {
     pub fn used(&self, scope: &Scope, now: Duration) -> Duration {
         let nanos = self.effective_used_nanos(scope, now);
         Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
+    }
+}
+
+/// One scope's decayed usage, detached from any process's monotonic clock
+/// so it can be stored and restored across a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FairnessSnapshotEntry {
+    pub scope: Scope,
+    pub usage_nanos: u128,
+}
+
+/// Every scope's decayed usage at one instant, sorted by scope.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FairnessSnapshot {
+    pub entries: Vec<FairnessSnapshotEntry>,
+}
+
+impl FairnessLedger {
+    /// Decayed usage of every scope as of `now`. Scopes whose usage has
+    /// fully decayed carry no information and are left out.
+    pub fn snapshot(&self, now: Duration) -> FairnessSnapshot {
+        let mut entries: Vec<FairnessSnapshotEntry> = self
+            .entries
+            .keys()
+            .map(|scope| FairnessSnapshotEntry {
+                scope: scope.clone(),
+                usage_nanos: self.effective_used_nanos(scope, now),
+            })
+            .filter(|entry| entry.usage_nanos > 0)
+            .collect();
+        entries.sort_by(|a, b| a.scope.cmp(&b.scope));
+        FairnessSnapshot { entries }
+    }
+
+    /// Rebuild a ledger anchored at this process's `now`. Time the Station
+    /// spent stopped does not decay anyone's usage: decay is forgiveness,
+    /// and forgiving usage for downtime measured by a boat's wall clock
+    /// (which can be wrong or jump at boot) would let a restart buy a scope
+    /// more than its share. Decay resumes from `now`. A scope listed twice
+    /// keeps the larger usage.
+    pub fn restore(snapshot: &FairnessSnapshot, now: Duration) -> Self {
+        let mut entries: HashMap<Scope, LedgerEntry> = HashMap::new();
+        for entry in &snapshot.entries {
+            let usage = entries
+                .get(&entry.scope)
+                .map_or(entry.usage_nanos, |e| e.usage_nanos.max(entry.usage_nanos));
+            entries.insert(
+                entry.scope.clone(),
+                LedgerEntry {
+                    usage_nanos: usage,
+                    last_touched: now,
+                },
+            );
+        }
+        Self { entries }
     }
 }
 
@@ -463,6 +517,55 @@ mod tests {
 
     fn equal_policy(max_turns: u32) -> SelectionPolicy {
         SelectionPolicy::new(1, 1, max_turns).unwrap()
+    }
+
+    #[test]
+    fn restart_keeps_usage_and_credits_no_downtime() {
+        let s = |n: u64| Duration::from_secs(n);
+        let a = scope(Group::Local, "acct-a");
+        let b = scope(Group::Relay, "peer-b");
+        let mut ledger = FairnessLedger::new();
+        ledger.credit(a.clone(), s(100), s(60));
+        ledger.credit(b.clone(), s(100), s(5));
+        // 20 s later a has decayed to 40 s and b to nothing.
+        let snap = ledger.snapshot(s(120));
+        assert_eq!(
+            snap.entries,
+            vec![FairnessSnapshotEntry {
+                scope: a.clone(),
+                usage_nanos: s(40).as_nanos(),
+            }]
+        );
+        // New process, clock restarts at 2 s: the stopped time forgives
+        // nothing, decay resumes from the restore.
+        let restored = FairnessLedger::restore(&snap, s(2));
+        assert_eq!(restored.used(&a, s(2)), s(40));
+        assert_eq!(restored.used(&a, s(12)), s(30));
+        assert_eq!(restored.used(&b, s(2)), Duration::ZERO);
+        assert_eq!(restored.snapshot(s(2)), snap);
+    }
+
+    #[test]
+    fn restore_keeps_the_larger_usage_for_a_repeated_scope() {
+        let a = scope(Group::Local, "acct-a");
+        let snap = FairnessSnapshot {
+            entries: vec![
+                FairnessSnapshotEntry {
+                    scope: a.clone(),
+                    usage_nanos: 5,
+                },
+                FairnessSnapshotEntry {
+                    scope: a.clone(),
+                    usage_nanos: 9,
+                },
+                FairnessSnapshotEntry {
+                    scope: a.clone(),
+                    usage_nanos: 7,
+                },
+            ],
+        };
+        let restored = FairnessLedger::restore(&snap, Duration::ZERO);
+        assert_eq!(restored.used(&a, Duration::ZERO), Duration::from_nanos(9));
     }
 
     #[test]
