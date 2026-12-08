@@ -10,7 +10,7 @@ use axum::{
     extract::{Path as ApiPath, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get},
+    routing::{delete, get, post},
     Json, Router,
 };
 use rusqlite::{params, Connection};
@@ -110,11 +110,24 @@ fn store_grant(
         account_id,
         now,
         "account_grant_added",
+        "device",
     )?;
     Ok(())
 }
 
 fn remove_grant(db: &Path, device_id: &str, account_id: &str, now: i64) -> rusqlite::Result<bool> {
+    remove_grant_as(db, device_id, account_id, now, "device")
+}
+
+/// `actor` is `device` (the device dropped its own grant) or
+/// `account_holder` (the holder removed it with their mail credential).
+fn remove_grant_as(
+    db: &Path,
+    device_id: &str,
+    account_id: &str,
+    now: i64,
+    actor: &str,
+) -> rusqlite::Result<bool> {
     let connection = open(db)?;
     let removed = connection.execute(
         "DELETE FROM device_account_grants WHERE device_id = ?1 AND account_id = ?2",
@@ -127,6 +140,7 @@ fn remove_grant(db: &Path, device_id: &str, account_id: &str, now: i64) -> rusql
             account_id,
             now,
             "account_grant_removed",
+            actor,
         )?;
     }
     Ok(removed)
@@ -140,6 +154,7 @@ fn log_grant_event(
     account_id: &str,
     now: i64,
     event: &str,
+    actor: &str,
 ) -> rusqlite::Result<()> {
     crate::devices::initialize_device_schema(connection)?;
     crate::devices::log_event(
@@ -148,9 +163,42 @@ fn log_grant_event(
         None,
         now,
         event,
-        "device",
+        actor,
         Some(account_id),
     )
+}
+
+/// Every device holding a grant for `account_id`, with its label, for the
+/// account holder's own view. Revoked devices hold no grants.
+fn load_account_devices(db: &Path, account_id: &str) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let connection = open(db)?;
+    crate::devices::initialize_device_schema(&connection)?;
+    let mut statement = connection.prepare(
+        "SELECT g.device_id, d.label, g.permissions_json, g.granted_at_unix\n\
+         FROM device_account_grants g LEFT JOIN paired_devices d ON d.device_id = g.device_id\n\
+         WHERE g.account_id = ?1 ORDER BY g.granted_at_unix, g.device_id",
+    )?;
+    let rows = statement.query_map(params![account_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut devices = Vec::new();
+    for row in rows {
+        let (device_id, label, permissions_json, granted_at) = row?;
+        let permissions: Vec<AccountPermission> =
+            serde_json::from_str(&permissions_json).unwrap_or_default();
+        devices.push(json!({
+            "device_id": device_id,
+            "label": label,
+            "permissions": permissions,
+            "granted_at_unix": granted_at,
+        }));
+    }
+    Ok(devices)
 }
 
 // ---------------------------------------------------------------- IMAP check
@@ -338,6 +386,14 @@ pub fn build_account_grant_router(state: AccountGrantState) -> Router {
             "/api/v1/devices/self/accounts/{account_id}",
             delete(remove_own),
         )
+        .route(
+            "/api/v1/devices/self/accounts/{account_id}/grants",
+            post(holder_list),
+        )
+        .route(
+            "/api/v1/devices/self/accounts/{account_id}/grants/{device_id}/remove",
+            post(holder_remove),
+        )
         .with_state(state)
 }
 
@@ -398,16 +454,17 @@ async fn add_own(
     if permissions.is_empty() {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    match verifier.verify(&body.account, &body.password).await {
-        Ok(true) => {}
-        Ok(false) => {
-            state.note_failure(&device_id, now);
-            // Wrong password and unknown account are indistinguishable.
-            return error(StatusCode::FORBIDDEN, "account_credential_rejected");
-        }
-        Err(VerifyError::Unavailable) => {
-            return error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
-        }
+    if let Err(response) = check_holder(
+        &state,
+        &verifier,
+        &device_id,
+        &body.account,
+        &body.password,
+        now,
+    )
+    .await
+    {
+        return *response;
     }
     match store_grant(&state.db_path, &device_id, &body.account, &permissions, now) {
         Ok(()) => private_response(
@@ -441,6 +498,112 @@ async fn remove_own(
     match remove_grant(&state.db_path, &device_id, &account_id, crate::now_unix()) {
         Ok(removed) => private_response(
             json!({ "account_id": account_id, "removed": removed }),
+            StatusCode::OK,
+        ),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+    }
+}
+
+/// The account holder's own mail credential, checked against the Station's
+/// mail store, with the per-device failure lockout.
+async fn check_holder(
+    state: &AccountGrantState,
+    verifier: &ImapVerifier,
+    device_id: &str,
+    account: &str,
+    password: &str,
+    now: i64,
+) -> Result<(), Box<Response>> {
+    match verifier.verify(account, password).await {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            state.note_failure(device_id, now);
+            // Wrong password and unknown account are indistinguishable.
+            Err(Box::new(error(
+                StatusCode::FORBIDDEN,
+                "account_credential_rejected",
+            )))
+        }
+        Err(VerifyError::Unavailable) => Err(Box::new(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+        ))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HolderBody {
+    password: String,
+}
+
+/// Common gate for the holder routes: a paired device, a configured mail
+/// store, a valid account name, no lockout, and the holder's credential.
+async fn holder_gate(
+    state: &AccountGrantState,
+    headers: &HeaderMap,
+    account_id: &str,
+    password: &str,
+) -> Result<(), Box<Response>> {
+    let device_id = device(state, headers).map_err(|e| Box::new(e.into_response()))?;
+    let Some(verifier) = state.verifier.clone() else {
+        return Err(Box::new(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "account_verification_not_configured",
+        )));
+    };
+    let now = crate::now_unix();
+    if !valid_account_id(account_id) {
+        return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_request")));
+    }
+    if state.locked_out(&device_id, now) {
+        return Err(Box::new(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_failures",
+        )));
+    }
+    check_holder(state, &verifier, &device_id, account_id, password, now).await
+}
+
+/// The account holder lists every device granted to their account.
+async fn holder_list(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+    ApiPath(account_id): ApiPath<String>,
+    Json(body): Json<HolderBody>,
+) -> Response {
+    if let Err(response) = holder_gate(&state, &headers, &account_id, &body.password).await {
+        return *response;
+    }
+    match load_account_devices(&state.db_path, &account_id) {
+        Ok(devices) => private_response(
+            json!({ "account_id": account_id, "devices": devices }),
+            StatusCode::OK,
+        ),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+    }
+}
+
+/// The account holder removes any device's grant to their account, for
+/// example a lost phone, without the Station admin.
+async fn holder_remove(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+    ApiPath((account_id, device_id)): ApiPath<(String, String)>,
+    Json(body): Json<HolderBody>,
+) -> Response {
+    if let Err(response) = holder_gate(&state, &headers, &account_id, &body.password).await {
+        return *response;
+    }
+    match remove_grant_as(
+        &state.db_path,
+        &device_id,
+        &account_id,
+        crate::now_unix(),
+        "account_holder",
+    ) {
+        Ok(removed) => private_response(
+            json!({ "account_id": account_id, "device_id": device_id, "removed": removed }),
             StatusCode::OK,
         ),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
