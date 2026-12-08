@@ -48,6 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           docs_only=false
+          echo "forced failure for #106 verification"; exit 1
           if [ "$EVENT_NAME" = pull_request ]; then
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
               --jq '.[] | {filename, previous_filename}' > files.jsonl
