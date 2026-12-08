@@ -1,0 +1,725 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! OCP 0.1 wire encoding (`oceanmail-project` `docs/specifications/ocp-draft.md` §2–§3).
+//!
+//! Pure byte-level code: no I/O, no storage. Every decoder is bounds-checked
+//! and returns [`WireError`] instead of panicking on hostile input.
+
+use sha2::{Digest, Sha256};
+use std::fmt;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+pub const MAGIC: &[u8; 3] = b"OCP";
+
+/// Message types (spec §3).
+pub const HELLO: u8 = 0x01;
+pub const OFFER: u8 = 0x02;
+pub const WANT: u8 = 0x03;
+pub const ITEM: u8 = 0x04;
+pub const END: u8 = 0x05;
+pub const CUSTODY: u8 = 0x06;
+pub const BYE: u8 = 0x07;
+pub const ERROR: u8 = 0x0F;
+
+/// ERROR codes (spec §3).
+pub const ERR_NO_COMMON_VERSION: u8 = 1;
+pub const ERR_SEALING_MISMATCH: u8 = 2;
+pub const ERR_BAND_REFUSED: u8 = 3;
+pub const ERR_MALFORMED: u8 = 4;
+
+/// Largest message body this implementation accepts. The spec sets no
+/// limit; this is a local resource guard so a peer cannot make us allocate
+/// an arbitrary buffer from one length prefix. The Python prototype sends
+/// ITEM bodies of at most 8 KiB plus a few header bytes, and an OFFER of
+/// 1 MiB would list about 37,000 items.
+pub const MAX_BODY: usize = 1 << 20;
+
+/// Bytes of item data per ITEM message, as in the Python prototype.
+pub const ITEM_CHUNK: usize = 8192;
+
+pub type Fingerprint = [u8; 16];
+
+/// First 16 bytes of SHA-256 over the item exactly as sent (spec §2).
+pub fn fingerprint(data: &[u8]) -> Fingerprint {
+    let digest = Sha256::digest(data);
+    let mut fp = [0u8; 16];
+    fp.copy_from_slice(&digest[..16]);
+    fp
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireError {
+    /// Message body ended before a field was complete.
+    Short,
+    /// A varint longer than 64 bits.
+    VarintTooLong,
+    /// HELLO without the "OCP" magic.
+    BadMagic,
+    /// A `str` field that is not UTF-8.
+    BadUtf8,
+    /// A band outside 0–3.
+    BadBand(u8),
+    /// A sealing flag other than 0 or 1.
+    BadSealing(u8),
+    /// A CUSTODY status other than 0, 1 or 2.
+    BadStatus(u8),
+    /// Bytes left over after the last field of a fixed-shape message.
+    Trailing,
+    /// A length prefix larger than [`MAX_BODY`].
+    TooLarge(u64),
+    /// A message type 0.1 does not define.
+    UnknownType(u8),
+}
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WireError::Short => write!(f, "short message"),
+            WireError::VarintTooLong => write!(f, "varint too long"),
+            WireError::BadMagic => write!(f, "bad magic"),
+            WireError::BadUtf8 => write!(f, "string is not UTF-8"),
+            WireError::BadBand(b) => write!(f, "band {b} out of range"),
+            WireError::BadSealing(s) => write!(f, "sealing flag {s} out of range"),
+            WireError::BadStatus(s) => write!(f, "custody status {s} out of range"),
+            WireError::Trailing => write!(f, "trailing bytes"),
+            WireError::TooLarge(n) => write!(f, "message length {n} exceeds limit"),
+            WireError::UnknownType(t) => write!(f, "unknown message type 0x{t:02x}"),
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
+
+// --- primitives --------------------------------------------------------------
+
+/// Unsigned LEB128.
+pub fn put_varint(out: &mut Vec<u8>, mut n: u64) {
+    loop {
+        let b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+pub fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_varint(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Cursor over one message body.
+pub struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub fn u8(&mut self) -> Result<u8, WireError> {
+        let v = *self.buf.get(self.pos).ok_or(WireError::Short)?;
+        self.pos += 1;
+        Ok(v)
+    }
+
+    pub fn varint(&mut self) -> Result<u64, WireError> {
+        let mut v: u64 = 0;
+        let mut shift = 0u32;
+        loop {
+            let c = self.u8()?;
+            let low = u64::from(c & 0x7f);
+            // The 10th byte may only carry the top bit of a u64.
+            if shift == 63 && low > 1 {
+                return Err(WireError::VarintTooLong);
+            }
+            v |= low << shift;
+            if c & 0x80 == 0 {
+                return Ok(v);
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err(WireError::VarintTooLong);
+            }
+        }
+    }
+
+    pub fn raw(&mut self, n: usize) -> Result<&'a [u8], WireError> {
+        let end = self.pos.checked_add(n).ok_or(WireError::Short)?;
+        let v = self.buf.get(self.pos..end).ok_or(WireError::Short)?;
+        self.pos = end;
+        Ok(v)
+    }
+
+    /// A count or length that must fit in the remaining body; anything larger
+    /// is malformed by construction, so it never drives an allocation.
+    pub fn count(&mut self) -> Result<usize, WireError> {
+        let n = self.varint()?;
+        if n > (self.buf.len() - self.pos) as u64 {
+            return Err(WireError::Short);
+        }
+        Ok(n as usize)
+    }
+
+    pub fn str(&mut self) -> Result<String, WireError> {
+        let n = self.count()?;
+        let raw = self.raw(n)?;
+        String::from_utf8(raw.to_vec()).map_err(|_| WireError::BadUtf8)
+    }
+
+    pub fn fp(&mut self) -> Result<Fingerprint, WireError> {
+        let mut fp = [0u8; 16];
+        fp.copy_from_slice(self.raw(16)?);
+        Ok(fp)
+    }
+
+    pub fn rest(&mut self) -> &'a [u8] {
+        let v = &self.buf[self.pos..];
+        self.pos = self.buf.len();
+        v
+    }
+
+    pub fn finish(&self) -> Result<(), WireError> {
+        if self.pos == self.buf.len() {
+            Ok(())
+        } else {
+            Err(WireError::Trailing)
+        }
+    }
+}
+
+/// Frame one message: `type: u8`, `len: varint`, `body`.
+pub fn frame(msg_type: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.push(msg_type);
+    put_varint(&mut out, body.len() as u64);
+    out.extend_from_slice(body);
+    out
+}
+
+/// Read one framed message. `Ok(None)` is a clean or mid-frame end of
+/// stream (the link closed); the Python prototype treats both the same.
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> Result<Option<(u8, Vec<u8>)>, ReadError> {
+    let mut t = [0u8; 1];
+    if !read_full(r, &mut t).await? {
+        return Ok(None);
+    }
+    let mut len: u64 = 0;
+    let mut shift = 0u32;
+    loop {
+        let mut c = [0u8; 1];
+        if !read_full(r, &mut c).await? {
+            return Ok(None);
+        }
+        let low = u64::from(c[0] & 0x7f);
+        if shift == 63 && low > 1 {
+            return Err(ReadError::Wire(WireError::VarintTooLong));
+        }
+        len |= low << shift;
+        if c[0] & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 63 {
+            return Err(ReadError::Wire(WireError::VarintTooLong));
+        }
+    }
+    if len > MAX_BODY as u64 {
+        return Err(ReadError::Wire(WireError::TooLarge(len)));
+    }
+    let mut body = vec![0u8; len as usize];
+    if !read_full(r, &mut body).await? {
+        return Ok(None);
+    }
+    Ok(Some((t[0], body)))
+}
+
+/// Fill `buf`; `false` when the stream ended first.
+async fn read_full<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> Result<bool, ReadError> {
+    let mut got = 0;
+    while got < buf.len() {
+        let n = r.read(&mut buf[got..]).await.map_err(ReadError::Io)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        got += n;
+    }
+    Ok(true)
+}
+
+#[derive(Debug)]
+pub enum ReadError {
+    Io(std::io::Error),
+    Wire(WireError),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::Io(e) => write!(f, "link I/O: {e}"),
+            ReadError::Wire(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+// --- messages ----------------------------------------------------------------
+
+/// A protocol version, compared as (major, minor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    pub major: u8,
+    pub minor: u8,
+}
+
+/// Versions this implementation speaks. 0.x are prototypes; 1.0 is reserved
+/// for the first version the owner declares finished (ADR-014).
+pub const SUPPORTED_VERSIONS: &[Version] = &[Version { major: 0, minor: 1 }];
+
+/// Highest version both sides list (spec §4).
+pub fn common_version(ours: &[Version], theirs: &[Version]) -> Option<Version> {
+    ours.iter().filter(|v| theirs.contains(v)).max().copied()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    pub versions: Vec<Version>,
+    pub caps: Vec<u64>,
+    pub station: String,
+    pub band: u8,
+    pub sealing: bool,
+}
+
+impl Hello {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(MAGIC);
+        b.push(self.versions.len() as u8);
+        for v in &self.versions {
+            b.push(v.major);
+            b.push(v.minor);
+        }
+        put_varint(&mut b, self.caps.len() as u64);
+        for c in &self.caps {
+            put_varint(&mut b, *c);
+        }
+        put_str(&mut b, &self.station);
+        b.push(self.band);
+        b.push(u8::from(self.sealing));
+        frame(HELLO, &b)
+    }
+
+    /// Trailing bytes after `sealing` are ignored: a later version may
+    /// extend the HELLO, and version negotiation needs the 0.1 fields first.
+    pub fn decode(body: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(body);
+        if r.raw(3)? != MAGIC {
+            return Err(WireError::BadMagic);
+        }
+        let nver = r.u8()?;
+        let mut versions = Vec::with_capacity(usize::from(nver));
+        for _ in 0..nver {
+            versions.push(Version {
+                major: r.u8()?,
+                minor: r.u8()?,
+            });
+        }
+        let ncap = r.count()?;
+        let mut caps = Vec::with_capacity(ncap);
+        for _ in 0..ncap {
+            caps.push(r.varint()?);
+        }
+        let station = r.str()?;
+        let band = r.u8()?;
+        if band > 3 {
+            return Err(WireError::BadBand(band));
+        }
+        let sealing = match r.u8()? {
+            0 => false,
+            1 => true,
+            s => return Err(WireError::BadSealing(s)),
+        };
+        Ok(Hello {
+            versions,
+            caps,
+            station,
+            band,
+            sealing,
+        })
+    }
+}
+
+/// One OFFER entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferEntry {
+    pub fp: Fingerprint,
+    pub size: u64,
+    pub band: u8,
+    pub flags: u8,
+}
+
+pub const FLAG_SEALED: u8 = 0x01;
+
+impl OfferEntry {
+    pub fn sealed(&self) -> bool {
+        self.flags & FLAG_SEALED != 0
+    }
+}
+
+pub fn encode_offer(items: &[OfferEntry]) -> Vec<u8> {
+    let mut b = Vec::new();
+    put_varint(&mut b, items.len() as u64);
+    for it in items {
+        b.extend_from_slice(&it.fp);
+        put_varint(&mut b, it.size);
+        b.push(it.band);
+        b.push(it.flags);
+    }
+    frame(OFFER, &b)
+}
+
+pub fn decode_offer(body: &[u8]) -> Result<Vec<OfferEntry>, WireError> {
+    let mut r = Reader::new(body);
+    let n = r.count()?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let fp = r.fp()?;
+        let size = r.varint()?;
+        let band = r.u8()?;
+        if band > 3 {
+            return Err(WireError::BadBand(band));
+        }
+        let flags = r.u8()?;
+        out.push(OfferEntry {
+            fp,
+            size,
+            band,
+            flags,
+        });
+    }
+    r.finish()?;
+    Ok(out)
+}
+
+/// A wanted byte range; `length == 0` means "to the end" (spec §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Range {
+    pub start: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WantEntry {
+    pub index: u64,
+    pub ranges: Vec<Range>,
+}
+
+pub fn encode_want(wants: &[WantEntry]) -> Vec<u8> {
+    let mut b = Vec::new();
+    put_varint(&mut b, wants.len() as u64);
+    for w in wants {
+        put_varint(&mut b, w.index);
+        put_varint(&mut b, w.ranges.len() as u64);
+        for r in &w.ranges {
+            put_varint(&mut b, r.start);
+            put_varint(&mut b, r.length);
+        }
+    }
+    frame(WANT, &b)
+}
+
+pub fn decode_want(body: &[u8]) -> Result<Vec<WantEntry>, WireError> {
+    let mut r = Reader::new(body);
+    let n = r.count()?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let index = r.varint()?;
+        let nr = r.count()?;
+        let mut ranges = Vec::with_capacity(nr);
+        for _ in 0..nr {
+            ranges.push(Range {
+                start: r.varint()?,
+                length: r.varint()?,
+            });
+        }
+        out.push(WantEntry { index, ranges });
+    }
+    r.finish()?;
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemChunk<'a> {
+    pub index: u64,
+    pub offset: u64,
+    pub data: &'a [u8],
+}
+
+pub fn encode_item(index: u64, offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(data.len() + 20);
+    put_varint(&mut b, index);
+    put_varint(&mut b, offset);
+    b.extend_from_slice(data);
+    frame(ITEM, &b)
+}
+
+pub fn decode_item(body: &[u8]) -> Result<ItemChunk<'_>, WireError> {
+    let mut r = Reader::new(body);
+    let index = r.varint()?;
+    let offset = r.varint()?;
+    Ok(ItemChunk {
+        index,
+        offset,
+        data: r.rest(),
+    })
+}
+
+/// Per-item custody status (spec §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustodyStatus {
+    /// Stored durably and fingerprint verified: the next hop holds a
+    /// verified durable copy. Never "delivered" (ADR-005).
+    Stored = 0,
+    /// Fingerprint mismatch; the bytes were discarded.
+    Mismatch = 1,
+    /// The receiver refused the item.
+    Refused = 2,
+}
+
+impl CustodyStatus {
+    pub fn from_u8(v: u8) -> Result<Self, WireError> {
+        match v {
+            0 => Ok(CustodyStatus::Stored),
+            1 => Ok(CustodyStatus::Mismatch),
+            2 => Ok(CustodyStatus::Refused),
+            s => Err(WireError::BadStatus(s)),
+        }
+    }
+}
+
+pub fn encode_custody(records: &[(u64, CustodyStatus)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    put_varint(&mut b, records.len() as u64);
+    for (i, st) in records {
+        put_varint(&mut b, *i);
+        b.push(*st as u8);
+    }
+    frame(CUSTODY, &b)
+}
+
+pub fn decode_custody(body: &[u8]) -> Result<Vec<(u64, CustodyStatus)>, WireError> {
+    let mut r = Reader::new(body);
+    let n = r.count()?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let i = r.varint()?;
+        let st = CustodyStatus::from_u8(r.u8()?)?;
+        out.push((i, st));
+    }
+    r.finish()?;
+    Ok(out)
+}
+
+pub fn encode_error(code: u8, reason: &str) -> Vec<u8> {
+    let mut b = vec![code];
+    put_str(&mut b, reason);
+    frame(ERROR, &b)
+}
+
+/// ERROR body: `code`, `reason`. A reason that fails to parse is reported
+/// as empty rather than hiding the code.
+pub fn decode_error(body: &[u8]) -> Result<(u8, String), WireError> {
+    let mut r = Reader::new(body);
+    let code = r.u8()?;
+    let reason = r.str().unwrap_or_default();
+    Ok((code, reason))
+}
+
+pub fn encode_empty(msg_type: u8) -> Vec<u8> {
+    frame(msg_type, &[])
+}
+
+pub fn type_name(t: u8) -> &'static str {
+    match t {
+        HELLO => "HELLO",
+        OFFER => "OFFER",
+        WANT => "WANT",
+        ITEM => "ITEM",
+        END => "END",
+        CUSTODY => "CUSTODY",
+        BYE => "BYE",
+        ERROR => "ERROR",
+        _ => "unknown",
+    }
+}
+
+pub fn is_known_type(t: u8) -> bool {
+    matches!(t, HELLO | OFFER | WANT | ITEM | END | CUSTODY | BYE | ERROR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // Golden vectors produced by lab/s0-sim/ocp.py (the Python prototype).
+
+    #[test]
+    fn varint_matches_python() {
+        let mut b = Vec::new();
+        put_varint(&mut b, 300);
+        assert_eq!(b, unhex("ac02"));
+        b.clear();
+        put_varint(&mut b, 16384);
+        assert_eq!(b, unhex("808001"));
+        b.clear();
+        put_varint(&mut b, u64::MAX);
+        assert_eq!(Reader::new(&b).varint().unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn varint_rejects_overlong() {
+        // 11 continuation bytes
+        let b = [0xffu8; 11];
+        assert_eq!(Reader::new(&b).varint(), Err(WireError::VarintTooLong));
+        // 10th byte carrying more than the top bit
+        let mut b = vec![0xffu8; 9];
+        b.push(0x02);
+        assert_eq!(Reader::new(&b).varint(), Err(WireError::VarintTooLong));
+    }
+
+    #[test]
+    fn hello_matches_python() {
+        let h = Hello {
+            versions: SUPPORTED_VERSIONS.to_vec(),
+            caps: vec![],
+            station: "N1".into(),
+            band: 1,
+            sealing: false,
+        };
+        let wire = h.encode();
+        assert_eq!(wire, unhex("010c4f435001000100024e310100"));
+        assert_eq!(Hello::decode(&wire[2..]).unwrap(), h);
+    }
+
+    #[test]
+    fn hello_rejects_bad_fields() {
+        let good = unhex("4f435001000100024e310100");
+        let mut bad_magic = good.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(Hello::decode(&bad_magic), Err(WireError::BadMagic));
+        let mut bad_band = good.clone();
+        bad_band[10] = 4;
+        assert_eq!(Hello::decode(&bad_band), Err(WireError::BadBand(4)));
+        let mut bad_seal = good.clone();
+        bad_seal[11] = 2;
+        assert_eq!(Hello::decode(&bad_seal), Err(WireError::BadSealing(2)));
+        assert_eq!(Hello::decode(&good[..11]), Err(WireError::Short));
+        // trailing bytes tolerated (later versions may extend HELLO)
+        let mut longer = good.clone();
+        longer.push(9);
+        assert!(Hello::decode(&longer).is_ok());
+    }
+
+    #[test]
+    fn offer_want_item_custody_error_match_python() {
+        let data = b"hello world";
+        let fp = fingerprint(data);
+        assert_eq!(fp.to_vec(), unhex("b94d27b9934d3e08a52e52d7da7dabfa"));
+        let offer = vec![OfferEntry {
+            fp,
+            size: data.len() as u64,
+            band: 2,
+            flags: FLAG_SEALED,
+        }];
+        let wire = encode_offer(&offer);
+        assert_eq!(wire, unhex("021401b94d27b9934d3e08a52e52d7da7dabfa0b0201"));
+        assert_eq!(decode_offer(&wire[2..]).unwrap(), offer);
+
+        let want = vec![WantEntry {
+            index: 0,
+            ranges: vec![Range {
+                start: 5,
+                length: 0,
+            }],
+        }];
+        let wire = encode_want(&want);
+        assert_eq!(wire, unhex("03050100010500"));
+        assert_eq!(decode_want(&wire[2..]).unwrap(), want);
+
+        let wire = encode_item(0, 5, &data[5..]);
+        assert_eq!(wire, unhex("0408000520776f726c64"));
+        let chunk = decode_item(&wire[2..]).unwrap();
+        assert_eq!((chunk.index, chunk.offset, chunk.data), (0, 5, &data[5..]));
+
+        let wire = encode_custody(&[(0, CustodyStatus::Stored)]);
+        assert_eq!(wire, unhex("0603010000"));
+        assert_eq!(
+            decode_custody(&wire[2..]).unwrap(),
+            vec![(0, CustodyStatus::Stored)]
+        );
+
+        assert_eq!(encode_error(ERR_BAND_REFUSED, ""), unhex("0f020300"));
+        assert_eq!(
+            fingerprint(b"").to_vec(),
+            unhex("e3b0c44298fc1c149afbf4c8996fb924")
+        );
+    }
+
+    #[test]
+    fn decoders_reject_truncation_and_trailing() {
+        let offer = encode_offer(&[OfferEntry {
+            fp: [7; 16],
+            size: 10,
+            band: 1,
+            flags: 0,
+        }]);
+        let body = &offer[2..];
+        for cut in 0..body.len() {
+            assert!(decode_offer(&body[..cut]).is_err(), "cut {cut}");
+        }
+        let mut longer = body.to_vec();
+        longer.push(0);
+        assert_eq!(decode_offer(&longer), Err(WireError::Trailing));
+        // a count larger than the body cannot drive an allocation
+        assert_eq!(decode_offer(&unhex("ffffffff0f")), Err(WireError::Short));
+        assert_eq!(decode_want(&unhex("ffffffff0f")), Err(WireError::Short));
+        assert_eq!(decode_custody(&unhex("0100")), Err(WireError::Short));
+        assert_eq!(
+            decode_custody(&unhex("010003")),
+            Err(WireError::BadStatus(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn read_frame_limits_and_eof() {
+        let mut ok: &[u8] = &unhex("0603010000");
+        let (t, body) = read_frame(&mut ok).await.unwrap().unwrap();
+        assert_eq!((t, body), (CUSTODY, unhex("010000")));
+        assert!(read_frame(&mut ok).await.unwrap().is_none());
+
+        // length prefix above MAX_BODY: rejected before allocation
+        let mut huge = vec![ITEM];
+        put_varint(&mut huge, (MAX_BODY as u64) + 1);
+        let mut r: &[u8] = &huge;
+        assert!(matches!(
+            read_frame(&mut r).await,
+            Err(ReadError::Wire(WireError::TooLarge(_)))
+        ));
+
+        // body cut short by the link: treated as link closed
+        let mut cut: &[u8] = &unhex("06030100");
+        assert!(read_frame(&mut cut).await.unwrap().is_none());
+    }
+}

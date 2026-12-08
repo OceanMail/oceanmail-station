@@ -73,8 +73,8 @@ grant. Consecutive no-progress/false-progress outcomes back off (doubling,
 capped, explicit required tuning); real strictly-advancing progress resets
 the count; losing a previously-established route grants no amnesty. State is
 keyed by `RouteId`, not connection identity, so reconnecting does not reset
-allowance, and the tracker has no memory across a process restart — that is
-stated as an honest limitation, not silently assumed safe.
+allowance. The tracker itself lives in memory; `snapshot`/`restore` and
+`scheduler_store.rs` carry it across a process restart (below).
 
 ## Band 2 fair selection (`band2_fairness.rs`)
 
@@ -103,6 +103,26 @@ worked examples, including the exact scenarios an automated PR review
 found broken in an earlier version of this module (flat per-scope
 comparison instead of group-then-scope, and usage that never decayed).
 
+## ADR-007 capacity tiers (`capacity_tier.rs`)
+
+Classifies delivered throughput (`ThroughputSample`: bytes actually
+delivered over a measured span, not a modem's nominal rate) into ADR-007's
+Tiers 0 to 4. The boundaries are an explicit `TierThresholds` input;
+`TierThresholds::adr007_initial()` gives the ADR's 0.1/0.3/1/3 kbps.
+`TierEstimator` takes the last N samples together (total bytes over total
+time). A span with no elapsed time is no evidence: an unmeasured link
+classifies to `None`, never to a normal tier.
+
+`TierWeights` turns a tier into scheduler cost: per-tier percentage
+multipliers for payload, and a further one for relay work. ADR-007 names no
+weighting function, so there is no default; values must be at least 100 %
+and must not fall as capacity falls. `tier_allows` defers only background
+content, and only in survival mode; everything else stays eligible and is
+shaped by cost. ADR-007's survival relay rule needs per-message facts
+(reachability, partial transfer, age) this module does not have, and
+capacity tier never authorizes transmission or touches Emergency. Nothing
+measures a link or calls this yet.
+
 ## No-radio scheduling harness (`scheduling_harness.rs`)
 
 Explicitly experimental integration/test scaffolding — not referenced from
@@ -112,8 +132,8 @@ injected clock through the real `classify`/`lease`/`route_admission`/
 `band2_fairness` APIs (not hand-built shortcuts around them) and produces a
 serializable `Trace` (`Trace::to_json`). A scenario may carry a
 `capacity_tier_label` string as evidence metadata only; this harness does
-not implement ADR-007's capacity-tier eligibility/cost gating, so the label
-records a scenario author's assumption, not an enforced rule.
+not apply `capacity_tier`'s eligibility/cost, so the label records a
+scenario author's assumption, not an enforced rule.
 
 Route-setup admission is enforced by the harness itself, not left to a
 scenario author to remember: `Tick::route_setup_candidate` names a route,
@@ -154,10 +174,30 @@ files; `cargo clippy --all-targets --locked` reported no new warnings from
 them. The existing Phase 4J workflow runs the full suite and checks each new
 file's format alongside `auth.rs`/`lease.rs`.
 
-Remaining follow-on work: persistent (restart-durable) fairness/backoff
-storage — everything above is explicitly in-memory-only and says so;
-capacity-tier (ADR-007) integration into classification/cost, which does not
-exist yet; authenticated Server-promotion and Emergency-authorization
+## Restart-durable ledgers (`scheduler_store.rs`)
+
+`RouteAttemptTracker::snapshot`/`restore` and `FairnessLedger::snapshot`/
+`restore` detach both trackers from the process's monotonic clock;
+`scheduler_store::save`/`load` keep the snapshots in two tables of the
+Station's SQLite state database. `save` replaces the whole state in one
+transaction (a power cut leaves the old or the new state, never a mix), and
+refuses a route or scope listed twice. `load` returns `Corrupt` for any row
+it cannot read back exactly; a caller must then treat the state as unknown,
+not as empty, since empty history admits every route.
+
+Time the Station spent stopped is credited to no one: owed backoff is owed
+again in full from the restore, and fairness usage does not decay while
+stopped. A boat's wall clock can be wrong or jump at boot; crediting downtime
+from it would end backoff early or forgive usage, which is the fresh
+allowance a restart must not mint. Owed backoff is capped at the current
+policy's cap on restore. Numbers are stored as decimal text so u64 progress
+markers and u128 usage totals round-trip exactly. Nothing in the daemon
+calls this yet.
+
+Remaining follow-on work: wiring the stored ledgers into a real dispatcher
+(save after each recorded outcome or turn, restore at start);
+feeding measured throughput into `capacity_tier` and its cost into Band 2
+selection, plus ADR-007's per-message survival relay rule; authenticated Server-promotion and Emergency-authorization
 implementations, which `classify.rs` deliberately stops short of (it only
 keeps a client flag from forging them); real channel coordination and
 bounded single-radio Emergency discovery across channels; and actual

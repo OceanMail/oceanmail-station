@@ -1,0 +1,60 @@
+# OCP 0.1 in the Station (Rust, prototype)
+
+Status: **prototype, off by default.** UUCP (HERMES/Taylor) remains the running mail path (ADR-014 Acceptance). Wire format: `oceanmail-project` `docs/specifications/ocp-draft.md`. Wire-compatible with the Python S0 prototype `lab/s0-sim/ocp.py`.
+
+Analogy: Mercury is the courier van that signs for every box; OCP is the packing list, the "send me these" note and the receipt slip.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `ocp/src/wire.rs` | Encoding: varint, HELLO/OFFER/WANT/ITEM/END/CUSTODY/BYE/ERROR, fingerprint, frame reader with a 1 MiB body limit |
+| `ocp/src/store.rs` | Durable responder store keyed by fingerprint; prototype-compatible payload files (`<fp>`, `<fp>.part`), with a `<fp>.meta` sidecar for relay classification |
+| `ocp/src/session.rs` | Caller and responder state machines over any ordered reliable byte stream |
+| `ocp/src/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
+| `ocp/src/lib.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
+| `src/bin/oceanmail-ocp.rs` | CLI with `ocp.py`-compatible arguments: `send` (`--from-store` for a relay), `recv` (stdio), `listen` (TNC) |
+| `tests/ocp_python_interop.rs` | Rust ⇄ Python prototype over pipes, both directions, plus a 2-hop chain with a Rust relay (ignored by default; CI runs it) |
+| `.github/workflows/ocp-rust.yml` | Interop job and an S0 arm C4 run with `--impl rust` beside the Python prototype |
+
+## Behaviour beyond the Python prototype
+
+- Band refusal: a HELLO, or an OFFER entry, for a band the responder does not accept, or an OFFER entry outside the HELLO band, gets `ERROR 3` and the session closes (same rule as the hardened prototype in station PR #48). The caller refuses to offer an item outside its session band.
+- Bounds: WANT/ITEM/CUSTODY indices are checked against the OFFER, ranges and offsets against item size; a violation gets `ERROR 4` and the session closes. An unknown message type is `ERROR 4` (spec §2: unknown types are errors in 0.1). Oversized frames (> 1 MiB) are `ERROR 4` before any allocation.
+- Sealing rule (ADR-014 rule 4, ADR-009): in a sealing deployment the caller refuses to offer an unsealed Band 2 item (nothing goes on the link), and the responder answers such an item with `CUSTODY 2` (refused) instead of wanting it.
+- Duplicate fingerprints with identical OFFER metadata share a custody record. Repeated fingerprints with conflicting metadata are refused.
+- A zero-length item gets custody straight away (the prototype never completes one, because no ITEM is sent for it).
+- Caller guard: ends the session only after `guard` with neither a peer message nor link progress (PR #46). Responder: idle guard on peer messages (the prototype responder has none).
+
+Relay sends use the stored band and sealed flag. The selected session band
+filters stored items. Legacy payloads without metadata are retained and omitted
+from relay offers until a matching inbound offer re-verifies the payload and
+records its metadata.
+
+The caller rejects duplicate WANT indices and overlapping ranges before sending
+ITEM bytes. Accepted ITEM bytes are sent in bounded batches over the same
+reliable stream.
+
+## Daemon switch
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OCEANMAIL_OCP` | `off` | `off` or `responder` |
+| `OCEANMAIL_OCP_MYCALL` | none | required when on |
+| `OCEANMAIL_OCP_SEALING` | none | `0`/`1`, required when on; never defaulted (fixed deployment setting) |
+| `OCEANMAIL_OCP_TNC_PORT` | `8300` | Mercury TNC control port (data = +1) |
+| `OCEANMAIL_OCP_STORE` | `<state dir>/ocp-store` | item store |
+| `OCEANMAIL_OCP_BAND` | `1` | band in our HELLO |
+| `OCEANMAIL_OCP_ACCEPT_BANDS` | the HELLO band | comma list |
+| `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
+
+A bad value fails startup. With `responder`, items that get custody are **held in the store, not delivered** to any mailbox: the hand-off from OCP store to mail delivery, and what feeds the caller side's queue, are not decided yet. Mercury serves one TNC client, so do not run the OCP responder and HERMES uucpd on the same modem.
+
+## Measurement (ADR-014 rule 6)
+
+`run_matrix.py --arms c4,c4rs --ocp-bin target/release/oceanmail-ocp` runs arm C4 with the Python prototype and with this implementation (`arm_c4.py --impl rust`; `rust-caller` / `rust-responder` put Rust on one side only). First comparison, 2026-12-06, SIMULATOR, one hop: both completed every run on good/moderate × small/medium/attach (n=10 on good/small, n=3 elsewhere), and the airtime ranges overlap in every cell. One-seed differences are timing noise: Mercury's turn count changes from run to run.
+
+## Evidence
+
+- Custody = "the next hop holds a fingerprint-verified durable copy" (ADR-005). Never delivered, never read.
+- Unit tests: STATIC/UNIT. Interop over pipes: INTEGRATION. S0 runs: SIMULATOR, not on air.
