@@ -37,8 +37,10 @@ PROFILES = {
 }
 
 
-def no_for(profile):
-    return -(PROFILES[profile][1] + CAL_DB)
+def no_for(profile, snr_db=None):
+    """Noise density for a profile; snr_db overrides the profile's target
+    in-burst SNR3k (SNR sweeps keep the profile's multipath/Doppler preset)."""
+    return -((PROFILES[profile][1] if snr_db is None else snr_db) + CAL_DB)
 
 
 class CountingProxy:
@@ -132,7 +134,8 @@ class CountingProxy:
 class Lab:
     """One simulated radio network: sim + Mercury per node + counting proxies."""
 
-    def __init__(self, run_dir, nodes, links, profile, seed, slot=0):
+    def __init__(self, run_dir, nodes, links, profile, seed, slot=0, snr_db=None):
+        self.snr_db = snr_db
         tnc_base = 20000 + 200 * slot
         mercury_base = 40000 + 200 * slot
         self.run_dir = run_dir
@@ -154,7 +157,7 @@ class Lab:
                     "--nodes", ",".join(self.nodes),
                     "--links", ",".join("%s-%s" % l for l in self.links),
                     "--profile", "awgn-clean" if self.profile == "awgn-clean" else "good",
-                    "--no", "%.2f" % no_for(self.profile),
+                    "--no", "%.2f" % no_for(self.profile, self.snr_db),
                     "--seed", str(self.seed),
                     "--watterson", WATTERSON, "--run-dir", rd, "--control", self.ctl]
         preset = PROFILES[self.profile][0]
@@ -317,3 +320,41 @@ def drop_watcher(lab, node, expected, frac, blackout_s, state):
             state["reply"] = lab.sim_cmd("blackout all %d" % blackout_s)
             return
         time.sleep(0.05)
+
+
+def keyed_intervals(run_dir, end_block):
+    """{node: [(on_block, off_block), ...]} from the sim's keying log. A
+    station still keyed at the end is closed at end_block."""
+    out, on = {}, {}
+    try:
+        lines = open(os.path.join(run_dir, "keying.log")).read().split("\n")
+    except OSError:
+        return out
+    for ln in lines:
+        p = ln.split()
+        if len(p) != 3:
+            continue
+        k, n, ev = int(p[0]), p[1], p[2]
+        if ev == "on":
+            on[n] = k
+        elif n in on:
+            out.setdefault(n, []).append((on.pop(n), k))
+    for n, k in on.items():
+        out.setdefault(n, []).append((k, end_block))
+    return out
+
+
+def keyed_blocks_within(intervals, spans):
+    """Blocks of `intervals` (one station's keyed intervals) that fall inside
+    the union of `spans` ([b0, b1) block ranges)."""
+    merged = []
+    for b0, b1 in sorted(spans):
+        if merged and b0 <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b1)
+        else:
+            merged.append([b0, b1])
+    total = 0
+    for k0, k1 in intervals:
+        for b0, b1 in merged:
+            total += max(0, min(k1, b1) - max(k0, b0))
+    return total
