@@ -145,7 +145,7 @@ fn valid_label(label: &str) -> bool {
     !label.trim().is_empty() && label.len() <= 64 && !label.chars().any(char::is_control)
 }
 
-fn log_event(
+pub(crate) fn log_event(
     connection: &Connection,
     device_id: Option<&str>,
     pairing_id: Option<&str>,
@@ -288,7 +288,9 @@ pub fn revoke_device(
     actor: &str,
     now: i64,
 ) -> rusqlite::Result<bool> {
-    let connection = open(db_path)?;
+    let mut connection = open(db_path)?;
+    // Revocation, grant removal and the event are one transaction.
+    let connection = connection.transaction()?;
     let changed = connection.execute(
         "UPDATE paired_devices SET revoked_at_unix = ?2\n\
          WHERE device_id = ?1 AND revoked_at_unix IS NULL",
@@ -311,6 +313,7 @@ pub fn revoke_device(
             None,
         )?;
     }
+    connection.commit()?;
     Ok(changed > 0)
 }
 
