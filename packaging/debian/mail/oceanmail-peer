@@ -118,13 +118,18 @@ remove)
     need_setup
     NAME="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
     valid_grid_name "$NAME" || usage
-    grep -qx "$BEGIN $NAME" "$UUCP_SYS" || die "no such peer: $NAME"
+    grep -qx "$BEGIN $NAME" "$UUCP_SYS" || [ -d "$OCP_SPOOL/out/$NAME" ] || die "no such peer: $NAME"
     strip_peer "$NAME"
     reload_postfix
-    # The queue directory stays, so a call from the removed peer is refused
-    # only once it is empty and gone; queued mail is not deleted.
-    rmdir "$OCP_SPOOL/out/$NAME" 2>/dev/null || true
-    printf 'Peer %s removed. Mail already queued for it stays in %s/out/%s.\n' "$NAME" "$OCP_SPOOL" "$NAME"
+    # The queue directory is the OCP peer registry: move it out of out/ so
+    # the peer is no longer called or answered. Queued mail is kept, not deleted.
+    if [ -d "$OCP_SPOOL/out/$NAME" ]; then
+        install -d -o oceanmail -g oceanmail -m 0750 "$OCP_SPOOL/removed"
+        KEPT="$OCP_SPOOL/removed/$NAME.$(date -u +%Y%m%dT%H%M%SZ)"
+        mv "$OCP_SPOOL/out/$NAME" "$KEPT"
+        rmdir "$KEPT" 2>/dev/null || true
+    fi
+    printf 'Peer %s removed. Mail that was still queued for it is kept under %s/removed/.\n' "$NAME" "$OCP_SPOOL"
     ;;
 list)
     [ -f "$UUCP_SYS" ] || exit 0

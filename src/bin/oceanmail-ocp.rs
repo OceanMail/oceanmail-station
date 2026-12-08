@@ -906,9 +906,27 @@ impl Spool {
                     continue;
                 }
             };
+            // Record intent first: if progress cannot be recorded, hand
+            // nothing to Postfix (no repeated copies on every pass).
+            let pending = self.delivered().join(format!("{fp}.pending"));
+            if let Err(e) = fs::write(&pending, b"") {
+                log(
+                    "deliver",
+                    &format!("cannot record delivery progress ({e}); hand-offs paused"),
+                );
+                return;
+            }
             match self.sendmail(&sender, &rcpts, msg).await {
                 Ok(()) => {
-                    let _ = fs::write(&done, b"");
+                    if let Err(e) = fs::rename(&pending, &done) {
+                        log(
+                            "deliver",
+                            &format!(
+                                "{fp}: handed to Postfix but marker failed ({e}); hand-offs paused"
+                            ),
+                        );
+                        return;
+                    }
                     jlog(
                         &self.state().join("handed-to-postfix.jsonl"),
                         serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
@@ -1014,36 +1032,12 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             match t.next_event(poll).await {
                 tnc::TncEvent::Closed => break 'session,
                 tnc::TncEvent::Inbound(peer) => {
-                    let known = valid_peer(&peer) && spool.out(&peer).is_dir();
-                    if !known {
-                        log(
-                            "station",
-                            &format!("refusing call from unknown peer {peer:?}"),
-                        );
-                    } else {
-                        let outbox = Outbox {
-                            dir: spool.out(&peer),
-                            sent: spool.sent(&peer),
-                        };
-                        let signals = t.ctl.signals();
-                        let data = match t.data() {
-                            Ok(d) => d,
-                            Err(e) => {
-                                log("station", &e.to_string());
-                                break 'session;
-                            }
-                        };
-                        let (r, w) = data.split();
-                        let rep =
-                            Outbox::respond(Some(&outbox), &rcfg, &store, signals, r, w).await;
-                        record_given(&spool.inbox(), &rep);
-                        last_call.insert(peer.clone(), std::time::Instant::now());
-                    }
-                    if let Err(e) = t.end_session(Duration::from_secs(600)).await {
-                        log("station", &format!("{e}"));
+                    if answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call)
+                        .await
+                        .is_err()
+                    {
                         break 'session;
                     }
-                    spool.deliver_pending(&store).await;
                 }
                 tnc::TncEvent::Idle => {
                     // Retry local hand-offs that failed (Postfix down) without
@@ -1059,8 +1053,17 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         }
                         last_call.insert(peer.clone(), std::time::Instant::now());
                         match t.dial(&peer, attempts, Duration::from_secs(120)).await {
-                            Ok(true) => {}
-                            Ok(false) => {
+                            Ok(tnc::Dial::Connected) => {}
+                            Ok(tnc::Dial::Inbound(caller)) => {
+                                if answer(&spool, &rcfg, &store, &mut t, &caller, &mut last_call)
+                                    .await
+                                    .is_err()
+                                {
+                                    break 'session;
+                                }
+                                continue;
+                            }
+                            Ok(tnc::Dial::Failed) => {
                                 log("station", &format!("call {peer}: no session"));
                                 continue;
                             }
@@ -1083,6 +1086,44 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         log("station", "TNC connection closed; reconnecting");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Answer an inbound session from `peer`: responder with its outbox when it
+/// is a known peer, else disconnect at once. `Err` means the TNC is lost.
+async fn answer(
+    spool: &Spool,
+    rcfg: &ResponderConfig,
+    store: &ItemStore,
+    t: &mut tnc::StationTnc,
+    peer: &str,
+    last_call: &mut HashMap<String, std::time::Instant>,
+) -> Result<(), ()> {
+    let known = valid_peer(peer) && spool.out(peer).is_dir();
+    let drain = if !known {
+        log(
+            "station",
+            &format!("refusing call from unknown peer {peer:?}"),
+        );
+        // Nothing was sent, so there is nothing to drain: disconnect now.
+        Duration::ZERO
+    } else {
+        let outbox = Outbox {
+            dir: spool.out(peer),
+            sent: spool.sent(peer),
+        };
+        let signals = t.ctl.signals();
+        let data = t.data().map_err(|e| log("station", &e.to_string()))?;
+        let (r, w) = data.split();
+        let rep = Outbox::respond(Some(&outbox), rcfg, store, signals, r, w).await;
+        record_given(&spool.inbox(), &rep);
+        last_call.insert(peer.to_string(), std::time::Instant::now());
+        Duration::from_secs(600)
+    };
+    t.end_session(drain)
+        .await
+        .map_err(|e| log("station", &e.to_string()))?;
+    spool.deliver_pending(store).await;
+    Ok(())
 }
 
 /// One caller session on an established link: offer the peer's queue,

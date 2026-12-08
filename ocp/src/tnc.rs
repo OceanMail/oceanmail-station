@@ -412,6 +412,15 @@ where
     }
 }
 
+/// Outcome of [`StationTnc::dial`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dial {
+    Connected,
+    /// Another station's call arrived first; carries its call sign.
+    Inbound(String),
+    Failed,
+}
+
 /// What [`StationTnc::next_event`] saw.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TncEvent {
@@ -486,8 +495,24 @@ impl StationTnc {
         }
     }
 
-    /// Place a call to `peer`. `true` once CONNECTED.
-    pub async fn dial(&mut self, peer: &str, attempts: u32, limit: Duration) -> io::Result<bool> {
+    /// An inbound `CONNECTED` already queued on the control port (a peer
+    /// called while this side was busy), without waiting.
+    pub fn pending_inbound(&mut self) -> Option<String> {
+        while let Ok(l) = self.ctl.lines.try_recv() {
+            if l.starts_with("CONNECTED") {
+                eprintln!("[ocp tnc {}] inbound (queued) {l}", ts());
+                return Some(connected_peer(&l, &self.mycall).unwrap_or_default());
+            }
+        }
+        None
+    }
+
+    /// Place a call to `peer`. A `CONNECTED` that names another station is
+    /// an inbound call that won the race, and is reported as such.
+    pub async fn dial(&mut self, peer: &str, attempts: u32, limit: Duration) -> io::Result<Dial> {
+        if let Some(p) = self.pending_inbound() {
+            return Ok(Dial::Inbound(p));
+        }
         self.ctl.send("LISTEN OFF").await?;
         for attempt in 1..=attempts.max(1) {
             self.ctl
@@ -497,13 +522,13 @@ impl StationTnc {
                 .ctl
                 .wait_line(|l| l.starts_with("CONNECTED") || l == "DISCONNECTED", limit)
                 .await;
-            if ln.as_deref().is_some_and(|l| l.starts_with("CONNECTED")) {
-                eprintln!(
-                    "[ocp tnc {}] {} (attempt {attempt})",
-                    ts(),
-                    ln.as_deref().unwrap_or("")
-                );
-                return Ok(true);
+            if let Some(l) = ln.as_deref().filter(|l| l.starts_with("CONNECTED")) {
+                let other = connected_peer(l, &self.mycall).unwrap_or_default();
+                eprintln!("[ocp tnc {}] {l} (attempt {attempt})", ts());
+                if !other.eq_ignore_ascii_case(peer) {
+                    return Ok(Dial::Inbound(other));
+                }
+                return Ok(Dial::Connected);
             }
             eprintln!(
                 "[ocp tnc {}] connect {peer} attempt {attempt}: {ln:?}",
@@ -514,7 +539,7 @@ impl StationTnc {
             }
         }
         self.ctl.send("LISTEN ON").await?;
-        Ok(false)
+        Ok(Dial::Failed)
     }
 
     /// The data stream of the current session.
