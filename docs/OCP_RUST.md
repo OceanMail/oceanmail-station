@@ -26,7 +26,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 - Sealing rule (ADR-014 rule 4, ADR-009): in a sealing deployment the caller refuses to offer an unsealed Band 2 item (nothing goes on the link), and the responder answers such an item with `CUSTODY 2` (refused) instead of wanting it.
 - Duplicate fingerprints with identical OFFER metadata share a custody record. Repeated fingerprints with conflicting metadata are refused.
 - An ITEM with no bytes is `ERROR 4`, as in the hardened prototype.
-- Optional store size limit (`max_item_bytes`, CLI `--max-item-bytes`): an item over it that the responder does not already hold gets `CUSTODY 2` and is not wanted. Off by default.
+- Optional store size limit (`max_item_bytes`, CLI `--max-item-bytes`): an item over it that the responder does not already hold gets `CUSTODY 2` and is not wanted. Off by default. `oceanmail-ocp station --max-item-bytes N` applies it to both directions: items a peer sends on its call, and items the Station is offered back when it calls (`CallerConfig::max_item_bytes`). A refused item stays queued at its sender.
 - A zero-length item gets custody straight away (the prototype does the same after station PR #62).
 - Caller guard: ends the session only after `guard` with neither a peer message nor link progress (PR #46). Responder: idle guard on peer messages (the prototype responder has none).
 
