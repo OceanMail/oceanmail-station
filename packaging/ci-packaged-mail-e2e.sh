@@ -5,16 +5,19 @@
 # apt, and are set up only with the packaged tools (oceanmail-station-setup,
 # oceanmail-peer) and their /etc/default files. Mail then goes
 #
-#   sendmail (alice@stationa.test) -> Postfix A -> uux -> Taylor UUCP A
-#     -> oceanmail-uucp-poll (uucico) -> uuport -> HERMES uucpd A
-#     -> Mercury A ~ audio ~ Mercury B -> HERMES uucpd B -> uucico B
-#     -> uuxqt -> OceanMail rmail -> Postfix B -> /var/mail/bob
+#   sendmail (alice@stationa.test) -> Postfix A -> ocp pipe (oceanmail-ocp
+#     enqueue) -> oceanmail-ocp.service A -> Mercury A ~ audio ~ Mercury B
+#     -> oceanmail-ocp.service B -> sendmail -> Postfix B -> /var/mail/bob
 #
-# and a reply comes back the same way. The only lab substitution is the
-# modem: both Stations reach one disposable container running the two pinned
-# Mercury peers over a PulseAudio null-sink loop (scripts/phase4i-mercury-
-# docker-loop.sh), so the packaged oceanmail-mercury and oceanmail-rigctld
-# units are masked. No radio, no RF: this is not on-air or product evidence.
+# Then the reply goes the other way inside one call placed by A: A sends a
+# second message and pulls B's queued reply in the same OCP 0.2 session
+# (every call sends queued mail and pulls the peer's mail). The only lab
+# substitution is the modem: both Stations reach one disposable container
+# running the two pinned Mercury peers over a PulseAudio null-sink loop
+# (scripts/phase4i-mercury-docker-loop.sh), so the packaged oceanmail-mercury
+# and oceanmail-rigctld units are masked. No radio, no RF: this is not
+# on-air or product evidence. Custody is not delivery: the far mailbox is
+# checked directly.
 #
 # Usage (on a Docker host, from the repo root):
 #   packaging/ci-packaged-mail-e2e.sh DEB_DIR EVIDENCE_DIR
@@ -31,7 +34,9 @@ A=om-e2e-testa
 B=om-e2e-testb
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 MSG_ID="<packaged-e2e-$RUN_ID@stationa.test>"
+MSG2_ID="<packaged-e2e-2-$RUN_ID@stationa.test>"
 REPLY_ID="<packaged-e2e-reply-$RUN_ID@stationb.test>"
+SPOOL=/var/spool/oceanmail/ocp
 SESSION_TIMEOUT="${SESSION_TIMEOUT:-900}"
 
 section() { printf '\n== %s ==\n' "$1"; }
@@ -44,12 +49,12 @@ collect() {
         d="$EV/$c"
         mkdir -p "$d"
         docker exec "$c" journalctl --no-pager -o short-precise >"$d/journal.txt" 2>&1
-        docker exec "$c" sh -c 'cat /var/log/uucp/Log /var/log/uucp/Stats 2>/dev/null' >"$d/uucp-log.txt" 2>&1
+        docker exec "$c" journalctl -u oceanmail-ocp --no-pager -o short-precise >"$d/ocp-journal.txt" 2>&1
+        docker exec "$c" sh -c "find $SPOOL -type f | sort; cat $SPOOL/state/*.jsonl $SPOOL/in/custody-given.jsonl 2>/dev/null" >"$d/ocp-spool.txt" 2>&1
         docker exec "$c" sh -c 'cat /var/log/mail.log 2>/dev/null; journalctl -u postfix@- --no-pager 2>/dev/null' >"$d/postfix.txt" 2>&1
-        docker exec "$c" uustat -a >"$d/uustat-final.txt" 2>&1
         docker exec "$c" postqueue -p >"$d/postqueue-final.txt" 2>&1
         docker exec "$c" systemctl --no-pager status 'oceanmail-*' postfix >"$d/systemctl-status.txt" 2>&1
-        docker exec "$c" sh -c 'cat /etc/oceanmail/station.conf /etc/uucp/config /etc/uucp/port /etc/uucp/sys /etc/postfix/oceanmail-transport /etc/default/oceanmail-uucpd' >"$d/config.txt" 2>&1
+        docker exec "$c" sh -c 'cat /etc/oceanmail/station.conf /etc/postfix/oceanmail-transport /etc/default/oceanmail-ocp; postconf -M ocp/unix' >"$d/config.txt" 2>&1
         docker exec "$c" sh -c 'for f in /var/mail/*; do echo "--- $f"; cat "$f"; done' >"$d/mailboxes.txt" 2>&1
     done
     cp -f /tmp/mA.log "$EV/mercury-a.log" 2>/dev/null
@@ -61,12 +66,8 @@ fail() {
     printf 'FAIL: %s\n' "$1" >&2
     collect
     for c in "$A" "$B"; do
-        printf -- '--- %s: uustat -a, spool, UUCP log, mailboxes\n' "$c" >&2
-        docker exec "$c" sh -c 'uustat -a; find /var/spool/uucp -type f | head -40; tail -n 40 /var/log/uucp/Log /var/log/uucp/Debug 2>/dev/null; ls -l /var/mail; tail -n 60 /var/mail/uucp /var/mail/root 2>/dev/null; journalctl -t oceanmail-rmail --no-pager 2>/dev/null | tail -n 20
-            for d in /var/spool/uucp/.Failed/*/D./*; do [ -f "$d" ] || continue
-                echo "--- replay $d through rmail as uucp (stderr shown)"; head -n 3 "$d"
-                setpriv --reuid uucp --regid uucp --init-groups env -i PATH=/usr/lib/oceanmail /bin/sh -x /usr/lib/oceanmail/rmail bob@stationb.test <"$d"; echo "exit $?"
-            done' >&2 2>&1 || true
+        printf -- '--- %s: OCP spool, OCP journal, mailboxes\n' "$c" >&2
+        docker exec "$c" sh -c "find $SPOOL -type f | sort; journalctl -u oceanmail-ocp --no-pager -o cat | tail -n 60; ls -l /var/mail; postqueue -p" >&2 2>&1 || true
     done
     for f in "$EV"/*/journal.txt; do printf -- '--- tail %s (queue observer lines dropped)\n' "$f" >&2; grep -v 'queue observer' "$f" | tail -n 60 >&2; done
     exit 1
@@ -132,7 +133,7 @@ for c in "$A" "$B"; do
     docker exec "$c" dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' \
         oceanmail-station oceanmail-station-mail oceanmail-station-radio oceanmail-hermes-uucpd uucp mercury postfix \
         | tee "$EV/installed-${c#om-e2e-}.txt"
-    docker exec "$c" systemctl is-enabled oceanmail-station.service oceanmail-uucp-poll.timer \
+    docker exec "$c" systemctl is-enabled oceanmail-station.service oceanmail-ocp.service \
         || fail "package did not enable its units in $c"
 done
 
@@ -143,15 +144,15 @@ setup_station() { # container grid domain peer peer-domain tnc-port user
     docker exec "$c" oceanmail-peer add "$peer" --mail-domain "$pdomain"
     docker exec "$c" oceanmail-peer list | tee "$EV/peers-${grid}.txt"
     # The lab channel replaces the radio: rigctld and the packaged Mercury
-    # unit stay masked, and uucpd is pointed at this Station's lab modem.
+    # unit stay masked, and OCP is pointed at this Station's lab modem.
     docker exec "$c" systemctl mask oceanmail-mercury.service oceanmail-rigctld.service
     docker exec "$c" sh -ec "
-        printf 'UUCPD_OPTS=\"-a $GATEWAY -p $port -r vara -o none -f 2300\"\n' >>/etc/default/oceanmail-uucpd
+        printf 'OCP_TNC_PORT=$port\nOCEANMAIL_TNC_HOST=$GATEWAY\nOCP_OPTS=\"--poll-s 5 --pull-s 0\"\n' >>/etc/default/oceanmail-ocp
         printf 'OCEANMAIL_QUEUE_POLL_SECONDS=1\n' >>/etc/default/oceanmail-station
         touch /etc/oceanmail/radio.configured
         useradd --create-home --shell /usr/sbin/nologin $user
         systemctl restart oceanmail-station.service
-        systemctl enable --now oceanmail-uucpd.service"
+        systemctl restart oceanmail-ocp.service"
 }
 setup_station "$A" TESTA stationa.test testb stationb.test 8300 alice
 setup_station "$B" testb stationb.test testa stationa.test 8400 bob
@@ -165,65 +166,55 @@ printf '%s\n' "$SUGGESTED" | tee "$EV/interim-name.txt" | grep -Eq '^seawitch-[a
     || fail "interim boat-name rule (ADR-011) produced '$SUGGESTED'"
 printf 'PASS: interim Grid name for a boat with no call sign: %s\n' "$SUGGESTED"
 for c in "$A" "$B"; do
-    wait_for 30 "uucpd running in $c" docker exec "$c" systemctl is-active --quiet oceanmail-uucpd.service
+    wait_for 30 "oceanmail-ocp running in $c" docker exec "$c" systemctl is-active --quiet oceanmail-ocp.service
     wait_for 30 "station API in $c" docker exec "$c" curl -fsS http://127.0.0.1:8080/api/v1/health
 done
 sleep 5
 for c in "$A" "$B"; do
-    docker exec "$c" ss -tnp | tee "$EV/tnc-${c#om-e2e-}.txt" | grep -q uucpd || fail "uucpd in $c not connected to its lab modem"
+    wait_for 60 "oceanmail-ocp in $c listening on its lab modem" docker exec "$c" sh -c \
+        'journalctl -u oceanmail-ocp --no-pager -o cat | grep -q ": listening"'
+    docker exec "$c" ss -tnp | tee "$EV/tnc-${c#om-e2e-}.txt" | grep -q oceanmail-ocp || fail "oceanmail-ocp in $c not connected to its lab modem"
 done
-printf 'PASS: packaged uucpd services connected to the lab modem\n'
+printf 'PASS: packaged oceanmail-ocp services connected to the lab modem\n'
 
-# The lab modem takes ~10 s to tear a link down after a session. A call placed
-# before both uucpd have finished cleanup fails ("Line disconnected") and
-# UUCP then waits out its retry time, so wait for the link to go idle first.
+# One TNC client per Station answers and places calls. Each session's end
+# is logged as "teardown:"; wait until every CONNECTED has its teardown.
 link_idle() {
     local c
     for c in "$A" "$B"; do
-        wait_for 60 "uucpd in $c finished the previous link" docker exec "$c" sh -c \
-            '[ "$(journalctl -u oceanmail-uucpd --no-pager -o cat | grep -c "TNC: CONNECTED")" -le "$(journalctl -u oceanmail-uucpd --no-pager -o cat | grep -c "Connection cleanup complete")" ]'
+        wait_for 120 "oceanmail-ocp in $c finished the previous link" docker exec "$c" sh -c \
+            '[ "$(journalctl -u oceanmail-ocp --no-pager -o cat | grep -c "CONNECTED ")" -le "$(journalctl -u oceanmail-ocp --no-pager -o cat | grep -c "teardown:")" ]'
     done
+    sleep 10 # the lab modem needs ~10 s to tear a link down
 }
 
-send_and_deliver() { # from-container to-container from to msgid subject mailbox-user
-    local fc="$1" tc="$2" from="$3" to="$4" mid="$5" subj="$6" mbox="$7" tag="$8"
-    section "$tag: $from -> $to"
-    # Hold the uucp transport so the Station observer sees the message in
-    # Postfix before it moves on (it polls once a second).
-    docker exec "$fc" sh -ec 'postconf -e "defer_transports = uucp"; postfix reload' >/dev/null
-    docker exec -i "$fc" /usr/sbin/sendmail -i -f "$from" "$to" <<EOF
-From: <$from>
-To: <$to>
+submit() { # container from to msgid subject tag
+    docker exec -i "$1" /usr/sbin/sendmail -i -f "$2" "$3" <<EOF
+From: <$2>
+To: <$3>
 Date: $(date -Ru)
-Message-ID: $mid
-Subject: $subj
+Message-ID: $4
+Subject: $5
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 
-OceanMail packaged-Station INTEGRATION test $RUN_ID ($tag).
+OceanMail packaged-Station INTEGRATION test $RUN_ID ($6).
 Lab channel only. Not on air.
 EOF
-    wait_for 30 "Station observer saw the message in Postfix ($tag)" docker exec "$fc" sh -c \
-        "curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q '$to'"
-    docker exec "$fc" sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
-    # Taylor UUCP queues the job as a C. command file in the peer's spool.
-    wait_for 60 "Postfix handed the message to UUCP ($tag)" docker exec "$fc" sh -c \
-        'find /var/spool/uucp -type f -name "C.*" | grep -q .'
-    docker exec "$fc" sh -c 'uustat -a; find /var/spool/uucp -type f' | tee "$EV/uustat-queued-$tag.txt"
-    if docker exec "$tc" grep -qs "$mid" "/var/mail/$mbox"; then
-        fail "mail delivered before any UUCP call ($tag)"
-    fi
-    # One pass of the packaged poll service: uucico calls the peer with work.
-    link_idle
-    local t0=$SECONDS
-    timeout "$SESSION_TIMEOUT" docker exec "$fc" systemctl start oceanmail-uucp-poll.service \
-        || fail "uucp poll service failed or timed out ($tag)"
-    printf 'uucico session took %ss\n' "$((SECONDS - t0))" | tee "$EV/session-seconds-$tag.txt"
-    wait_for 120 "far-side mailbox has $mid ($tag)" docker exec "$tc" grep -q "$mid" "/var/mail/$mbox"
-    docker exec "$fc" sh -c 'find /var/spool/uucp -type f -name "C.*" | wc -l' | tee "$EV/uustat-after-$tag.txt"
-    [ "$(cat "$EV/uustat-after-$tag.txt")" = 0 ] || fail "UUCP job still queued after delivery ($tag)"
-    docker exec "$fc" curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history >"$EV/history-$tag.json"
-    python3 - "$EV/history-$tag.json" "$to" <<'PY' || fail "Station evidence did not record left_postfix_queue ($tag)"
+}
+
+# Postfix hands the message to the ocp pipe, which queues one item file.
+queued() { # container peer count
+    docker exec "$1" sh -c "[ \"\$(find $SPOOL/out/$2 -maxdepth 1 -type f ! -name '.*' | wc -l)\" -ge $3 ]"
+}
+
+queue_empty() { # container peer
+    ! docker exec "$1" sh -c "find $SPOOL/out/$2 -maxdepth 1 -type f ! -name '.*'" | grep -q .
+}
+
+evidence_left_postfix() { # container recipient tag
+    docker exec "$1" curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history >"$EV/history-$3.json"
+    python3 - "$EV/history-$3.json" "$2" <<'PY' || fail "Station evidence did not record left_postfix_queue ($3)"
 import json, sys
 hist = json.load(open(sys.argv[1]))
 jobs = [j for j in hist["jobs"] if any(r.get("address") == sys.argv[2] for r in j["recipients"])]
@@ -231,27 +222,74 @@ assert jobs, "no job for recipient"
 assert any(j["evidence_state"] == "left_postfix_queue" for j in jobs), [j["evidence_state"] for j in jobs]
 print("Station evidence:", [(j["queue_id"], j["evidence_state"]) for j in jobs])
 PY
-    printf 'PASS (%s): far-side mailbox holds %s; sender Station recorded only left_postfix_queue\n' "$tag" "$mid"
 }
 
-send_and_deliver "$A" "$B" alice@stationa.test bob@stationb.test "$MSG_ID" "Packaged Station e2e" bob forward
-send_and_deliver "$B" "$A" bob@stationb.test alice@stationa.test "$REPLY_ID" "Re: Packaged Station e2e" alice reply
+calls_by() { # container: completed caller sessions
+    docker exec "$1" sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep -c "call [a-z0-9-]*: rc="' || true
+}
+
+section "forward: alice@stationa.test -> bob@stationb.test"
+# A's link is stopped so the message provably waits in the OCP queue, and
+# Postfix is held so the Station observer sees it first (it polls each second).
+ina systemctl stop oceanmail-ocp.service
+ina sh -ec 'postconf -e "defer_transports = ocp"; postfix reload' >/dev/null
+submit "$A" alice@stationa.test bob@stationb.test "$MSG_ID" "Packaged Station e2e" forward
+wait_for 30 "Station observer saw the message in Postfix (forward)" ina sh -c \
+    "curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q bob@stationb.test"
+ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
+wait_for 60 "Postfix handed the message to the OCP queue (forward)" queued "$A" testb 1
+ina sh -c "ls -l $SPOOL/out/testb" | tee "$EV/ocp-queued-forward.txt"
+if inb grep -qs "$MSG_ID" /var/mail/bob; then fail "mail delivered before any OCP call (forward)"; fi
+link_idle
+t0=$SECONDS
+ina systemctl start oceanmail-ocp.service
+wait_for "$SESSION_TIMEOUT" "far-side mailbox has $MSG_ID (forward)" inb grep -q "$MSG_ID" /var/mail/bob
+printf 'OCP call and hand-off took %ss\n' "$((SECONDS - t0))" | tee "$EV/session-seconds-forward.txt"
+wait_for 120 "A recorded custody and moved the item to sent (forward)" queue_empty "$A" testb
+evidence_left_postfix "$A" bob@stationb.test forward
+printf 'PASS (forward): far-side mailbox holds %s; sender Station recorded only left_postfix_queue\n' "$MSG_ID"
+
+section "two-way: one call from A sends a second message and pulls B's reply"
+link_idle
+# B answers calls but never places one (poll far longer than this test), so
+# its reply can only reach A by being pulled during A's call.
+inb sh -ec "sed -i 's/^OCP_OPTS=.*/OCP_OPTS=\"--poll-s 100000 --pull-s 0\"/' /etc/default/oceanmail-ocp
+            systemctl restart oceanmail-ocp.service"
+wait_for 60 "oceanmail-ocp in B listening again" inb sh -c \
+    '[ "$(journalctl -u oceanmail-ocp --no-pager -o cat | grep -c ": listening")" -ge 2 ]'
+ina systemctl stop oceanmail-ocp.service
+submit "$B" bob@stationb.test alice@stationa.test "$REPLY_ID" "Re: Packaged Station e2e" reply
+wait_for 60 "B queued the reply for A" queued "$B" testa 1
+CALLS_BEFORE="$(calls_by "$A")"
+submit "$A" alice@stationa.test bob@stationb.test "$MSG2_ID" "Packaged Station e2e 2" second
+wait_for 60 "A queued the second message" queued "$A" testb 1
+sleep 5
+if ina grep -qs "$REPLY_ID" /var/mail/alice; then fail "reply delivered before A called"; fi
+t0=$SECONDS
+ina systemctl start oceanmail-ocp.service
+wait_for "$SESSION_TIMEOUT" "far-side mailbox has $MSG2_ID (second)" inb grep -q "$MSG2_ID" /var/mail/bob
+wait_for 120 "A's mailbox has the pulled reply $REPLY_ID" ina grep -q "$REPLY_ID" /var/mail/alice
+printf 'two-way call and hand-offs took %ss\n' "$((SECONDS - t0))" | tee "$EV/session-seconds-two-way.txt"
+CALLS_AFTER="$(calls_by "$A")"
+[ "$((CALLS_AFTER - CALLS_BEFORE))" = 1 ] || fail "expected one call from A, saw $((CALLS_AFTER - CALLS_BEFORE))"
+[ "$(calls_by "$B")" = 0 ] || fail "B placed a call; the reply must come back inside A's call"
+ina sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep "call testb: "' | tee "$EV/two-way-call.txt"
+tail -n 2 "$EV/two-way-call.txt" | grep -q "pulled 1" || fail "A's call did not report pulling the reply"
+wait_for 120 "B moved the reply to sent after A's custody" queue_empty "$B" testa
+printf 'PASS (two-way): one call from A delivered %s to bob and pulled %s to alice\n' "$MSG2_ID" "$REPLY_ID"
 
 section "Refusals"
-# A peer may run only rmail.
-if inb uux -r - 'testa!uname' </dev/null 2>"$EV/uux-refused.txt"; then
-    link_idle
-    timeout "$SESSION_TIMEOUT" docker exec "$B" systemctl start oceanmail-uucp-poll.service || true
-    # testa runs uuxqt only once its side of the call has ended.
-    wait_for 120 "testa uuxqt handled the uname request" ina sh -c \
-        '! find /var/spool/uucp/testb -type f -name "X.*" | grep -q .'
-    ina sh -c 'grep -Ei "permit|denied|not allowed" /var/log/uucp/Log' | tee "$EV/uuxqt-refused.txt" \
-        || fail "testa ran or did not log refusing a non-rmail command"
+if ina /usr/bin/oceanmail-ocp enqueue "$SPOOL" nopeer alice@stationa.test bob@stationb.test </dev/null 2>"$EV/enqueue-refused.txt"; then
+    fail "enqueue accepted mail for an unknown peer"
 fi
-printf 'PASS: peers can run rmail only\n'
+if printf 'x\n' | docker exec -i "$A" /usr/bin/oceanmail-ocp enqueue "$SPOOL" testb alice@stationa.test -oQ/tmp 2>>"$EV/enqueue-refused.txt"; then
+    fail "enqueue accepted an option-shaped recipient"
+fi
+printf 'PASS: enqueue refuses unknown peers and option-shaped recipients\n'
 
 collect
 section "PASS"
 printf 'PASS: two Stations installed from .debs under systemd exchanged mail both ways over\n'
-printf '      Postfix -> UUCP -> HERMES uucpd -> Mercury (lab audio loop) -> rmail -> Postfix mailbox.\n'
-printf '      Evidence class: INTEGRATION. Lab channel, no radio, not on air.\n'
+printf '      Postfix -> OCP 0.2 (oceanmail-ocp) -> Mercury (lab audio loop) -> Postfix mailbox,\n'
+printf '      the reply pulled inside the caller session. Evidence class: INTEGRATION.\n'
+printf '      Lab channel, no radio, not on air.\n'

@@ -13,7 +13,7 @@ use super::session::{LinkProgress, LinkSignals};
 use std::{
     future::Future,
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -55,8 +55,15 @@ fn ts() -> String {
     )
 }
 
-fn loopback(port: u16) -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+/// The TNC address: loopback, unless `OCEANMAIL_TNC_HOST` names another
+/// host (the packaged two-Station lab test reaches a shared lab modem on the
+/// Docker host this way). Mercury itself serves one TNC client either way.
+fn loopback(port: u16) -> (String, u16) {
+    let host = std::env::var("OCEANMAIL_TNC_HOST")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| Ipv4Addr::LOCALHOST.to_string());
+    (host, port)
 }
 
 /// Parse a `BUFFER n` line.
@@ -374,10 +381,159 @@ where
     }
 }
 
+/// What [`StationTnc::next_event`] saw.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TncEvent {
+    /// A peer connected to us; carries its call sign from the `CONNECTED`
+    /// line (the token that is not our own).
+    Inbound(String),
+    /// Nothing happened within the wait.
+    Idle,
+    /// The TNC control connection closed.
+    Closed,
+}
+
+/// The peer named on a `CONNECTED a b [bw]` line: the call sign that is
+/// not `mycall` (case-insensitive), lowercased as Grid names are (ADR-011).
+/// `None` when the line names no other.
+pub fn connected_peer(line: &str, mycall: &str) -> Option<String> {
+    let mut t = line.split_whitespace();
+    if t.next() != Some("CONNECTED") {
+        return None;
+    }
+    let (a, b) = (t.next()?, t.next());
+    [Some(a), b]
+        .into_iter()
+        .flatten()
+        .find(|c| !c.eq_ignore_ascii_case(mycall))
+        .map(str::to_ascii_lowercase)
+}
+
+/// One Station's single TNC client that both answers and places calls
+/// (Mercury serves one TNC client, as HERMES uucpd does for UUCP). Every
+/// session gets a fresh data connection.
+pub struct StationTnc {
+    port: u16,
+    mycall: String,
+    pub ctl: Control,
+    data: Option<TcpStream>,
+}
+
+impl StationTnc {
+    /// Connect, set MYCALL, LISTEN ON and open the data port.
+    pub async fn open(port: u16, mycall: &str) -> io::Result<Self> {
+        let mut ctl = Control::connect(port).await?;
+        ctl.send(&format!("MYCALL {mycall}")).await?;
+        ctl.send("LISTEN ON").await?;
+        let data = open_data(port).await?;
+        eprintln!(
+            "[ocp tnc {}] Station on TNC port {port} as {mycall}: listening",
+            ts()
+        );
+        Ok(Self {
+            port,
+            mycall: mycall.to_string(),
+            ctl,
+            data: Some(data),
+        })
+    }
+
+    /// Wait up to `limit` for an inbound session.
+    pub async fn next_event(&mut self, limit: Duration) -> TncEvent {
+        let mycall = self.mycall.clone();
+        match self
+            .ctl
+            .wait_line(|l| l.starts_with("CONNECTED"), limit)
+            .await
+        {
+            Some(l) => {
+                eprintln!("[ocp tnc {}] inbound {l}", ts());
+                TncEvent::Inbound(connected_peer(&l, &mycall).unwrap_or_default())
+            }
+            None if self.ctl.lines.is_closed() => TncEvent::Closed,
+            None => TncEvent::Idle,
+        }
+    }
+
+    /// Place a call to `peer`. `true` once CONNECTED.
+    pub async fn dial(&mut self, peer: &str, attempts: u32, limit: Duration) -> io::Result<bool> {
+        self.ctl.send("LISTEN OFF").await?;
+        for attempt in 1..=attempts.max(1) {
+            self.ctl
+                .send(&format!("CONNECT {} {peer}", self.mycall))
+                .await?;
+            let ln = self
+                .ctl
+                .wait_line(|l| l.starts_with("CONNECTED") || l == "DISCONNECTED", limit)
+                .await;
+            if ln.as_deref().is_some_and(|l| l.starts_with("CONNECTED")) {
+                eprintln!(
+                    "[ocp tnc {}] {} (attempt {attempt})",
+                    ts(),
+                    ln.as_deref().unwrap_or("")
+                );
+                return Ok(true);
+            }
+            eprintln!(
+                "[ocp tnc {}] connect {peer} attempt {attempt}: {ln:?}",
+                ts()
+            );
+            if self.ctl.lines.is_closed() {
+                break;
+            }
+        }
+        self.ctl.send("LISTEN ON").await?;
+        Ok(false)
+    }
+
+    /// The data stream of the current session.
+    pub fn data(&mut self) -> io::Result<&mut TcpStream> {
+        self.data
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no TNC data port"))
+    }
+
+    /// End the current session: let Mercury drain its buffer (up to
+    /// `drain_limit`), DISCONNECT, open a fresh data connection and listen
+    /// again. An error means the data port could not be reopened.
+    pub async fn end_session(&mut self, drain_limit: Duration) -> io::Result<()> {
+        self.ctl.drain_and_disconnect(drain_limit).await;
+        drop(self.data.take());
+        for _ in 0..60 {
+            match open_data(self.port).await {
+                Ok(d) if !refused_by_peer(&d).await => {
+                    self.data = Some(d);
+                    self.ctl.send("LISTEN ON").await?;
+                    return Ok(());
+                }
+                _ => sleep(Duration::from_secs(1)).await,
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "could not reopen the TNC data port",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn connected_line_names_the_peer() {
+        assert_eq!(
+            connected_peer("CONNECTED testb testa 2300", "testa").as_deref(),
+            Some("testb")
+        );
+        assert_eq!(
+            connected_peer("CONNECTED TESTA testb 2300", "testa").as_deref(),
+            Some("testb")
+        );
+        assert_eq!(connected_peer("CONNECTED testa", "testa"), None);
+        assert_eq!(connected_peer("BUFFER 0", "testa"), None);
+    }
 
     #[test]
     fn buffer_lines() {

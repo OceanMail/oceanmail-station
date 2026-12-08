@@ -8,7 +8,7 @@ Debian packages under systemd; containers are for the lab only.
 | `oceanmail-station` | amd64/arm64 | Station service, evidence tools, `oceanmail-station.service`, `oceanmail` user |
 | `oceanmail-hermes-uucpd` | amd64/arm64 | HERMES `uucpd`/`uuport` at the exact pin with the tracked retirement patch (only these two binaries) |
 | `oceanmail-station-radio` | all | `oceanmail-rigctld`, `oceanmail-mercury`, `oceanmail-uucpd` units, `/etc/oceanmail/mercury.ini`, `oceanmail-radio` user |
-| `oceanmail-station-mail` | all | `oceanmail-station-setup`, `oceanmail-peer`, the peer-only `rmail`, `oceanmail-uucp-poll.timer` |
+| `oceanmail-station-mail` | all | `oceanmail-station-setup`, `oceanmail-peer`, `oceanmail-ocp.service` (OCP mail link); the old UUCP `rmail` and `oceanmail-uucp-poll.timer` are shipped but not enabled |
 | `uucp` | amd64/arm64 | Rhizomatica Taylor UUCP fork, built from its own `debian/` (`BUILD_UUCP=1`) |
 | `mercury` | amd64/arm64 | Unmodified Rhizomatica Mercury v1.9.27 CLI daemon via upstream `make install` (`BUILD_MERCURY=1`). Upstream v1.9.27 publishes no Linux `.deb`, and its `debian/` also builds the Go GUI |
 
@@ -50,25 +50,33 @@ domains through `transport_maps`. The Grid name is fixed after setup; a
 second run with another name is refused without `--force`.
 Vessels with no call sign use `--boat-name "Sea Witch"`, which draws the ADR-011 interim name (`seawitch-` plus 4 voice-friendly characters); `--suggest-name` prints one without changing anything.
 
-`oceanmail-peer add` writes the peer's UUCP system block (calls through
-`HFP`; the peer may run only `/usr/lib/oceanmail/rmail`, which hands mail to
-Postfix and accepts no options) and its Postfix transport entry. ADR-011
-leaves the internal form of Grid addresses open, so neither tool invents a
-domain: the operator gives it.
+`oceanmail-peer add` creates the peer's OCP queue
+(`/var/spool/oceanmail/ocp/out/PEER`) and its Postfix transport entry
+(`DOMAIN ocp:PEER`). Postfix's `ocp` pipe runs `oceanmail-ocp enqueue`, which
+queues each message as one OCP mail item. ADR-011 leaves the internal form of
+Grid addresses open, so neither tool invents a domain: the operator gives it.
 
-`oceanmail-uucp-poll.timer` runs one `uucico -r1` pass every 3 minutes, which
-calls each peer with queued work. Taylor UUCP's own retry wait still applies.
-Nothing is called before `/etc/oceanmail/radio.configured` exists.
+`oceanmail-ocp.service` is the Station's one Mercury TNC client. It answers
+calls from known peers (those with a queue directory) and calls a peer when
+mail is queued for it (`--poll-s`, default 30 s) or a pull is due
+(`--pull-s`, default 3600 s). Every call is an OCP 0.2 two-way session: queued
+mail goes out and everything the peer has queued for this Station is pulled
+in the same call. Received items are handed to Postfix with `sendmail`
+(logged as `handed_to_postfix`, not delivery). It conflicts with
+`oceanmail-uucpd.service` (Mercury serves one TNC client). Nothing starts
+before `/etc/oceanmail/radio.configured` exists. Settings:
+`/etc/default/oceanmail-ocp`.
 
 CI (`station-debs.yml`, job `packaged-mail`) boots two Debian 13 containers
 with systemd, installs these packages with apt, sets them up with only these
-tools, and sends mail both ways through Postfix, UUCP, HERMES uucpd and the
-pinned Mercury over a PulseAudio loop (the radio units are masked there).
+tools, and sends mail both ways through Postfix, OCP (`oceanmail-ocp`) and the
+pinned Mercury over a PulseAudio loop (the radio units are masked there); the
+reply is pulled inside the caller's session.
 INTEGRATION evidence, not RF.
 
 ## Not yet packaged
 
-- Scheduling calls by band, link state or Station policy; the timer is a
+- Scheduling calls by band, link state or Station policy; the OCP link is a
   plain poll.
 - Postfix submission. When it is packaged, submission must require SMTP AUTH
   for every client (`smtpd_sasl_auth_enable=yes`,
@@ -77,6 +85,6 @@ INTEGRATION evidence, not RF.
   authenticated sender account Postfix records in the queue file. The lab
   images accept unauthenticated mail from `mynetworks` and are not a template
   for the boat.
-- The mail compression path between Postfix and UUCP.
+- Compression of OCP mail items.
 - Hard power-cut, thermal and real-radio qualification. CI proves build,
   install and loopback process wiring only; it is not RF or product evidence.

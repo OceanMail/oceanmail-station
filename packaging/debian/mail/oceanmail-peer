@@ -1,16 +1,16 @@
 #!/bin/sh
 # oceanmail-peer: manage the Stations this Station exchanges mail with over
-# the running UUCP path.
+# OCP (oceanmail-ocp.service).
 #
 #   oceanmail-peer add GRID-NAME --mail-domain DOMAIN [--default-route]
 #   oceanmail-peer remove GRID-NAME
 #   oceanmail-peer list
 #
-# add      writes a UUCP system block for GRID-NAME (calls go through port HFP,
-#          i.e. HERMES uuport/uucpd and the modem) and routes DOMAIN to it in
-#          Postfix. --default-route also sends all other non-local mail to this
-#          peer (a gateway Station). The only command a peer may run here is
-#          rmail, and it can only deliver mail.
+# add      creates GRID-NAME's OCP queue and routes DOMAIN to it in Postfix
+#          (transport ocp:GRID-NAME). Only known peers may call this Station.
+#          --default-route also sends all other non-local mail to this peer
+#          (a gateway Station). A UUCP system block is still written for the
+#          old UUCP path (not enabled; to be removed).
 # remove   deletes both again.
 #
 # Peers are named by Grid name (ADR-011). Addresses never carry routes
@@ -19,6 +19,7 @@ set -eu
 
 UUCP_SYS=/etc/uucp/sys
 TRANSPORT=/etc/postfix/oceanmail-transport
+OCP_SPOOL=/var/spool/oceanmail/ocp
 CONF=/etc/oceanmail/station.conf
 BEGIN='# >>> oceanmail-peer'
 END='# <<< oceanmail-peer'
@@ -54,7 +55,7 @@ strip_peer() { # name: remove its sys block and transport lines
         $0 == e {skip=0; next}
         !skip {print}' "$UUCP_SYS" >"$tmp"
     cat "$tmp" >"$UUCP_SYS"
-    awk -v t="uucp:$1" '$2 != t {print}' "$TRANSPORT" >"$tmp"
+    awk -v u="uucp:$1" -v o="ocp:$1" '$2 != u && $2 != o {print}' "$TRANSPORT" >"$tmp"
     cat "$tmp" >"$TRANSPORT"
     rm -f "$tmp"
 }
@@ -83,7 +84,7 @@ add)
     LOCAL="$(sed -n 's/^mail_domain=//p' "$CONF")"
     [ "$DOMAIN" != "$LOCAL" ] || die "$DOMAIN is this Station's own mail domain"
     # The same domain must not point at two next hops.
-    if awk -v d="$DOMAIN" -v t="uucp:$NAME" '$1 == d && $2 != t {f=1} END {exit !f}' "$TRANSPORT"; then
+    if awk -v d="$DOMAIN" -v t="ocp:$NAME" '$1 == d && $2 != t {f=1} END {exit !f}' "$TRANSPORT"; then
         die "$DOMAIN is already routed to another peer; remove that peer first"
     fi
     strip_peer "$NAME"
@@ -103,13 +104,14 @@ command-path /usr/lib/oceanmail
 commands rmail
 $END $NAME
 EOF
-    printf '%s uucp:%s\n' "$DOMAIN" "$NAME" >>"$TRANSPORT"
+    install -d -o oceanmail -g oceanmail -m 0750 "$OCP_SPOOL" "$OCP_SPOOL/out" "$OCP_SPOOL/out/$NAME"
+    printf '%s ocp:%s\n' "$DOMAIN" "$NAME" >>"$TRANSPORT"
     if [ "$DEFAULT" = 1 ]; then
         awk '$1 != "*" {print}' "$TRANSPORT" >"$TRANSPORT.tmp" && cat "$TRANSPORT.tmp" >"$TRANSPORT" && rm -f "$TRANSPORT.tmp"
-        printf '* uucp:%s\n' "$NAME" >>"$TRANSPORT"
+        printf '* ocp:%s\n' "$NAME" >>"$TRANSPORT"
     fi
     reload_postfix
-    printf 'Peer %s added: mail for %s%s goes to it over UUCP.\n' "$NAME" "$DOMAIN" \
+    printf 'Peer %s added: mail for %s%s goes to it over OCP.\n' "$NAME" "$DOMAIN" \
         "$([ "$DEFAULT" = 1 ] && printf ' (and all other non-local mail)')"
     ;;
 remove)
@@ -119,12 +121,15 @@ remove)
     grep -qx "$BEGIN $NAME" "$UUCP_SYS" || die "no such peer: $NAME"
     strip_peer "$NAME"
     reload_postfix
-    printf 'Peer %s removed. Mail already queued in UUCP for it stays queued (uustat -s %s).\n' "$NAME" "$NAME"
+    # The queue directory stays, so a call from the removed peer is refused
+    # only once it is empty and gone; queued mail is not deleted.
+    rmdir "$OCP_SPOOL/out/$NAME" 2>/dev/null || true
+    printf 'Peer %s removed. Mail already queued for it stays in %s/out/%s.\n' "$NAME" "$OCP_SPOOL" "$NAME"
     ;;
 list)
     [ -f "$UUCP_SYS" ] || exit 0
     sed -n "s/^$BEGIN //p" "$UUCP_SYS" | while read -r name; do
-        domains="$(awk -v t="uucp:$name" '$2 == t {printf "%s%s", sep, $1; sep=","}' "$TRANSPORT" 2>/dev/null)"
+        domains="$(awk -v t="ocp:$name" '$2 == t {printf "%s%s", sep, $1; sep=","}' "$TRANSPORT" 2>/dev/null)"
         printf '%s\t%s\n' "$name" "${domains:--}"
     done
     ;;

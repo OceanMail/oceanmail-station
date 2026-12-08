@@ -1,0 +1,10 @@
+# oceanmail-ocp.service settings.
+# Mercury TNC control port (data port is the next one).
+#OCP_TNC_PORT=8300
+# TNC host; loopback unless set (lab only: a shared lab modem).
+#OCEANMAIL_TNC_HOST=127.0.0.1
+# Extra options: --poll-s (check the outbound queue, default 30),
+# --pull-s (call each peer at least this often to pull its mail even with
+# nothing to send, default 3600, 0 = only when there is mail to send),
+# --connect-attempts, --progress-s, --band.
+#OCP_OPTS="--poll-s 30 --pull-s 3600"
