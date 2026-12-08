@@ -47,7 +47,7 @@ progress and backoff policy. Unknown or unvalidated work must remain ineligible.
 
 `Run.max_duration` is an upper bound for the policy turn. An adapter must enforce
 safe bounded batches, reserve essential ACK/teardown time, and call again when
-work completes or eligibility changes. This module does not interrupt HERMES,
+work completes or eligibility changes. This module does not interrupt OCP or Mercury,
 implement ARQ, inspect payloads, create queues, grant custody, or prove receipt.
 It cannot discover an Emergency on another channel. Clock ticks and decisions
 are not RF metering evidence.

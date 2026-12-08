@@ -2,7 +2,9 @@
 
 - **Status:** Research / future Station requirements
 - **Source:** reconciled from OceanMail 0.1 HF/rendezvous/modem research and retired 0.2 RF/VHF design discussion
-- **Boundary:** this does not modify the current HERMES/Mercury proof path.
+- **Boundary:** this does not modify the current OCP-over-Mercury Station path.
+
+> 2026-12-08: the Station runs on OCP over Mercury only since the UUCP removal ([#94](https://github.com/OceanMail/oceanmail-station/pull/94)). HERMES/UUCP references below that are not rewritten describe the earlier proof path historically.
 
 ## Purpose
 
@@ -26,7 +28,7 @@ Where the selected link provides them, the modem/link layer owns behavior such a
 
 OceanMail Station owns durable job state, scheduling/policy, application/service handoff, evidence capture, and continuation across lost sessions—not a second fine-grained ARQ system.
 
-This is consistent with the current HERMES/Mercury proof architecture.
+This is consistent with the current OCP-over-Mercury Station architecture.
 
 ## Half-duplex assumption
 

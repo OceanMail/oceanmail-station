@@ -90,7 +90,7 @@ OceanMail Station must continue communications when user clients disconnect or p
 
 At the same time, "Station can transport a user's already-authorized work" must not automatically mean "Station management can display that user's private plaintext."
 
-The implementation must explicitly document what plaintext must transiently exist for SMTP/Postfix/UUCP/Dovecot operation and minimize its lifetime and accessibility. Product-level Station Admin rights must never be treated as a mailbox decryption entitlement.
+The implementation must explicitly document what plaintext must transiently exist for SMTP/Postfix/OCP spool/Dovecot operation and minimize its lifetime and accessibility. Product-level Station Admin rights must never be treated as a mailbox decryption entitlement.
 
 An operating-system root compromise is a stronger threat than a Station-management role and may be able to observe process memory or transient plaintext on a running system. Phase 4 should minimize this exposure, but must not falsely claim that application-level role separation makes a fully compromised running host safe.
 
