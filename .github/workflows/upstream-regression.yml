@@ -1,10 +1,26 @@
 name: HERMES and Mercury upstream regression
 
+# Runs only when the HERMES or Mercury pins, patches or their test scripts
+# change (not a required check). Run it by hand with workflow_dispatch.
 on:
   pull_request:
     branches: [main]
+    paths:
+      - ".github/workflows/upstream-regression.yml"
+      - "lab/phase1/**"
+      - "lab/phase4i-mercury/**"
+      - "scripts/hermes-session-regression/**"
+      - "scripts/*hermes*"
+      - "scripts/*mercury*"
   push:
     branches: [main]
+    paths:
+      - ".github/workflows/upstream-regression.yml"
+      - "lab/phase1/**"
+      - "lab/phase4i-mercury/**"
+      - "scripts/hermes-session-regression/**"
+      - "scripts/*hermes*"
+      - "scripts/*mercury*"
   workflow_dispatch:
 
 permissions:
@@ -57,11 +73,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Current pin only (v1.9.27). The older revisions were compared in
+        # the 2026-09 verification and the 2026-12 pin refresh.
         sha:
-          - 4eac25e06a0c88996621bc74af5b7b2f0d353848
-          - f8e3935909f845e99d783b7ff99be86c4cebb910
-          - 8a47831882c9751b1fee5bcbf5f9de11fb46ac4b
-          - 638193b9a9cc5ab15f272805af116e94b2fdf4c6
           - 2433fa0d2141af4671b5b0d0391566667720c1c5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

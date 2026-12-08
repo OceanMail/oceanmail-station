@@ -6,8 +6,32 @@ name: Station Debian packages (amd64 + native arm64)
 
 on:
   pull_request:
+    paths:
+      - ".github/workflows/station-debs.yml"
+      - "packaging/**"
+      - "src/**"
+      - "ocp/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - "lab/phase1/**"
+      - "lab/phase4i-mercury/**"
+      - "scripts/phase4i-mercury-container-entrypoint.sh"
+      - "scripts/phase4i-mercury-docker-loop.sh"
   push:
     branches: [main]
+    paths:
+      - ".github/workflows/station-debs.yml"
+      - "packaging/**"
+      - "src/**"
+      - "ocp/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - "lab/phase1/**"
+      - "lab/phase4i-mercury/**"
+      - "scripts/phase4i-mercury-container-entrypoint.sh"
+      - "scripts/phase4i-mercury-docker-loop.sh"
   workflow_dispatch:
 
 permissions:
