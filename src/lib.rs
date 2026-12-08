@@ -42,6 +42,86 @@ pub mod station_policy;
 pub mod status_api;
 pub mod submission;
 
+#[cfg(test)]
+mod loopback_guard_tests {
+    use super::check_loopback_headers;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    fn h(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for (k, v) in pairs {
+            m.insert(*k, HeaderValue::from_static(v));
+        }
+        m
+    }
+
+    #[test]
+    fn loopback_hosts_and_origins_pass() {
+        for host in [
+            "127.0.0.1:8080",
+            "127.0.0.1",
+            "localhost:8080",
+            "LOCALHOST",
+            "[::1]:8080",
+            "[::1]",
+            "127.1.2.3:1",
+        ] {
+            assert_eq!(
+                check_loopback_headers(&h(&[("host", host)])),
+                Ok(()),
+                "{host}"
+            );
+        }
+        assert_eq!(check_loopback_headers(&h(&[])), Ok(()));
+        assert_eq!(
+            check_loopback_headers(&h(&[
+                ("host", "127.0.0.1:8080"),
+                ("origin", "http://localhost:8080"),
+                ("sec-fetch-site", "same-origin")
+            ])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn forged_or_cross_site_requests_are_refused() {
+        for host in [
+            "evil.example",
+            "evil.example:8080",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example",
+            "10.0.0.5:8080",
+            "[::2]:80",
+            "::1",
+            "127.0.0.1:80x",
+            "[::1]x",
+        ] {
+            assert!(
+                check_loopback_headers(&h(&[("host", host)])).is_err(),
+                "{host}"
+            );
+        }
+        for origin in [
+            "http://evil.example",
+            "null",
+            "https://127.0.0.1.evil.example",
+            "file://",
+            "http://localhost/x",
+        ] {
+            assert!(
+                check_loopback_headers(&h(&[("host", "127.0.0.1:8080"), ("origin", origin)]))
+                    .is_err(),
+                "{origin}"
+            );
+        }
+        assert!(check_loopback_headers(&h(&[
+            ("host", "127.0.0.1"),
+            ("sec-fetch-site", "cross-site")
+        ]))
+        .is_err());
+    }
+}
+
 pub type AnyError = Box<dyn Error + Send + Sync>;
 
 pub const API_VERSION: &str = "v1";
@@ -210,6 +290,71 @@ pub fn build_health_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Loopback request guard (station #11). Not authentication: it only stops
+/// a browser from reaching the loopback API from another site. A request is
+/// refused with 403 when its `Host` is not a loopback name (DNS rebinding),
+/// its `Origin` is present and not a loopback origin, or `Sec-Fetch-Site`
+/// says `cross-site`. Requests without these headers (curl, scripts) pass.
+pub fn check_loopback_headers(h: &axum::http::HeaderMap) -> Result<(), &'static str> {
+    use axum::http::header::{HOST, ORIGIN};
+    if let Some(host) = h.get(HOST) {
+        let host = host.to_str().map_err(|_| "Host is not ASCII")?;
+        if !is_loopback_authority(host) {
+            return Err("Host is not a loopback name");
+        }
+    }
+    if let Some(origin) = h.get(ORIGIN) {
+        let origin = origin.to_str().map_err(|_| "Origin is not ASCII")?;
+        let authority = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .ok_or("Origin is not a loopback origin")?;
+        if authority.contains('/') || !is_loopback_authority(authority) {
+            return Err("Origin is not a loopback origin");
+        }
+    }
+    if h.get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+    {
+        return Err("cross-site request");
+    }
+    Ok(())
+}
+
+/// `localhost`, or a loopback IP literal, with an optional numeric port.
+fn is_loopback_authority(a: &str) -> bool {
+    let host = if let Some(rest) = a.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, tail)) if tail.is_empty() || is_port(tail) => h,
+            _ => return false,
+        }
+    } else {
+        match a.rsplit_once(':') {
+            Some((h, p)) if is_port(&format!(":{p}")) && !h.contains(':') => h,
+            Some(_) => return false,
+            None => a,
+        }
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_port(tail: &str) -> bool {
+    tail.strip_prefix(':')
+        .is_some_and(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Axum middleware for [`check_loopback_headers`].
+pub async fn loopback_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if let Err(why) = check_loopback_headers(req.headers()) {
+        return (StatusCode::FORBIDDEN, why).into_response();
+    }
+    next.run(req).await
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
@@ -268,10 +413,8 @@ async fn outbound_queue(
     let entries = parse_postqueue_json_lines(&stdout, &state.station.station_id)
         .map_err(ApiError::ServiceUnavailable)?;
     let observed_at_unix = now_unix();
-
-    reconcile_outbound_snapshot(&state.state_db_path, &entries, observed_at_unix).map_err(
-        |err| ApiError::ServiceUnavailable(format!("cannot persist queue evidence: {err}")),
-    )?;
+    // Read-only (station #11): a GET never writes Station state. The
+    // background queue observer is the only writer of queue evidence.
 
     Ok(Json(OutboundQueueSnapshot {
         source: "postfix",
