@@ -195,10 +195,13 @@ if [ -f "$STATION_DEFAULT" ]; then
 fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    systemctl reload-or-restart postfix.service >/dev/null 2>&1 || true
+    # inet_interfaces only takes effect on stop/start, not reload (Postfix
+    # BASIC_CONFIGURATION_README), so restart to close non-loopback listeners.
+    systemctl restart postfix.service >/dev/null 2>&1 || true
     systemctl try-restart oceanmail-station.service oceanmail-uucpd.service >/dev/null 2>&1 || true
 elif postfix status >/dev/null 2>&1; then
-    postfix reload >/dev/null 2>&1 || true
+    postfix stop >/dev/null 2>&1 || true
+    postfix start >/dev/null 2>&1 || true
 fi
 
 printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRID_NAME" | tr 'a-z' 'A-Z')"
