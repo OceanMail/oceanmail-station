@@ -1050,11 +1050,14 @@ fn parse_ocp_line(line: &[u8], kind: OcpKind) -> Option<OcpRecord> {
         None | Some(Value::Null) => None,
         Some(v) => Some(short_text(v, MAX_OCP_FIELD_BYTES)?),
     };
-    // Optional (#95). Present but not a usable string: the line is malformed.
-    let message_id = match object.get("message_id") {
-        None => None,
-        Some(v) => Some(short_text(v, MAX_OCP_MESSAGE_ID_BYTES)?),
-    };
+    // Optional (#95). Only compared, never echoed, so any characters are
+    // kept (an unfolded header may hold a tab). An unusable value drops the
+    // field, not the record: the record still joins by fingerprint.
+    let message_id = object
+        .get("message_id")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty() && m.len() <= MAX_OCP_MESSAGE_ID_BYTES)
+        .map(str::to_string);
     Some(OcpRecord {
         kind,
         fp: fp.to_ascii_lowercase(),
@@ -1592,6 +1595,29 @@ mod tests {
                 params![MID, OBS],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn unusual_message_id_values_keep_the_record() {
+        let (root, _db) = temp_db();
+        let dir = spool_dir(&root);
+        let long = "x".repeat(MAX_OCP_MESSAGE_ID_BYTES + 1);
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[
+                // Unfolded header with a tab, as #95 records it.
+                json!({"fp": "a1", "status": 0, "message_id": "<a\tb@x>", "ts": 1.0}).to_string(),
+                json!({"fp": "a2", "status": 0, "message_id": long, "ts": 2.0}).to_string(),
+                json!({"fp": "a3", "status": 0, "message_id": 7, "ts": 3.0}).to_string(),
+            ],
+        );
+        let scan = scan_ocp_spool(&dir);
+        let s = scan.summary(OcpKind::CustodyReceived);
+        assert_eq!((s.records, s.malformed_lines), (3, 0));
+        assert_eq!(scan.matches(Some("<a\tb@x>")).len(), 1);
+        assert_eq!(scan.matches(Some(&long)).len(), 0);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -133,8 +133,9 @@ never writes to the spool.
 - **Bounded.** Per file and request, only the newest 2 MiB and at most the
   newest 20,000 lines are read. A line that is not a well-formed record (bad
   JSON, missing or non-hex `fp`, missing `ts`, non-numeric custody `status`, a
-  hand-off line without `evidence: handed_to_postfix`, or an unusable
-  `message_id`) is skipped and counted in `malformed_lines`.
+  hand-off line without `evidence: handed_to_postfix`) is skipped and counted
+  in `malformed_lines`. A `message_id` that is not a string, empty or over
+  998 bytes is ignored and the record joins by fingerprint only.
 - **Join.** A record belongs to a message when its `message_id` equals the
   observation's recorded Message-ID, or when its fingerprint `fp` equals the
   fingerprint of such a record (so `custody-given.jsonl`, which carries no
