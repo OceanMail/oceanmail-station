@@ -103,6 +103,26 @@ worked examples, including the exact scenarios an automated PR review
 found broken in an earlier version of this module (flat per-scope
 comparison instead of group-then-scope, and usage that never decayed).
 
+## ADR-007 capacity tiers (`capacity_tier.rs`)
+
+Classifies delivered throughput (`ThroughputSample`: bytes actually
+delivered over a measured span, not a modem's nominal rate) into ADR-007's
+Tiers 0 to 4. The boundaries are an explicit `TierThresholds` input;
+`TierThresholds::adr007_initial()` gives the ADR's 0.1/0.3/1/3 kbps.
+`TierEstimator` takes the last N samples together (total bytes over total
+time). A span with no elapsed time is no evidence: an unmeasured link
+classifies to `None`, never to a normal tier.
+
+`TierWeights` turns a tier into scheduler cost: per-tier percentage
+multipliers for payload, and a further one for relay work. ADR-007 names no
+weighting function, so there is no default; values must be at least 100 %
+and must not fall as capacity falls. `tier_allows` defers only background
+content, and only in survival mode; everything else stays eligible and is
+shaped by cost. ADR-007's survival relay rule needs per-message facts
+(reachability, partial transfer, age) this module does not have, and
+capacity tier never authorizes transmission or touches Emergency. Nothing
+measures a link or calls this yet.
+
 ## No-radio scheduling harness (`scheduling_harness.rs`)
 
 Explicitly experimental integration/test scaffolding — not referenced from
@@ -112,8 +132,8 @@ injected clock through the real `classify`/`lease`/`route_admission`/
 `band2_fairness` APIs (not hand-built shortcuts around them) and produces a
 serializable `Trace` (`Trace::to_json`). A scenario may carry a
 `capacity_tier_label` string as evidence metadata only; this harness does
-not implement ADR-007's capacity-tier eligibility/cost gating, so the label
-records a scenario author's assumption, not an enforced rule.
+not apply `capacity_tier`'s eligibility/cost, so the label records a
+scenario author's assumption, not an enforced rule.
 
 Route-setup admission is enforced by the harness itself, not left to a
 scenario author to remember: `Tick::route_setup_candidate` names a route,
@@ -176,8 +196,8 @@ calls this yet.
 
 Remaining follow-on work: wiring the stored ledgers into a real dispatcher
 (save after each recorded outcome or turn, restore at start);
-capacity-tier (ADR-007) integration into classification/cost, which does not
-exist yet; authenticated Server-promotion and Emergency-authorization
+feeding measured throughput into `capacity_tier` and its cost into Band 2
+selection, plus ADR-007's per-message survival relay rule; authenticated Server-promotion and Emergency-authorization
 implementations, which `classify.rs` deliberately stops short of (it only
 keeps a client flag from forging them); real channel coordination and
 bounded single-radio Emergency discovery across channels; and actual
