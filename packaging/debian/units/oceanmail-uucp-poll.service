@@ -1,0 +1,34 @@
+[Unit]
+Description=OceanMail UUCP call for queued mail (one uucico master pass)
+Documentation=https://github.com/OceanMail/oceanmail-station
+After=oceanmail-uucpd.service
+# Calls go out through HERMES uucpd and the radio; nothing to do before the
+# radio is configured.
+ConditionPathExists=/etc/oceanmail/radio.configured
+ConditionPathExists=/etc/oceanmail/station.conf
+
+[Service]
+Type=oneshot
+User=uucp
+Group=uucp
+# -D: stay in the foreground; a detached uucico would be killed when this
+# oneshot unit finishes ("Got termination signal").
+# -r1: master mode. Without -s, uucico calls every system that has work
+# queued, one at a time; the HFP port lock keeps calls from overlapping, and
+# a pass that finds the port busy simply leaves the work for the next pass.
+# Taylor UUCP's own retry wait after a failed call still applies (no -f).
+ExecStart=/usr/sbin/uucico -r1 -D -q
+# -q above: uucico would start uuxqt detached, and systemd would kill it when
+# this unit ends. Run it here instead, in the foreground, to execute work the
+# peer handed back during the call (its replies).
+ExecStartPost=/usr/sbin/uuxqt
+SuccessExitStatus=0 1
+TimeoutStartSec=2h
+# uuxqt runs rmail, which hands mail to Postfix through postdrop. With
+# NoNewPrivileges= postdrop's setgid bit is ignored, so grant its group here
+# (as oceanmail-station.service does for postqueue). Without it postdrop
+# retries "Permission denied" forever and the message never lands.
+SupplementaryGroups=postdrop
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
