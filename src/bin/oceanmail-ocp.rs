@@ -462,6 +462,9 @@ async fn do_send(a: &Args) -> Result<u8, String> {
 
 /// Every visible file in `dir`, sorted, as unsealed items in `band`. The
 /// prototype's queue carries no per-item band or sealed flag, as ocp.py.
+/// Items offered per session (about 35 bytes of OFFER each).
+const MAX_BATCH: usize = 1000;
+
 fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
@@ -471,6 +474,9 @@ fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), Strin
         .filter(|n| !n.starts_with('.'))
         .collect();
     names.sort();
+    // One session offers at most MAX_BATCH items (oldest first), so the
+    // OFFER stays far below the 1 MiB frame limit; the rest go next call.
+    names.truncate(MAX_BATCH);
     let mut items = Vec::with_capacity(names.len());
     for n in &names {
         let data = fs::read(dir.join(n)).map_err(|e| e.to_string())?;
@@ -918,7 +924,11 @@ impl Spool {
             }
             match self.sendmail(&sender, &rcpts, msg).await {
                 Ok(()) => {
-                    if let Err(e) = fs::rename(&pending, &done) {
+                    // Durable before it counts: a lost marker after a power
+                    // cut would hand the same message to Postfix again.
+                    let recorded = fs::rename(&pending, &done)
+                        .and_then(|()| fs::File::open(self.delivered())?.sync_all());
+                    if let Err(e) = recorded {
                         log(
                             "deliver",
                             &format!(
