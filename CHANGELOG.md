@@ -6,6 +6,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ## [Unreleased]
 
+### Added
+
+- Account departure (ADR-015 §5): a `station_admin` principal sets, changes or cancels an account's departure date with `GET`/`PUT`/`DELETE /api/v1/accounts/{account}/departure`, and the Station's default grace (30 days) with `/api/v1/accounts/departure-policy`. From the departure time the account's grants authorize nothing. Grace below 7 days needs the account holder's confirmation. Purge is not implemented yet. (#136)
+
 ### Removed
 
 - UUCP mail path: `oceanmail-hermes-uucpd` package (HERMES `uucpd`/`uuport` and the temporary HERMES patch), the Rhizomatica Taylor UUCP fork build (`BUILD_UUCP`), `oceanmail-uucpd.service`, `oceanmail-uucp-poll.timer`, `rmail`, the UUCP setup in `oceanmail-station-setup`/`oceanmail-peer`, and the UUCP-to-OCP package upgrade step.
