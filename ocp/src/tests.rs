@@ -461,6 +461,9 @@ async fn responder_bounds() {
     // offset overflow
     let (_, code) = responder_error_for(wire::encode_item(0, u64::MAX, &data[..1])).await;
     assert_eq!(code, Some(4));
+    // an ITEM with no bytes (project #43 rule 6)
+    let (_, code) = responder_error_for(wire::encode_item(0, 0, &[])).await;
+    assert_eq!(code, Some(4));
     // unknown message type
     let (_, code) = responder_error_for(wire::frame(0x09, b"")).await;
     assert_eq!(code, Some(4));

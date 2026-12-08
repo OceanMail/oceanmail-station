@@ -637,7 +637,8 @@ where
                 }
                 let end = end.unwrap_or(0);
                 if dlen == 0 {
-                    continue;
+                    // Same rule as the Python prototype (project #43).
+                    return Err(link.fail(wire::ERR_MALFORMED, "empty ITEM").await);
                 }
                 // Stream the body into the store: a link that drops mid-ITEM
                 // keeps every byte that arrived.
