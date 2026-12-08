@@ -7,7 +7,7 @@
 > supersede dependency selection below; older phase evidence remains historical.
 
 
-Updated: 2026-09-19
+Updated: 2026-12-06 (drift corrections against merged `main` @ `0b76bfb`; older sections keep their own dates)
 
 This is the authoritative live implementation-status document for `OceanMail/oceanmail-station`.
 
@@ -39,6 +39,17 @@ Current internal architecture distinguishes:
 
 - **STORE / TRANSPORT Plane** — durable holding/movement of accepted traffic and measurable transport/receipt evidence.
 - **GRID / CONTROL Plane** — OceanMail-specific peer/Grid observations, relay/gateway policy, topology, telemetry/reputation inputs, OChat Grid behavior, maps/network state, and future routing/selection intelligence.
+
+### Chosen future transport: OCP (ADR-014)
+
+Project [ADR-014](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-014-thin-framing-custody-layer-on-mercury-arq.md) was accepted on 2026-12-06: OCP (OceanMail Custody Protocol), a thin framing and custody layer inside one Mercury ARQ session, is the transport OceanMail builds toward. The UUCP path above stays the running path until an OCP implementation in the Station is built, tested and switched on; nothing in today's mail path changed with that acceptance.
+
+What exists in this repository today is lab code only:
+
+- the S0 no-radio channel simulator (Mercury lockstep socket mode plus a Watterson HF channel model), merged in #40 (`da54cf1`); see [`lab/s0-sim/README.md`](../lab/s0-sim/README.md);
+- the OCP 0.1 Python prototype and simulator arm C4 (`lab/s0-sim/ocp.py`, `lab/s0-sim/arm_c4.py`), merged in #41 (`6c13e68`).
+
+Neither is a Station component, and the Station daemon contains no OCP code. Every S0 result is `SIMULATOR` / `not_on_air`, never RF evidence.
 
 Exact accepted upstream pins and integration-delta policy are authoritative in [`UPSTREAM_BASELINE.md`](UPSTREAM_BASELINE.md). Required downstream changes must remain explicit, narrow, auditable, provenance-tracked, and license-preserving.
 
@@ -84,25 +95,32 @@ runtime provisioning, acceptance tests, and remaining gates. It is not completio
 of production authentication and does not implement the Available/retrieval/accounting APIs.
 
 The read-only link/radio status and per-message evidence-trail routes
-(`/api/v1/link`, `/api/v1/link/attempts`, `/api/v1/messages/.../evidence`) use the
-Phase 4J bearer context with explicit `station_status_read` /
-`outbound_evidence_read` permissions and remain loopback-only. See
+(`/api/v1/link`, `/api/v1/link/attempts`, `/api/v1/messages/.../evidence`, #39,
+`17ed51e`) require explicit `station_status_read` / `outbound_evidence_read`
+permissions. On loopback they accept the Phase 4J bearer context; on the optional
+TLS listener (below) they accept paired-device tokens only. See
 [`STATION_STATUS_API.md`](STATION_STATUS_API.md); the optional read-only rigctld
 observer is off unless configured.
 
-ADR-013 crew-device pairing (one-time codes, Ed25519 device keys, 1-hour
-in-memory tokens, admin device management, console bootstrap tool) is
-implemented, with an optional TLS 1.3 vessel-network listener using a
-Station-local CA that serves only authenticated routes; see
-[`DEVICE_PAIRING.md`](DEVICE_PAIRING.md).
+ADR-013 (accepted 2026-12-05) slices 1, 2 and 3a are merged: crew-device pairing
+(one-time codes, Ed25519 device keys, 1-hour in-memory tokens, admin device
+management, console bootstrap tool) in #42 (`6d4bd7d`), and an optional TLS 1.3
+vessel-network listener using a Station-local CA in #43 (`0b76bfb`). The TLS
+listener serves health plus authenticated routes only and never mounts the
+legacy lab routes; see [`DEVICE_PAIRING.md`](DEVICE_PAIRING.md). Account grants
+through the account holder's own mail credential (ADR-013 §4, slice 3a,
+`/api/v1/devices/self/accounts`) merged in #44 (`454246d`). Recording the SMTP
+submission account per message and serving Sent evidence per account (ADR-013
+§5, slice 3b) merged in #52 (`ef71537`): a Postfix policy service on a Unix
+socket records the SASL account per queue id and never affects mail flow; see
+[`STATION_STATUS_API.md`](STATION_STATUS_API.md). Postfix submission itself is
+still not packaged.
 
 The legacy evidence API remains unauthenticated loopback laboratory diagnostics;
 `api_authentication` remains false for that API as a whole. Never use these routes
 as a bypass for private account data or proxy them onto a LAN.
 
-The current Station API remains conservative and loopback-oriented while authentication/authorization work is incomplete.
-
-Key evidence/status endpoints remain available for the laboratory implementation, but LAN exposure must not precede accepted authentication/authorization.
+The plain-HTTP listener stays loopback-only. The only vessel-network exposure is the optional TLS listener, which is off unless `OCEANMAIL_LAN_TLS_BIND` is set and which serves only authenticated routes. No other LAN exposure may precede accepted authentication/authorization.
 
 Current production-storage gates remain unsatisfied:
 
@@ -131,6 +149,12 @@ Relay and gateway policy are separate:
 
 Implementation of the full scheduler/Grid/gateway behavior remains future work; these are current semantics, not a claim that every behavior is already coded.
 
+## Packaging and target architectures
+
+- **Boat Debian packages and systemd units** (ADR-010: the mounted Station runs Debian packages under systemd; containers are lab only) merged in #38 (`6b1ffd8`): `oceanmail-station`, `oceanmail-hermes-uucpd`, `oceanmail-station-radio`, plus the Rhizomatica Taylor UUCP fork and unmodified Mercury v1.9.27 built from source. [`station-debs.yml`](../.github/workflows/station-debs.yml) builds them on native amd64 and arm64 runners and install-smoke-tests them in a fresh Debian 13 container. UUCP `port`/`sys`, Postfix transport configuration and Postfix submission are not packaged yet; HERMES `uuxcomp` is not packaged. See [`packaging/README.md`](../packaging/README.md).
+- **arm64 (aarch64)**: [`rust-cross-arch.yml`](../.github/workflows/rust-cross-arch.yml) builds and tests the Rust crate on native x86_64 and arm64 runners since #32 (`c26d114`); the full lab mail stack, including the Phase 4I acceptance, runs on native arm64 since #37 (`a0a18d4`). See [`ARCHITECTURE_SUPPORT.md`](ARCHITECTURE_SUPPORT.md). This is CI evidence on hosted runners, not qualification of any boat hardware.
+- **Upstream pins**: HERMES advanced to `bf57ef1` with the refreshed retirement patch in #34 (`a4327b0`); Mercury advanced to release v1.9.27 in #36 (`814aa14`).
+
 ## Current upstream integration debt
 
 Phase 4I proved a reciprocal-session defect in the pinned HERMES VARA/Mercury data bridge. OceanMail carries a narrow tracked laboratory patch because retired UUCP tail bytes could otherwise leak into a later reciprocal session and produce `OOOOOO` where Taylor expected the new `Shere` greeting.
@@ -148,20 +172,22 @@ machine-readable traces (`src/scheduling_harness.rs`), all with deterministic
 STATIC/UNIT tests. Lease duration and normal control allowance are independent
 explicit inputs, with no fixed ten-minute/four-minute or 40% rule. See
 [`LEASE_CONTROLLER.md`](LEASE_CONTROLLER.md) for each module's caller contract
-and remaining gates. None of this is used by daemon transport dispatch; a
-persistent (restart-durable) fairness/backoff ledger, ADR-007 capacity-tier
-integration, real channel coordination, and RF/transport validation remain
-open.
+and remaining gates. None of this is used by daemon transport dispatch.
+Restart-durable storage for both ledgers (`src/scheduler_store.rs`)
+and ADR-007 capacity classification and cost exist (`src/capacity_tier.rs`).
+The daemon does not use either yet. Real channel coordination and
+RF/transport validation remain open.
 
 Remaining scheduler work needs public tracking and separately scoped implementation.
 
-1. production authentication work — authenticated, permission-scoped Station API and stable account/user/device context;
+1. production authentication work — ADR-013 slices 1–3b (pairing, device tokens, TLS listener, account grants, submission-account binding) are merged (#42, #43, #44, #52); packaging Postfix submission with required SMTP AUTH remains;
 2. Available API work — account-scoped Available manifest, retrieval intent, and working-ledger API after production authentication;
-3. [ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md) follow-on (remaining scope above): classification, admission/backoff, Band 2 fairness, and a composed no-radio harness are implemented and unit-tested; persistent/restart-durable accounting, ADR-007 capacity-tier integration, real single-radio channel/check-in behavior, and daemon transport dispatch remain outstanding;
+3. [ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md) follow-on (remaining scope above): classification, admission/backoff, Band 2 fairness, and a composed no-radio harness are implemented and unit-tested, with restart-durable snapshot storage that credits no downtime; daemon use of that storage, wiring of ADR-007 capacity classification and cost, real single-radio channel/check-in behavior, and daemon transport dispatch remain outstanding;
 4. upstream lifecycle work — upstream HERMES reciprocal-session stale-TCP-tail report/fix while retaining the accepted local laboratory delta until upstream resolution is proven;
 5. production storage encryption and per-user key separation;
-6. scheduler/resource accounting, Grid/control state, relay/gateway execution, and API expansion as separately bounded phases;
-7. physical-radio validation only after explicit Phase 5 authorization.
+6. OCP (ADR-014) — a Station implementation of OCP, built, tested and switched on, before it replaces the UUCP path; the production implementation is its own later decision per ADR-014;
+7. scheduler/resource accounting, Grid/control state, relay/gateway execution, and API expansion as separately bounded phases;
+8. physical-radio validation only after explicit Phase 5 authorization.
 
 ## Workflow
 
