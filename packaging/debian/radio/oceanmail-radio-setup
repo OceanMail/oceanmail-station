@@ -25,7 +25,10 @@ MERCURY_DEFAULT=/etc/default/oceanmail-mercury
 RADIO_CONF=/etc/oceanmail/radio.conf
 FLAG=/etc/oceanmail/radio.configured
 STATION_DEFAULT=/etc/default/oceanmail-station
-UNITS="oceanmail-rigctld.service oceanmail-mercury.service oceanmail-uucpd.service"
+UNITS="oceanmail-rigctld.service oceanmail-mercury.service"
+# The mail link (oceanmail-station-mail) is the TNC client. It is enabled by
+# its package and waits for $FLAG; it is (re)started here, not enabled.
+LINK=oceanmail-ocp.service
 
 die() { printf 'oceanmail-radio-setup: %s\n' "$1" >&2; exit 1; }
 usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
@@ -128,15 +131,17 @@ case "$1" in
     : >"$FLAG"
     # shellcheck disable=SC2086
     systemctl enable --now $UNITS
+    systemctl restart "$LINK" >/dev/null 2>&1 || true
     # Let the Station service read the radio's frequency, mode and PTT state
     # from rigctld (get commands only) for the status API.
     set_key "$STATION_DEFAULT" OCEANMAIL_RIGCTLD_ADDR 127.0.0.1:4532
     systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
-    printf 'Radio services enabled. Calls start with the next timer pass.\n'
+    printf 'Radio services enabled. The OCP mail link calls peers when mail is queued.\n'
     exit 0 ;;
 --disable)
     need_root
     # shellcheck disable=SC2086
+    systemctl stop "$LINK" >/dev/null 2>&1 || true
     systemctl disable --now $UNITS >/dev/null 2>&1 || true
     rm -f "$FLAG"
     unset_key "$STATION_DEFAULT" OCEANMAIL_RIGCTLD_ADDR
@@ -197,7 +202,7 @@ fi
 # Running services pick up new settings on restart.
 if systemctl is-active --quiet oceanmail-rigctld.service 2>/dev/null; then
     # shellcheck disable=SC2086
-    systemctl try-restart $UNITS || true
+    systemctl try-restart $UNITS "$LINK" || true
 fi
 printf 'Saved. Check the radio with: oceanmail-radio-setup --test\n'
 [ -f "$FLAG" ] || printf 'Then turn the radio services on with: oceanmail-radio-setup --enable\n'

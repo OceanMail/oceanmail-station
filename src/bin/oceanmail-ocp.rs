@@ -37,6 +37,28 @@
 //! oceanmail-ocp listen --tnc-port P --store DIR --station NAME [same options as recv]
 //!     Responder sessions forever on the Mercury TNC (Rust TNC adapter).
 //! ```
+//!
+//! Station mail path (packaged `oceanmail-ocp.service`, Postfix `ocp` transport):
+//!
+//! ```text
+//! oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT...
+//!     Postfix pipe: wrap the message on stdin as an OCP mail item and queue
+//!     it atomically in SPOOL/out/PEER. Exit 75 (tempfail) on any I/O error.
+//!
+//! oceanmail-ocp station --spool SPOOL --mycall NAME --tnc-port P
+//!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
+//!                       [--connect-attempts 3] [--sendmail /usr/sbin/sendmail]
+//!     The Station's one TNC client. Answers calls from known peers
+//!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
+//!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
+//!     queued items go out, the peer's offered items are pulled into
+//!     SPOOL/in, and each new item is handed to Postfix with sendmail.
+//! ```
+//!
+//! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
+//! `rcpt <address>\n` per recipient, an empty line, then the RFC 5322
+//! message. Custody is not delivery: handing an item to Postfix is logged as
+//! `handed_to_postfix` only.
 
 use oceanmail_station::ocp::{
     session::{
@@ -227,6 +249,10 @@ async fn main() -> ExitCode {
     let Some(mode) = argv.first() else {
         return usage();
     };
+    if mode == "enqueue" {
+        // Positional: Postfix expands ${recipient} to one argument each.
+        return ExitCode::from(do_enqueue(&argv[1..]));
+    }
     let args = match Args::parse(&argv[1..]) {
         Ok(a) => a,
         Err(e) => {
@@ -238,6 +264,7 @@ async fn main() -> ExitCode {
         "send" => do_send(&args).await,
         "recv" => do_recv(&args).await,
         "listen" => do_listen(&args).await,
+        "station" => do_station(&args).await,
         _ => return usage(),
     };
     match res {
@@ -435,6 +462,12 @@ async fn do_send(a: &Args) -> Result<u8, String> {
 
 /// Every visible file in `dir`, sorted, as unsealed items in `band`. The
 /// prototype's queue carries no per-item band or sealed flag, as ocp.py.
+/// Items offered per session (about 35 bytes of OFFER each).
+const MAX_BATCH: usize = 1000;
+/// Payload bytes held in memory per session; the first item always goes,
+/// so one oversized message still moves (alone) instead of blocking.
+const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
 fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
@@ -444,6 +477,20 @@ fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), Strin
         .filter(|n| !n.starts_with('.'))
         .collect();
     names.sort();
+    // One session offers at most MAX_BATCH items (oldest first), so the
+    // OFFER stays far below the 1 MiB frame limit; the rest go next call.
+    names.truncate(MAX_BATCH);
+    let mut total: u64 = 0;
+    let mut keep = 0;
+    for n in &names {
+        let len = fs::metadata(dir.join(n)).map_err(|e| e.to_string())?.len();
+        if keep > 0 && total.saturating_add(len) > MAX_BATCH_BYTES {
+            break;
+        }
+        total = total.saturating_add(len);
+        keep += 1;
+    }
+    names.truncate(keep);
     let mut items = Vec::with_capacity(names.len());
     for n in &names {
         let data = fs::read(dir.join(n)).map_err(|e| e.to_string())?;
@@ -631,4 +678,587 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
     .await
     .map_err(|e| e.to_string())?;
     Ok(0)
+}
+
+// --- Station mail path ---------------------------------------------------------------------
+
+const MAIL_MAGIC: &str = "OCEANMAIL-MAIL 1";
+const EX_USAGE: u8 = 64;
+const EX_DATAERR: u8 = 65;
+const EX_TEMPFAIL: u8 = 75;
+
+/// Conservative envelope-address shape (same rule as the packaged rmail):
+/// no option, whitespace or shell syntax.
+fn addr_ok(a: &str) -> bool {
+    if a.is_empty() || a.starts_with('-') || a.len() > 320 {
+        return false;
+    }
+    let (local, domain) = match a.split_once('@') {
+        Some((l, d)) => (l, Some(d)),
+        None => (a, None),
+    };
+    !local.is_empty()
+        && local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._%+=!#&*/?^`{|}~-".contains(c))
+        && domain.is_none_or(|d| {
+            !d.is_empty()
+                && d.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        })
+}
+
+fn valid_peer(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 32
+        && p.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !p.starts_with('-')
+}
+
+/// Build an OCP mail item. `sender` "" or "<>" is the null sender.
+fn mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
+    let sender = if sender.is_empty() { "<>" } else { sender };
+    let mut out = format!("{MAIL_MAGIC}\nfrom {sender}\n");
+    for r in rcpts {
+        out.push_str(&format!("rcpt {r}\n"));
+    }
+    out.push('\n');
+    let mut v = out.into_bytes();
+    v.extend_from_slice(message);
+    v
+}
+
+/// Parse an OCP mail item into (sender, recipients, message).
+fn parse_mail_item(item: &[u8]) -> Result<(String, Vec<String>, &[u8]), String> {
+    let end = item
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .ok_or("no header end")?;
+    let head = std::str::from_utf8(&item[..end]).map_err(|_| "header not UTF-8")?;
+    let mut lines = head.split('\n');
+    if lines.next() != Some(MAIL_MAGIC) {
+        return Err("not an OCEANMAIL-MAIL 1 item".into());
+    }
+    let mut sender = None;
+    let mut rcpts = Vec::new();
+    for l in lines {
+        match l.split_once(' ') {
+            Some(("from", a)) if sender.is_none() => sender = Some(a.to_string()),
+            Some(("rcpt", a)) => rcpts.push(a.to_string()),
+            _ => return Err(format!("bad header line {l:?}")),
+        }
+    }
+    let sender = sender.ok_or("no sender")?;
+    let sender = if sender == "<>" || addr_ok(&sender) {
+        sender
+    } else {
+        return Err(format!("bad sender {sender:?}"));
+    };
+    if rcpts.is_empty() {
+        return Err("no recipients".into());
+    }
+    if let Some(r) = rcpts.iter().find(|r| !addr_ok(r)) {
+        return Err(format!("bad recipient {r:?}"));
+    }
+    Ok((sender, rcpts, &item[end + 2..]))
+}
+
+fn do_enqueue(argv: &[String]) -> u8 {
+    use std::io::Read;
+    let [spool, peer, sender, rcpts @ ..] = argv else {
+        eprintln!("usage: oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT...");
+        return EX_USAGE;
+    };
+    if !valid_peer(peer) {
+        eprintln!("oceanmail-ocp enqueue: bad peer name {peer:?}");
+        return EX_USAGE;
+    }
+    if rcpts.is_empty() || rcpts.iter().any(|r| !addr_ok(r)) {
+        eprintln!("oceanmail-ocp enqueue: bad or missing recipient");
+        return EX_USAGE;
+    }
+    let sender = if sender.is_empty() || sender == "MAILER-DAEMON" || !addr_ok(sender) {
+        "<>"
+    } else {
+        sender.as_str()
+    };
+    let mut msg = Vec::new();
+    if let Err(e) = std::io::stdin().read_to_end(&mut msg) {
+        eprintln!("oceanmail-ocp enqueue: stdin: {e}");
+        return EX_TEMPFAIL;
+    }
+    if msg.is_empty() {
+        eprintln!("oceanmail-ocp enqueue: empty message");
+        return EX_DATAERR;
+    }
+    let item = mail_item(sender, rcpts, &msg);
+    let dir = Path::new(spool).join("out").join(peer);
+    if !dir.is_dir() {
+        eprintln!(
+            "oceanmail-ocp enqueue: unknown peer {peer} (no {})",
+            dir.display()
+        );
+        return EX_TEMPFAIL;
+    }
+    // Time-ordered name; the fingerprint keeps names unique.
+    let fp = oceanmail_station::ocp::wire::fingerprint(&item);
+    let name = format!(
+        "{:013}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        &hex(&fp)[..16]
+    );
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&item)?;
+        f.sync_all()?;
+        fs::rename(&tmp, dir.join(&name))?;
+        fs::File::open(&dir)?.sync_all()
+    })();
+    match res {
+        Ok(()) => {
+            log(
+                "enqueue",
+                &format!("queued {name} for {peer} ({} bytes)", item.len()),
+            );
+            0
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            eprintln!("oceanmail-ocp enqueue: {e}");
+            EX_TEMPFAIL
+        }
+    }
+}
+
+struct Spool {
+    root: PathBuf,
+    sendmail: String,
+}
+
+impl Spool {
+    fn out(&self, peer: &str) -> PathBuf {
+        self.root.join("out").join(peer)
+    }
+    fn sent(&self, peer: &str) -> PathBuf {
+        self.root.join("sent").join(peer)
+    }
+    fn inbox(&self) -> PathBuf {
+        self.root.join("in")
+    }
+    fn state(&self) -> PathBuf {
+        self.root.join("state")
+    }
+    fn delivered(&self) -> PathBuf {
+        self.root.join("delivered")
+    }
+
+    /// Known peers: one directory per peer under out/.
+    fn peers(&self) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(self.root.join("out"))
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| valid_peer(n))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn has_mail(&self, peer: &str) -> bool {
+        fs::read_dir(self.out(peer))
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_type().map(|t| t.is_file()).unwrap_or(false)
+                    && !e.file_name().to_string_lossy().starts_with('.')
+            })
+    }
+
+    /// Hand every received item not yet handed over to Postfix. A marker
+    /// file per fingerprint keeps the item in the store (so a re-offer is
+    /// answered "already stored" instead of delivering twice).
+    async fn deliver_pending(&self, store: &ItemStore) {
+        let fps = match store.complete_fingerprints() {
+            Ok(x) => x,
+            Err(e) => {
+                log("deliver", &format!("store: {e}"));
+                return;
+            }
+        };
+        let _ = fs::create_dir_all(self.delivered());
+        // Markers are checked before any payload is read, so the cost per
+        // pass is one directory listing plus the pending items only.
+        for fp_bytes in fps {
+            let fp = hex(&fp_bytes);
+            let done = self.delivered().join(&fp);
+            let rejected = self.delivered().join(format!("{fp}.rejected"));
+            if done.exists() || rejected.exists() {
+                continue;
+            }
+            let data = match store.read_complete(&fp_bytes) {
+                Ok(d) if oceanmail_station::ocp::wire::fingerprint(&d) == fp_bytes => d,
+                Ok(_) => {
+                    log("deliver", &format!("{fp}: fails verification; set aside"));
+                    let _ = fs::write(&rejected, b"fingerprint mismatch\n");
+                    continue;
+                }
+                Err(e) => {
+                    log("deliver", &format!("{fp}: {e}"));
+                    continue;
+                }
+            };
+            let (sender, rcpts, msg) = match parse_mail_item(&data) {
+                Ok(x) => x,
+                Err(e) => {
+                    log(
+                        "deliver",
+                        &format!("{fp}: not a mail item ({e}); set aside"),
+                    );
+                    let _ = fs::write(&rejected, format!("{e}\n"));
+                    continue;
+                }
+            };
+            // Record intent first: if progress cannot be recorded, hand
+            // nothing to Postfix (no repeated copies on every pass).
+            let pending = self.delivered().join(format!("{fp}.pending"));
+            if let Err(e) = fs::write(&pending, b"") {
+                log(
+                    "deliver",
+                    &format!("cannot record delivery progress ({e}); hand-offs paused"),
+                );
+                return;
+            }
+            match self.sendmail(&sender, &rcpts, msg).await {
+                Ok(()) => {
+                    // Durable before it counts: a lost marker after a power
+                    // cut would hand the same message to Postfix again.
+                    let recorded = fs::rename(&pending, &done)
+                        .and_then(|()| fs::File::open(self.delivered())?.sync_all());
+                    if let Err(e) = recorded {
+                        log(
+                            "deliver",
+                            &format!(
+                                "{fp}: handed to Postfix but marker failed ({e}); hand-offs paused"
+                            ),
+                        );
+                        return;
+                    }
+                    jlog(
+                        &self.state().join("handed-to-postfix.jsonl"),
+                        serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
+                                           "evidence": "handed_to_postfix"}),
+                    );
+                    log(
+                        "deliver",
+                        &format!(
+                            "{fp}: handed_to_postfix from {sender} to {}",
+                            rcpts.join(",")
+                        ),
+                    );
+                }
+                Err(e) => log("deliver", &format!("{fp}: sendmail: {e}; will retry")),
+            }
+        }
+    }
+
+    async fn sendmail(&self, sender: &str, rcpts: &[String], msg: &[u8]) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(&self.sendmail)
+            .arg("-oi")
+            .arg("-f")
+            .arg(sender)
+            .args(rcpts)
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        let msg = msg.to_vec();
+        let run = async move {
+            stdin.write_all(&msg).await.map_err(|e| e.to_string())?;
+            drop(stdin);
+            child.wait().await.map_err(|e| e.to_string())
+        };
+        match tokio::time::timeout(Duration::from_secs(120), run).await {
+            Err(_) => Err("timed out".into()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(st)) if st.success() => Ok(()),
+            Ok(Ok(st)) => Err(format!("exit {st}")),
+        }
+    }
+}
+
+async fn do_station(a: &Args) -> Result<u8, String> {
+    let spool = Spool {
+        root: PathBuf::from(a.req("spool")?),
+        sendmail: a
+            .get("sendmail")
+            .unwrap_or("/usr/sbin/sendmail")
+            .to_string(),
+    };
+    let mycall = a.req("mycall")?.to_string();
+    let port: u16 = a.num("tnc-port", 0)?;
+    if port == 0 {
+        return Err("--tnc-port is required".into());
+    }
+    let poll = Duration::from_secs(a.num("poll-s", 30u64)?.max(1));
+    let pull_s: u64 = a.num("pull-s", 3600u64)?;
+    let attempts: u32 = a.num("connect-attempts", 3u32)?;
+    let band = a.band()?;
+    let sealing = a.sealing()?;
+    let mut rcfg = ResponderConfig::new(mycall.clone(), band, sealing);
+    rcfg.versions = a.versions()?;
+    rcfg.progress_every = a.progress()?;
+    rcfg.idle_guard = Duration::from_secs(a.num("guard-s", 900u64)?);
+    let mut ccfg = CallerConfig::new(mycall.clone(), band, sealing);
+    ccfg.versions = rcfg.versions.clone();
+    ccfg.progress_every = rcfg.progress_every;
+    ccfg.guard = rcfg.idle_guard;
+    for d in [
+        spool.root.join("out"),
+        spool.inbox(),
+        spool.state(),
+        spool.delivered(),
+    ] {
+        fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
+    spool.deliver_pending(&store).await;
+
+    // Last call per peer; a pull is due pull_s after it (0 = only with mail).
+    let mut last_call: HashMap<String, std::time::Instant> = HashMap::new();
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let mut t = match tnc::StationTnc::open(port, &mycall).await {
+            Ok(t) => {
+                backoff = Duration::from_secs(1);
+                t
+            }
+            Err(e) => {
+                log(
+                    "station",
+                    &format!("TNC: {e}; retry in {}s", backoff.as_secs()),
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+                continue;
+            }
+        };
+        'session: loop {
+            match t.next_event(poll).await {
+                tnc::TncEvent::Closed => break 'session,
+                tnc::TncEvent::Inbound(peer) => {
+                    if answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call)
+                        .await
+                        .is_err()
+                    {
+                        break 'session;
+                    }
+                }
+                tnc::TncEvent::Idle => {
+                    // Retry local hand-offs that failed (Postfix down) without
+                    // waiting for another radio session.
+                    spool.deliver_pending(&store).await;
+                    for peer in spool.peers() {
+                        let pull_due = pull_s > 0
+                            && last_call
+                                .get(&peer)
+                                .is_none_or(|t0| t0.elapsed() >= Duration::from_secs(pull_s));
+                        if !spool.has_mail(&peer) && !pull_due {
+                            continue;
+                        }
+                        last_call.insert(peer.clone(), std::time::Instant::now());
+                        match t.dial(&peer, attempts, Duration::from_secs(120)).await {
+                            Ok(tnc::Dial::Connected) => {}
+                            Ok(tnc::Dial::Inbound(caller)) => {
+                                if answer(&spool, &rcfg, &store, &mut t, &caller, &mut last_call)
+                                    .await
+                                    .is_err()
+                                {
+                                    break 'session;
+                                }
+                                continue;
+                            }
+                            Ok(tnc::Dial::Failed) => {
+                                log("station", &format!("call {peer}: no session"));
+                                continue;
+                            }
+                            Err(e) => {
+                                log("station", &format!("TNC: {e}"));
+                                break 'session;
+                            }
+                        }
+                        let code = call_peer(&spool, &ccfg, &store, &peer, &mut t).await;
+                        log("station", &format!("call {peer}: rc={code}"));
+                        if let Err(e) = t.end_session(Duration::from_secs(7200)).await {
+                            log("station", &format!("{e}"));
+                            break 'session;
+                        }
+                        spool.deliver_pending(&store).await;
+                    }
+                }
+            }
+        }
+        log("station", "TNC connection closed; reconnecting");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Answer an inbound session from `peer`: responder with its outbox when it
+/// is a known peer, else disconnect at once. `Err` means the TNC is lost.
+async fn answer(
+    spool: &Spool,
+    rcfg: &ResponderConfig,
+    store: &ItemStore,
+    t: &mut tnc::StationTnc,
+    peer: &str,
+    last_call: &mut HashMap<String, std::time::Instant>,
+) -> Result<(), ()> {
+    let known = valid_peer(peer) && spool.out(peer).is_dir();
+    let drain = if !known {
+        log(
+            "station",
+            &format!("refusing call from unknown peer {peer:?}"),
+        );
+        // Nothing was sent, so there is nothing to drain: disconnect now.
+        Duration::ZERO
+    } else {
+        let outbox = Outbox {
+            dir: spool.out(peer),
+            sent: spool.sent(peer),
+        };
+        let signals = t.ctl.signals();
+        let data = t.data().map_err(|e| log("station", &e.to_string()))?;
+        let (r, w) = data.split();
+        let rep = Outbox::respond(Some(&outbox), rcfg, store, signals, r, w).await;
+        record_given(&spool.inbox(), &rep);
+        last_call.insert(peer.to_string(), std::time::Instant::now());
+        Duration::from_secs(600)
+    };
+    t.end_session(drain)
+        .await
+        .map_err(|e| log("station", &e.to_string()))?;
+    spool.deliver_pending(store).await;
+    Ok(())
+}
+
+/// One caller session on an established link: offer the peer's queue,
+/// pull everything it offers back.
+async fn call_peer(
+    spool: &Spool,
+    cfg: &CallerConfig,
+    store: &ItemStore,
+    peer: &str,
+    t: &mut tnc::StationTnc,
+) -> u8 {
+    let queue = spool.out(peer);
+    let (names, items) = match read_queue(&queue, cfg.band) {
+        Ok(q) => q,
+        Err(e) => {
+            log("station", &format!("queue {peer}: {e}"));
+            return 64;
+        }
+    };
+    if let Err(e) = session::check_items(cfg, &items) {
+        log("station", &format!("queue {peer}: {e}"));
+        return 64;
+    }
+    let signals = t.ctl.signals();
+    let Ok(data) = t.data() else { return 2 };
+    let (r, w) = data.split();
+    let rep =
+        match session::call_exchange(cfg, &items, Some(Inbox::all(store)), signals, r, w).await {
+            Ok(rep) => rep,
+            Err(e) => {
+                log("station", &format!("call {peer}: {e}"));
+                return 2;
+            }
+        };
+    let clog = spool.state().join("custody-received.jsonl");
+    for (i, st) in rep.custody.iter().enumerate() {
+        if let Some(st) = st {
+            jlog(
+                &clog,
+                serde_json::json!({"peer": peer, "name": names[i],
+                    "fp": hex(&items[i].entry().fp), "status": *st as u8}),
+            );
+            if *st == session_stored() {
+                let sent = spool.sent(peer);
+                let _ = fs::create_dir_all(&sent);
+                if let Err(e) = fs::rename(queue.join(&names[i]), sent.join(&names[i])) {
+                    log("station", &format!("{}: {e}", names[i]));
+                }
+            }
+        }
+    }
+    let glog = spool.state().join("custody-given.jsonl");
+    for e in &rep.custody_given {
+        jlog(
+            &glog,
+            serde_json::json!({"peer": peer, "fp": e.fp, "status": e.status as u8,
+                "repeat": e.repeat, "direction": "pulled"}),
+        );
+    }
+    log(
+        "station",
+        &format!(
+            "call {peer}: {} version {:?} custody {}/{} pulled {}",
+            rep.end,
+            rep.version,
+            rep.custody
+                .iter()
+                .filter(|c| **c == Some(session_stored()))
+                .count(),
+            items.len(),
+            rep.custody_given.len()
+        ),
+    );
+    send_exit(&rep)
+}
+
+#[cfg(test)]
+mod mail_item_tests {
+    use super::*;
+
+    #[test]
+    fn mail_item_round_trip() {
+        let item = mail_item(
+            "a@x.test",
+            &["b@y.test".into(), "c@y.test".into()],
+            b"Subject: hi\n\nbody\n\nmore\n",
+        );
+        let (s, r, m) = parse_mail_item(&item).unwrap();
+        assert_eq!(s, "a@x.test");
+        assert_eq!(r, vec!["b@y.test", "c@y.test"]);
+        assert_eq!(m, b"Subject: hi\n\nbody\n\nmore\n");
+        let null = mail_item("", &["b@y.test".into()], b"x");
+        assert_eq!(parse_mail_item(&null).unwrap().0, "<>");
+    }
+
+    #[test]
+    fn mail_item_refuses_option_and_shell_syntax() {
+        for bad in ["-oQ/tmp", "a b@x", "a@x;rm", "", "a@"] {
+            let item = mail_item("a@x.test", &[bad.into()], b"x");
+            assert!(parse_mail_item(&item).is_err(), "{bad}");
+        }
+        assert!(parse_mail_item(b"OCEANMAIL-MAIL 2\nfrom a@x\nrcpt b@y\n\nx").is_err());
+        assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx").is_err());
+        assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom -f@x\nrcpt b@y\n\nx").is_err());
+    }
+
+    #[test]
+    fn peer_names() {
+        assert!(valid_peer("testb"));
+        assert!(!valid_peer("../etc"));
+        assert!(!valid_peer("TestB"));
+        assert!(!valid_peer(""));
+    }
 }

@@ -28,7 +28,7 @@ id oceanmail-radio | grep -q dialout || fail "oceanmail-radio not in dialout"
 id oceanmail-radio | grep -q audio || fail "oceanmail-radio not in audio"
 
 section "Static unit checks"
-for u in oceanmail-station oceanmail-rigctld oceanmail-mercury oceanmail-uucpd oceanmail-uucp-poll; do
+for u in oceanmail-station oceanmail-rigctld oceanmail-mercury oceanmail-uucpd oceanmail-uucp-poll oceanmail-ocp; do
     systemd-analyze verify "/usr/lib/systemd/system/$u.service" 2>&1 | tee -a "$EV/systemd-verify.log" || true
     # Exposure score, for the record (lower is better; not a gate).
     systemd-analyze security --no-pager "$u.service" 2>/dev/null | tail -n 1 | sed "s/^/$u: /" \
