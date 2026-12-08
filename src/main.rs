@@ -12,16 +12,16 @@ use oceanmail_station::radio_observer::{
 use oceanmail_station::status_api::{build_status_router, StatusApiState};
 use oceanmail_station::{
     build_health_router, build_router, default_state_db_path, default_station_name,
-    initialize_station, now_unix, parse_loopback_bind, parse_postqueue_json_lines,
-    reconcile_outbound_snapshot, AnyError, AppState,
+    initialize_station, now_unix, parse_loopback_bind, parse_positive_seconds,
+    parse_postqueue_json_lines, reconcile_outbound_snapshot, run_postqueue, AnyError, AppState,
+    POSTQUEUE_TIMEOUT,
 };
 use serde::Serialize;
 use std::{env, io, path::PathBuf, sync::Arc};
 use tokio::{
     net::TcpListener,
-    process::Command,
     signal,
-    sync::RwLock,
+    sync::{watch, RwLock},
     time::{interval, Duration, MissedTickBehavior},
 };
 
@@ -43,6 +43,13 @@ struct QueueObserverStatus {
     last_observed_entry_count: Option<usize>,
     consecutive_failures: u64,
     last_error: Option<String>,
+    /// Set when the status is read: seconds since the last successful
+    /// observation (since start when there was none), and whether that is
+    /// more than three poll intervals (station #45).
+    last_success_age_seconds: Option<i64>,
+    stale: bool,
+    #[serde(skip)]
+    started_at_unix: i64,
 }
 
 impl QueueObserverStatus {
@@ -55,7 +62,18 @@ impl QueueObserverStatus {
             last_observed_entry_count: None,
             consecutive_failures: 0,
             last_error: None,
+            last_success_age_seconds: None,
+            stale: false,
+            started_at_unix: now_unix(),
         }
+    }
+
+    fn at(&self, now: i64) -> Self {
+        let mut s = self.clone();
+        let since = s.last_success_at_unix.unwrap_or(s.started_at_unix);
+        s.last_success_age_seconds = s.last_success_at_unix.map(|t| now - t);
+        s.stale = now - since > 3 * s.poll_interval_seconds as i64;
+        s
     }
 }
 
@@ -82,7 +100,7 @@ async fn main() -> Result<(), AnyError> {
     let postqueue_path = env::var("OCEANMAIL_POSTQUEUE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/usr/sbin/postqueue"));
-    let poll_interval_seconds = queue_poll_interval_seconds();
+    let poll_interval_seconds = queue_poll_interval_seconds()?;
 
     let state = AppState {
         station: station.clone(),
@@ -102,7 +120,7 @@ async fn main() -> Result<(), AnyError> {
             // Fail startup on a bad or non-loopback address rather than
             // silently reporting "not configured".
             let address = parse_rigctld_addr(&value)?;
-            let seconds = radio_poll_interval_seconds();
+            let seconds = radio_poll_interval_seconds()?;
             let radio = Arc::new(RwLock::new(RadioObservation::configured(address, seconds)));
             tokio::spawn(radio_observer_loop(address, radio.clone(), seconds));
             radio
@@ -185,6 +203,9 @@ async fn main() -> Result<(), AnyError> {
     // diagnostics are never mounted on the LAN listener.
     let authenticated = authenticated_router(auth);
 
+    // Shutdown (SIGTERM or Ctrl-C) reaches every listener (station #45).
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut lan_task = None;
     if let Some((address, material)) = lan {
         let listener = TlsListener::bind(address, material.server_config.clone()).await?;
         eprintln!(
@@ -193,13 +214,16 @@ async fn main() -> Result<(), AnyError> {
             material.ca_sha256
         );
         let lan_app = build_health_router(state.clone()).merge(authenticated_router(lan_auth));
-        tokio::spawn(async move {
+        let mut stop = shutdown_rx.clone();
+        lan_task = Some(tokio::spawn(async move {
             let service = lan_app
                 .into_make_service_with_connect_info::<oceanmail_station::lan_tls::PeerAddr>();
-            if let Err(err) = axum::serve(listener, service).await {
-                eprintln!("TLS LAN listener stopped: {err}");
-            }
-        });
+            axum::serve(listener, service)
+                .with_graceful_shutdown(async move {
+                    let _ = stop.wait_for(|v| *v).await;
+                })
+                .await
+        }));
     }
 
     let app = build_router(state)
@@ -222,30 +246,58 @@ async fn main() -> Result<(), AnyError> {
         poll_interval_seconds,
     );
 
-    axum::serve(
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+    let mut stop = shutdown_rx.clone();
+    let main_serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<oceanmail_station::lan_tls::PeerAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(async move {
+        let _ = stop.wait_for(|v| *v).await;
+    });
+    // The LAN listener is required when configured: if it ends on its own
+    // (not by shutdown), the process exits non-zero so systemd restarts it,
+    // rather than running on without it.
+    match lan_task {
+        None => main_serve.await?,
+        Some(mut lan) => {
+            tokio::select! {
+                r = main_serve => {
+                    r?;
+                    let _ = (&mut lan).await;
+                }
+                r = &mut lan => {
+                    if !*shutdown_rx.borrow() {
+                        let why = match r {
+                            Ok(Ok(())) => "returned".to_string(),
+                            Ok(Err(e)) => e.to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                        return Err(io::Error::other(format!("TLS LAN listener stopped: {why}")).into());
+                    }
+                }
+            }
+        }
+    }
 
     Ok(())
 }
 
-fn queue_poll_interval_seconds() -> u64 {
-    env::var("OCEANMAIL_QUEUE_POLL_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(5)
+fn poll_seconds(name: &str, default: u64) -> Result<u64, AnyError> {
+    let value = env::var(name).ok();
+    parse_positive_seconds(name, value.as_deref(), default)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e).into())
 }
 
-fn radio_poll_interval_seconds() -> u64 {
-    env::var("OCEANMAIL_RIGCTLD_POLL_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(10)
+fn queue_poll_interval_seconds() -> Result<u64, AnyError> {
+    poll_seconds("OCEANMAIL_QUEUE_POLL_SECONDS", 5)
+}
+
+fn radio_poll_interval_seconds() -> Result<u64, AnyError> {
+    poll_seconds("OCEANMAIL_RIGCTLD_POLL_SECONDS", 10)
 }
 
 async fn queue_observer_loop(
@@ -284,10 +336,9 @@ async fn queue_observer_loop(
 }
 
 async fn observe_postfix_once(state: &AppState) -> Result<(i64, usize), AnyError> {
-    let output = Command::new(&state.postqueue_path)
-        .arg("-j")
-        .output()
-        .await?;
+    // Bounded: a hung postqueue is killed and counts as a failed
+    // observation; nothing is reconciled from it (station #45).
+    let output = run_postqueue(&state.postqueue_path, POSTQUEUE_TIMEOUT).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -316,7 +367,7 @@ async fn observe_postfix_once(state: &AppState) -> Result<(i64, usize), AnyError
 async fn queue_observer_status(
     Extension(status): Extension<Arc<RwLock<QueueObserverStatus>>>,
 ) -> Json<QueueObserverStatus> {
-    Json(status.read().await.clone())
+    Json(status.read().await.at(now_unix()))
 }
 
 async fn storage_security() -> Json<StorageSecurityStatus> {
@@ -329,6 +380,25 @@ async fn storage_security() -> Json<StorageSecurityStatus> {
     })
 }
 
+/// Ctrl-C, or SIGTERM from systemd (station #45).
 async fn shutdown_signal() {
-    let _ = signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        let mut term = match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot watch SIGTERM: {e}");
+                let _ = signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = signal::ctrl_c().await;
+    }
 }

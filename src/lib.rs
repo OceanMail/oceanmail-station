@@ -38,6 +38,48 @@ pub mod scheduling_harness;
 pub mod status_api;
 pub mod submission;
 
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hung_postqueue_times_out_and_is_killed() {
+        let dir = std::env::temp_dir().join(format!("pq-hang-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("postqueue");
+        let marker = dir.join("still-running");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nsleep 3\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        let err = run_postqueue(&script, std::time::Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        // The child was killed: it never reaches its last line.
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "hung postqueue kept running");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explicit_poll_seconds_fail_closed() {
+        assert_eq!(parse_positive_seconds("X", None, 5), Ok(5));
+        assert_eq!(parse_positive_seconds("X", Some("7"), 5), Ok(7));
+        assert!(parse_positive_seconds("X", Some("0"), 5).is_err());
+        assert!(parse_positive_seconds("X", Some("abc"), 5).is_err());
+        assert!(parse_positive_seconds("X", Some(""), 5).is_err());
+    }
+}
+
 pub type AnyError = Box<dyn Error + Send + Sync>;
 
 pub const API_VERSION: &str = "v1";
@@ -232,12 +274,54 @@ async fn station(State(state): State<AppState>) -> Json<StationRecord> {
     Json(state.station)
 }
 
+/// Deadline for one `postqueue -j` run (station #45).
+pub const POSTQUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run `postqueue -j` with a deadline. On timeout the child is killed
+/// (`kill_on_drop`) and reaped by the runtime, and the call fails with
+/// `TimedOut`: a hung Postfix never blocks later observations, and a
+/// partial snapshot is never returned.
+pub async fn run_postqueue(
+    path: &std::path::Path,
+    deadline: std::time::Duration,
+) -> io::Result<std::process::Output> {
+    let run = Command::new(path).arg("-j").kill_on_drop(true).output();
+    match tokio::time::timeout(deadline, run).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{} -j did not finish within {} s",
+                path.display(),
+                deadline.as_secs()
+            ),
+        )),
+    }
+}
+
+/// An explicit seconds setting: absent → `default`; present but not a
+/// positive integer → an error naming the variable (fail at startup, never
+/// silently use the default; station #45).
+pub fn parse_positive_seconds(
+    name: &str,
+    value: Option<&str>,
+    default: u64,
+) -> Result<u64, String> {
+    match value {
+        None => Ok(default),
+        Some(v) => v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("{name}={v:?}: expected a positive whole number of seconds")),
+    }
+}
+
 async fn outbound_queue(
     State(state): State<AppState>,
 ) -> Result<Json<OutboundQueueSnapshot>, ApiError> {
-    let output = Command::new(&state.postqueue_path)
-        .arg("-j")
-        .output()
+    let output = run_postqueue(&state.postqueue_path, POSTQUEUE_TIMEOUT)
         .await
         .map_err(|err| {
             ApiError::ServiceUnavailable(format!(
