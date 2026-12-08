@@ -1,0 +1,209 @@
+#!/bin/sh
+# oceanmail-station-setup: give this Station its Grid name and mail domain
+# and wire Postfix to Taylor UUCP (OceanMail 0.2 running mail path).
+#
+#   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--force]
+#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--force]
+#   oceanmail-station-setup --suggest-name "BOAT"
+#   oceanmail-station-setup --show
+#
+# --boat-name is ADR-011's interim rule for a vessel with no call sign: the
+# boat name reduced to [a-z0-9], a hyphen, and 4 characters that are easy
+# to spell over voice radio (no 0/o, 1/l/i), e.g. seawitch-7k2q.
+#
+# NAME is the vessel call sign (ADR-011 section 2), stored lowercase,
+# [a-z0-9-], 1-32 characters. It becomes the UUCP node name and the name
+# HERMES uucpd announces to the modem. ADR-011 treats it as fixed after
+# setup, so a second run with a different name is refused without --force.
+#
+# DOMAIN is the mail domain this Station delivers locally. ADR-011 leaves the
+# internal form of Grid addresses open, so this tool invents none: the
+# operator (or the lab) supplies it.
+#
+# What it writes:
+#   /etc/oceanmail/station.conf        grid name + mail domain (this tool's record)
+#   /etc/uucp/config                   nodename
+#   /etc/uucp/port                     port HFP -> HERMES uuport (one uucpd, any peer)
+#   /etc/uucp/sys                      protocol header; peers via oceanmail-peer
+#   /etc/postfix/main.cf               myhostname, mydestination, loopback-only
+#                                      listener, transport_maps
+#   /etc/postfix/master.cf             the uucp pipe transport, if missing
+#   /etc/default/oceanmail-station     OCEANMAIL_STATION_NAME
+#
+# Postfix listens on loopback only. LAN submission needs SMTP AUTH and is
+# deliberately not configured here (see packaging/README.md).
+set -eu
+
+CONF_DIR=/etc/oceanmail
+CONF="$CONF_DIR/station.conf"
+UUCP_DIR=/etc/uucp
+POSTFIX_DIR=/etc/postfix
+STATION_DEFAULT=/etc/default/oceanmail-station
+TRANSPORT="$POSTFIX_DIR/oceanmail-transport"
+
+die() { printf 'oceanmail-station-setup: %s\n' "$1" >&2; exit 1; }
+
+usage() {
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-2}"
+}
+
+valid_grid_name() { # ADR-011: [a-z0-9-], 1-32, lowercase
+    printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$'
+}
+
+valid_domain() {
+    printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' \
+        && [ "${#1}" -le 253 ]
+}
+
+interim_name() { # ADR-011 section 2 interim rule: boat name + 4 characters
+    base="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-27)"
+    [ -n "$base" ] || die "boat name has no letters or digits"
+    # 31 characters with no look-alikes; reject bytes >= 248 so the draw is uniform.
+    alphabet=abcdefghjkmnpqrstuvwxyz23456789
+    suffix=""
+    while [ "${#suffix}" -lt 4 ]; do
+        b="$(od -An -N1 -tu1 /dev/urandom | tr -d ' ')"
+        [ "$b" -lt 248 ] || continue
+        i=$((b % 31 + 1))
+        suffix="$suffix$(printf '%s' "$alphabet" | cut -c"$i")"
+    done
+    printf '%s-%s\n' "$base" "$suffix"
+}
+
+conf_get() { # key
+    [ -f "$CONF" ] || return 0
+    sed -n "s/^$1=//p" "$CONF" | tail -n 1
+}
+
+GRID_NAME=""
+BOAT_NAME=""
+MAIL_DOMAIN=""
+FORCE=0
+SHOW=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --grid-name) GRID_NAME="${2:-}"; shift 2 ;;
+        --grid-name=*) GRID_NAME="${1#*=}"; shift ;;
+        --boat-name) BOAT_NAME="${2:-}"; shift 2 ;;
+        --suggest-name) interim_name "${2:-}"; exit 0 ;;
+        --mail-domain) MAIL_DOMAIN="${2:-}"; shift 2 ;;
+        --mail-domain=*) MAIL_DOMAIN="${1#*=}"; shift ;;
+        --force) FORCE=1; shift ;;
+        --show) SHOW=1; shift ;;
+        -h|--help) usage 0 ;;
+        *) usage ;;
+    esac
+done
+
+if [ "$SHOW" = 1 ]; then
+    [ -f "$CONF" ] || die "not set up yet"
+    cat "$CONF"
+    exit 0
+fi
+
+[ "$(id -u)" = 0 ] || die "run as root"
+if [ -n "$BOAT_NAME" ]; then
+    [ -z "$GRID_NAME" ] || die "give --grid-name (call sign) or --boat-name, not both"
+    OLD_NAME="$(conf_get grid_name)"
+    if [ -n "$OLD_NAME" ] && [ "$FORCE" != 1 ]; then
+        GRID_NAME="$OLD_NAME"   # already commissioned: keep the name it drew
+    else
+        GRID_NAME="$(interim_name "$BOAT_NAME")"
+    fi
+fi
+GRID_NAME="$(printf '%s' "$GRID_NAME" | tr 'A-Z' 'a-z')"
+MAIL_DOMAIN="$(printf '%s' "$MAIL_DOMAIN" | tr 'A-Z' 'a-z')"
+[ -n "$GRID_NAME" ] && [ -n "$MAIL_DOMAIN" ] || usage
+valid_grid_name "$GRID_NAME" || die "grid name must be [a-z0-9-], 1-32 characters, no leading/trailing hyphen (ADR-011)"
+valid_domain "$MAIL_DOMAIN" || die "mail domain is not a valid domain name"
+
+OLD_NAME="$(conf_get grid_name)"
+if [ -n "$OLD_NAME" ] && [ "$OLD_NAME" != "$GRID_NAME" ] && [ "$FORCE" != 1 ]; then
+    die "this Station is already '$OLD_NAME'; the Grid name is fixed after setup (ADR-011). Use --force only when re-commissioning."
+fi
+
+install -d -m 0755 "$CONF_DIR"
+TMP="$(mktemp "$CONF_DIR/.station.conf.XXXXXX")"
+cat >"$TMP" <<EOF
+# Written by oceanmail-station-setup. Grid name is fixed after setup (ADR-011).
+grid_name=$GRID_NAME
+mail_domain=$MAIL_DOMAIN
+EOF
+chmod 0644 "$TMP"
+mv "$TMP" "$CONF"
+
+# ------------------------------------------------------------------ UUCP
+install -d -m 0755 "$UUCP_DIR"
+cat >"$UUCP_DIR/config" <<EOF
+# Written by oceanmail-station-setup.
+nodename $GRID_NAME
+pubdir /var/spool/uucppublic
+EOF
+# uuport -c \Z hands the called system's name to uucpd, so one uucpd (one
+# radio) serves every peer (Rhizomatica uucp >= 1.07-27 "improved pipe").
+cat >"$UUCP_DIR/port" <<'EOF'
+# Written by oceanmail-station-setup.
+port HFP
+type pipe
+command /usr/bin/uuport -c \Z
+EOF
+if [ ! -f "$UUCP_DIR/sys" ] || ! grep -q '^# oceanmail-station-setup' "$UUCP_DIR/sys"; then
+    [ -f "$UUCP_DIR/sys" ] && cp -p "$UUCP_DIR/sys" "$UUCP_DIR/sys.before-oceanmail"
+    cat >"$UUCP_DIR/sys" <<'EOF'
+# oceanmail-station-setup: protocol settings tested over HERMES uucpd.
+# Peers are added and removed with oceanmail-peer; do not edit their blocks.
+protocol y
+protocol-parameter y packet-size 512
+protocol-parameter y timeout 540
+chat-timeout 200
+EOF
+fi
+# The UUCP tools are setuid uucp (not setgid), so sys must be owned by uucp
+# to be readable by them; it holds no secrets (call-password *).
+chown root:root "$UUCP_DIR/config" "$UUCP_DIR/port"
+chown uucp:uucp "$UUCP_DIR/sys"
+chmod 0640 "$UUCP_DIR/sys"
+chmod 0644 "$UUCP_DIR/config" "$UUCP_DIR/port"
+
+# ------------------------------------------------------------------ Postfix
+# Postfix listens on the IPv4 loopback address only.
+postconf -e \
+    "myhostname = $MAIL_DOMAIN" \
+    "mydomain = $MAIL_DOMAIN" \
+    'myorigin = $myhostname' \
+    "mydestination = $MAIL_DOMAIN, localhost" \
+    'inet_interfaces = 127.0.0.1' \
+    'relayhost =' \
+    'mynetworks = 127.0.0.0/8 [::1]/128' \
+    "transport_maps = hash:$TRANSPORT"
+[ -f "$TRANSPORT" ] || printf '# Managed by oceanmail-peer.\n' >"$TRANSPORT"
+postmap "$TRANSPORT"
+if ! postconf -M uucp/unix >/dev/null 2>&1 || [ -z "$(postconf -M uucp/unix 2>/dev/null)" ]; then
+    postconf -M 'uucp/unix=uucp unix - n n - - pipe flags=Fqhu user=uucp argv=uux -r -n -z -a$sender - $nexthop!rmail ($recipient)'
+fi
+postfix check
+
+# ------------------------------------------------------------------ Station
+if [ -f "$STATION_DEFAULT" ]; then
+    if grep -q '^OCEANMAIL_STATION_NAME=' "$STATION_DEFAULT"; then
+        sed -i "s/^OCEANMAIL_STATION_NAME=.*/OCEANMAIL_STATION_NAME=$GRID_NAME/" "$STATION_DEFAULT"
+    else
+        printf 'OCEANMAIL_STATION_NAME=%s\n' "$GRID_NAME" >>"$STATION_DEFAULT"
+    fi
+fi
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    # inet_interfaces only takes effect on stop/start, not reload (Postfix
+    # BASIC_CONFIGURATION_README), so restart to close non-loopback listeners.
+    systemctl restart postfix.service >/dev/null 2>&1 || true
+    systemctl try-restart oceanmail-station.service oceanmail-uucpd.service >/dev/null 2>&1 || true
+elif postfix status >/dev/null 2>&1; then
+    postfix stop >/dev/null 2>&1 || true
+    postfix start >/dev/null 2>&1 || true
+fi
+
+printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRID_NAME" | tr 'a-z' 'A-Z')"
+printf 'Local mail domain: %s\n' "$MAIL_DOMAIN"
+printf 'Next: oceanmail-peer add PEER --mail-domain DOMAIN, then configure the radio (see /etc/default/oceanmail-rigctld).\n'
