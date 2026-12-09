@@ -344,6 +344,7 @@ OCP spool, `/var/spool/oceanmail/ocp/`, owned by `oceanmail`
 | `in/` | Items received from peers (the item store). |
 | `delivered/FP` | Marker: item FP was handed to Postfix. |
 | `delivered/FP.pending` | Hand-off started; if it survives, the hand-off is retried. |
+| `delivered/FP.handed` | Handed to Postfix, `handed_to_postfix` record not written yet; never handed over again. |
 | `delivered/FP.rejected` | Item set aside: it failed verification or is not a mail item. |
 | `state/custody-received.jsonl` | Custody the peer gave for items this Station sent (with `message_id` when known). |
 | `state/custody-given.jsonl` | Custody this Station gave, for calls it answered and items it pulled. |
