@@ -61,10 +61,16 @@ lab_auth_json "$LAB_TOKEN" | install -o oceanmail -g oceanmail -m 0600 /dev/stdi
 section "Lab bearer file is ignored outside lab mode (#188)"
 # The shipped unit and defaults never turn lab mode on or name a lab file.
 for f in /usr/lib/systemd/system/oceanmail-station.service /etc/default/oceanmail-station; do
-    if grep -Eq '^[[:space:]]*(Environment=)?"?OCEANMAIL_LAB_(MODE|AUTH_FILE)=' "$f"; then
-        fail "$f sets OCEANMAIL_LAB_MODE or OCEANMAIL_LAB_AUTH_FILE"
-    fi
+    [ -f "$f" ] || fail "$f missing"
 done
+# Any mention, any position on a line, in the unit, a packaged drop-in or the defaults.
+LAB_CONFIG=(/usr/lib/systemd/system/oceanmail-station.service /etc/default/oceanmail-station)
+for d in /usr/lib/systemd/system/oceanmail-station.service.d /etc/systemd/system/oceanmail-station.service.d; do
+    [ -d "$d" ] && LAB_CONFIG+=("$d")
+done
+if grep -rEq 'OCEANMAIL_LAB_(MODE|AUTH_FILE)' "${LAB_CONFIG[@]}"; then
+    fail "the shipped Station unit or defaults name OCEANMAIL_LAB_MODE or OCEANMAIL_LAB_AUTH_FILE"
+fi
 # Set anyway, without OCEANMAIL_LAB_MODE=1: logged and ignored, token refused.
 setpriv --reuid oceanmail --regid oceanmail --groups postdrop --no-new-privs \
     env -u OCEANMAIL_LAB_MODE OCEANMAIL_BIND=127.0.0.1:8081 \
