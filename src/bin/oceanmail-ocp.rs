@@ -784,9 +784,14 @@ fn mail_item_with(magic: &str, sender: &str, rcpts: &[String], body: &[u8]) -> V
 /// The item `enqueue` queues: version 2 (xz) when it is smaller than
 /// version 1, otherwise version 1 (Primary's ruling on station #111). The
 /// result is a function of the inputs only, so the fingerprint is stable.
-/// A compression error falls back to version 1: the mail still goes.
+/// A compression error falls back to version 1: the mail still goes. A
+/// message over `MAX_MAIL_BYTES` also stays version 1, because the
+/// delivering Station would set a larger version 2 item aside.
 fn compressed_mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
     let v1 = mail_item(sender, rcpts, message);
+    if message.len() > MAX_MAIL_BYTES {
+        return v1;
+    }
     match xz_compress(message) {
         Ok(xz) => {
             let v2 = mail_item_with(MAIL_MAGIC_XZ, sender, rcpts, &xz);
@@ -1873,6 +1878,15 @@ mod mail_item_tests {
             assert_eq!(item, mail_item("a@x.test", &rcpts, &m));
             assert_eq!(&*parse_mail_item(&item).unwrap().2, &m[..]);
         }
+    }
+
+    #[test]
+    fn message_over_max_mail_bytes_stays_v1_and_delivers() {
+        let rcpts = ["b@y.test".to_string()];
+        let big = vec![b'a'; MAX_MAIL_BYTES + 1];
+        let item = compressed_mail_item("a@x.test", &rcpts, &big);
+        assert!(item.starts_with(MAIL_MAGIC.as_bytes()));
+        assert_eq!(parse_mail_item(&item).unwrap().2.len(), big.len());
     }
 
     #[test]
