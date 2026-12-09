@@ -149,8 +149,13 @@ fn read_record(tx: &Connection, account: &str, fp: &str) -> Result<ItemRecord, A
             |row| row.get(0),
         )
         .optional()?;
-    let json = json.ok_or(ApprovalError::UnknownItem)?;
-    let record: ItemRecord = serde_json::from_str(&json).map_err(|e| corrupt("item", e))?;
+    parse_record(&json.ok_or(ApprovalError::UnknownItem)?)
+}
+
+/// A stored record whose history does not start with `notice_received` is
+/// corrupt (an empty history would also make `state()` panic).
+fn parse_record(json: &str) -> Result<ItemRecord, ApprovalError> {
+    let record: ItemRecord = serde_json::from_str(json).map_err(|e| corrupt("item", e))?;
     if record.history.first() != Some(&ItemState::NoticeReceived) {
         return Err(ApprovalError::Corrupt("item history".into()));
     }
@@ -500,7 +505,7 @@ pub fn wanted(connection: &Connection, fp: &Fingerprint, size: u64) -> Result<bo
         .query_map(params![fingerprint_hex(fp)], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     for json in rows {
-        let record: ItemRecord = serde_json::from_str(&json).map_err(|e| corrupt("item", e))?;
+        let record = parse_record(&json)?;
         let transit = matches!(
             record.state(),
             ItemState::Approved { .. } | ItemState::DownloadInProgress { .. }
@@ -936,6 +941,23 @@ mod tests {
             item(&c, "ann", &FP_A),
             Err(ApprovalError::Corrupt(_))
         ));
+        // Valid JSON, but a history that is empty or skips notice_received.
+        let n = r#""notice":{"sender":"x@y.test","message_bytes":10,"attachment_bytes":[]}"#;
+        let approved = r#"{"state":"approved","by":{"by":"user"},"waiting":"queued"}"#;
+        for bad in [
+            format!("{{{n},\"history\":[]}}"),
+            format!("{{{n},\"history\":[{approved}]}}"),
+        ] {
+            c.execute(
+                "UPDATE delivery_approval_items SET record_json = ?1",
+                [&bad],
+            )
+            .unwrap();
+            assert!(
+                matches!(wanted(&c, &FP_A, 10), Err(ApprovalError::Corrupt(_))),
+                "{bad}"
+            );
+        }
         let select = super::super::select::ApprovalSelect::new(c);
         let entry = OfferEntry {
             fp: FP_A,
