@@ -24,12 +24,23 @@
 //! Numbers are stored as decimal text so u64 markers and u128 nanosecond
 //! totals round-trip exactly; SQLite integers are signed 64-bit.
 //!
+//! [`DurableScheduler`] owns a connection, a route tracker and a fairness
+//! ledger, and calls [`save`] after every state transition, so a restart
+//! loses nothing. A failed save is returned to the caller as
+//! [`SchedulerError::Store`]; it is never dropped.
+//!
 //! The daemon only creates the tables and loads them once at start
 //! ([`crate::scheduling_state`]); transport dispatch is not wired to
 //! the scheduler (see `docs/LEASE_CONTROLLER.md`).
 
-use crate::band2_fairness::{FairnessSnapshot, FairnessSnapshotEntry, Group, Scope};
-use crate::route_admission::{RouteAttemptSnapshot, RouteSnapshotEntry};
+use crate::band2_fairness::{
+    self, FairnessLedger, FairnessSnapshot, FairnessSnapshotEntry, Group, Item, Scope, Selection,
+    SelectionPolicy,
+};
+use crate::route_admission::{
+    Admission, AttemptError, AttemptOutcome, AttemptPolicy, RouteAttemptSnapshot,
+    RouteAttemptTracker, RouteId, RouteSnapshotEntry,
+};
 use rusqlite::{params, Connection};
 use std::fmt;
 use std::time::Duration;
@@ -207,6 +218,149 @@ fn read_snapshots(
     }
     fairness.entries.sort_by(|a, b| a.scope.cmp(&b.scope));
     Ok((routes, fairness))
+}
+
+/// A failed [`DurableScheduler`] call.
+#[derive(Debug)]
+pub enum SchedulerError {
+    /// The tracker refused the transition; nothing changed and nothing
+    /// was saved.
+    Attempt(AttemptError),
+    /// The state could not be loaded or saved. After a failed save the
+    /// in-memory state holds the transition but the store still holds the
+    /// previous state. The in-memory state is kept because it is the
+    /// stricter one (more backoff, more usage charged). Retry with
+    /// [`DurableScheduler::persist`]; the transition is not durable until a
+    /// save succeeds.
+    Store(StoreError),
+}
+
+impl fmt::Display for SchedulerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SchedulerError::Attempt(e) => write!(f, "route attempt refused: {e:?}"),
+            SchedulerError::Store(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SchedulerError {}
+
+impl From<StoreError> for SchedulerError {
+    fn from(e: StoreError) -> Self {
+        SchedulerError::Store(e)
+    }
+}
+
+/// Route backoff and Band 2 fairness state that is saved to the scheduler
+/// store after every change.
+///
+/// Every method that changes state calls [`save`] before it returns, in
+/// the same call, so the store never lags the trackers by more than the
+/// call in progress. A call that changes nothing (a refused outcome, or a
+/// Band 2 turn that selected no item) does not write.
+#[derive(Debug)]
+pub struct DurableScheduler {
+    connection: Connection,
+    routes: RouteAttemptTracker,
+    fairness: FairnessLedger,
+    unsaved: bool,
+}
+
+impl DurableScheduler {
+    /// Create the tables if missing, load the stored state and restore both
+    /// trackers anchored at `now`. A corrupt store fails with
+    /// [`StoreError::Corrupt`] instead of starting empty, because an empty
+    /// history admits every route and gives every scope a clean share.
+    pub fn open(
+        connection: Connection,
+        policy: AttemptPolicy,
+        now: Duration,
+    ) -> Result<Self, SchedulerError> {
+        initialize(&connection)?;
+        let (routes, fairness) = load(&connection)?;
+        Ok(Self {
+            connection,
+            routes: RouteAttemptTracker::restore(policy, &routes, now),
+            fairness: FairnessLedger::restore(&fairness, now),
+            unsaved: false,
+        })
+    }
+
+    /// See [`RouteAttemptTracker::admit`]. Reads only; nothing is saved.
+    pub fn admit(&self, route: &str, now: Duration) -> Admission {
+        self.routes.admit(route, now)
+    }
+
+    /// See [`FairnessLedger::used`]. Reads only; nothing is saved.
+    pub fn used(&self, scope: &Scope, now: Duration) -> Duration {
+        self.fairness.used(scope, now)
+    }
+
+    /// Record an attempt outcome, then save. A refused outcome
+    /// ([`SchedulerError::Attempt`]) changes nothing and saves nothing.
+    pub fn record_outcome(
+        &mut self,
+        route: RouteId,
+        now: Duration,
+        outcome: AttemptOutcome,
+    ) -> Result<(), SchedulerError> {
+        self.routes
+            .record_outcome(route, now, outcome)
+            .map_err(SchedulerError::Attempt)?;
+        self.unsaved = true;
+        self.persist(now)
+    }
+
+    /// Run [`band2_fairness::select_band2`] against the stored ledger, then
+    /// save if any item was selected (the only case that changes usage).
+    /// On a failed save no selection is returned and the caller must serve
+    /// nothing this turn. The in-memory ledger keeps the charge, which errs
+    /// toward a smaller share, never a larger one; [`Self::persist`] retries.
+    pub fn select_band2(
+        &mut self,
+        policy: &SelectionPolicy,
+        now: Duration,
+        candidates: Vec<Item>,
+        remaining_budget: Duration,
+    ) -> Result<Selection, SchedulerError> {
+        let selection = band2_fairness::select_band2(
+            &mut self.fairness,
+            policy,
+            now,
+            candidates,
+            remaining_budget,
+        );
+        if !selection.selected.is_empty() {
+            self.unsaved = true;
+        }
+        if self.unsaved {
+            self.persist(now)?;
+        }
+        Ok(selection)
+    }
+
+    /// Save the current state as of `now`. Called by every changing method;
+    /// call it directly to retry after a failed save.
+    pub fn persist(&mut self, now: Duration) -> Result<(), SchedulerError> {
+        save(
+            &mut self.connection,
+            &self.routes.snapshot(now),
+            &self.fairness.snapshot(now),
+        )?;
+        self.unsaved = false;
+        Ok(())
+    }
+
+    /// Whether a change has not reached the store because a save failed.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.unsaved
+    }
+
+    /// Both trackers' state as of `now`, in stored form.
+    pub fn snapshot(&self, now: Duration) -> (RouteAttemptSnapshot, FairnessSnapshot) {
+        (self.routes.snapshot(now), self.fairness.snapshot(now))
+    }
 }
 
 #[cfg(test)]
@@ -419,5 +573,206 @@ mod tests {
         );
         assert_eq!(ledger.snapshot(ms(1)), fairness_before);
         assert_eq!(ledger.used(&scope, ms(1)), ms(900));
+    }
+
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "oceanmail-scheduler-store-{tag}-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    fn band2_policy() -> SelectionPolicy {
+        SelectionPolicy::new(1, 1, 4).unwrap()
+    }
+
+    fn band2_item(id: &str, scope: &Scope, cost_ms: u64) -> Item {
+        Item {
+            id: id.into(),
+            scope: scope.clone(),
+            message_id: id.into(),
+            kind: crate::band2_fairness::ItemKind::Body,
+            cost: crate::band2_fairness::AirtimeCost::Measured(ms(cost_ms)),
+            recipient_order: 0,
+            important: false,
+            body_already_present: false,
+        }
+    }
+
+    fn scope(group: Group, identity: &str) -> Scope {
+        Scope {
+            group,
+            identity: identity.into(),
+        }
+    }
+
+    /// Makes every later save fail, as a full disk or a locked database
+    /// would, without touching the scheduler's own connection.
+    fn break_saves(path: &std::path::Path) {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_save BEFORE INSERT ON scheduler_fairness_usage \
+                 BEGIN SELECT RAISE(ABORT, 'save refused'); END;\n\
+                 CREATE TRIGGER fail_save_routes BEFORE INSERT ON scheduler_route_backoff \
+                 BEGIN SELECT RAISE(ABORT, 'save refused'); END;",
+            )
+            .unwrap();
+    }
+
+    fn mend_saves(path: &std::path::Path) {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_save; DROP TRIGGER fail_save_routes;")
+            .unwrap();
+    }
+
+    #[test]
+    fn every_transition_is_saved_and_survives_reopening_the_database() {
+        let path = temp_db_path("restart");
+        let local = scope(Group::Local, "acct-a");
+        let relay = scope(Group::Relay, "peer-b");
+        let mut scheduler =
+            DurableScheduler::open(Connection::open(&path).unwrap(), policy(), ms(0)).unwrap();
+
+        // Each change is in the store as soon as the call returns.
+        let transitions: Vec<(u64, AttemptOutcome)> = vec![
+            (10, AttemptOutcome::NoProgress),
+            (20, AttemptOutcome::Progress { marker: 7 }),
+            (30, AttemptOutcome::NoProgress),
+            (40, AttemptOutcome::NoProgress),
+        ];
+        for (t, outcome) in transitions {
+            scheduler
+                .record_outcome("dest".into(), ms(t), outcome)
+                .unwrap();
+            assert_eq!(
+                load(&Connection::open(&path).unwrap()).unwrap(),
+                scheduler.snapshot(ms(t))
+            );
+        }
+        scheduler
+            .record_outcome("other".into(), ms(45), AttemptOutcome::NoProgress)
+            .unwrap();
+        let selection = scheduler
+            .select_band2(
+                &band2_policy(),
+                ms(50),
+                vec![
+                    band2_item("l1", &local, 300),
+                    band2_item("r1", &relay, 200),
+                    band2_item("l2", &local, 100),
+                ],
+                ms(10_000),
+            )
+            .unwrap();
+        assert_eq!(selection.selected.len(), 3);
+        assert!(!scheduler.has_unsaved_changes());
+        let before = scheduler.snapshot(ms(50));
+        assert_eq!(load(&Connection::open(&path).unwrap()).unwrap(), before);
+        assert_eq!(before.0.entries.len(), 2);
+        assert_eq!(before.1.entries.len(), 2);
+        drop(scheduler);
+
+        // Restart: a fresh process clock near zero, a fresh connection.
+        let reopened =
+            DurableScheduler::open(Connection::open(&path).unwrap(), policy(), ms(1)).unwrap();
+        assert_eq!(reopened.snapshot(ms(1)), before);
+        let owed = before.0.entries[0].backoff_remaining;
+        assert_eq!(
+            reopened.admit("dest", ms(1)),
+            Admission::Deny {
+                retry_not_before: ms(1) + owed
+            }
+        );
+        assert_eq!(reopened.used(&local, ms(1)), ms(400));
+        assert_eq!(reopened.used(&relay, ms(1)), ms(200));
+        drop(reopened);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_save_is_returned_and_can_be_retried() {
+        let path = temp_db_path("failed-save");
+        let local = scope(Group::Local, "acct");
+        let mut scheduler =
+            DurableScheduler::open(Connection::open(&path).unwrap(), policy(), ms(0)).unwrap();
+        scheduler
+            .record_outcome("dest".into(), ms(1), AttemptOutcome::NoProgress)
+            .unwrap();
+        let saved = load(&Connection::open(&path).unwrap()).unwrap();
+
+        break_saves(&path);
+        assert!(matches!(
+            scheduler.record_outcome("dest".into(), ms(2), AttemptOutcome::NoProgress),
+            Err(SchedulerError::Store(StoreError::Sqlite(_)))
+        ));
+        assert!(scheduler.has_unsaved_changes());
+        assert!(matches!(
+            scheduler.select_band2(
+                &band2_policy(),
+                ms(3),
+                vec![band2_item("i", &local, 50)],
+                ms(1_000),
+            ),
+            Err(SchedulerError::Store(_))
+        ));
+        // The store still holds the last good state, never a mix.
+        assert_eq!(load(&Connection::open(&path).unwrap()).unwrap(), saved);
+
+        // The stricter in-memory state reaches the store on retry.
+        mend_saves(&path);
+        scheduler.persist(ms(4)).unwrap();
+        assert!(!scheduler.has_unsaved_changes());
+        let stored = load(&Connection::open(&path).unwrap()).unwrap();
+        assert_eq!(stored, scheduler.snapshot(ms(4)));
+        assert_eq!(stored.0.entries[0].consecutive_failures, 2);
+        assert_eq!(stored.1.entries.len(), 1);
+        drop(scheduler);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn calls_that_change_nothing_do_not_write() {
+        let path = temp_db_path("no-write");
+        let mut scheduler =
+            DurableScheduler::open(Connection::open(&path).unwrap(), policy(), ms(0)).unwrap();
+        scheduler
+            .record_outcome("dest".into(), ms(10), AttemptOutcome::NoProgress)
+            .unwrap();
+        break_saves(&path);
+
+        // Reads and an empty Band 2 turn succeed with saves broken.
+        assert!(matches!(
+            scheduler.admit("dest", ms(11)),
+            Admission::Deny { .. }
+        ));
+        let empty = scheduler
+            .select_band2(&band2_policy(), ms(11), Vec::new(), ms(1_000))
+            .unwrap();
+        assert!(empty.selected.is_empty());
+        // A refused outcome changes nothing and saves nothing.
+        assert!(matches!(
+            scheduler.record_outcome("dest".into(), ms(5), AttemptOutcome::NoProgress),
+            Err(SchedulerError::Attempt(AttemptError::ClockWentBackwards))
+        ));
+        assert!(!scheduler.has_unsaved_changes());
+        drop(scheduler);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_store_refuses_to_open() {
+        let connection = db();
+        connection
+            .execute(
+                "INSERT INTO scheduler_route_backoff VALUES ('r', 1, 'x', NULL)",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            DurableScheduler::open(connection, policy(), ms(0)),
+            Err(SchedulerError::Store(StoreError::Corrupt(_)))
+        ));
     }
 }
