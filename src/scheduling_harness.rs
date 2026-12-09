@@ -62,9 +62,13 @@
 //!   receiver wants each item from the bytes it already holds durably
 //!   (`Range { start: held, length: 0 }`, spec §3), so a resume continues
 //!   from the stored offset and never sends a byte twice.
-//! - The scripted byte budget is carried item by item. An item gets
-//!   `CustodyStatus::Stored` only once the receiver holds every byte, and
-//!   it then leaves the queue.
+//! - The scripted byte budget is carried item by item. Items the receiver
+//!   already holds complete get `CustodyStatus::Stored` at the start of a
+//!   session and are not wanted. Items completed during a session get
+//!   `Stored` only when every wanted byte has moved (the sender's END), so
+//!   an item that completes while another is still partial stays queued
+//!   with no custody, and a drop leaves it for the next session to settle.
+//!   An item leaves the queue once it has custody.
 //! - A link drop ends the open session with `SessionEnd::LinkClosed`. Items
 //!   without custody stay queued (custody `None`, offered again next
 //!   session) and the receiver keeps its partial bytes, as
@@ -240,6 +244,13 @@ impl OcpModel {
     }
 
     /// Run (or continue) a session carrying up to `budget` item bytes.
+    ///
+    /// As in `ocp::session`, the receiver gives CUSTODY for items it already
+    /// holds complete before its WANT (and does not want them), but CUSTODY
+    /// for items completed in this session only after the sender's END, which
+    /// follows the last wanted byte. So an item that completes while another
+    /// is still partial gets no custody yet and stays queued; if the link
+    /// drops, the next session settles it as already held.
     fn transfer(&mut self, event: &'static str, budget: u64) -> OcpOutcome {
         let mut remaining = budget;
         let mut items = Vec::with_capacity(self.queue.len());
@@ -247,6 +258,17 @@ impl OcpModel {
 
         for (index, q) in self.queue.iter().enumerate() {
             let want_from = self.held(&q.id).min(q.size);
+            if want_from == q.size {
+                // Already held complete: CUSTODY before WANT, not wanted.
+                items.push(OcpItemOutcome {
+                    item: q.id.clone(),
+                    want_from,
+                    bytes_sent: 0,
+                    held: want_from,
+                    custody: Some(CustodyStatus::Stored),
+                });
+                continue;
+            }
             wants.push(WantEntry {
                 index: index as u64,
                 ranges: vec![Range {
@@ -263,8 +285,20 @@ impl OcpModel {
                 want_from,
                 bytes_sent: send,
                 held,
-                custody: (held == q.size).then_some(CustodyStatus::Stored),
+                custody: None,
             });
+        }
+
+        // END follows the last wanted byte; only then does the receiver send
+        // CUSTODY for the items completed in this session.
+        let ended = items.iter().all(|o| {
+            let size = self.queue.iter().find(|q| q.id == o.item).map(|q| q.size);
+            Some(o.held) == size
+        });
+        if ended {
+            for outcome in &mut items {
+                outcome.custody = Some(CustodyStatus::Stored);
+            }
         }
 
         for outcome in &items {
@@ -915,6 +949,57 @@ mod tests {
         // Once in custody, the item can never be queued again.
         assert_eq!(h.enqueue_ocp("m1", 1_000), Enqueue::AlreadyStored);
         assert!(h.ocp_queued().is_empty());
+    }
+
+    #[test]
+    fn completed_item_gets_no_custody_until_the_session_ends() {
+        let mut h = harness(1_000_000, 0, 0);
+        h.enqueue_ocp("m1", 300);
+        h.enqueue_ocp("m2", 1_000);
+
+        let trace = h.run(
+            "normal-tier3",
+            vec![
+                payload_tick(0, OcpEvent::Start { bytes: 500 }),
+                payload_tick(10, OcpEvent::LinkDrop),
+                payload_tick(20, OcpEvent::Resume { bytes: 10_000 }),
+            ],
+        );
+
+        // m1 completes and m2 is partial: no END yet, so no CUSTODY for
+        // either, both stay queued and the session stays open.
+        let start = ocp_of(&trace, 0);
+        assert_eq!(start.items[0].held, 300);
+        assert_eq!(start.items[0].custody, None);
+        assert_eq!(start.items[1].held, 200);
+        assert_eq!(start.items[1].custody, None);
+        assert_eq!(start.end, None);
+        assert_eq!(start.queued_after, 2);
+
+        // The drop leaves both without sender custody.
+        let drop = ocp_of(&trace, 1);
+        assert_eq!(drop.end, Some(SessionEnd::LinkClosed { phase: "item" }));
+        assert!(drop.items.iter().all(|i| i.custody.is_none()));
+        assert_eq!(drop.queued_after, 2);
+
+        // Resume: m1 is already held, so it gets CUSTODY up front and is not
+        // wanted; m2 is wanted from 200 and settles after END.
+        let resume = ocp_of(&trace, 2);
+        assert_eq!(resume.wants.len(), 1);
+        assert_eq!(resume.wants[0].index, 1);
+        assert_eq!(
+            resume.wants[0].ranges,
+            vec![Range {
+                start: 200,
+                length: 0
+            }]
+        );
+        assert_eq!(resume.items[0].bytes_sent, 0);
+        assert_eq!(resume.items[0].custody, Some(CustodyStatus::Stored));
+        assert_eq!(resume.items[1].bytes_sent, 800);
+        assert_eq!(resume.items[1].custody, Some(CustodyStatus::Stored));
+        assert_eq!(resume.end, Some(SessionEnd::Complete));
+        assert_eq!(h.enqueue_ocp("m1", 300), Enqueue::AlreadyStored);
     }
 
     #[test]
