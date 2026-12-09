@@ -1165,7 +1165,20 @@ impl Spool {
             // store says now.
             let handed = self.delivered().join(format!("{fp}.handed"));
             if handed.exists() {
-                match store.read_complete(&fp_bytes).map(|d| {
+                // The record names the stored item's sender, recipients and
+                // Message-ID, so it is built only from bytes that still match
+                // the fingerprint. Otherwise the record stays owed: no
+                // metadata from altered bytes, and no second hand-off.
+                let checked = store.read_complete(&fp_bytes).and_then(|d| {
+                    if oceanmail_station::ocp::wire::fingerprint(&d) == fp_bytes {
+                        Ok(d)
+                    } else {
+                        Err(std::io::Error::other(
+                            "stored bytes no longer match the fingerprint",
+                        ))
+                    }
+                });
+                match checked.map(|d| {
                     parse_mail_item(&d).map(|(s, r, m)| self.record_handed(&fp, &s, &r, m))
                 }) {
                     Ok(Ok(())) => {}
@@ -1298,9 +1311,10 @@ impl Spool {
             .take()
             .ok_or_else(|| SendError::Refused("no stdin".into()))?;
         let msg = msg.to_vec();
-        // Only an exit status says what `sendmail` did. Without one (a
+        // Only an exit code says what `sendmail` did. Without one (a
         // failed write or wait, or the timeout, after which the child is
-        // killed) Postfix may have queued the message: outcome unknown.
+        // killed, or a signal) Postfix may have queued the message: outcome
+        // unknown.
         let run = async move {
             stdin
                 .write_all(&msg)
@@ -1316,6 +1330,8 @@ impl Spool {
             Err(_) => Err(SendError::InDoubt("timed out".into())),
             Ok(Err(e)) => Err(e),
             Ok(Ok(st)) if st.success() => Ok(()),
+            // Killed by a signal: it may have queued the message first.
+            Ok(Ok(st)) if st.code().is_none() => Err(SendError::InDoubt(format!("{st}"))),
             Ok(Ok(st)) => Err(SendError::Refused(format!("exit {st}"))),
         }
     }
@@ -1951,6 +1967,7 @@ mod handoff_evidence_tests {
                 &script,
                 format!(
                     "#!/bin/sh\ncat >/dev/null\necho \"$@\" >>{0}/calls\n\
+                     [ -f {0}/kill ] && kill -KILL $$\n\
                      [ -f {0}/sleep ] && exec sleep \"$(cat {0}/sleep)\"\n\
                      [ -f {0}/exit ] && exit \"$(cat {0}/exit)\"\nexit 0\n",
                     root.display()
@@ -2301,6 +2318,68 @@ mod handoff_evidence_tests {
         assert!(f.marker(&fp).is_file());
         assert!(!f.marker(&format!("{fp}.handed")).exists());
         assert!(f.exceptions().is_empty());
+    }
+
+    /// Codex P2 (#189): an owed `handed_to_postfix` record is built only
+    /// from stored bytes that still match the fingerprint. Altered bytes
+    /// leave the record owed and the item is not handed over again.
+    #[tokio::test]
+    async fn an_owed_record_waits_while_the_stored_bytes_do_not_match() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("handed-altered");
+        let fp = f.mail();
+        let log_path = f.spool.state().join("handed-to-postfix.jsonl");
+        fs::create_dir(&log_path).unwrap();
+        f.pass().await;
+        assert!(f.marker(&format!("{fp}.handed")).is_file());
+        fs::remove_dir(&log_path).unwrap();
+        let stored = f.spool.inbox().join(&fp);
+        let original = fs::read(&stored).unwrap();
+        fs::write(
+            &stored,
+            mail_item(
+                "x@x.test",
+                &["y@y.test".into()],
+                b"Message-ID: <other@x.test>\n\nhello\n",
+            ),
+        )
+        .unwrap();
+        f.pass().await;
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        assert!(f.marker(&format!("{fp}.handed")).is_file());
+        assert!(!f.marker(&fp).exists());
+        assert!(f.exceptions().is_empty(), "not set aside: Postfix has it");
+        fs::write(&stored, original).unwrap();
+        f.pass().await;
+        let handed = f.jsonl("handed-to-postfix.jsonl");
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0]["message_id"], "<m1@a.test>");
+        assert_eq!(handed[0]["sender"], "a@a.test");
+        assert_eq!(f.calls(), 1);
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// Codex P2 (#189): a `sendmail` killed by a signal may have queued the
+    /// message, so it is `handoff_in_doubt`, not `handoff_failed`.
+    #[tokio::test]
+    async fn a_sendmail_killed_by_a_signal_is_in_doubt() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("signal");
+        let fp = f.mail();
+        fs::write(f.spool.root.join("kill"), b"").unwrap();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "one record, not one per pass");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert!(recs[0]["error"].as_str().unwrap().contains("signal"));
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        fs::remove_file(f.spool.root.join("kill")).unwrap();
+        f.pass().await;
+        assert_eq!(f.exceptions().len(), 1);
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert!(f.marker(&fp).is_file());
     }
 
     /// Helios B2: a killed `sendmail` may have queued the message, so a
