@@ -332,8 +332,8 @@ Station itself.
 | --- | --- | --- |
 | `GET /api/v1/health` | none | Service up. Stays public. |
 | `GET /api/v1/station`, `/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`, `/api/v1/queues/outbound/observer`, `/api/v1/security/storage` | none (loopback lab diagnostics) | Station identity, Postfix queue observations and their `evidence_state`, observer state, storage posture. |
-| `GET /api/v1/link`, `/api/v1/link/attempts` | lab token, `station_status_read` | Link and radio summary. OCP sessions are not shown yet: the link keeps them in its spool. |
-| `GET /api/v1/messages/{observation_id}/evidence`, `/api/v1/messages/evidence?message_id=` | lab token, `outbound_evidence_read` | The evidence trail for one outbound job. |
+| `GET /api/v1/link`, `/api/v1/link/attempts` | lab token, `station_status_read` | Link and radio summary, plus `ocp_spool`: aggregate custody and hand-off counts read from the OCP spool. There is no OCP session or attempt log, so `link/attempts` stays empty. |
+| `GET /api/v1/messages/{observation_id}/evidence`, `/api/v1/messages/evidence?message_id=` | lab token, `outbound_evidence_read` | The evidence trail for one job, with OCP steps filled from the spool (section 9). With `message_id=` and no Postfix observation, the answer comes from the spool alone (`source: "ocp-spool-only"`). |
 
 (`src/lib.rs:360-364`, `src/main.rs:230-232`;
 [`STATION_STATUS_API.md`](STATION_STATUS_API.md).)
@@ -371,8 +371,8 @@ weaker one.
 | `accepted_into_station_postfix` | Station queue observer | status API | The job was seen in the sender's Postfix. | Any transfer. |
 | `left_postfix_queue` | Station queue observer | status API | The job left the sender's Postfix queue (here: into the OCP queue). | Sent, handed off or delivered. `oceanmail-station-doctor` calls this "queued for OCP". |
 | queued for OCP | `oceanmail-ocp enqueue` | `out/PEER/` | The item waits for a call. | Sent. |
-| custody (the peer stored it) | OCP link, caller | `custody-received.jsonl`, `sent/PEER/` | The peer Station acknowledged it stored the whole item. This is what "sent" means for OCP. | Delivered. |
-| `handed_to_postfix` | OCP link, receiver | `handed-to-postfix.jsonl` | The receiving Station gave the message to its own Postfix. | Delivered to a mailbox. |
+| custody (the peer stored it), API step `ocp_custody_received_by_next_hop` | OCP link, caller | `custody-received.jsonl`, `sent/PEER/` | The peer Station acknowledged it stored the whole item. This is what "sent" means for OCP. | Delivered. |
+| `handed_to_postfix` (receiver; API step of the same name, after `ocp_custody_given`) | OCP link, receiver | `handed-to-postfix.jsonl`, `custody-given.jsonl` | The receiving Station gave the message to its own Postfix. | Delivered to a mailbox. |
 | delivered | none on the Station | the recipient's mailbox, checked by hand | The message is in the far mailbox (`/var/mail/bob`). | Read. |
 | read (`read_by_recipient`) | none | — | Nothing is recorded. | — |
 
@@ -382,10 +382,35 @@ weaker one.
 
 The status API trail's `sent_over_link`, `remote_mailbox_receipt_observed`,
 `returned_remote_receipt_observed` and `read_by_recipient` steps have no
-recorder today and are always empty. The trail does not read the OCP spool
-records yet, so on the sender the API's strongest step is
-`left_postfix_queue` even after the peer gave custody. Read custody and
-hand-off from the spool files.
+recorder today and are always empty.
+
+The evidence API reads the OCP spool records read-only on each request
+(`OCEANMAIL_OCP_STATE_DIR`, default `/var/spool/oceanmail/ocp/state`) and
+fills three OCP steps: `ocp_custody_given` and `handed_to_postfix` on the
+receiving Station, `ocp_custody_received_by_next_hop` on the sender
+(`src/status_api.rs:466-545`; rules in
+[`STATION_STATUS_API.md`](STATION_STATUS_API.md), "OCP steps"). A custody
+step counts only with a stored record. Records join a message by its
+Message-ID, or by fingerprint through a record that carries it.
+
+In this lab, a Postfix observation has no recorded Message-ID (that index
+has no recorder), so the trail at `/api/v1/messages/{observation_id}/evidence`
+shows no OCP steps and stops at `left_postfix_queue`. To see custody and
+hand-off through the API, look the message up by Message-ID with a token that
+has `outbound_evidence_read`:
+
+```sh
+# AUTH_HEADER: an owner-only file holding one line, "Authorization: Bearer TOKEN"
+curl -fsS -G -H @"$AUTH_HEADER" \
+    --data-urlencode 'message_id=<lab-1@stationa.test>' \
+    http://127.0.0.1:8080/api/v1/messages/evidence
+```
+
+On Station A, expect `source: "ocp-spool-only"` with
+`strongest_recorded_step: "ocp_custody_received_by_next_hop"`. On Station B,
+expect `ocp_custody_given` and `handed_to_postfix`. Neither is delivery: check
+the mailbox for that. Message-ID is a correlation key, not proof of identity.
+The header file keeps the token off the command line.
 
 ## 10. Common failures
 
