@@ -5,7 +5,14 @@
 //! The Station checks the credential with an IMAP LOGIN against its own mail
 //! store (Dovecot on loopback) and never stores it. Captain/Admin authority
 //! never creates a grant.
-use crate::auth::{private_response, AccountGrant, AccountPermission, AuthError, LabAuth};
+//!
+//! ADR-015 §5: a `station_admin` principal sets, changes or cancels an
+//! account's departure date on this Station. At the departure time the
+//! account's grants stop authorizing requests; the rows stay until purge.
+//! Setting a date reads nothing of the account's mail and creates no grant.
+use crate::auth::{
+    private_response, AccountGrant, AccountPermission, AuthError, LabAuth, StationPermission,
+};
 use axum::{
     extract::{Path as ApiPath, State},
     http::{HeaderMap, StatusCode},
@@ -13,7 +20,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -36,6 +43,15 @@ const IMAP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LINE: usize = 8 * 1024;
 const MAX_PASSWORD: usize = 1024;
 
+/// ADR-015 §5 and owner answer 1: grace between departure and purge.
+pub const DEFAULT_GRACE_DAYS: i64 = 30;
+/// Grace below this needs the account holder's own confirmation.
+pub const MIN_UNCONFIRMED_GRACE_DAYS: i64 = 7;
+pub const MAX_GRACE_DAYS: i64 = 365;
+/// A departure date further ahead than this is refused as a likely mistake.
+const MAX_DEPARTURE_AHEAD_DAYS: i64 = 3650;
+const DAY_SECONDS: i64 = 86_400;
+
 pub fn initialize_account_grant_schema(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS device_account_grants (\n\
@@ -44,6 +60,18 @@ pub fn initialize_account_grant_schema(connection: &Connection) -> rusqlite::Res
              permissions_json TEXT NOT NULL,\n\
              granted_at_unix INTEGER NOT NULL,\n\
              PRIMARY KEY (device_id, account_id)\n\
+         );\n\
+         CREATE TABLE IF NOT EXISTS account_departures (\n\
+             account_id TEXT PRIMARY KEY NOT NULL,\n\
+             departure_at_unix INTEGER NOT NULL,\n\
+             grace_days INTEGER NOT NULL,\n\
+             short_grace_confirmed_at_unix INTEGER,\n\
+             set_by TEXT NOT NULL,\n\
+             set_at_unix INTEGER NOT NULL\n\
+         );\n\
+         CREATE TABLE IF NOT EXISTS account_departure_policy (\n\
+             id INTEGER PRIMARY KEY CHECK (id = 1),\n\
+             default_grace_days INTEGER NOT NULL\n\
          );",
     )
 }
@@ -64,13 +92,23 @@ fn open(db: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-pub fn load_account_grants(db: &Path, device_id: &str) -> rusqlite::Result<Vec<AccountGrant>> {
+/// The grants that authorize a request at `now`. A grant for an account
+/// whose departure time has passed (ADR-015 §5) authorizes nothing, although
+/// its row stays until purge. Read on every request, like revocation.
+pub fn load_account_grants(
+    db: &Path,
+    device_id: &str,
+    now: i64,
+) -> rusqlite::Result<Vec<AccountGrant>> {
     let connection = open(db)?;
     let mut statement = connection.prepare(
-        "SELECT account_id, permissions_json FROM device_account_grants\n\
-         WHERE device_id = ?1 ORDER BY account_id",
+        "SELECT g.account_id, g.permissions_json FROM device_account_grants g\n\
+         WHERE g.device_id = ?1 AND NOT EXISTS (\n\
+             SELECT 1 FROM account_departures d\n\
+             WHERE d.account_id = g.account_id AND d.departure_at_unix <= ?2)\n\
+         ORDER BY g.account_id",
     )?;
-    let rows = statement.query_map(params![device_id], |row| {
+    let rows = statement.query_map(params![device_id, now], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     let mut grants = Vec::new();
@@ -204,6 +242,260 @@ fn load_account_devices(db: &Path, account_id: &str) -> rusqlite::Result<Vec<ser
         }));
     }
     Ok(devices)
+}
+
+// ---------------------------------------------------------------- departure
+
+/// An account's departure from this Station (ADR-015 §5). Non-content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Departure {
+    pub account_id: String,
+    pub departure_at_unix: i64,
+    pub grace_days: i64,
+    /// The account holder agreed to a grace below
+    /// [`MIN_UNCONFIRMED_GRACE_DAYS`] for this departure.
+    pub short_grace_confirmed: bool,
+}
+
+impl Departure {
+    pub fn departed(&self, now: i64) -> bool {
+        self.departure_at_unix <= now
+    }
+
+    pub fn grace_ends_at_unix(&self) -> i64 {
+        self.departure_at_unix
+            .saturating_add(self.grace_days.saturating_mul(DAY_SECONDS))
+    }
+
+    fn json(&self, now: i64) -> serde_json::Value {
+        json!({
+            "account_id": self.account_id,
+            "departure_at_unix": self.departure_at_unix,
+            "grace_days": self.grace_days,
+            "grace_ends_at_unix": self.grace_ends_at_unix(),
+            "short_grace_confirmed": self.short_grace_confirmed,
+            "departed": self.departed(now),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DepartureError {
+    /// The departure time has passed; it can no longer be changed or cancelled.
+    Passed,
+    /// The requested departure time is before now.
+    InPast,
+    /// Departure time or grace outside the accepted range.
+    Invalid,
+    /// Grace below the floor without the account holder's confirmation.
+    ShortGraceUnconfirmed,
+    Storage,
+}
+
+impl From<rusqlite::Error> for DepartureError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Storage
+    }
+}
+
+fn read_departure(
+    connection: &Connection,
+    account_id: &str,
+) -> rusqlite::Result<Option<Departure>> {
+    connection
+        .query_row(
+            "SELECT departure_at_unix, grace_days, short_grace_confirmed_at_unix\n\
+             FROM account_departures WHERE account_id = ?1",
+            params![account_id],
+            |row| {
+                Ok(Departure {
+                    account_id: account_id.to_string(),
+                    departure_at_unix: row.get(0)?,
+                    grace_days: row.get(1)?,
+                    short_grace_confirmed: row.get::<_, Option<i64>>(2)?.is_some(),
+                })
+            },
+        )
+        .optional()
+}
+
+pub fn load_departure(db: &Path, account_id: &str) -> rusqlite::Result<Option<Departure>> {
+    read_departure(&open(db)?, account_id)
+}
+
+fn read_default_grace_days(connection: &Connection) -> rusqlite::Result<i64> {
+    Ok(connection
+        .query_row(
+            "SELECT default_grace_days FROM account_departure_policy WHERE id = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(DEFAULT_GRACE_DAYS))
+}
+
+/// This Station's grace for a departure that names none.
+pub fn load_default_grace_days(db: &Path) -> rusqlite::Result<i64> {
+    read_default_grace_days(&open(db)?)
+}
+
+fn log_departure_event(
+    connection: &Connection,
+    now: i64,
+    event: &str,
+    actor: &str,
+    detail: &str,
+) -> rusqlite::Result<()> {
+    crate::devices::initialize_device_schema(connection)?;
+    crate::devices::log_event(connection, None, None, now, event, actor, Some(detail))
+}
+
+/// The Station default has no single account holder to confirm a short
+/// grace, so it cannot go below the floor.
+pub fn set_default_grace_days(
+    db: &Path,
+    days: i64,
+    actor: &str,
+    now: i64,
+) -> Result<(), DepartureError> {
+    if !(MIN_UNCONFIRMED_GRACE_DAYS..=MAX_GRACE_DAYS).contains(&days) {
+        return Err(DepartureError::Invalid);
+    }
+    let mut connection = open(db)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "INSERT INTO account_departure_policy(id, default_grace_days) VALUES (1, ?1)\n\
+         ON CONFLICT(id) DO UPDATE SET default_grace_days = excluded.default_grace_days",
+        params![days],
+    )?;
+    log_departure_event(
+        &transaction,
+        now,
+        "departure_default_grace_changed",
+        actor,
+        &format!("default_grace_days={days}"),
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Set or change an account's departure. `grace_days` None keeps the
+/// account's current grace, or takes the Station default on first set. The
+/// check, the row and its audit event commit together.
+pub fn set_departure(
+    db: &Path,
+    account_id: &str,
+    departure_at_unix: i64,
+    grace_days: Option<i64>,
+    actor: &str,
+    now: i64,
+) -> Result<Departure, DepartureError> {
+    if departure_at_unix < now {
+        return Err(DepartureError::InPast);
+    }
+    if departure_at_unix - now > MAX_DEPARTURE_AHEAD_DAYS * DAY_SECONDS {
+        return Err(DepartureError::Invalid);
+    }
+    if grace_days.is_some_and(|days| !(0..=MAX_GRACE_DAYS).contains(&days)) {
+        return Err(DepartureError::Invalid);
+    }
+    let mut connection = open(db)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = read_departure(&transaction, account_id)?;
+    if existing.as_ref().is_some_and(|d| d.departed(now)) {
+        return Err(DepartureError::Passed);
+    }
+    let grace_days = match (grace_days, &existing) {
+        (Some(days), _) => days,
+        (None, Some(existing)) => existing.grace_days,
+        (None, None) => read_default_grace_days(&transaction)?,
+    };
+    let confirmed = existing.as_ref().is_some_and(|d| d.short_grace_confirmed);
+    if grace_days < MIN_UNCONFIRMED_GRACE_DAYS && !confirmed {
+        return Err(DepartureError::ShortGraceUnconfirmed);
+    }
+    transaction.execute(
+        "INSERT INTO account_departures(account_id, departure_at_unix, grace_days, set_by, set_at_unix)\n\
+         VALUES (?1, ?2, ?3, ?4, ?5)\n\
+         ON CONFLICT(account_id) DO UPDATE SET\n\
+           departure_at_unix = excluded.departure_at_unix, grace_days = excluded.grace_days,\n\
+           set_by = excluded.set_by, set_at_unix = excluded.set_at_unix",
+        params![account_id, departure_at_unix, grace_days, actor, now],
+    )?;
+    log_departure_event(
+        &transaction,
+        now,
+        if existing.is_some() {
+            "account_departure_changed"
+        } else {
+            "account_departure_set"
+        },
+        actor,
+        &format!("{account_id} departure_at_unix={departure_at_unix} grace_days={grace_days}"),
+    )?;
+    transaction.commit()?;
+    Ok(Departure {
+        account_id: account_id.to_string(),
+        departure_at_unix,
+        grace_days,
+        short_grace_confirmed: confirmed,
+    })
+}
+
+/// Cancel a departure that has not passed. Ok(false): none was set.
+pub fn cancel_departure(
+    db: &Path,
+    account_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<bool, DepartureError> {
+    let mut connection = open(db)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(existing) = read_departure(&transaction, account_id)? else {
+        return Ok(false);
+    };
+    if existing.departed(now) {
+        return Err(DepartureError::Passed);
+    }
+    transaction.execute(
+        "DELETE FROM account_departures WHERE account_id = ?1",
+        params![account_id],
+    )?;
+    log_departure_event(
+        &transaction,
+        now,
+        "account_departure_cancelled",
+        actor,
+        account_id,
+    )?;
+    transaction.commit()?;
+    Ok(true)
+}
+
+/// Record that the account holder agreed to a grace below the floor for the
+/// departure currently set. The caller must already have authenticated the
+/// holder; no route calls this yet (it comes with holder self-service).
+/// Ok(false): no departure is set, or it has passed. Cancelling the
+/// departure drops the confirmation with it.
+pub fn confirm_short_grace(db: &Path, account_id: &str, now: i64) -> rusqlite::Result<bool> {
+    let mut connection = open(db)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let confirmed = transaction.execute(
+        "UPDATE account_departures SET short_grace_confirmed_at_unix = ?2\n\
+         WHERE account_id = ?1 AND departure_at_unix > ?2",
+        params![account_id, now],
+    )? > 0;
+    if confirmed {
+        log_departure_event(
+            &transaction,
+            now,
+            "account_short_grace_confirmed",
+            "account_holder",
+            account_id,
+        )?;
+    }
+    transaction.commit()?;
+    Ok(confirmed)
 }
 
 // ---------------------------------------------------------------- IMAP check
@@ -360,6 +652,7 @@ pub struct AccountGrantState {
     pub db_path: PathBuf,
     pub verifier: Option<ImapVerifier>,
     failures: Arc<Mutex<Vec<(String, i64)>>>,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl AccountGrantState {
@@ -369,7 +662,12 @@ impl AccountGrantState {
             db_path,
             verifier,
             failures: Arc::new(Mutex::new(Vec::new())),
+            clock: Arc::new(crate::now_unix),
         }
+    }
+
+    fn now(&self) -> i64 {
+        (self.clock)()
     }
 
     fn locked_out(&self, device_id: &str, now: i64) -> bool {
@@ -399,6 +697,14 @@ pub fn build_account_grant_router(state: AccountGrantState) -> Router {
             "/api/v1/devices/self/accounts/{account_id}/grants/{device_id}/remove",
             post(holder_remove),
         )
+        .route(
+            "/api/v1/accounts/departure-policy",
+            get(departure_policy).put(set_departure_policy),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/departure",
+            get(departure).put(put_departure).delete(delete_departure),
+        )
         .with_state(state)
 }
 
@@ -409,7 +715,7 @@ fn error(status: StatusCode, code: &'static str) -> Response {
 /// Only a paired device acting for itself; lab runtime credentials cannot
 /// create or hold device grants.
 fn device(state: &AccountGrantState, headers: &HeaderMap) -> Result<String, AuthError> {
-    let context = state.auth.authenticate(headers, crate::now_unix())?;
+    let context = state.auth.authenticate(headers, state.now())?;
     context
         .paired_device_id()
         .map(str::to_string)
@@ -440,7 +746,7 @@ async fn add_own(
             "account_verification_not_configured",
         );
     };
-    let now = crate::now_unix();
+    let now = state.now();
     if !valid_account_id(&body.account) {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
@@ -471,6 +777,15 @@ async fn add_own(
     {
         return *response;
     }
+    // A grant stored after departure would authorize nothing; say so, and
+    // only to someone who has just proved they hold the account.
+    match load_departure(&state.db_path, &body.account) {
+        Ok(Some(departure)) if departure.departed(now) => {
+            return error(StatusCode::CONFLICT, "account_departed");
+        }
+        Ok(_) => {}
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+    }
     match store_grant(&state.db_path, &device_id, &body.account, &permissions, now) {
         Ok(()) => private_response(
             json!({ "account_id": body.account, "permissions": permissions }),
@@ -485,7 +800,7 @@ async fn list_own(State(state): State<AccountGrantState>, headers: HeaderMap) ->
         Ok(id) => id,
         Err(err) => return err.into_response(),
     };
-    match load_account_grants(&state.db_path, &device_id) {
+    match load_account_grants(&state.db_path, &device_id, state.now()) {
         Ok(grants) => private_response(json!({ "account_grants": grants }), StatusCode::OK),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
     }
@@ -500,7 +815,7 @@ async fn remove_own(
         Ok(id) => id,
         Err(err) => return err.into_response(),
     };
-    match remove_grant(&state.db_path, &device_id, &account_id, crate::now_unix()) {
+    match remove_grant(&state.db_path, &device_id, &account_id, state.now()) {
         Ok(removed) => private_response(
             json!({ "account_id": account_id, "removed": removed }),
             StatusCode::OK,
@@ -557,7 +872,7 @@ async fn holder_gate(
             "account_verification_not_configured",
         )));
     };
-    let now = crate::now_unix();
+    let now = state.now();
     if !valid_account_id(account_id) {
         return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_request")));
     }
@@ -604,7 +919,7 @@ async fn holder_remove(
         &state.db_path,
         &device_id,
         &account_id,
-        crate::now_unix(),
+        state.now(),
         "account_holder",
     ) {
         Ok(removed) => private_response(
@@ -612,6 +927,143 @@ async fn holder_remove(
             StatusCode::OK,
         ),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+    }
+}
+
+// ---------------------------------------------------------------- departure HTTP
+
+/// A `station_admin` principal (paired device or loopback lab credential),
+/// as for device management. Returns the audit actor and the request time.
+fn admin(state: &AccountGrantState, headers: &HeaderMap) -> Result<(String, i64), AuthError> {
+    let now = state.now();
+    let context = state.auth.authenticate(headers, now)?;
+    context.require_station(StationPermission::StationAdmin)?;
+    Ok((context.actor(), now))
+}
+
+fn departure_error(err: DepartureError) -> Response {
+    match err {
+        DepartureError::Passed => error(StatusCode::CONFLICT, "departure_passed"),
+        DepartureError::InPast => error(StatusCode::BAD_REQUEST, "departure_in_past"),
+        DepartureError::Invalid => error(StatusCode::BAD_REQUEST, "invalid_request"),
+        DepartureError::ShortGraceUnconfirmed => error(
+            StatusCode::CONFLICT,
+            "short_grace_needs_holder_confirmation",
+        ),
+        DepartureError::Storage => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+    }
+}
+
+async fn departure(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+    ApiPath(account_id): ApiPath<String>,
+) -> Response {
+    let now = match admin(&state, &headers) {
+        Ok((_, now)) => now,
+        Err(err) => return err.into_response(),
+    };
+    if !valid_account_id(&account_id) {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    match load_departure(&state.db_path, &account_id) {
+        Ok(departure) => private_response(
+            json!({
+                "account_id": account_id,
+                "departure": departure.map(|d| d.json(now)),
+            }),
+            StatusCode::OK,
+        ),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepartureBody {
+    departure_at_unix: i64,
+    #[serde(default)]
+    grace_days: Option<i64>,
+}
+
+async fn put_departure(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+    ApiPath(account_id): ApiPath<String>,
+    Json(body): Json<DepartureBody>,
+) -> Response {
+    let (actor, now) = match admin(&state, &headers) {
+        Ok(admin) => admin,
+        Err(err) => return err.into_response(),
+    };
+    if !valid_account_id(&account_id) {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    match set_departure(
+        &state.db_path,
+        &account_id,
+        body.departure_at_unix,
+        body.grace_days,
+        &actor,
+        now,
+    ) {
+        Ok(departure) => private_response(departure.json(now), StatusCode::OK),
+        Err(err) => departure_error(err),
+    }
+}
+
+async fn delete_departure(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+    ApiPath(account_id): ApiPath<String>,
+) -> Response {
+    let (actor, now) = match admin(&state, &headers) {
+        Ok(admin) => admin,
+        Err(err) => return err.into_response(),
+    };
+    if !valid_account_id(&account_id) {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    match cancel_departure(&state.db_path, &account_id, &actor, now) {
+        Ok(cancelled) => private_response(
+            json!({ "account_id": account_id, "cancelled": cancelled }),
+            StatusCode::OK,
+        ),
+        Err(err) => departure_error(err),
+    }
+}
+
+async fn departure_policy(State(state): State<AccountGrantState>, headers: HeaderMap) -> Response {
+    if let Err(err) = admin(&state, &headers) {
+        return err.into_response();
+    }
+    match load_default_grace_days(&state.db_path) {
+        Ok(days) => private_response(json!({ "default_grace_days": days }), StatusCode::OK),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyBody {
+    default_grace_days: i64,
+}
+
+async fn set_departure_policy(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+    Json(body): Json<PolicyBody>,
+) -> Response {
+    let (actor, now) = match admin(&state, &headers) {
+        Ok(admin) => admin,
+        Err(err) => return err.into_response(),
+    };
+    match set_default_grace_days(&state.db_path, body.default_grace_days, &actor, now) {
+        Ok(()) => private_response(
+            json!({ "default_grace_days": body.default_grace_days }),
+            StatusCode::OK,
+        ),
+        Err(err) => departure_error(err),
     }
 }
 
@@ -741,12 +1193,526 @@ mod tests {
             10,
         )
         .unwrap();
-        let grants = load_account_grants(&db, "dev-1").unwrap();
+        let grants = load_account_grants(&db, "dev-1", 10).unwrap();
         assert_eq!(grants.len(), 1);
-        assert!(load_account_grants(&db, "dev-2").unwrap().is_empty());
+        assert!(load_account_grants(&db, "dev-2", 10).unwrap().is_empty());
         assert!(remove_grant(&db, "dev-1", "alice", 0).unwrap());
-        assert!(load_account_grants(&db, "dev-1").unwrap().is_empty());
+        assert!(load_account_grants(&db, "dev-1", 10).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ------------------------------------------------------------ departure
+
+    use crate::devices::{create_pairing_code, token_message, DeviceRegistry};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    const DAY: i64 = DAY_SECONDS;
+
+    fn temp_db() -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("oceanmail-departure-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("station.db");
+        (root, db)
+    }
+
+    fn event_types(db: &Path) -> Vec<String> {
+        let connection = open(db).unwrap();
+        crate::devices::initialize_device_schema(&connection).unwrap();
+        let mut statement = connection
+            .prepare("SELECT event_type FROM device_events ORDER BY event_id")
+            .unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn departure_set_change_cancel_and_expiry_with_injected_clock() {
+        let (root, db) = temp_db();
+        let perms = [AccountPermission::ContextRead];
+        store_grant(&db, "dev-1", "alice", &perms, 1_000).unwrap();
+        store_grant(&db, "dev-1", "bob", &perms, 1_000).unwrap();
+        let granted =
+            |now: i64| -> Vec<AccountGrant> { load_account_grants(&db, "dev-1", now).unwrap() };
+        let alice = AccountGrant::new("alice".into(), perms.to_vec());
+        let bob = AccountGrant::new("bob".into(), perms.to_vec());
+        assert_eq!(load_departure(&db, "alice").unwrap(), None);
+
+        // Set: default grace, nothing changes before the departure time.
+        let set = set_departure(&db, "alice", 5_000, None, "admin", 1_000).unwrap();
+        assert_eq!(set.grace_days, DEFAULT_GRACE_DAYS);
+        assert_eq!(set.grace_ends_at_unix(), 5_000 + 30 * DAY);
+        assert_eq!(load_departure(&db, "alice").unwrap(), Some(set));
+        assert_eq!(granted(4_999), vec![alice.clone(), bob.clone()]);
+
+        // Change: later date and an explicit grace; the old time no longer ends anything.
+        let changed = set_departure(&db, "alice", 9_000, Some(14), "admin", 2_000).unwrap();
+        assert_eq!((changed.departure_at_unix, changed.grace_days), (9_000, 14));
+        assert_eq!(granted(5_000), vec![alice.clone(), bob.clone()]);
+        // A change that names no grace keeps the account's own.
+        let kept = set_departure(&db, "alice", 8_000, None, "admin", 2_500).unwrap();
+        assert_eq!((kept.departure_at_unix, kept.grace_days), (8_000, 14));
+
+        // Cancel: the grant keeps authorizing past the cancelled time.
+        assert_eq!(cancel_departure(&db, "alice", "admin", 3_000), Ok(true));
+        assert_eq!(cancel_departure(&db, "alice", "admin", 3_000), Ok(false));
+        assert_eq!(load_departure(&db, "alice").unwrap(), None);
+        assert_eq!(granted(8_000), vec![alice.clone(), bob.clone()]);
+
+        // Expiry: at the departure second the account's grants stop, on
+        // every device, and only that account's.
+        store_grant(&db, "dev-2", "alice", &perms, 3_000).unwrap();
+        set_departure(&db, "alice", 6_000, None, "admin", 3_500).unwrap();
+        assert_eq!(granted(5_999), vec![alice.clone(), bob.clone()]);
+        assert_eq!(granted(6_000), vec![bob.clone()]);
+        assert!(load_account_grants(&db, "dev-2", 6_000).unwrap().is_empty());
+        // The rows stay for the purge to remove.
+        let rows: i64 = open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM device_account_grants WHERE account_id = 'alice'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2);
+
+        // Once passed it can be neither changed nor cancelled.
+        assert_eq!(
+            set_departure(&db, "alice", 20_000, None, "admin", 6_000),
+            Err(DepartureError::Passed)
+        );
+        assert_eq!(
+            cancel_departure(&db, "alice", "admin", 6_000),
+            Err(DepartureError::Passed)
+        );
+        assert_eq!(granted(7_000), vec![bob]);
+
+        assert_eq!(
+            event_types(&db)
+                .into_iter()
+                .filter(|e| e.starts_with("account_departure"))
+                .collect::<Vec<_>>(),
+            [
+                "account_departure_set",
+                "account_departure_changed",
+                "account_departure_changed",
+                "account_departure_cancelled",
+                "account_departure_set",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn departure_time_and_grace_bounds() {
+        let (root, db) = temp_db();
+        let now = 1_000_000;
+        assert_eq!(
+            set_departure(&db, "alice", now - 1, None, "admin", now),
+            Err(DepartureError::InPast)
+        );
+        assert_eq!(
+            set_departure(
+                &db,
+                "alice",
+                now + MAX_DEPARTURE_AHEAD_DAYS * DAY + 1,
+                None,
+                "admin",
+                now
+            ),
+            Err(DepartureError::Invalid)
+        );
+        assert_eq!(
+            set_departure(&db, "alice", i64::MAX, None, "admin", now),
+            Err(DepartureError::Invalid)
+        );
+        for grace in [-1, MAX_GRACE_DAYS + 1] {
+            assert_eq!(
+                set_departure(&db, "alice", now + 10, Some(grace), "admin", now),
+                Err(DepartureError::Invalid)
+            );
+        }
+        // A refused request stores nothing.
+        assert_eq!(load_departure(&db, "alice").unwrap(), None);
+        // "Now" is accepted: the admin may end access immediately.
+        assert!(set_departure(&db, "alice", now, None, "admin", now)
+            .unwrap()
+            .departed(now));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn station_default_grace_is_configurable_but_not_below_the_floor() {
+        let (root, db) = temp_db();
+        assert_eq!(load_default_grace_days(&db).unwrap(), 30);
+        for days in [MIN_UNCONFIRMED_GRACE_DAYS - 1, 0, -5, MAX_GRACE_DAYS + 1] {
+            assert_eq!(
+                set_default_grace_days(&db, days, "admin", 10),
+                Err(DepartureError::Invalid)
+            );
+        }
+        assert_eq!(load_default_grace_days(&db).unwrap(), 30);
+        set_default_grace_days(&db, 45, "admin", 10).unwrap();
+        assert_eq!(load_default_grace_days(&db).unwrap(), 45);
+        // New departures take the Station default; one already set keeps its grace.
+        set_departure(&db, "alice", 500, None, "admin", 20).unwrap();
+        set_default_grace_days(&db, 10, "admin", 30).unwrap();
+        let bob = set_departure(&db, "bob", 500, None, "admin", 40).unwrap();
+        assert_eq!(bob.grace_days, 10);
+        assert_eq!(
+            load_departure(&db, "alice").unwrap().unwrap().grace_days,
+            45
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn grace_below_seven_days_needs_the_holders_confirmation() {
+        let (root, db) = temp_db();
+        // Nothing to confirm before a departure exists.
+        assert!(!confirm_short_grace(&db, "alice", 10).unwrap());
+        assert_eq!(
+            set_departure(&db, "alice", 5_000, Some(6), "admin", 10),
+            Err(DepartureError::ShortGraceUnconfirmed)
+        );
+        assert_eq!(load_departure(&db, "alice").unwrap(), None);
+        // The floor itself needs no confirmation.
+        let set = set_departure(&db, "alice", 5_000, Some(7), "admin", 10).unwrap();
+        assert!(!set.short_grace_confirmed);
+        assert_eq!(
+            set_departure(&db, "alice", 5_000, Some(3), "admin", 20),
+            Err(DepartureError::ShortGraceUnconfirmed)
+        );
+        assert_eq!(load_departure(&db, "alice").unwrap().unwrap().grace_days, 7);
+
+        assert!(confirm_short_grace(&db, "alice", 30).unwrap());
+        let short = set_departure(&db, "alice", 5_000, Some(3), "admin", 40).unwrap();
+        assert!(short.short_grace_confirmed);
+        assert_eq!(short.grace_days, 3);
+        assert_eq!(load_departure(&db, "alice").unwrap(), Some(short));
+        // One account's confirmation is not another's.
+        set_departure(&db, "bob", 5_000, None, "admin", 40).unwrap();
+        assert_eq!(
+            set_departure(&db, "bob", 5_000, Some(3), "admin", 40),
+            Err(DepartureError::ShortGraceUnconfirmed)
+        );
+
+        // Cancelling drops the confirmation with the departure.
+        assert_eq!(cancel_departure(&db, "alice", "admin", 50), Ok(true));
+        assert_eq!(
+            set_departure(&db, "alice", 5_000, Some(3), "admin", 60),
+            Err(DepartureError::ShortGraceUnconfirmed)
+        );
+        // No confirming after the departure has passed.
+        set_departure(&db, "alice", 5_000, None, "admin", 60).unwrap();
+        assert!(!confirm_short_grace(&db, "alice", 5_000).unwrap());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct Lab {
+        root: PathBuf,
+        db: PathBuf,
+        registry: DeviceRegistry,
+        state: AccountGrantState,
+        clock: Arc<AtomicI64>,
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn lab(verifier: Option<ImapVerifier>, now: i64) -> Lab {
+        let (root, db) = temp_db();
+        let registry = DeviceRegistry::new(db.clone(), "station-a".into()).unwrap();
+        let auth = LabAuth::from_runtime_file("station-a".into(), None)
+            .unwrap()
+            .with_devices(registry.clone());
+        let clock = Arc::new(AtomicI64::new(now));
+        let mut state = AccountGrantState::new(auth, db.clone(), verifier);
+        let shared = clock.clone();
+        state.clock = Arc::new(move || shared.load(Ordering::SeqCst));
+        Lab {
+            root,
+            db,
+            registry,
+            state,
+            clock,
+        }
+    }
+
+    impl Lab {
+        fn now(&self) -> i64 {
+            self.clock.load(Ordering::SeqCst)
+        }
+
+        /// Pair a device with these Station permissions; returns its id and key.
+        fn pair(&self, seed: u8, permissions: &[StationPermission]) -> (String, SigningKey) {
+            let key = SigningKey::from_bytes(&[seed; 32]);
+            let code = create_pairing_code(&self.db, permissions, "test", self.now()).unwrap();
+            let public: String = key
+                .verifying_key()
+                .as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let device = self
+                .registry
+                .pair(None, &code.code, &public, "test device", self.now())
+                .unwrap();
+            (device.device_id, key)
+        }
+
+        fn login(&self, device_id: &str, key: &SigningKey) -> HeaderMap {
+            let (challenge, _) = self.registry.challenge(device_id, self.now()).unwrap();
+            let signature = key.sign(&token_message("station-a", device_id, &challenge));
+            let (token, _) = self
+                .registry
+                .issue_token(device_id, &challenge, &signature.to_bytes(), self.now())
+                .unwrap();
+            let token: String = token.iter().map(|b| format!("{b:02x}")).collect();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            headers
+        }
+    }
+
+    async fn body(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn put_dep(
+        lab: &Lab,
+        headers: &HeaderMap,
+        account: &str,
+        at: i64,
+        grace: Option<i64>,
+    ) -> (StatusCode, serde_json::Value) {
+        body(
+            put_departure(
+                State(lab.state.clone()),
+                headers.clone(),
+                ApiPath(account.to_string()),
+                Json(DepartureBody {
+                    departure_at_unix: at,
+                    grace_days: grace,
+                }),
+            )
+            .await,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn only_station_admin_reaches_the_departure_routes() {
+        let lab = lab(None, 1_000);
+        let (crew_id, crew_key) = lab.pair(1, &[StationPermission::StationStatusRead]);
+        let crew = lab.login(&crew_id, &crew_key);
+        // A grant for the account is not admin authority over its departure.
+        store_grant(
+            &lab.db,
+            &crew_id,
+            "alice",
+            &[AccountPermission::ContextRead],
+            1_000,
+        )
+        .unwrap();
+        for (headers, expected) in [
+            (HeaderMap::new(), StatusCode::UNAUTHORIZED),
+            (crew, StatusCode::FORBIDDEN),
+        ] {
+            let state = || State(lab.state.clone());
+            let account = || ApiPath("alice".to_string());
+            assert_eq!(
+                put_dep(&lab, &headers, "alice", 2_000, None).await.0,
+                expected
+            );
+            let responses = [
+                departure(state(), headers.clone(), account()).await,
+                delete_departure(state(), headers.clone(), account()).await,
+                departure_policy(state(), headers.clone()).await,
+                set_departure_policy(
+                    state(),
+                    headers.clone(),
+                    Json(PolicyBody {
+                        default_grace_days: 60,
+                    }),
+                )
+                .await,
+            ];
+            for response in responses {
+                assert_eq!(response.status(), expected);
+            }
+        }
+        assert_eq!(load_departure(&lab.db, "alice").unwrap(), None);
+        assert_eq!(load_default_grace_days(&lab.db).unwrap(), 30);
+    }
+
+    #[tokio::test]
+    async fn admin_sets_changes_and_cancels_a_departure_over_http() {
+        let lab = lab(None, 1_000);
+        let (admin_id, admin_key) = lab.pair(2, &[StationPermission::StationAdmin]);
+        let admin = lab.login(&admin_id, &admin_key);
+        let state = || State(lab.state.clone());
+        let account = || ApiPath("alice".to_string());
+
+        let (status, got) = body(departure(state(), admin.clone(), account()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(got, json!({ "account_id": "alice", "departure": null }));
+
+        let (status, set) = put_dep(&lab, &admin, "alice", 3_000, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            set,
+            json!({
+                "account_id": "alice", "departure_at_unix": 3_000, "grace_days": 30,
+                "grace_ends_at_unix": 3_000 + 30 * DAY, "short_grace_confirmed": false,
+                "departed": false,
+            })
+        );
+        let (_, got) = body(departure(state(), admin.clone(), account()).await).await;
+        assert_eq!(got["departure"], set);
+
+        // Change, with the refusals an admin can meet.
+        let (status, changed) = put_dep(&lab, &admin, "alice", 4_000, Some(10)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(changed["departure_at_unix"], 4_000);
+        assert_eq!(changed["grace_days"], 10);
+        let (status, refused) = put_dep(&lab, &admin, "alice", 4_000, Some(2)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"], "short_grace_needs_holder_confirmation");
+        let (status, refused) = put_dep(&lab, &admin, "alice", 999, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(refused["error"], "departure_in_past");
+        let (status, _) = put_dep(&lab, &admin, "not an account", 4_000, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The audit event names the acting admin device, not the account's content.
+        let actor: String = open(&lab.db)
+            .unwrap()
+            .query_row(
+                "SELECT actor FROM device_events WHERE event_type = 'account_departure_set'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(actor.contains(&admin_id), "{actor}");
+
+        // Station default grace.
+        let (status, policy) = body(
+            set_departure_policy(
+                state(),
+                admin.clone(),
+                Json(PolicyBody {
+                    default_grace_days: 60,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            (status, policy),
+            (StatusCode::OK, json!({ "default_grace_days": 60 }))
+        );
+        let (_, policy) = body(departure_policy(state(), admin.clone()).await).await;
+        assert_eq!(policy, json!({ "default_grace_days": 60 }));
+        let response = set_departure_policy(
+            state(),
+            admin.clone(),
+            Json(PolicyBody {
+                default_grace_days: 6,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Cancel, then cancel again.
+        let (status, cancelled) =
+            body(delete_departure(state(), admin.clone(), account()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            cancelled,
+            json!({ "account_id": "alice", "cancelled": true })
+        );
+        let (_, cancelled) = body(delete_departure(state(), admin.clone(), account()).await).await;
+        assert_eq!(cancelled["cancelled"], false);
+
+        // After the departure time: shown as departed, fixed.
+        put_dep(&lab, &admin, "alice", 5_000, None).await;
+        lab.clock.store(5_000, Ordering::SeqCst);
+        let admin = lab.login(&admin_id, &admin_key);
+        let (_, got) = body(departure(state(), admin.clone(), account()).await).await;
+        assert_eq!(got["departure"]["departed"], true);
+        let (status, refused) = put_dep(&lab, &admin, "alice", 9_000, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"], "departure_passed");
+        let (status, refused) =
+            body(delete_departure(state(), admin.clone(), account()).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"], "departure_passed");
+    }
+
+    /// The path every authenticated route takes: token -> device row ->
+    /// grants, at the request's own time.
+    #[tokio::test]
+    async fn a_departed_accounts_grants_stop_authorizing_requests() {
+        let addr = fake_imap("alice", "pw").await;
+        let lab = lab(Some(ImapVerifier { addr }), 1_000);
+        let (admin_id, admin_key) = lab.pair(3, &[StationPermission::StationAdmin]);
+        let (crew_id, crew_key) = lab.pair(4, &[]);
+        let crew = lab.login(&crew_id, &crew_key);
+        let add = |headers: HeaderMap| {
+            add_own(
+                State(lab.state.clone()),
+                headers,
+                Json(AddBody {
+                    account: "alice".into(),
+                    password: "pw".into(),
+                    permissions: None,
+                }),
+            )
+        };
+        assert_eq!(add(crew.clone()).await.status(), StatusCode::CREATED);
+        let allowed = |headers: &HeaderMap, now: i64| {
+            lab.state
+                .auth
+                .authenticate(headers, now)
+                .unwrap()
+                .require_account("alice", AccountPermission::ContextRead)
+                .is_ok()
+        };
+        assert!(allowed(&crew, 1_000));
+
+        let admin = lab.login(&admin_id, &admin_key);
+        // Setting a departure gives the admin nothing on the account.
+        assert_eq!(
+            put_dep(&lab, &admin, "alice", 2_000, None).await.0,
+            StatusCode::OK
+        );
+        assert!(!allowed(&admin, 1_000));
+        // The same token, one second either side of the departure time.
+        assert!(allowed(&crew, 1_999));
+        assert!(!allowed(&crew, 2_000));
+
+        lab.clock.store(2_000, Ordering::SeqCst);
+        let (status, own) = body(list_own(State(lab.state.clone()), crew.clone()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(own, json!({ "account_grants": [] }));
+        // The holder's credential no longer makes a working grant here.
+        let (status, refused) = body(add(crew.clone()).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"], "account_departed");
+        assert!(!allowed(&crew, 2_000));
     }
 
     /// Against a real Dovecot: `OCEANMAIL_TEST_IMAP_ADDR=127.0.0.1:143
