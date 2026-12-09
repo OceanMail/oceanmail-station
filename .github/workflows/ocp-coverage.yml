@@ -1,0 +1,91 @@
+name: OCP coverage (informational)
+
+# Line and function coverage for the ocp crate (oceanmail-ocp), from its unit
+# tests (cargo test -p oceanmail-ocp --lib) under cargo-llvm-cov. STATIC / UNIT
+# evidence only. Informational: not a required check, and coverage numbers
+# never fail the job. Uploads lcov + HTML and lists the 10 least-covered
+# public functions in the job summary (scripts/ocp-coverage-summary.py).
+# The test-only modules (tests.rs, conformance.rs, robustness.rs) are left out.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "ocp/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/ocp-coverage-summary.py"
+      - ".github/workflows/ocp-coverage.yml"
+  push:
+    branches: [main]
+    paths:
+      - "ocp/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/ocp-coverage-summary.py"
+      - ".github/workflows/ocp-coverage.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocp-coverage-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: 1.98.1
+  CARGO_LLVM_COV_VERSION: 0.9.4
+  IGNORE_FILES: 'ocp/src/(tests|conformance|robustness)\.rs$'
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned ephemeral Rust toolchain
+        run: |
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          export CARGO_HOME="$RUNNER_TEMP/cargo"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" \
+                --component llvm-tools-preview
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Install pinned cargo-llvm-cov
+        run: cargo install --locked cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION"
+      - name: OCP unit tests under coverage
+        run: |
+          mkdir -p "$RUNNER_TEMP/ocp-coverage"
+          cargo llvm-cov --locked -p oceanmail-ocp --lib \
+            --ignore-filename-regex "$IGNORE_FILES" \
+            --lcov --output-path "$RUNNER_TEMP/ocp-coverage/lcov.info"
+      - name: HTML report and totals
+        run: |
+          cargo llvm-cov report -p oceanmail-ocp --ignore-filename-regex "$IGNORE_FILES" \
+            --html --output-dir "$RUNNER_TEMP/ocp-coverage"
+          cargo llvm-cov report -p oceanmail-ocp --ignore-filename-regex "$IGNORE_FILES" \
+            --summary-only | tee "$RUNNER_TEMP/ocp-coverage/summary.txt"
+      - name: Job summary (10 least-covered public functions)
+        run: |
+          python3 scripts/ocp-coverage-summary.py "$RUNNER_TEMP/ocp-coverage/lcov.info" ocp/src 10 \
+            | tee "$RUNNER_TEMP/ocp-coverage/least-covered.md" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo
+            echo '```text'
+            cat "$RUNNER_TEMP/ocp-coverage/summary.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ocp-coverage-${{ github.run_id }}
+          path: ${{ runner.temp }}/ocp-coverage
+          retention-days: 30
