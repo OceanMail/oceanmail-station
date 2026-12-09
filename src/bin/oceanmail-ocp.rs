@@ -1240,6 +1240,14 @@ impl DeliveryPolicy {
     }
 
     fn rcpt_ok(&self, rcpt: &str) -> bool {
+        // `%` and `!` in the local part are routing for Postfix
+        // (`allow_percent_hack`, `swap_bangpath`): it may re-route such an
+        // address on to another domain. Only "accept everything" lets that
+        // through.
+        let local = rcpt.rsplit_once('@').map_or(rcpt, |(l, _)| l);
+        if local.contains(['%', '!']) {
+            return self.relay == DomainSet::Any;
+        }
         match addr_domain(rcpt) {
             Some(d) => self.local.contains(&d) || self.relay.contains(&d),
             // No domain: Postfix would deliver it locally under its own
@@ -3191,6 +3199,43 @@ mod handoff_evidence_tests {
             assert_eq!(handed.len(), 1);
             assert_eq!(handed[0]["rcpts"], serde_json::json!(["bob@b.test"]));
             assert!(f.marker(&fp).is_file());
+        }
+
+        /// A recipient in the Station's own domain whose local part carries
+        /// `%` or `!` routing is not accepted unless every recipient is.
+        #[tokio::test]
+        async fn routed_local_part_is_not_a_local_recipient() {
+            let _serial = SERIAL.lock().await;
+            let p = policy(&[]);
+            for r in ["x%evil.test@b.test", "evil.test!x@b.test", "a!b%c@B.test"] {
+                assert!(!p.rcpt_ok(r), "{r}");
+            }
+            assert!(p.rcpt_ok("x+tag@b.test"));
+            assert!(policy(&["--accept-rcpt-domains", "evil.test"]).rcpt_ok("x@evil.test"));
+            assert!(!policy(&["--accept-rcpt-domains", "evil.test"]).rcpt_ok("y%z@evil.test"));
+            assert!(policy(&["--accept-rcpt-domains", "*"]).rcpt_ok("x%evil.test@b.test"));
+
+            let f = Fixture::with_policy("pol-routed", policy(&[]));
+            let all = item(
+                &f,
+                "alice@a.test",
+                &["x%evil.test@b.test", "evil.test!x@b.test"],
+            );
+            let part = item(&f, "alice@a.test", &["bob@b.test", "x%evil.test@b.test"]);
+            f.pass().await;
+            assert_eq!(set_aside(&f, &all)["reason"], "no accepted recipient");
+            assert_eq!(last_call(&f), "-oi -f alice@a.test bob@b.test");
+            let dropped: Vec<_> = f
+                .exceptions()
+                .into_iter()
+                .filter(|r| r["evidence"] == "recipients_dropped")
+                .collect();
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(dropped[0]["fp"], part);
+            assert_eq!(
+                dropped[0]["rcpts"],
+                serde_json::json!(["x%evil.test@b.test"])
+            );
         }
 
         /// Default sender rule: a peer may not send as an address in this
