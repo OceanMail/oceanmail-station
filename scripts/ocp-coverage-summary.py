@@ -5,7 +5,8 @@ Reads an lcov file from `cargo llvm-cov --lcov` and the crate sources, finds
 every `pub fn` (including `pub async fn` / `pub const fn`) in ocp/src, and
 scores it by the instrumented lines inside its body. Prints a Markdown table
 of the N least-covered functions (lowest line coverage first, then most missed
-lines). Informational only: exit status is 0 whatever the coverage is.
+lines). Informational: exit status is 0 whatever the coverage is, and
+non-zero only when no function matches the lcov report (path drift).
 
 Usage: ocp-coverage-summary.py LCOV [SRC_DIR] [N]
 """
@@ -110,6 +111,8 @@ def main():
         missed = sum(1 for n in instrumented if da[n] == 0)
         pct = 100.0 * (len(instrumented) - missed) / len(instrumented)
         rows.append((pct, -missed, name, first, fn, len(instrumented), missed))
+    if not rows:
+        sys.exit(f"no {src_dir} public functions matched the lcov report {sys.argv[1]}")
     rows.sort()
 
     total = len(rows)
