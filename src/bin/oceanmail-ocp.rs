@@ -236,15 +236,29 @@ fn jlog(path: &Path, rec: serde_json::Value) {
     let _ = try_jlog(path, rec);
 }
 
-/// As `jlog`, and tell the caller whether the record was written.
+/// As `jlog`, and tell the caller whether the record was written. An
+/// earlier append that failed part-way (full disk) can leave a line without
+/// its end; the record then starts on a new line, so only the torn line is
+/// unreadable. An error does not prove that nothing was written: a caller
+/// that retries can write the record twice.
 fn try_jlog(path: &Path, mut rec: serde_json::Value) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
     rec["ts"] = serde_json::json!(now());
     let line = format!("{rec}\n");
     let res = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .and_then(|mut f| {
+            let mut last = *b"\n";
+            if f.seek(SeekFrom::End(0))? > 0 {
+                f.seek(SeekFrom::End(-1))?;
+                f.read_exact(&mut last)?;
+            }
+            if last != *b"\n" {
+                f.write_all(b"\n")?;
+            }
             f.write_all(line.as_bytes())?;
             f.sync_all()
         });
@@ -908,9 +922,20 @@ fn do_enqueue(argv: &[String]) -> u8 {
 /// Most distinct hand-off errors recorded per item (station #123).
 const MAX_HANDOFF_ERRORS: usize = 8;
 
+/// How a hand-off to `sendmail` went wrong. `Refused`: it did not take the
+/// message. `InDoubt`: it was killed or lost before it answered, so Postfix
+/// may hold the message.
+#[derive(Debug)]
+enum SendError {
+    Refused(String),
+    InDoubt(String),
+}
+
 struct Spool {
     root: PathBuf,
     sendmail: String,
+    /// `sendmail` is killed after this long (120 s outside tests).
+    sendmail_timeout: Duration,
 }
 
 impl Spool {
@@ -973,7 +998,8 @@ impl Spool {
     /// first, so the record is written once; if the marker cannot be
     /// written, that is logged and the next pass tries again. If the record
     /// cannot be written, the marker is taken back so the next pass writes
-    /// it: a set-aside item always ends up with its record.
+    /// it. The record is missing only after a crash between the marker and
+    /// the record, or when the marker cannot be taken back either (logged).
     fn set_aside(&self, fp: &str, reason: &str) {
         log("deliver", &format!("{fp}: {reason}; set aside"));
         let rejected = self.delivered().join(format!("{fp}.rejected"));
@@ -1001,12 +1027,14 @@ impl Spool {
         }
     }
 
-    /// Record a failed hand-off once per distinct error. The errors already
-    /// recorded for the item are kept in `delivered/<fp>.failed`, so a
-    /// Postfix outage or a restart does not add a record on every pass.
-    /// After `MAX_HANDOFF_ERRORS` distinct errors, further ones are logged
-    /// only.
-    fn record_handoff_failed(&self, fp: &str, error: &str) {
+    /// Record a hand-off that failed (`handoff_failed`) or whose outcome is
+    /// unknown (`handoff_in_doubt`), once per distinct error. The errors
+    /// already recorded for the item are kept in `delivered/<fp>.failed`, so
+    /// a Postfix outage or a restart does not add a record on every pass.
+    /// After `MAX_HANDOFF_ERRORS` distinct errors, further failures are
+    /// logged only; an in-doubt outcome is always recorded. Returns whether
+    /// the error is in the log, from this call or an earlier one.
+    fn record_handoff_error(&self, fp: &str, evidence: &str, error: &str) -> bool {
         let error = error.replace(['\n', '\r'], " ");
         let marker = self.delivered().join(format!("{fp}.failed"));
         let seen = match fs::read_to_string(&marker) {
@@ -1017,11 +1045,14 @@ impl Spool {
                     "deliver",
                     &format!("{fp}: cannot read failure marker ({e}); not recorded"),
                 );
-                return;
+                return false;
             }
         };
-        if seen.lines().any(|l| l == error) || seen.lines().count() >= MAX_HANDOFF_ERRORS {
-            return;
+        if seen.lines().any(|l| l == error) {
+            return true;
+        }
+        if evidence == "handoff_failed" && seen.lines().count() >= MAX_HANDOFF_ERRORS {
+            return false;
         }
         // Marker first: if it cannot be written, nothing is recorded, so a
         // full disk cannot turn into one record per pass.
@@ -1030,11 +1061,11 @@ impl Spool {
                 "deliver",
                 &format!("{fp}: cannot write failure marker ({e}); not recorded"),
             );
-            return;
+            return false;
         }
         let recorded = try_jlog(
             &self.exceptions_log(),
-            serde_json::json!({"fp": fp, "evidence": "handoff_failed", "error": error}),
+            serde_json::json!({"fp": fp, "evidence": evidence, "error": error}),
         );
         if recorded.is_err() {
             // Take the error back out of the marker so the next failing
@@ -1051,6 +1082,54 @@ impl Spool {
                     &format!("{fp}: failure not recorded; marker stays ({e})"),
                 );
             }
+        }
+        recorded.is_ok()
+    }
+
+    /// Write the `handed_to_postfix` record an item is owed and turn its
+    /// `delivered/<fp>.handed` marker into the done marker. If the record
+    /// cannot be written, the marker stays and the next pass tries again
+    /// without handing the item over a second time. A crash between the
+    /// record and the done marker writes the record twice.
+    fn record_handed(&self, fp: &str, sender: &str, rcpts: &[String], msg: &[u8]) {
+        let recorded = try_jlog(
+            &self.state().join("handed-to-postfix.jsonl"),
+            with_message_id(
+                serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
+                                   "evidence": "handed_to_postfix"}),
+                message_id(msg),
+            ),
+        );
+        if recorded.is_err() {
+            log(
+                "deliver",
+                &format!("{fp}: handed to Postfix but not recorded; record waits"),
+            );
+            return;
+        }
+        log(
+            "deliver",
+            &format!(
+                "{fp}: handed_to_postfix from {sender} to {}",
+                rcpts.join(",")
+            ),
+        );
+        let handed = self.delivered().join(format!("{fp}.handed"));
+        let finished = fs::rename(&handed, self.delivered().join(fp))
+            .and_then(|()| fs::File::open(self.delivered())?.sync_all());
+        if let Err(e) = finished {
+            log(
+                "deliver",
+                &format!("{fp}: recorded but marker failed ({e}); may be recorded again"),
+            );
+        }
+        // The item is through; its failure history is in the log.
+        match fs::remove_file(self.delivered().join(format!("{fp}.failed"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => log(
+                "deliver",
+                &format!("{fp}: cannot remove failure marker ({e})"),
+            ),
+            _ => {}
         }
     }
 
@@ -1081,6 +1160,20 @@ impl Spool {
             if done.exists() || rejected.exists() {
                 continue;
             }
+            // Handed to Postfix on an earlier pass, record still owed: the
+            // item is never handed over or set aside again, whatever the
+            // store says now.
+            let handed = self.delivered().join(format!("{fp}.handed"));
+            if handed.exists() {
+                match store.read_complete(&fp_bytes).map(|d| {
+                    parse_mail_item(&d).map(|(s, r, m)| self.record_handed(&fp, &s, &r, m))
+                }) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log("deliver", &format!("{fp}: handed, not recorded: {e}")),
+                    Err(e) => log("deliver", &format!("{fp}: handed, not recorded: {e}")),
+                }
+                continue;
+            }
             let data = match store.read_complete(&fp_bytes) {
                 Ok(d) if oceanmail_station::ocp::wire::fingerprint(&d) == fp_bytes => d,
                 Ok(_) => {
@@ -1100,11 +1193,21 @@ impl Spool {
                 }
             };
             let pending = self.delivered().join(format!("{fp}.pending"));
+            let in_doubt = pending.exists();
+            // Record intent first: if progress cannot be recorded, hand
+            // nothing to Postfix (no repeated copies on every pass).
+            if let Err(e) = fs::write(&pending, b"") {
+                log(
+                    "deliver",
+                    &format!("cannot record delivery progress ({e}); hand-offs paused"),
+                );
+                return;
+            }
             // A pending marker without a done marker: an earlier hand-off
             // started and its outcome was never recorded (crash or lost
             // marker). Postfix may already hold the message. Say so, then
             // hand it over again: at-least-once, the item is never dropped.
-            if pending.exists() {
+            if in_doubt {
                 let recorded = try_jlog(
                     &self.exceptions_log(),
                     serde_json::json!({"fp": fp, "evidence": "handoff_in_doubt"}),
@@ -1123,22 +1226,15 @@ impl Spool {
                     &format!("{fp}: earlier hand-off in doubt; handing over again"),
                 );
             }
-            // Record intent first: if progress cannot be recorded, hand
-            // nothing to Postfix (no repeated copies on every pass).
-            if let Err(e) = fs::write(&pending, b"") {
-                log(
-                    "deliver",
-                    &format!("cannot record delivery progress ({e}); hand-offs paused"),
-                );
-                return;
-            }
             match self.sendmail(&sender, &rcpts, msg).await {
                 Ok(()) => {
                     // Durable before it counts: a lost marker after a power
-                    // cut would hand the same message to Postfix again.
-                    let recorded = fs::rename(&pending, &done)
+                    // cut would hand the same message to Postfix again. The
+                    // rename needs no disk space; the record that follows
+                    // does, and is owed until it is written.
+                    let marked = fs::rename(&pending, &handed)
                         .and_then(|()| fs::File::open(self.delivered())?.sync_all());
-                    if let Err(e) = recorded {
+                    if let Err(e) = marked {
                         log(
                             "deliver",
                             &format!(
@@ -1147,36 +1243,34 @@ impl Spool {
                         );
                         return;
                     }
-                    jlog(
-                        &self.state().join("handed-to-postfix.jsonl"),
-                        with_message_id(
-                            serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
-                                               "evidence": "handed_to_postfix"}),
-                            message_id(msg),
-                        ),
-                    );
-                    log(
-                        "deliver",
-                        &format!(
-                            "{fp}: handed_to_postfix from {sender} to {}",
-                            rcpts.join(",")
-                        ),
-                    );
-                    // The item is through; its failure history is in the log.
-                    match fs::remove_file(self.delivered().join(format!("{fp}.failed"))) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => log(
+                    self.record_handed(&fp, &sender, &rcpts, msg);
+                }
+                Err(SendError::Refused(e)) => {
+                    log("deliver", &format!("{fp}: sendmail: {e}; will retry"));
+                    self.record_handoff_error(&fp, "handoff_failed", &e);
+                    // Postfix did not take the message, so this attempt is
+                    // not in doubt and its marker goes, even when the record
+                    // could not be written (the next failing pass writes it).
+                    // If the marker cannot be removed, the next pass reports
+                    // the item as in doubt, which claims less.
+                    if let Err(e) = fs::remove_file(&pending) {
+                        log(
                             "deliver",
-                            &format!("{fp}: cannot remove failure marker ({e})"),
-                        ),
-                        _ => {}
+                            &format!("{fp}: cannot remove progress marker ({e})"),
+                        );
                     }
                 }
-                Err(e) => {
-                    log("deliver", &format!("{fp}: sendmail: {e}; will retry"));
-                    self.record_handoff_failed(&fp, &e);
-                    // This attempt's outcome is known and recorded, so it is
-                    // not in doubt. If the marker cannot be removed, the next
-                    // pass reports the item as in doubt, which claims less.
+                Err(SendError::InDoubt(e)) => {
+                    log(
+                        "deliver",
+                        &format!("{fp}: sendmail: {e}; outcome unknown; will retry"),
+                    );
+                    // Postfix may hold the message. The marker goes only
+                    // once that is in the log; otherwise the next pass finds
+                    // it and records the item as in doubt before it retries.
+                    if !self.record_handoff_error(&fp, "handoff_in_doubt", &e) {
+                        continue;
+                    }
                     if let Err(e) = fs::remove_file(&pending) {
                         log(
                             "deliver",
@@ -1188,7 +1282,7 @@ impl Spool {
         }
     }
 
-    async fn sendmail(&self, sender: &str, rcpts: &[String], msg: &[u8]) -> Result<(), String> {
+    async fn sendmail(&self, sender: &str, rcpts: &[String], msg: &[u8]) -> Result<(), SendError> {
         use tokio::io::AsyncWriteExt;
         let mut child = tokio::process::Command::new(&self.sendmail)
             .arg("-oi")
@@ -1198,19 +1292,31 @@ impl Spool {
             .stdin(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| e.to_string())?;
-        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+            .map_err(|e| SendError::Refused(e.to_string()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SendError::Refused("no stdin".into()))?;
         let msg = msg.to_vec();
+        // Only an exit status says what `sendmail` did. Without one (a
+        // failed write or wait, or the timeout, after which the child is
+        // killed) Postfix may have queued the message: outcome unknown.
         let run = async move {
-            stdin.write_all(&msg).await.map_err(|e| e.to_string())?;
+            stdin
+                .write_all(&msg)
+                .await
+                .map_err(|e| SendError::InDoubt(format!("write: {e}")))?;
             drop(stdin);
-            child.wait().await.map_err(|e| e.to_string())
+            child
+                .wait()
+                .await
+                .map_err(|e| SendError::InDoubt(format!("wait: {e}")))
         };
-        match tokio::time::timeout(Duration::from_secs(120), run).await {
-            Err(_) => Err("timed out".into()),
+        match tokio::time::timeout(self.sendmail_timeout, run).await {
+            Err(_) => Err(SendError::InDoubt("timed out".into())),
             Ok(Err(e)) => Err(e),
             Ok(Ok(st)) if st.success() => Ok(()),
-            Ok(Ok(st)) => Err(format!("exit {st}")),
+            Ok(Ok(st)) => Err(SendError::Refused(format!("exit {st}"))),
         }
     }
 }
@@ -1240,6 +1346,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             .get("sendmail")
             .unwrap_or("/usr/sbin/sendmail")
             .to_string(),
+        sendmail_timeout: Duration::from_secs(120),
     };
     let mycall = a.req("mycall")?.to_string();
     let port: u16 = a.num("tnc-port", 0)?;
@@ -1609,6 +1716,7 @@ mod station_custody_given_tests {
         let spool = Spool {
             root,
             sendmail: "/bin/false".into(),
+            sendmail_timeout: Duration::from_secs(120),
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
             fs::create_dir_all(d).unwrap();
@@ -1826,6 +1934,7 @@ mod handoff_evidence_tests {
     impl Fixture {
         /// The fake sendmail reads the message, appends its arguments to
         /// `calls`, and exits with the number in `exit` (0 when absent).
+        /// With a `sleep` file it sleeps that many seconds instead.
         fn new(tag: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let nanos = SystemTime::now()
@@ -1842,6 +1951,7 @@ mod handoff_evidence_tests {
                 &script,
                 format!(
                     "#!/bin/sh\ncat >/dev/null\necho \"$@\" >>{0}/calls\n\
+                     [ -f {0}/sleep ] && exec sleep \"$(cat {0}/sleep)\"\n\
                      [ -f {0}/exit ] && exit \"$(cat {0}/exit)\"\nexit 0\n",
                     root.display()
                 ),
@@ -1851,6 +1961,7 @@ mod handoff_evidence_tests {
             let spool = Spool {
                 root,
                 sendmail: script.to_string_lossy().into_owned(),
+                sendmail_timeout: Duration::from_secs(120),
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
                 fs::create_dir_all(d).unwrap();
@@ -2161,5 +2272,155 @@ mod handoff_evidence_tests {
         f.pass().await;
         assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
         assert!(!f.spool.state().join("handoff-exceptions.jsonl").exists());
+    }
+
+    /// Helios B1: `sendmail` took the item but the `handed_to_postfix`
+    /// record cannot be written. The item is not handed over again, and the
+    /// record is written on a later pass.
+    #[tokio::test]
+    async fn a_handed_over_item_is_recorded_once_the_log_can_be_written() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("handed-logfail");
+        let fp = f.mail();
+        let log_path = f.spool.state().join("handed-to-postfix.jsonl");
+        fs::create_dir(&log_path).unwrap();
+        f.pass().await;
+        f.pass().await;
+        assert_eq!(f.calls(), 1, "handed over once");
+        assert!(f.marker(&format!("{fp}.handed")).is_file());
+        assert!(!f.marker(&fp).exists());
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        fs::remove_dir(&log_path).unwrap();
+        f.pass().await;
+        f.pass().await;
+        let handed = f.jsonl("handed-to-postfix.jsonl");
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0]["fp"], fp);
+        assert_eq!(handed[0]["message_id"], "<m1@a.test>");
+        assert_eq!(f.calls(), 1);
+        assert!(f.marker(&fp).is_file());
+        assert!(!f.marker(&format!("{fp}.handed")).exists());
+        assert!(f.exceptions().is_empty());
+    }
+
+    /// Helios B2: a killed `sendmail` may have queued the message, so a
+    /// timeout is `handoff_in_doubt`, once per item, never `handoff_failed`.
+    #[tokio::test]
+    async fn a_timed_out_handoff_is_in_doubt_once_then_handed_over() {
+        let _serial = SERIAL.lock().await;
+        let mut f = Fixture::new("timeout");
+        f.spool.sendmail_timeout = Duration::from_millis(300);
+        let fp = f.mail();
+        fs::write(f.spool.root.join("sleep"), "5").unwrap();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "one record, not one per pass");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert_eq!(recs[0]["error"], "timed out");
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        fs::remove_file(f.spool.root.join("sleep")).unwrap();
+        f.pass().await;
+        assert_eq!(f.exceptions().len(), 1);
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// A timeout whose record cannot be written keeps its `.pending`
+    /// marker, so the next pass reports the item before it retries.
+    #[tokio::test]
+    async fn an_unrecorded_timeout_keeps_the_item_in_doubt() {
+        let _serial = SERIAL.lock().await;
+        let mut f = Fixture::new("timeout-logfail");
+        f.spool.sendmail_timeout = Duration::from_millis(300);
+        let fp = f.mail();
+        fs::write(f.spool.root.join("sleep"), "5").unwrap();
+        let log_path = f.spool.state().join("handoff-exceptions.jsonl");
+        fs::create_dir(&log_path).unwrap();
+        f.pass().await;
+        assert!(f.marker(&format!("{fp}.pending")).is_file());
+        fs::remove_file(f.spool.root.join("sleep")).unwrap();
+        f.pass().await;
+        assert_eq!(f.calls(), 1, "waits for the in-doubt record");
+        fs::remove_dir(&log_path).unwrap();
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert_eq!(f.calls(), 2);
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// Helios T1: an in-doubt item whose retry fails is reported once, then
+    /// treated as any failed hand-off (its `.pending` marker goes).
+    #[tokio::test]
+    async fn in_doubt_then_failing_retry_is_reported_once_each() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("indoubt-fail");
+        let fp = f.mail();
+        fs::write(f.marker(&format!("{fp}.pending")), b"").unwrap();
+        f.sendmail_exits(75);
+        for _ in 0..3 {
+            f.pass().await;
+        }
+        let kinds: Vec<_> = f
+            .exceptions()
+            .iter()
+            .map(|r| r["evidence"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(kinds, ["handoff_in_doubt", "handoff_failed"]);
+        assert_eq!(f.calls(), 3);
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        f.sendmail_exits(0);
+        f.pass().await;
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert_eq!(f.exceptions().len(), 2);
+        assert_eq!(f.calls(), 4);
+    }
+
+    /// Helios T2: a `sendmail` that cannot be started is a failed hand-off.
+    #[tokio::test]
+    async fn a_sendmail_that_cannot_start_is_recorded_once() {
+        let _serial = SERIAL.lock().await;
+        let mut f = Fixture::new("nospawn");
+        f.spool.sendmail = f.spool.root.join("missing").to_string_lossy().into_owned();
+        let fp = f.mail();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_failed");
+        assert!(!recs[0]["error"].as_str().unwrap().is_empty());
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+    }
+
+    /// Roslin N1: a record appended after a torn line starts on its own
+    /// line, so only the torn line is unreadable.
+    #[test]
+    fn a_record_after_a_torn_line_starts_on_a_new_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-torn-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.jsonl");
+        fs::write(&path, b"{\"fp\":\"torn").unwrap();
+        try_jlog(&path, serde_json::json!({"fp": "a"})).unwrap();
+        try_jlog(&path, serde_json::json!({"fp": "b"})).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for (line, fp) in lines[1..].iter().zip(["a", "b"]) {
+            let rec: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(rec["fp"], fp);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

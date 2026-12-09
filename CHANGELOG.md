@@ -27,7 +27,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - Status API: trail steps `uucp_job_created` and `queued_at_transport_attempt_start` are gone; `remote_mailbox_receipt_observed` and `returned_remote_receipt_observed` have no recorder; `/api/v1/link` and `/api/v1/link/attempts` report no transport recorder (OCP records are in its spool, not read yet).
 - Capability `constrained_transport` is `ocp-mercury` (was `hermes-mercury`).
 - `oceanmail-station-radio` no longer depends on `uucp` or `postfix`; `oceanmail-station-mail` no longer depends on `uucp`.
-- OCP spool evidence: `deliver_pending` records set-aside items, failed Postfix hand-offs (once per distinct error) and hand-offs left in doubt by a crash in `state/handoff-exceptions.jsonl` (#123). A failed set-aside marker write is logged.
+- OCP spool evidence: `deliver_pending` records set-aside items, failed Postfix hand-offs (once per distinct error) and hand-offs left in doubt by a crash or a `sendmail` timeout in `state/handoff-exceptions.jsonl` (#123). A failed set-aside marker write is logged. A `handed_to_postfix` record that cannot be written is written on a later pass (`delivered/FP.handed`).
 
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
