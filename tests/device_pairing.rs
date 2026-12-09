@@ -203,6 +203,29 @@ fn console_bootstrap_admin_pairs_crew_device_and_revocation_is_immediate() {
     );
     let admin_token = login(&s, &admin_id, &admin_key, &station_id).unwrap();
 
+    // Station #141: a real HTTP pairing records where it came from, and the
+    // console list shows the same key fingerprint.
+    let detail: String = rusqlite::Connection::open(db(&s.root))
+        .unwrap()
+        .query_row(
+            "SELECT detail FROM device_events \
+             WHERE event_type = 'device_paired' AND device_id = ?1",
+            [&admin_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["source"], "loopback");
+    assert_eq!(detail["peer"], "127.0.0.1");
+    assert_eq!(detail["code_created_by"], "station-console");
+    let listed = console(&s, &["list"]);
+    assert_eq!(listed[0]["device_id"], admin_id.as_str());
+    assert_eq!(listed[0]["key_fingerprint"], detail["key_fingerprint"]);
+    assert_eq!(
+        listed[0]["key_fingerprint"].as_str().unwrap().len(),
+        64 + 15
+    );
+
     // Admin creates a code for a crew phone; no permissions by default.
     let (status, crew_code) = request(
         &s,

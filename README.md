@@ -50,6 +50,7 @@ Project ADR-014 (accepted 2026-12-06) chose OCP (OceanMail Custody Protocol), a 
 - [`docs/STATION_STATUS_API.md`](docs/STATION_STATUS_API.md) — read-only link/radio status and per-message evidence-trail API.
 - [`docs/ARCHITECTURE_SUPPORT.md`](docs/ARCHITECTURE_SUPPORT.md) — x86_64 and arm64 build/test support.
 - [`packaging/README.md`](packaging/README.md) — boat Debian packages and systemd units.
+- [`docs/OCP_TWO_STATION_LAB.md`](docs/OCP_TWO_STATION_LAB.md) — runbook: two lab Stations from the packages exchanging mail over OCP (lab modem, no radio).
 - [`lab/s0-sim/README.md`](lab/s0-sim/README.md) — S0 no-radio channel simulator and the OCP 0.1 prototype (simulator evidence only).
 - [`docs/AVAILABLE_MANIFEST_ACCOUNT_CONTRACT.md`](docs/AVAILABLE_MANIFEST_ACCOUNT_CONTRACT.md) — logical Available/account-authorization/retrieval-plan boundary.
 - [`docs/testing-hardware-acquisition-plan.md`](docs/testing-hardware-acquisition-plan.md) — staged virtual/bench/RF/maritime validation and hardware-acquisition plan; planning only, not authorization to begin physical-radio Phase 5.

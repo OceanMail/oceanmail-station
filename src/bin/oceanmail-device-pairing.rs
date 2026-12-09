@@ -6,7 +6,7 @@
 //! private keys, and only a SHA-256 of each pairing code is stored.
 //!
 //!   oceanmail-device-pairing start [--permission P]... [--state-db PATH] [--tls-dir PATH]
-//!   oceanmail-device-pairing list [--state-db PATH]
+//!   oceanmail-device-pairing list [--state-db PATH]   (devices with key fingerprints)
 //!   oceanmail-device-pairing revoke --device-id ID [--state-db PATH]
 //!
 //! Without --state-db or OCEANMAIL_STATE_DB it uses the packaged Station's
@@ -19,7 +19,7 @@ use oceanmail_station::lan_tls::default_tls_dir;
 use oceanmail_station::{
     auth::StationPermission,
     default_state_db_path,
-    devices::{create_pairing_code, list_devices, revoke_device},
+    devices::{create_pairing_code, list_devices_with_fingerprints, revoke_device},
     lan_tls::ca_fingerprint,
     now_unix, AnyError,
 };
@@ -112,7 +112,12 @@ fn main() -> Result<(), AnyError> {
             println!("{}", serde_json::to_string(&code)?);
         }
         Some("list") if permissions.is_empty() && device_id.is_none() => {
-            println!("{}", serde_json::to_string(&list_devices(&db_path)?)?);
+            // Each device carries `key_fingerprint` (grouped SHA-256 of its
+            // public key) to compare with the one the device shows.
+            println!(
+                "{}",
+                serde_json::to_string(&list_devices_with_fingerprints(&db_path)?)?
+            );
         }
         Some("revoke") if permissions.is_empty() => {
             let id = device_id.ok_or_else(usage)?;
