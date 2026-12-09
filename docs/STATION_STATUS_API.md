@@ -23,9 +23,9 @@ with no SQLite or path detail).
 | Route | Permission | Scope |
 | --- | --- | --- |
 | `GET /api/v1/link` | `station_status_read` | Vessel-wide link and radio summary. No message content or addresses. |
-| `GET /api/v1/link/attempts?remote_system=&limit=` | `station_status_read` | Transport attempt records; empty until an OCP session recorder feeds the Station database. `limit` 1..=500, default 50. |
+| `GET /api/v1/link/attempts?remote_system=&limit=` | `station_status_read` | Transport attempt records; empty, because the OCP link records no sessions or attempts. `limit` 1..=500, default 50. |
 | `GET /api/v1/messages/{observation_id}/evidence` | `outbound_evidence_read` | Evidence trail for one observed outbound job. |
-| `GET /api/v1/messages/evidence?message_id=` | `outbound_evidence_read` | Same trail, looked up through the recorded Message-ID map. |
+| `GET /api/v1/messages/evidence?message_id=` | `outbound_evidence_read` | Same trail, looked up through the recorded Message-ID map. With no observation recorded for the Message-ID, an OCP-spool-only trail (see below). |
 
 `outbound_evidence_read` is a new, **vessel-wide** permission: the trail
 contains sender and recipient addresses of any observed job. It is an
@@ -33,8 +33,14 @@ operator/diagnostic grant, not an account-scoped one. Desktop must not show
 this vessel-wide data inside one user's Sent view; it uses the per-account
 routes below instead.
 
-The pre-existing evidence routes (`/api/v1/queues/outbound*`) stay
-unauthenticated loopback lab diagnostics, unchanged by this slice.
+The pre-existing loopback diagnostic routes (`/api/v1/station`,
+`/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`,
+`/api/v1/queues/outbound/observer`, `/api/v1/security/storage`) also require
+`station_status_read` (station #116): 401 without a valid credential, 403
+without the permission. With no credential configured they answer 401. They
+are still loopback only and never mounted on the TLS listener.
+`/api/v1/health` is the only public route. Lab and CI scripts get a per-run
+laboratory token from `scripts/lab-auth.sh`.
 
 ## Per-account Sent evidence (ADR-013 §5)
 
@@ -97,9 +103,12 @@ The trail always lists these steps in this order:
 
 | Step | Recorder | Proves | Does not prove |
 | --- | --- | --- | --- |
+| `ocp_custody_given` | OCP spool `custody-given.jsonl` | this Station took fingerprint-verified durable custody of the item from a peer (status stored) | delivery, mailbox receipt, reading |
+| `handed_to_postfix` | OCP spool `handed-to-postfix.jsonl` | the OCP link handed the received item to the local Postfix | delivery, mailbox receipt, reading: a local hand-off only |
 | `accepted_into_station_postfix` | daemon queue observer | job seen in local Postfix | any transfer |
 | `left_postfix_queue` | daemon queue observer | job disappeared between two observations | why it left; handoff; transmission |
 | `sent_over_link` | **none** | nothing | always empty |
+| `ocp_custody_received_by_next_hop` | OCP spool `custody-received.jsonl` | the next hop reported fingerprint-verified durable custody (status stored) | delivery, mailbox receipt, reading; the next hop may not be the destination |
 | `remote_mailbox_receipt_observed` | **none** (the UUCP-era lab recorder was removed) | nothing | always empty |
 | `returned_remote_receipt_observed` | **none** (the UUCP-era lab recorder was removed) | nothing | always empty |
 | `read_by_recipient` | **none** | nothing | always empty |
@@ -113,19 +122,85 @@ The trail always lists these steps in this order:
 - `strongest_recorded_step` is the last recorded step in list order. Earlier
   steps may still be empty; they are not implied.
 - Rows left in tables of the removed UUCP-era recorders are never read.
-- The OCP link keeps its custody records in its spool
-  (`custody-given.jsonl`, `custody-received.jsonl`, `handed-to-postfix.jsonl`).
-  The trail does not read them yet, and the Message-ID index
-  (`observed_message_identities`) has no recorder now, so Message-ID lookup
-  finds only rows an earlier recorder wrote.
+- The two inbound OCP steps come first because, for a message that arrived
+  over OCP and then passed through this Station's Postfix (relay), they happen
+  before Postfix saw it. Order is still presentation only.
+
+### OCP steps
+
+The OCP link (`oceanmail-ocp station`) writes its records as JSON lines in its
+spool state directory. The API reads them **read-only** on each request and
+never writes to the spool.
+
+- **Directory.** `OCEANMAIL_OCP_STATE_DIR`, default
+  `/var/spool/oceanmail/ocp/state`: the state directory of the packaged
+  `oceanmail-ocp station --spool /var/spool/oceanmail/ocp` unit. Both services
+  run as `oceanmail`, so no packaging change is needed.
+- **Bounded.** Per file and request, only the newest 2 MiB and at most the
+  newest 20,000 lines are read. A line that is not a well-formed record (bad
+  JSON, missing or non-hex `fp`, missing `ts`, non-numeric custody `status`, a
+  hand-off line without `evidence: handed_to_postfix`) is skipped and counted
+  in `malformed_lines`. A `message_id` that is not a string, empty or over
+  998 bytes is ignored and the record joins by fingerprint only.
+- **Join.** A record belongs to a message when its `message_id` equals the
+  observation's recorded Message-ID, or when its fingerprint `fp` equals the
+  fingerprint of such a record (so `custody-given.jsonl`, which carries no
+  Message-ID, joins through the matching `handed-to-postfix.jsonl` record).
+  `joined_by` says which key matched that record: `message_id` only when the
+  record itself carries the Message-ID asked for, otherwise `fingerprint`.
+  Without a recorded Message-ID for the observation, no OCP record is joined. `message_id` in spool records is optional
+  (station #95 adds it); records without it join only by fingerprint.
+- **Custody.** A custody step is `recorded` only with a `status: 0` (stored)
+  record. Mismatch (1) and refused (2) records are listed next to a stored one
+  but never fill the step on their own.
+- **Records.** Each step record has `observed_at_unix`, `fp`, `peer`,
+  `status` (custody only), `evidence_source` and `joined_by`. Sender and
+  recipients from the spool are not copied.
+- **Access.** OCP steps are part of the trail, so they follow the same
+  routes and checks: `outbound_evidence_read` for the vessel-wide routes, and
+  for the per-account routes the account grant plus the submission binding.
+  The spool is read only after the binding matched. Message-ID is a
+  correlation key, never an authorization scope.
+- **Spool-only lookup (vessel-wide route only).** When
+  `GET /api/v1/messages/evidence?message_id=` finds no observation for the
+  Message-ID, it searches the spool records for that Message-ID with the same
+  join. If at least one OCP step has a record, the answer is `200` with
+  `source: "ocp-spool-only"`, `observation_id: null`,
+  `postfix_observation_recorded: false`, the `message_id` asked for,
+  `strongest_recorded_step`, and only the three OCP steps. It carries no queue
+  id, sender or recipients. Otherwise `404`. The per-account
+  `/accounts/{account_id}/messages/evidence?message_id=` route has no such
+  fallback: a spool record carries no Postfix queue id or account binding, so
+  answering on the Message-ID alone would make it an authorization scope.
+
+Limits:
+
+- `observed_message_identities` has no recorder since the UUCP removal, so
+  on a current Station an observation has no recorded Message-ID and the OCP
+  steps of an observation's trail stay empty; the vessel-wide Message-ID
+  lookup then answers from the spool alone. Per-account trails fill once the
+  spool can be joined to an observation (station #113, queue-id join).
+- Message-ID is not unique proof of identity. Spool records of a different
+  item that carries the same Message-ID would be joined too.
+- Custody taken while **answering** a peer's call is read like custody taken
+  while calling: since station #112 the daemon writes both to
+  `state/custody-given.jsonl`. A spool written by an older daemon may still
+  hold answered-call records in the spool root; those are not read.
 
 ## Link and radio
 
-`/api/v1/link` reports `transport_recorder_present: false` and an empty
-`remote_systems` list, and `/api/v1/link/attempts` an empty `attempts` list:
-the OCP link records its sessions in its spool, not in the Station database,
-and this API does not read them yet. An empty list is not proof that no call
-happened. (The UUCP caller-attempt recorder this view used was removed.)
+`/api/v1/link` reports `transport_recorder_present: true` only when the OCP
+spool state directory exists and can be listed. That says the recorder's
+directory is there, not that any link worked. `ocp_spool` then gives, for each
+of `custody_received`, `custody_given` and `handed_to_postfix`:
+`file_present`, `records`, `custody_stored` (custody kinds), `malformed_lines`,
+`truncated` (a read cap cut older lines) and `latest_record_at_unix`, plus the
+read caps. The link view has no sender, recipient, Message-ID, fingerprint,
+peer or spool path. `remote_systems` stays empty.
+
+`/api/v1/link/attempts` returns an empty `attempts` list: the OCP link records
+custody and hand-off, not sessions or attempts. An empty list is not proof that
+no call happened. (The UUCP caller-attempt recorder this view used was removed.)
 
 `radio` comes from an optional read-only Hamlib `rigctld` observer
 (`src/radio_observer.rs`):
@@ -158,15 +233,22 @@ python3 scripts/test-status-api.py
 STATIC / UNIT: trail never infers empty steps from later ones; reappeared is
 not departure; rows in removed recorder tables are ignored; steps without a
 recorder stay empty; auth before lookup (missing DB still yields 401/403); role does not
-grant; rigctld parser fail-closed cases; only `get_*` commands sent to a fake
+grant; OCP spool fixtures (missing directory, empty files, valid records,
+malformed lines, records with and without `message_id`, byte and line caps);
+custody needs status stored; link view leaks no sender, recipient,
+Message-ID, fingerprint or peer; another account and an ungranted principal get
+no OCP steps; the vessel-wide Message-ID lookup falls back to the spool and the
+per-account one does not; rigctld parser fail-closed cases; only `get_*` commands sent to a fake
 rigctld; non-loopback rigctld address rejected.
 
 INTEGRATION: real Station process with fake postqueue and fake rigctld;
 daemon-observed Postfix departure; Message-ID lookup from one test-written
-identity row; link view reports no recorder; observer failure keeps the stale snapshot and
+identity row; link view reports no recorder without a spool directory, and
+spool counts (no message detail) with one; observer failure keeps the stale snapshot and
 reports the error; no secret in logs/SQLite. A manual check against Hamlib
 4.5.5 `rigctld -m 1` (dummy rig) on 2026-12-05 returned frequency and mode
 and `get_ptt: RPRT -11`, which the API reports as `ptt_active: null`.
 
 LIVE / PRODUCT: none. No real radio, modem, Mercury session, Desktop GUI
-or LAN service was exercised.
+or LAN service was exercised. The OCP spool reader was tested with fixture
+files only, not against a spool written by a live `oceanmail-ocp station`.

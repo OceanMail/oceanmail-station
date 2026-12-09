@@ -140,6 +140,8 @@ class StatusApiAcceptance(unittest.TestCase):
             OCEANMAIL_LAB_AUTH_FILE=str(self.auth_file),
             OCEANMAIL_RIGCTLD_ADDR=f"127.0.0.1:{self.rig.port}",
             OCEANMAIL_RIGCTLD_POLL_SECONDS="1",
+            # Not created until a test writes spool fixtures.
+            OCEANMAIL_OCP_STATE_DIR=str(self.root / "ocp-state"),
         )
         with self.log.open("ab") as output:
             self.process = subprocess.Popen([str(STATION)], env=env, stdout=output, stderr=output)
@@ -198,7 +200,7 @@ class StatusApiAcceptance(unittest.TestCase):
             )
 
     def observation_id(self):
-        _, station, _ = self.request("/api/v1/station")
+        _, station, _ = self.request("/api/v1/station", "status")
         return f"{station['station_id']}:postfix:ABC123:1700000000"
 
     def trail(self, observation_id):
@@ -294,6 +296,50 @@ class StatusApiAcceptance(unittest.TestCase):
         status, body, _ = self.request("/api/v1/link/attempts?remote_system=stationb", "status")
         self.assertEqual((status, body["attempts"]), (200, []))
         self.assertEqual(self.request("/api/v1/link/attempts?limit=0", "status")[0], 400)
+
+    def test_link_reads_ocp_spool_counts_only(self):
+        state = self.root / "ocp-state"
+        state.mkdir()
+        record = {"peer": "stationb", "name": "q1", "fp": "ab12", "status": 0,
+                  "message_id": MESSAGE_ID, "ts": 1700000100.5}
+        (state / "custody-received.jsonl").write_text(json.dumps(record) + "\nnot json\n")
+        status, link, _ = self.request("/api/v1/link", "status")
+        self.assertEqual(status, 200)
+        self.assertIs(link["transport_recorder_present"], True)
+        received = link["ocp_spool"]["custody_received"]
+        self.assertEqual((received["records"], received["custody_stored"],
+                          received["malformed_lines"]), (1, 1, 1))
+        self.assertEqual(received["latest_record_at_unix"], 1700000100)
+        self.assertFalse(link["ocp_spool"]["custody_given"]["file_present"])
+        self.assertEqual(link["remote_systems"], [])
+        text = json.dumps(link)
+        for leak in (MESSAGE_ID, "ab12", "stationb", str(state)):
+            self.assertNotIn(leak, text)
+
+    def test_message_id_lookup_falls_back_to_ocp_spool_vessel_wide_only(self):
+        other = "<spool-only@boat.oceanmail.invalid>"
+        state = self.root / "ocp-state"
+        state.mkdir()
+        (state / "handed-to-postfix.jsonl").write_text(json.dumps(
+            {"fp": "cd34", "sender": "a@a.invalid", "rcpts": ["b@b.invalid"],
+             "evidence": "handed_to_postfix", "message_id": other, "ts": 1700000200.0}) + "\n")
+        (state / "custody-given.jsonl").write_text(json.dumps(
+            {"peer": "stationc", "fp": "cd34", "status": 0, "ts": 1700000190.0}) + "\n")
+        path = "/api/v1/messages/evidence?message_id=" + urllib.parse.quote(other)
+        status, trail, _ = self.request(path, "evidence")
+        self.assertEqual(status, 200)
+        self.assertEqual((trail["source"], trail["observation_id"]), ("ocp-spool-only", None))
+        self.assertEqual(trail["strongest_recorded_step"], "handed_to_postfix")
+        self.assertTrue(steps_recorded(trail, "ocp_custody_given"))
+        self.assertFalse(steps_recorded(trail, "ocp_custody_received_by_next_hop"))
+        text = json.dumps(trail)
+        for leak in ("a@a.invalid", "b@b.invalid", str(state)):
+            self.assertNotIn(leak, text)
+        # Wrong permission, and a Message-ID in neither the map nor the spool.
+        self.assertEqual(self.request(path, "status")[0], 403)
+        self.assertEqual(self.request(
+            "/api/v1/messages/evidence?message_id=" + urllib.parse.quote("<none@x.invalid>"),
+            "evidence")[0], 404)
 
 
 def steps_recorded(trail, name):

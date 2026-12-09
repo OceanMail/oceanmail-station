@@ -101,8 +101,9 @@ plain-HTTP fallback.
   exchange preferred.
 - The TLS listener serves health plus the authenticated routes only (auth
   context, link/status/evidence, device pairing and management). The legacy
-  unauthenticated lab routes (`/api/v1/station`, `/api/v1/queues/outbound*`,
-  `/api/v1/security/storage`) are never mounted there.
+  loopback diagnostic routes (`/api/v1/station`, `/api/v1/queues/outbound*`,
+  `/api/v1/security/storage`) are never mounted there. On loopback they
+  require `station_status_read` since station #116.
 - The TLS listener accepts paired-device tokens only. Phase 4J laboratory
   runtime bearer credentials (`OCEANMAIL_LAB_AUTH_FILE`) work on loopback
   only, because ADR-013 rejects long-lived static tokens on the vessel network.
@@ -118,7 +119,7 @@ plain-HTTP fallback.
   produce certificates that fail to chain to the pinned CA.
 - An existing `OCEANMAIL_TLS_DIR` that is group- or world-accessible is
   refused, never chmodded.
-- The loopback plain-HTTP listener (`OCEANMAIL_BIND`) is unchanged.
+- The loopback plain-HTTP listener (`OCEANMAIL_BIND`) stays loopback only.
 
 ### Packaged Station (systemd)
 
@@ -147,7 +148,7 @@ INTEGRATION (`cargo test --locked --test lan_tls`): pairing, login and an
 authenticated status read over TLS with the pinned CA; legacy routes return
 404 on the TLS listener; another Station's CA is refused; plain HTTP to the
 TLS port gets no HTTP response; bad SAN configuration fails startup; the
-loopback listener still serves the legacy routes. The test binds the TLS
+loopback listener still answers on plain HTTP. The test binds the TLS
 listener on 127.0.0.1; no real vessel network was used.
 
 ## Account grants (ADR-013 §4, slice 3a)
