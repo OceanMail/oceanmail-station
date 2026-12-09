@@ -3,6 +3,12 @@
 """Summarize S0 per-run JSON results into a CSV and Markdown tables.
 
   summarize.py RESULTS_DIR [--csv out.csv] [--md out.md]
+  summarize.py --items [--ocp-bin PATH] [--seeds 1-5] [--json out.json] [--md out.md]
+
+--items reports mean OCP mail-item bytes, v1 (raw) against v2 (xz), over
+s0-corpus-1 (pre-RF gate CMP-7, with the CMP-1 round trip and CMP-2 size
+checks). Item bytes depend on the corpus and the encoder only, not on the
+channel profile.
 
 All numbers are SIMULATOR results (evidence_level=SIMULATOR). The Markdown
 says so in its first line.
@@ -29,12 +35,135 @@ def fmt(x, d=1):
     return "–" if x is None else ("%.*f" % (d, x))
 
 
+CMP7_WORKLOADS = ("small", "medium")
+CMP7_BAR = 0.30   # gate CMP-7: mean item bytes drop >= 30%
+CMP2_BAR = 1.05   # gate CMP-2: v2 item within 105% of uuxcomp_like()
+
+
+def _seeds(spec):
+    lo, _, hi = spec.partition("-")
+    return list(range(int(lo), int(hi or lo) + 1))
+
+
+def ocp_enqueue_item(ocp_bin, msg, sender, rcpts):
+    """The item the Station binary itself queues for `msg`
+    (`oceanmail-ocp enqueue SPOOL PEER SENDER RCPT...`)."""
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as spool:
+        out = os.path.join(spool, "out", "s0peer")
+        os.makedirs(out)
+        subprocess.run([ocp_bin, "enqueue", spool, "s0peer", sender] + list(rcpts),
+                       input=msg, check=True, capture_output=True)
+        names = [n for n in os.listdir(out) if not n.startswith(".") and "." not in n]
+        if len(names) != 1:
+            raise RuntimeError("expected one queued item, found %r" % sorted(os.listdir(out)))
+        return open(os.path.join(out, names[0]), "rb").read()
+
+
+def item_sizes(seeds, ocp_bin=None):
+    """One row per mail of s0-corpus-1: v1, v2 and queued item bytes, the
+    uuxcomp_like() size and the CMP-1/CMP-2 checks."""
+    import corpus
+    rows = []
+    for w, seed, i, m in corpus.all_messages(seeds):
+        v1 = corpus.mail_item(m, 1)
+        v2 = corpus.mail_item(m, 2)
+        if ocp_bin:
+            queued = ocp_enqueue_item(ocp_bin, m, corpus.ITEM_SENDER, corpus.ITEM_RCPTS)
+            if queued.startswith(b"OCEANMAIL-MAIL 2\n"):
+                v2 = queued    # the Station's own v2 bytes
+        else:
+            queued = corpus.station_item(m)
+        ux = len(corpus.uuxcomp_like(m))
+        rows.append({
+            "workload": w, "seed": seed, "index": i, "message_bytes": len(m),
+            "v1_item_bytes": len(v1), "v2_item_bytes": len(v2), "queued_item_bytes": len(queued),
+            "queued_version": corpus.parse_item(queued)[0], "uuxcomp_like_bytes": ux,
+            "v2_over_uuxcomp": len(v2) / ux,
+            "round_trip_ok": all(corpus.parse_item(x) == (v, corpus.ITEM_SENDER, corpus.ITEM_RCPTS, m)
+                                 for v, x in ((1, v1), (2, v2))),
+        })
+    return rows
+
+
+def items_report(seeds, ocp_bin=None):
+    import corpus
+    rows = item_sizes(seeds, ocp_bin)
+    src = ("Station binary `%s enqueue`" % os.path.basename(ocp_bin) if ocp_bin
+           else "Python model of `oceanmail-ocp enqueue` (host liblzma %s)" % _lzma_version())
+    out = ["**SIMULATOR RESULTS (S0, no radio). Not on-air evidence.**", "",
+           "OCP mail-item bytes over `%s`, seeds %s. v2 items from: %s. "
+           "Queued = what `enqueue` writes (v2 only when smaller than v1)." % (
+               corpus.CORPUS_VERSION, ",".join(map(str, seeds)), src), "",
+           "| Workload | items | mean v1 bytes | mean v2 bytes | mean queued bytes | drop v1 to queued | "
+           "CMP-7 (>= 30%) | v2 / uuxcomp_like max | CMP-2 (<= 105%) | CMP-1 round trip |",
+           "|---|---|---|---|---|---|---|---|---|---|"]
+    summary = {}
+
+    def line(label, rs, gate):
+        v1 = statistics.mean(r["v1_item_bytes"] for r in rs)
+        v2 = statistics.mean(r["v2_item_bytes"] for r in rs)
+        q = statistics.mean(r["queued_item_bytes"] for r in rs)
+        drop = 1 - q / v1
+        worst = max(r["v2_over_uuxcomp"] for r in rs)
+        rt = all(r["round_trip_ok"] for r in rs)
+        summary[label] = {"items": len(rs), "mean_v1": v1, "mean_v2": v2, "mean_queued": q,
+                          "drop": drop, "max_v2_over_uuxcomp": worst, "round_trip_ok": rt}
+        out.append("| %s | %d | %.1f | %.1f | %.1f | %.1f%% | %s | %.3f | %s | %s |" % (
+            label, len(rs), v1, v2, q, 100 * drop,
+            ("pass" if drop >= CMP7_BAR else "**MISS**") if gate else "–",
+            worst, "pass" if worst <= CMP2_BAR else "**MISS**", "pass" if rt else "**FAIL**"))
+
+    by = defaultdict(list)
+    for r in rows:
+        by[r["workload"]].append(r)
+    for w in CMP7_WORKLOADS:
+        line(w, by[w], True)
+    line("small + medium", by["small"] + by["medium"], True)
+    for w in sorted(by):
+        if w not in CMP7_WORKLOADS:
+            line(w + " (not in CMP-7)", by[w], False)
+    out += ["", "Drop = 1 - mean queued item bytes / mean v1 item bytes. CMP-7 is judged on "
+            "small and medium only. CMP-2 compares each v2 item with `corpus.uuxcomp_like()` "
+            "of the same mail."]
+    return rows, summary, "\n".join(out) + "\n"
+
+
+def _lzma_version():
+    """The host liblzma version Python's lzma most likely links, or "unknown"."""
+    try:
+        import ctypes
+        import ctypes.util
+        lib = ctypes.CDLL(ctypes.util.find_library("lzma"))
+        lib.lzma_version_string.restype = ctypes.c_char_p
+        return lib.lzma_version_string().decode()
+    except Exception:
+        return "unknown"
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("dir")
+    p.add_argument("dir", nargs="?")
     p.add_argument("--csv")
     p.add_argument("--md")
+    p.add_argument("--items", action="store_true", help="item-size report (CMP-7, CMP-1, CMP-2)")
+    p.add_argument("--ocp-bin", help="with --items: measure this oceanmail-ocp binary's enqueue")
+    p.add_argument("--seeds", default="1-5", help="with --items: seed range, default 1-5")
+    p.add_argument("--json", help="with --items: write every per-item row and the summary here")
     a = p.parse_args()
+    if a.items:
+        rows, summary, md = items_report(_seeds(a.seeds), a.ocp_bin)
+        if a.json:
+            with open(a.json, "w") as f:
+                json.dump({"evidence_level": "SIMULATOR", "not_on_air": True,
+                           "ocp_bin": a.ocp_bin, "summary": summary, "items": rows}, f, indent=1)
+        if a.md:
+            open(a.md, "w").write(md)
+        print(md)
+        return
+    if not a.dir:
+        p.error("RESULTS_DIR is required unless --items is given")
     runs = []
     for f in sorted(glob.glob(os.path.join(a.dir, "*.json"))):
         r = json.load(open(f))
