@@ -230,8 +230,14 @@ fn timeline(t: &[(&'static str, u64)]) -> String {
         .join(" ")
 }
 
-/// Append one JSON line and fsync, as the prototype's `jlog`.
-fn jlog(path: &Path, mut rec: serde_json::Value) {
+/// Append one JSON line and fsync, as the prototype's `jlog`. A failure is
+/// logged; callers that must not lose the record use `try_jlog`.
+fn jlog(path: &Path, rec: serde_json::Value) {
+    let _ = try_jlog(path, rec);
+}
+
+/// As `jlog`, and tell the caller whether the record was written.
+fn try_jlog(path: &Path, mut rec: serde_json::Value) -> std::io::Result<()> {
     rec["ts"] = serde_json::json!(now());
     let line = format!("{rec}\n");
     let res = OpenOptions::new()
@@ -242,9 +248,10 @@ fn jlog(path: &Path, mut rec: serde_json::Value) {
             f.write_all(line.as_bytes())?;
             f.sync_all()
         });
-    if let Err(e) = res {
+    if let Err(e) = &res {
         log("log", &format!("cannot write {}: {e}", path.display()));
     }
+    res
 }
 
 fn hex(fp: &[u8]) -> String {
@@ -964,7 +971,9 @@ impl Spool {
     /// Set an item aside: it stays in the store (a re-offer is answered
     /// "already stored") and is never handed to Postfix. The marker comes
     /// first, so the record is written once; if the marker cannot be
-    /// written, that is logged and the next pass tries again.
+    /// written, that is logged and the next pass tries again. If the record
+    /// cannot be written, the marker is taken back so the next pass writes
+    /// it: a set-aside item always ends up with its record.
     fn set_aside(&self, fp: &str, reason: &str) {
         log("deliver", &format!("{fp}: {reason}; set aside"));
         let rejected = self.delivered().join(format!("{fp}.rejected"));
@@ -975,10 +984,21 @@ impl Spool {
             );
             return;
         }
-        jlog(
+        let recorded = try_jlog(
             &self.exceptions_log(),
             serde_json::json!({"fp": fp, "evidence": "set_aside", "reason": reason}),
         );
+        if recorded.is_err() {
+            // Without the marker the item is checked, and still not handed
+            // over, on the next pass. If the marker cannot be removed
+            // either, the item stays set aside without a record.
+            if let Err(e) = fs::remove_file(&rejected) {
+                log(
+                    "deliver",
+                    &format!("{fp}: set aside but not recorded; marker stays ({e})"),
+                );
+            }
+        }
     }
 
     /// Record a failed hand-off once per distinct error. The errors already
@@ -1012,10 +1032,26 @@ impl Spool {
             );
             return;
         }
-        jlog(
+        let recorded = try_jlog(
             &self.exceptions_log(),
             serde_json::json!({"fp": fp, "evidence": "handoff_failed", "error": error}),
         );
+        if recorded.is_err() {
+            // Take the error back out of the marker so the next failing
+            // pass records it. Removing the marker also works on a full
+            // disk; the errors it held may then be recorded a second time.
+            let restored = if seen.is_empty() {
+                fs::remove_file(&marker)
+            } else {
+                fs::write(&marker, &seen).or_else(|_| fs::remove_file(&marker))
+            };
+            if let Err(e) = restored {
+                log(
+                    "deliver",
+                    &format!("{fp}: failure not recorded; marker stays ({e})"),
+                );
+            }
+        }
     }
 
     /// Hand every received item not yet handed over to Postfix. A marker
@@ -2013,6 +2049,75 @@ mod handoff_evidence_tests {
         assert_eq!(f.calls(), 1, "handed over once more, then done");
         assert!(f.marker(&fp).is_file());
         assert!(!f.marker(&format!("{fp}.pending")).exists());
+    }
+
+    /// The record cannot be appended (here the log path is a directory):
+    /// the markers do not hide the missing record, and it is written once
+    /// the log can be appended to again. Nothing is handed over meanwhile
+    /// for the set-aside item.
+    #[tokio::test]
+    async fn a_record_that_could_not_be_written_is_written_later() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("logfail");
+        let junk = f.hold(b"junk\n\n");
+        let mail = f.mail();
+        f.sendmail_exits(75);
+        let log_path = f.spool.state().join("handoff-exceptions.jsonl");
+        fs::create_dir(&log_path).unwrap();
+        f.pass().await;
+        f.pass().await;
+        assert!(!f.marker(&format!("{junk}.rejected")).exists());
+        assert!(!f.marker(&format!("{mail}.failed")).exists());
+        assert_eq!(f.calls(), 2, "only the mail item was tried, once per pass");
+
+        fs::remove_dir(&log_path).unwrap();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 2, "each record once");
+        assert!(recs
+            .iter()
+            .any(|r| r["fp"] == junk && r["evidence"] == "set_aside"));
+        assert!(recs
+            .iter()
+            .any(|r| r["fp"] == mail && r["evidence"] == "handoff_failed"));
+        assert!(f.marker(&format!("{junk}.rejected")).is_file());
+    }
+
+    /// A second error whose record cannot be written does not lose the
+    /// first error's place in the marker.
+    #[tokio::test]
+    async fn an_unrecorded_error_keeps_the_errors_already_recorded() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("logfail2");
+        let mail = f.mail();
+        f.sendmail_exits(75);
+        f.pass().await;
+        assert_eq!(f.exceptions().len(), 1);
+        let log_path = f.spool.state().join("handoff-exceptions.jsonl");
+        let saved = fs::read(&log_path).unwrap();
+        fs::remove_file(&log_path).unwrap();
+        fs::create_dir(&log_path).unwrap();
+        f.sendmail_exits(70);
+        f.pass().await;
+        fs::remove_dir(&log_path).unwrap();
+        fs::write(&log_path, saved).unwrap();
+        let marker = fs::read_to_string(f.marker(&format!("{mail}.failed"))).unwrap();
+        assert_eq!(
+            marker.lines().count(),
+            1,
+            "the unrecorded error is not kept"
+        );
+        f.pass().await;
+        f.sendmail_exits(75);
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(
+            recs.len(),
+            2,
+            "70 recorded once it could be; 75 not repeated"
+        );
+        assert!(recs[1]["error"].as_str().unwrap().contains("70"));
     }
 
     /// The usual path writes none of the new records.
