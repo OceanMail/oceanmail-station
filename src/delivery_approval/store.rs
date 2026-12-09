@@ -15,11 +15,11 @@
 //! never message content.
 
 use super::{
-    evaluate, AddressBookEntry, ApprovedBy, AutoApproveRules, Evaluation, ItemRecord, ItemState,
-    Notice, SizeLimits, TransitionError, WaitReason,
+    evaluate, AddressBookEntry, ApprovalRule, ApprovedBy, AutoApproveRules, Evaluation, ItemRecord,
+    ItemState, Notice, SizeLimits, TransitionError, WaitReason,
 };
 use crate::ocp::wire::Fingerprint;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::fmt;
 
@@ -152,14 +152,30 @@ fn read_record(tx: &Connection, account: &str, fp: &str) -> Result<ItemRecord, A
     parse_record(&json.ok_or(ApprovalError::UnknownItem)?)
 }
 
-/// A stored record whose history does not start with `notice_received` is
-/// corrupt (an empty history would also make `state()` panic).
+/// A stored record is valid only if its history replays from
+/// `notice_received` through legal transitions. Anything else (an empty
+/// history, which would also make `state()` panic, or a skipped state) is
+/// corrupt.
 fn parse_record(json: &str) -> Result<ItemRecord, ApprovalError> {
-    let record: ItemRecord = serde_json::from_str(json).map_err(|e| corrupt("item", e))?;
-    if record.history.first() != Some(&ItemState::NoticeReceived) {
+    let stored: ItemRecord = serde_json::from_str(json).map_err(|e| corrupt("item", e))?;
+    if stored.history.first() != Some(&ItemState::NoticeReceived) {
         return Err(ApprovalError::Corrupt("item history".into()));
     }
-    Ok(record)
+    let mut replay = ItemRecord::notice_received(stored.notice.clone());
+    for step in &stored.history[1..] {
+        replay.push(*step).map_err(|e| corrupt("item history", e))?;
+    }
+    Ok(stored)
+}
+
+/// The rule's evidence name (the same text as its serde form).
+fn rule_name(rule: ApprovalRule) -> &'static str {
+    match rule {
+        ApprovalRule::SenderInAddressBook => "sender_in_address_book",
+        ApprovalRule::SenderInAutoApproveGroup => "sender_in_auto_approve_group",
+        ApprovalRule::MessageUnderSizeLimit => "message_under_size_limit",
+        ApprovalRule::AttachmentsUnderSizeLimit => "attachments_under_size_limit",
+    }
 }
 
 /// Rules and address book for one account. No stored rules = all off.
@@ -221,12 +237,7 @@ fn write_record(
         };
         let (approved_by, rule) = match by {
             Some(ApprovedBy::User) => (Some("user".to_string()), None),
-            Some(ApprovedBy::Rule(r)) => (
-                Some("rule".to_string()),
-                serde_json::to_value(r)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string)),
-            ),
+            Some(ApprovedBy::Rule(r)) => (Some("rule".to_string()), Some(rule_name(r).to_string())),
             None => (None, None),
         };
         tx.execute(
@@ -261,7 +272,7 @@ pub fn register(
     waiting: WaitReason,
     now_unix: i64,
 ) -> Result<ItemState, ApprovalError> {
-    let tx = connection.transaction()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let key = fingerprint_hex(fp);
     match read_record(&tx, account, &key) {
         Ok(existing) if existing.notice == *notice => return Ok(existing.state()),
@@ -287,7 +298,7 @@ fn apply(
     now_unix: i64,
     change: impl FnOnce(&mut ItemRecord) -> Result<(), TransitionError>,
 ) -> Result<ItemState, ApprovalError> {
-    let tx = connection.transaction()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let key = fingerprint_hex(fp);
     let mut record = read_record(&tx, account, &key)?;
     let known = record.history.len();
@@ -393,7 +404,7 @@ pub fn set_rules(
     actor: &str,
     now_unix: i64,
 ) -> Result<Vec<Fingerprint>, ApprovalError> {
-    let tx = connection.transaction()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let json = serde_json::to_string(rules).map_err(|e| corrupt("rules", e))?;
     tx.execute(
         "INSERT INTO delivery_approval_rules (account_id, rules_json) VALUES (?1, ?2) \
@@ -415,7 +426,7 @@ pub fn set_address_book(
     actor: &str,
     now_unix: i64,
 ) -> Result<Vec<Fingerprint>, ApprovalError> {
-    let tx = connection.transaction()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "DELETE FROM delivery_approval_address_book WHERE account_id = ?1",
         params![account],
@@ -519,7 +530,6 @@ pub fn wanted(connection: &Connection, fp: &Fingerprint, size: u64) -> Result<bo
 
 #[cfg(test)]
 mod tests {
-    use super::super::ApprovalRule;
     use super::*;
     use crate::ocp::wire::OfferEntry;
 
@@ -979,5 +989,131 @@ mod tests {
         assert_eq!(parse_fingerprint(&hex[1..]), None);
         assert_eq!(parse_fingerprint(&format!("{}g", &hex[1..])), None);
         assert_eq!(parse_fingerprint("+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1"), None);
+    }
+
+    #[test]
+    fn rule_names_match_their_serde_form() {
+        for r in [
+            ApprovalRule::SenderInAddressBook,
+            ApprovalRule::SenderInAutoApproveGroup,
+            ApprovalRule::MessageUnderSizeLimit,
+            ApprovalRule::AttachmentsUnderSizeLimit,
+        ] {
+            assert_eq!(serde_json::to_value(r).unwrap(), rule_name(r));
+        }
+    }
+
+    #[test]
+    fn a_history_with_an_illegal_step_is_corrupt() {
+        let n = r#""notice":{"sender":"x@y.test","message_bytes":10,"attachment_bytes":[]}"#;
+        let skipped = format!(
+            r#"{{{n},"history":[{{"state":"notice_received"}},{{"state":"downloaded","by":{{"by":"user"}},"total_bytes":10}}]}}"#
+        );
+        assert!(matches!(
+            parse_record(&skipped),
+            Err(ApprovalError::Corrupt(_))
+        ));
+        let legal = format!(
+            r#"{{{n},"history":[{{"state":"notice_received"}},{{"state":"approved","by":{{"by":"user"}},"waiting":"queued"}}]}}"#
+        );
+        assert!(parse_record(&legal).is_ok());
+    }
+
+    #[test]
+    fn one_corrupt_item_fails_account_wide_calls_and_writes_nothing() {
+        let mut c = db();
+        register(
+            &mut c,
+            "ann",
+            &FP_A,
+            &notice("x@y.test", 10),
+            &LIMITS,
+            WaitReason::Queued,
+            1,
+        )
+        .unwrap();
+        register(
+            &mut c,
+            "ann",
+            &FP_B,
+            &notice("x@y.test", 20),
+            &LIMITS,
+            WaitReason::Queued,
+            1,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE delivery_approval_items SET record_json = '{' WHERE fingerprint = ?1",
+            [fingerprint_hex(&FP_B)],
+        )
+        .unwrap();
+        let r = AutoApproveRules {
+            message_under_size_limit: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            set_rules(&mut c, "ann", &r, &LIMITS, WaitReason::Queued, "ann", 2),
+            Err(ApprovalError::Corrupt(_))
+        ));
+        assert!(matches!(items(&c, "ann"), Err(ApprovalError::Corrupt(_))));
+        // Rolled back: rules unchanged and FP_A still waiting.
+        assert_eq!(rules(&c, "ann").unwrap(), AutoApproveRules::default());
+        assert_eq!(
+            item(&c, "ann", &FP_A).unwrap().state(),
+            ItemState::NoticeReceived
+        );
+        assert_eq!(names(&c, "ann", &FP_A), ["notice_received"]);
+    }
+
+    /// Roslin B1: a write that lands from another connection while a call
+    /// is waiting must not fail it with a stale-snapshot `database is
+    /// locked`; IMMEDIATE transactions wait at BEGIN instead.
+    #[test]
+    fn a_concurrent_writer_does_not_fail_a_decision() {
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-approval-busy-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("station.sqlite3");
+        let open = || {
+            let c = Connection::open(&path).unwrap();
+            c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            c.pragma_update(None, "journal_mode", "wal").unwrap();
+            c
+        };
+        let mut first = open();
+        initialize(&first).unwrap();
+        register(
+            &mut first,
+            "ann",
+            &FP_A,
+            &notice("x@y.test", 10),
+            &LIMITS,
+            WaitReason::Queued,
+            1,
+        )
+        .unwrap();
+        let mut second = open();
+        let tx = second
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO delivery_approval_rules (account_id, rules_json) VALUES ('bob', '{}')",
+            [],
+        )
+        .unwrap();
+        let waiter = std::thread::spawn(move || {
+            user_approve(&mut first, "ann", &FP_A, WaitReason::Queued, "ann", 2)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        tx.commit().unwrap();
+        let result = waiter.join().unwrap();
+        assert!(
+            matches!(result, Ok(ItemState::Approved { .. })),
+            "{result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
