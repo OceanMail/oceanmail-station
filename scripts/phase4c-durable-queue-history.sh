@@ -6,6 +6,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Loopback diagnostic routes need a station_status_read credential (#116).
+# shellcheck source=scripts/lab-auth.sh
+. "$REPO_ROOT/scripts/lab-auth.sh"
+lab_auth_setup
 LOG_BASE="${LOG_BASE:-$HOME/oceanmail-logs}"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_DIR="$LOG_BASE/phase4c-durable-queue-history-$RUN_ID"
@@ -140,9 +144,9 @@ start_service() {
 
 section "Start Station and prove empty durable history"
 start_service "$SERVICE_LOG"
-curl -fsS "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-first.json"
-curl -fsS "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-empty.json"
-curl -fsS "http://$BIND/api/v1/queues/outbound/history" | tee "$RUN_DIR/history-empty.json"
+lab_curl "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-first.json"
+lab_curl "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-empty.json"
+lab_curl "http://$BIND/api/v1/queues/outbound/history" | tee "$RUN_DIR/history-empty.json"
 python3 - "$RUN_DIR/history-empty.json" <<'PY'
 import json, pathlib, sys
 h = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -189,7 +193,7 @@ done
 wait_history() {
     local out="$1" cond="$2"
     for _ in $(seq 1 120); do
-        curl -fsS "http://$BIND/api/v1/queues/outbound/history" >"$out"
+        lab_curl "http://$BIND/api/v1/queues/outbound/history" >"$out"
         if python3 -c "import json,sys; h=json.load(open(sys.argv[1])); sys.exit(0 if ($cond) else 1)" "$out"; then
             cat "$out"
             return 0
@@ -202,7 +206,7 @@ wait_history() {
 }
 
 section "Observe real Postfix job and persist first_seen evidence"
-curl -fsS "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-present.json"
+lab_curl "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-present.json"
 # The live GET is read-only (station #11): wait for the background observer
 # to persist the evidence before asserting it.
 wait_history "$RUN_DIR/history-present.json" 'len(h["jobs"]) == 1 and [e["event_type"] for e in h["events"]] == ["first_seen"]'
@@ -231,7 +235,7 @@ if [[ -s "$RUN_DIR/postqueue-after-delete.jsonl" ]]; then
     exit 1
 fi
 
-curl -fsS "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-after-delete.json"
+lab_curl "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/queue-after-delete.json"
 wait_history "$RUN_DIR/history-left.json" 'h["jobs"] and h["jobs"][0]["present_in_postfix"] is False'
 python3 - "$RUN_DIR/history-left.json" <<'PY'
 import json, pathlib, sys
@@ -251,9 +255,9 @@ section "Restart Station and prove durable history survives"
 FIRST_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["station_id"])' "$RUN_DIR/station-first.json")"
 stop_service
 start_service "$RUN_DIR/station-service-restart.log"
-curl -fsS "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-second.json"
-curl -fsS "http://$BIND/api/v1/queues/outbound/history" | tee "$RUN_DIR/history-after-restart.json"
-curl -fsS "http://$BIND/api/v1/security/storage" | tee "$RUN_DIR/storage-security.json"
+lab_curl "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-second.json"
+lab_curl "http://$BIND/api/v1/queues/outbound/history" | tee "$RUN_DIR/history-after-restart.json"
+lab_curl "http://$BIND/api/v1/security/storage" | tee "$RUN_DIR/storage-security.json"
 python3 - "$RUN_DIR/station-second.json" "$RUN_DIR/history-after-restart.json" "$RUN_DIR/storage-security.json" "$FIRST_ID" <<'PY'
 import json, pathlib, sys
 station = json.loads(pathlib.Path(sys.argv[1]).read_text())

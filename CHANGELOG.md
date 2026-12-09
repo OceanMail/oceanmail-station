@@ -11,6 +11,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - UUCP mail path: `oceanmail-hermes-uucpd` package (HERMES `uucpd`/`uuport` and the temporary HERMES patch), the Rhizomatica Taylor UUCP fork build (`BUILD_UUCP`), `oceanmail-uucpd.service`, `oceanmail-uucp-poll.timer`, `rmail`, the UUCP setup in `oceanmail-station-setup`/`oceanmail-peer`, and the UUCP-to-OCP package upgrade step.
 - UUCP evidence tools `oceanmail-uucp-evidence`, `oceanmail-remote-receipt-evidence`, `oceanmail-returned-receipt-evidence`; the Phase 1-4I UUCP lab scripts and images; HERMES regression CI; S0 arms C1 (UUCP) and E3 (NNCP) and the UUCP/NNCP 64-hop chain.
 
+### Security
+
+- Loopback diagnostic routes `/api/v1/station`, `/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`, `/api/v1/queues/outbound/observer` and `/api/v1/security/storage` require a `station_status_read` credential (401 without one, 403 without the permission). `/api/v1/health` stays public. Lab and CI scripts use a per-run laboratory token (`scripts/lab-auth.sh`). (#116)
+
 ### Changed
 
 - The Station runs on OCP only. The required check `phase4i` is now the gate of the Station packages workflow (packages plus two-Station OCP mail, amd64 and arm64).
