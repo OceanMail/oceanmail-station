@@ -9,6 +9,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ### Added
 
 - `scheduler_store::DurableScheduler`: route backoff and Band 2 fairness state saved to the scheduler store after every change, with failed saves returned as errors (station #158). Not wired into the daemon yet (#7/#21).
+- Device pairing: `oceanmail-device-pairing list` shows each device's `key_fingerprint` (SHA-256 of the public key, grouped hex), and the `device_paired` event records that fingerprint, where the request arrived (`loopback` or `lan_tls`, with the peer address) and who created the code. (#141)
 
 ### Removed
 
