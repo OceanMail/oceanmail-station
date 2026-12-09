@@ -442,17 +442,43 @@ async fn call_v02(items: &[&[u8]], input: &[u8]) -> (CallerReport, Vec<(u8, Vec<
     (rep, frames(&out).await)
 }
 
-fn caller_sent_error(rep: &CallerReport, out: &[(u8, Vec<u8>)], code: u8) {
+/// Most cases below expect ERROR 4, so each also pins the reason: a case
+/// must fail on the frame it names, not on an earlier malformation.
+fn caller_sent_error(rep: &CallerReport, out: &[(u8, Vec<u8>)], code: u8, why: &str) {
     assert!(
-        matches!(rep.end, SessionEnd::SentError { code: c, .. } if c == code),
-        "end {:?}, want SentError {code}",
+        matches!(&rep.end, SessionEnd::SentError { code: c, reason } if *c == code && reason == why),
+        "end {:?}, want SentError {code} {why:?}",
         rep.end
     );
     assert_eq!(error_code(out), Some(code));
 }
 
+fn responder_sent_error(r: &Responded2, code: u8, why: &str) {
+    assert!(
+        matches!(&r.end, SessionEnd::SentError { code: c, reason } if *c == code && reason == why),
+        "end {:?}, want SentError {code} {why:?}",
+        r.end
+    );
+    assert_eq!(error_code(&r.out), Some(code));
+}
+
+/// A 0.2 responder session's result, with custody the caller gave for the
+/// responder's own items.
+struct Responded2 {
+    end: SessionEnd,
+    out: Vec<(u8, Vec<u8>)>,
+    outbound_custody: Vec<Option<CustodyStatus>>,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Responded2 {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Run a 0.2 responder that offers `outbound` back to the caller.
-async fn respond_v02(input: &[u8], outbound: &[&[u8]]) -> Responded {
+async fn respond_v02(input: &[u8], outbound: &[&[u8]]) -> Responded2 {
     let dir = temp_dir("conf2");
     let store = ItemStore::open(&dir).unwrap();
     let cfg = ResponderConfig::new("N1", 1, false);
@@ -468,10 +494,10 @@ async fn respond_v02(input: &[u8], outbound: &[&[u8]]) -> Responded {
     )
     .await;
     assert_eq!(rep.version, Some((0, 2)), "session must run at 0.2");
-    Responded {
+    Responded2 {
         end: rep.end,
         out: frames(&out).await,
-        store,
+        outbound_custody: rep.outbound_custody,
         dir,
     }
 }
@@ -527,7 +553,7 @@ async fn test_v02_progress_index_outside_offer_error_4() {
         ]),
     )
     .await;
-    caller_sent_error(&rep, &out, 4);
+    caller_sent_error(&rep, &out, 4, "PROGRESS out of range");
     // PROGRESS is never custody, and the bad record is not kept.
     assert_eq!(rep.custody, vec![None]);
     assert_eq!(rep.peer_progress, vec![None]);
@@ -547,7 +573,7 @@ async fn test_v02_progress_past_item_end_error_4() {
         ]),
     )
     .await;
-    caller_sent_error(&rep, &out, 4);
+    caller_sent_error(&rep, &out, 4, "PROGRESS out of range");
     assert_eq!(rep.custody, vec![None]);
     assert_eq!(rep.peer_progress, vec![None]);
 }
@@ -567,7 +593,7 @@ async fn test_v01_session_progress_to_caller_error_4() {
     )
     .await;
     assert_eq!(rep.version, Some((0, 1)));
-    caller_sent_error(&rep, &out, 4);
+    caller_sent_error(&rep, &out, 4, "unknown message type");
     assert_eq!(rep.custody, vec![None]);
 }
 
@@ -586,15 +612,20 @@ async fn test_v01_session_progress_to_responder_error_4() {
     ))
     .await;
     sent_error(&r, 4);
+    assert!(
+        matches!(&r.end, SessionEnd::SentError { reason, .. } if reason == "unknown message type"),
+        "{:?}",
+        r.end
+    );
     assert_eq!(r.store.have(&wire::fingerprint(&d)), 5);
 }
 
-/// Spec gap (#76): §7.2 fixes the order (the responder's OFFER(r) follows
-/// its WANT(c), before any ITEM), but §4.1 lists as ERROR 4 only types the
-/// version does not define, not a defined type out of order. Rust answers
-/// ERROR 4 before sending any ITEM.
+/// Spec gap (#76): §7.2 says the responder's OFFER(r) is always sent,
+/// right after its WANT(c), but gives no ERROR code for its absence. Here
+/// the responder omits it (CUSTODY(c) comes where OFFER(r) belongs). Rust
+/// answers ERROR 4 "expected OFFER" before sending any ITEM.
 #[tokio::test]
-async fn test_v02_responder_offer_after_end_error_4() {
+async fn test_v02_responder_omits_offer_error_4() {
     let d = [b'p'; 10];
     let (rep, out) = call_v02(
         &[&d],
@@ -602,13 +633,37 @@ async fn test_v02_responder_offer_after_end_error_4() {
             want(0, 0, 0),
             wire::encode_custody(&[(0, CustodyStatus::Stored)]),
             wire::encode_empty(wire::END),
+        ]),
+    )
+    .await;
+    caller_sent_error(&rep, &out, 4, "expected OFFER");
+    assert!(!types(&out).contains(&wire::ITEM));
+    assert_eq!(rep.custody, vec![None]);
+}
+
+/// Spec gap (#76), AC 1 "responder OFFER after END": the spec gives no rule
+/// for a frame after the responder's END. Rust stops reading after that END
+/// (it sends CUSTODY(r) and BYE), so a trailing OFFER is never read and the
+/// session completes. This pins today's behaviour; making it ERROR 4 would
+/// need a spec decision and a session.rs change.
+#[tokio::test]
+async fn test_v02_responder_offer_after_end_is_not_read() {
+    let d = [b'p'; 10];
+    let (rep, out) = call_v02(
+        &[&d],
+        &reply_v02(&[
+            want(0, 0, 0),
+            wire::encode_offer(&[]),
+            wire::encode_custody(&[(0, CustodyStatus::Stored)]),
+            wire::encode_empty(wire::END),
             wire::encode_offer(&[]),
         ]),
     )
     .await;
-    caller_sent_error(&rep, &out, 4);
-    assert!(!types(&out).contains(&wire::ITEM));
-    assert_eq!(rep.custody, vec![None]);
+    assert_eq!(rep.end, SessionEnd::Complete);
+    assert_eq!(error_code(&out), None);
+    assert_eq!(rep.custody, vec![Some(CustodyStatus::Stored)]);
+    assert_eq!(types(&out).last(), Some(&wire::BYE));
 }
 
 /// Spec gap (#76), as above: a second OFFER(r) inside the responder's
@@ -628,7 +683,7 @@ async fn test_v02_responder_second_offer_in_return_stream_error_4() {
         ]),
     )
     .await;
-    caller_sent_error(&rep, &out, 4);
+    caller_sent_error(&rep, &out, 4, "unexpected message");
     assert_eq!(rep.custody, vec![Some(CustodyStatus::Stored)]);
     assert!(!types(&out).contains(&wire::BYE));
 }
@@ -643,7 +698,7 @@ async fn test_v02_caller_want_index_outside_responder_offer_error_4() {
         &[&back],
     )
     .await;
-    sent_error(&r, 4);
+    responder_sent_error(&r, 4, "WANT index out of range");
     assert!(!types(&r.out).contains(&wire::ITEM));
 }
 
@@ -656,7 +711,7 @@ async fn test_v02_caller_want_range_past_responder_item_end_error_4() {
         &[&back],
     )
     .await;
-    sent_error(&r, 4);
+    responder_sent_error(&r, 4, "WANT range out of bounds");
     assert!(!types(&r.out).contains(&wire::ITEM));
 }
 
@@ -680,6 +735,27 @@ async fn test_v02_caller_want_empty_tail_is_accepted() {
     assert!(!types(&r.out).contains(&wire::ITEM));
 }
 
+/// Control for the responder PROGRESS cases: `have == size` is accepted,
+/// and custody comes only from the CUSTODY that follows.
+#[tokio::test]
+async fn test_v02_caller_progress_at_responder_item_end_is_accepted() {
+    let back = [b'r'; 10];
+    let r = respond_v02(
+        &call_script_v02(&[
+            want(0, 0, 0),
+            wire::encode_empty(wire::END),
+            progress(&[(0, 10)]),
+            wire::encode_custody(&[(0, CustodyStatus::Stored)]),
+            wire::encode_empty(wire::BYE),
+        ]),
+        &[&back],
+    )
+    .await;
+    assert_eq!(r.end, SessionEnd::Complete);
+    assert_eq!(error_code(&r.out), None);
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+}
+
 /// §7.1 at the responder, which receives PROGRESS(r) from the caller while
 /// it sends the return items: `have` past the item size is ERROR 4.
 #[tokio::test]
@@ -695,7 +771,9 @@ async fn test_v02_caller_progress_past_responder_item_end_error_4() {
         &[&back],
     )
     .await;
-    sent_error(&r, 4);
+    responder_sent_error(&r, 4, "PROGRESS out of range");
+    // PROGRESS is never custody, and the CUSTODY after it is not read.
+    assert_eq!(r.outbound_custody, vec![None]);
 }
 
 /// Spec gap (#76), as for the caller: PROGRESS(r) for an index outside
@@ -713,5 +791,6 @@ async fn test_v02_caller_progress_index_outside_responder_offer_error_4() {
         &[&back],
     )
     .await;
-    sent_error(&r, 4);
+    responder_sent_error(&r, 4, "PROGRESS out of range");
+    assert_eq!(r.outbound_custody, vec![None]);
 }
