@@ -23,6 +23,44 @@ impl Drop for Station {
     }
 }
 
+/// Laboratory bearer with `station_status_read` (station #116: the loopback
+/// diagnostic routes need it). Synthetic, test only.
+const STATUS_TOKEN: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+/// A valid laboratory bearer without `station_status_read`.
+const OTHER_TOKEN: &str = "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b";
+
+fn write_lab_auth(root: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::OpenOptionsExt;
+    let credential = |token: &str, name: &str, permissions: &[&str]| {
+        serde_json::json!({
+            "token": token,
+            "user_id": format!("user-{name}"),
+            "role": "operator",
+            "permissions": permissions,
+            "device_id": format!("device-{name}"),
+            "device_trusted": true,
+            "account_grants": [],
+            "expires_at_unix": 4_000_000_000i64
+        })
+    };
+    let config = serde_json::json!({
+        "laboratory_only": true,
+        "credentials": [
+            credential(STATUS_TOKEN, "status", &["station_status_read"]),
+            credential(OTHER_TOKEN, "other", &["auth_context_read"]),
+        ]
+    });
+    let path = root.join("auth.json");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    file.write_all(config.to_string().as_bytes()).unwrap();
+    path
+}
+
 fn spawn(postqueue_body: &str, extra: &[(&str, &str)]) -> Station {
     let root = std::env::temp_dir().join(format!("oceanmail-lifecycle-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
@@ -41,7 +79,7 @@ fn spawn(postqueue_body: &str, extra: &[(&str, &str)]) -> Station {
         .env("OCEANMAIL_BIND", format!("127.0.0.1:{port}"))
         .env("OCEANMAIL_STATE_DB", root.join("station.db"))
         .env("OCEANMAIL_POSTQUEUE", &postqueue)
-        .env_remove("OCEANMAIL_LAB_AUTH_FILE")
+        .env("OCEANMAIL_LAB_AUTH_FILE", write_lab_auth(&root))
         .env_remove("OCEANMAIL_RIGCTLD_ADDR")
         .env_remove("OCEANMAIL_IMAP_VERIFY_ADDR")
         .env_remove("OCEANMAIL_LAN_TLS_BIND")
@@ -55,12 +93,20 @@ fn spawn(postqueue_body: &str, extra: &[(&str, &str)]) -> Station {
     Station { child, port, root }
 }
 
+/// GET with the `station_status_read` laboratory bearer.
 fn get(port: u16, path: &str) -> Option<(u16, serde_json::Value)> {
+    get_as(port, path, Some(STATUS_TOKEN))
+}
+
+fn get_as(port: u16, path: &str, token: Option<&str>) -> Option<(u16, serde_json::Value)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let authorization = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{authorization}Connection: close\r\n\r\n"
     )
     .ok()?;
     let mut raw = String::new();
@@ -76,12 +122,90 @@ fn get(port: u16, path: &str) -> Option<(u16, serde_json::Value)> {
 fn wait_healthy(s: &Station) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if get(s.port, "/api/v1/health").map(|r| r.0) == Some(200) {
+        if get_as(s.port, "/api/v1/health", None).map(|r| r.0) == Some(200) {
             return;
         }
         sleep(Duration::from_millis(25));
     }
     panic!("Station did not start");
+}
+
+/// Station #116: every loopback diagnostic route needs a
+/// `StationStatusRead` credential. Only health is public.
+#[test]
+fn loopback_diagnostic_routes_require_station_status_read() {
+    let s = spawn("exit 0", &[]);
+    wait_healthy(&s);
+    let unknown = "7c".repeat(32);
+    for path in [
+        "/api/v1/station",
+        "/api/v1/queues/outbound",
+        "/api/v1/queues/outbound/history",
+        "/api/v1/queues/outbound/observer",
+        "/api/v1/security/storage",
+    ] {
+        let status = |token| get_as(s.port, path, token).map(|r| r.0);
+        assert_eq!(status(None), Some(401), "{path} without a credential");
+        assert_eq!(status(Some(&unknown)), Some(401), "{path} unknown token");
+        assert_eq!(
+            status(Some(OTHER_TOKEN)),
+            Some(403),
+            "{path} without station_status_read"
+        );
+        let (code, body) = get_as(s.port, path, Some(STATUS_TOKEN)).unwrap();
+        assert_eq!(code, 200, "{path} with station_status_read");
+        assert!(body.is_object(), "{path}: {body}");
+    }
+    // A refusal carries no route data.
+    let (_, refused) = get_as(s.port, "/api/v1/station", None).unwrap();
+    assert_eq!(refused, serde_json::json!({"error": "unauthorized"}));
+    // Health stays public, with or without a credential.
+    for token in [None, Some(STATUS_TOKEN), Some(unknown.as_str())] {
+        let (code, health) = get_as(s.port, "/api/v1/health", token).unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(health["status"], "ok");
+    }
+}
+
+/// Without any configured credential the routes fail closed.
+#[test]
+fn loopback_diagnostic_routes_fail_closed_without_configured_credentials() {
+    let root = std::env::temp_dir().join(format!("oceanmail-noauth-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let child = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
+        .env("OCEANMAIL_BIND", format!("127.0.0.1:{port}"))
+        .env("OCEANMAIL_STATE_DB", root.join("station.db"))
+        .env("OCEANMAIL_POSTQUEUE", "/bin/true")
+        .env_remove("OCEANMAIL_LAB_AUTH_FILE")
+        .env_remove("OCEANMAIL_RIGCTLD_ADDR")
+        .env_remove("OCEANMAIL_IMAP_VERIFY_ADDR")
+        .env_remove("OCEANMAIL_LAN_TLS_BIND")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let s = Station { child, port, root };
+    wait_healthy(&s);
+    for path in [
+        "/api/v1/station",
+        "/api/v1/queues/outbound",
+        "/api/v1/queues/outbound/history",
+        "/api/v1/queues/outbound/observer",
+        "/api/v1/security/storage",
+    ] {
+        for token in [None, Some(STATUS_TOKEN)] {
+            assert_eq!(
+                get_as(s.port, path, token).map(|r| r.0),
+                Some(401),
+                "{path}"
+            );
+        }
+    }
 }
 
 #[test]

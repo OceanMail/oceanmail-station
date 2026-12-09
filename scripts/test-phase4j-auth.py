@@ -32,6 +32,7 @@ class AuthAcceptance(unittest.TestCase):
                 "captain",
                 "no_permission",
                 "expired",
+                "status",
             ]
         }
         self.config = {"laboratory_only": True, "credentials": []}
@@ -56,9 +57,10 @@ class AuthAcceptance(unittest.TestCase):
                     "token": token,
                     "user_id": "user-" + name,
                     "role": role,
-                    "permissions": []
-                    if name == "no_permission"
-                    else ["auth_context_read"],
+                    "permissions": {
+                        "no_permission": [],
+                        "status": ["station_status_read"],
+                    }.get(name, ["auth_context_read"]),
                     "device_id": "device-" + name,
                     "device_trusted": name != "alice",
                     "account_grants": grants,
@@ -232,10 +234,10 @@ class AuthAcceptance(unittest.TestCase):
         )
 
     def test_no_production_capability_is_promoted(self):
-        station = self.request("/api/v1/station")[1]
+        station = self.request("/api/v1/station", "status")[1]
         self.assertFalse(station["capabilities"]["api_authentication"])
         self.assertFalse(station["capabilities"]["lan_exposure"])
-        security = self.request("/api/v1/security/storage")[1]
+        security = self.request("/api/v1/security/storage", "status")[1]
         for field in (
             "production_storage_ready",
             "application_storage_encryption",
@@ -243,7 +245,30 @@ class AuthAcceptance(unittest.TestCase):
             "host_volume_encryption_verified",
         ):
             self.assertFalse(security[field])
-        self.assertEqual(self.request("/api/v1/queues/outbound/history")[0], 200)
+        self.assertEqual(
+            self.request("/api/v1/queues/outbound/history", "status")[0], 200
+        )
+
+    def test_loopback_diagnostics_require_station_status_read(self):
+        # Station #116: only health is public on loopback.
+        for path in (
+            "/api/v1/station",
+            "/api/v1/queues/outbound",
+            "/api/v1/queues/outbound/history",
+            "/api/v1/queues/outbound/observer",
+            "/api/v1/security/storage",
+        ):
+            with self.subTest(path=path):
+                status, body, headers = self.request(path)
+                self.assertEqual((status, body), (401, {"error": "unauthorized"}))
+                self.assertEqual(headers.get("www-authenticate"), "Bearer")
+                self.assertEqual(self.request(path, "expired")[0], 401)
+                self.assertEqual(self.request(path, "admin")[0], 403)
+                self.assertEqual(self.request(path, "captain")[0], 403)
+                status, _, headers = self.request(path, "status")
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get("cache-control"), "no-store")
+        self.assertEqual(self.request("/api/v1/health")[0], 200)
 
     def test_auth_configuration_does_not_enable_lan_binding(self):
         self.stop()

@@ -48,11 +48,15 @@
 //! oceanmail-ocp station --spool SPOOL --mycall NAME --tnc-port P
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
 //!                       [--connect-attempts 3] [--sendmail /usr/sbin/sendmail]
+//!                       [--max-item-bytes N]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
 //!     queued items go out, the peer's offered items are pulled into
 //!     SPOOL/in, and each new item is handed to Postfix with sendmail.
+//!     With --max-item-bytes N, an inbound item larger than N bytes is
+//!     refused (CUSTODY 2) and never stored, whether a peer sends it on
+//!     its call or offers it back on ours. Unset or 0: no limit.
 //! ```
 //!
 //! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
@@ -154,6 +158,10 @@ impl Args {
     }
     fn get(&self, k: &str) -> Option<&str> {
         self.0.get(k).map(String::as_str)
+    }
+    /// `--max-item-bytes N`: store size limit; unset or 0 means no limit.
+    fn max_item_bytes(&self) -> Result<Option<u64>, String> {
+        Ok(Some(self.num("max-item-bytes", 0u64)?).filter(|n| *n > 0))
     }
     fn req(&self, k: &str) -> Result<&str, String> {
         self.get(k).ok_or_else(|| format!("--{k} is required"))
@@ -525,9 +533,7 @@ fn responder_config(a: &Args) -> Result<ResponderConfig, String> {
         cfg.accepted_bands = acc;
     }
     cfg.idle_guard = Duration::from_secs(a.num("guard-s", 900u64)?);
-    if a.get("max-item-bytes").is_some() {
-        cfg.max_item_bytes = Some(a.num("max-item-bytes", 0u64)?).filter(|n| *n > 0);
-    }
+    cfg.max_item_bytes = a.max_item_bytes()?;
     cfg.versions = a.versions()?;
     cfg.progress_every = a.progress()?;
     Ok(cfg)
@@ -1062,6 +1068,24 @@ impl Spool {
     }
 }
 
+/// Station mode: the responder and caller configuration from the command
+/// line. `--max-item-bytes` bounds inbound items in both directions.
+fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerConfig), String> {
+    let band = a.band()?;
+    let sealing = a.sealing()?;
+    let mut rcfg = ResponderConfig::new(mycall, band, sealing);
+    rcfg.versions = a.versions()?;
+    rcfg.progress_every = a.progress()?;
+    rcfg.idle_guard = Duration::from_secs(a.num("guard-s", 900u64)?);
+    rcfg.max_item_bytes = a.max_item_bytes()?;
+    let mut ccfg = CallerConfig::new(mycall, band, sealing);
+    ccfg.versions = rcfg.versions.clone();
+    ccfg.progress_every = rcfg.progress_every;
+    ccfg.guard = rcfg.idle_guard;
+    ccfg.max_item_bytes = rcfg.max_item_bytes;
+    Ok((rcfg, ccfg))
+}
+
 async fn do_station(a: &Args) -> Result<u8, String> {
     let spool = Spool {
         root: PathBuf::from(a.req("spool")?),
@@ -1078,16 +1102,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let poll = Duration::from_secs(a.num("poll-s", 30u64)?.max(1));
     let pull_s: u64 = a.num("pull-s", 3600u64)?;
     let attempts: u32 = a.num("connect-attempts", 3u32)?;
-    let band = a.band()?;
-    let sealing = a.sealing()?;
-    let mut rcfg = ResponderConfig::new(mycall.clone(), band, sealing);
-    rcfg.versions = a.versions()?;
-    rcfg.progress_every = a.progress()?;
-    rcfg.idle_guard = Duration::from_secs(a.num("guard-s", 900u64)?);
-    let mut ccfg = CallerConfig::new(mycall.clone(), band, sealing);
-    ccfg.versions = rcfg.versions.clone();
-    ccfg.progress_every = rcfg.progress_every;
-    ccfg.guard = rcfg.idle_guard;
+    let (rcfg, ccfg) = station_configs(a, &mycall)?;
     for d in [
         spool.root.join("out"),
         spool.inbox(),
@@ -1542,6 +1557,103 @@ mod station_custody_given_tests {
                 !spool.root.join("custody-given.jsonl").exists(),
                 "no custody-given log at the spool root"
             );
+            let _ = fs::remove_dir_all(&spool.root);
+        }
+    }
+
+    fn queue_mail(dir: &Path, name: &str, body_len: usize) -> Vec<u8> {
+        let mut msg = b"Subject: size test\n\n".to_vec();
+        msg.resize(msg.len() + body_len, b'x');
+        let item = mail_item("a@a.test", &["b@b.test".into()], &msg);
+        fs::write(dir.join(name), &item).unwrap();
+        item
+    }
+
+    /// Station #110: `station --max-item-bytes` bounds inbound items in both
+    /// directions. Each side queues one small and one oversize item. The
+    /// responder refuses the oversize item the caller sends, and the caller
+    /// refuses the oversize item it is offered back. Neither is stored, and
+    /// both stay queued at their sender.
+    #[tokio::test]
+    async fn station_max_item_bytes_refuses_oversize_in_both_directions() {
+        let argv: Vec<String> = ["--max-item-bytes", "400"].map(String::from).to_vec();
+        let args = Args::parse(&argv).unwrap();
+        let (rcfg, _) = station_configs(&args, "B").unwrap();
+        let (_, ccfg) = station_configs(&args, "A").unwrap();
+        assert_eq!(rcfg.max_item_bytes, Some(400));
+        assert_eq!(ccfg.max_item_bytes, Some(400));
+
+        let a = test_spool("size-a", "B");
+        let b = test_spool("size-b", "A");
+        let up_small = queue_mail(&a.out("B"), "1-small", 50);
+        let up_big = queue_mail(&a.out("B"), "2-big", 1000);
+        let down_small = queue_mail(&b.out("A"), "1-small", 60);
+        let down_big = queue_mail(&b.out("A"), "2-big", 1100);
+        assert!(up_small.len() <= 400 && up_big.len() > 400);
+        assert!(down_small.len() <= 400 && down_big.len() > 400);
+        let store_a = ItemStore::open(a.inbox()).unwrap();
+        let store_b = ItemStore::open(b.inbox()).unwrap();
+        let (names, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        let outbox = Outbox {
+            dir: b.out("A"),
+            sent: b.sent("A"),
+        };
+
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (xr, xw) = tokio::io::split(x);
+        let (yr, yw) = tokio::io::split(y);
+        let (crep, rrep) = tokio::join!(
+            session::call_exchange(
+                &ccfg,
+                &items,
+                Some(Inbox::all(&store_a)),
+                LinkSignals::default(),
+                xr,
+                xw
+            ),
+            Outbox::respond(
+                Some(&outbox),
+                &rcfg,
+                &store_b,
+                LinkSignals::default(),
+                yr,
+                yw
+            )
+        );
+        let crep = crep.expect("items accepted");
+        record_call(&a, "B", &names, &items, &crep);
+        record_answer(&b, &rrep);
+
+        let refused = oceanmail_station::ocp::wire::CustodyStatus::Refused;
+        // Caller to responder: B refused the oversize item A sent.
+        assert_eq!(crep.custody, vec![Some(session_stored()), Some(refused)]);
+        let fp = oceanmail_station::ocp::wire::fingerprint;
+        assert_eq!(store_b.read_complete(&fp(&up_small)).unwrap(), up_small);
+        assert_eq!(store_b.have(&fp(&up_big)), 0);
+        assert!(a.sent("B").join("1-small").is_file());
+        assert!(
+            a.out("B").join("2-big").is_file(),
+            "refused item stays queued"
+        );
+        // Responder to caller: A refused the oversize item B offered back.
+        assert_eq!(
+            rrep.outbound_custody,
+            vec![Some(session_stored()), Some(refused)]
+        );
+        assert_eq!(store_a.read_complete(&fp(&down_small)).unwrap(), down_small);
+        assert_eq!(store_a.have(&fp(&down_big)), 0);
+        assert!(b.sent("A").join("1-small").is_file());
+        assert!(
+            b.out("A").join("2-big").is_file(),
+            "refused item stays queued"
+        );
+
+        // Without the flag there is no limit in either direction.
+        let none = Args::parse(&[]).unwrap();
+        let (rcfg, ccfg) = station_configs(&none, "A").unwrap();
+        assert_eq!(rcfg.max_item_bytes, None);
+        assert_eq!(ccfg.max_item_bytes, None);
+        for spool in [&a, &b] {
             let _ = fs::remove_dir_all(&spool.root);
         }
     }
