@@ -13,15 +13,16 @@ use std::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_oceanmail-ocp");
 
-/// Fake TNC: answers `DISCONNECT` with `DISCONNECTED` and passes every
-/// control line it receives to the test.
+/// Fake TNC: answers `DISCONNECT` with `DISCONNECTED` (unless told to
+/// hold it, as Mercury can for minutes) and passes every control line it
+/// receives to the test.
 struct FakeTnc {
     port: u16,
     control: mpsc::Receiver<TcpStream>,
     lines: mpsc::Receiver<String>,
 }
 
-fn fake_tnc() -> FakeTnc {
+fn fake_tnc(answer_disconnect: bool) -> FakeTnc {
     let (ctl, data) = loop {
         let ctl = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = ctl.local_addr().unwrap().port();
@@ -56,7 +57,7 @@ fn fake_tnc() -> FakeTnc {
                 {
                     let line = String::from_utf8_lossy(&buf).trim().to_string();
                     buf.clear();
-                    if line == "DISCONNECT" {
+                    if answer_disconnect && line == "DISCONNECT" {
                         let _ = w.write_all(b"DISCONNECTED\r");
                     }
                     let _ = line_tx.send(line);
@@ -194,7 +195,7 @@ fn spool_is_whole(root: &Path) {
 
 #[test]
 fn sigterm_while_idle_exits_zero_at_once() {
-    let tnc = fake_tnc();
+    let tnc = fake_tnc(true);
     let mut s = spawn("idle", tnc.port);
     assert!(
         tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
@@ -214,7 +215,7 @@ fn sigterm_while_idle_exits_zero_at_once() {
 
 #[test]
 fn sigterm_during_a_session_ends_it_within_the_grace_and_disconnects() {
-    let tnc = fake_tnc();
+    let tnc = fake_tnc(true);
     let mut s = spawn("session", tnc.port);
     assert!(
         tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
@@ -242,4 +243,63 @@ fn sigterm_during_a_session_ends_it_within_the_grace_and_disconnects() {
         "stop reason logged:\n{err}"
     );
     spool_is_whole(&s.root);
+}
+
+/// Review of #241: a stop that lands while a session is being torn down
+/// (`end_session`) must not wait for Mercury's `DISCONNECTED`, which it may
+/// hold for minutes. An unknown peer calls and is refused; the fake TNC
+/// never confirms the disconnect; SIGTERM arrives during that teardown.
+#[test]
+fn sigterm_during_teardown_does_not_wait_for_a_held_disconnect() {
+    let tnc = fake_tnc(false);
+    let mut s = spawn("teardown", tnc.port);
+    assert!(
+        tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
+        "station listening"
+    );
+    let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
+    ctl.write_all(b"CONNECTED stranger testa 2300\r").unwrap();
+    assert!(
+        tnc.wait_line("DISCONNECT", Duration::from_secs(10)),
+        "unknown peer refused with DISCONNECT"
+    );
+    thread::sleep(Duration::from_millis(300));
+    sigterm(&s);
+    let (status, took, err) = wait_exit(&mut s, Duration::from_secs(20));
+    assert!(status.success(), "exit after SIGTERM: {status}\n{err}");
+    // No session data: drain 0, then at most 5 s waiting for DISCONNECTED.
+    assert!(
+        took < Duration::from_secs(8),
+        "teardown stop took {took:?}\n{err}"
+    );
+    assert!(
+        err.contains("stopping on SIGTERM"),
+        "stop reason logged:\n{err}"
+    );
+    spool_is_whole(&s.root);
+}
+
+/// A second signal skips the grace and exits non-zero at once.
+#[test]
+fn second_signal_exits_at_once() {
+    let tnc = fake_tnc(false);
+    let mut s = spawn("twice", tnc.port);
+    assert!(
+        tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
+        "station listening"
+    );
+    let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
+    // A known peer's session that would otherwise use the whole grace.
+    ctl.write_all(b"CONNECTED peerb testa 2300\r").unwrap();
+    thread::sleep(Duration::from_millis(500));
+    sigterm(&s);
+    thread::sleep(Duration::from_millis(300));
+    sigterm(&s);
+    let (status, took, err) = wait_exit(&mut s, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(1), "second signal exit code\n{err}");
+    assert!(
+        took < Duration::from_secs(1),
+        "second signal took {took:?}\n{err}"
+    );
+    assert!(err.contains("second signal (SIGTERM)"), "logged:\n{err}");
 }

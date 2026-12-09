@@ -1919,7 +1919,13 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         'session: loop {
             let event = tokio::select! {
                 ev = t.next_event(poll) => ev,
-                _ = stop.requested() => break 'tnc,
+                _ = stop.requested() => {
+                    // A call that arrived just now is taken down, not left open.
+                    if t.pending_inbound().is_some() {
+                        stop.disconnect(&mut t, Duration::ZERO).await;
+                    }
+                    break 'tnc;
+                }
             };
             match event {
                 tnc::TncEvent::Closed => break 'session,
@@ -1933,8 +1939,11 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                 }
                 tnc::TncEvent::Idle => {
                     // Retry local hand-offs that failed (Postfix down) without
-                    // waiting for another radio session.
-                    spool.deliver_pending(&store).await;
+                    // waiting for another radio session. Not while stopping:
+                    // the next start does it.
+                    if stop.reason().is_none() {
+                        spool.deliver_pending(&store).await;
+                    }
                     for peer in spool.peers() {
                         if stop.reason().is_some() {
                             break 'tnc;
@@ -1951,7 +1960,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             d = t.dial(&peer, attempts, Duration::from_secs(120)) => d,
                             _ = stop.requested() => {
                                 // A CONNECT may be in flight: take it down.
-                                stop.disconnect(&mut t).await;
+                                stop.disconnect(&mut t, Duration::ZERO).await;
                                 break 'tnc;
                             }
                         };
@@ -1983,15 +1992,20 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 break 'session;
                             }
                         }
-                        let code = call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
-                        log("station", &format!("call {peer}: rc={code}"));
                         if stop.reason().is_some() {
-                            stop.disconnect(&mut t).await;
+                            // Connected just as the stop came: start nothing.
+                            stop.disconnect(&mut t, Duration::ZERO).await;
                             break 'tnc;
                         }
-                        if let Err(e) = t.end_session(Duration::from_secs(7200)).await {
-                            log("station", &format!("{e}"));
-                            break 'session;
+                        let code = call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
+                        log("station", &format!("call {peer}: rc={code}"));
+                        match stop.end_session(&mut t, Duration::from_secs(7200)).await {
+                            Ended::Ok => {}
+                            Ended::Stopping => break 'tnc,
+                            Ended::TncLost(e) => {
+                                log("station", &format!("{e}"));
+                                break 'session;
+                            }
                         }
                         spool.deliver_pending(&store).await;
                     }
@@ -2037,6 +2051,13 @@ impl Stop {
                 _ = int.recv() => "SIGINT",
             };
             let _ = tx.send(Some((why, Instant::now())));
+            // A second signal means "now": skip the grace, exit non-zero.
+            let again = tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            };
+            log("station", &format!("second signal ({again}): exiting now"));
+            std::process::exit(1);
         });
         Ok(Self { rx, grace })
     }
@@ -2095,11 +2116,12 @@ impl Stop {
         link
     }
 
-    /// Take the current session down while stopping: drain what is left of
-    /// the grace, DISCONNECT, and wait at most a few more seconds for
-    /// Mercury to confirm (it may hold `DISCONNECTED` for minutes).
-    async fn disconnect(&self, t: &mut tnc::StationTnc) {
-        let drain = self.remaining();
+    /// Take the current session down while stopping: drain for at most
+    /// `drain` (capped at what is left of the grace), DISCONNECT, and wait
+    /// at most a few more seconds for Mercury to confirm (it may hold
+    /// `DISCONNECTED` for minutes).
+    async fn disconnect(&self, t: &mut tnc::StationTnc, drain: Duration) {
+        let drain = drain.min(self.remaining());
         let bound = drain + Duration::from_secs(5);
         if tokio::time::timeout(bound, t.ctl.drain_and_disconnect(drain))
             .await
@@ -2108,6 +2130,35 @@ impl Stop {
             log("station", "stopping: no DISCONNECTED confirmation in time");
         }
     }
+
+    /// `StationTnc::end_session`, unless a stop is or becomes requested:
+    /// then the teardown is cut to [`Stop::disconnect`], so a Mercury that
+    /// holds `DISCONNECTED` (or a long drain) cannot outlast the bound.
+    async fn end_session(&mut self, t: &mut tnc::StationTnc, drain: Duration) -> Ended {
+        if self.reason().is_none() {
+            let res = tokio::select! {
+                r = t.end_session(drain) => Some(r),
+                _ = self.requested() => None,
+            };
+            match res {
+                Some(Ok(())) => return Ended::Ok,
+                Some(Err(e)) => return Ended::TncLost(e),
+                None => {}
+            }
+        }
+        self.disconnect(t, drain).await;
+        Ended::Stopping
+    }
+}
+
+/// How [`Stop::end_session`] left the TNC.
+enum Ended {
+    /// Session ended; listening again.
+    Ok,
+    /// Stopping: the session was taken down; leave the loop.
+    Stopping,
+    /// The data port could not be reopened.
+    TncLost(std::io::Error),
 }
 
 /// Record what one answered (responder) session settled in Station mode.
@@ -2126,6 +2177,7 @@ async fn answer(
     last_call: &mut HashMap<String, std::time::Instant>,
     stop: &Stop,
 ) -> Result<(), ()> {
+    let mut stop = stop.clone();
     let known = valid_peer(peer) && spool.out(peer).is_dir();
     let drain = if !known {
         log(
@@ -2148,15 +2200,16 @@ async fn answer(
         last_call.insert(peer.to_string(), std::time::Instant::now());
         Duration::from_secs(600)
     };
-    if stop.reason().is_some() {
-        // Stopping: no reconnect and no hand-off now; the next start
-        // hands off what this session stored.
-        stop.disconnect(t).await;
-        return Err(());
+    // Stopping: no reconnect and no hand-off now; the next start hands off
+    // what this session stored.
+    match stop.end_session(t, drain).await {
+        Ended::Ok => {}
+        Ended::Stopping => return Err(()),
+        Ended::TncLost(e) => {
+            log("station", &e.to_string());
+            return Err(());
+        }
     }
-    t.end_session(drain)
-        .await
-        .map_err(|e| log("station", &e.to_string()))?;
     spool.deliver_pending(store).await;
     Ok(())
 }
