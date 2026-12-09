@@ -7,6 +7,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Loopback diagnostic routes need a station_status_read credential (#116).
+# shellcheck source=scripts/lab-auth.sh
+. "$REPO_ROOT/scripts/lab-auth.sh"
+lab_auth_setup
 LOG_BASE="${LOG_BASE:-$HOME/oceanmail-logs}"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_DIR="$LOG_BASE/phase4a-station-service-$RUN_ID"
@@ -131,9 +135,9 @@ printf 'PASS: Station service listening on %s\n' "$BIND"
 
 section "Verify versioned Station API"
 curl -fsS "http://$BIND/api/v1/health" | tee "$RUN_DIR/health.json"
-curl -fsS "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-first.json"
-curl -fsS "http://$BIND/api/v1/security/storage" | tee "$RUN_DIR/storage-security.json"
-curl -fsS "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/outbound-queue.json"
+lab_curl "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-first.json"
+lab_curl "http://$BIND/api/v1/security/storage" | tee "$RUN_DIR/storage-security.json"
+lab_curl "http://$BIND/api/v1/queues/outbound" | tee "$RUN_DIR/outbound-queue.json"
 
 python3 - "$RUN_DIR/health.json" "$RUN_DIR/station-first.json" "$RUN_DIR/storage-security.json" "$RUN_DIR/outbound-queue.json" <<'PY'
 import json, pathlib, sys
@@ -183,7 +187,7 @@ FIRST_CREATED="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))
 section "Restart service and verify durable Station identity"
 stop_service
 start_service "name-must-not-replace-persisted-value" "$RUN_DIR/service-restart.log"
-curl -fsS "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-second.json"
+lab_curl "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-second.json"
 
 python3 - "$RUN_DIR/station-first.json" "$RUN_DIR/station-second.json" <<'PY'
 import json, pathlib, sys

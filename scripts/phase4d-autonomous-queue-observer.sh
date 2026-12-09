@@ -7,6 +7,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Loopback diagnostic routes need a station_status_read credential (#116).
+# shellcheck source=scripts/lab-auth.sh
+. "$REPO_ROOT/scripts/lab-auth.sh"
+lab_auth_setup
 LOG_BASE="${LOG_BASE:-$HOME/oceanmail-logs}"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_DIR="$LOG_BASE/phase4d-autonomous-queue-observer-$RUN_ID"
@@ -144,11 +148,11 @@ start_service() {
 
 section "Start Station and wait for autonomous empty-queue observation"
 start_service "$SERVICE_LOG"
-curl -fsS "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-first.json"
+lab_curl "http://$BIND/api/v1/station" | tee "$RUN_DIR/station-first.json"
 
 READY=0
 for _ in $(seq 1 30); do
-    curl -fsS "http://$BIND/api/v1/queues/outbound/observer" >"$RUN_DIR/observer-initial.json"
+    lab_curl "http://$BIND/api/v1/queues/outbound/observer" >"$RUN_DIR/observer-initial.json"
     if python3 - "$RUN_DIR/observer-initial.json" <<'PY'; then
 import json, pathlib, sys
 s = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -164,7 +168,7 @@ done
     exit 1
 }
 
-curl -fsS "http://$BIND/api/v1/queues/outbound/history" | tee "$RUN_DIR/history-empty.json"
+lab_curl "http://$BIND/api/v1/queues/outbound/history" | tee "$RUN_DIR/history-empty.json"
 python3 - "$RUN_DIR/observer-initial.json" "$RUN_DIR/history-empty.json" <<'PY'
 import json, pathlib, sys
 status = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -212,7 +216,7 @@ done
 
 SEEN=0
 for _ in $(seq 1 30); do
-    curl -fsS "http://$BIND/api/v1/queues/outbound/history" >"$RUN_DIR/history-present.json"
+    lab_curl "http://$BIND/api/v1/queues/outbound/history" >"$RUN_DIR/history-present.json"
     if python3 - "$RUN_DIR/history-present.json" <<'PY'; then
 import json, pathlib, sys
 h=json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -239,7 +243,7 @@ section "Break observer adapter and prove failure is not interpreted as empty qu
 chmod 000 "$POSTQUEUE_ADAPTER"
 FAILED=0
 for _ in $(seq 1 30); do
-    curl -fsS "http://$BIND/api/v1/queues/outbound/observer" >"$RUN_DIR/observer-failed.json"
+    lab_curl "http://$BIND/api/v1/queues/outbound/observer" >"$RUN_DIR/observer-failed.json"
     if python3 - "$RUN_DIR/observer-failed.json" <<'PY'; then
 import json, pathlib, sys
 s=json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -256,7 +260,7 @@ done
 }
 
 curl -fsS "http://$BIND/api/v1/health" >"$RUN_DIR/health-during-failure.json"
-curl -fsS "http://$BIND/api/v1/queues/outbound/history" >"$RUN_DIR/history-during-failure.json"
+lab_curl "http://$BIND/api/v1/queues/outbound/history" >"$RUN_DIR/history-during-failure.json"
 python3 - "$RUN_DIR/health-during-failure.json" "$RUN_DIR/history-during-failure.json" <<'PY'
 import json, pathlib, sys
 health=json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -271,7 +275,7 @@ section "Restore observer adapter and prove autonomous recovery"
 chmod 0755 "$POSTQUEUE_ADAPTER"
 RECOVERED=0
 for _ in $(seq 1 30); do
-    curl -fsS "http://$BIND/api/v1/queues/outbound/observer" >"$RUN_DIR/observer-recovered.json"
+    lab_curl "http://$BIND/api/v1/queues/outbound/observer" >"$RUN_DIR/observer-recovered.json"
     if python3 - "$RUN_DIR/observer-recovered.json" <<'PY'; then
 import json, pathlib, sys
 s=json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -292,7 +296,7 @@ section "Delete Postfix job and prove background observer records only left_post
 docker exec "$POSTFIX_NAME" /usr/sbin/postsuper -d ALL | tee "$RUN_DIR/postsuper-delete.txt"
 LEFT=0
 for _ in $(seq 1 30); do
-    curl -fsS "http://$BIND/api/v1/queues/outbound/history" >"$RUN_DIR/history-left.json"
+    lab_curl "http://$BIND/api/v1/queues/outbound/history" >"$RUN_DIR/history-left.json"
     if python3 - "$RUN_DIR/history-left.json" <<'PY'; then
 import json, pathlib, sys
 h=json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -326,7 +330,7 @@ start_service "$RUN_DIR/station-service-restart.log"
 
 RESTART_READY=0
 for _ in $(seq 1 30); do
-    curl -fsS "http://$BIND/api/v1/queues/outbound/observer" >"$RUN_DIR/observer-after-restart.json"
+    lab_curl "http://$BIND/api/v1/queues/outbound/observer" >"$RUN_DIR/observer-after-restart.json"
     if python3 - "$RUN_DIR/observer-after-restart.json" <<'PY'; then
 import json, pathlib, sys
 s=json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -342,9 +346,9 @@ done
     exit 1
 }
 
-curl -fsS "http://$BIND/api/v1/station" >"$RUN_DIR/station-second.json"
-curl -fsS "http://$BIND/api/v1/queues/outbound/history" >"$RUN_DIR/history-after-restart.json"
-curl -fsS "http://$BIND/api/v1/security/storage" >"$RUN_DIR/storage-security.json"
+lab_curl "http://$BIND/api/v1/station" >"$RUN_DIR/station-second.json"
+lab_curl "http://$BIND/api/v1/queues/outbound/history" >"$RUN_DIR/history-after-restart.json"
+lab_curl "http://$BIND/api/v1/security/storage" >"$RUN_DIR/storage-security.json"
 python3 - "$RUN_DIR/station-second.json" "$RUN_DIR/history-after-restart.json" "$RUN_DIR/storage-security.json" "$FIRST_ID" <<'PY'
 import json, pathlib, sys
 station=json.loads(pathlib.Path(sys.argv[1]).read_text())

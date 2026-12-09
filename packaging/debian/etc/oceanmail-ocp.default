@@ -6,5 +6,7 @@
 # Extra options: --poll-s (check the outbound queue, default 30),
 # --pull-s (call each peer at least this often to pull its mail even with
 # nothing to send, default 3600, 0 = only when there is mail to send),
-# --connect-attempts, --progress-s, --band.
+# --connect-attempts, --progress-s, --band,
+# --max-item-bytes N (refuse inbound OCP items larger than N bytes, in both
+# directions; unset or 0 = no limit, which is the default).
 #OCP_OPTS="--poll-s 30 --pull-s 3600"

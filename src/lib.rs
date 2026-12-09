@@ -355,15 +355,48 @@ pub async fn loopback_guard(req: axum::extract::Request, next: axum::middleware:
     next.run(req).await
 }
 
-pub fn build_router(state: AppState) -> Router {
-    Router::new()
-        .route("/api/v1/health", get(health))
+/// Loopback credential gate (station #116). Authenticates the request and
+/// requires `StationStatusRead` before the handler runs. A missing, unknown
+/// or expired credential is 401; a credential without the permission is 403.
+/// Answers that pass are marked private and uncached. This is in addition
+/// to [`loopback_guard`], which is not authentication.
+pub async fn require_station_status_read(
+    State(auth): State<auth::LabAuth>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::http::{header, HeaderValue};
+    let allowed = auth
+        .authenticate(req.headers(), now_unix())
+        .and_then(|context| context.require_station(auth::StationPermission::StationStatusRead));
+    if let Err(err) = allowed {
+        return err.into_response();
+    }
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::VARY, HeaderValue::from_static("Authorization"));
+    response
+}
+
+/// Loopback Station routes. `/api/v1/health` is public; the Station record
+/// and the outbound queue routes need a `StationStatusRead` credential
+/// (station #116).
+pub fn build_router(state: AppState, auth: auth::LabAuth) -> Router {
+    let gated = Router::new()
         .route("/api/v1/station", get(station))
         .route("/api/v1/queues/outbound", get(outbound_queue))
         .route(
             "/api/v1/queues/outbound/history",
             get(outbound_queue_history),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth,
+            require_station_status_read,
+        ));
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .merge(gated)
         .with_state(state)
 }
 

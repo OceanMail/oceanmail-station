@@ -59,6 +59,7 @@
 //! it across a process restart a caller stores [`FairnessLedger::snapshot`]
 //! (`scheduler_store`) and rebuilds with [`FairnessLedger::restore`], which
 //! does not decay usage for time spent stopped.
+//! `scheduler_store::DurableScheduler` saves it after every selection.
 //!
 //! Within one scope, item order follows recipient-selected Available
 //! order, except that an attachment whose body has not already been

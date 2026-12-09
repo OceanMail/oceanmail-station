@@ -88,10 +88,13 @@ lifecycle. See [upstream API](https://docs.rs/subtle/2.6.1/subtle/trait.Constant
 ## Unchanged laboratory/evidence boundary
 
 `parse_loopback_bind` is unchanged and still rejects LAN/wildcard addresses even
-with credentials configured. Existing Phase 4 evidence endpoints remain separate,
-unauthenticated loopback **lab diagnostics**, not an account-private product API.
-Do not put real multi-user/private data in this lab or proxy these routes onto a
-LAN. Their vessel-wide observations are not authorized by this auth slice.
+with credentials configured. Existing Phase 4 evidence endpoints remain separate
+loopback **lab diagnostics**, not an account-private product API. Since station
+#116 they require a `station_status_read` credential (401 without one, 403
+without the permission); only `/api/v1/health` is public. Do not put real
+multi-user/private data in this lab or proxy these routes onto a LAN.
+`station_status_read` is a vessel-wide diagnostic grant, not account
+authorization.
 
 `capabilities.api_authentication` remains false because the existing API as a
 whole is not protected; the new context explicitly identifies its limited
