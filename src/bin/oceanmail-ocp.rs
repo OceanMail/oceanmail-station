@@ -898,6 +898,9 @@ fn do_enqueue(argv: &[String]) -> u8 {
     }
 }
 
+/// Most distinct hand-off errors recorded per item (station #123).
+const MAX_HANDOFF_ERRORS: usize = 8;
+
 struct Spool {
     root: PathBuf,
     sendmail: String,
@@ -951,6 +954,70 @@ impl Spool {
             })
     }
 
+    /// Station #123: what `deliver_pending` did with an item when it did
+    /// not (or may not) hand it to Postfix: `set_aside`, `handoff_failed`
+    /// and `handoff_in_doubt` records. Absent in older spools.
+    fn exceptions_log(&self) -> PathBuf {
+        self.state().join("handoff-exceptions.jsonl")
+    }
+
+    /// Set an item aside: it stays in the store (a re-offer is answered
+    /// "already stored") and is never handed to Postfix. The marker comes
+    /// first, so the record is written once; if the marker cannot be
+    /// written, that is logged and the next pass tries again.
+    fn set_aside(&self, fp: &str, reason: &str) {
+        log("deliver", &format!("{fp}: {reason}; set aside"));
+        let rejected = self.delivered().join(format!("{fp}.rejected"));
+        if let Err(e) = fs::write(&rejected, format!("{reason}\n")) {
+            log(
+                "deliver",
+                &format!("{fp}: cannot write set-aside marker ({e}); will retry"),
+            );
+            return;
+        }
+        jlog(
+            &self.exceptions_log(),
+            serde_json::json!({"fp": fp, "evidence": "set_aside", "reason": reason}),
+        );
+    }
+
+    /// Record a failed hand-off once per distinct error. The errors already
+    /// recorded for the item are kept in `delivered/<fp>.failed`, so a
+    /// Postfix outage or a restart does not add a record on every pass.
+    /// After `MAX_HANDOFF_ERRORS` distinct errors, further ones are logged
+    /// only.
+    fn record_handoff_failed(&self, fp: &str, error: &str) {
+        let error = error.replace(['\n', '\r'], " ");
+        let marker = self.delivered().join(format!("{fp}.failed"));
+        let seen = match fs::read_to_string(&marker) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                log(
+                    "deliver",
+                    &format!("{fp}: cannot read failure marker ({e}); not recorded"),
+                );
+                return;
+            }
+        };
+        if seen.lines().any(|l| l == error) || seen.lines().count() >= MAX_HANDOFF_ERRORS {
+            return;
+        }
+        // Marker first: if it cannot be written, nothing is recorded, so a
+        // full disk cannot turn into one record per pass.
+        if let Err(e) = fs::write(&marker, format!("{seen}{error}\n")) {
+            log(
+                "deliver",
+                &format!("{fp}: cannot write failure marker ({e}); not recorded"),
+            );
+            return;
+        }
+        jlog(
+            &self.exceptions_log(),
+            serde_json::json!({"fp": fp, "evidence": "handoff_failed", "error": error}),
+        );
+    }
+
     /// Hand every received item not yet handed over to Postfix. A marker
     /// file per fingerprint keeps the item in the store (so a re-offer is
     /// answered "already stored" instead of delivering twice).
@@ -962,7 +1029,13 @@ impl Spool {
                 return;
             }
         };
-        let _ = fs::create_dir_all(self.delivered());
+        if let Err(e) = fs::create_dir_all(self.delivered()) {
+            log(
+                "deliver",
+                &format!("cannot create {} ({e})", self.delivered().display()),
+            );
+            return;
+        }
         // Markers are checked before any payload is read, so the cost per
         // pass is one directory listing plus the pending items only.
         for fp_bytes in fps {
@@ -975,8 +1048,7 @@ impl Spool {
             let data = match store.read_complete(&fp_bytes) {
                 Ok(d) if oceanmail_station::ocp::wire::fingerprint(&d) == fp_bytes => d,
                 Ok(_) => {
-                    log("deliver", &format!("{fp}: fails verification; set aside"));
-                    let _ = fs::write(&rejected, b"fingerprint mismatch\n");
+                    self.set_aside(&fp, "fingerprint mismatch");
                     continue;
                 }
                 Err(e) => {
@@ -987,17 +1059,27 @@ impl Spool {
             let (sender, rcpts, msg) = match parse_mail_item(&data) {
                 Ok(x) => x,
                 Err(e) => {
-                    log(
-                        "deliver",
-                        &format!("{fp}: not a mail item ({e}); set aside"),
-                    );
-                    let _ = fs::write(&rejected, format!("{e}\n"));
+                    self.set_aside(&fp, &format!("not a mail item ({e})"));
                     continue;
                 }
             };
+            let pending = self.delivered().join(format!("{fp}.pending"));
+            // A pending marker without a done marker: an earlier hand-off
+            // started and its outcome was never recorded (crash or lost
+            // marker). Postfix may already hold the message. Say so, then
+            // hand it over again: at-least-once, the item is never dropped.
+            if pending.exists() {
+                jlog(
+                    &self.exceptions_log(),
+                    serde_json::json!({"fp": fp, "evidence": "handoff_in_doubt"}),
+                );
+                log(
+                    "deliver",
+                    &format!("{fp}: earlier hand-off in doubt; handing over again"),
+                );
+            }
             // Record intent first: if progress cannot be recorded, hand
             // nothing to Postfix (no repeated copies on every pass).
-            let pending = self.delivered().join(format!("{fp}.pending"));
             if let Err(e) = fs::write(&pending, b"") {
                 log(
                     "deliver",
@@ -1035,8 +1117,28 @@ impl Spool {
                             rcpts.join(",")
                         ),
                     );
+                    // The item is through; its failure history is in the log.
+                    match fs::remove_file(self.delivered().join(format!("{fp}.failed"))) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => log(
+                            "deliver",
+                            &format!("{fp}: cannot remove failure marker ({e})"),
+                        ),
+                        _ => {}
+                    }
                 }
-                Err(e) => log("deliver", &format!("{fp}: sendmail: {e}; will retry")),
+                Err(e) => {
+                    log("deliver", &format!("{fp}: sendmail: {e}; will retry"));
+                    self.record_handoff_failed(&fp, &e);
+                    // This attempt's outcome is known and recorded, so it is
+                    // not in doubt. If the marker cannot be removed, the next
+                    // pass reports the item as in doubt, which claims less.
+                    if let Err(e) = fs::remove_file(&pending) {
+                        log(
+                            "deliver",
+                            &format!("{fp}: cannot remove progress marker ({e})"),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1656,5 +1758,271 @@ mod station_custody_given_tests {
         for spool in [&a, &b] {
             let _ = fs::remove_dir_all(&spool.root);
         }
+    }
+}
+
+/// Station #123: what `deliver_pending` records when it does not hand an
+/// item to Postfix. `sendmail` is a small shell script.
+#[cfg(test)]
+mod handoff_evidence_tests {
+    use super::*;
+    use oceanmail_station::ocp::wire::fingerprint;
+
+    /// One test at a time: each writes a script and then runs it, and a
+    /// process forked by another test in between would hold the script open
+    /// for writing ("text file busy").
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct Fixture {
+        spool: Spool,
+        store: ItemStore,
+    }
+
+    impl Fixture {
+        /// The fake sendmail reads the message, appends its arguments to
+        /// `calls`, and exits with the number in `exit` (0 when absent).
+        fn new(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "oceanmail-ocp-handoff-{}-{nanos}-{tag}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            let script = root.join("sendmail");
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ncat >/dev/null\necho \"$@\" >>{0}/calls\n\
+                     [ -f {0}/exit ] && exit \"$(cat {0}/exit)\"\nexit 0\n",
+                    root.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let spool = Spool {
+                root,
+                sendmail: script.to_string_lossy().into_owned(),
+            };
+            for d in [spool.inbox(), spool.state(), spool.delivered()] {
+                fs::create_dir_all(d).unwrap();
+            }
+            let store = ItemStore::open(spool.inbox()).unwrap();
+            Fixture { spool, store }
+        }
+
+        /// Put `data` in the inbound store as a complete item.
+        fn hold(&self, data: &[u8]) -> String {
+            let fp = fingerprint(data);
+            self.store.write(&fp, 0, data).unwrap();
+            self.store.finish(&fp, data.len() as u64).unwrap();
+            hex(&fp)
+        }
+
+        fn mail(&self) -> String {
+            self.hold(&mail_item(
+                "a@a.test",
+                &["b@b.test".into()],
+                b"Message-ID: <m1@a.test>\n\nhello\n",
+            ))
+        }
+
+        fn sendmail_exits(&self, code: u8) {
+            fs::write(self.spool.root.join("exit"), code.to_string()).unwrap();
+        }
+
+        async fn pass(&self) {
+            self.spool.deliver_pending(&self.store).await;
+        }
+
+        fn jsonl(&self, name: &str) -> Vec<serde_json::Value> {
+            fs::read_to_string(self.spool.state().join(name))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+
+        fn exceptions(&self) -> Vec<serde_json::Value> {
+            self.jsonl("handoff-exceptions.jsonl")
+        }
+
+        fn calls(&self) -> usize {
+            fs::read_to_string(self.spool.root.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+
+        fn marker(&self, name: &str) -> PathBuf {
+            self.spool.delivered().join(name)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.spool.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn not_a_mail_item_is_set_aside_with_one_record() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("notmail");
+        let fp = f.hold(b"not a mail item\n\nbody");
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "one record, not one per pass");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "set_aside");
+        assert!(recs[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("not a mail item"));
+        assert!(recs[0]["ts"].is_number());
+        assert!(f.marker(&format!("{fp}.rejected")).is_file());
+        assert_eq!(f.calls(), 0, "never handed to Postfix");
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+    }
+
+    #[tokio::test]
+    async fn fingerprint_mismatch_is_set_aside_with_one_record() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("mismatch");
+        let fp = f.mail();
+        // The stored bytes no longer match the name they are held under.
+        fs::write(f.spool.inbox().join(&fp), b"changed on disk").unwrap();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "set_aside");
+        assert_eq!(recs[0]["reason"], "fingerprint mismatch");
+        assert_eq!(f.calls(), 0);
+    }
+
+    /// A set-aside marker that cannot be written: nothing is recorded (the
+    /// record would repeat on every pass) and the item is still not handed
+    /// over. Once the marker can be written, the record appears.
+    #[tokio::test]
+    async fn set_aside_marker_failure_is_not_recorded_until_it_succeeds() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("markerfail");
+        let fp = f.hold(b"garbage\n\n");
+        let marker = f.marker(&format!("{fp}.rejected"));
+        // A dangling symlink into a missing directory makes the write fail
+        // while `exists()` stays false, also when the tests run as root.
+        std::os::unix::fs::symlink(f.spool.root.join("missing/marker"), &marker).unwrap();
+        f.pass().await;
+        f.pass().await;
+        assert!(f.exceptions().is_empty());
+        assert_eq!(f.calls(), 0);
+        fs::remove_file(&marker).unwrap();
+        f.pass().await;
+        assert_eq!(f.exceptions().len(), 1);
+        assert!(marker.is_file());
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_is_recorded_once_per_distinct_error() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("failed");
+        let fp = f.mail();
+        f.sendmail_exits(75);
+        for _ in 0..3 {
+            f.pass().await;
+        }
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "one record for three failing passes");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_failed");
+        assert!(recs[0]["error"].as_str().unwrap().contains("75"));
+
+        f.sendmail_exits(70);
+        f.pass().await;
+        f.pass().await;
+        f.sendmail_exits(75);
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(
+            recs.len(),
+            2,
+            "a new error adds one record; a repeat adds none"
+        );
+        assert!(recs[1]["error"].as_str().unwrap().contains("70"));
+        assert_eq!(f.calls(), 6, "every pass retried the hand-off");
+        assert!(
+            recs.iter().all(|r| r["evidence"] == "handoff_failed"),
+            "a failed attempt with a known outcome is not in doubt"
+        );
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+
+        // Postfix is back: the item is handed over and not dropped.
+        f.sendmail_exits(0);
+        f.pass().await;
+        f.pass().await;
+        let handed = f.jsonl("handed-to-postfix.jsonl");
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0]["fp"], fp);
+        assert_eq!(f.calls(), 7);
+        assert!(f.marker(&fp).is_file());
+        assert!(!f.marker(&format!("{fp}.failed")).exists());
+        assert_eq!(f.exceptions().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn distinct_errors_recorded_per_item_are_bounded() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("bounded");
+        f.mail();
+        for code in 1..=(MAX_HANDOFF_ERRORS as u8 + 3) {
+            f.sendmail_exits(code);
+            f.pass().await;
+        }
+        assert_eq!(f.exceptions().len(), MAX_HANDOFF_ERRORS);
+    }
+
+    /// A `.pending` marker without its done marker (a crash between the
+    /// hand-off and the rename): reported before the item is handed over
+    /// again, and the item is not dropped.
+    #[tokio::test]
+    async fn pending_marker_without_done_is_reported_in_doubt_then_handed_over() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("indoubt");
+        let fp = f.mail();
+        fs::write(f.marker(&format!("{fp}.pending")), b"").unwrap();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        let handed = f.jsonl("handed-to-postfix.jsonl");
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0]["message_id"], "<m1@a.test>");
+        assert!(
+            recs[0]["ts"].as_f64().unwrap() <= handed[0]["ts"].as_f64().unwrap(),
+            "in doubt is recorded before the new hand-off"
+        );
+        assert_eq!(f.calls(), 1, "handed over once more, then done");
+        assert!(f.marker(&fp).is_file());
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+    }
+
+    /// The usual path writes none of the new records.
+    #[tokio::test]
+    async fn clean_handoff_writes_no_exception_record() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("clean");
+        f.mail();
+        f.pass().await;
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert!(!f.spool.state().join("handoff-exceptions.jsonl").exists());
     }
 }
