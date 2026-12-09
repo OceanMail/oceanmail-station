@@ -1105,10 +1105,19 @@ impl Spool {
             // marker). Postfix may already hold the message. Say so, then
             // hand it over again: at-least-once, the item is never dropped.
             if pending.exists() {
-                jlog(
+                let recorded = try_jlog(
                     &self.exceptions_log(),
                     serde_json::json!({"fp": fp, "evidence": "handoff_in_doubt"}),
                 );
+                if recorded.is_err() {
+                    // The marker is the only trace of the earlier attempt
+                    // and the retry would consume it. Wait for the log.
+                    log(
+                        "deliver",
+                        &format!("{fp}: in doubt but not recorded; hand-off waits"),
+                    );
+                    continue;
+                }
                 log(
                     "deliver",
                     &format!("{fp}: earlier hand-off in doubt; handing over again"),
@@ -2118,6 +2127,29 @@ mod handoff_evidence_tests {
             "70 recorded once it could be; 75 not repeated"
         );
         assert!(recs[1]["error"].as_str().unwrap().contains("70"));
+    }
+
+    /// An in-doubt record that cannot be written: the item waits with its
+    /// `.pending` marker instead of being handed over without the record.
+    #[tokio::test]
+    async fn in_doubt_item_waits_until_its_record_can_be_written() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("indoubt-logfail");
+        let fp = f.mail();
+        fs::write(f.marker(&format!("{fp}.pending")), b"").unwrap();
+        let log_path = f.spool.state().join("handoff-exceptions.jsonl");
+        fs::create_dir(&log_path).unwrap();
+        f.pass().await;
+        f.pass().await;
+        assert_eq!(f.calls(), 0, "not handed over while the record is missing");
+        assert!(f.marker(&format!("{fp}.pending")).is_file());
+        fs::remove_dir(&log_path).unwrap();
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert_eq!(f.calls(), 1);
+        assert!(f.marker(&fp).is_file());
     }
 
     /// The usual path writes none of the new records.
