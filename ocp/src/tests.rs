@@ -847,6 +847,61 @@ async fn responder_refuses_items_over_its_size_limit() {
     cleanup(&dir);
 }
 
+#[tokio::test]
+async fn caller_refuses_pulled_items_over_its_size_limit() {
+    let (cd, rd) = (temp_dir("maxpull-c"), temp_dir("maxpull-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let down = vec![item(100, 1, 1), item(101, 2, 1)];
+    let mut ccfg = CallerConfig::new("BOAT", 1, false);
+    ccfg.max_item_bytes = Some(100);
+    let rcfg = ResponderConfig::new("SHORE", 1, false);
+
+    let (c, r) = exchange(
+        &ccfg,
+        &[],
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.end, SessionEnd::Complete);
+    assert_eq!(c.peer_offered, 2);
+    assert_eq!(c.wanted_from_peer, 1, "the oversize item is not wanted");
+    assert_eq!(
+        r.outbound_custody,
+        vec![Some(CustodyStatus::Stored), Some(CustodyStatus::Refused)]
+    );
+    assert_eq!(
+        r.item_bytes_sent, 100,
+        "no byte of the refused item is sent"
+    );
+    assert_eq!(
+        cstore
+            .read_complete(&wire::fingerprint(&down[0].data))
+            .unwrap(),
+        down[0].data
+    );
+    assert_eq!(cstore.have(&wire::fingerprint(&down[1].data)), 0);
+
+    // Without the limit the same item transfers.
+    let ccfg = CallerConfig::new("BOAT", 1, false);
+    let (c, r) = exchange(
+        &ccfg,
+        &[],
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down[1..],
+    )
+    .await;
+    assert_eq!(c.wanted_from_peer, 1);
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
 #[test]
 fn config_max_item_bytes() {
     let mut v = HashMap::new();
