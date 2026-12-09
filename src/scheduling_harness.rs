@@ -75,7 +75,14 @@
 //!   `ocp::session` does.
 //! - Enqueueing is idempotent per item id: an item already queued or
 //!   already in custody is never queued a second time, so a resume cannot
-//!   duplicate a payload in the queue.
+//!   duplicate a payload in the queue. Re-enqueueing a known id with a
+//!   different size is refused (`Enqueue::Refused`) and changes nothing,
+//!   as `ocp::session` refuses an entry that differs from the one it holds.
+//! - Scripted misuse panics as a scenario bug: `Start` only before the
+//!   first session or after one completed, `Resume` only after a drop, and
+//!   `LinkDrop` only while a session is open. A drop always ends the
+//!   session in phase `"items"`, the phase `ocp::session` reports while
+//!   item data moves; the want and custody phases are not modelled.
 //!
 //! What is **not** modelled: wire framing, fingerprints and their
 //! verification (so `Mismatch` and `Refused` never occur here), the real
@@ -131,13 +138,14 @@ pub struct Tick {
 /// simulation bookkeeping, never airtime evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcpEvent {
-    /// The first session: offer every queued item and carry up to `bytes`
-    /// bytes of item data this tick. Moves nothing unless the lease grants
-    /// `Work::Payload`. A scenario that starts a session while one is open
-    /// is an authoring bug and panics.
+    /// A new session, before any session ran or after one completed:
+    /// offer every queued item and carry up to `bytes` bytes of item data
+    /// this tick. Moves nothing unless the lease grants `Work::Payload`.
+    /// Panics while a session is open or after a drop (use `Resume`).
     Start { bytes: u64 },
     /// The link drops. The open session ends `LinkClosed`; the receiver
     /// keeps the bytes it holds and items without custody stay queued.
+    /// Panics if no session is open.
     LinkDrop,
     /// A later session after a drop: offer again, the receiver wants each
     /// item from its stored offset, and carry up to `bytes` bytes. Panics
@@ -153,6 +161,10 @@ pub enum Enqueue {
     AlreadyQueued,
     /// The peer already gave custody for the item; nothing was added.
     AlreadyStored,
+    /// The id is known with a different size; nothing was added or
+    /// changed. Mirrors `CustodyStatus::Refused` for an entry that differs
+    /// from the one already held.
+    Refused,
 }
 
 /// One item's custody outcome in a session, by item id.
@@ -212,6 +224,8 @@ struct OcpModel {
     /// Bytes the receiver holds durably, per item id.
     held: HashMap<String, u64>,
     stored: Vec<String>,
+    /// Size of every id ever enqueued, to refuse a differing re-enqueue.
+    sizes: HashMap<String, u64>,
     session: SessionState,
 }
 
@@ -221,11 +235,19 @@ impl OcpModel {
             queue: Vec::new(),
             held: HashMap::new(),
             stored: Vec::new(),
+            sizes: HashMap::new(),
             session: SessionState::Never,
         }
     }
 
     fn enqueue(&mut self, id: &str, size: u64) -> Enqueue {
+        match self.sizes.get(id) {
+            Some(&known) if known != size => return Enqueue::Refused,
+            Some(_) => {}
+            None => {
+                self.sizes.insert(id.to_string(), size);
+            }
+        }
         if self.stored.iter().any(|s| s == id) {
             return Enqueue::AlreadyStored;
         }
@@ -327,12 +349,13 @@ impl OcpModel {
     }
 
     fn link_drop(&mut self) -> OcpOutcome {
-        let end = if self.session == SessionState::Open {
-            self.session = SessionState::Dropped;
-            Some(SessionEnd::LinkClosed { phase: "item" })
-        } else {
-            None
-        };
+        assert_eq!(
+            self.session,
+            SessionState::Open,
+            "scenario drops the link with no OCP session open"
+        );
+        self.session = SessionState::Dropped;
+        let end = Some(SessionEnd::LinkClosed { phase: "items" });
         let items = self
             .queue
             .iter()
@@ -371,10 +394,11 @@ impl OcpModel {
     fn apply(&mut self, event: OcpEvent, payload_granted: bool) -> OcpOutcome {
         match event {
             OcpEvent::Start { bytes } => {
-                assert_ne!(
-                    self.session,
-                    SessionState::Open,
-                    "scenario starts an OCP session while one is open"
+                assert!(
+                    matches!(self.session, SessionState::Never | SessionState::Closed),
+                    "scenario starts an OCP session while one is open or after a drop \
+                     (session {:?}); use Resume after a drop",
+                    self.session
                 );
                 if payload_granted {
                     self.transfer("start", bytes)
@@ -464,7 +488,8 @@ impl Harness {
 
     /// Put one OCP mail item in the modelled outbound queue. Idempotent per
     /// `id`: an item already queued or already in custody is not added
-    /// again, so no payload is ever queued twice.
+    /// again, so no payload is ever queued twice. A known id with a
+    /// different size is refused and nothing changes.
     pub fn enqueue_ocp(&mut self, id: &str, size: u64) -> Enqueue {
         self.ocp.enqueue(id, size)
     }
@@ -883,7 +908,7 @@ mod tests {
         // Link drop with partial custody: LinkClosed, item still queued,
         // receiver keeps its 400 durable bytes.
         let drop = ocp_of(&trace, 1);
-        assert_eq!(drop.end, Some(SessionEnd::LinkClosed { phase: "item" }));
+        assert_eq!(drop.end, Some(SessionEnd::LinkClosed { phase: "items" }));
         assert_eq!(drop.items[0].held, 400);
         assert_eq!(drop.items[0].custody, None);
         assert_eq!(drop.queued_after, 1);
@@ -978,7 +1003,7 @@ mod tests {
 
         // The drop leaves both without sender custody.
         let drop = ocp_of(&trace, 1);
-        assert_eq!(drop.end, Some(SessionEnd::LinkClosed { phase: "item" }));
+        assert_eq!(drop.end, Some(SessionEnd::LinkClosed { phase: "items" }));
         assert!(drop.items.iter().all(|i| i.custody.is_none()));
         assert_eq!(drop.queued_after, 2);
 
@@ -1030,6 +1055,174 @@ mod tests {
         assert_eq!(resume.items[0].want_from, 100);
         assert_eq!(resume.items[0].bytes_sent, 400);
         assert_eq!(resume.end, Some(SessionEnd::Complete));
+    }
+
+    #[test]
+    fn re_enqueue_with_a_different_size_is_refused() {
+        let mut h = harness(1_000_000, 0, 0);
+        assert_eq!(h.enqueue_ocp("m1", 1_000), Enqueue::Queued);
+        assert_eq!(h.enqueue_ocp("m1", 2_000), Enqueue::Refused);
+        assert_eq!(h.ocp_queued(), vec!["m1"]);
+
+        // The original size still governs: 1,000 bytes complete the item.
+        let trace = h.run(
+            "normal-tier3",
+            vec![payload_tick(0, OcpEvent::Start { bytes: 10_000 })],
+        );
+        let start = ocp_of(&trace, 0);
+        assert_eq!(start.items[0].bytes_sent, 1_000);
+        assert_eq!(start.items[0].custody, Some(CustodyStatus::Stored));
+
+        // Refused after custody too, and the stored item is untouched.
+        assert_eq!(h.enqueue_ocp("m1", 999), Enqueue::Refused);
+        assert_eq!(h.enqueue_ocp("m1", 1_000), Enqueue::AlreadyStored);
+        assert!(h.ocp_queued().is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "no OCP session open")]
+    fn link_drop_before_any_session_is_a_scenario_bug() {
+        let mut h = harness(1_000_000, 0, 0);
+        h.enqueue_ocp("m1", 500);
+        h.run("normal-tier3", vec![payload_tick(0, OcpEvent::LinkDrop)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "no OCP session open")]
+    fn link_drop_after_a_completed_session_is_a_scenario_bug() {
+        let mut h = harness(1_000_000, 0, 0);
+        h.enqueue_ocp("m1", 500);
+        h.run(
+            "normal-tier3",
+            vec![
+                payload_tick(0, OcpEvent::Start { bytes: 10_000 }),
+                payload_tick(10, OcpEvent::LinkDrop),
+            ],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "while one is open or after a drop")]
+    fn start_while_a_session_is_open_is_a_scenario_bug() {
+        let mut h = harness(1_000_000, 0, 0);
+        h.enqueue_ocp("m1", 500);
+        h.run(
+            "normal-tier3",
+            vec![
+                payload_tick(0, OcpEvent::Start { bytes: 100 }),
+                payload_tick(10, OcpEvent::Start { bytes: 100 }),
+            ],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "while one is open or after a drop")]
+    fn start_after_a_drop_is_a_scenario_bug() {
+        let mut h = harness(1_000_000, 0, 0);
+        h.enqueue_ocp("m1", 500);
+        h.run(
+            "normal-tier3",
+            vec![
+                payload_tick(0, OcpEvent::Start { bytes: 100 }),
+                payload_tick(10, OcpEvent::LinkDrop),
+                payload_tick(20, OcpEvent::Start { bytes: 100 }),
+            ],
+        );
+    }
+
+    #[test]
+    fn two_drop_resume_cycles_continue_from_each_stored_offset() {
+        let mut h = harness(1_000_000, 0, 0);
+        h.enqueue_ocp("m1", 500);
+        let trace = h.run(
+            "normal-tier3",
+            vec![
+                payload_tick(0, OcpEvent::Start { bytes: 100 }),
+                payload_tick(10, OcpEvent::LinkDrop),
+                payload_tick(20, OcpEvent::Resume { bytes: 100 }),
+                payload_tick(30, OcpEvent::LinkDrop),
+                payload_tick(40, OcpEvent::Resume { bytes: 10_000 }),
+            ],
+        );
+        let first = ocp_of(&trace, 2);
+        assert_eq!(first.items[0].want_from, 100);
+        assert_eq!(first.items[0].bytes_sent, 100);
+        assert_eq!(first.end, None);
+        assert_eq!(
+            ocp_of(&trace, 3).end,
+            Some(SessionEnd::LinkClosed { phase: "items" })
+        );
+        let second = ocp_of(&trace, 4);
+        assert_eq!(
+            second.wants[0].ranges,
+            vec![Range {
+                start: 200,
+                length: 0
+            }]
+        );
+        assert_eq!(second.items[0].bytes_sent, 300);
+        assert_eq!(second.items[0].custody, Some(CustodyStatus::Stored));
+        assert_eq!(second.end, Some(SessionEnd::Complete));
+    }
+
+    #[test]
+    fn budget_ending_at_an_item_boundary_leaves_the_next_item_wanted() {
+        let mut h = harness(1_000_000, 0, 0);
+        h.enqueue_ocp("m1", 300);
+        h.enqueue_ocp("m2", 500);
+        let trace = h.run(
+            "normal-tier3",
+            vec![
+                payload_tick(0, OcpEvent::Start { bytes: 300 }),
+                payload_tick(10, OcpEvent::LinkDrop),
+                payload_tick(20, OcpEvent::Resume { bytes: 10_000 }),
+            ],
+        );
+        // m1 is complete but m2 still wanted from 0 with nothing sent, so
+        // no END: no custody for either and the session stays open.
+        let start = ocp_of(&trace, 0);
+        assert_eq!(start.wants.len(), 2);
+        assert_eq!(
+            start.wants[1].ranges,
+            vec![Range {
+                start: 0,
+                length: 0
+            }]
+        );
+        assert_eq!(start.items[0].held, 300);
+        assert_eq!(start.items[1].bytes_sent, 0);
+        assert!(start.items.iter().all(|i| i.custody.is_none()));
+        assert_eq!(start.end, None);
+
+        let resume = ocp_of(&trace, 2);
+        assert_eq!(resume.items[0].custody, Some(CustodyStatus::Stored));
+        assert_eq!(resume.items[0].bytes_sent, 0);
+        assert_eq!(resume.items[1].want_from, 0);
+        assert_eq!(resume.items[1].bytes_sent, 500);
+        assert_eq!(resume.end, Some(SessionEnd::Complete));
+    }
+
+    #[test]
+    fn a_new_session_after_completion_offers_only_new_items() {
+        let mut h = harness(1_000_000, 0, 0);
+        h.enqueue_ocp("m1", 100);
+        let trace = h.run(
+            "normal-tier3",
+            vec![payload_tick(0, OcpEvent::Start { bytes: 10_000 })],
+        );
+        assert_eq!(ocp_of(&trace, 0).end, Some(SessionEnd::Complete));
+
+        assert_eq!(h.enqueue_ocp("m2", 50), Enqueue::Queued);
+        let trace = h.run(
+            "normal-tier3",
+            vec![payload_tick(10, OcpEvent::Start { bytes: 10_000 })],
+        );
+        let second = ocp_of(&trace, 0);
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].item, "m2");
+        assert_eq!(second.items[0].want_from, 0);
+        assert_eq!(second.items[0].custody, Some(CustodyStatus::Stored));
+        assert_eq!(second.end, Some(SessionEnd::Complete));
     }
 
     #[test]
