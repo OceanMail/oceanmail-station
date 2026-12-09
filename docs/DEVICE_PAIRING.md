@@ -20,6 +20,8 @@ the account holder's mail credential (§4) and the submission-account binding
    `POST /api/v1/devices/pair` `{"code", "public_key" (64 hex), "label"}`.
    The Station stores device id, public key, label and the permissions named
    on the code; with none named, the device has **no permissions**.
+   The `device_paired` event records which key was paired and where the
+   request came from (see "Confirming the right device paired").
 3. **Log in.** `POST /api/v1/devices/{id}/challenge` returns a 32-byte
    challenge (60 s, one outstanding per device). The device signs
    `"oceanmail-station-device-token-v1\0" || station_id || "\0" || device_id || "\0" || challenge`
@@ -39,6 +41,35 @@ the account holder's mail credential (§4) and the submission-account binding
 | `POST /api/v1/devices/{id}/revoke` | Revoke; its tokens and challenge are dropped. |
 
 The console tool also has `list` and `revoke --device-id ID`.
+
+## Confirming the right device paired
+
+`oceanmail-device-pairing list` prints each device with `key_fingerprint`:
+the SHA-256 of the raw 32-byte Ed25519 public key, lowercase hex, in 16
+groups of four separated by spaces, for example
+`6668 7aad f862 bd77 6c8f c18b 8e9f 8e20 0897 1485 6ee2 33b3 902a 591d 0d5f 2925`.
+The admin compares it with the fingerprint of the key the device holds. A
+stored key that does not parse is listed with `"key_fingerprint": null`.
+`GET /api/v1/devices` is unchanged and does not carry the fingerprint.
+
+A completed pairing writes one `device_paired` row to `device_events`, in the
+same transaction as the device row, with this JSON in `detail`:
+
+| Field | Meaning |
+| --- | --- |
+| `key_fingerprint` | The paired key's fingerprint, in the format above. |
+| `source` | `loopback` or `lan_tls`: where the pairing request arrived. |
+| `peer` | The requesting peer's IP address. |
+| `code_created_by` | Who created the code: `station-console` for the console tool, otherwise the admin principal that called `POST /api/v1/devices/pairings`. |
+
+`source` is derived from the peer address, not from the listener: the
+plain-HTTP listener binds loopback only, so a non-loopback peer can only have
+used the TLS LAN listener. Any loopback peer is recorded as `loopback`,
+including a client on the Station host that reaches the TLS listener (for
+example when it is bound to `0.0.0.0` or to a loopback address). A pairing made by an in-process caller with no
+network peer (unit tests) has `source: "in_process"` and `peer: null`. The
+record says where the request came from; it does not prove who was holding
+the device.
 
 ## Rules
 
@@ -69,7 +100,9 @@ single use.
 STATIC / UNIT: `cargo test --locked` (`devices::tests`): code format,
 single-use and expiry, failure lockout, weak/duplicate keys, wrong key, wrong
 station, consumed and expired challenges, token expiry, immediate revocation
-and permission change, corrupt permissions fail closed.
+and permission change, corrupt permissions fail closed, key fingerprint
+format, fingerprint and source stored in the `device_paired` event, console
+`list` records with fingerprints.
 
 INTEGRATION: `cargo test --locked --test device_pairing` runs the real Station
 and console binaries over loopback HTTP: console-bootstrapped admin pairs a
