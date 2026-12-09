@@ -44,6 +44,11 @@
 //! oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT...
 //!     Postfix pipe: wrap the message on stdin as an OCP mail item and queue
 //!     it atomically in SPOOL/out/PEER. Exit 75 (tempfail) on any I/O error.
+//!     With OCP_ENQUEUE_MAX_ITEM_BYTES=N in /etc/default/oceanmail-ocp, an
+//!     item larger than N bytes (as queued, after compression: the unit of
+//!     --max-item-bytes) exits 69 (unavailable), so Postfix bounces it here
+//!     instead of the peer refusing it over the air (station #135). Unset or
+//!     0: no limit. A bad value or an unreadable file exits 75.
 //!
 //! oceanmail-ocp station --spool SPOOL --mycall NAME --tnc-port P
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
@@ -747,6 +752,7 @@ const MAX_MAIL_BYTES: usize = 32 * 1024 * 1024;
 const XZ_DECODER_MEMLIMIT: u64 = 96 * 1024 * 1024;
 const EX_USAGE: u8 = 64;
 const EX_DATAERR: u8 = 65;
+const EX_UNAVAILABLE: u8 = 69;
 const EX_TEMPFAIL: u8 = 75;
 
 /// Conservative envelope-address shape:
@@ -1008,8 +1014,55 @@ fn with_message_id(mut rec: serde_json::Value, id: Option<String>) -> serde_json
     rec
 }
 
+/// Settings file `enqueue` reads. Postfix's pipe runs it without the
+/// service's environment, so it reads the file itself (station #135).
+const OCP_DEFAULTS: &str = "/etc/default/oceanmail-ocp";
+const ENQUEUE_MAX_ITEM_BYTES: &str = "OCP_ENQUEUE_MAX_ITEM_BYTES";
+
+/// The value of `OCP_ENQUEUE_MAX_ITEM_BYTES` in the text of the settings
+/// file: the last assignment wins, comments and blank lines are skipped,
+/// and one pair of matching quotes is stripped. Unset, empty or 0 means no
+/// limit; anything else that is not a whole number is an error.
+fn enqueue_max_item_bytes(text: &str) -> Result<Option<u64>, String> {
+    let mut val = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == ENQUEUE_MAX_ITEM_BYTES {
+                val = Some(v.trim());
+            }
+        }
+    }
+    let Some(v) = val else { return Ok(None) };
+    let v = ['"', '\'']
+        .iter()
+        .find_map(|q| v.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
+        .unwrap_or(v);
+    if v.is_empty() {
+        return Ok(None);
+    }
+    v.parse::<u64>()
+        .map(|n| Some(n).filter(|n| *n > 0))
+        .map_err(|_| format!("{ENQUEUE_MAX_ITEM_BYTES}={v:?}: bad value"))
+}
+
+/// Read the enqueue size limit from `path`; a missing file means no limit.
+fn read_enqueue_limit(path: &Path) -> Result<Option<u64>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => enqueue_max_item_bytes(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 fn do_enqueue(argv: &[String]) -> u8 {
-    use std::io::Read;
+    enqueue_from(argv, Path::new(OCP_DEFAULTS), &mut std::io::stdin())
+}
+
+fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read) -> u8 {
     let [spool, peer, sender, rcpts @ ..] = argv else {
         eprintln!("usage: oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT...");
         return EX_USAGE;
@@ -1027,8 +1080,16 @@ fn do_enqueue(argv: &[String]) -> u8 {
     } else {
         sender.as_str()
     };
+    // A bad setting is a local fault: defer the mail rather than bounce it.
+    let max_item_bytes = match read_enqueue_limit(defaults) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("oceanmail-ocp enqueue: {e}");
+            return EX_TEMPFAIL;
+        }
+    };
     let mut msg = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut msg) {
+    if let Err(e) = input.read_to_end(&mut msg) {
         eprintln!("oceanmail-ocp enqueue: stdin: {e}");
         return EX_TEMPFAIL;
     }
@@ -1040,6 +1101,17 @@ fn do_enqueue(argv: &[String]) -> u8 {
     // (ADR-022) is not built yet; when it is, it seals this item here,
     // after compression, and the fingerprint covers the sealed bytes.
     let item = compressed_mail_item(sender, rcpts, &msg);
+    // Same comparison as the responder's --max-item-bytes: a larger item
+    // would be refused (CUSTODY 2) on every call, so it is a permanent
+    // failure here and Postfix bounces it to the sender.
+    if let Some(max) = max_item_bytes.filter(|max| item.len() as u64 > *max) {
+        eprintln!(
+            "oceanmail-ocp enqueue: message too large for OCP peer {peer}: \
+             {} bytes as an OCP item, limit {max}",
+            item.len()
+        );
+        return EX_UNAVAILABLE;
+    }
     let dir = Path::new(spool).join("out").join(peer);
     if !dir.is_dir() {
         eprintln!(
@@ -2602,6 +2674,142 @@ mod mail_item_tests {
         assert!(!valid_peer("../etc"));
         assert!(!valid_peer("TestB"));
         assert!(!valid_peer(""));
+    }
+}
+
+#[cfg(test)]
+mod enqueue_size_tests {
+    use super::*;
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(tag: &str, defaults: Option<&str>) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "oceanmail-ocp-enqueue-{}-{nanos}-{tag}",
+                std::process::id()
+            ));
+            fs::create_dir_all(root.join("spool/out/testb")).unwrap();
+            if let Some(text) = defaults {
+                fs::write(root.join("defaults"), text).unwrap();
+            }
+            Fixture { root }
+        }
+        fn enqueue(&self, msg: &[u8]) -> u8 {
+            let argv: Vec<String> = [
+                self.root.join("spool").to_str().unwrap(),
+                "testb",
+                "alice@a.test",
+                "bob@b.test",
+            ]
+            .map(String::from)
+            .to_vec();
+            enqueue_from(&argv, &self.root.join("defaults"), &mut &msg[..])
+        }
+        fn queued(&self) -> Vec<Vec<u8>> {
+            let mut v: Vec<_> = fs::read_dir(self.root.join("spool/out/testb"))
+                .unwrap()
+                .map(|e| fs::read(e.unwrap().path()).unwrap())
+                .collect();
+            v.sort();
+            v
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A message whose item does not shrink much under xz, and its size as
+    /// `enqueue` would queue it.
+    fn message() -> (Vec<u8>, usize) {
+        let mut msg = b"Subject: size test\n\n".to_vec();
+        let mut x: u32 = 0x1234_5678;
+        for _ in 0..600 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            msg.push(b'a' + (x % 26) as u8);
+        }
+        let size = compressed_mail_item("alice@a.test", &["bob@b.test".into()], &msg).len();
+        (msg, size)
+    }
+
+    #[test]
+    fn oversize_item_exits_69_and_is_not_queued() {
+        let (msg, size) = message();
+        let f = Fixture::new(
+            "over",
+            Some(&format!(
+                "# limit\nOCP_ENQUEUE_MAX_ITEM_BYTES={}\n",
+                size - 1
+            )),
+        );
+        assert_eq!(f.enqueue(&msg), EX_UNAVAILABLE);
+        assert!(f.queued().is_empty());
+    }
+
+    #[test]
+    fn item_at_the_limit_is_queued() {
+        let (msg, size) = message();
+        let f = Fixture::new(
+            "at",
+            Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES=\"{size}\"\n")),
+        );
+        assert_eq!(f.enqueue(&msg), 0);
+        assert_eq!(f.queued().len(), 1);
+        assert_eq!(f.queued()[0].len(), size);
+    }
+
+    #[test]
+    fn unset_keeps_todays_behaviour() {
+        let (msg, size) = message();
+        for (tag, defaults) in [
+            ("nofile", None),
+            (
+                "unset",
+                Some("#OCP_ENQUEUE_MAX_ITEM_BYTES=1\nOCP_OPTS=\"--max-item-bytes 1\"\n"),
+            ),
+            ("zero", Some("OCP_ENQUEUE_MAX_ITEM_BYTES=0\n")),
+            ("empty", Some("OCP_ENQUEUE_MAX_ITEM_BYTES=\n")),
+        ] {
+            let f = Fixture::new(tag, defaults);
+            assert_eq!(f.enqueue(&msg), 0, "{tag}");
+            assert_eq!(f.queued().len(), 1, "{tag}");
+            assert_eq!(f.queued()[0].len(), size, "{tag}");
+        }
+    }
+
+    #[test]
+    fn bad_setting_defers_rather_than_bounces() {
+        let (msg, _) = message();
+        for bad in ["-1", "10k", "1 2", "\"5"] {
+            let f = Fixture::new("bad", Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES={bad}\n")));
+            assert_eq!(f.enqueue(&msg), EX_TEMPFAIL, "{bad}");
+            assert!(f.queued().is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn last_assignment_wins() {
+        assert_eq!(
+            enqueue_max_item_bytes(
+                "OCP_ENQUEUE_MAX_ITEM_BYTES=5\n  OCP_ENQUEUE_MAX_ITEM_BYTES = '700' \n"
+            ),
+            Ok(Some(700))
+        );
+        assert_eq!(
+            enqueue_max_item_bytes("OCP_ENQUEUE_MAX_ITEM_BYTES_X=5\n"),
+            Ok(None)
+        );
     }
 }
 
