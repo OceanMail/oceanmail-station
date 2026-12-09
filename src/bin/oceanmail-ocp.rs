@@ -49,6 +49,9 @@
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
 //!                       [--connect-attempts 3] [--sendmail /usr/sbin/sendmail]
 //!                       [--max-item-bytes N] [--stop-grace-s 30]
+//!                       [--station-conf /etc/oceanmail/station.conf]
+//!                       [--local-domains D[,D...]] [--accept-rcpt-domains D[,D...]|*]
+//!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
@@ -57,6 +60,14 @@
 //!     With --max-item-bytes N, an inbound item larger than N bytes is
 //!     refused (CUSTODY 2) and never stored, whether a peer sends it on
 //!     its call or offers it back on ours. Unset or 0: no limit.
+//!     Delivery policy (fail-closed by default): an item is handed to
+//!     Postfix only for recipients in this Station's own mail domain
+//!     (`mail_domain=` in --station-conf, or --local-domains) or in
+//!     --accept-rcpt-domains (`*`: every recipient), and only when its
+//!     envelope sender is one the sending peer may send for (default: any
+//!     address outside the Station's own domains; --peer-senders sets the
+//!     domains per peer, `*` as peer is the fallback). Other items are set
+//!     aside and recorded; see docs/OCP_RUST.md.
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
@@ -80,7 +91,7 @@ use oceanmail_station::ocp::{
 };
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -1082,6 +1093,212 @@ fn queue_item(dir: &Path, item: &[u8]) -> std::io::Result<String> {
 /// Most distinct hand-off errors recorded per item (station #123).
 const MAX_HANDOFF_ERRORS: usize = 8;
 
+/// Where `oceanmail-station-setup` records the Station's mail domain.
+const STATION_CONF: &str = "/etc/oceanmail/station.conf";
+
+/// A set of mail domains, or every domain (`*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DomainSet {
+    Any,
+    Only(BTreeSet<String>),
+}
+
+impl DomainSet {
+    fn none() -> Self {
+        DomainSet::Only(BTreeSet::new())
+    }
+    /// `*`, or domains separated by `sep`.
+    fn parse(list: &str, sep: char, opt: &str) -> Result<Self, String> {
+        if list == "*" {
+            return Ok(DomainSet::Any);
+        }
+        list.split(sep)
+            .map(|d| policy_domain(d).ok_or_else(|| format!("--{opt}: bad domain {d:?}")))
+            .collect::<Result<_, _>>()
+            .map(DomainSet::Only)
+    }
+    fn contains(&self, domain: &str) -> bool {
+        match self {
+            DomainSet::Any => true,
+            DomainSet::Only(set) => set.contains(domain),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        matches!(self, DomainSet::Only(set) if set.is_empty())
+    }
+}
+
+/// A domain as the delivery policy compares it: lower case, no trailing dot.
+fn policy_domain(d: &str) -> Option<String> {
+    let d = d.trim().trim_end_matches('.').to_ascii_lowercase();
+    let ok = !d.is_empty()
+        && d.len() <= 253
+        && !d.starts_with(['-', '.'])
+        && d.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    ok.then_some(d)
+}
+
+/// The domain of an envelope address, as `policy_domain`. `None` for the
+/// null sender and for an address without a domain, which Postfix would
+/// treat as local.
+fn addr_domain(addr: &str) -> Option<String> {
+    addr.rsplit_once('@').and_then(|(_, d)| policy_domain(d))
+}
+
+/// `mail_domain=` from a `station.conf` (one `key=value` per line).
+fn conf_mail_domain(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("mail_domain="))
+        .next_back()
+        .and_then(|v| policy_domain(v.trim().trim_matches(['"', '\''])))
+}
+
+/// Station #134: which inbound OCP mail items `deliver_pending` hands to
+/// Postfix. The default is fail-closed: only recipients in this Station's
+/// own local domains, and no sender that claims one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeliveryPolicy {
+    /// This Station's own mail domains (`station.conf` `mail_domain`, or
+    /// `--local-domains`).
+    local: BTreeSet<String>,
+    /// Other recipient domains accepted for relay (`--accept-rcpt-domains`).
+    relay: DomainSet,
+    /// Sender domains a peer may send for (`--peer-senders`). The key `*`
+    /// applies to peers without their own entry. Without any entry a peer
+    /// may send for every domain except the local ones.
+    peer_senders: HashMap<String, DomainSet>,
+}
+
+impl DeliveryPolicy {
+    /// Hand everything to Postfix (the behaviour before station #134).
+    #[cfg(test)]
+    fn accept_all() -> Self {
+        DeliveryPolicy {
+            local: BTreeSet::new(),
+            relay: DomainSet::Any,
+            peer_senders: HashMap::from([("*".to_string(), DomainSet::Any)]),
+        }
+    }
+
+    /// `station` options: `--local-domains D[,D...]` (default: `mail_domain`
+    /// from `--station-conf`, default `/etc/oceanmail/station.conf`),
+    /// `--accept-rcpt-domains D[,D...]|*` and
+    /// `--peer-senders PEER=D[+D...]|*[,PEER=...]`.
+    fn from_args(a: &Args) -> Result<Self, String> {
+        let local = match a.get("local-domains") {
+            Some(list) => match DomainSet::parse(list, ',', "local-domains")? {
+                DomainSet::Only(set) => set,
+                DomainSet::Any => return Err("--local-domains: `*` is not a domain list".into()),
+            },
+            None => {
+                let explicit = a.get("station-conf");
+                let path = explicit.unwrap_or(STATION_CONF);
+                let found = fs::read_to_string(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| conf_mail_domain(&t).ok_or("no valid mail_domain=".to_string()));
+                match found {
+                    Ok(d) => BTreeSet::from([d]),
+                    // Asked for by name: a wrong path is an error. The
+                    // default path may be absent (lab runs); the Station
+                    // then has no local domain and says so below.
+                    Err(e) if explicit.is_some() => {
+                        return Err(format!("--station-conf {path}: {e}"))
+                    }
+                    Err(e) => {
+                        log(
+                            "station",
+                            &format!("{path}: {e}; no local mail domain known"),
+                        );
+                        BTreeSet::new()
+                    }
+                }
+            }
+        };
+        let relay = match a.get("accept-rcpt-domains") {
+            Some(list) => DomainSet::parse(list, ',', "accept-rcpt-domains")?,
+            None => DomainSet::none(),
+        };
+        let mut peer_senders = HashMap::new();
+        for entry in a.get("peer-senders").into_iter().flat_map(|l| l.split(',')) {
+            let (peer, domains) = entry
+                .split_once('=')
+                .filter(|(p, _)| *p == "*" || valid_peer(p))
+                .ok_or_else(|| format!("--peer-senders: expected PEER=DOMAINS, got {entry:?}"))?;
+            let set = DomainSet::parse(domains, '+', "peer-senders")?;
+            if peer_senders.insert(peer.to_string(), set).is_some() {
+                return Err(format!("--peer-senders: {peer} is listed twice"));
+            }
+        }
+        Ok(DeliveryPolicy {
+            local,
+            relay,
+            peer_senders,
+        })
+    }
+
+    /// No recipient can pass: no local domain is known and none is accepted
+    /// for relay.
+    fn accepts_nothing(&self) -> bool {
+        self.local.is_empty() && self.relay.is_empty()
+    }
+
+    fn rcpt_ok(&self, rcpt: &str) -> bool {
+        // `%` and `!` in the local part are routing for Postfix
+        // (`allow_percent_hack`, `swap_bangpath`): it may re-route such an
+        // address on to another domain. Only "accept everything" lets that
+        // through.
+        let local = rcpt.rsplit_once('@').map_or(rcpt, |(l, _)| l);
+        if local.contains(['%', '!']) {
+            return self.relay == DomainSet::Any;
+        }
+        match addr_domain(rcpt) {
+            Some(d) => self.local.contains(&d) || self.relay.contains(&d),
+            // No domain: Postfix would deliver it locally under its own
+            // name. Only "accept everything" lets that through.
+            None => self.relay == DomainSet::Any,
+        }
+    }
+
+    /// May a peer under `rule` send for `sender`? `None` is the default
+    /// rule: every domain except this Station's own.
+    fn sender_rule_ok(&self, rule: Option<&DomainSet>, sender: &str) -> bool {
+        match (rule, addr_domain(sender)) {
+            (Some(DomainSet::Any), _) => true,
+            (Some(set), Some(d)) => set.contains(&d),
+            (None, Some(d)) => !self.local.contains(&d),
+            // No domain: Postfix would read it as a local address.
+            (_, None) => false,
+        }
+    }
+
+    /// Check the envelope sender of an item that `givers` handed over (the
+    /// peers recorded for it). The null sender always passes: bounces must
+    /// get through. With per-peer entries, one giver that may send for the
+    /// address is enough, and an item with no recorded giver fails.
+    fn sender_ok(&self, sender: &str, givers: &[String]) -> Result<(), &'static str> {
+        if sender == "<>" {
+            return Ok(());
+        }
+        let fallback = self.peer_senders.get("*");
+        let named = self.peer_senders.keys().any(|p| p != "*");
+        let ok = if !named {
+            self.sender_rule_ok(fallback, sender)
+        } else if givers.is_empty() {
+            return Err("sending peer not recorded");
+        } else {
+            givers
+                .iter()
+                .any(|g| self.sender_rule_ok(self.peer_senders.get(g).or(fallback), sender))
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err("sender not permitted for the sending peer")
+        }
+    }
+}
+
 /// How a hand-off to `sendmail` went wrong. `Refused`: it did not take the
 /// message. `InDoubt`: it was killed or lost before it answered, so Postfix
 /// may hold the message.
@@ -1094,6 +1311,9 @@ enum SendError {
 struct Spool {
     root: PathBuf,
     sendmail: String,
+    policy: DeliveryPolicy,
+    /// "Inbound items are held" has been logged (once, not every pass).
+    held_logged: std::sync::atomic::AtomicBool,
     /// `sendmail` is killed after this long (120 s outside tests).
     sendmail_timeout: Duration,
 }
@@ -1161,6 +1381,12 @@ impl Spool {
     /// it. The record is missing only after a crash between the marker and
     /// the record, or when the marker cannot be taken back either (logged).
     fn set_aside(&self, fp: &str, reason: &str) {
+        self.set_aside_with(fp, reason, serde_json::json!({}));
+    }
+
+    /// As `set_aside`, with more fields for the record (station #134: the
+    /// addresses a policy decision was about).
+    fn set_aside_with(&self, fp: &str, reason: &str, mut rec: serde_json::Value) {
         log("deliver", &format!("{fp}: {reason}; set aside"));
         let rejected = self.delivered().join(format!("{fp}.rejected"));
         if let Err(e) = fs::write(&rejected, format!("{reason}\n")) {
@@ -1170,10 +1396,10 @@ impl Spool {
             );
             return;
         }
-        let recorded = try_jlog(
-            &self.exceptions_log(),
-            serde_json::json!({"fp": fp, "evidence": "set_aside", "reason": reason}),
-        );
+        rec["fp"] = serde_json::json!(fp);
+        rec["evidence"] = serde_json::json!("set_aside");
+        rec["reason"] = serde_json::json!(reason);
+        let recorded = try_jlog(&self.exceptions_log(), rec);
         if recorded.is_err() {
             // Without the marker the item is checked, and still not handed
             // over, on the next pass. If the marker cannot be removed
@@ -1185,6 +1411,41 @@ impl Spool {
                 );
             }
         }
+    }
+
+    /// Station #134: remember which peer handed over each item it got
+    /// custody for, in `delivered/<fp>.from` (one peer name per line), so
+    /// the delivery policy can apply that peer's sender rule. `peer` is the
+    /// link-level name, the one `out/PEER` is keyed by. It is not
+    /// authenticated.
+    fn note_givers(&self, peer: &str, given: &[session::CustodyEvent]) {
+        for e in given.iter().filter(|e| e.status == session_stored()) {
+            if self.delivered().join(&e.fp).exists() {
+                continue; // handed over long ago; a repeat custody slip
+            }
+            let path = self.delivered().join(format!("{}.from", e.fp));
+            let seen = fs::read_to_string(&path).unwrap_or_default();
+            if seen.lines().any(|l| l == peer) {
+                continue;
+            }
+            let res = fs::create_dir_all(self.delivered())
+                .and_then(|()| fs::write(&path, format!("{seen}{peer}\n")));
+            if let Err(e2) = res {
+                log(
+                    "station",
+                    &format!("{}: cannot record sending peer ({e2})", e.fp),
+                );
+            }
+        }
+    }
+
+    /// The peers recorded by `note_givers` for an item.
+    fn givers(&self, fp: &str) -> Vec<String> {
+        fs::read_to_string(self.delivered().join(format!("{fp}.from")))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
     }
 
     /// Record a hand-off that failed (`handoff_failed`) or whose outcome is
@@ -1296,7 +1557,26 @@ impl Spool {
     /// Hand every received item not yet handed over to Postfix. A marker
     /// file per fingerprint keeps the item in the store (so a re-offer is
     /// answered "already stored" instead of delivering twice).
+    ///
+    /// Station #134: the delivery policy is applied before the hand-off. An
+    /// item whose sender the sending peer may not send for, or with no
+    /// accepted recipient, is set aside. Recipients that are not accepted
+    /// are left out of the hand-off and recorded.
     async fn deliver_pending(&self, store: &ItemStore) {
+        use std::sync::atomic::Ordering;
+        if self.policy.accepts_nothing() {
+            // Nothing could be handed over, and setting every item aside
+            // for what is most likely a missing setting would be hard to
+            // undo. Hold them instead: they stay in the store untouched.
+            if !self.held_logged.swap(true, Ordering::Relaxed) {
+                log(
+                    "deliver",
+                    "no local mail domain and no accepted recipient domain: inbound items \
+                     are held, nothing is handed to Postfix (see --local-domains)",
+                );
+            }
+            return;
+        }
         let fps = match store.complete_fingerprints() {
             Ok(x) => x,
             Err(e) => {
@@ -1338,8 +1618,15 @@ impl Spool {
                         ))
                     }
                 });
+                // Station #134: the record lists only the recipients the
+                // delivery policy accepts, as on the first pass. A policy
+                // changed by a restart in between changes this list too.
                 match checked.map(|d| {
-                    parse_mail_item(&d).map(|(s, r, m)| self.record_handed(&fp, &s, &r, &m))
+                    parse_mail_item(&d).map(|(s, r, m)| {
+                        let r: Vec<String> =
+                            r.into_iter().filter(|x| self.policy.rcpt_ok(x)).collect();
+                        self.record_handed(&fp, &s, &r, &m)
+                    })
                 }) {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => log("deliver", &format!("{fp}: handed, not recorded: {e}")),
@@ -1358,13 +1645,57 @@ impl Spool {
                     continue;
                 }
             };
-            let (sender, rcpts, msg) = match parse_mail_item(&data) {
+            let (sender, all_rcpts, msg) = match parse_mail_item(&data) {
                 Ok(x) => x,
                 Err(e) => {
                     self.set_aside(&fp, &format!("not a mail item ({e})"));
                     continue;
                 }
             };
+            let givers = self.givers(&fp);
+            if let Err(reason) = self.policy.sender_ok(&sender, &givers) {
+                self.set_aside_with(
+                    &fp,
+                    reason,
+                    serde_json::json!({"sender": sender, "peers": givers}),
+                );
+                continue;
+            }
+            let (rcpts, dropped): (Vec<String>, Vec<String>) =
+                all_rcpts.into_iter().partition(|r| self.policy.rcpt_ok(r));
+            if rcpts.is_empty() {
+                self.set_aside_with(
+                    &fp,
+                    "no accepted recipient",
+                    serde_json::json!({"rcpts": dropped}),
+                );
+                continue;
+            }
+            // Recipients left out are recorded once, before the hand-off, so
+            // the record cannot be lost after it. `delivered/<fp>.dropped`
+            // says it is written; without the record nothing is handed over.
+            let dropped_marker = self.delivered().join(format!("{fp}.dropped"));
+            if !dropped.is_empty() && !dropped_marker.exists() {
+                let recorded = fs::write(&dropped_marker, b"").and_then(|()| {
+                    try_jlog(
+                        &self.exceptions_log(),
+                        serde_json::json!({"fp": fp, "evidence": "recipients_dropped",
+                            "rcpts": dropped, "reason": "recipient domain not accepted"}),
+                    )
+                });
+                if let Err(e) = recorded {
+                    let _ = fs::remove_file(&dropped_marker);
+                    log(
+                        "deliver",
+                        &format!("{fp}: dropped recipients not recorded ({e}); hand-off waits"),
+                    );
+                    continue;
+                }
+                log(
+                    "deliver",
+                    &format!("{fp}: will not hand over for {}", dropped.join(",")),
+                );
+            }
             let pending = self.delivered().join(format!("{fp}.pending"));
             let in_doubt = pending.exists();
             // Record intent first: if progress cannot be recorded, hand
@@ -1525,8 +1856,17 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             .get("sendmail")
             .unwrap_or("/usr/sbin/sendmail")
             .to_string(),
+        policy: DeliveryPolicy::from_args(a)?,
+        held_logged: Default::default(),
         sendmail_timeout: Duration::from_secs(120),
     };
+    log(
+        "station",
+        &format!(
+            "delivery policy: local domains {:?}, relay {:?}, peer senders {:?}",
+            spool.policy.local, spool.policy.relay, spool.policy.peer_senders
+        ),
+    );
     let mycall = a.req("mycall")?.to_string();
     let port: u16 = a.num("tnc-port", 0)?;
     if port == 0 {
@@ -1804,6 +2144,7 @@ async fn answer(
         let (r, w) = data.split();
         let rep = Outbox::respond(Some(&outbox), rcfg, store, signals, r, w).await;
         record_answer(spool, &rep);
+        spool.note_givers(peer, &rep.custody_given);
         last_call.insert(peer.to_string(), std::time::Instant::now());
         Duration::from_secs(600)
     };
@@ -1853,6 +2194,7 @@ fn record_call(
             }
         }
     }
+    spool.note_givers(peer, &rep.custody_given);
     let glog = spool.given_log();
     for e in &rep.custody_given {
         jlog(
@@ -2226,6 +2568,8 @@ mod station_custody_given_tests {
         let spool = Spool {
             root,
             sendmail: "/bin/false".into(),
+            policy: DeliveryPolicy::accept_all(),
+            held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
@@ -2446,6 +2790,10 @@ mod handoff_evidence_tests {
         /// `calls`, and exits with the number in `exit` (0 when absent).
         /// With a `sleep` file it sleeps that many seconds instead.
         fn new(tag: &str) -> Self {
+            Self::with_policy(tag, DeliveryPolicy::accept_all())
+        }
+
+        pub(super) fn with_policy(tag: &str, policy: DeliveryPolicy) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2472,6 +2820,8 @@ mod handoff_evidence_tests {
             let spool = Spool {
                 root,
                 sendmail: script.to_string_lossy().into_owned(),
+                policy,
+                held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
@@ -2848,6 +3198,447 @@ mod handoff_evidence_tests {
         f.pass().await;
         assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
         assert!(!f.spool.state().join("handoff-exceptions.jsonl").exists());
+    }
+
+    /// Station #134: the delivery policy in front of the Postfix hand-off.
+    /// This Station is `b.test`; `testa` and `testc` are peers.
+    mod delivery_policy {
+        use super::*;
+
+        fn policy(opts: &[&str]) -> DeliveryPolicy {
+            let mut argv: Vec<String> = ["--local-domains", "b.test"].map(String::from).to_vec();
+            argv.extend(opts.iter().map(|s| s.to_string()));
+            DeliveryPolicy::from_args(&Args::parse(&argv).unwrap()).unwrap()
+        }
+
+        fn item(f: &Fixture, sender: &str, rcpts: &[&str]) -> String {
+            let rcpts: Vec<String> = rcpts.iter().map(|r| r.to_string()).collect();
+            f.hold(&mail_item(sender, &rcpts, b"Subject: policy\n\nhello\n"))
+        }
+
+        fn given(f: &Fixture, peer: &str, fp: &str) {
+            let e = session::CustodyEvent {
+                index: 0,
+                fp: fp.to_string(),
+                size: 1,
+                status: session_stored(),
+                repeat: false,
+            };
+            f.spool.note_givers(peer, &[e]);
+        }
+
+        fn last_call(f: &Fixture) -> String {
+            fs::read_to_string(f.spool.root.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .to_string()
+        }
+
+        fn set_aside(f: &Fixture, fp: &str) -> serde_json::Value {
+            let recs = f.exceptions();
+            let rec = recs
+                .iter()
+                .find(|r| r["fp"] == fp)
+                .unwrap_or_else(|| panic!("no record for {fp}"));
+            assert_eq!(rec["evidence"], "set_aside");
+            assert!(f.marker(&format!("{fp}.rejected")).is_file());
+            rec.clone()
+        }
+
+        /// Default: only recipients in the Station's own domain, from any
+        /// sender outside it. Nothing else is configured.
+        #[tokio::test]
+        async fn default_accepts_only_local_recipients() {
+            let _serial = SERIAL.lock().await;
+            let f = Fixture::with_policy("pol-default", policy(&[]));
+            let local = item(&f, "alice@a.test", &["bob@B.Test"]);
+            let relay = item(&f, "alice@a.test", &["x@elsewhere.test"]);
+            let bare = item(&f, "alice@a.test", &["root"]);
+            f.pass().await;
+            f.pass().await;
+            let handed = f.jsonl("handed-to-postfix.jsonl");
+            assert_eq!(handed.len(), 1, "only the local recipient is handed over");
+            assert_eq!(handed[0]["fp"], local);
+            assert_eq!(f.calls(), 1);
+            assert_eq!(last_call(&f), "-oi -f alice@a.test bob@B.Test");
+            for (fp, rcpt) in [(&relay, "x@elsewhere.test"), (&bare, "root")] {
+                let rec = set_aside(&f, fp);
+                assert_eq!(rec["reason"], "no accepted recipient");
+                assert_eq!(rec["rcpts"], serde_json::json!([rcpt]));
+            }
+            assert_eq!(f.exceptions().len(), 2, "one record each, not one per pass");
+        }
+
+        #[tokio::test]
+        async fn allow_list_adds_relay_domains_and_star_accepts_all() {
+            let _serial = SERIAL.lock().await;
+            let f = Fixture::with_policy(
+                "pol-allow",
+                policy(&["--accept-rcpt-domains", "relay.test,Other.Test."]),
+            );
+            item(&f, "alice@a.test", &["x@relay.test"]);
+            item(&f, "alice@a.test", &["y@other.test"]);
+            let no = item(&f, "alice@a.test", &["z@elsewhere.test"]);
+            f.pass().await;
+            assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 2);
+            assert_eq!(set_aside(&f, &no)["reason"], "no accepted recipient");
+
+            let f = Fixture::with_policy("pol-star", policy(&["--accept-rcpt-domains", "*"]));
+            item(&f, "alice@a.test", &["z@elsewhere.test", "root"]);
+            f.pass().await;
+            assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+            assert_eq!(last_call(&f), "-oi -f alice@a.test z@elsewhere.test root");
+            assert!(f.exceptions().is_empty());
+        }
+
+        /// Some recipients accepted: the hand-off names only those, and the
+        /// others are recorded once.
+        #[tokio::test]
+        async fn partial_item_is_handed_over_for_accepted_recipients_only() {
+            let _serial = SERIAL.lock().await;
+            let f = Fixture::with_policy("pol-partial", policy(&[]));
+            let fp = item(
+                &f,
+                "alice@a.test",
+                &["bob@b.test", "x@elsewhere.test", "carol@b.test", "root"],
+            );
+            // The record cannot be written: no hand-off without it.
+            let log_path = f.spool.state().join("handoff-exceptions.jsonl");
+            fs::create_dir(&log_path).unwrap();
+            f.pass().await;
+            assert_eq!(f.calls(), 0);
+            fs::remove_dir(&log_path).unwrap();
+            // Postfix is down for the next passes: the dropped recipients
+            // are still recorded once only.
+            f.sendmail_exits(75);
+            f.pass().await;
+            f.pass().await;
+            f.sendmail_exits(0);
+            f.pass().await;
+            f.pass().await;
+            assert_eq!(last_call(&f), "-oi -f alice@a.test bob@b.test carol@b.test");
+            let handed = f.jsonl("handed-to-postfix.jsonl");
+            assert_eq!(handed.len(), 1);
+            assert_eq!(
+                handed[0]["rcpts"],
+                serde_json::json!(["bob@b.test", "carol@b.test"])
+            );
+            let dropped: Vec<_> = f
+                .exceptions()
+                .into_iter()
+                .filter(|r| r["evidence"] == "recipients_dropped")
+                .collect();
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(dropped[0]["fp"], fp);
+            assert_eq!(
+                dropped[0]["rcpts"],
+                serde_json::json!(["x@elsewhere.test", "root"])
+            );
+            assert_eq!(dropped[0]["reason"], "recipient domain not accepted");
+            assert!(!f.marker(&format!("{fp}.rejected")).exists());
+        }
+
+        /// An owed `handed_to_postfix` record (main's `.handed` path) lists
+        /// only the recipients that were handed over, like the first pass.
+        #[tokio::test]
+        async fn owed_record_lists_only_accepted_recipients() {
+            let _serial = SERIAL.lock().await;
+            let f = Fixture::with_policy("pol-owed", policy(&[]));
+            let fp = item(&f, "alice@a.test", &["bob@b.test", "x@elsewhere.test"]);
+            let log_path = f.spool.state().join("handed-to-postfix.jsonl");
+            fs::create_dir(&log_path).unwrap();
+            f.pass().await;
+            assert!(f.marker(&format!("{fp}.handed")).is_file());
+            fs::remove_dir(&log_path).unwrap();
+            f.pass().await;
+            assert_eq!(last_call(&f), "-oi -f alice@a.test bob@b.test");
+            let handed = f.jsonl("handed-to-postfix.jsonl");
+            assert_eq!(handed.len(), 1);
+            assert_eq!(handed[0]["rcpts"], serde_json::json!(["bob@b.test"]));
+            assert!(f.marker(&fp).is_file());
+        }
+
+        /// A recipient in the Station's own domain whose local part carries
+        /// `%` or `!` routing is not accepted unless every recipient is.
+        #[tokio::test]
+        async fn routed_local_part_is_not_a_local_recipient() {
+            let _serial = SERIAL.lock().await;
+            let p = policy(&[]);
+            for r in ["x%evil.test@b.test", "evil.test!x@b.test", "a!b%c@B.test"] {
+                assert!(!p.rcpt_ok(r), "{r}");
+            }
+            assert!(p.rcpt_ok("x+tag@b.test"));
+            assert!(policy(&["--accept-rcpt-domains", "evil.test"]).rcpt_ok("x@evil.test"));
+            assert!(!policy(&["--accept-rcpt-domains", "evil.test"]).rcpt_ok("y%z@evil.test"));
+            assert!(policy(&["--accept-rcpt-domains", "*"]).rcpt_ok("x%evil.test@b.test"));
+
+            let f = Fixture::with_policy("pol-routed", policy(&[]));
+            let all = item(
+                &f,
+                "alice@a.test",
+                &["x%evil.test@b.test", "evil.test!x@b.test"],
+            );
+            let part = item(&f, "alice@a.test", &["bob@b.test", "x%evil.test@b.test"]);
+            f.pass().await;
+            assert_eq!(set_aside(&f, &all)["reason"], "no accepted recipient");
+            assert_eq!(last_call(&f), "-oi -f alice@a.test bob@b.test");
+            let dropped: Vec<_> = f
+                .exceptions()
+                .into_iter()
+                .filter(|r| r["evidence"] == "recipients_dropped")
+                .collect();
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(dropped[0]["fp"], part);
+            assert_eq!(
+                dropped[0]["rcpts"],
+                serde_json::json!(["x%evil.test@b.test"])
+            );
+        }
+
+        /// Default sender rule: a peer may not send as an address in this
+        /// Station's own domain, or as one with no domain. Bounces pass.
+        #[tokio::test]
+        async fn sender_in_own_domain_is_set_aside_by_default() {
+            let _serial = SERIAL.lock().await;
+            let f = Fixture::with_policy("pol-sender", policy(&[]));
+            let spoof = item(&f, "captain@B.test", &["bob@b.test"]);
+            let bare = item(&f, "root", &["bob@b.test"]);
+            let bounce = item(&f, "<>", &["bob@b.test"]);
+            given(&f, "testa", &spoof);
+            f.pass().await;
+            f.pass().await;
+            let handed = f.jsonl("handed-to-postfix.jsonl");
+            assert_eq!(handed.len(), 1);
+            assert_eq!(handed[0]["fp"], bounce);
+            let rec = set_aside(&f, &spoof);
+            assert_eq!(rec["reason"], "sender not permitted for the sending peer");
+            assert_eq!(rec["sender"], "captain@B.test");
+            assert_eq!(rec["peers"], serde_json::json!(["testa"]));
+            assert_eq!(
+                set_aside(&f, &bare)["reason"],
+                "sender not permitted for the sending peer"
+            );
+            assert_eq!(f.exceptions().len(), 2);
+            assert_eq!(f.calls(), 1);
+        }
+
+        /// Per-peer sender domains. `testa` may send for `a.test` only;
+        /// `testc` has no entry and keeps the default rule.
+        #[tokio::test]
+        async fn per_peer_sender_domains() {
+            let _serial = SERIAL.lock().await;
+            let f = Fixture::with_policy(
+                "pol-peer",
+                policy(&["--peer-senders", "testa=a.test+a2.test"]),
+            );
+            let ok = item(&f, "alice@a.test", &["bob@b.test"]);
+            let ok2 = item(&f, "alice@A2.test", &["bob@b.test"]);
+            let wrong = item(&f, "mallory@c.test", &["bob@b.test"]);
+            let other_peer = item(&f, "carol@c.test", &["bob@b.test"]);
+            let both = item(&f, "dave@c.test", &["bob@b.test"]);
+            let unknown = item(&f, "alice@a.test", &["carol@b.test"]);
+            let bounce = item(&f, "<>", &["carol@b.test"]);
+            for fp in [&ok, &ok2, &wrong, &both] {
+                given(&f, "testa", fp);
+            }
+            given(&f, "testc", &other_peer);
+            given(&f, "testc", &both);
+            f.pass().await;
+            f.pass().await;
+            let handed: Vec<String> = f
+                .jsonl("handed-to-postfix.jsonl")
+                .iter()
+                .map(|r| r["fp"].as_str().unwrap().to_string())
+                .collect();
+            for fp in [&ok, &ok2, &other_peer, &both, &bounce] {
+                assert!(handed.contains(fp), "{fp} should be handed over");
+            }
+            assert_eq!(handed.len(), 5);
+            let rec = set_aside(&f, &wrong);
+            assert_eq!(rec["reason"], "sender not permitted for the sending peer");
+            assert_eq!(rec["peers"], serde_json::json!(["testa"]));
+            assert_eq!(
+                set_aside(&f, &unknown)["reason"],
+                "sending peer not recorded"
+            );
+            assert_eq!(f.exceptions().len(), 2);
+        }
+
+        /// `*=` sets the rule for peers without their own entry, and `*=*`
+        /// together with `--accept-rcpt-domains *` hands everything over.
+        #[tokio::test]
+        async fn star_peer_entry_is_the_fallback() {
+            let _serial = SERIAL.lock().await;
+            let f = Fixture::with_policy(
+                "pol-fallback",
+                policy(&["--peer-senders", "*=a.test,testc=*"]),
+            );
+            let a_ok = item(&f, "alice@a.test", &["bob@b.test"]);
+            let a_no = item(&f, "zed@z.test", &["bob@b.test"]);
+            let c_any = item(&f, "captain@b.test", &["bob@b.test"]);
+            given(&f, "testa", &a_ok);
+            given(&f, "testa", &a_no);
+            given(&f, "testc", &c_any);
+            f.pass().await;
+            assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 2);
+            set_aside(&f, &a_no);
+
+            // Only a `*` entry: no recorded peer is needed.
+            let f = Fixture::with_policy(
+                "pol-open",
+                policy(&["--peer-senders", "*=*", "--accept-rcpt-domains", "*"]),
+            );
+            item(&f, "captain@b.test", &["x@elsewhere.test"]);
+            item(&f, "root", &["root"]);
+            f.pass().await;
+            assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 2);
+            assert!(f.exceptions().is_empty());
+        }
+
+        /// No local domain and nothing accepted: items are held, not set
+        /// aside, so a missing setting loses no mail.
+        #[tokio::test]
+        async fn without_any_accepted_domain_items_are_held() {
+            let _serial = SERIAL.lock().await;
+            let none = DeliveryPolicy {
+                local: BTreeSet::new(),
+                relay: DomainSet::none(),
+                peer_senders: HashMap::new(),
+            };
+            assert!(none.accepts_nothing());
+            let mut f = Fixture::with_policy("pol-held", none);
+            let fp = item(&f, "alice@a.test", &["bob@b.test"]);
+            let junk = f.hold(b"junk\n\n");
+            f.pass().await;
+            f.pass().await;
+            assert_eq!(f.calls(), 0);
+            assert!(f.exceptions().is_empty());
+            assert!(fs::read_dir(f.spool.delivered()).unwrap().next().is_none());
+            // With a policy, the same store is processed as usual.
+            f.spool.policy = policy(&[]);
+            f.pass().await;
+            assert_eq!(f.jsonl("handed-to-postfix.jsonl")[0]["fp"], fp);
+            assert!(f.marker(&format!("{junk}.rejected")).is_file());
+        }
+
+        #[test]
+        fn givers_are_recorded_once_per_peer_for_stored_items_only() {
+            let f = Fixture::with_policy("pol-givers", policy(&[]));
+            let fp = "ab".repeat(32);
+            given(&f, "testa", &fp);
+            given(&f, "testa", &fp);
+            given(&f, "testc", &fp);
+            assert_eq!(f.spool.givers(&fp), ["testa", "testc"]);
+            let refused = session::CustodyEvent {
+                index: 0,
+                fp: "cd".repeat(32),
+                size: 1,
+                status: oceanmail_station::ocp::wire::CustodyStatus::Refused,
+                repeat: false,
+            };
+            f.spool.note_givers("testa", std::slice::from_ref(&refused));
+            assert!(f.spool.givers(&refused.fp).is_empty());
+            // Already handed over: a repeat custody slip adds nothing.
+            let done = "ef".repeat(32);
+            fs::write(f.marker(&done), b"").unwrap();
+            given(&f, "testa", &done);
+            assert!(f.spool.givers(&done).is_empty());
+        }
+
+        fn parse(argv: &[&str]) -> Result<DeliveryPolicy, String> {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            DeliveryPolicy::from_args(&Args::parse(&argv).unwrap())
+        }
+
+        #[test]
+        fn policy_options() {
+            let dir = std::env::temp_dir().join(format!(
+                "oceanmail-ocp-policy-conf-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let conf = dir.join("station.conf");
+            fs::write(
+                &conf,
+                "# setup\ngrid_name=testb\nmail_domain=Boat.Example\n",
+            )
+            .unwrap();
+            let conf = conf.to_str().unwrap();
+
+            // The default: the Station's own domain from station.conf,
+            // nothing for relay, no per-peer entry.
+            let p = parse(&["--station-conf", conf]).unwrap();
+            assert_eq!(p.local, BTreeSet::from(["boat.example".to_string()]));
+            assert!(p.relay.is_empty() && p.peer_senders.is_empty());
+            assert!(!p.accepts_nothing());
+            assert!(p.rcpt_ok("bob@boat.example") && !p.rcpt_ok("bob@localhost"));
+
+            // --local-domains replaces the file.
+            let p = parse(&[
+                "--station-conf",
+                "/nonexistent",
+                "--local-domains",
+                "x.test,y.test",
+            ])
+            .unwrap();
+            assert_eq!(p.local.len(), 2);
+
+            // A named file that cannot be used is an error, never "accept".
+            assert!(parse(&["--station-conf", "/nonexistent/station.conf"]).is_err());
+            let empty = dir.join("empty.conf");
+            fs::write(&empty, "grid_name=testb\n").unwrap();
+            assert!(parse(&["--station-conf", empty.to_str().unwrap()]).is_err());
+
+            for bad in [
+                vec!["--local-domains", "*"],
+                vec!["--local-domains", "a.test,,b.test"],
+                vec!["--local-domains", "a b.test"],
+                vec![
+                    "--local-domains",
+                    "x.test",
+                    "--accept-rcpt-domains",
+                    "-x.test",
+                ],
+                vec!["--local-domains", "x.test", "--peer-senders", "testa"],
+                vec![
+                    "--local-domains",
+                    "x.test",
+                    "--peer-senders",
+                    "TestA=a.test",
+                ],
+                vec![
+                    "--local-domains",
+                    "x.test",
+                    "--peer-senders",
+                    "testa=a.test,testa=b.test",
+                ],
+                vec!["--local-domains", "x.test", "--peer-senders", "testa="],
+            ] {
+                assert!(parse(&bad).is_err(), "{bad:?} should be refused");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn station_conf_mail_domain() {
+            assert_eq!(
+                conf_mail_domain("grid_name=a\nmail_domain=a.test\n").as_deref(),
+                Some("a.test")
+            );
+            assert_eq!(
+                conf_mail_domain("mail_domain=\"A.Test\"\n").as_deref(),
+                Some("a.test")
+            );
+            assert_eq!(conf_mail_domain("grid_name=a\n"), None);
+            assert_eq!(conf_mail_domain("mail_domain=\n"), None);
+            assert_eq!(conf_mail_domain("#mail_domain=a.test\n"), None);
+        }
     }
 
     /// Helios B1: `sendmail` took the item but the `handed_to_postfix`
