@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- `repair_store::DurableRepairs`: applies each ADR-005 delivery-repair event and saves the new state in the same transaction, returning load and save errors; restart test covers probe, back-off and re-injection (#159).
 - `scheduler_store::DurableScheduler`: route backoff and Band 2 fairness state saved to the scheduler store after every change, with failed saves returned as errors (station #158). Not wired into the daemon yet (#7/#21).
 
 ### Removed
