@@ -13,7 +13,7 @@ use oceanmail_station::status_api::{build_status_router, StatusApiState};
 use oceanmail_station::{
     build_health_router, build_router, default_state_db_path, default_station_name,
     initialize_station, now_unix, parse_loopback_bind, parse_postqueue_json_lines,
-    reconcile_outbound_snapshot, AnyError, AppState,
+    reconcile_outbound_snapshot, require_station_status_read, AnyError, AppState,
 };
 use serde::Serialize;
 use std::{env, io, path::PathBuf, sync::Arc};
@@ -199,8 +199,9 @@ async fn main() -> Result<(), AnyError> {
                 ca_sha256: ca_sha256.clone(),
             }))
     };
-    // Authenticated routes only (plus health). Legacy unauthenticated lab
-    // diagnostics are never mounted on the LAN listener.
+    // The LAN listener gets authenticated routes only (plus health). The
+    // loopback diagnostics below are never mounted there.
+    let loopback_auth = auth.clone();
     let authenticated = authenticated_router(auth);
 
     // Stop signal for the LAN listener, and its task, so a failed LAN
@@ -228,16 +229,24 @@ async fn main() -> Result<(), AnyError> {
         }));
     }
 
-    let app = build_router(state)
-        .merge(authenticated)
+    // Station #116: loopback diagnostics need a StationStatusRead credential.
+    // Only /api/v1/health is public.
+    let diagnostics = axum::Router::new()
         .route("/api/v1/security/storage", get(storage_security))
         .route(
             "/api/v1/queues/outbound/observer",
             get(queue_observer_status),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            loopback_auth.clone(),
+            require_station_status_read,
+        ));
+    let app = build_router(state, loopback_auth)
+        .merge(authenticated)
+        .merge(diagnostics)
         .layer(Extension(observer_status))
         // Host/Origin guard for the loopback listener (station #11). Not
-        // authentication; authenticated routes still check credentials.
+        // authentication; every route but health also checks credentials.
         .layer(axum::middleware::from_fn(oceanmail_station::loopback_guard));
 
     let listener = TcpListener::bind(bind).await?;

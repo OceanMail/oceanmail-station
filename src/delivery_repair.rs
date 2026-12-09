@@ -28,7 +28,9 @@
 //! from the caller. What counts as positive or negative evidence (receipt
 //! trust, signatures) is decided before an event reaches this module.
 //! Times are caller-supplied Unix seconds. Nothing here sends anything or is
-//! called by the daemon yet.
+//! called by the daemon yet. Apply events through
+//! [`crate::repair_store::DurableRepairs`], which saves every transition
+//! before returning it, so repair survives a restart.
 
 use std::fmt;
 

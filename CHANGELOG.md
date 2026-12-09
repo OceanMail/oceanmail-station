@@ -6,10 +6,20 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ## [Unreleased]
 
+### Added
+
+- `repair_store::DurableRepairs`: applies each ADR-005 delivery-repair event and saves the new state in the same transaction, returning load and save errors; restart test covers probe, back-off and re-injection (#159).
+- `scheduler_store::DurableScheduler`: route backoff and Band 2 fairness state saved to the scheduler store after every change, with failed saves returned as errors (station #158). Not wired into the daemon yet (#7/#21).
+- Account departure (ADR-015 §5): a `station_admin` principal sets, changes or cancels an account's departure date with `GET`/`PUT`/`DELETE /api/v1/accounts/{account}/departure`, and the Station's default grace (30 days) with `/api/v1/accounts/departure-policy`. From the departure time the account's grants authorize nothing. Grace below 7 days needs the account holder's confirmation. Purge is not implemented yet. (#136)
+
 ### Removed
 
 - UUCP mail path: `oceanmail-hermes-uucpd` package (HERMES `uucpd`/`uuport` and the temporary HERMES patch), the Rhizomatica Taylor UUCP fork build (`BUILD_UUCP`), `oceanmail-uucpd.service`, `oceanmail-uucp-poll.timer`, `rmail`, the UUCP setup in `oceanmail-station-setup`/`oceanmail-peer`, and the UUCP-to-OCP package upgrade step.
 - UUCP evidence tools `oceanmail-uucp-evidence`, `oceanmail-remote-receipt-evidence`, `oceanmail-returned-receipt-evidence`; the Phase 1-4I UUCP lab scripts and images; HERMES regression CI; S0 arms C1 (UUCP) and E3 (NNCP) and the UUCP/NNCP 64-hop chain.
+
+### Security
+
+- Loopback diagnostic routes `/api/v1/station`, `/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`, `/api/v1/queues/outbound/observer` and `/api/v1/security/storage` require a `station_status_read` credential (401 without one, 403 without the permission). `/api/v1/health` stays public. Lab and CI scripts use a per-run laboratory token (`scripts/lab-auth.sh`). (#116)
 
 ### Changed
 

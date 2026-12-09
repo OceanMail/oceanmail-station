@@ -20,10 +20,18 @@
 //! so u64 times round-trip exactly; SQLite integers are signed 64-bit. The
 //! repair policy is not stored: it comes from the caller at load time.
 //!
+//! [`DurableRepairs`] is the way to change repair state: it loads a
+//! message's row, applies one [`RepairEvent`] and calls [`save`] before it
+//! returns, in one transaction, so a restart resumes at the last applied
+//! event. A failed load or save is returned, never dropped, and the store
+//! keeps the previous state.
+//!
 //! The daemon only creates the table and loads it once at start
 //! ([`crate::scheduling_state`]); nothing acts on it yet.
 
-use crate::delivery_repair::{Repair, RepairPolicy, RepairSnapshot, RepairState};
+use crate::delivery_repair::{
+    Repair, RepairAction, RepairError, RepairEvent, RepairPolicy, RepairSnapshot, RepairState,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fmt;
 
@@ -208,6 +216,109 @@ pub fn load_all(
     Ok(out)
 }
 
+/// A failed [`DurableRepairs`] call. In every case the store still holds
+/// the state from before the call.
+#[derive(Debug)]
+pub enum DurableRepairError {
+    /// The event does not fit the stored state; nothing changed.
+    Repair(RepairError),
+    /// The state could not be loaded or saved. The transition is not
+    /// durable and the caller must not act on it. Applying the same event
+    /// again starts from the stored state, so a retry is safe.
+    Store(StoreError),
+}
+
+impl fmt::Display for DurableRepairError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DurableRepairError::Repair(e) => write!(f, "repair event refused: {e:?}"),
+            DurableRepairError::Store(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for DurableRepairError {}
+
+impl From<StoreError> for DurableRepairError {
+    fn from(e: StoreError) -> Self {
+        DurableRepairError::Store(e)
+    }
+}
+
+impl From<rusqlite::Error> for DurableRepairError {
+    fn from(e: rusqlite::Error) -> Self {
+        DurableRepairError::Store(StoreError::Sqlite(e))
+    }
+}
+
+/// Delivery repair state for every message, saved to the repair store on
+/// every transition.
+///
+/// Nothing is cached: each call reads the stored row, so the store is the
+/// only copy and a restart cannot lose a transition that was reported as
+/// applied. [`Self::apply`] writes only when the state changed; an event a
+/// terminal state absorbs writes nothing.
+#[derive(Debug)]
+pub struct DurableRepairs {
+    connection: Connection,
+    policy: RepairPolicy,
+}
+
+impl DurableRepairs {
+    /// Create the table if missing. The policy applies to every stored
+    /// repair when it is read, as for [`load`].
+    pub fn open(connection: Connection, policy: RepairPolicy) -> Result<Self, StoreError> {
+        initialize(&connection)?;
+        Ok(Self { connection, policy })
+    }
+
+    /// The stored repair for `message`, or a new one (`NotSent`) when
+    /// nothing is stored. A corrupt row is an error, never a new repair.
+    pub fn get(&self, message: &str) -> Result<Repair, StoreError> {
+        Ok(load(&self.connection, self.policy, message)?
+            .unwrap_or_else(|| Repair::new(self.policy)))
+    }
+
+    /// See [`Repair::next_action`], for the stored state.
+    pub fn next_action(&self, message: &str, now: u64) -> Result<RepairAction, StoreError> {
+        Ok(self.get(message)?.next_action(now))
+    }
+
+    /// Apply `event` to the stored state of `message` and save the result
+    /// before returning it. The read, the transition and the write are one
+    /// transaction. On any error nothing is saved.
+    pub fn apply(
+        &mut self,
+        message: &str,
+        event: RepairEvent,
+    ) -> Result<Repair, DurableRepairError> {
+        // Immediate: take the write lock before reading, so another
+        // connection cannot change the row between the read and the write.
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stored = load(&transaction, self.policy, message)?;
+        let mut repair = stored.unwrap_or_else(|| Repair::new(self.policy));
+        let before = repair.snapshot();
+        repair.apply(event).map_err(DurableRepairError::Repair)?;
+        if stored.is_none() || repair.snapshot() != before {
+            save(&transaction, message, &repair)?;
+        }
+        transaction.commit()?;
+        Ok(repair)
+    }
+
+    /// Every stored repair, as [`load_all`].
+    pub fn all(&self) -> Result<Vec<(String, Repair)>, StoreError> {
+        load_all(&self.connection, self.policy)
+    }
+
+    /// Give the connection back, for example to reopen it in a test.
+    pub fn into_connection(self) -> Connection {
+        self.connection
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +445,226 @@ mod tests {
         save(&c, "m", &r).unwrap();
         initialize(&c).unwrap();
         assert_eq!(load(&c, policy(), "m").unwrap(), Some(r));
+    }
+
+    fn temp_db() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("oceanmail-repair-{}.sqlite", uuid::Uuid::new_v4()))
+    }
+
+    /// Open the file again, as a restarted Station would.
+    fn restart(repairs: DurableRepairs, path: &std::path::Path) -> DurableRepairs {
+        drop(repairs.into_connection());
+        DurableRepairs::open(Connection::open(path).unwrap(), policy()).unwrap()
+    }
+
+    #[test]
+    fn restart_resumes_probe_backoff_and_reinjection() {
+        use RepairAction as A;
+        use RepairState as S;
+        let path = temp_db();
+        let mut d = DurableRepairs::open(Connection::open(&path).unwrap(), policy()).unwrap();
+        let m = "msg-1";
+        assert_eq!(d.next_action(m, 0).unwrap(), A::SendFirst);
+        // (event, state after it, next action at `now`)
+        let steps = [
+            (
+                RepairEvent::HandedOff { epoch: 1, at: 100 },
+                S::Waiting { epoch: 1, at: 100 },
+                (3_700, A::Probe { epoch: 1 }),
+            ),
+            (
+                RepairEvent::ProbeSent { at: 3_700 },
+                S::Probing {
+                    epoch: 1,
+                    at: 3_700,
+                },
+                (3_700, A::WaitUntil { until: 7_300 }),
+            ),
+            (
+                RepairEvent::ProbeUnanswered { at: 7_300 },
+                S::BackingOff {
+                    epoch: 1,
+                    next_probe_at: 7_900,
+                },
+                (7_899, A::WaitUntil { until: 7_900 }),
+            ),
+            (
+                RepairEvent::ProbeSent { at: 7_900 },
+                S::Probing {
+                    epoch: 1,
+                    at: 7_900,
+                },
+                (7_900, A::WaitUntil { until: 11_500 }),
+            ),
+            (
+                RepairEvent::ProbeUnanswered { at: 11_500 },
+                S::BackingOff {
+                    epoch: 1,
+                    next_probe_at: 12_700,
+                },
+                (12_700, A::Probe { epoch: 1 }),
+            ),
+            (
+                RepairEvent::ProbeSent { at: 12_700 },
+                S::Probing {
+                    epoch: 1,
+                    at: 12_700,
+                },
+                (12_700, A::WaitUntil { until: 16_300 }),
+            ),
+            (
+                RepairEvent::NegativeEvidence,
+                S::ReinjectionDue { epoch: 1 },
+                (12_800, A::Reinject { epoch: 2 }),
+            ),
+            (
+                RepairEvent::HandedOff {
+                    epoch: 2,
+                    at: 13_000,
+                },
+                S::Waiting {
+                    epoch: 2,
+                    at: 13_000,
+                },
+                (13_000, A::WaitUntil { until: 16_600 }),
+            ),
+            (
+                RepairEvent::ProbeSent { at: 16_600 },
+                S::Probing {
+                    epoch: 2,
+                    at: 16_600,
+                },
+                (16_600, A::WaitUntil { until: 20_200 }),
+            ),
+            (
+                RepairEvent::NegativeEvidence,
+                S::ReinjectionDue { epoch: 2 },
+                (16_700, A::Reinject { epoch: 3 }),
+            ),
+            (
+                RepairEvent::HandedOff {
+                    epoch: 3,
+                    at: 17_000,
+                },
+                S::Waiting {
+                    epoch: 3,
+                    at: 17_000,
+                },
+                (17_000, A::WaitUntil { until: 20_600 }),
+            ),
+            (
+                // Re-injection bound (2) reached.
+                RepairEvent::NegativeEvidence,
+                S::NeedsAttention { epoch: 3 },
+                (17_100, A::AskUser),
+            ),
+            (
+                RepairEvent::PositiveEvidence,
+                S::Delivered,
+                (17_200, A::Done),
+            ),
+        ];
+        for (event, state, (now, action)) in steps {
+            let applied = d.apply(m, event).unwrap();
+            assert_eq!(applied.state(), state, "after {event:?}");
+            d = restart(d, &path);
+            let restored = d.get(m).unwrap();
+            assert_eq!(restored, applied, "restart after {event:?}");
+            assert_eq!(d.next_action(m, now).unwrap(), action, "after {event:?}");
+        }
+        // A stale epoch-2 handoff after delivery stays suppressed.
+        let tomb = d
+            .apply(m, RepairEvent::HandedOff { epoch: 2, at: 1 })
+            .unwrap();
+        assert!(tomb.suppresses_reinjection());
+        d = restart(d, &path);
+        assert_eq!(d.get(m).unwrap().state(), S::Delivered);
+        drop(d);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refused_event_saves_nothing() {
+        let mut d = DurableRepairs::open(Connection::open_in_memory().unwrap(), policy()).unwrap();
+        assert!(matches!(
+            d.apply("m", RepairEvent::ProbeSent { at: 1 }),
+            Err(DurableRepairError::Repair(RepairError::Unexpected))
+        ));
+        assert!(d.all().unwrap().is_empty());
+        d.apply("m", RepairEvent::HandedOff { epoch: 1, at: 5 })
+            .unwrap();
+        assert!(d
+            .apply("m", RepairEvent::HandedOff { epoch: 2, at: 6 })
+            .is_err());
+        assert_eq!(
+            d.get("m").unwrap().state(),
+            RepairState::Waiting { epoch: 1, at: 5 }
+        );
+    }
+
+    #[test]
+    fn failed_save_is_returned_and_retry_applies_once() {
+        let mut d = DurableRepairs::open(Connection::open_in_memory().unwrap(), policy()).unwrap();
+        d.apply("m", RepairEvent::HandedOff { epoch: 1, at: 5 })
+            .unwrap();
+        let c = d.into_connection();
+        c.execute_batch(
+            "CREATE TRIGGER no_update BEFORE UPDATE ON delivery_repair \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        let mut d = DurableRepairs::open(c, policy()).unwrap();
+        assert!(matches!(
+            d.apply("m", RepairEvent::ProbeSent { at: 4_000 }),
+            Err(DurableRepairError::Store(StoreError::Sqlite(_)))
+        ));
+        assert_eq!(
+            d.get("m").unwrap().state(),
+            RepairState::Waiting { epoch: 1, at: 5 }
+        );
+        let c = d.into_connection();
+        c.execute_batch("DROP TRIGGER no_update;").unwrap();
+        let mut d = DurableRepairs::open(c, policy()).unwrap();
+        let r = d.apply("m", RepairEvent::ProbeSent { at: 4_000 }).unwrap();
+        assert_eq!(
+            r.state(),
+            RepairState::Probing {
+                epoch: 1,
+                at: 4_000
+            }
+        );
+        assert_eq!(d.get("m").unwrap(), r);
+    }
+
+    #[test]
+    fn corrupt_row_is_an_error_not_a_new_repair() {
+        let c = db();
+        c.execute(
+            "INSERT INTO delivery_repair VALUES ('m', 'waiting', NULL, '5', '0')",
+            [],
+        )
+        .unwrap();
+        let mut d = DurableRepairs::open(c, policy()).unwrap();
+        assert!(matches!(d.get("m"), Err(StoreError::Corrupt(_))));
+        assert!(matches!(
+            d.apply("m", RepairEvent::HandedOff { epoch: 1, at: 9 }),
+            Err(DurableRepairError::Store(StoreError::Corrupt(_)))
+        ));
+        assert!(matches!(d.next_action("m", 0), Err(StoreError::Corrupt(_))));
+    }
+
+    #[test]
+    fn absorbed_event_does_not_write() {
+        let mut d = DurableRepairs::open(Connection::open_in_memory().unwrap(), policy()).unwrap();
+        d.apply("m", RepairEvent::UserCancel).unwrap();
+        let c = d.into_connection();
+        c.execute_batch(
+            "CREATE TRIGGER no_write BEFORE UPDATE ON delivery_repair \
+             BEGIN SELECT RAISE(ABORT, 'unexpected write'); END;",
+        )
+        .unwrap();
+        let mut d = DurableRepairs::open(c, policy()).unwrap();
+        let r = d.apply("m", RepairEvent::PositiveEvidence).unwrap();
+        assert_eq!(r.state(), RepairState::Cancelled);
     }
 }
