@@ -31,6 +31,11 @@ architecture-specific assumptions:
 - `rusqlite` with the bundled SQLite feature compiles its C on the target via
   the `cc` crate, so a C compiler for the target is required to build (present
   on the GitHub-hosted runners used above).
+- `liblzma` (station #111, xz OCP mail items) builds its bundled liblzma C
+  source the same way (`static` feature) and is used only through the crate's
+  safe stream API. The xz format is byte-oriented and fixed across targets.
+  Same-bytes output across amd64 and arm64 is expected from one pinned liblzma
+  version but is not checked by a test; only same-target determinism is.
 
 If a future change adds FFI, raw byte parsing of a binary wire format, or
 pointer-width-dependent casts, add an explicit portability note here and ensure

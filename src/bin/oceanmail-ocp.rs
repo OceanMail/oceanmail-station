@@ -61,8 +61,10 @@
 //!
 //! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
 //! `rcpt <address>\n` per recipient, an empty line, then the RFC 5322
-//! message. Custody is not delivery: handing an item to Postfix is logged as
-//! `handed_to_postfix` only.
+//! message. `OCEANMAIL-MAIL 2` (station #111, ADR-014) has the same header
+//! and an xz stream of the message in its place; `enqueue` writes it unless
+//! it is not smaller than version 1. Custody is not delivery: handing an
+//! item to Postfix is logged as `handed_to_postfix` only.
 
 use oceanmail_station::ocp::{
     session::{
@@ -73,6 +75,7 @@ use oceanmail_station::ocp::{
     tnc, wire,
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
@@ -716,6 +719,17 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 // --- Station mail path ---------------------------------------------------------------------
 
 const MAIL_MAGIC: &str = "OCEANMAIL-MAIL 1";
+/// Station #111 (ADR-014, project #38 stage C): same header as version 1,
+/// the message as one xz stream (`xz_compress`).
+const MAIL_MAGIC_XZ: &str = "OCEANMAIL-MAIL 2";
+/// Largest message a version 2 item may decompress to. The Station has no
+/// configured mail size limit (`--max-item-bytes` caps item bytes on the
+/// link, not the message), so this is the fixed bound (Primary's ruling on
+/// station #111). A larger output is refused and the item is set aside.
+const MAX_MAIL_BYTES: usize = 32 * 1024 * 1024;
+/// Decoder memory limit. Preset 9 needs about 65 MiB (64 MiB dictionary);
+/// a stream that asks for more is refused rather than decoded.
+const XZ_DECODER_MEMLIMIT: u64 = 96 * 1024 * 1024;
 const EX_USAGE: u8 = 64;
 const EX_DATAERR: u8 = 65;
 const EX_TEMPFAIL: u8 = 75;
@@ -749,30 +763,155 @@ fn valid_peer(p: &str) -> bool {
         && !p.starts_with('-')
 }
 
-/// Build an OCP mail item. `sender` "" or "<>" is the null sender.
+/// Build a version 1 (uncompressed) OCP mail item. `sender` "" or "<>" is
+/// the null sender.
 fn mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
+    mail_item_with(MAIL_MAGIC, sender, rcpts, message)
+}
+
+fn mail_item_with(magic: &str, sender: &str, rcpts: &[String], body: &[u8]) -> Vec<u8> {
     let sender = if sender.is_empty() { "<>" } else { sender };
-    let mut out = format!("{MAIL_MAGIC}\nfrom {sender}\n");
+    let mut out = format!("{magic}\nfrom {sender}\n");
     for r in rcpts {
         out.push_str(&format!("rcpt {r}\n"));
     }
     out.push('\n');
     let mut v = out.into_bytes();
-    v.extend_from_slice(message);
+    v.extend_from_slice(body);
     v
 }
 
-/// Parse an OCP mail item into (sender, recipients, message).
-fn parse_mail_item(item: &[u8]) -> Result<(String, Vec<String>, &[u8]), String> {
+/// The item `enqueue` queues: version 2 (xz) when it is smaller than
+/// version 1, otherwise version 1 (Primary's ruling on station #111). The
+/// result is a function of the inputs only, so the fingerprint is stable.
+/// A compression error falls back to version 1: the mail still goes. A
+/// message over `MAX_MAIL_BYTES` also stays version 1, because the
+/// delivering Station would set a larger version 2 item aside.
+fn compressed_mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
+    let v1 = mail_item(sender, rcpts, message);
+    if message.len() > MAX_MAIL_BYTES {
+        return v1;
+    }
+    match xz_compress(message) {
+        Ok(xz) => {
+            let v2 = mail_item_with(MAIL_MAGIC_XZ, sender, rcpts, &xz);
+            if v2.len() < v1.len() {
+                v2
+            } else {
+                v1
+            }
+        }
+        Err(e) => {
+            log("enqueue", &format!("xz: {e}; queued uncompressed"));
+            v1
+        }
+    }
+}
+
+/// The message as one xz stream: LZMA2 preset 9|extreme, CRC64 check, as
+/// `uuxcomp_like` in `lab/s0-sim/corpus.py` but with every header kept
+/// (DKIM must survive). Deterministic: liblzma is bundled at a pinned
+/// version and runs single-threaded, so the same input gives the same bytes.
+fn xz_compress(message: &[u8]) -> Result<Vec<u8>, String> {
+    use liblzma::stream::{Action, Check, Status, Stream, PRESET_EXTREME};
+    let mut s =
+        Stream::new_easy_encoder(9 | PRESET_EXTREME, Check::Crc64).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(message.len() / 2 + 64);
+    loop {
+        let consumed = s.total_in() as usize;
+        if out.len() == out.capacity() {
+            out.reserve(out.capacity().max(4096));
+        }
+        match s
+            .process_vec(&message[consumed..], &mut out, Action::Finish)
+            .map_err(|e| e.to_string())?
+        {
+            Status::StreamEnd => return Ok(out),
+            Status::MemNeeded => return Err("encoder made no progress".into()),
+            Status::Ok | Status::GetCheck => {}
+        }
+    }
+}
+
+/// Why a version 2 body did not decompress.
+#[derive(Debug, PartialEq)]
+enum XzError {
+    /// The output passed this many bytes (the cap): refused, possibly a
+    /// decompression bomb.
+    TooLarge(usize),
+    /// Not one valid xz stream (corrupt, truncated, failed check, trailing
+    /// bytes, or over the decoder memory limit).
+    Bad(String),
+}
+
+impl std::fmt::Display for XzError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            XzError::TooLarge(cap) => write!(f, "message over {cap} bytes decompressed"),
+            XzError::Bad(e) => write!(f, "bad xz body ({e})"),
+        }
+    }
+}
+
+/// Decompress one xz stream into at most `cap` bytes. The integrity check
+/// is verified; anything after the stream is an error. The output never
+/// grows past `cap + 1` bytes, whatever the stream claims.
+fn xz_decompress(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
+    use liblzma::stream::{Action, Status, Stream};
+    let mut s = Stream::new_stream_decoder(XZ_DECODER_MEMLIMIT, 0)
+        .map_err(|e| XzError::Bad(e.to_string()))?;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let consumed = s.total_in() as usize;
+        if out.len() > cap {
+            return Err(XzError::TooLarge(cap));
+        }
+        if out.len() == out.capacity() {
+            // Grow in steps, never past one byte over the cap.
+            let room = (cap + 1 - out.len()).min(out.capacity().max(64 * 1024));
+            out.reserve_exact(room);
+        }
+        let status = s
+            .process_vec(&body[consumed..], &mut out, Action::Finish)
+            .map_err(|e| XzError::Bad(e.to_string()))?;
+        if out.len() > cap {
+            return Err(XzError::TooLarge(cap));
+        }
+        match status {
+            Status::StreamEnd => {
+                return if s.total_in() as usize == body.len() {
+                    Ok(out)
+                } else {
+                    Err(XzError::Bad("bytes after the xz stream".into()))
+                };
+            }
+            // No progress with room left for output: the input ended
+            // before the stream did.
+            Status::MemNeeded => return Err(XzError::Bad("truncated xz stream".into())),
+            Status::Ok | Status::GetCheck => {}
+        }
+    }
+}
+
+/// A parsed mail item: sender, recipients and the message (decompressed for
+/// version 2, borrowed from the item for version 1).
+type MailItem<'a> = (String, Vec<String>, Cow<'a, [u8]>);
+
+/// Parse an OCP mail item (version 1 or 2) into (sender, recipients,
+/// message). A version 2 message is decompressed, bounded by
+/// `MAX_MAIL_BYTES`.
+fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, String> {
     let end = item
         .windows(2)
         .position(|w| w == b"\n\n")
         .ok_or("no header end")?;
     let head = std::str::from_utf8(&item[..end]).map_err(|_| "header not UTF-8")?;
     let mut lines = head.split('\n');
-    if lines.next() != Some(MAIL_MAGIC) {
-        return Err("not an OCEANMAIL-MAIL 1 item".into());
-    }
+    let compressed = match lines.next() {
+        Some(MAIL_MAGIC) => false,
+        Some(MAIL_MAGIC_XZ) => true,
+        _ => return Err("not an OCEANMAIL-MAIL 1 or 2 item".into()),
+    };
     let mut sender = None;
     let mut rcpts = Vec::new();
     for l in lines {
@@ -794,7 +933,13 @@ fn parse_mail_item(item: &[u8]) -> Result<(String, Vec<String>, &[u8]), String> 
     if let Some(r) = rcpts.iter().find(|r| !addr_ok(r)) {
         return Err(format!("bad recipient {r:?}"));
     }
-    Ok((sender, rcpts, &item[end + 2..]))
+    let body = &item[end + 2..];
+    let msg = if compressed {
+        Cow::Owned(xz_decompress(body, MAX_MAIL_BYTES).map_err(|e| e.to_string())?)
+    } else {
+        Cow::Borrowed(body)
+    };
+    Ok((sender, rcpts, msg))
 }
 
 /// Longest Message-ID recorded in spool evidence (RFC 5322 line limit).
@@ -876,7 +1021,10 @@ fn do_enqueue(argv: &[String]) -> u8 {
         eprintln!("oceanmail-ocp enqueue: empty message");
         return EX_DATAERR;
     }
-    let item = mail_item(sender, rcpts, &msg);
+    // Compression comes before sealing (ADR-009, ADR-014). Sealing
+    // (ADR-022) is not built yet; when it is, it seals this item here,
+    // after compression, and the fingerprint covers the sealed bytes.
+    let item = compressed_mail_item(sender, rcpts, &msg);
     let dir = Path::new(spool).join("out").join(peer);
     if !dir.is_dir() {
         eprintln!(
@@ -885,8 +1033,26 @@ fn do_enqueue(argv: &[String]) -> u8 {
         );
         return EX_TEMPFAIL;
     }
-    // Time-ordered name; the fingerprint keeps names unique.
-    let fp = oceanmail_station::ocp::wire::fingerprint(&item);
+    match queue_item(&dir, &item) {
+        Ok(name) => {
+            log(
+                "enqueue",
+                &format!("queued {name} for {peer} ({} bytes)", item.len()),
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("oceanmail-ocp enqueue: {e}");
+            EX_TEMPFAIL
+        }
+    }
+}
+
+/// Write `item` durably into the queue directory `dir` and return its name.
+/// The name is time-ordered, and the fingerprint of the item's bytes as
+/// queued (and sent: ocp-draft §2) keeps names unique.
+fn queue_item(dir: &Path, item: &[u8]) -> std::io::Result<String> {
+    let fp = oceanmail_station::ocp::wire::fingerprint(item);
     let name = format!(
         "{:013}-{}",
         SystemTime::now()
@@ -898,25 +1064,15 @@ fn do_enqueue(argv: &[String]) -> u8 {
     let tmp = dir.join(format!(".{name}.tmp"));
     let res = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(&item)?;
+        f.write_all(item)?;
         f.sync_all()?;
         fs::rename(&tmp, dir.join(&name))?;
-        fs::File::open(&dir)?.sync_all()
+        fs::File::open(dir)?.sync_all()
     })();
-    match res {
-        Ok(()) => {
-            log(
-                "enqueue",
-                &format!("queued {name} for {peer} ({} bytes)", item.len()),
-            );
-            0
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            eprintln!("oceanmail-ocp enqueue: {e}");
-            EX_TEMPFAIL
-        }
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    res.map(|()| name)
 }
 
 /// Most distinct hand-off errors recorded per item (station #123).
@@ -1179,7 +1335,7 @@ impl Spool {
                     }
                 });
                 match checked.map(|d| {
-                    parse_mail_item(&d).map(|(s, r, m)| self.record_handed(&fp, &s, &r, m))
+                    parse_mail_item(&d).map(|(s, r, m)| self.record_handed(&fp, &s, &r, &m))
                 }) {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => log("deliver", &format!("{fp}: handed, not recorded: {e}")),
@@ -1239,7 +1395,7 @@ impl Spool {
                     &format!("{fp}: earlier hand-off in doubt; handing over again"),
                 );
             }
-            match self.sendmail(&sender, &rcpts, msg).await {
+            match self.sendmail(&sender, &rcpts, &msg).await {
                 Ok(()) => {
                     // Durable before it counts: a lost marker after a power
                     // cut would hand the same message to Postfix again. The
@@ -1256,7 +1412,7 @@ impl Spool {
                         );
                         return;
                     }
-                    self.record_handed(&fp, &sender, &rcpts, msg);
+                    self.record_handed(&fp, &sender, &rcpts, &msg);
                 }
                 Err(SendError::Refused(e)) => {
                     log("deliver", &format!("{fp}: sendmail: {e}; will retry"));
@@ -1521,7 +1677,7 @@ fn record_call(
         if let Some(st) = st {
             let id = parse_mail_item(&items[i].data)
                 .ok()
-                .and_then(|(_, _, msg)| message_id(msg));
+                .and_then(|(_, _, msg)| message_id(&msg));
             jlog(
                 &clog,
                 with_message_id(
@@ -1613,7 +1769,7 @@ mod mail_item_tests {
         let (s, r, m) = parse_mail_item(&item).unwrap();
         assert_eq!(s, "a@x.test");
         assert_eq!(r, vec!["b@y.test", "c@y.test"]);
-        assert_eq!(m, b"Subject: hi\n\nbody\n\nmore\n");
+        assert_eq!(&*m, b"Subject: hi\n\nbody\n\nmore\n");
         let null = mail_item("", &["b@y.test".into()], b"x");
         assert_eq!(parse_mail_item(&null).unwrap().0, "<>");
     }
@@ -1624,9 +1780,188 @@ mod mail_item_tests {
             let item = mail_item("a@x.test", &[bad.into()], b"x");
             assert!(parse_mail_item(&item).is_err(), "{bad}");
         }
+        assert!(parse_mail_item(b"OCEANMAIL-MAIL 3\nfrom a@x\nrcpt b@y\n\nx").is_err());
+        // Version 2 with a body that is not xz.
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 2\nfrom a@x\nrcpt b@y\n\nx").is_err());
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx").is_err());
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom -f@x\nrcpt b@y\n\nx").is_err());
+    }
+
+    /// Deterministic bytes that do not compress (xorshift).
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn text_message() -> Vec<u8> {
+        let mut m = b"From: a@x.test\r\nTo: b@y.test\r\nMessage-ID: <v2@x.test>\r\n\
+                      DKIM-Signature: v=1; a=ed25519-sha256; d=x.test; s=s; b=abc\r\n\
+                      Subject: noon report\r\n\r\n"
+            .to_vec();
+        for i in 0..40 {
+            m.extend_from_slice(
+                format!("Position report line {i}: all well aboard.\r\n").as_bytes(),
+            );
+        }
+        m
+    }
+
+    /// An xz stream at a fast preset, for inputs too large for preset 9 in
+    /// a debug build. The decoder does not care which preset made it.
+    fn xz_fast(data: &[u8]) -> Vec<u8> {
+        use liblzma::stream::{Action, Check, Status, Stream};
+        let mut s = Stream::new_easy_encoder(0, Check::Crc64).unwrap();
+        let mut out = Vec::with_capacity(data.len() / 100 + 4096);
+        loop {
+            let consumed = s.total_in() as usize;
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity());
+            }
+            if s.process_vec(&data[consumed..], &mut out, Action::Finish)
+                .unwrap()
+                == Status::StreamEnd
+            {
+                return out;
+            }
+        }
+    }
+
+    #[test]
+    fn xz_round_trip_empty_one_byte_incompressible_and_text() {
+        for input in [Vec::new(), b"x".to_vec(), noise(64 * 1024), text_message()] {
+            let xz = xz_compress(&input).unwrap();
+            assert_eq!(&xz[..6], b"\xfd7zXZ\0", "xz stream magic");
+            assert_eq!(&xz[6..8], b"\0\x04", "CRC64 check");
+            assert_eq!(xz_decompress(&xz, MAX_MAIL_BYTES).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn xz_compress_is_deterministic() {
+        let m = text_message();
+        assert_eq!(xz_compress(&m).unwrap(), xz_compress(&m).unwrap());
+        let rcpts = ["b@y.test".to_string()];
+        assert_eq!(
+            compressed_mail_item("a@x.test", &rcpts, &m),
+            compressed_mail_item("a@x.test", &rcpts, &m)
+        );
+    }
+
+    #[test]
+    fn v2_item_round_trip_and_message_id() {
+        let m = text_message();
+        let rcpts = ["b@y.test".to_string(), "c@y.test".to_string()];
+        let item = compressed_mail_item("a@x.test", &rcpts, &m);
+        assert!(
+            item.starts_with(b"OCEANMAIL-MAIL 2\nfrom a@x.test\nrcpt b@y.test\nrcpt c@y.test\n\n")
+        );
+        assert!(item.len() < mail_item("a@x.test", &rcpts, &m).len());
+        let (s, r, msg) = parse_mail_item(&item).unwrap();
+        assert_eq!(s, "a@x.test");
+        assert_eq!(r, rcpts);
+        assert_eq!(&*msg, &m[..], "headers kept whole, DKIM included");
+        assert_eq!(message_id(&msg).as_deref(), Some("<v2@x.test>"));
+    }
+
+    #[test]
+    fn item_that_does_not_shrink_stays_v1() {
+        let rcpts = ["b@y.test".to_string()];
+        for m in [b"x".to_vec(), noise(4096)] {
+            let item = compressed_mail_item("a@x.test", &rcpts, &m);
+            assert_eq!(item, mail_item("a@x.test", &rcpts, &m));
+            assert_eq!(&*parse_mail_item(&item).unwrap().2, &m[..]);
+        }
+    }
+
+    #[test]
+    fn message_over_max_mail_bytes_stays_v1_and_delivers() {
+        let rcpts = ["b@y.test".to_string()];
+        let big = vec![b'a'; MAX_MAIL_BYTES + 1];
+        let item = compressed_mail_item("a@x.test", &rcpts, &big);
+        assert!(item.starts_with(MAIL_MAGIC.as_bytes()));
+        assert_eq!(parse_mail_item(&item).unwrap().2.len(), big.len());
+    }
+
+    #[test]
+    fn decompression_over_the_bound_is_refused() {
+        let zeros = vec![0u8; 1024 * 1024];
+        let xz = xz_fast(&zeros);
+        assert_eq!(xz_decompress(&xz, zeros.len()).unwrap(), zeros);
+        assert!(matches!(
+            xz_decompress(&xz, zeros.len() - 1),
+            Err(XzError::TooLarge(_))
+        ));
+        assert!(matches!(xz_decompress(&xz, 0), Err(XzError::TooLarge(0))));
+    }
+
+    #[test]
+    fn v2_item_over_max_mail_bytes_is_refused() {
+        // About 5 KiB on the link, 32 MiB + 1 byte decompressed.
+        let bomb = xz_fast(&vec![b'a'; MAX_MAIL_BYTES + 1]);
+        assert!(bomb.len() < 64 * 1024);
+        let item = mail_item_with(MAIL_MAGIC_XZ, "a@x.test", &["b@y.test".into()], &bomb);
+        let e = parse_mail_item(&item).unwrap_err();
+        assert!(e.contains("over 33554432 bytes"), "{e}");
+        // Exactly at the bound is fine.
+        let max = xz_fast(&vec![b'a'; MAX_MAIL_BYTES]);
+        assert_eq!(
+            xz_decompress(&max, MAX_MAIL_BYTES).unwrap().len(),
+            MAX_MAIL_BYTES
+        );
+    }
+
+    #[test]
+    fn corrupt_truncated_or_padded_xz_is_refused() {
+        let xz = xz_compress(&text_message()).unwrap();
+        let truncated = &xz[..xz.len() - 1];
+        assert!(matches!(
+            xz_decompress(truncated, MAX_MAIL_BYTES),
+            Err(XzError::Bad(_))
+        ));
+        let mut padded = xz.clone();
+        padded.push(0);
+        assert!(matches!(
+            xz_decompress(&padded, MAX_MAIL_BYTES),
+            Err(XzError::Bad(_))
+        ));
+        let mut flipped = xz.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0x55;
+        assert!(matches!(
+            xz_decompress(&flipped, MAX_MAIL_BYTES),
+            Err(XzError::Bad(_))
+        ));
+        assert!(matches!(
+            xz_decompress(b"", MAX_MAIL_BYTES),
+            Err(XzError::Bad(_))
+        ));
+    }
+
+    #[test]
+    fn queued_name_carries_the_fingerprint_of_the_compressed_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-queue-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let item = compressed_mail_item("a@x.test", &["b@y.test".into()], &text_message());
+        assert!(item.starts_with(MAIL_MAGIC_XZ.as_bytes()));
+        let name = queue_item(&dir, &item).unwrap();
+        let fp = oceanmail_station::ocp::wire::fingerprint(&item);
+        assert!(name.ends_with(&format!("-{}", &hex(&fp)[..16])), "{name}");
+        assert_eq!(fs::read(dir.join(&name)).unwrap(), item, "queued as sent");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1703,7 +2038,7 @@ mod mail_item_tests {
         let item = mail_item("a@x.test", &["b@y.test".into()], b"Message-ID: <i@x>\n\nb");
         let id = parse_mail_item(&item)
             .ok()
-            .and_then(|(_, _, m)| message_id(m));
+            .and_then(|(_, _, m)| message_id(&m));
         assert_eq!(id.as_deref(), Some("<i@x>"));
     }
 
@@ -1966,7 +2301,7 @@ mod handoff_evidence_tests {
             fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\ncat >/dev/null\necho \"$@\" >>{0}/calls\n\
+                    "#!/bin/sh\ncat >{0}/last\necho \"$@\" >>{0}/calls\n\
                      [ -f {0}/kill ] && kill -KILL $$\n\
                      [ -f {0}/sleep ] && exec sleep \"$(cat {0}/sleep)\"\n\
                      [ -f {0}/exit ] && exit \"$(cat {0}/exit)\"\nexit 0\n",
@@ -2060,6 +2395,71 @@ mod handoff_evidence_tests {
         assert!(f.marker(&format!("{fp}.rejected")).is_file());
         assert_eq!(f.calls(), 0, "never handed to Postfix");
         assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+    }
+
+    #[tokio::test]
+    async fn v1_and_v2_items_both_deliver_the_original_message() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("v2");
+        let mut msg = b"Message-ID: <m2@a.test>\nSubject: s\n\n".to_vec();
+        msg.extend_from_slice(&b"compressible body line\n".repeat(50));
+        let v2 = compressed_mail_item("a@a.test", &["b@b.test".into()], &msg);
+        assert!(v2.starts_with(MAIL_MAGIC_XZ.as_bytes()));
+        let fp2 = f.hold(&v2);
+        f.pass().await;
+        assert_eq!(f.calls(), 1);
+        assert_eq!(
+            fs::read(f.spool.root.join("last")).unwrap(),
+            msg,
+            "decompressed"
+        );
+        let fp1 = f.mail();
+        f.pass().await;
+        assert_eq!(f.calls(), 2);
+        assert_eq!(
+            fs::read(f.spool.root.join("last")).unwrap(),
+            b"Message-ID: <m1@a.test>\n\nhello\n"
+        );
+        let handed = f.jsonl("handed-to-postfix.jsonl");
+        assert_eq!(handed.len(), 2);
+        assert_eq!(handed[0]["fp"], fp2, "fp over the compressed bytes");
+        assert_eq!(handed[0]["message_id"], "<m2@a.test>");
+        assert_eq!(handed[1]["fp"], fp1);
+        assert_eq!(handed[1]["message_id"], "<m1@a.test>");
+        assert!(f.exceptions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn decompression_bomb_is_set_aside_kept_and_not_delivered() {
+        use liblzma::stream::{Action, Check, Status, Stream};
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("bomb");
+        let big = vec![0u8; MAX_MAIL_BYTES + 1];
+        let mut s = Stream::new_easy_encoder(0, Check::Crc64).unwrap();
+        let mut xz = Vec::with_capacity(1 << 20);
+        while s
+            .process_vec(&big[s.total_in() as usize..], &mut xz, Action::Finish)
+            .unwrap()
+            != Status::StreamEnd
+        {
+            xz.reserve(xz.capacity());
+        }
+        let item = mail_item_with(MAIL_MAGIC_XZ, "a@a.test", &["b@b.test".into()], &xz);
+        let fp = f.hold(&item);
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "refused and logged once");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "set_aside");
+        assert!(recs[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("over 33554432 bytes"));
+        assert_eq!(f.calls(), 0, "not delivered");
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        let kept = f.store.complete_fingerprints().unwrap();
+        assert!(kept.iter().any(|k| hex(k) == fp), "item kept in the store");
     }
 
     #[tokio::test]
