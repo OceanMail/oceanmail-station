@@ -76,12 +76,14 @@ async fn main() -> Result<(), AnyError> {
     let scheduling_state = oceanmail_station::scheduling_state::open(&db_path, policy.repair)?;
     // Only runtime-provisioned laboratory credentials; never stored in Station SQLite.
     // parse_loopback_bind above remains mandatory even when auth is configured.
-    let auth = LabAuth::from_runtime_file(
-        station.station_id.clone(),
-        env::var_os("OCEANMAIL_LAB_AUTH_FILE")
-            .map(PathBuf::from)
-            .as_deref(),
+    // Station #188: the file is honoured only when OCEANMAIL_LAB_MODE=1.
+    // Packaged builds never set it, so a stray OCEANMAIL_LAB_AUTH_FILE there
+    // is ignored with a warning and no lab bearer is accepted.
+    let lab_auth_file = lab_auth_file(
+        env::var_os("OCEANMAIL_LAB_MODE"),
+        env::var_os("OCEANMAIL_LAB_AUTH_FILE"),
     )?;
+    let auth = LabAuth::from_runtime_file(station.station_id.clone(), lab_auth_file.as_deref())?;
     // ADR-013 paired devices: public keys in Station SQLite, tokens in memory.
     let registry = DeviceRegistry::new(db_path.clone(), station.station_id.clone())?;
     let auth = auth.with_devices(registry.clone());
@@ -307,6 +309,39 @@ async fn main() -> Result<(), AnyError> {
     Ok(())
 }
 
+/// Warning logged when `OCEANMAIL_LAB_AUTH_FILE` is set outside lab mode.
+const LAB_AUTH_IGNORED_WARNING: &str = "warning: OCEANMAIL_LAB_AUTH_FILE is set but OCEANMAIL_LAB_MODE is not 1; ignoring it (laboratory bearer credentials are off outside lab mode)";
+
+/// The laboratory bearer file to load, given `OCEANMAIL_LAB_MODE` and
+/// `OCEANMAIL_LAB_AUTH_FILE` (station #188). Lab mode is exactly `1`; unset
+/// means a normal (packaged) Station, where a set auth file is ignored with a
+/// logged warning. Any other lab-mode value is a startup error rather than a
+/// guess.
+fn lab_auth_file(
+    lab_mode: Option<std::ffi::OsString>,
+    auth_file: Option<std::ffi::OsString>,
+) -> Result<Option<PathBuf>, AnyError> {
+    let lab_mode = match lab_mode {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(value) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("OCEANMAIL_LAB_MODE must be 1 or unset, got {value:?}"),
+            )
+            .into())
+        }
+    };
+    match auth_file {
+        Some(path) if lab_mode => Ok(Some(PathBuf::from(path))),
+        Some(_) => {
+            eprintln!("{LAB_AUTH_IGNORED_WARNING}");
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
 /// `postqueue -j` normally answers in well under a second.
 const DEFAULT_POSTQUEUE_TIMEOUT_SECONDS: u64 = 30;
 
@@ -447,5 +482,36 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod lab_mode_tests {
+    use super::lab_auth_file;
+    use std::{ffi::OsString, path::PathBuf};
+
+    fn os(value: &str) -> Option<OsString> {
+        Some(OsString::from(value))
+    }
+
+    #[test]
+    fn auth_file_is_used_only_in_lab_mode() {
+        assert_eq!(
+            lab_auth_file(os("1"), os("/run/lab.json")).unwrap(),
+            Some(PathBuf::from("/run/lab.json"))
+        );
+        assert_eq!(lab_auth_file(None, os("/run/lab.json")).unwrap(), None);
+        assert_eq!(lab_auth_file(os("1"), None).unwrap(), None);
+        assert_eq!(lab_auth_file(None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn other_lab_mode_values_fail_startup() {
+        for value in ["0", "true", "yes", " 1", ""] {
+            assert!(
+                lab_auth_file(os(value), os("/run/lab.json")).is_err(),
+                "{value:?}"
+            );
+        }
     }
 }
