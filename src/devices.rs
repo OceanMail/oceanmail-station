@@ -141,6 +141,34 @@ fn display_code(code: &str) -> String {
     format!("{}-{}", &code[..5], &code[5..])
 }
 
+/// Fingerprint an admin compares with the one the device shows: SHA-256 of
+/// the raw 32-byte Ed25519 public key, lowercase hex, in 16 groups of four
+/// separated by spaces. `None` if the stored key is not 64 hex characters.
+pub fn key_fingerprint(public_key_hex: &str) -> Option<String> {
+    let key: [u8; 32] = unhex(&public_key_hex.to_ascii_lowercase())?;
+    let digest = hex(&Sha256::digest(key));
+    Some(
+        digest
+            .as_bytes()
+            .chunks(4)
+            .map(|group| std::str::from_utf8(group).expect("hex is ASCII"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// Where a pairing request arrived, from its peer address. The plain-HTTP
+/// listener binds loopback only, so a non-loopback peer came over the TLS LAN
+/// listener. Any loopback peer is recorded as `loopback`, including one that
+/// reached the TLS listener from the Station host itself.
+fn pairing_source(peer: Option<IpAddr>) -> &'static str {
+    match peer {
+        None => "in_process",
+        Some(address) if address.to_canonical().is_loopback() => "loopback",
+        Some(_) => "lan_tls",
+    }
+}
+
 fn valid_label(label: &str) -> bool {
     !label.trim().is_empty() && label.len() <= 64 && !label.chars().any(char::is_control)
 }
@@ -280,6 +308,21 @@ pub fn list_devices(db_path: &Path) -> rusqlite::Result<Vec<DeviceRecord>> {
         .query_map([], row_to_device)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows.into_iter().filter_map(finish_device).collect())
+}
+
+/// `list_devices` for the console tool: each record plus `key_fingerprint`
+/// (`null` when the stored key does not parse). Like `list_devices`, it
+/// leaves out a device whose stored permissions do not parse.
+pub fn list_devices_with_fingerprints(db_path: &Path) -> rusqlite::Result<Vec<serde_json::Value>> {
+    Ok(list_devices(db_path)?
+        .into_iter()
+        .map(|device| {
+            let fingerprint = key_fingerprint(&device.public_key_hex);
+            let mut value = serde_json::to_value(&device).expect("device record serializes");
+            value["key_fingerprint"] = json!(fingerprint);
+            value
+        })
+        .collect())
 }
 
 pub fn revoke_device(
@@ -485,16 +528,16 @@ impl DeviceRegistry {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| PairError::Storage)?;
-        let found: Option<(String, String)> = tx
+        let found: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT pairing_id, permissions_json FROM device_pairing_codes\n\
+                "SELECT pairing_id, permissions_json, created_by FROM device_pairing_codes\n\
                  WHERE code_sha256 = ?1 AND used_at_unix IS NULL AND expires_at_unix > ?2",
                 params![hash, now],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|_| PairError::Storage)?;
-        let Some((pairing_id, permissions_json)) = found else {
+        let Some((pairing_id, permissions_json, code_created_by)) = found else {
             drop(tx);
             self.note_pair_failure(&connection, peer, now)
                 .map_err(|_| PairError::Storage)?;
@@ -534,6 +577,16 @@ impl DeviceRegistry {
             ],
         )
         .map_err(|_| PairError::Storage)?;
+        // Which key was paired, where the request came from, and who made the
+        // code (`station-console` is the console tool). Same transaction as
+        // the device row: no pairing without this record.
+        let detail = json!({
+            "key_fingerprint": key_fingerprint(&key_hex),
+            "source": pairing_source(peer),
+            "peer": peer.map(|address| address.to_canonical().to_string()),
+            "code_created_by": code_created_by,
+        })
+        .to_string();
         log_event(
             &tx,
             Some(&device_id),
@@ -541,7 +594,7 @@ impl DeviceRegistry {
             now,
             "device_paired",
             "pairing_code",
-            None,
+            Some(&detail),
         )
         .map_err(|_| PairError::Storage)?;
         tx.commit().map_err(|_| PairError::Storage)?;
@@ -650,7 +703,8 @@ impl DeviceRegistry {
         let (device_id, expires) = found?;
         let device = self.active_device(&device_id)?;
         // Fail closed: if grants cannot be read, the request fails.
-        let grants = crate::account_grants::load_account_grants(&self.db_path, &device_id).ok()?;
+        let grants =
+            crate::account_grants::load_account_grants(&self.db_path, &device_id, now).ok()?;
         Some(RequestContext::for_device(
             self.station_id.clone(),
             device.device_id,
@@ -932,6 +986,126 @@ mod tests {
         assert!(reg
             .authenticate(&token, 120 + ACCESS_TOKEN_SECONDS)
             .is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn key_fingerprint_is_grouped_sha256_of_the_raw_key() {
+        // SHA-256 of 32 zero bytes, a published test value.
+        let expected = "6668 7aad f862 bd77 6c8f c18b 8e9f 8e20 \
+                        0897 1485 6ee2 33b3 902a 591d 0d5f 2925";
+        assert_eq!(key_fingerprint(&"00".repeat(32)).as_deref(), Some(expected));
+        let upper = pub_hex(&key(1)).to_ascii_uppercase();
+        let fingerprint = key_fingerprint(&upper).unwrap();
+        assert_eq!(
+            Some(&fingerprint),
+            key_fingerprint(&pub_hex(&key(1))).as_ref()
+        );
+        let groups: Vec<&str> = fingerprint.split(' ').collect();
+        assert_eq!(groups.len(), 16);
+        assert!(groups.iter().all(|g| g.len() == 4
+            && g.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))));
+        assert_ne!(fingerprint, key_fingerprint(&pub_hex(&key(2))).unwrap());
+        assert!(key_fingerprint("zz").is_none());
+        assert!(key_fingerprint(&"0".repeat(63)).is_none());
+    }
+
+    fn paired_detail(db: &Path, device_id: &str) -> serde_json::Value {
+        let detail: String = open(db)
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM device_events\n\
+                 WHERE event_type = 'device_paired' AND device_id = ?1",
+                params![device_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&detail).unwrap()
+    }
+
+    #[test]
+    fn pairing_event_stores_fingerprint_and_source() {
+        let (root, db, reg) = setup();
+        let cases: [(Option<IpAddr>, &str, &str, serde_json::Value); 4] = [
+            (None, "station-console", "in_process", json!(null)),
+            (
+                Some("127.0.0.1".parse().unwrap()),
+                "station-console",
+                "loopback",
+                json!("127.0.0.1"),
+            ),
+            (
+                Some("192.168.4.23".parse().unwrap()),
+                "device:admin-1",
+                "lan_tls",
+                json!("192.168.4.23"),
+            ),
+            // IPv4-mapped loopback is still loopback, stored in IPv4 form.
+            (
+                Some("::ffff:127.0.0.1".parse().unwrap()),
+                "station-console",
+                "loopback",
+                json!("127.0.0.1"),
+            ),
+        ];
+        for (seed, (peer, created_by, source, stored_peer)) in cases.into_iter().enumerate() {
+            let k = key(seed as u8 + 1);
+            let code = create_pairing_code(&db, &[], created_by, 100).unwrap();
+            let device = reg.pair(peer, &code.code, &pub_hex(&k), "a", 101).unwrap();
+            let detail = paired_detail(&db, &device.device_id);
+            assert_eq!(
+                detail,
+                json!({
+                    "key_fingerprint": key_fingerprint(&pub_hex(&k)).unwrap(),
+                    "source": source,
+                    "peer": stored_peer,
+                    "code_created_by": created_by,
+                })
+            );
+        }
+        // A rejected pairing writes no device_paired event.
+        assert_eq!(
+            reg.pair(None, "00000-00000", &pub_hex(&key(9)), "x", 102),
+            Err(PairError::Rejected)
+        );
+        let paired: i64 = open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM device_events WHERE event_type = 'device_paired'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(paired, 4);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn console_list_shows_each_device_fingerprint() {
+        let (root, db, reg) = setup();
+        let k = key(1);
+        let code = create_pairing_code(&db, &[], "station-console", 100).unwrap();
+        let device = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
+        // A stored key that no longer parses is listed with a null fingerprint.
+        open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO paired_devices(device_id, public_key_hex, label, permissions_json,\n\
+                 pairing_id, paired_at_unix) VALUES ('broken', 'not-hex', 'b', '[]', 'p', 102)",
+                [],
+            )
+            .unwrap();
+        let listed = list_devices_with_fingerprints(&db).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["device_id"], json!(device.device_id));
+        assert_eq!(listed[0]["public_key_hex"], json!(pub_hex(&k)));
+        assert_eq!(
+            listed[0]["key_fingerprint"],
+            json!(key_fingerprint(&pub_hex(&k)).unwrap())
+        );
+        assert_eq!(listed[1]["device_id"], json!("broken"));
+        assert_eq!(listed[1]["key_fingerprint"], json!(null));
         let _ = std::fs::remove_dir_all(root);
     }
 

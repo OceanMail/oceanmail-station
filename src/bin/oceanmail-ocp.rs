@@ -72,8 +72,10 @@
 //!
 //! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
 //! `rcpt <address>\n` per recipient, an empty line, then the RFC 5322
-//! message. Custody is not delivery: handing an item to Postfix is logged as
-//! `handed_to_postfix` only.
+//! message. `OCEANMAIL-MAIL 2` (station #111, ADR-014) has the same header
+//! and an xz stream of the message in its place; `enqueue` writes it unless
+//! it is not smaller than version 1. Custody is not delivery: handing an
+//! item to Postfix is logged as `handed_to_postfix` only.
 
 use oceanmail_station::ocp::{
     session::{
@@ -84,6 +86,7 @@ use oceanmail_station::ocp::{
     tnc, wire,
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::Write,
@@ -247,15 +250,29 @@ fn jlog(path: &Path, rec: serde_json::Value) {
     let _ = try_jlog(path, rec);
 }
 
-/// As `jlog`, and tell the caller whether the record was written.
+/// As `jlog`, and tell the caller whether the record was written. An
+/// earlier append that failed part-way (full disk) can leave a line without
+/// its end; the record then starts on a new line, so only the torn line is
+/// unreadable. An error does not prove that nothing was written: a caller
+/// that retries can write the record twice.
 fn try_jlog(path: &Path, mut rec: serde_json::Value) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
     rec["ts"] = serde_json::json!(now());
     let line = format!("{rec}\n");
     let res = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .and_then(|mut f| {
+            let mut last = *b"\n";
+            if f.seek(SeekFrom::End(0))? > 0 {
+                f.seek(SeekFrom::End(-1))?;
+                f.read_exact(&mut last)?;
+            }
+            if last != *b"\n" {
+                f.write_all(b"\n")?;
+            }
             f.write_all(line.as_bytes())?;
             f.sync_all()
         });
@@ -713,6 +730,17 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 // --- Station mail path ---------------------------------------------------------------------
 
 const MAIL_MAGIC: &str = "OCEANMAIL-MAIL 1";
+/// Station #111 (ADR-014, project #38 stage C): same header as version 1,
+/// the message as one xz stream (`xz_compress`).
+const MAIL_MAGIC_XZ: &str = "OCEANMAIL-MAIL 2";
+/// Largest message a version 2 item may decompress to. The Station has no
+/// configured mail size limit (`--max-item-bytes` caps item bytes on the
+/// link, not the message), so this is the fixed bound (Primary's ruling on
+/// station #111). A larger output is refused and the item is set aside.
+const MAX_MAIL_BYTES: usize = 32 * 1024 * 1024;
+/// Decoder memory limit. Preset 9 needs about 65 MiB (64 MiB dictionary);
+/// a stream that asks for more is refused rather than decoded.
+const XZ_DECODER_MEMLIMIT: u64 = 96 * 1024 * 1024;
 const EX_USAGE: u8 = 64;
 const EX_DATAERR: u8 = 65;
 const EX_TEMPFAIL: u8 = 75;
@@ -746,30 +774,155 @@ fn valid_peer(p: &str) -> bool {
         && !p.starts_with('-')
 }
 
-/// Build an OCP mail item. `sender` "" or "<>" is the null sender.
+/// Build a version 1 (uncompressed) OCP mail item. `sender` "" or "<>" is
+/// the null sender.
 fn mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
+    mail_item_with(MAIL_MAGIC, sender, rcpts, message)
+}
+
+fn mail_item_with(magic: &str, sender: &str, rcpts: &[String], body: &[u8]) -> Vec<u8> {
     let sender = if sender.is_empty() { "<>" } else { sender };
-    let mut out = format!("{MAIL_MAGIC}\nfrom {sender}\n");
+    let mut out = format!("{magic}\nfrom {sender}\n");
     for r in rcpts {
         out.push_str(&format!("rcpt {r}\n"));
     }
     out.push('\n');
     let mut v = out.into_bytes();
-    v.extend_from_slice(message);
+    v.extend_from_slice(body);
     v
 }
 
-/// Parse an OCP mail item into (sender, recipients, message).
-fn parse_mail_item(item: &[u8]) -> Result<(String, Vec<String>, &[u8]), String> {
+/// The item `enqueue` queues: version 2 (xz) when it is smaller than
+/// version 1, otherwise version 1 (Primary's ruling on station #111). The
+/// result is a function of the inputs only, so the fingerprint is stable.
+/// A compression error falls back to version 1: the mail still goes. A
+/// message over `MAX_MAIL_BYTES` also stays version 1, because the
+/// delivering Station would set a larger version 2 item aside.
+fn compressed_mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
+    let v1 = mail_item(sender, rcpts, message);
+    if message.len() > MAX_MAIL_BYTES {
+        return v1;
+    }
+    match xz_compress(message) {
+        Ok(xz) => {
+            let v2 = mail_item_with(MAIL_MAGIC_XZ, sender, rcpts, &xz);
+            if v2.len() < v1.len() {
+                v2
+            } else {
+                v1
+            }
+        }
+        Err(e) => {
+            log("enqueue", &format!("xz: {e}; queued uncompressed"));
+            v1
+        }
+    }
+}
+
+/// The message as one xz stream: LZMA2 preset 9|extreme, CRC64 check, as
+/// `uuxcomp_like` in `lab/s0-sim/corpus.py` but with every header kept
+/// (DKIM must survive). Deterministic: liblzma is bundled at a pinned
+/// version and runs single-threaded, so the same input gives the same bytes.
+fn xz_compress(message: &[u8]) -> Result<Vec<u8>, String> {
+    use liblzma::stream::{Action, Check, Status, Stream, PRESET_EXTREME};
+    let mut s =
+        Stream::new_easy_encoder(9 | PRESET_EXTREME, Check::Crc64).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(message.len() / 2 + 64);
+    loop {
+        let consumed = s.total_in() as usize;
+        if out.len() == out.capacity() {
+            out.reserve(out.capacity().max(4096));
+        }
+        match s
+            .process_vec(&message[consumed..], &mut out, Action::Finish)
+            .map_err(|e| e.to_string())?
+        {
+            Status::StreamEnd => return Ok(out),
+            Status::MemNeeded => return Err("encoder made no progress".into()),
+            Status::Ok | Status::GetCheck => {}
+        }
+    }
+}
+
+/// Why a version 2 body did not decompress.
+#[derive(Debug, PartialEq)]
+enum XzError {
+    /// The output passed this many bytes (the cap): refused, possibly a
+    /// decompression bomb.
+    TooLarge(usize),
+    /// Not one valid xz stream (corrupt, truncated, failed check, trailing
+    /// bytes, or over the decoder memory limit).
+    Bad(String),
+}
+
+impl std::fmt::Display for XzError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            XzError::TooLarge(cap) => write!(f, "message over {cap} bytes decompressed"),
+            XzError::Bad(e) => write!(f, "bad xz body ({e})"),
+        }
+    }
+}
+
+/// Decompress one xz stream into at most `cap` bytes. The integrity check
+/// is verified; anything after the stream is an error. The output never
+/// grows past `cap + 1` bytes, whatever the stream claims.
+fn xz_decompress(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
+    use liblzma::stream::{Action, Status, Stream};
+    let mut s = Stream::new_stream_decoder(XZ_DECODER_MEMLIMIT, 0)
+        .map_err(|e| XzError::Bad(e.to_string()))?;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let consumed = s.total_in() as usize;
+        if out.len() > cap {
+            return Err(XzError::TooLarge(cap));
+        }
+        if out.len() == out.capacity() {
+            // Grow in steps, never past one byte over the cap.
+            let room = (cap + 1 - out.len()).min(out.capacity().max(64 * 1024));
+            out.reserve_exact(room);
+        }
+        let status = s
+            .process_vec(&body[consumed..], &mut out, Action::Finish)
+            .map_err(|e| XzError::Bad(e.to_string()))?;
+        if out.len() > cap {
+            return Err(XzError::TooLarge(cap));
+        }
+        match status {
+            Status::StreamEnd => {
+                return if s.total_in() as usize == body.len() {
+                    Ok(out)
+                } else {
+                    Err(XzError::Bad("bytes after the xz stream".into()))
+                };
+            }
+            // No progress with room left for output: the input ended
+            // before the stream did.
+            Status::MemNeeded => return Err(XzError::Bad("truncated xz stream".into())),
+            Status::Ok | Status::GetCheck => {}
+        }
+    }
+}
+
+/// A parsed mail item: sender, recipients and the message (decompressed for
+/// version 2, borrowed from the item for version 1).
+type MailItem<'a> = (String, Vec<String>, Cow<'a, [u8]>);
+
+/// Parse an OCP mail item (version 1 or 2) into (sender, recipients,
+/// message). A version 2 message is decompressed, bounded by
+/// `MAX_MAIL_BYTES`.
+fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, String> {
     let end = item
         .windows(2)
         .position(|w| w == b"\n\n")
         .ok_or("no header end")?;
     let head = std::str::from_utf8(&item[..end]).map_err(|_| "header not UTF-8")?;
     let mut lines = head.split('\n');
-    if lines.next() != Some(MAIL_MAGIC) {
-        return Err("not an OCEANMAIL-MAIL 1 item".into());
-    }
+    let compressed = match lines.next() {
+        Some(MAIL_MAGIC) => false,
+        Some(MAIL_MAGIC_XZ) => true,
+        _ => return Err("not an OCEANMAIL-MAIL 1 or 2 item".into()),
+    };
     let mut sender = None;
     let mut rcpts = Vec::new();
     for l in lines {
@@ -791,7 +944,13 @@ fn parse_mail_item(item: &[u8]) -> Result<(String, Vec<String>, &[u8]), String> 
     if let Some(r) = rcpts.iter().find(|r| !addr_ok(r)) {
         return Err(format!("bad recipient {r:?}"));
     }
-    Ok((sender, rcpts, &item[end + 2..]))
+    let body = &item[end + 2..];
+    let msg = if compressed {
+        Cow::Owned(xz_decompress(body, MAX_MAIL_BYTES).map_err(|e| e.to_string())?)
+    } else {
+        Cow::Borrowed(body)
+    };
+    Ok((sender, rcpts, msg))
 }
 
 /// Longest Message-ID recorded in spool evidence (RFC 5322 line limit).
@@ -873,7 +1032,10 @@ fn do_enqueue(argv: &[String]) -> u8 {
         eprintln!("oceanmail-ocp enqueue: empty message");
         return EX_DATAERR;
     }
-    let item = mail_item(sender, rcpts, &msg);
+    // Compression comes before sealing (ADR-009, ADR-014). Sealing
+    // (ADR-022) is not built yet; when it is, it seals this item here,
+    // after compression, and the fingerprint covers the sealed bytes.
+    let item = compressed_mail_item(sender, rcpts, &msg);
     let dir = Path::new(spool).join("out").join(peer);
     if !dir.is_dir() {
         eprintln!(
@@ -882,8 +1044,26 @@ fn do_enqueue(argv: &[String]) -> u8 {
         );
         return EX_TEMPFAIL;
     }
-    // Time-ordered name; the fingerprint keeps names unique.
-    let fp = oceanmail_station::ocp::wire::fingerprint(&item);
+    match queue_item(&dir, &item) {
+        Ok(name) => {
+            log(
+                "enqueue",
+                &format!("queued {name} for {peer} ({} bytes)", item.len()),
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("oceanmail-ocp enqueue: {e}");
+            EX_TEMPFAIL
+        }
+    }
+}
+
+/// Write `item` durably into the queue directory `dir` and return its name.
+/// The name is time-ordered, and the fingerprint of the item's bytes as
+/// queued (and sent: ocp-draft §2) keeps names unique.
+fn queue_item(dir: &Path, item: &[u8]) -> std::io::Result<String> {
+    let fp = oceanmail_station::ocp::wire::fingerprint(item);
     let name = format!(
         "{:013}-{}",
         SystemTime::now()
@@ -895,25 +1075,15 @@ fn do_enqueue(argv: &[String]) -> u8 {
     let tmp = dir.join(format!(".{name}.tmp"));
     let res = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(&item)?;
+        f.write_all(item)?;
         f.sync_all()?;
         fs::rename(&tmp, dir.join(&name))?;
-        fs::File::open(&dir)?.sync_all()
+        fs::File::open(dir)?.sync_all()
     })();
-    match res {
-        Ok(()) => {
-            log(
-                "enqueue",
-                &format!("queued {name} for {peer} ({} bytes)", item.len()),
-            );
-            0
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            eprintln!("oceanmail-ocp enqueue: {e}");
-            EX_TEMPFAIL
-        }
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    res.map(|()| name)
 }
 
 /// Most distinct hand-off errors recorded per item (station #123).
@@ -1117,12 +1287,23 @@ impl DeliveryPolicy {
     }
 }
 
+/// How a hand-off to `sendmail` went wrong. `Refused`: it did not take the
+/// message. `InDoubt`: it was killed or lost before it answered, so Postfix
+/// may hold the message.
+#[derive(Debug)]
+enum SendError {
+    Refused(String),
+    InDoubt(String),
+}
+
 struct Spool {
     root: PathBuf,
     sendmail: String,
     policy: DeliveryPolicy,
     /// "Inbound items are held" has been logged (once, not every pass).
     held_logged: std::sync::atomic::AtomicBool,
+    /// `sendmail` is killed after this long (120 s outside tests).
+    sendmail_timeout: Duration,
 }
 
 impl Spool {
@@ -1185,7 +1366,8 @@ impl Spool {
     /// first, so the record is written once; if the marker cannot be
     /// written, that is logged and the next pass tries again. If the record
     /// cannot be written, the marker is taken back so the next pass writes
-    /// it: a set-aside item always ends up with its record.
+    /// it. The record is missing only after a crash between the marker and
+    /// the record, or when the marker cannot be taken back either (logged).
     fn set_aside(&self, fp: &str, reason: &str) {
         self.set_aside_with(fp, reason, serde_json::json!({}));
     }
@@ -1254,12 +1436,14 @@ impl Spool {
             .collect()
     }
 
-    /// Record a failed hand-off once per distinct error. The errors already
-    /// recorded for the item are kept in `delivered/<fp>.failed`, so a
-    /// Postfix outage or a restart does not add a record on every pass.
-    /// After `MAX_HANDOFF_ERRORS` distinct errors, further ones are logged
-    /// only.
-    fn record_handoff_failed(&self, fp: &str, error: &str) {
+    /// Record a hand-off that failed (`handoff_failed`) or whose outcome is
+    /// unknown (`handoff_in_doubt`), once per distinct error. The errors
+    /// already recorded for the item are kept in `delivered/<fp>.failed`, so
+    /// a Postfix outage or a restart does not add a record on every pass.
+    /// After `MAX_HANDOFF_ERRORS` distinct errors, further failures are
+    /// logged only; an in-doubt outcome is always recorded. Returns whether
+    /// the error is in the log, from this call or an earlier one.
+    fn record_handoff_error(&self, fp: &str, evidence: &str, error: &str) -> bool {
         let error = error.replace(['\n', '\r'], " ");
         let marker = self.delivered().join(format!("{fp}.failed"));
         let seen = match fs::read_to_string(&marker) {
@@ -1270,11 +1454,14 @@ impl Spool {
                     "deliver",
                     &format!("{fp}: cannot read failure marker ({e}); not recorded"),
                 );
-                return;
+                return false;
             }
         };
-        if seen.lines().any(|l| l == error) || seen.lines().count() >= MAX_HANDOFF_ERRORS {
-            return;
+        if seen.lines().any(|l| l == error) {
+            return true;
+        }
+        if evidence == "handoff_failed" && seen.lines().count() >= MAX_HANDOFF_ERRORS {
+            return false;
         }
         // Marker first: if it cannot be written, nothing is recorded, so a
         // full disk cannot turn into one record per pass.
@@ -1283,11 +1470,11 @@ impl Spool {
                 "deliver",
                 &format!("{fp}: cannot write failure marker ({e}); not recorded"),
             );
-            return;
+            return false;
         }
         let recorded = try_jlog(
             &self.exceptions_log(),
-            serde_json::json!({"fp": fp, "evidence": "handoff_failed", "error": error}),
+            serde_json::json!({"fp": fp, "evidence": evidence, "error": error}),
         );
         if recorded.is_err() {
             // Take the error back out of the marker so the next failing
@@ -1304,6 +1491,54 @@ impl Spool {
                     &format!("{fp}: failure not recorded; marker stays ({e})"),
                 );
             }
+        }
+        recorded.is_ok()
+    }
+
+    /// Write the `handed_to_postfix` record an item is owed and turn its
+    /// `delivered/<fp>.handed` marker into the done marker. If the record
+    /// cannot be written, the marker stays and the next pass tries again
+    /// without handing the item over a second time. A crash between the
+    /// record and the done marker writes the record twice.
+    fn record_handed(&self, fp: &str, sender: &str, rcpts: &[String], msg: &[u8]) {
+        let recorded = try_jlog(
+            &self.state().join("handed-to-postfix.jsonl"),
+            with_message_id(
+                serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
+                                   "evidence": "handed_to_postfix"}),
+                message_id(msg),
+            ),
+        );
+        if recorded.is_err() {
+            log(
+                "deliver",
+                &format!("{fp}: handed to Postfix but not recorded; record waits"),
+            );
+            return;
+        }
+        log(
+            "deliver",
+            &format!(
+                "{fp}: handed_to_postfix from {sender} to {}",
+                rcpts.join(",")
+            ),
+        );
+        let handed = self.delivered().join(format!("{fp}.handed"));
+        let finished = fs::rename(&handed, self.delivered().join(fp))
+            .and_then(|()| fs::File::open(self.delivered())?.sync_all());
+        if let Err(e) = finished {
+            log(
+                "deliver",
+                &format!("{fp}: recorded but marker failed ({e}); may be recorded again"),
+            );
+        }
+        // The item is through; its failure history is in the log.
+        match fs::remove_file(self.delivered().join(format!("{fp}.failed"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => log(
+                "deliver",
+                &format!("{fp}: cannot remove failure marker ({e})"),
+            ),
+            _ => {}
         }
     }
 
@@ -1351,6 +1586,40 @@ impl Spool {
             let done = self.delivered().join(&fp);
             let rejected = self.delivered().join(format!("{fp}.rejected"));
             if done.exists() || rejected.exists() {
+                continue;
+            }
+            // Handed to Postfix on an earlier pass, record still owed: the
+            // item is never handed over or set aside again, whatever the
+            // store says now.
+            let handed = self.delivered().join(format!("{fp}.handed"));
+            if handed.exists() {
+                // The record names the stored item's sender, recipients and
+                // Message-ID, so it is built only from bytes that still match
+                // the fingerprint. Otherwise the record stays owed: no
+                // metadata from altered bytes, and no second hand-off.
+                let checked = store.read_complete(&fp_bytes).and_then(|d| {
+                    if oceanmail_station::ocp::wire::fingerprint(&d) == fp_bytes {
+                        Ok(d)
+                    } else {
+                        Err(std::io::Error::other(
+                            "stored bytes no longer match the fingerprint",
+                        ))
+                    }
+                });
+                // Station #134: the record lists only the recipients the
+                // delivery policy accepts, as on the first pass. A policy
+                // changed by a restart in between changes this list too.
+                match checked.map(|d| {
+                    parse_mail_item(&d).map(|(s, r, m)| {
+                        let r: Vec<String> =
+                            r.into_iter().filter(|x| self.policy.rcpt_ok(x)).collect();
+                        self.record_handed(&fp, &s, &r, &m)
+                    })
+                }) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log("deliver", &format!("{fp}: handed, not recorded: {e}")),
+                    Err(e) => log("deliver", &format!("{fp}: handed, not recorded: {e}")),
+                }
                 continue;
             }
             let data = match store.read_complete(&fp_bytes) {
@@ -1416,11 +1685,21 @@ impl Spool {
                 );
             }
             let pending = self.delivered().join(format!("{fp}.pending"));
+            let in_doubt = pending.exists();
+            // Record intent first: if progress cannot be recorded, hand
+            // nothing to Postfix (no repeated copies on every pass).
+            if let Err(e) = fs::write(&pending, b"") {
+                log(
+                    "deliver",
+                    &format!("cannot record delivery progress ({e}); hand-offs paused"),
+                );
+                return;
+            }
             // A pending marker without a done marker: an earlier hand-off
             // started and its outcome was never recorded (crash or lost
             // marker). Postfix may already hold the message. Say so, then
             // hand it over again: at-least-once, the item is never dropped.
-            if pending.exists() {
+            if in_doubt {
                 let recorded = try_jlog(
                     &self.exceptions_log(),
                     serde_json::json!({"fp": fp, "evidence": "handoff_in_doubt"}),
@@ -1439,22 +1718,15 @@ impl Spool {
                     &format!("{fp}: earlier hand-off in doubt; handing over again"),
                 );
             }
-            // Record intent first: if progress cannot be recorded, hand
-            // nothing to Postfix (no repeated copies on every pass).
-            if let Err(e) = fs::write(&pending, b"") {
-                log(
-                    "deliver",
-                    &format!("cannot record delivery progress ({e}); hand-offs paused"),
-                );
-                return;
-            }
-            match self.sendmail(&sender, &rcpts, msg).await {
+            match self.sendmail(&sender, &rcpts, &msg).await {
                 Ok(()) => {
                     // Durable before it counts: a lost marker after a power
-                    // cut would hand the same message to Postfix again.
-                    let recorded = fs::rename(&pending, &done)
+                    // cut would hand the same message to Postfix again. The
+                    // rename needs no disk space; the record that follows
+                    // does, and is owed until it is written.
+                    let marked = fs::rename(&pending, &handed)
                         .and_then(|()| fs::File::open(self.delivered())?.sync_all());
-                    if let Err(e) = recorded {
+                    if let Err(e) = marked {
                         log(
                             "deliver",
                             &format!(
@@ -1463,36 +1735,34 @@ impl Spool {
                         );
                         return;
                     }
-                    jlog(
-                        &self.state().join("handed-to-postfix.jsonl"),
-                        with_message_id(
-                            serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
-                                               "evidence": "handed_to_postfix"}),
-                            message_id(msg),
-                        ),
-                    );
-                    log(
-                        "deliver",
-                        &format!(
-                            "{fp}: handed_to_postfix from {sender} to {}",
-                            rcpts.join(",")
-                        ),
-                    );
-                    // The item is through; its failure history is in the log.
-                    match fs::remove_file(self.delivered().join(format!("{fp}.failed"))) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => log(
+                    self.record_handed(&fp, &sender, &rcpts, &msg);
+                }
+                Err(SendError::Refused(e)) => {
+                    log("deliver", &format!("{fp}: sendmail: {e}; will retry"));
+                    self.record_handoff_error(&fp, "handoff_failed", &e);
+                    // Postfix did not take the message, so this attempt is
+                    // not in doubt and its marker goes, even when the record
+                    // could not be written (the next failing pass writes it).
+                    // If the marker cannot be removed, the next pass reports
+                    // the item as in doubt, which claims less.
+                    if let Err(e) = fs::remove_file(&pending) {
+                        log(
                             "deliver",
-                            &format!("{fp}: cannot remove failure marker ({e})"),
-                        ),
-                        _ => {}
+                            &format!("{fp}: cannot remove progress marker ({e})"),
+                        );
                     }
                 }
-                Err(e) => {
-                    log("deliver", &format!("{fp}: sendmail: {e}; will retry"));
-                    self.record_handoff_failed(&fp, &e);
-                    // This attempt's outcome is known and recorded, so it is
-                    // not in doubt. If the marker cannot be removed, the next
-                    // pass reports the item as in doubt, which claims less.
+                Err(SendError::InDoubt(e)) => {
+                    log(
+                        "deliver",
+                        &format!("{fp}: sendmail: {e}; outcome unknown; will retry"),
+                    );
+                    // Postfix may hold the message. The marker goes only
+                    // once that is in the log; otherwise the next pass finds
+                    // it and records the item as in doubt before it retries.
+                    if !self.record_handoff_error(&fp, "handoff_in_doubt", &e) {
+                        continue;
+                    }
                     if let Err(e) = fs::remove_file(&pending) {
                         log(
                             "deliver",
@@ -1504,7 +1774,7 @@ impl Spool {
         }
     }
 
-    async fn sendmail(&self, sender: &str, rcpts: &[String], msg: &[u8]) -> Result<(), String> {
+    async fn sendmail(&self, sender: &str, rcpts: &[String], msg: &[u8]) -> Result<(), SendError> {
         use tokio::io::AsyncWriteExt;
         let mut child = tokio::process::Command::new(&self.sendmail)
             .arg("-oi")
@@ -1514,19 +1784,34 @@ impl Spool {
             .stdin(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| e.to_string())?;
-        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+            .map_err(|e| SendError::Refused(e.to_string()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SendError::Refused("no stdin".into()))?;
         let msg = msg.to_vec();
+        // Only an exit code says what `sendmail` did. Without one (a
+        // failed write or wait, or the timeout, after which the child is
+        // killed, or a signal) Postfix may have queued the message: outcome
+        // unknown.
         let run = async move {
-            stdin.write_all(&msg).await.map_err(|e| e.to_string())?;
+            stdin
+                .write_all(&msg)
+                .await
+                .map_err(|e| SendError::InDoubt(format!("write: {e}")))?;
             drop(stdin);
-            child.wait().await.map_err(|e| e.to_string())
+            child
+                .wait()
+                .await
+                .map_err(|e| SendError::InDoubt(format!("wait: {e}")))
         };
-        match tokio::time::timeout(Duration::from_secs(120), run).await {
-            Err(_) => Err("timed out".into()),
+        match tokio::time::timeout(self.sendmail_timeout, run).await {
+            Err(_) => Err(SendError::InDoubt("timed out".into())),
             Ok(Err(e)) => Err(e),
             Ok(Ok(st)) if st.success() => Ok(()),
-            Ok(Ok(st)) => Err(format!("exit {st}")),
+            // Killed by a signal: it may have queued the message first.
+            Ok(Ok(st)) if st.code().is_none() => Err(SendError::InDoubt(format!("{st}"))),
+            Ok(Ok(st)) => Err(SendError::Refused(format!("exit {st}"))),
         }
     }
 }
@@ -1558,6 +1843,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             .to_string(),
         policy: DeliveryPolicy::from_args(a)?,
         held_logged: Default::default(),
+        sendmail_timeout: Duration::from_secs(120),
     };
     log(
         "station",
@@ -1724,7 +2010,7 @@ fn record_call(
         if let Some(st) = st {
             let id = parse_mail_item(&items[i].data)
                 .ok()
-                .and_then(|(_, _, msg)| message_id(msg));
+                .and_then(|(_, _, msg)| message_id(&msg));
             jlog(
                 &clog,
                 with_message_id(
@@ -1817,7 +2103,7 @@ mod mail_item_tests {
         let (s, r, m) = parse_mail_item(&item).unwrap();
         assert_eq!(s, "a@x.test");
         assert_eq!(r, vec!["b@y.test", "c@y.test"]);
-        assert_eq!(m, b"Subject: hi\n\nbody\n\nmore\n");
+        assert_eq!(&*m, b"Subject: hi\n\nbody\n\nmore\n");
         let null = mail_item("", &["b@y.test".into()], b"x");
         assert_eq!(parse_mail_item(&null).unwrap().0, "<>");
     }
@@ -1828,9 +2114,188 @@ mod mail_item_tests {
             let item = mail_item("a@x.test", &[bad.into()], b"x");
             assert!(parse_mail_item(&item).is_err(), "{bad}");
         }
+        assert!(parse_mail_item(b"OCEANMAIL-MAIL 3\nfrom a@x\nrcpt b@y\n\nx").is_err());
+        // Version 2 with a body that is not xz.
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 2\nfrom a@x\nrcpt b@y\n\nx").is_err());
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx").is_err());
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom -f@x\nrcpt b@y\n\nx").is_err());
+    }
+
+    /// Deterministic bytes that do not compress (xorshift).
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn text_message() -> Vec<u8> {
+        let mut m = b"From: a@x.test\r\nTo: b@y.test\r\nMessage-ID: <v2@x.test>\r\n\
+                      DKIM-Signature: v=1; a=ed25519-sha256; d=x.test; s=s; b=abc\r\n\
+                      Subject: noon report\r\n\r\n"
+            .to_vec();
+        for i in 0..40 {
+            m.extend_from_slice(
+                format!("Position report line {i}: all well aboard.\r\n").as_bytes(),
+            );
+        }
+        m
+    }
+
+    /// An xz stream at a fast preset, for inputs too large for preset 9 in
+    /// a debug build. The decoder does not care which preset made it.
+    fn xz_fast(data: &[u8]) -> Vec<u8> {
+        use liblzma::stream::{Action, Check, Status, Stream};
+        let mut s = Stream::new_easy_encoder(0, Check::Crc64).unwrap();
+        let mut out = Vec::with_capacity(data.len() / 100 + 4096);
+        loop {
+            let consumed = s.total_in() as usize;
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity());
+            }
+            if s.process_vec(&data[consumed..], &mut out, Action::Finish)
+                .unwrap()
+                == Status::StreamEnd
+            {
+                return out;
+            }
+        }
+    }
+
+    #[test]
+    fn xz_round_trip_empty_one_byte_incompressible_and_text() {
+        for input in [Vec::new(), b"x".to_vec(), noise(64 * 1024), text_message()] {
+            let xz = xz_compress(&input).unwrap();
+            assert_eq!(&xz[..6], b"\xfd7zXZ\0", "xz stream magic");
+            assert_eq!(&xz[6..8], b"\0\x04", "CRC64 check");
+            assert_eq!(xz_decompress(&xz, MAX_MAIL_BYTES).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn xz_compress_is_deterministic() {
+        let m = text_message();
+        assert_eq!(xz_compress(&m).unwrap(), xz_compress(&m).unwrap());
+        let rcpts = ["b@y.test".to_string()];
+        assert_eq!(
+            compressed_mail_item("a@x.test", &rcpts, &m),
+            compressed_mail_item("a@x.test", &rcpts, &m)
+        );
+    }
+
+    #[test]
+    fn v2_item_round_trip_and_message_id() {
+        let m = text_message();
+        let rcpts = ["b@y.test".to_string(), "c@y.test".to_string()];
+        let item = compressed_mail_item("a@x.test", &rcpts, &m);
+        assert!(
+            item.starts_with(b"OCEANMAIL-MAIL 2\nfrom a@x.test\nrcpt b@y.test\nrcpt c@y.test\n\n")
+        );
+        assert!(item.len() < mail_item("a@x.test", &rcpts, &m).len());
+        let (s, r, msg) = parse_mail_item(&item).unwrap();
+        assert_eq!(s, "a@x.test");
+        assert_eq!(r, rcpts);
+        assert_eq!(&*msg, &m[..], "headers kept whole, DKIM included");
+        assert_eq!(message_id(&msg).as_deref(), Some("<v2@x.test>"));
+    }
+
+    #[test]
+    fn item_that_does_not_shrink_stays_v1() {
+        let rcpts = ["b@y.test".to_string()];
+        for m in [b"x".to_vec(), noise(4096)] {
+            let item = compressed_mail_item("a@x.test", &rcpts, &m);
+            assert_eq!(item, mail_item("a@x.test", &rcpts, &m));
+            assert_eq!(&*parse_mail_item(&item).unwrap().2, &m[..]);
+        }
+    }
+
+    #[test]
+    fn message_over_max_mail_bytes_stays_v1_and_delivers() {
+        let rcpts = ["b@y.test".to_string()];
+        let big = vec![b'a'; MAX_MAIL_BYTES + 1];
+        let item = compressed_mail_item("a@x.test", &rcpts, &big);
+        assert!(item.starts_with(MAIL_MAGIC.as_bytes()));
+        assert_eq!(parse_mail_item(&item).unwrap().2.len(), big.len());
+    }
+
+    #[test]
+    fn decompression_over_the_bound_is_refused() {
+        let zeros = vec![0u8; 1024 * 1024];
+        let xz = xz_fast(&zeros);
+        assert_eq!(xz_decompress(&xz, zeros.len()).unwrap(), zeros);
+        assert!(matches!(
+            xz_decompress(&xz, zeros.len() - 1),
+            Err(XzError::TooLarge(_))
+        ));
+        assert!(matches!(xz_decompress(&xz, 0), Err(XzError::TooLarge(0))));
+    }
+
+    #[test]
+    fn v2_item_over_max_mail_bytes_is_refused() {
+        // About 5 KiB on the link, 32 MiB + 1 byte decompressed.
+        let bomb = xz_fast(&vec![b'a'; MAX_MAIL_BYTES + 1]);
+        assert!(bomb.len() < 64 * 1024);
+        let item = mail_item_with(MAIL_MAGIC_XZ, "a@x.test", &["b@y.test".into()], &bomb);
+        let e = parse_mail_item(&item).unwrap_err();
+        assert!(e.contains("over 33554432 bytes"), "{e}");
+        // Exactly at the bound is fine.
+        let max = xz_fast(&vec![b'a'; MAX_MAIL_BYTES]);
+        assert_eq!(
+            xz_decompress(&max, MAX_MAIL_BYTES).unwrap().len(),
+            MAX_MAIL_BYTES
+        );
+    }
+
+    #[test]
+    fn corrupt_truncated_or_padded_xz_is_refused() {
+        let xz = xz_compress(&text_message()).unwrap();
+        let truncated = &xz[..xz.len() - 1];
+        assert!(matches!(
+            xz_decompress(truncated, MAX_MAIL_BYTES),
+            Err(XzError::Bad(_))
+        ));
+        let mut padded = xz.clone();
+        padded.push(0);
+        assert!(matches!(
+            xz_decompress(&padded, MAX_MAIL_BYTES),
+            Err(XzError::Bad(_))
+        ));
+        let mut flipped = xz.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0x55;
+        assert!(matches!(
+            xz_decompress(&flipped, MAX_MAIL_BYTES),
+            Err(XzError::Bad(_))
+        ));
+        assert!(matches!(
+            xz_decompress(b"", MAX_MAIL_BYTES),
+            Err(XzError::Bad(_))
+        ));
+    }
+
+    #[test]
+    fn queued_name_carries_the_fingerprint_of_the_compressed_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-queue-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let item = compressed_mail_item("a@x.test", &["b@y.test".into()], &text_message());
+        assert!(item.starts_with(MAIL_MAGIC_XZ.as_bytes()));
+        let name = queue_item(&dir, &item).unwrap();
+        let fp = oceanmail_station::ocp::wire::fingerprint(&item);
+        assert!(name.ends_with(&format!("-{}", &hex(&fp)[..16])), "{name}");
+        assert_eq!(fs::read(dir.join(&name)).unwrap(), item, "queued as sent");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1907,7 +2372,7 @@ mod mail_item_tests {
         let item = mail_item("a@x.test", &["b@y.test".into()], b"Message-ID: <i@x>\n\nb");
         let id = parse_mail_item(&item)
             .ok()
-            .and_then(|(_, _, m)| message_id(m));
+            .and_then(|(_, _, m)| message_id(&m));
         assert_eq!(id.as_deref(), Some("<i@x>"));
     }
 
@@ -1938,6 +2403,7 @@ mod station_custody_given_tests {
             sendmail: "/bin/false".into(),
             policy: DeliveryPolicy::accept_all(),
             held_logged: Default::default(),
+            sendmail_timeout: Duration::from_secs(120),
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
             fs::create_dir_all(d).unwrap();
@@ -2155,6 +2621,7 @@ mod handoff_evidence_tests {
     impl Fixture {
         /// The fake sendmail reads the message, appends its arguments to
         /// `calls`, and exits with the number in `exit` (0 when absent).
+        /// With a `sleep` file it sleeps that many seconds instead.
         fn new(tag: &str) -> Self {
             Self::with_policy(tag, DeliveryPolicy::accept_all())
         }
@@ -2174,7 +2641,9 @@ mod handoff_evidence_tests {
             fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\ncat >/dev/null\necho \"$@\" >>{0}/calls\n\
+                    "#!/bin/sh\ncat >{0}/last\necho \"$@\" >>{0}/calls\n\
+                     [ -f {0}/kill ] && kill -KILL $$\n\
+                     [ -f {0}/sleep ] && exec sleep \"$(cat {0}/sleep)\"\n\
                      [ -f {0}/exit ] && exit \"$(cat {0}/exit)\"\nexit 0\n",
                     root.display()
                 ),
@@ -2186,6 +2655,7 @@ mod handoff_evidence_tests {
                 sendmail: script.to_string_lossy().into_owned(),
                 policy,
                 held_logged: Default::default(),
+                sendmail_timeout: Duration::from_secs(120),
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
                 fs::create_dir_all(d).unwrap();
@@ -2267,6 +2737,71 @@ mod handoff_evidence_tests {
         assert!(f.marker(&format!("{fp}.rejected")).is_file());
         assert_eq!(f.calls(), 0, "never handed to Postfix");
         assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+    }
+
+    #[tokio::test]
+    async fn v1_and_v2_items_both_deliver_the_original_message() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("v2");
+        let mut msg = b"Message-ID: <m2@a.test>\nSubject: s\n\n".to_vec();
+        msg.extend_from_slice(&b"compressible body line\n".repeat(50));
+        let v2 = compressed_mail_item("a@a.test", &["b@b.test".into()], &msg);
+        assert!(v2.starts_with(MAIL_MAGIC_XZ.as_bytes()));
+        let fp2 = f.hold(&v2);
+        f.pass().await;
+        assert_eq!(f.calls(), 1);
+        assert_eq!(
+            fs::read(f.spool.root.join("last")).unwrap(),
+            msg,
+            "decompressed"
+        );
+        let fp1 = f.mail();
+        f.pass().await;
+        assert_eq!(f.calls(), 2);
+        assert_eq!(
+            fs::read(f.spool.root.join("last")).unwrap(),
+            b"Message-ID: <m1@a.test>\n\nhello\n"
+        );
+        let handed = f.jsonl("handed-to-postfix.jsonl");
+        assert_eq!(handed.len(), 2);
+        assert_eq!(handed[0]["fp"], fp2, "fp over the compressed bytes");
+        assert_eq!(handed[0]["message_id"], "<m2@a.test>");
+        assert_eq!(handed[1]["fp"], fp1);
+        assert_eq!(handed[1]["message_id"], "<m1@a.test>");
+        assert!(f.exceptions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn decompression_bomb_is_set_aside_kept_and_not_delivered() {
+        use liblzma::stream::{Action, Check, Status, Stream};
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("bomb");
+        let big = vec![0u8; MAX_MAIL_BYTES + 1];
+        let mut s = Stream::new_easy_encoder(0, Check::Crc64).unwrap();
+        let mut xz = Vec::with_capacity(1 << 20);
+        while s
+            .process_vec(&big[s.total_in() as usize..], &mut xz, Action::Finish)
+            .unwrap()
+            != Status::StreamEnd
+        {
+            xz.reserve(xz.capacity());
+        }
+        let item = mail_item_with(MAIL_MAGIC_XZ, "a@a.test", &["b@b.test".into()], &xz);
+        let fp = f.hold(&item);
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "refused and logged once");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "set_aside");
+        assert!(recs[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("over 33554432 bytes"));
+        assert_eq!(f.calls(), 0, "not delivered");
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        let kept = f.store.complete_fingerprints().unwrap();
+        assert!(kept.iter().any(|k| hex(k) == fp), "item kept in the store");
     }
 
     #[tokio::test]
@@ -2638,6 +3173,26 @@ mod handoff_evidence_tests {
             assert!(!f.marker(&format!("{fp}.rejected")).exists());
         }
 
+        /// An owed `handed_to_postfix` record (main's `.handed` path) lists
+        /// only the recipients that were handed over, like the first pass.
+        #[tokio::test]
+        async fn owed_record_lists_only_accepted_recipients() {
+            let _serial = SERIAL.lock().await;
+            let f = Fixture::with_policy("pol-owed", policy(&[]));
+            let fp = item(&f, "alice@a.test", &["bob@b.test", "x@elsewhere.test"]);
+            let log_path = f.spool.state().join("handed-to-postfix.jsonl");
+            fs::create_dir(&log_path).unwrap();
+            f.pass().await;
+            assert!(f.marker(&format!("{fp}.handed")).is_file());
+            fs::remove_dir(&log_path).unwrap();
+            f.pass().await;
+            assert_eq!(last_call(&f), "-oi -f alice@a.test bob@b.test");
+            let handed = f.jsonl("handed-to-postfix.jsonl");
+            assert_eq!(handed.len(), 1);
+            assert_eq!(handed[0]["rcpts"], serde_json::json!(["bob@b.test"]));
+            assert!(f.marker(&fp).is_file());
+        }
+
         /// Default sender rule: a peer may not send as an address in this
         /// Station's own domain, or as one with no domain. Bounces pass.
         #[tokio::test]
@@ -2880,5 +3435,217 @@ mod handoff_evidence_tests {
             assert_eq!(conf_mail_domain("mail_domain=\n"), None);
             assert_eq!(conf_mail_domain("#mail_domain=a.test\n"), None);
         }
+    }
+
+    /// Helios B1: `sendmail` took the item but the `handed_to_postfix`
+    /// record cannot be written. The item is not handed over again, and the
+    /// record is written on a later pass.
+    #[tokio::test]
+    async fn a_handed_over_item_is_recorded_once_the_log_can_be_written() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("handed-logfail");
+        let fp = f.mail();
+        let log_path = f.spool.state().join("handed-to-postfix.jsonl");
+        fs::create_dir(&log_path).unwrap();
+        f.pass().await;
+        f.pass().await;
+        assert_eq!(f.calls(), 1, "handed over once");
+        assert!(f.marker(&format!("{fp}.handed")).is_file());
+        assert!(!f.marker(&fp).exists());
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        fs::remove_dir(&log_path).unwrap();
+        f.pass().await;
+        f.pass().await;
+        let handed = f.jsonl("handed-to-postfix.jsonl");
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0]["fp"], fp);
+        assert_eq!(handed[0]["message_id"], "<m1@a.test>");
+        assert_eq!(f.calls(), 1);
+        assert!(f.marker(&fp).is_file());
+        assert!(!f.marker(&format!("{fp}.handed")).exists());
+        assert!(f.exceptions().is_empty());
+    }
+
+    /// Codex P2 (#189): an owed `handed_to_postfix` record is built only
+    /// from stored bytes that still match the fingerprint. Altered bytes
+    /// leave the record owed and the item is not handed over again.
+    #[tokio::test]
+    async fn an_owed_record_waits_while_the_stored_bytes_do_not_match() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("handed-altered");
+        let fp = f.mail();
+        let log_path = f.spool.state().join("handed-to-postfix.jsonl");
+        fs::create_dir(&log_path).unwrap();
+        f.pass().await;
+        assert!(f.marker(&format!("{fp}.handed")).is_file());
+        fs::remove_dir(&log_path).unwrap();
+        let stored = f.spool.inbox().join(&fp);
+        let original = fs::read(&stored).unwrap();
+        fs::write(
+            &stored,
+            mail_item(
+                "x@x.test",
+                &["y@y.test".into()],
+                b"Message-ID: <other@x.test>\n\nhello\n",
+            ),
+        )
+        .unwrap();
+        f.pass().await;
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        assert!(f.marker(&format!("{fp}.handed")).is_file());
+        assert!(!f.marker(&fp).exists());
+        assert!(f.exceptions().is_empty(), "not set aside: Postfix has it");
+        fs::write(&stored, original).unwrap();
+        f.pass().await;
+        let handed = f.jsonl("handed-to-postfix.jsonl");
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0]["message_id"], "<m1@a.test>");
+        assert_eq!(handed[0]["sender"], "a@a.test");
+        assert_eq!(f.calls(), 1);
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// Codex P2 (#189): a `sendmail` killed by a signal may have queued the
+    /// message, so it is `handoff_in_doubt`, not `handoff_failed`.
+    #[tokio::test]
+    async fn a_sendmail_killed_by_a_signal_is_in_doubt() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("signal");
+        let fp = f.mail();
+        fs::write(f.spool.root.join("kill"), b"").unwrap();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "one record, not one per pass");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert!(recs[0]["error"].as_str().unwrap().contains("signal"));
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        fs::remove_file(f.spool.root.join("kill")).unwrap();
+        f.pass().await;
+        assert_eq!(f.exceptions().len(), 1);
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// Helios B2: a killed `sendmail` may have queued the message, so a
+    /// timeout is `handoff_in_doubt`, once per item, never `handoff_failed`.
+    #[tokio::test]
+    async fn a_timed_out_handoff_is_in_doubt_once_then_handed_over() {
+        let _serial = SERIAL.lock().await;
+        let mut f = Fixture::new("timeout");
+        f.spool.sendmail_timeout = Duration::from_millis(300);
+        let fp = f.mail();
+        fs::write(f.spool.root.join("sleep"), "5").unwrap();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "one record, not one per pass");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert_eq!(recs[0]["error"], "timed out");
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        fs::remove_file(f.spool.root.join("sleep")).unwrap();
+        f.pass().await;
+        assert_eq!(f.exceptions().len(), 1);
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// A timeout whose record cannot be written keeps its `.pending`
+    /// marker, so the next pass reports the item before it retries.
+    #[tokio::test]
+    async fn an_unrecorded_timeout_keeps_the_item_in_doubt() {
+        let _serial = SERIAL.lock().await;
+        let mut f = Fixture::new("timeout-logfail");
+        f.spool.sendmail_timeout = Duration::from_millis(300);
+        let fp = f.mail();
+        fs::write(f.spool.root.join("sleep"), "5").unwrap();
+        let log_path = f.spool.state().join("handoff-exceptions.jsonl");
+        fs::create_dir(&log_path).unwrap();
+        f.pass().await;
+        assert!(f.marker(&format!("{fp}.pending")).is_file());
+        fs::remove_file(f.spool.root.join("sleep")).unwrap();
+        f.pass().await;
+        assert_eq!(f.calls(), 1, "waits for the in-doubt record");
+        fs::remove_dir(&log_path).unwrap();
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert_eq!(f.calls(), 2);
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// Helios T1: an in-doubt item whose retry fails is reported once, then
+    /// treated as any failed hand-off (its `.pending` marker goes).
+    #[tokio::test]
+    async fn in_doubt_then_failing_retry_is_reported_once_each() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("indoubt-fail");
+        let fp = f.mail();
+        fs::write(f.marker(&format!("{fp}.pending")), b"").unwrap();
+        f.sendmail_exits(75);
+        for _ in 0..3 {
+            f.pass().await;
+        }
+        let kinds: Vec<_> = f
+            .exceptions()
+            .iter()
+            .map(|r| r["evidence"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(kinds, ["handoff_in_doubt", "handoff_failed"]);
+        assert_eq!(f.calls(), 3);
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        f.sendmail_exits(0);
+        f.pass().await;
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert_eq!(f.exceptions().len(), 2);
+        assert_eq!(f.calls(), 4);
+    }
+
+    /// Helios T2: a `sendmail` that cannot be started is a failed hand-off.
+    #[tokio::test]
+    async fn a_sendmail_that_cannot_start_is_recorded_once() {
+        let _serial = SERIAL.lock().await;
+        let mut f = Fixture::new("nospawn");
+        f.spool.sendmail = f.spool.root.join("missing").to_string_lossy().into_owned();
+        let fp = f.mail();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_failed");
+        assert!(!recs[0]["error"].as_str().unwrap().is_empty());
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+    }
+
+    /// Roslin N1: a record appended after a torn line starts on its own
+    /// line, so only the torn line is unreadable.
+    #[test]
+    fn a_record_after_a_torn_line_starts_on_a_new_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-torn-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.jsonl");
+        fs::write(&path, b"{\"fp\":\"torn").unwrap();
+        try_jlog(&path, serde_json::json!({"fp": "a"})).unwrap();
+        try_jlog(&path, serde_json::json!({"fp": "b"})).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for (line, fp) in lines[1..].iter().zip(["a", "b"]) {
+            let rec: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(rec["fp"], fp);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -26,6 +26,7 @@
 //! backoff across a restart, a caller takes [`RouteAttemptTracker::snapshot`],
 //! stores it (`scheduler_store`), and rebuilds with
 //! [`RouteAttemptTracker::restore`], which credits no time spent stopped.
+//! `scheduler_store::DurableScheduler` does this after every outcome.
 //! Every attempt after a restart without a restore passes through the same
 //! admission/backoff rules as any other, starting from nothing; this module
 //! never assumes a route is safe merely because its own history is empty.

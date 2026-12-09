@@ -33,8 +33,14 @@ operator/diagnostic grant, not an account-scoped one. Desktop must not show
 this vessel-wide data inside one user's Sent view; it uses the per-account
 routes below instead.
 
-The pre-existing evidence routes (`/api/v1/queues/outbound*`) stay
-unauthenticated loopback lab diagnostics, unchanged by this slice.
+The pre-existing loopback diagnostic routes (`/api/v1/station`,
+`/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`,
+`/api/v1/queues/outbound/observer`, `/api/v1/security/storage`) also require
+`station_status_read` (station #116): 401 without a valid credential, 403
+without the permission. With no credential configured they answer 401. They
+are still loopback only and never mounted on the TLS listener.
+`/api/v1/health` is the only public route. Lab and CI scripts get a per-run
+laboratory token from `scripts/lab-auth.sh`.
 
 ## Per-account Sent evidence (ADR-013 §5)
 
@@ -144,11 +150,22 @@ never writes to the spool.
   record itself carries the Message-ID asked for, otherwise `fingerprint`.
   Without a recorded Message-ID for the observation, no OCP record is joined. `message_id` in spool records is optional
   (station #95 adds it); records without it join only by fingerprint.
+- **Message-ID conflict.** A record joined by fingerprint whose own
+  `message_id` is present and differs from the Message-ID asked for names a
+  different message. It is still listed, with `message_id_conflict: true`,
+  but it never makes its step `recorded` and never sets
+  `first_observed_at_unix`; this holds for all three OCP steps. When nothing
+  else fills the step, the step stays `recorded: false` and its `records`
+  hold only the conflicting records. The flag is absent on every other
+  record, and the other Message-ID itself is never returned. A record with no
+  `message_id` cannot conflict and keeps the plain fingerprint join.
 - **Custody.** A custody step is `recorded` only with a `status: 0` (stored)
-  record. Mismatch (1) and refused (2) records are listed next to a stored one
-  but never fill the step on their own.
+  record that has no Message-ID conflict. Mismatch (1) and refused (2)
+  records are listed next to such a record but never fill the step on their
+  own.
 - **Records.** Each step record has `observed_at_unix`, `fp`, `peer`,
-  `status` (custody only), `evidence_source` and `joined_by`. Sender and
+  `status` (custody only), `evidence_source` and `joined_by`, plus
+  `message_id_conflict: true` on a conflicting record. Sender and
   recipients from the spool are not copied.
 - **Access.** OCP steps are part of the trail, so they follow the same
   routes and checks: `outbound_evidence_read` for the vessel-wide routes, and
@@ -158,7 +175,8 @@ never writes to the spool.
 - **Spool-only lookup (vessel-wide route only).** When
   `GET /api/v1/messages/evidence?message_id=` finds no observation for the
   Message-ID, it searches the spool records for that Message-ID with the same
-  join. If at least one OCP step has a record, the answer is `200` with
+  join. If at least one OCP step is recorded (conflicting records alone do
+  not count), the answer is `200` with
   `source: "ocp-spool-only"`, `observation_id: null`,
   `postfix_observation_recorded: false`, the `message_id` asked for,
   `strongest_recorded_step`, and only the three OCP steps. It carries no queue
@@ -176,10 +194,16 @@ Limits:
   spool can be joined to an observation (station #113, queue-id join).
 - Message-ID is not unique proof of identity. Spool records of a different
   item that carries the same Message-ID would be joined too.
-- Custody taken while **answering** a peer's call is read like custody taken
-  while calling: since station #112 the daemon writes both to
-  `state/custody-given.jsonl`. A spool written by an older daemon may still
-  hold answered-call records in the spool root; those are not read.
+- A fingerprint join is only as good as the record that anchors it. The
+  conflict flag catches a joined record that names another Message-ID; a
+  joined record without a `message_id` cannot be checked that way.
+- Only the spool of `oceanmail-ocp station` mode is read. Custody taken while
+  **answering** a peer's call is read like custody taken while calling: since
+  station #112, `oceanmail-ocp station` writes both to
+  `state/custody-given.jsonl`. A spool written by `oceanmail-ocp station`
+  before #112 may still hold answered-call records in
+  `<spool>/custody-given.jsonl` at the spool root; those are not read, counted
+  or joined, and the link view flags the file (see `warnings` below).
 
 ## Link and radio
 
@@ -215,6 +239,17 @@ no call happened. (The UUCP caller-attempt recorder this view used was removed.)
 `not_available` lists what the link view cannot show today: Mercury modem
 state (the OCP link owns Mercury's control port), OCP session records,
 per-message RF transmission, and Grid peer state.
+
+`warnings` is a list of fixed texts, empty when there is nothing to flag.
+Today it has one possible entry, starting `legacy_answered_call_custody:`. It
+appears when a regular file `custody-given.jsonl` exists in the parent of the
+state directory (the spool root), where `oceanmail-ocp station` wrote
+answered-call custody before station #112. Only the file's presence is
+checked: it is never opened, so its records are in no count and fill no
+evidence step, and the warning does not say how many there are or whether any
+is valid. A lab `recv` or `listen` run whose `--store` directory sits in the
+same spool root writes the same path and raises the same warning. The text
+carries no path, peer, fingerprint or Message-ID.
 
 ## Validation
 

@@ -50,11 +50,18 @@ fi
 section "Station service against a running Postfix"
 postfix start >/dev/null 2>&1 || postfix reload
 install -d -o oceanmail -g oceanmail -m 0750 /var/lib/oceanmail-station
+# Loopback diagnostic routes need a station_status_read credential (#116):
+# a laboratory token for this run, in a file only the service user can read.
+# shellcheck source=scripts/lab-auth.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lab-auth.sh"
+LAB_TOKEN="$(lab_auth_new_token)"
+LAB_AUTH_FILE=/var/lib/oceanmail-station/lab-auth.json
+lab_auth_json "$LAB_TOKEN" | install -o oceanmail -g oceanmail -m 0600 /dev/stdin "$LAB_AUTH_FILE"
 # Same credentials as the unit: User=oceanmail, SupplementaryGroups=postdrop,
 # NoNewPrivileges=yes (so postqueue's setgid bit is not honoured).
 setpriv --reuid oceanmail --regid oceanmail --groups postdrop --no-new-privs \
     env OCEANMAIL_BIND=127.0.0.1:8080 OCEANMAIL_STATE_DB=/var/lib/oceanmail-station/station.db \
-        OCEANMAIL_QUEUE_POLL_SECONDS=1 \
+        OCEANMAIL_QUEUE_POLL_SECONDS=1 OCEANMAIL_LAB_AUTH_FILE="$LAB_AUTH_FILE" \
     /usr/bin/oceanmail-station >"$EV/station.log" 2>&1 &
 for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8080/api/v1/health >"$EV/health.json" 2>/dev/null && break; sleep 0.2; done
 curl -fsS http://127.0.0.1:8080/api/v1/health >"$EV/health.json" || fail "station API not up"
@@ -72,7 +79,10 @@ if /usr/bin/oceanmail-device-pairing list >"$EV/pairing-root.log" 2>&1; then
     fail "pairing tool ran as root against the service-owned database"
 fi
 sleep 3
-curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/observer | tee "$EV/observer.json"
+if curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/observer >/dev/null 2>&1; then
+    fail "loopback diagnostic route answered without a credential"
+fi
+lab_curl http://127.0.0.1:8080/api/v1/queues/outbound/observer | tee "$EV/observer.json"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("last_success_at_unix"), d' "$EV/observer.json" \
     || fail "queue observer could not read postqueue as oceanmail with NoNewPrivileges"
 

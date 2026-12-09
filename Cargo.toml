@@ -14,6 +14,9 @@ oceanmail-ocp = { path = "ocp" }
 axum = "0.8"
 ed25519-dalek = "3"
 getrandom = "0.4"
+# Station #111: xz items (ADR-014). Bundled, statically linked liblzma, so
+# the compressed bytes do not depend on the host library version.
+liblzma = { version = "=0.4.9", default-features = false, features = ["static"] }
 libc = "0.2"
 pem = "3"
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
