@@ -159,8 +159,8 @@ pub fn key_fingerprint(public_key_hex: &str) -> Option<String> {
 
 /// Where a pairing request arrived, from its peer address. The plain-HTTP
 /// listener binds loopback only, so a non-loopback peer came over the TLS LAN
-/// listener. A loopback peer is recorded as `loopback` whichever listener it
-/// reached (a TLS listener bound to 127.0.0.1 exists in tests only).
+/// listener. Any loopback peer is recorded as `loopback`, including one that
+/// reached the TLS listener from the Station host itself.
 fn pairing_source(peer: Option<IpAddr>) -> &'static str {
     match peer {
         None => "in_process",
@@ -311,7 +311,8 @@ pub fn list_devices(db_path: &Path) -> rusqlite::Result<Vec<DeviceRecord>> {
 }
 
 /// `list_devices` for the console tool: each record plus `key_fingerprint`
-/// (`null` when the stored key does not parse, so the row is still shown).
+/// (`null` when the stored key does not parse). Like `list_devices`, it
+/// leaves out a device whose stored permissions do not parse.
 pub fn list_devices_with_fingerprints(db_path: &Path) -> rusqlite::Result<Vec<serde_json::Value>> {
     Ok(list_devices(db_path)?
         .into_iter()

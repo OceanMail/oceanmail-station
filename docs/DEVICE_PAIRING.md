@@ -64,9 +64,9 @@ same transaction as the device row, with this JSON in `detail`:
 
 `source` is derived from the peer address, not from the listener: the
 plain-HTTP listener binds loopback only, so a non-loopback peer can only have
-used the TLS LAN listener, and a loopback peer is recorded as `loopback`. A
-TLS listener bound to a loopback address (tests only) is therefore also
-recorded as `loopback`. A pairing made by an in-process caller with no
+used the TLS LAN listener. Any loopback peer is recorded as `loopback`,
+including a client on the Station host that reaches the TLS listener (for
+example when it is bound to `0.0.0.0` or to a loopback address). A pairing made by an in-process caller with no
 network peer (unit tests) has `source: "in_process"` and `peer: null`. The
 record says where the request came from; it does not prove who was holding
 the device.
