@@ -312,8 +312,21 @@ class StatusApiAcceptance(unittest.TestCase):
         self.assertEqual(received["latest_record_at_unix"], 1700000100)
         self.assertFalse(link["ocp_spool"]["custody_given"]["file_present"])
         self.assertEqual(link["remote_systems"], [])
+        self.assertEqual(link["warnings"], [])
         text = json.dumps(link)
         for leak in (MESSAGE_ID, "ab12", "stationb", str(state)):
+            self.assertNotIn(leak, text)
+
+        # A pre-#112 answered-call custody file at the spool root (the parent
+        # of the state directory) is flagged, not read.
+        (self.root / "custody-given.jsonl").write_text(json.dumps(
+            {"peer": "stationc", "fp": "ef56", "status": 0, "ts": 1700000050.0}) + "\n")
+        link = self.request("/api/v1/link", "status")[1]
+        self.assertEqual(len(link["warnings"]), 1)
+        self.assertTrue(link["warnings"][0].startswith("legacy_answered_call_custody:"))
+        self.assertFalse(link["ocp_spool"]["custody_given"]["file_present"])
+        text = json.dumps(link)
+        for leak in ("ef56", "stationc", str(self.root)):
             self.assertNotIn(leak, text)
 
     def test_message_id_lookup_falls_back_to_ocp_spool_vessel_wide_only(self):
@@ -335,6 +348,20 @@ class StatusApiAcceptance(unittest.TestCase):
         text = json.dumps(trail)
         for leak in ("a@a.invalid", "b@b.invalid", str(state)):
             self.assertNotIn(leak, text)
+
+        # Same fingerprint, but the custody record names another Message-ID:
+        # listed with message_id_conflict, and the step is no longer recorded.
+        elsewhere = "<elsewhere@boat.oceanmail.invalid>"
+        (state / "custody-given.jsonl").write_text(json.dumps(
+            {"peer": "stationc", "fp": "cd34", "status": 0, "message_id": elsewhere,
+             "ts": 1700000190.0}) + "\n")
+        status, trail, _ = self.request(path, "evidence")
+        self.assertEqual((status, trail["strongest_recorded_step"]), (200, "handed_to_postfix"))
+        self.assertFalse(steps_recorded(trail, "ocp_custody_given"))
+        given = next(s for s in trail["steps"] if s["step"] == "ocp_custody_given")
+        self.assertEqual([(r["joined_by"], r.get("message_id_conflict")) for r in given["records"]],
+                         [("fingerprint", True)])
+        self.assertNotIn(elsewhere, json.dumps(trail))
         # Wrong permission, and a Message-ID in neither the map nor the spool.
         self.assertEqual(self.request(path, "status")[0], 403)
         self.assertEqual(self.request(
