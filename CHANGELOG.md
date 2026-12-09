@@ -22,6 +22,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ### Security
 
 - Loopback diagnostic routes `/api/v1/station`, `/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`, `/api/v1/queues/outbound/observer` and `/api/v1/security/storage` require a `station_status_read` credential (401 without one, 403 without the permission). `/api/v1/health` stays public. Lab and CI scripts use a per-run laboratory token (`scripts/lab-auth.sh`). (#116)
+- The laboratory bearer file `OCEANMAIL_LAB_AUTH_FILE` is honoured only when `OCEANMAIL_LAB_MODE=1`. Outside lab mode (every packaged Station) a set file is ignored with a logged warning and no laboratory bearer is accepted; any other `OCEANMAIL_LAB_MODE` value fails startup. The package smoke job checks that the shipped unit and defaults leave lab mode off and that a stray file is ignored. Lab and CI scripts set `OCEANMAIL_LAB_MODE=1`. (#188)
 
 ### Changed
 
