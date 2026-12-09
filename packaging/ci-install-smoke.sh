@@ -57,11 +57,42 @@ install -d -o oceanmail -g oceanmail -m 0750 /var/lib/oceanmail-station
 LAB_TOKEN="$(lab_auth_new_token)"
 LAB_AUTH_FILE=/var/lib/oceanmail-station/lab-auth.json
 lab_auth_json "$LAB_TOKEN" | install -o oceanmail -g oceanmail -m 0600 /dev/stdin "$LAB_AUTH_FILE"
+
+section "Lab bearer file is ignored outside lab mode (#188)"
+# The shipped unit and defaults never turn lab mode on or name a lab file.
+for f in /usr/lib/systemd/system/oceanmail-station.service /etc/default/oceanmail-station; do
+    [ -f "$f" ] || fail "$f missing"
+done
+# Any mention, any position on a line, in the unit, a packaged drop-in or the defaults.
+LAB_CONFIG=(/usr/lib/systemd/system/oceanmail-station.service /etc/default/oceanmail-station)
+for d in /usr/lib/systemd/system/oceanmail-station.service.d /etc/systemd/system/oceanmail-station.service.d; do
+    [ -d "$d" ] && LAB_CONFIG+=("$d")
+done
+if grep -rEq 'OCEANMAIL_LAB_(MODE|AUTH_FILE)' "${LAB_CONFIG[@]}"; then
+    fail "the shipped Station unit or defaults name OCEANMAIL_LAB_MODE or OCEANMAIL_LAB_AUTH_FILE"
+fi
+# Set anyway, without OCEANMAIL_LAB_MODE=1: logged and ignored, token refused.
+setpriv --reuid oceanmail --regid oceanmail --groups postdrop --no-new-privs \
+    env -u OCEANMAIL_LAB_MODE OCEANMAIL_BIND=127.0.0.1:8081 \
+        OCEANMAIL_STATE_DB=/var/lib/oceanmail-station/nolab.db OCEANMAIL_LAB_AUTH_FILE="$LAB_AUTH_FILE" \
+    /usr/bin/oceanmail-station >"$EV/station-nolab.log" 2>&1 &
+NOLAB_PID=$!
+for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8081/api/v1/health >/dev/null 2>&1 && break; sleep 0.2; done
+curl -fsS http://127.0.0.1:8081/api/v1/health >/dev/null || fail "station (no lab mode) not up"
+NOLAB_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $LAB_TOKEN" http://127.0.0.1:8081/api/v1/station)"
+kill "$NOLAB_PID"; wait "$NOLAB_PID" 2>/dev/null || true
+rm -f /var/lib/oceanmail-station/nolab.db*
+[ "$NOLAB_CODE" = 401 ] || fail "lab bearer accepted outside lab mode (HTTP $NOLAB_CODE)"
+grep -q 'OCEANMAIL_LAB_AUTH_FILE is set but OCEANMAIL_LAB_MODE is not 1; ignoring it' "$EV/station-nolab.log" \
+    || fail "no warning logged for a lab auth file outside lab mode"
+printf 'PASS: shipped unit/defaults leave lab mode off; a lab auth file outside lab mode is ignored with a warning\n'
+
 # Same credentials as the unit: User=oceanmail, SupplementaryGroups=postdrop,
-# NoNewPrivileges=yes (so postqueue's setgid bit is not honoured).
+# NoNewPrivileges=yes (so postqueue's setgid bit is not honoured). This run is
+# lab mode: the laboratory token is honoured.
 setpriv --reuid oceanmail --regid oceanmail --groups postdrop --no-new-privs \
     env OCEANMAIL_BIND=127.0.0.1:8080 OCEANMAIL_STATE_DB=/var/lib/oceanmail-station/station.db \
-        OCEANMAIL_QUEUE_POLL_SECONDS=1 OCEANMAIL_LAB_AUTH_FILE="$LAB_AUTH_FILE" \
+        OCEANMAIL_QUEUE_POLL_SECONDS=1 OCEANMAIL_LAB_MODE=1 OCEANMAIL_LAB_AUTH_FILE="$LAB_AUTH_FILE" \
     /usr/bin/oceanmail-station >"$EV/station.log" 2>&1 &
 for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8080/api/v1/health >"$EV/health.json" 2>/dev/null && break; sleep 0.2; done
 curl -fsS http://127.0.0.1:8080/api/v1/health >"$EV/health.json" || fail "station API not up"

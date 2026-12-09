@@ -85,12 +85,14 @@ class AuthAcceptance(unittest.TestCase):
             self.port = sock.getsockname()[1]
         env = os.environ.copy()
         env.pop("OCEANMAIL_LAB_AUTH_FILE", None)
+        env.pop("OCEANMAIL_LAB_MODE", None)
         env.update(
             OCEANMAIL_BIND=bind or f"127.0.0.1:{self.port}",
             OCEANMAIL_STATE_DB=str(self.root / "station.db"),
             OCEANMAIL_POSTQUEUE=str(self.postqueue),
         )
         if configured:
+            env["OCEANMAIL_LAB_MODE"] = "1"
             env["OCEANMAIL_LAB_AUTH_FILE"] = str(self.auth_file)
         with self.log.open("ab") as output:
             self.process = subprocess.Popen(

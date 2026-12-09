@@ -37,13 +37,15 @@ PY
 }
 
 # Create the token and an owner-only auth file for a Station this shell
-# starts, and export OCEANMAIL_LAB_AUTH_FILE for it.
+# starts, and export OCEANMAIL_LAB_AUTH_FILE and OCEANMAIL_LAB_MODE=1 for it
+# (the file is ignored outside lab mode, station #188).
 lab_auth_setup() {
     local dir
     LAB_TOKEN="$(lab_auth_new_token)"
     dir="$(mktemp -d "${TMPDIR:-/tmp}/oceanmail-lab-auth.XXXXXX")"
     (umask 077 && lab_auth_json "$LAB_TOKEN" >"$dir/auth.json")
     export OCEANMAIL_LAB_AUTH_FILE="$dir/auth.json"
+    export OCEANMAIL_LAB_MODE=1
 }
 
 # curl -fsS with the laboratory token.

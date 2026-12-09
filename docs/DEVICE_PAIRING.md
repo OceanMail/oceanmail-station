@@ -86,7 +86,7 @@ the device.
 - Every pairing, permission change and revocation is written to
   `device_events` with the acting principal.
 - Lab bearer credentials (`OCEANMAIL_LAB_AUTH_FILE`) keep working alongside
-  device tokens on loopback.
+  device tokens on loopback, in lab mode (`OCEANMAIL_LAB_MODE=1`) only.
 
 ## Storage
 
@@ -139,7 +139,7 @@ plain-HTTP fallback.
   require `station_status_read` since station #116.
 - The TLS listener accepts paired-device tokens only. Phase 4J laboratory
   runtime bearer credentials (`OCEANMAIL_LAB_AUTH_FILE`) work on loopback
-  only, because ADR-013 rejects long-lived static tokens on the vessel network.
+  only, and only in lab mode (`OCEANMAIL_LAB_MODE=1`), because ADR-013 rejects long-lived static tokens on the vessel network.
 - Pairing failures are counted per network peer: one device that sends
   10 wrong codes in 10 minutes is refused until the window passes (logged as
   `pairing_peer_locked_out`), without cancelling other people's codes. Only

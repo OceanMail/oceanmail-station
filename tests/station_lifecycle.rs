@@ -79,6 +79,7 @@ fn spawn(postqueue_body: &str, extra: &[(&str, &str)]) -> Station {
         .env("OCEANMAIL_BIND", format!("127.0.0.1:{port}"))
         .env("OCEANMAIL_STATE_DB", root.join("station.db"))
         .env("OCEANMAIL_POSTQUEUE", &postqueue)
+        .env("OCEANMAIL_LAB_MODE", "1")
         .env("OCEANMAIL_LAB_AUTH_FILE", write_lab_auth(&root))
         .env_remove("OCEANMAIL_RIGCTLD_ADDR")
         .env_remove("OCEANMAIL_IMAP_VERIFY_ADDR")
@@ -165,6 +166,69 @@ fn loopback_diagnostic_routes_require_station_status_read() {
         assert_eq!(code, 200);
         assert_eq!(health["status"], "ok");
     }
+}
+
+/// Station #188: outside lab mode (`OCEANMAIL_LAB_MODE` unset) a set
+/// `OCEANMAIL_LAB_AUTH_FILE` is ignored with a logged warning, so its
+/// laboratory bearer is refused.
+#[test]
+fn lab_auth_file_is_ignored_outside_lab_mode() {
+    let root = std::env::temp_dir().join(format!("oceanmail-nolab-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let log = root.join("station.log");
+    let child = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
+        .env("OCEANMAIL_BIND", format!("127.0.0.1:{port}"))
+        .env("OCEANMAIL_STATE_DB", root.join("station.db"))
+        .env("OCEANMAIL_POSTQUEUE", "/bin/true")
+        .env("OCEANMAIL_LAB_AUTH_FILE", write_lab_auth(&root))
+        .env_remove("OCEANMAIL_LAB_MODE")
+        .env_remove("OCEANMAIL_RIGCTLD_ADDR")
+        .env_remove("OCEANMAIL_IMAP_VERIFY_ADDR")
+        .env_remove("OCEANMAIL_LAN_TLS_BIND")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let s = Station { child, port, root };
+    wait_healthy(&s);
+    assert_eq!(
+        get_as(s.port, "/api/v1/station", Some(STATUS_TOKEN)).map(|r| r.0),
+        Some(401)
+    );
+    let stderr = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        stderr.contains(
+            "OCEANMAIL_LAB_AUTH_FILE is set but OCEANMAIL_LAB_MODE is not 1; ignoring it"
+        ),
+        "{stderr}"
+    );
+}
+
+/// A lab-mode value other than `1` is a startup error, not a guess.
+#[test]
+fn unknown_lab_mode_value_fails_startup() {
+    let root = std::env::temp_dir().join(format!("oceanmail-badlab-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
+        .env("OCEANMAIL_BIND", "127.0.0.1:0")
+        .env("OCEANMAIL_STATE_DB", root.join("station.db"))
+        .env("OCEANMAIL_POSTQUEUE", "/bin/true")
+        .env("OCEANMAIL_LAB_MODE", "true")
+        .env("OCEANMAIL_LAB_AUTH_FILE", write_lab_auth(&root))
+        .env_remove("OCEANMAIL_RIGCTLD_ADDR")
+        .env_remove("OCEANMAIL_IMAP_VERIFY_ADDR")
+        .env_remove("OCEANMAIL_LAN_TLS_BIND")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!status.success());
 }
 
 /// Without any configured credential the routes fail closed.
