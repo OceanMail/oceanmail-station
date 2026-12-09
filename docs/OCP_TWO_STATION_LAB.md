@@ -8,12 +8,12 @@ proves is INTEGRATION evidence, not on-air or product evidence.
 Every command below is the one the CI two-Station test runs
 ([`packaging/ci-packaged-mail-e2e.sh`](../packaging/ci-packaged-mail-e2e.sh),
 job `packaged-mail` in `station-debs.yml`), or the packaged file it relies
-on. Citations are `file:line` at `main` `468f408`. If a command here and the
+on. Citations are `file:line` at `main` `d7b6754`. If a command here and the
 cited file disagree, the cited file wins; fix this runbook.
 
 Throughout, Station A is `testa` (mail domain `stationa.test`, user `alice`)
 and Station B is `testb` (`stationb.test`, `bob`), as in the CI test
-(`packaging/ci-packaged-mail-e2e.sh:157-158`). Pick your own names; Grid names
+(`packaging/ci-packaged-mail-e2e.sh:165-166`). Pick your own names; Grid names
 are `[a-z0-9-]`, stored lowercase (`packaging/debian/mail/oceanmail-station-setup:13-17`).
 
 ## 1. What you need
@@ -63,7 +63,7 @@ bash scripts/phase4i-mercury-docker-loop.sh status       # exit 0 while both pee
 
 `start` runs one container with host networking that holds two Mercury
 peers wired to each other through two PulseAudio null sinks
-(`scripts/phase4i-mercury-container-entrypoint.sh:142-152`):
+(`scripts/phase4i-mercury-container-entrypoint.sh:44-54`):
 
 | Lab modem | TNC control port | Used by |
 | --- | --- | --- |
@@ -72,7 +72,7 @@ peers wired to each other through two PulseAudio null sinks
 
 Mercury serves one TNC client, so each Station gets its own peer. Mercury
 logs go to `/tmp/mA.log` and `/tmp/mB.log` on the Docker host
-(`scripts/phase4i-mercury-container-entrypoint.sh:145-152`). Stop the modem
+(`scripts/phase4i-mercury-container-entrypoint.sh:47-54`). Stop the modem
 with `bash scripts/phase4i-mercury-docker-loop.sh stop`.
 
 Stations in containers on the default bridge reach the modem at the bridge
@@ -109,7 +109,7 @@ The CI two-Station test uses apt, so that is the route this runbook checks.
 ## 4. Set up each Station
 
 Run these on each Station, with that Station's values
-(`packaging/ci-packaged-mail-e2e.sh:141-158`). Station A:
+(`packaging/ci-packaged-mail-e2e.sh:140-166`). Station A:
 
 ```sh
 oceanmail-station-setup --grid-name testa --mail-domain stationa.test
@@ -139,7 +139,7 @@ Then point the OCP link at this Station's lab modem, mark the radio as
 configured (the lab modem replaces it), mask the radio units, which
 would otherwise try to drive real hardware, and make the Station's queue
 observer poll Postfix every second instead of every 5 s
-(`packaging/ci-packaged-mail-e2e.sh:146-155`,
+(`packaging/ci-packaged-mail-e2e.sh:141-163`,
 `packaging/debian/etc/oceanmail-station.default:8`). On Station A (use `8400` on
 Station B):
 
@@ -151,10 +151,42 @@ OCEANMAIL_TNC_HOST=$GATEWAY
 OCP_OPTS="--poll-s 5 --pull-s 0"
 EOF
 echo 'OCEANMAIL_QUEUE_POLL_SECONDS=1' >>/etc/default/oceanmail-station
+echo 'OCEANMAIL_LAB_AUTH_FILE=/etc/oceanmail/lab-auth.json' >>/etc/default/oceanmail-station
 touch /etc/oceanmail/radio.configured
 useradd --create-home --shell /usr/sbin/nologin alice    # bob on Station B
 systemctl restart oceanmail-station.service oceanmail-ocp.service
 ```
+
+Before that restart, create the lab credential the Station API needs
+(section 8). Every API route except `/api/v1/health` refuses requests
+without it. The CI test installs one owner-only credential file per Station
+(`packaging/ci-packaged-mail-e2e.sh:141-163`; file format from
+`scripts/lab-auth.sh:20-37`). Run this as root on each Station before the
+restart above:
+
+```sh
+(
+umask 077
+TOKEN="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+cat >/etc/oceanmail/lab-auth.json <<EOF
+{"laboratory_only": true, "credentials": [{"token": "$TOKEN",
+  "user_id": "lab-status", "role": "operator",
+  "permissions": ["station_status_read", "outbound_evidence_read"],
+  "device_id": "lab-script", "device_trusted": true, "account_grants": [],
+  "expires_at_unix": $(( $(date +%s) + 6 * 3600 ))}]}
+EOF
+chown oceanmail:oceanmail /etc/oceanmail/lab-auth.json
+printf 'Authorization: Bearer %s\n' "$TOKEN" >/root/oceanmail-lab-auth.header
+)
+```
+
+This makes a random 64-hex-character token that expires after six hours.
+The CI credential grants only `station_status_read`. This one also grants
+`outbound_evidence_read` for the evidence lookup in section 9. The token
+lives only in the Station's credential file and in
+`/root/oceanmail-lab-auth.header`, which `curl -H @FILE` reads. That keeps
+it off command lines. After it expires, make a new one and restart
+`oceanmail-station.service`. The Station reads the file only at startup.
 
 `$GATEWAY` is the modem host address from section 2, written into the file
 as a literal address. `OCEANMAIL_TNC_HOST` is for the lab only; unset, the
@@ -164,7 +196,7 @@ link uses loopback (`ocp/src/tnc.rs:57-66`,
 ### OCP link settings
 
 `/etc/default/oceanmail-ocp` is read after the unit's defaults
-(`packaging/debian/units/oceanmail-ocp.service:27-31`):
+(`packaging/debian/units/oceanmail-ocp.service:17-21`):
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -175,8 +207,8 @@ link uses loopback (`ocp/src/tnc.rs:57-66`,
 | `--connect-attempts` | 3 | Dial attempts per call. |
 | `--progress-s` | 300 | OCP 0.2 PROGRESS interval while receiving. |
 
-(`packaging/debian/etc/oceanmail-ocp.default:1-10`;
-`src/bin/oceanmail-ocp.rs:48-55`.) Every call is an OCP 0.2 two-way session:
+(`packaging/debian/etc/oceanmail-ocp.default:1-12`;
+`src/bin/oceanmail-ocp.rs:48-59`.) Every call is an OCP 0.2 two-way session:
 the caller's queued mail goes out and everything the peer has queued for the
 caller is pulled in the same call. The lab values `--poll-s 5 --pull-s 0`
 make Stations call quickly and only when they have mail.
@@ -193,17 +225,19 @@ make Stations call quickly and only when they have mail.
 | Whole mail path, one screen | `oceanmail-station-doctor` (root; read-only) |
 
 Both units restart on failure after 5 s
-(`packaging/debian/units/oceanmail-ocp.service:32-33`,
+(`packaging/debian/units/oceanmail-ocp.service:22-23`,
 `packaging/debian/units/oceanmail-station.service:22-23`). Removing a package
 keeps its configuration and the administrator's enable/disable choice
-(`packaging/ci-packaged-mail-e2e.sh:362-386`).
+(`packaging/ci-packaged-mail-e2e.sh:375-399`).
 
 Check that both Stations are ready
-(`packaging/ci-packaged-mail-e2e.sh:168-178`):
+(`packaging/ci-packaged-mail-e2e.sh:176-191`):
 
 ```sh
 systemctl is-active oceanmail-ocp.service                   # active
 curl -fsS http://127.0.0.1:8080/api/v1/health               # Station API up
+curl -fsS -H @/root/oceanmail-lab-auth.header \
+    http://127.0.0.1:8080/api/v1/station >/dev/null         # lab credential accepted
 journalctl -u oceanmail-ocp -o cat | grep ': listening'     # link holds its lab modem
 ss -tnp | grep oceanmail-ocp                                # TNC connection open
 oceanmail-station-doctor                                    # exit 0, ends "Mail path ready."
@@ -222,13 +256,13 @@ First hold the `ocp` transport in Postfix on Station A, so the Station's
 queue observer sees the message before Postfix hands it to the OCP pipe.
 Without the hold, Postfix can hand a small message on between two observer
 polls, and the history check in section 8 then shows no entry even though
-the exchange worked (`packaging/ci-packaged-mail-e2e.sh:233-240`):
+the exchange worked (`packaging/ci-packaged-mail-e2e.sh:245-253`):
 
 ```sh
 postconf -e "defer_transports = ocp"; postfix reload
 ```
 
-Send from Station A (`packaging/ci-packaged-mail-e2e.sh:192-205`):
+Send from Station A (`packaging/ci-packaged-mail-e2e.sh:205-218`):
 
 ```sh
 /usr/sbin/sendmail -i -f alice@stationa.test bob@stationb.test <<EOF
@@ -243,10 +277,11 @@ EOF
 ```
 
 Wait until the observer has seen it, then release the hold and flush the
-queue (`packaging/ci-packaged-mail-e2e.sh:237-240`):
+queue (`packaging/ci-packaged-mail-e2e.sh:250-253`):
 
 ```sh
-until curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history \
+until curl -fsS -H @/root/oceanmail-lab-auth.header \
+        http://127.0.0.1:8080/api/v1/queues/outbound/history \
     | grep -q bob@stationb.test; do sleep 1; done
 postconf -e "defer_transports ="; postfix reload; postqueue -f
 ```
@@ -262,13 +297,13 @@ What happens, and where to look:
 2. Within `--poll-s` the link on A calls `testb`. Its journal shows
    `CONNECTED`, then `call testb: complete version Some(...) custody 1/1 pulled 0`
    and `call testb: rc=0`, then a `teardown:` line
-   (`src/bin/oceanmail-ocp.rs:1166`, `:1300-1314`; `ocp/src/session.rs:215-226`; `ocp/src/tnc.rs:159`).
+   (`src/bin/oceanmail-ocp.rs:1181`, `:1315-1329`; `ocp/src/session.rs:215-226`; `ocp/src/tnc.rs:159`).
 3. B stores the item and gives custody. A appends the custody record to
    `state/custody-received.jsonl` and moves the item from `out/testb/` to
-   `sent/testb/` (`src/bin/oceanmail-ocp.rs:1224-1265`).
+   `sent/testb/` (`src/bin/oceanmail-ocp.rs:1239-1280`).
 4. B hands the item to its Postfix with `sendmail`, logs
    `<fingerprint>: handed_to_postfix from ... to ...` and appends a record to
-   `state/handed-to-postfix.jsonl` (`src/bin/oceanmail-ocp.rs:1002-1031`).
+   `state/handed-to-postfix.jsonl` (`src/bin/oceanmail-ocp.rs:1008-1037`).
 5. Postfix B delivers to the local mailbox: `grep lab-1 /var/mail/bob`.
 
 ### A reply pulled inside A's call
@@ -277,7 +312,7 @@ With `--pull-s 0`, A calls only when it has outbound mail, and B calls A
 itself when B has mail. So queuing a reply on B alone does not make A pull
 it: under the section 4 settings B dials A within `--poll-s`. To see the
 reply come back inside one call from A, follow the CI flow
-(`packaging/ci-packaged-mail-e2e.sh:253-280`):
+(`packaging/ci-packaged-mail-e2e.sh:266-293`):
 
 1. On B, stop B from calling, so it only answers:
    `sed -i 's/^OCP_OPTS=.*/OCP_OPTS="--poll-s 100000 --pull-s 0"/' /etc/default/oceanmail-ocp`,
@@ -300,7 +335,7 @@ reply come back inside one call from A, follow the CI flow
 ## 7. Where the spool and the evidence live
 
 OCP spool, `/var/spool/oceanmail/ocp/`, owned by `oceanmail`
-(`src/bin/oceanmail-ocp.rs:895-921`, `packaging/debian/mail/oceanmail-peer:82`):
+(`src/bin/oceanmail-ocp.rs:901-927`, `packaging/debian/mail/oceanmail-peer:82`):
 
 | Path | Holds |
 | --- | --- |
@@ -328,38 +363,35 @@ The plain API listens on `127.0.0.1:8080` only
 (`packaging/debian/units/oceanmail-station.service:15`); query it on the
 Station itself.
 
-| Route | Credential on `main` today | Shows |
+| Route | Credential | Shows |
 | --- | --- | --- |
 | `GET /api/v1/health` | none | Service up. Stays public. |
-| `GET /api/v1/station`, `/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`, `/api/v1/queues/outbound/observer`, `/api/v1/security/storage` | none (loopback lab diagnostics) | Station identity, Postfix queue observations and their `evidence_state`, observer state, storage posture. |
+| `GET /api/v1/station`, `/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`, `/api/v1/queues/outbound/observer`, `/api/v1/security/storage` | lab token, `station_status_read` (#116) | Station identity, Postfix queue observations and their `evidence_state`, observer state, storage posture. |
 | `GET /api/v1/link`, `/api/v1/link/attempts` | lab token, `station_status_read` | Link and radio summary, plus `ocp_spool`: aggregate custody and hand-off counts read from the OCP spool. There is no OCP session or attempt log, so `link/attempts` stays empty. |
 | `GET /api/v1/messages/{observation_id}/evidence`, `/api/v1/messages/evidence?message_id=` | lab token, `outbound_evidence_read` | The evidence trail for one job, with OCP steps filled from the spool (section 9). With `message_id=` and no Postfix observation, the answer comes from the spool alone (`source: "ocp-spool-only"`). |
 
-(`src/lib.rs:360-364`, `src/main.rs:230-232`;
+(`src/lib.rs:385-401`, `src/main.rs:235-237`;
 [`STATION_STATUS_API.md`](STATION_STATUS_API.md).)
 
-Example, as the CI checks it (`packaging/ci-packaged-mail-e2e.sh:216-226`):
+Example, as the CI checks it (`packaging/ci-packaged-mail-e2e.sh:229-239`):
 
 ```sh
-curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history
+curl -fsS -H @/root/oceanmail-lab-auth.header \
+    http://127.0.0.1:8080/api/v1/queues/outbound/history
 ```
 
 The job for `bob@stationb.test` should reach `"evidence_state": "left_postfix_queue"`.
 
-**Lab token.** Protected routes need `OCEANMAIL_LAB_AUTH_FILE`: an owner-only
-(0600) JSON file owned by the `oceanmail` user, listing synthetic lab
-credentials with random 64-hex-character tokens
-(`src/main.rs:79-84`; format in
-[`PHASE4J_AUTH_FOUNDATION.md`](PHASE4J_AUTH_FOUNDATION.md)). Set it in
-`/etc/default/oceanmail-station` and restart the service; with no file, every
-protected request is refused. Send the token as
-`Authorization: Bearer TOKEN`. Never commit the file, upload it as evidence,
-put a token on a command line, or send it over a shared link.
-
-**When #116 lands** (PR #126), the five loopback diagnostic routes in the
-second row also need a `station_status_read` credential and answer `401`
-without one; `/api/v1/health` stays public. Use the lab token then for
-those reads too, and update this section to match the merged lab scripts.
+**Lab token.** Every route except `/api/v1/health` needs a credential from
+`OCEANMAIL_LAB_AUTH_FILE`. That is an owner-only (0600) JSON file owned by the
+`oceanmail` user, listing synthetic lab credentials with random
+64-hex-character tokens (`src/main.rs:79-84`; format in
+[`PHASE4J_AUTH_FOUNDATION.md`](PHASE4J_AUTH_FOUNDATION.md)). Section 4
+creates it. Without the file, every protected request gets `401`. Send the
+token as `Authorization: Bearer TOKEN`, here from the header file with
+`curl -H @/root/oceanmail-lab-auth.header`. Never commit the credential
+file or the header file, upload either as evidence, put a token on a
+command line, or send it over a shared link.
 
 ## 9. Evidence levels: say only what was recorded
 
@@ -377,7 +409,7 @@ weaker one.
 | read (`read_by_recipient`) | none | — | Nothing is recorded. | — |
 
 (`docs/STATION_STATUS_API.md`, evidence trail rules;
-`src/bin/oceanmail-ocp.rs:56-59`, `:1002-1031`, `:1224-1265`;
+`src/bin/oceanmail-ocp.rs:60-63`, `:1008-1037`, `:1239-1280`;
 `packaging/debian/mail/oceanmail-station-doctor:11-12`.)
 
 The status API trail's `sent_over_link`, `remote_mailbox_receipt_observed`,
@@ -388,7 +420,7 @@ The evidence API reads the OCP spool records read-only on each request
 (`OCEANMAIL_OCP_STATE_DIR`, default `/var/spool/oceanmail/ocp/state`) and
 fills three OCP steps: `ocp_custody_given` and `handed_to_postfix` on the
 receiving Station, `ocp_custody_received_by_next_hop` on the sender
-(`src/status_api.rs:466-545`; rules in
+(`src/status_api.rs:466-602`; rules in
 [`STATION_STATUS_API.md`](STATION_STATUS_API.md), "OCP steps"). A custody
 step counts only with a stored record. Records join a message by its
 Message-ID, or by fingerprint through a record that carries it.
@@ -400,8 +432,7 @@ hand-off through the API, look the message up by Message-ID with a token that
 has `outbound_evidence_read`:
 
 ```sh
-# AUTH_HEADER: an owner-only file holding one line, "Authorization: Bearer TOKEN"
-curl -fsS -G -H @"$AUTH_HEADER" \
+curl -fsS -G -H @/root/oceanmail-lab-auth.header \
     --data-urlencode 'message_id=<lab-1@stationa.test>' \
     http://127.0.0.1:8080/api/v1/messages/evidence
 ```
@@ -410,23 +441,22 @@ On Station A, expect `source: "ocp-spool-only"` with
 `strongest_recorded_step: "ocp_custody_received_by_next_hop"`. On Station B,
 expect `ocp_custody_given` and `handed_to_postfix`. Neither is delivery: check
 the mailbox for that. Message-ID is a correlation key, not proof of identity.
-The header file keeps the token off the command line.
 
 ## 10. Common failures
 
 | What you see | What it means | What to do |
 | --- | --- | --- |
 | `oceanmail-ocp.service` inactive, no log lines | The unit's conditions are not met: `/etc/oceanmail/station.conf` or `/etc/oceanmail/radio.configured` is missing (`oceanmail-ocp.service:6-7`). | Run `oceanmail-station-setup`; `touch /etc/oceanmail/radio.configured`; start the unit. |
-| `station: TNC: ...; retry in Ns` in the OCP journal | The link cannot reach its Mercury TNC (`src/bin/oceanmail-ocp.rs:1110-1119`). It retries with backoff up to 60 s. | `phase4i-mercury-docker-loop.sh status`; check `OCP_TNC_PORT` and `OCEANMAIL_TNC_HOST`; the host firewall. |
+| `station: TNC: ...; retry in Ns` in the OCP journal | The link cannot reach its Mercury TNC (`src/bin/oceanmail-ocp.rs:1126-1135`). It retries with backoff up to 60 s. | `phase4i-mercury-docker-loop.sh status`; check `OCP_TNC_PORT` and `OCEANMAIL_TNC_HOST`; the host firewall. |
 | Doctor: `FAIL OCP link is not connected to the Mercury TNC on port N` | Same as above, seen from the doctor. Note the doctor checks the port only, not the lab host. | As above. |
 | `call PEER: no session` | The dial got no link: the peer's modem or link is down, or the peer's Grid name is wrong. | Check the peer's `oceanmail-ocp` and modem; compare `oceanmail-peer list` with the peer's `oceanmail-station-setup --show`. |
-| `call PEER: rc=N` with N not 0 | `1` some items got no custody; `2` the link broke, the guard timed out or a protocol error; `3` no session; `5` the peer answered with an ERROR (version, sealing, band) (`src/bin/oceanmail-ocp.rs:281-295`, `:8-15`). Items without custody stay in `out/PEER/` and go again on the next call. | Read the lines before it in the OCP journal of both Stations; Mercury logs in `/tmp/mA.log`, `/tmp/mB.log`. |
-| On the answering Station: `refusing call from unknown peer "NAME"` | The caller is not a known peer here (no `out/NAME/` directory) (`src/bin/oceanmail-ocp.rs:1200`). | `oceanmail-peer add NAME --mail-domain DOMAIN` on the answering Station. |
-| Mail stays in `out/PEER/`, no call in the journal | The link is stopped, or Mercury is still tearing down the last link (about 10 s in the lab) (`packaging/ci-packaged-mail-e2e.sh:183-190`). | `systemctl start oceanmail-ocp.service`; wait for the poll. |
-| Mail stays in Postfix (`postqueue -p`) | The domain has no `ocp:` transport, or `oceanmail-ocp enqueue` failed. `enqueue` exits 75 (temporary failure) on I/O errors and when the peer has no `out/PEER/` directory, so the mail waits in Postfix and is retried (`src/bin/oceanmail-ocp.rs:44-46`, `:852-860`). | `oceanmail-peer list`; `postconf -M ocp/unix`; the Postfix log. |
-| Doctor: `WARN N received item(s) were not mail and were set aside` | A received item failed verification or is not a mail item; it is kept as `delivered/FP.rejected` and not handed to Postfix (`src/bin/oceanmail-ocp.rs:964-990`). | `ls /var/spool/oceanmail/ocp/delivered/*.rejected`; `journalctl -u oceanmail-ocp`. |
-| `FP: sendmail: ...; will retry` | The receiving Station's Postfix refused the hand-off. The item stays in the store and is retried when the link is idle (`src/bin/oceanmail-ocp.rs:1033`, `:1133-1135`). | Fix Postfix (`systemctl status postfix`); no resend from the peer is needed. |
-| `hand-offs paused` | The link could not record hand-off progress (disk full or permissions), so it hands nothing to Postfix rather than risk duplicates (`src/bin/oceanmail-ocp.rs:992-1013`). | Free space or fix ownership of the spool, then restart the link. |
+| `call PEER: rc=N` with N not 0 | `1` some items got no custody; `2` the link broke, the guard timed out or a protocol error; `3` no session; `5` the peer answered with an ERROR (version, sealing, band) (`src/bin/oceanmail-ocp.rs:289-303`, `:8-15`). Items without custody stay in `out/PEER/` and go again on the next call. | Read the lines before it in the OCP journal of both Stations; Mercury logs in `/tmp/mA.log`, `/tmp/mB.log`. |
+| On the answering Station: `refusing call from unknown peer "NAME"` | The caller is not a known peer here (no `out/NAME/` directory) (`src/bin/oceanmail-ocp.rs:1215`). | `oceanmail-peer add NAME --mail-domain DOMAIN` on the answering Station. |
+| Mail stays in `out/PEER/`, no call in the journal | The link is stopped, or Mercury is still tearing down the last link (about 10 s in the lab) (`packaging/ci-packaged-mail-e2e.sh:196-203`). | `systemctl start oceanmail-ocp.service`; wait for the poll. |
+| Mail stays in Postfix (`postqueue -p`) | The domain has no `ocp:` transport, or `oceanmail-ocp enqueue` failed. `enqueue` exits 75 (temporary failure) on I/O errors and when the peer has no `out/PEER/` directory, so the mail waits in Postfix and is retried (`src/bin/oceanmail-ocp.rs:44-46`, `:858-866`). | `oceanmail-peer list`; `postconf -M ocp/unix`; the Postfix log. |
+| Doctor: `WARN N received item(s) were not mail and were set aside` | A received item failed verification or is not a mail item; it is kept as `delivered/FP.rejected` and not handed to Postfix (`src/bin/oceanmail-ocp.rs:970-996`). | `ls /var/spool/oceanmail/ocp/delivered/*.rejected`; `journalctl -u oceanmail-ocp`. |
+| `FP: sendmail: ...; will retry` | The receiving Station's Postfix refused the hand-off. The item stays in the store and is retried when the link is idle (`src/bin/oceanmail-ocp.rs:1039`, `:1148-1150`). | Fix Postfix (`systemctl status postfix`); no resend from the peer is needed. |
+| `hand-offs paused` | The link could not record hand-off progress (disk full or permissions), so it hands nothing to Postfix rather than risk duplicates (`src/bin/oceanmail-ocp.rs:998-1019`). | Free space or fix ownership of the spool, then restart the link. |
 | Doctor: `FAIL Station API does not answer on 127.0.0.1:8080` | `oceanmail-station.service` is down. | `journalctl -u oceanmail-station -n 50`. |
 | Station service fails to start after setting `OCEANMAIL_LAB_AUTH_FILE` | The credential file is unreadable, too open, owned by another user, or invalid; the error is redacted. | Owner `oceanmail`, mode 0600; check the fields against `PHASE4J_AUTH_FOUNDATION.md`. |
 | `401` or `403` from the API | No or wrong token (`401`), or the token lacks the route's permission (`403`). | Use a token with the permission in the table in section 8. |
