@@ -162,6 +162,9 @@ pub struct LinkSummary {
     pub ocp_spool: OcpLinkView,
     pub radio: Value,
     pub not_available: Vec<&'static str>,
+    /// Things an operator should know about what the counts leave out.
+    /// Fixed texts only: no path, peer or message detail.
+    pub warnings: Vec<&'static str>,
     pub note: &'static str,
 }
 
@@ -178,6 +181,11 @@ const LINK_GAPS: &[&str] = &[
     "per_message_rf_transmission: no recorder proves a given message crossed the link",
     "grid_peer_state: GRID/CONTROL peer observations are not implemented",
 ];
+
+/// Shown when `custody-given.jsonl` exists at the spool root (the parent of
+/// the state directory). An `oceanmail-ocp station` daemon from before
+/// station #112 wrote answered-call custody there; nothing reads it now.
+const LEGACY_ANSWERED_CUSTODY_WARNING: &str = "legacy_answered_call_custody: custody-given.jsonl exists at the OCP spool root, where oceanmail-ocp station mode wrote answered-call custody before station #112. Those records are not read: they are in no count here and fill no evidence step.";
 
 async fn link_summary(
     State(state): State<StatusApiState>,
@@ -202,6 +210,7 @@ async fn link_summary(
             ocp_spool: ocp.link_view(),
             radio,
             not_available: LINK_GAPS.to_vec(),
+            warnings: ocp.link_warnings(),
             note: LINK_NOTE,
         },
         StatusCode::OK,
@@ -427,7 +436,9 @@ fn step_records(
 
 /// One OCP step from the spool records matched to a message. A custody step
 /// is recorded only by a status stored (0) record; mismatch or refused
-/// records alone do not fill it.
+/// records alone do not fill it. A record that names a different Message-ID
+/// (joined through its fingerprint only) never fills a step: it is listed
+/// with `message_id_conflict: true`, also when the step stays unrecorded.
 fn ocp_trail_step(
     spec: &StepSpec,
     kind: OcpKind,
@@ -435,30 +446,34 @@ fn ocp_trail_step(
     matched: &[&OcpRecord],
     message_id: &str,
 ) -> TrailStep {
-    let stored = |r: &OcpRecord| !kind.is_custody() || r.status == Some(OCP_STATUS_STORED);
+    let fills = |r: &OcpRecord| {
+        !r.conflicts_with(message_id) && (!kind.is_custody() || r.status == Some(OCP_STATUS_STORED))
+    };
     let of_kind: Vec<&OcpRecord> = matched.iter().copied().filter(|r| r.kind == kind).collect();
-    let recorded = of_kind.iter().any(|r| stored(r));
+    let recorded = of_kind.iter().any(|r| fills(r));
     TrailStep {
         step: spec.step,
         recorded,
         first_observed_at_unix: of_kind
             .iter()
-            .filter(|r| stored(r))
+            .filter(|r| fills(r))
             .map(|r| r.ts.floor() as i64)
             .min(),
         recorder_exists: true,
         recorder_table_present: ocp.file_present(kind),
         proves: spec.proves,
         does_not_prove: spec.does_not_prove,
-        records: if recorded {
-            of_kind.iter().map(|r| r.trail_json(message_id)).collect()
-        } else {
-            Vec::new()
-        },
+        // Unrecorded step: only the conflicting records are shown, so the
+        // reader can see why a shared fingerprint did not fill it.
+        records: of_kind
+            .iter()
+            .filter(|r| recorded || r.conflicts_with(message_id))
+            .map(|r| r.trail_json(message_id))
+            .collect(),
     }
 }
 
-const OCP_ONLY_NOTE: &str = "No Postfix observation is recorded for this Message-ID, so only the OCP spool steps are shown, matched on the Message-ID in the spool records (and by fingerprint from those). Message-ID is a correlation key, not proof of identity: a different item carrying the same Message-ID would match too. An empty step means no record, never 'probably happened'. OCP custody is not delivery, mailbox receipt or reading.";
+const OCP_ONLY_NOTE: &str = "No Postfix observation is recorded for this Message-ID, so only the OCP spool steps are shown, matched on the Message-ID in the spool records (and by fingerprint from those). A record joined by fingerprint that itself names a different Message-ID is listed with message_id_conflict and fills no step. Message-ID is a correlation key, not proof of identity: a different item carrying the same Message-ID would match too. An empty step means no record, never 'probably happened'. OCP custody is not delivery, mailbox receipt or reading.";
 
 /// Vessel-wide lookup of spool records by Message-ID when no observation is
 /// recorded for it. `None` when no OCP step has a record. Never used on the
@@ -900,6 +915,15 @@ pub struct OcpRecord {
 }
 
 impl OcpRecord {
+    /// True when this record names a Message-ID other than the one asked
+    /// for. Such a record can only have been joined through its fingerprint,
+    /// and it is evidence about a message that calls itself something else.
+    fn conflicts_with(&self, message_id: &str) -> bool {
+        self.message_id
+            .as_deref()
+            .is_some_and(|own| own != message_id)
+    }
+
     /// `message_id` is the key the lookup used. A record that carries a
     /// different (or no) Message-ID was matched through its fingerprint.
     fn trail_json(&self, message_id: &str) -> Value {
@@ -914,6 +938,9 @@ impl OcpRecord {
         }
         if let Some(status) = self.status {
             v["status"] = json!(status);
+        }
+        if self.conflicts_with(message_id) {
+            v["message_id_conflict"] = json!(true);
         }
         v
     }
@@ -947,6 +974,9 @@ pub struct OcpLinkView {
 #[derive(Debug, Clone)]
 pub struct OcpSpoolScan {
     pub readable: bool,
+    /// `custody-given.jsonl` exists as a file at the spool root (the parent
+    /// of the state directory). Presence only: it is never opened.
+    pub legacy_answered_custody_present: bool,
     summaries: [OcpKindSummary; 3],
     records: Vec<OcpRecord>,
 }
@@ -955,6 +985,7 @@ impl OcpSpoolScan {
     pub fn absent() -> Self {
         Self {
             readable: false,
+            legacy_answered_custody_present: false,
             summaries: Default::default(),
             records: Vec::new(),
         }
@@ -983,9 +1014,19 @@ impl OcpSpoolScan {
         }
     }
 
+    pub fn link_warnings(&self) -> Vec<&'static str> {
+        if self.legacy_answered_custody_present {
+            vec![LEGACY_ANSWERED_CUSTODY_WARNING]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Records for one message: those carrying its Message-ID, plus records
     /// of any kind with a fingerprint seen on one of those. Without a
-    /// Message-ID there is no key, so nothing matches.
+    /// Message-ID there is no key, so nothing matches. A fingerprint-joined
+    /// record may name a different Message-ID; `ocp_trail_step` keeps such a
+    /// record from filling a step.
     fn matches(&self, message_id: Option<&str>) -> Vec<&OcpRecord> {
         let Some(message_id) = message_id else {
             return Vec::new();
@@ -1015,6 +1056,13 @@ pub fn scan_ocp_spool_bounded(dir: &Path, max_bytes: u64, max_lines: usize) -> O
         return scan;
     }
     scan.readable = true;
+    // The state directory is `<spool>/state`; before station #112 the
+    // responder path wrote custody at `<spool>/custody-given.jsonl`.
+    scan.legacy_answered_custody_present = dir
+        .parent()
+        .map(|root| root.join(OcpKind::CustodyGiven.file_name()))
+        .and_then(|path| std::fs::symlink_metadata(path).ok())
+        .is_some_and(|meta| meta.is_file());
     for kind in OCP_KINDS {
         let (summary, records) = scan_file(&dir.join(kind.file_name()), kind, max_bytes, max_lines);
         scan.summaries[OcpSpoolScan::index(kind)] = summary;
@@ -1859,7 +1907,8 @@ mod tests {
             ],
         );
         // Same fingerprint, but this record carries another Message-ID: it is
-        // matched through the fingerprint, and must say so.
+        // matched through the fingerprint, must say so, is flagged as a
+        // conflict and does not fill its step (station #167).
         write_lines(
             &dir,
             "custody-given.jsonl",
@@ -1893,10 +1942,17 @@ mod tests {
             step("handed_to_postfix")["records"][0]["joined_by"],
             "message_id"
         );
-        assert_eq!(
-            step("ocp_custody_given")["records"][0]["joined_by"],
-            "fingerprint"
-        );
+        assert!(step("handed_to_postfix")["records"][0]
+            .get("message_id_conflict")
+            .is_none());
+        let given = step("ocp_custody_given");
+        assert_eq!(given["recorded"], false);
+        assert!(given["first_observed_at_unix"].is_null());
+        assert_eq!(given["records"].as_array().unwrap().len(), 1);
+        assert_eq!(given["records"][0]["joined_by"], "fingerprint");
+        assert_eq!(given["records"][0]["message_id_conflict"], true);
+        // The other message's own Message-ID is never echoed.
+        assert!(!trail.to_string().contains("<x@c.test>"));
         let received = step("ocp_custody_received_by_next_hop");
         assert_eq!(received["recorded"], false);
         assert!(received["records"].as_array().unwrap().is_empty());
@@ -1905,6 +1961,138 @@ mod tests {
         // A Message-ID whose only record is a mismatch has no recorded step.
         fs::remove_file(dir.join("handed-to-postfix.jsonl")).unwrap();
         assert!(ocp_spool_only_trail(&scan_ocp_spool(&dir), MID).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Station #167: a fingerprint-joined record that names another
+    /// Message-ID is listed and flagged but fills nothing; one without a
+    /// Message-ID keeps the plain fingerprint join.
+    #[test]
+    fn conflicting_message_id_is_flagged_and_does_not_fill_a_step() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[
+                json!({"peer": "stationb", "fp": FP_OUT, "status": 0, "message_id": MID, "ts": 150.0})
+                    .to_string(),
+            ],
+        );
+        // Both share FP_OUT with the record above. The first names another
+        // message and is the older one; the second carries no Message-ID.
+        write_lines(
+            &dir,
+            "custody-given.jsonl",
+            &[
+                json!({"peer": "stationc", "fp": FP_OUT, "status": 0, "message_id": "<other@c.test>",
+                       "direction": "answered", "ts": 80.0})
+                .to_string(),
+                json!({"peer": "stationc", "fp": FP_OUT, "status": 0, "direction": "pulled",
+                       "ts": 90.0})
+                .to_string(),
+            ],
+        );
+        // A hand-off that names another message: the only record of its kind.
+        write_lines(
+            &dir,
+            "handed-to-postfix.jsonl",
+            &[json!({"fp": FP_OUT, "evidence": "handed_to_postfix",
+                       "message_id": "<other@c.test>", "ts": 95.0})
+            .to_string()],
+        );
+        let connection = Connection::open(&db).unwrap();
+        full_schema(&connection);
+        insert_job(&connection, 0);
+        insert_identity(&connection);
+        let trail = load_evidence_trail_with_ocp(&connection, OBS, &scan_ocp_spool(&dir))
+            .unwrap()
+            .unwrap();
+
+        // Filled by the record without a Message-ID alone; the conflicting
+        // one is listed beside it and does not set the first-observed time.
+        let given = step(&trail, "ocp_custody_given");
+        assert!(given.recorded);
+        assert_eq!(given.first_observed_at_unix, Some(90));
+        assert_eq!(given.records.len(), 2);
+        assert_eq!(given.records[0]["message_id_conflict"], true);
+        assert_eq!(given.records[0]["joined_by"], "fingerprint");
+        assert!(given.records[1].get("message_id_conflict").is_none());
+        assert_eq!(given.records[1]["joined_by"], "fingerprint");
+
+        // Not custody-specific: the conflicting hand-off is listed, flagged,
+        // and its step stays unrecorded.
+        let handed = step(&trail, "handed_to_postfix");
+        assert!(!handed.recorded);
+        assert_eq!(handed.first_observed_at_unix, None);
+        assert_eq!(handed.records.len(), 1);
+        assert_eq!(handed.records[0]["message_id_conflict"], true);
+
+        let received = step(&trail, "ocp_custody_received_by_next_hop");
+        assert!(received.recorded);
+        assert!(received.records[0].get("message_id_conflict").is_none());
+        assert_eq!(received.records[0]["joined_by"], "message_id");
+
+        // Conflicts alone never make a spool-only answer.
+        fs::remove_file(dir.join("custody-received.jsonl")).unwrap();
+        assert!(ocp_spool_only_trail(&scan_ocp_spool(&dir), MID).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Station #167: a pre-#112 spool may hold answered-call custody at the
+    /// spool root. It is flagged by presence, never read or counted.
+    #[tokio::test]
+    async fn legacy_root_custody_file_is_flagged_and_not_read() {
+        let (root, db) = temp_db();
+        let dir = root.join("spool").join("state");
+        fs::create_dir_all(&dir).unwrap();
+        let (mut state, token, auth_dir) = state_with(&["station_status_read"], db.clone());
+        state.ocp_state_dir = dir.clone();
+        let link = |state: StatusApiState| {
+            let headers = bearer(&token);
+            async move { body(link_summary(State(state), headers).await.unwrap()).await }
+        };
+
+        let value = link(state.clone()).await;
+        assert!(value["warnings"].as_array().unwrap().is_empty());
+
+        // A directory of that name is not the legacy file.
+        fs::create_dir(root.join("spool").join("custody-given.jsonl")).unwrap();
+        assert!(!scan_ocp_spool(&dir).legacy_answered_custody_present);
+        fs::remove_dir(root.join("spool").join("custody-given.jsonl")).unwrap();
+
+        write_lines(
+            &root.join("spool"),
+            "custody-given.jsonl",
+            &[
+                json!({"peer": "stationc", "fp": FP_IN, "status": 0, "message_id": MID, "ts": 90.0})
+                    .to_string(),
+            ],
+        );
+        let scan = scan_ocp_spool(&dir);
+        assert!(scan.legacy_answered_custody_present);
+        // Not read: no count, no record, no step.
+        assert!(!scan.summary(OcpKind::CustodyGiven).file_present);
+        assert_eq!(scan.summary(OcpKind::CustodyGiven).records, 0);
+        assert!(scan.matches(Some(MID)).is_empty());
+        assert!(ocp_spool_only_trail(&scan, MID).is_none());
+
+        let value = link(state.clone()).await;
+        let warnings = value["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        let text = warnings[0].as_str().unwrap();
+        assert!(text.starts_with("legacy_answered_call_custody:"));
+        assert!(text.contains("not read"));
+        assert_eq!(value["ocp_spool"]["custody_given"]["file_present"], false);
+        let whole = value.to_string();
+        for leak in [MID, FP_IN, "stationc", "spool/state"] {
+            assert!(!whole.contains(leak), "link view leaks {leak}");
+        }
+
+        // No state directory: nothing is looked at, so nothing is flagged.
+        state.ocp_state_dir = root.join("spool").join("absent");
+        assert!(link(state).await["warnings"].as_array().unwrap().is_empty());
+        let _ = fs::remove_dir_all(auth_dir);
         let _ = fs::remove_dir_all(root);
     }
 
