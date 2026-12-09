@@ -151,6 +151,7 @@ OCEANMAIL_TNC_HOST=$GATEWAY
 OCP_OPTS="--poll-s 5 --pull-s 0"
 EOF
 echo 'OCEANMAIL_QUEUE_POLL_SECONDS=1' >>/etc/default/oceanmail-station
+echo 'OCEANMAIL_LAB_MODE=1' >>/etc/default/oceanmail-station
 echo 'OCEANMAIL_LAB_AUTH_FILE=/etc/oceanmail/lab-auth.json' >>/etc/default/oceanmail-station
 touch /etc/oceanmail/radio.configured
 useradd --create-home --shell /usr/sbin/nologin alice    # bob on Station B
@@ -384,9 +385,10 @@ curl -fsS -H @/root/oceanmail-lab-auth.header \
 The job for `bob@stationb.test` should reach `"evidence_state": "left_postfix_queue"`.
 
 **Lab token.** Every route except `/api/v1/health` needs a credential from
-`OCEANMAIL_LAB_AUTH_FILE`. That is an owner-only (0600) JSON file owned by the
+`OCEANMAIL_LAB_AUTH_FILE`, honoured only with `OCEANMAIL_LAB_MODE=1`
+(station #188). That is an owner-only (0600) JSON file owned by the
 `oceanmail` user, listing synthetic lab credentials with random
-64-hex-character tokens (`src/main.rs:79-84`; format in
+64-hex-character tokens (`src/main.rs:79-86`, `:315-343`; format in
 [`PHASE4J_AUTH_FOUNDATION.md`](PHASE4J_AUTH_FOUNDATION.md)). Section 4
 creates it. Without the file, every protected request gets `401`. Send the
 token as `Authorization: Bearer TOKEN`, here from the header file with
@@ -460,6 +462,7 @@ the mailbox for that. Message-ID is a correlation key, not proof of identity.
 | `hand-offs paused` | The link could not record hand-off progress (disk full or permissions), so it hands nothing to Postfix rather than risk duplicates (`src/bin/oceanmail-ocp.rs:998-1019`). | Free space or fix ownership of the spool, then restart the link. |
 | Doctor: `FAIL Station API does not answer on 127.0.0.1:8080` | `oceanmail-station.service` is down. | `journalctl -u oceanmail-station -n 50`. |
 | Station service fails to start after setting `OCEANMAIL_LAB_AUTH_FILE` | The credential file is unreadable, too open, owned by another user, or invalid; the error is redacted. | Owner `oceanmail`, mode 0600; check the fields against `PHASE4J_AUTH_FOUNDATION.md`. |
+| `401` with the lab token, and the journal shows `OCEANMAIL_LAB_AUTH_FILE is set but OCEANMAIL_LAB_MODE is not 1; ignoring it` | Lab mode is off, so the Station ignores the lab credential file (station #188). | Add `OCEANMAIL_LAB_MODE=1` to `/etc/default/oceanmail-station` and restart the service. |
 | `401` or `403` from the API | No or wrong token (`401`), or the token lacks the route's permission (`403`). | Use a token with the permission in the table in section 8. |
 
 ## 11. Tear down

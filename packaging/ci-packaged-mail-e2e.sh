@@ -156,7 +156,7 @@ setup_station() { # container grid domain peer peer-domain tnc-port user
         install -o oceanmail -g oceanmail -m 0600 /dev/stdin /etc/oceanmail/lab-auth.json
     docker exec "$c" sh -ec "
         printf 'OCP_TNC_PORT=$port\nOCEANMAIL_TNC_HOST=$GATEWAY\nOCP_OPTS=\"--poll-s 5 --pull-s 0\"\n' >>/etc/default/oceanmail-ocp
-        printf 'OCEANMAIL_QUEUE_POLL_SECONDS=1\nOCEANMAIL_LAB_AUTH_FILE=/etc/oceanmail/lab-auth.json\n' >>/etc/default/oceanmail-station
+        printf 'OCEANMAIL_QUEUE_POLL_SECONDS=1\nOCEANMAIL_LAB_MODE=1\nOCEANMAIL_LAB_AUTH_FILE=/etc/oceanmail/lab-auth.json\n' >>/etc/default/oceanmail-station
         touch /etc/oceanmail/radio.configured
         useradd --create-home --shell /usr/sbin/nologin $user
         systemctl restart oceanmail-station.service
