@@ -27,6 +27,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 - Duplicate fingerprints with identical OFFER metadata share a custody record. Repeated fingerprints with conflicting metadata are refused.
 - An ITEM with no bytes is `ERROR 4`, as in the hardened prototype.
 - Optional store size limit (`max_item_bytes`, CLI `--max-item-bytes`): an item over it that the responder does not already hold gets `CUSTODY 2` and is not wanted. Off by default. `oceanmail-ocp station --max-item-bytes N` applies it to both directions: items a peer sends on its call, and items the Station is offered back when it calls (`CallerConfig::max_item_bytes`). A refused item stays queued at its sender.
+- Inbound delivery policy in `oceanmail-ocp station` (station #134): see [Inbound delivery policy](#inbound-delivery-policy). The default is fail-closed.
 - A zero-length item gets custody straight away (the prototype does the same after station PR #62).
 - Caller guard: ends the session only after `guard` with neither a peer message nor link progress (PR #46). Responder: idle guard on peer messages (the prototype responder has none).
 
@@ -78,20 +79,51 @@ Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a
 | `state/handoff-exceptions.jsonl` | `deliver_pending`, per item set aside | `fp`, `evidence` (`set_aside`), `reason` |
 | `state/handoff-exceptions.jsonl` (same file) | `deliver_pending`, per distinct `sendmail` error for an item | `fp`, `evidence` (`handoff_failed`), `error` |
 | `state/handoff-exceptions.jsonl` (same file) | `deliver_pending`, when an earlier hand-off has no recorded outcome | `fp`, `evidence` (`handoff_in_doubt`) |
+| `state/handoff-exceptions.jsonl` (same file) | `deliver_pending`, per item with recipients that are left out of the hand-off | `fp`, `evidence` (`recipients_dropped`), `rcpts` (the ones left out), `reason` |
 
 Since station #100 every Station-mode custody-given record is in `state/custody-given.jsonl`. Before that, the responder path wrote `custody-given.jsonl` at the spool root. Old root files are not migrated or read, because no Station is installed on a boat yet. The two record shapes share the file and `direction` tells them apart: `pulled` is custody this Station gave for an item it pulled as caller, `answered` is custody it gave while answering a peer's call. Readers must tolerate a missing `direction` on records written before it existed. The lab `recv` and `listen` subcommands still write `--store DIR/../custody-given.jsonl`; their records carry `direction: "answered"` too, because they share `ocp::append_custody_given`.
 
 `state/handoff-exceptions.jsonl` (station #123) records what `deliver_pending` did with an inbound item when it did not, or may not, hand it to Postfix. The file is absent until the first such event and in spools written before it existed, so readers must tolerate its absence. An item with none of these records and no `handed_to_postfix` record is held and not yet handed over.
 
-- `set_aside`: the item stays in the store and is never handed to Postfix. `reason` is `fingerprint mismatch` or `not a mail item (...)`. The record is written once, after the `delivered/<fp>.rejected` marker. If the marker cannot be written, that is logged, nothing is recorded, and the next pass tries again. If the record cannot be written, the marker is removed again, so the next pass writes the record. The item is not handed over in either case.
+- `set_aside`: the item stays in the store and is never handed to Postfix. `reason` is `fingerprint mismatch`, `not a mail item (...)`, or one of the delivery-policy reasons below, which add `sender` and `peers`, or `rcpts`. The record is written once, after the `delivered/<fp>.rejected` marker. If the marker cannot be written, that is logged, nothing is recorded, and the next pass tries again. If the record cannot be written, the marker is removed again, so the next pass writes the record. The item is not handed over in either case.
 - `handoff_failed`: `sendmail` did not accept the item on this attempt. `error` is `exit ...`, `timed out` (killed after 120 s) or the reason it could not be started. The item is retried on every pass, but a record is written only for an error not yet recorded for that item (kept in `delivered/<fp>.failed`), and for at most 8 distinct errors per item. A Postfix outage therefore adds one record per item, not one per pass. An error whose record could not be written is taken back out of the marker and recorded on a later failing pass. The record does not prove that Postfix holds nothing: after `timed out` it may have taken the message.
 - `handoff_in_doubt`: a `delivered/<fp>.pending` marker was found without the done marker, so an earlier hand-off started and its outcome was never recorded (for example a crash between `sendmail` and the marker rename). Postfix may already hold the message. The record is written before the item is handed over again. If it cannot be written, the item waits with its marker and is handed over once the record is in the log. Hand-off stays at-least-once and the item is not dropped, so a duplicate in the mailbox is possible after this record.
+
+- `recipients_dropped`: the item is handed to Postfix without the recipients in `rcpts`, which the delivery policy does not accept. It is written once, before the first hand-off attempt (`delivered/<fp>.dropped` marks that it is written), and nothing is handed over until it is in the log. On its own it does not show that the hand-off happened; the `handed_to_postfix` record does. The `handed_to_postfix` record of the same item lists only the recipients that were handed over.
 
 None of these records is delivery evidence, and none is a failure notice to the sender (#117).
 
 `message_id` (station #95) is the RFC 5322 Message-ID of the mail item's message. It comes from the header block only, up to the first empty line. The first `Message-ID` header is used, with the name matched case-insensitively and folded lines unfolded. Surrounding whitespace is trimmed, and the value is otherwise kept verbatim. The field is **omitted** (never null or empty) when the header is absent or empty, longer than 998 bytes, not valid UTF-8, or the item is not an `OCEANMAIL-MAIL 1` item. Readers must tolerate its absence, which includes records written before this field existed.
 
 `message_id` is a **correlation key only**. It lets the status API match a user's message to OCP evidence. It is not authentication or authorization, because anyone who writes a message chooses its Message-ID and two messages may share one. It is not delivery evidence either: the evidence is still the record's own meaning (custody by fingerprint, or hand-off to Postfix).
+
+## Inbound delivery policy
+
+`oceanmail-ocp station` checks every inbound mail item before it hands it to Postfix (station #134). **The default is fail-closed: with no option set, a Station hands over only mail for recipients in its own mail domain, and sets aside any item whose envelope sender claims that domain.** A Station that should relay mail for other domains, for example a shore gateway, must say so with an option.
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--station-conf PATH` | File with `mail_domain=`, the Station's own mail domain as written by `oceanmail-station-setup` (the same domain as Postfix `mydestination`). Read once at start-up. | `/etc/oceanmail/station.conf` |
+| `--local-domains D[,D...]` | The Station's own mail domains, instead of reading the file. Use it when Postfix delivers more than one domain locally. | unset |
+| `--accept-rcpt-domains D[,D...]` or `*` | Recipient domains accepted for relay, in addition to the local ones. `*` accepts every recipient, including one with no domain. | none |
+| `--peer-senders PEER=D[+D...]` or `PEER=*`, comma-separated | Sender domains a peer may send for. `*` as the domain list allows every sender. `*` as the peer is the rule for peers without their own entry. | every domain except the local ones |
+
+The packaged unit passes none of these, so it runs the default with the domain from `station.conf`. Add options through `OCP_OPTS` in `/etc/default/oceanmail-ocp`. `--accept-rcpt-domains * --peer-senders *=*` restores the behaviour before #134 (hand everything to Postfix).
+
+Rules, in this order:
+
+1. **Sender.** The null sender `<>` (bounces) always passes. Otherwise the sender's domain must be allowed for the peer that handed the item over. A sender with no domain never passes unless the rule is `*`, because Postfix would read it as a local address. On failure the whole item is set aside with reason `sender not permitted for the sending peer` (`sender` and `peers` are recorded).
+2. **Recipients.** A recipient passes when its domain is a local domain or an accepted relay domain. A recipient with no domain passes only with `--accept-rcpt-domains *`. `localhost` is not a local domain here, although Postfix delivers it locally. If no recipient passes, the item is set aside with reason `no accepted recipient` (`rcpts` is recorded). If some pass, the item is handed to Postfix for those only and a `recipients_dropped` record lists the others.
+
+Domains are compared without regard to case and exactly: `a.test` does not cover `sub.a.test`.
+
+**Which peer handed an item over.** When the Station gives custody for an item, it notes the peer's name in `delivered/<fp>.from` (one name per line, several if more than one peer handed over the same item). The name is the link-level peer name, the one `SPOOL/out/PEER` is keyed by. With per-peer entries in `--peer-senders`, an item passes if one of its recorded peers may send for its sender. An item with no recorded peer is set aside with reason `sending peer not recorded`. Items received before this version have no such note. The peer name is **not authenticated**: OCP has no peer authentication yet (project #89), so the per-peer rule limits what a correctly identified peer can do and is not proof of who sent an item.
+
+**Held, not set aside.** If the Station knows no local domain (no usable `station.conf` at the default path, no `--local-domains`) and accepts no relay domain, it hands nothing to Postfix and sets nothing aside. Items stay in the store, one log line says so, and they are processed once the Station restarts with a policy. A `--station-conf` path given on the command line that cannot be read, or has no valid `mail_domain=`, stops the Station at start-up instead.
+
+**Releasing a set-aside item.** A set-aside item stays in the store. After changing the policy, remove `delivered/<fp>.rejected` to have the next pass check the item again. The earlier `set_aside` record stays in the log.
+
+The policy acts on the envelope (the `from` and `rcpt` lines of the mail item), not on message headers. It is not per-user approval (#118) or sender reputation, and it does not change Postfix's own configuration.
 
 ## Evidence
 
