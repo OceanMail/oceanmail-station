@@ -219,6 +219,8 @@ DELETE /api/v1/devices/self/accounts/{account}
   Removal by the holder is logged with actor `account_holder`.
 - `sent_evidence_read` is granted but no account-scoped evidence route exists
   yet: that needs the SMTP submission account recorded per message (slice 3b).
+- A grant for an account whose departure time has passed authorizes nothing
+  and is not listed (see "Account departure" below).
 
 STATIC / UNIT: IMAP exchange against an in-test server (special-character
 password, wrong password, unknown user, unreachable store), loopback-only
@@ -229,4 +231,66 @@ effective on the next request with the same token, device removes its own
 grant, lockout, credential absent from the state database, 503 without a
 mail store. Also run once by hand against Dovecot 2.3.21 on loopback with
 `disable_plaintext_auth = yes` (the ignored test `real_imap_server_login`).
+LIVE / PRODUCT: none.
+
+## Account departure (ADR-015 §5, admin slice)
+
+A `station_admin` principal sets, changes or cancels the date an account
+leaves this Station. Same authority as the device admin routes: a paired
+device with `station_admin`, or a loopback laboratory credential with it.
+
+| Route | Effect |
+| --- | --- |
+| `GET /api/v1/accounts/{account}/departure` | `{"account_id", "departure": null}` or the record below. |
+| `PUT /api/v1/accounts/{account}/departure` `{"departure_at_unix": N, "grace_days": N}` | Set or change. `grace_days` is optional. |
+| `DELETE /api/v1/accounts/{account}/departure` | Cancel: `{"account_id", "cancelled": true}` (`false` if none was set). |
+| `GET /api/v1/accounts/departure-policy` | `{"default_grace_days": N}` |
+| `PUT /api/v1/accounts/departure-policy` `{"default_grace_days": N}` | Set this Station's default grace. |
+
+Record: `account_id`, `departure_at_unix`, `grace_days`,
+`grace_ends_at_unix`, `short_grace_confirmed`, `departed`.
+
+- **At the departure time the account's grants stop authorizing requests**,
+  on every device. The check is part of the grant read that every request
+  already does, so it needs no restart and no token change. The grant rows
+  stay until purge (station #138); the device no longer sees them in
+  `GET /api/v1/devices/self/accounts`, and adding a grant for a departed
+  account answers 409 `account_departed` after the credential check.
+- A departure can be changed or cancelled only before it passes (ADR-015 §5).
+  After that both answer 409 `departure_passed`. There is no route yet to
+  bring a departed account back before purge.
+- `departure_at_unix` before the Station's current time answers 400
+  `departure_in_past`; the current second is accepted and ends access at
+  once. More than 3650 days ahead answers 400 `invalid_request`.
+- Grace: 30 days unless the Station default was changed. A new departure
+  without `grace_days` takes the Station default at that moment; a change
+  without it keeps the account's grace. Range 0 to 365 days. The Station
+  default itself is 7 to 365 days.
+- Grace below 7 days answers 409 `short_grace_needs_holder_confirmation`
+  unless the account holder has confirmed it. The confirmation is stored
+  with the departure (`short_grace_confirmed`) and is dropped when the
+  departure is cancelled. No route records it yet: that comes with holder
+  self-service (station #137).
+- The admin gains nothing on the account: no grant is created and nothing of
+  the account's mail is read. The route does not check that the account
+  exists, so it does not reveal which accounts do.
+- Every set, change, cancel and default-grace change is written to
+  `device_events` with the acting principal (`account_departure_set`,
+  `account_departure_changed`, `account_departure_cancelled`,
+  `departure_default_grace_changed`).
+- Not in this slice: purge at the end of grace (#138), the pre-purge warning
+  (#139), refusing new outbound mail after departure (#140), and the
+  departure notice to the Server (Server frozen). Nothing uses
+  `grace_ends_at_unix` yet.
+
+Storage: `account_departures` (one row per account) and
+`account_departure_policy` (one row) in the Station SQLite database.
+
+STATIC / UNIT (`cargo test --locked --lib account_grants`), with an injected
+clock: set, change, cancel and expiry at the exact second; time and grace
+bounds; configurable Station default; the short-grace flag; 401/403 for
+non-admins on every departure route; the token-to-grants request path one
+second either side of departure.
+INTEGRATION: none added; the existing `device_pairing` tests still pass
+against a real Station process.
 LIVE / PRODUCT: none.
