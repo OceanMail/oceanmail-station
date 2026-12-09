@@ -1160,6 +1160,10 @@ pub struct CallerConfig {
     /// 0.2: send PROGRESS at most this often while receiving items.
     pub progress_every: Duration,
     pub versions: Vec<Version>,
+    /// 0.2: largest item this caller pulls into its inbox. A larger item
+    /// the peer offers that is not already held gets CUSTODY 2 (refused)
+    /// and is not wanted, as on the responder side. `None` = no limit.
+    pub max_item_bytes: Option<u64>,
 }
 
 impl CallerConfig {
@@ -1171,6 +1175,7 @@ impl CallerConfig {
             guard: DEFAULT_GUARD,
             progress_every: DEFAULT_PROGRESS_EVERY,
             versions: wire::SUPPORTED_VERSIONS.to_vec(),
+            max_item_bytes: None,
         }
     }
 }
@@ -1386,9 +1391,8 @@ where
         }
         rep.peer_offered = offer.len();
         let plan = match inbox {
-            Some(ib) => {
-                plan_wants(ib.store, &offer, cfg.sealing, None, ib.select).map_err(io_stop)?
-            }
+            Some(ib) => plan_wants(ib.store, &offer, cfg.sealing, cfg.max_item_bytes, ib.select)
+                .map_err(io_stop)?,
             None => Plan {
                 declined: offer.len(),
                 ..Plan::default()

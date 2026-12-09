@@ -177,6 +177,8 @@ async fn main() -> Result<(), AnyError> {
         Ok(value) => Some(parse_imap_verify_addr(&value)?),
         Err(_) => None,
     };
+    // Read-only: the status API reads the OCP spool records, never writes.
+    let ocp_state_dir = oceanmail_station::status_api::ocp_state_dir_from_env();
     let authenticated_router = |auth: LabAuth| {
         build_auth_router(auth.clone())
             .merge(build_account_grant_router(AccountGrantState::new(
@@ -186,6 +188,7 @@ async fn main() -> Result<(), AnyError> {
             )))
             .merge(build_status_router(StatusApiState {
                 db_path: db_path.clone(),
+                ocp_state_dir: ocp_state_dir.clone(),
                 auth: auth.clone(),
                 radio: radio.clone(),
             }))
