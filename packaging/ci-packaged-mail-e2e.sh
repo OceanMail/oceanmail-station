@@ -138,6 +138,12 @@ for c in "$A" "$B"; do
 done
 
 section "Set up each Station with the packaged tools"
+# Loopback diagnostic routes need a station_status_read credential (#116):
+# one laboratory token for this run, installed for the service user only.
+# shellcheck source=scripts/lab-auth.sh
+. "$REPO_ROOT/scripts/lab-auth.sh"
+LAB_TOKEN="$(lab_auth_new_token)"
+LAB_AUTH="Authorization: Bearer $LAB_TOKEN"
 setup_station() { # container grid domain peer peer-domain tnc-port user
     local c="$1" grid="$2" domain="$3" peer="$4" pdomain="$5" port="$6" user="$7"
     docker exec "$c" oceanmail-station-setup --grid-name "$grid" --mail-domain "$domain"
@@ -146,9 +152,11 @@ setup_station() { # container grid domain peer peer-domain tnc-port user
     # The lab channel replaces the radio: rigctld and the packaged Mercury
     # unit stay masked, and OCP is pointed at this Station's lab modem.
     docker exec "$c" systemctl mask oceanmail-mercury.service oceanmail-rigctld.service
+    lab_auth_json "$LAB_TOKEN" | docker exec -i "$c" \
+        install -o oceanmail -g oceanmail -m 0600 /dev/stdin /etc/oceanmail/lab-auth.json
     docker exec "$c" sh -ec "
         printf 'OCP_TNC_PORT=$port\nOCEANMAIL_TNC_HOST=$GATEWAY\nOCP_OPTS=\"--poll-s 5 --pull-s 0\"\n' >>/etc/default/oceanmail-ocp
-        printf 'OCEANMAIL_QUEUE_POLL_SECONDS=1\n' >>/etc/default/oceanmail-station
+        printf 'OCEANMAIL_QUEUE_POLL_SECONDS=1\nOCEANMAIL_LAB_AUTH_FILE=/etc/oceanmail/lab-auth.json\n' >>/etc/default/oceanmail-station
         touch /etc/oceanmail/radio.configured
         useradd --create-home --shell /usr/sbin/nologin $user
         systemctl restart oceanmail-station.service
@@ -168,6 +176,11 @@ printf 'PASS: interim Grid name for a boat with no call sign: %s\n' "$SUGGESTED"
 for c in "$A" "$B"; do
     wait_for 30 "oceanmail-ocp running in $c" docker exec "$c" systemctl is-active --quiet oceanmail-ocp.service
     wait_for 30 "station API in $c" docker exec "$c" curl -fsS http://127.0.0.1:8080/api/v1/health
+    if docker exec "$c" curl -fsS http://127.0.0.1:8080/api/v1/station >/dev/null 2>&1; then
+        fail "loopback diagnostic route in $c answered without a credential"
+    fi
+    docker exec "$c" curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/station >/dev/null \
+        || fail "laboratory status credential refused in $c"
 done
 sleep 5
 for c in "$A" "$B"; do
@@ -214,7 +227,7 @@ queue_empty() { # container peer
 }
 
 evidence_left_postfix() { # container recipient tag
-    docker exec "$1" curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history >"$EV/history-$3.json"
+    docker exec "$1" curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/queues/outbound/history >"$EV/history-$3.json"
     python3 - "$EV/history-$3.json" "$2" <<'PY' || fail "Station evidence did not record left_postfix_queue ($3)"
 import json, sys
 hist = json.load(open(sys.argv[1]))
@@ -236,7 +249,7 @@ ina systemctl stop oceanmail-ocp.service
 ina sh -ec 'postconf -e "defer_transports = ocp"; postfix reload' >/dev/null
 submit "$A" alice@stationa.test bob@stationb.test "$MSG_ID" "Packaged Station e2e" forward
 wait_for 30 "Station observer saw the message in Postfix (forward)" ina sh -c \
-    "curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q bob@stationb.test"
+    "curl -fsS -H '$LAB_AUTH' http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q bob@stationb.test"
 ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
 wait_for 60 "Postfix handed the message to the OCP queue (forward)" queued "$A" testb 1
 ina sh -c "ls -l $SPOOL/out/testb" | tee "$EV/ocp-queued-forward.txt"
@@ -334,7 +347,7 @@ PC_QID="$(pc_qid)"
 [ -n "$PC_QID" ] || fail "no Postfix queue ID for the power-cut mail"
 printf '%s\n' "$PC_QID" >"$EV/powercut-queue-id.txt"
 pc_job_state() { # evidence state of the power-cut job, by queue ID (exit 1 if absent)
-    ina curl -fsS http://127.0.0.1:8080/api/v1/queues/outbound/history | python3 -c '
+    ina curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/queues/outbound/history | python3 -c '
 import json, sys
 jobs = [j for j in json.load(sys.stdin)["jobs"] if j["queue_id"] == sys.argv[1]]
 print(jobs[0]["evidence_state"] if jobs else "")

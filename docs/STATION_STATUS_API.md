@@ -33,8 +33,14 @@ operator/diagnostic grant, not an account-scoped one. Desktop must not show
 this vessel-wide data inside one user's Sent view; it uses the per-account
 routes below instead.
 
-The pre-existing evidence routes (`/api/v1/queues/outbound*`) stay
-unauthenticated loopback lab diagnostics, unchanged by this slice.
+The pre-existing loopback diagnostic routes (`/api/v1/station`,
+`/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`,
+`/api/v1/queues/outbound/observer`, `/api/v1/security/storage`) also require
+`station_status_read` (station #116): 401 without a valid credential, 403
+without the permission. With no credential configured they answer 401. They
+are still loopback only and never mounted on the TLS listener.
+`/api/v1/health` is the only public route. Lab and CI scripts get a per-run
+laboratory token from `scripts/lab-auth.sh`.
 
 ## Per-account Sent evidence (ADR-013 §5)
 
