@@ -650,7 +650,8 @@ impl DeviceRegistry {
         let (device_id, expires) = found?;
         let device = self.active_device(&device_id)?;
         // Fail closed: if grants cannot be read, the request fails.
-        let grants = crate::account_grants::load_account_grants(&self.db_path, &device_id).ok()?;
+        let grants =
+            crate::account_grants::load_account_grants(&self.db_path, &device_id, now).ok()?;
         Some(RequestContext::for_device(
             self.station_id.clone(),
             device.device_id,
