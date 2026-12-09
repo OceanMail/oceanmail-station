@@ -48,7 +48,7 @@
 //! oceanmail-ocp station --spool SPOOL --mycall NAME --tnc-port P
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
 //!                       [--connect-attempts 3] [--sendmail /usr/sbin/sendmail]
-//!                       [--max-item-bytes N]
+//!                       [--max-item-bytes N] [--stop-grace-s 30]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
@@ -57,6 +57,10 @@
 //!     With --max-item-bytes N, an inbound item larger than N bytes is
 //!     refused (CUSTODY 2) and never stored, whether a peer sends it on
 //!     its call or offers it back on ours. Unset or 0: no limit.
+//!     On SIGTERM or SIGINT it starts no new call, gives a running session
+//!     up to --stop-grace-s seconds to finish, then ends it as a link loss
+//!     (custody already settled is recorded; the peer resumes partial items
+//!     on the next session), disconnects, logs why and exits 0.
 //! ```
 //!
 //! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
@@ -81,7 +85,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// S0 lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` holds each burst this
@@ -1512,6 +1516,9 @@ fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerCon
 }
 
 async fn do_station(a: &Args) -> Result<u8, String> {
+    // Before any work, so a stop during start-up is not the default kill.
+    let grace = Duration::from_secs(a.num("stop-grace-s", 30u64)?);
+    let mut stop = Stop::install(grace).map_err(|e| format!("signal handler: {e}"))?;
     let spool = Spool {
         root: PathBuf::from(a.req("spool")?),
         sendmail: a
@@ -1543,8 +1550,15 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     // Last call per peer; a pull is due pull_s after it (0 = only with mail).
     let mut last_call: HashMap<String, std::time::Instant> = HashMap::new();
     let mut backoff = Duration::from_secs(1);
-    loop {
-        let mut t = match tnc::StationTnc::open(port, &mycall).await {
+    'tnc: loop {
+        if stop.reason().is_some() {
+            break 'tnc;
+        }
+        let opened = tokio::select! {
+            r = tnc::StationTnc::open(port, &mycall) => r,
+            _ = stop.requested() => break 'tnc,
+        };
+        let mut t = match opened {
             Ok(t) => {
                 backoff = Duration::from_secs(1);
                 t
@@ -1554,16 +1568,23 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     "station",
                     &format!("TNC: {e}; retry in {}s", backoff.as_secs()),
                 );
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = stop.requested() => break 'tnc,
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(60));
                 continue;
             }
         };
         'session: loop {
-            match t.next_event(poll).await {
+            let event = tokio::select! {
+                ev = t.next_event(poll) => ev,
+                _ = stop.requested() => break 'tnc,
+            };
+            match event {
                 tnc::TncEvent::Closed => break 'session,
                 tnc::TncEvent::Inbound(peer) => {
-                    if answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call)
+                    if answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call, &stop)
                         .await
                         .is_err()
                     {
@@ -1575,6 +1596,9 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     // waiting for another radio session.
                     spool.deliver_pending(&store).await;
                     for peer in spool.peers() {
+                        if stop.reason().is_some() {
+                            break 'tnc;
+                        }
                         let pull_due = pull_s > 0
                             && last_call
                                 .get(&peer)
@@ -1583,12 +1607,28 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             continue;
                         }
                         last_call.insert(peer.clone(), std::time::Instant::now());
-                        match t.dial(&peer, attempts, Duration::from_secs(120)).await {
+                        let dialled = tokio::select! {
+                            d = t.dial(&peer, attempts, Duration::from_secs(120)) => d,
+                            _ = stop.requested() => {
+                                // A CONNECT may be in flight: take it down.
+                                stop.disconnect(&mut t).await;
+                                break 'tnc;
+                            }
+                        };
+                        match dialled {
                             Ok(tnc::Dial::Connected) => {}
                             Ok(tnc::Dial::Inbound(caller)) => {
-                                if answer(&spool, &rcfg, &store, &mut t, &caller, &mut last_call)
-                                    .await
-                                    .is_err()
+                                if answer(
+                                    &spool,
+                                    &rcfg,
+                                    &store,
+                                    &mut t,
+                                    &caller,
+                                    &mut last_call,
+                                    &stop,
+                                )
+                                .await
+                                .is_err()
                                 {
                                     break 'session;
                                 }
@@ -1603,8 +1643,12 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 break 'session;
                             }
                         }
-                        let code = call_peer(&spool, &ccfg, &store, &peer, &mut t).await;
+                        let code = call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
                         log("station", &format!("call {peer}: rc={code}"));
+                        if stop.reason().is_some() {
+                            stop.disconnect(&mut t).await;
+                            break 'tnc;
+                        }
                         if let Err(e) = t.end_session(Duration::from_secs(7200)).await {
                             log("station", &format!("{e}"));
                             break 'session;
@@ -1614,8 +1658,115 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                 }
             }
         }
+        if stop.reason().is_some() {
+            break 'tnc;
+        }
         log("station", "TNC connection closed; reconnecting");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = stop.requested() => break 'tnc,
+        }
+    }
+    let why = stop.reason().unwrap_or("stop");
+    log(
+        "station",
+        &format!("stopping on {why}: no new calls; exit 0"),
+    );
+    Ok(0)
+}
+
+/// SIGTERM/SIGINT for Station mode (station #130). After the first signal
+/// no new call starts; a running session has `grace` from the signal to
+/// finish, after which it sees the link as lost and ends through its
+/// normal `LinkClosed` path, so whatever custody it settled is recorded.
+#[derive(Clone)]
+struct Stop {
+    rx: tokio::sync::watch::Receiver<Option<(&'static str, Instant)>>,
+    grace: Duration,
+}
+
+impl Stop {
+    fn install(grace: Duration) -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            let why = tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            };
+            let _ = tx.send(Some((why, Instant::now())));
+        });
+        Ok(Self { rx, grace })
+    }
+
+    /// Why a stop was requested, if one was.
+    fn reason(&self) -> Option<&'static str> {
+        self.rx.borrow().map(|(why, _)| why)
+    }
+
+    /// Time left until the grace after the stop request runs out (the
+    /// whole grace while no stop was requested).
+    fn remaining(&self) -> Duration {
+        match *self.rx.borrow() {
+            Some((_, at)) => (at + self.grace).saturating_duration_since(Instant::now()),
+            None => self.grace,
+        }
+    }
+
+    /// Resolves once a stop is requested.
+    async fn requested(&mut self) {
+        if self.rx.wait_for(|v| v.is_some()).await.is_err() {
+            // The signal task is gone without a signal: never fires.
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// The session's link signals, with the link reported lost also when
+    /// the stop grace runs out.
+    fn session_signals(&self, mut link: LinkSignals) -> LinkSignals {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mercury = link.lost.take();
+        let mut stop = self.clone();
+        tokio::spawn(async move {
+            let mercury_lost = async {
+                if let Some(mut m) = mercury {
+                    if m.wait_for(|v| *v).await.is_ok() {
+                        return;
+                    }
+                }
+                // No link signal, or its sender is gone: never fires.
+                std::future::pending::<()>().await
+            };
+            let grace_over = async {
+                stop.requested().await;
+                tokio::time::sleep(stop.remaining()).await;
+            };
+            tokio::select! {
+                _ = mercury_lost => {}
+                _ = grace_over => {}
+                // The session ended and dropped its signals.
+                _ = tx.closed() => return,
+            }
+            let _ = tx.send(true);
+        });
+        link.lost = Some(rx);
+        link
+    }
+
+    /// Take the current session down while stopping: drain what is left of
+    /// the grace, DISCONNECT, and wait at most a few more seconds for
+    /// Mercury to confirm (it may hold `DISCONNECTED` for minutes).
+    async fn disconnect(&self, t: &mut tnc::StationTnc) {
+        let drain = self.remaining();
+        let bound = drain + Duration::from_secs(5);
+        if tokio::time::timeout(bound, t.ctl.drain_and_disconnect(drain))
+            .await
+            .is_err()
+        {
+            log("station", "stopping: no DISCONNECTED confirmation in time");
+        }
     }
 }
 
@@ -1633,6 +1784,7 @@ async fn answer(
     t: &mut tnc::StationTnc,
     peer: &str,
     last_call: &mut HashMap<String, std::time::Instant>,
+    stop: &Stop,
 ) -> Result<(), ()> {
     let known = valid_peer(peer) && spool.out(peer).is_dir();
     let drain = if !known {
@@ -1647,7 +1799,7 @@ async fn answer(
             dir: spool.out(peer),
             sent: spool.sent(peer),
         };
-        let signals = t.ctl.signals();
+        let signals = stop.session_signals(t.ctl.signals());
         let data = t.data().map_err(|e| log("station", &e.to_string()))?;
         let (r, w) = data.split();
         let rep = Outbox::respond(Some(&outbox), rcfg, store, signals, r, w).await;
@@ -1655,6 +1807,12 @@ async fn answer(
         last_call.insert(peer.to_string(), std::time::Instant::now());
         Duration::from_secs(600)
     };
+    if stop.reason().is_some() {
+        // Stopping: no reconnect and no hand-off now; the next start
+        // hands off what this session stored.
+        stop.disconnect(t).await;
+        return Err(());
+    }
     t.end_session(drain)
         .await
         .map_err(|e| log("station", &e.to_string()))?;
@@ -1713,6 +1871,7 @@ async fn call_peer(
     store: &ItemStore,
     peer: &str,
     t: &mut tnc::StationTnc,
+    stop: &Stop,
 ) -> u8 {
     let queue = spool.out(peer);
     let (names, items) = match read_queue(&queue, cfg.band) {
@@ -1726,7 +1885,7 @@ async fn call_peer(
         log("station", &format!("queue {peer}: {e}"));
         return 64;
     }
-    let signals = t.ctl.signals();
+    let signals = stop.session_signals(t.ctl.signals());
     let Ok(data) = t.data() else { return 2 };
     let (r, w) = data.split();
     let rep =
