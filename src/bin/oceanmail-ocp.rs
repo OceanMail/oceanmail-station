@@ -2413,6 +2413,122 @@ mod mail_item_tests {
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom -f@x\nrcpt b@y\n\nx").is_err());
     }
 
+    const NOT_ITEM: &str = "not an OCEANMAIL-MAIL 1 or 2 item";
+
+    fn parse_err(item: &[u8]) -> String {
+        parse_mail_item(item).unwrap_err()
+    }
+
+    /// Station #129: each malformed version 1 item is refused with its own
+    /// error, not just any error.
+    #[test]
+    fn malformed_mail_items_are_refused_with_the_reason() {
+        // Missing header line: the item starts straight with `from`.
+        assert_eq!(parse_err(b"from a@x.test\nrcpt b@y.test\n\nx"), NOT_ITEM);
+        // Wrong version lines.
+        for magic in [
+            "OCEANMAIL-MAIL 3",
+            "OCEANMAIL-MAIL 0",
+            "OCEANMAIL-MAIL",
+            "oceanmail-mail 1",
+            " OCEANMAIL-MAIL 1",
+        ] {
+            let item = format!("{magic}\nfrom a@x.test\nrcpt b@y.test\n\nx");
+            assert_eq!(parse_err(item.as_bytes()), NOT_ITEM, "{magic:?}");
+        }
+        // No `from`.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nrcpt b@y.test\n\nx"),
+            "no sender"
+        );
+        // A second `from` is not a header line the format has.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nfrom c@x.test\nrcpt b@y.test\n\nx"),
+            r#"bad header line "from c@x.test""#
+        );
+        // No `rcpt`.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\n\nx"),
+            "no recipients"
+        );
+        // Missing blank separator: the headers never end.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\nx"),
+            "no header end"
+        );
+        assert_eq!(parse_err(b""), "no header end");
+        // A header line with no value, or an unknown keyword.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt\n\nx"),
+            r#"bad header line "rcpt""#
+        );
+        // Headers that are not UTF-8.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b\xff@y.test\n\nx"),
+            "header not UTF-8"
+        );
+    }
+
+    /// The only length bound on a header line is the 320-byte address bound
+    /// in `addr_ok`: one byte over it is refused, at it is accepted.
+    #[test]
+    fn header_address_over_the_length_bound_is_refused() {
+        let at_bound = format!("{}@y.test", "a".repeat(320 - "@y.test".len()));
+        let over = format!("a{at_bound}");
+        assert_eq!((at_bound.len(), over.len()), (320, 321));
+
+        let item = mail_item("a@x.test", std::slice::from_ref(&at_bound), b"x");
+        assert_eq!(parse_mail_item(&item).unwrap().1, vec![at_bound.clone()]);
+
+        let item = mail_item("a@x.test", std::slice::from_ref(&over), b"x");
+        assert_eq!(parse_err(&item), format!("bad recipient {over:?}"));
+        let item = mail_item(&over, &["b@y.test".into()], b"x");
+        assert_eq!(parse_err(&item), format!("bad sender {over:?}"));
+    }
+
+    /// The item format is LF only. An all-CRLF item has no LF LF header end,
+    /// and a stray CR in one header line makes that line's address invalid.
+    #[test]
+    fn crlf_header_lines_are_refused() {
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\r\nfrom a@x.test\r\nrcpt b@y.test\r\n\r\nx"),
+            "no header end"
+        );
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\r\nfrom a@x.test\nrcpt b@y.test\n\nx"),
+            NOT_ITEM
+        );
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\r\nrcpt b@y.test\n\nx"),
+            r#"bad sender "a@x.test\r""#
+        );
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\r\n\nx"),
+            r#"bad recipient "b@y.test\r""#
+        );
+        // CRLF inside the message itself is the message's own business.
+        let msg = b"Subject: hi\r\n\r\nbody\r\n";
+        let item = mail_item("a@x.test", &["b@y.test".into()], msg);
+        assert_eq!(&*parse_mail_item(&item).unwrap().2, msg);
+    }
+
+    /// The header block ends at the first blank line. A message whose first
+    /// line looks like an item header stays message, and adds no recipient.
+    #[test]
+    fn body_starting_with_header_like_lines_stays_body() {
+        let msg = b"rcpt evil@z.test\nfrom evil@z.test\n\nOCEANMAIL-MAIL 1\n";
+        let item = mail_item("a@x.test", &["b@y.test".into()], msg);
+        let (sender, rcpts, body) = parse_mail_item(&item).unwrap();
+        assert_eq!(sender, "a@x.test");
+        assert_eq!(rcpts, vec!["b@y.test"]);
+        assert_eq!(&*body, msg);
+        // An empty message, and one that is only a blank line.
+        for msg in [&b""[..], b"\n"] {
+            let item = mail_item("a@x.test", &["b@y.test".into()], msg);
+            assert_eq!(&*parse_mail_item(&item).unwrap().2, msg);
+        }
+    }
+
     /// Deterministic bytes that do not compress (xorshift).
     fn noise(n: usize) -> Vec<u8> {
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
