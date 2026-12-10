@@ -137,6 +137,7 @@ class StatusApiAcceptance(unittest.TestCase):
             OCEANMAIL_STATE_DB=str(self.db),
             OCEANMAIL_POSTQUEUE=str(self.postqueue),
             OCEANMAIL_QUEUE_POLL_SECONDS="1",
+            OCEANMAIL_LAB_MODE="1",
             OCEANMAIL_LAB_AUTH_FILE=str(self.auth_file),
             OCEANMAIL_RIGCTLD_ADDR=f"127.0.0.1:{self.rig.port}",
             OCEANMAIL_RIGCTLD_POLL_SECONDS="1",
