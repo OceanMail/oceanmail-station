@@ -269,8 +269,7 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
 - Grace below 7 days answers 409 `short_grace_needs_holder_confirmation`
   unless the account holder has confirmed it. The confirmation is stored
   with the departure (`short_grace_confirmed`) and is dropped when the
-  departure is cancelled. No route records it yet: that comes with holder
-  self-service (station #137).
+  departure is cancelled. The holder records it with the routes below.
 - The admin gains nothing on the account: no grant is created and nothing of
   the account's mail is read. The route does not check that the account
   exists, so it does not reveal which accounts do.
@@ -278,6 +277,46 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
   `device_events` with the acting principal (`account_departure_set`,
   `account_departure_changed`, `account_departure_cancelled`,
   `departure_default_grace_changed`).
+
+### Holder self-service (station #137)
+
+The account holder sets, changes or cancels their own departure, and
+confirms a grace below 7 days, from a paired device that holds a grant for
+the account (`context_read`, part of every default grant). The grant is the
+authority: no Station permission, `station_admin` included, is needed or
+sufficient.
+
+| Route | Effect |
+| --- | --- |
+| `GET /api/v1/devices/self/accounts/{account}/departure` | As the admin `GET`. |
+| `PUT /api/v1/devices/self/accounts/{account}/departure` `{"departure_at_unix": N, "grace_days": N, "confirm_short_grace": true}` | Set or change. `grace_days` and `confirm_short_grace` are optional. |
+| `DELETE /api/v1/devices/self/accounts/{account}/departure` | Cancel, as the admin `DELETE`, including a departure the admin set. |
+| `POST /api/v1/devices/self/accounts/{account}/departure/confirm-short-grace` | Confirm a grace below 7 days for the departure now set, so the admin may then shorten it: `{"account_id", "confirmed", "departure"}` (`confirmed: false` when none is set). |
+
+- The same rules and answers as the admin routes apply (past time, range,
+  `departure_passed`). A grace below 7 days without `confirm_short_grace`
+  answers 409 `short_grace_needs_holder_confirmation`. With it, the
+  confirmation is stored with the departure in the same transaction; on a
+  grace of 7 days or more the flag stores nothing.
+- A device with no grant for the account (another account's holder, a
+  device with Station permissions only, `station_admin` included), a
+  laboratory credential, an account that does not exist and an invalid
+  account name all get the same 403 `forbidden`, checked before the account
+  is looked up. No credential answers 401.
+- From the departure time the holder's grants authorize nothing, so these
+  routes answer 403 for the departed account like any other.
+- Events are logged with actor `account_holder:<principal>`
+  (`account_departure_set`, `account_departure_changed`,
+  `account_departure_cancelled`, `account_short_grace_confirmed`).
+
+STATIC / UNIT (`cargo test --lib account_grants`): holder set, change,
+cancel (also of an admin-set departure), refusal after the departure time;
+short grace refused, confirmed in the request, kept across a change, dropped
+on cancel, confirmed by route so the admin can shorten; identical denial for
+a missing account, an invalid name, another account's holder and a
+`station_admin` device without a grant, with nothing stored.
+INTEGRATION: none beyond the unit tests' real router state and device tokens.
+LIVE / PRODUCT: none.
 - Not in this slice: purge at the end of grace (#138), the pre-purge warning
   (#139), refusing new outbound mail after departure (#140), and the
   departure notice to the Server (Server frozen). Nothing uses
