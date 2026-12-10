@@ -10,6 +10,9 @@
 //! account's departure date on this Station. At the departure time the
 //! account's grants stop authorizing requests; the rows stay until purge.
 //! Setting a date reads nothing of the account's mail and creates no grant.
+//!
+//! Station #139: `station_admin` lists the accounts whose purge (the end of
+//! grace) is due within 7 days; the account holder sees only their own.
 use crate::auth::{
     private_response, AccountGrant, AccountPermission, AuthError, LabAuth, StationPermission,
 };
@@ -498,6 +501,77 @@ pub fn confirm_short_grace(db: &Path, account_id: &str, now: i64) -> rusqlite::R
     Ok(confirmed)
 }
 
+// ---------------------------------------------------------------- pre-purge warning
+
+/// ADR-015 owner answer 2: warn from this many days before purge.
+pub const PURGE_WARNING_DAYS: i64 = 7;
+
+/// An account whose purge falls within [`PURGE_WARNING_DAYS`] (station #139).
+/// The purge time is the end of grace. Non-content: nothing here comes from
+/// the account's mail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgeWarning {
+    pub departure: Departure,
+}
+
+impl PurgeWarning {
+    pub fn purge_at_unix(&self) -> i64 {
+        self.departure.grace_ends_at_unix()
+    }
+
+    fn json(&self, now: i64) -> serde_json::Value {
+        json!({
+            "account_id": self.departure.account_id,
+            "departure_at_unix": self.departure.departure_at_unix,
+            "purge_at_unix": self.purge_at_unix(),
+            "grace_days": self.departure.grace_days,
+            "departed": self.departure.departed(now),
+            // Purge itself is station #138; until it runs, a purge time
+            // that has passed stays on the list.
+            "purge_overdue": self.purge_at_unix() <= now,
+            // There is no sync model yet, so the Station cannot know how
+            // much the account's devices have not synced. Never 0 by default.
+            "unsynced_count": "unknown",
+        })
+    }
+}
+
+/// Accounts whose purge is due at or before `now` + [`PURGE_WARNING_DAYS`],
+/// soonest first, including purges already overdue. `account_id` Some: that
+/// account only.
+pub fn load_purge_warnings(
+    db: &Path,
+    account_id: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Vec<PurgeWarning>> {
+    let connection = open(db)?;
+    // Departure and grace are bounded on write, so the sum cannot overflow.
+    let mut statement = connection.prepare(
+        "SELECT account_id, departure_at_unix, grace_days, short_grace_confirmed_at_unix\n\
+         FROM account_departures\n\
+         WHERE departure_at_unix + grace_days * ?1 <= ?2 AND (?3 IS NULL OR account_id = ?3)\n\
+         ORDER BY departure_at_unix + grace_days * ?1, account_id",
+    )?;
+    let rows = statement.query_map(
+        params![
+            DAY_SECONDS,
+            now.saturating_add(PURGE_WARNING_DAYS * DAY_SECONDS),
+            account_id
+        ],
+        |row| {
+            Ok(PurgeWarning {
+                departure: Departure {
+                    account_id: row.get(0)?,
+                    departure_at_unix: row.get(1)?,
+                    grace_days: row.get(2)?,
+                    short_grace_confirmed: row.get::<_, Option<i64>>(3)?.is_some(),
+                },
+            })
+        },
+    )?;
+    rows.collect()
+}
+
 // ---------------------------------------------------------------- IMAP check
 
 #[derive(Debug, PartialEq, Eq)]
@@ -698,6 +772,10 @@ pub fn build_account_grant_router(state: AccountGrantState) -> Router {
             post(holder_remove),
         )
         .route(
+            "/api/v1/devices/self/accounts/{account_id}/purge-warning",
+            post(holder_purge_warning),
+        )
+        .route(
             "/api/v1/accounts/departure-policy",
             get(departure_policy).put(set_departure_policy),
         )
@@ -705,6 +783,7 @@ pub fn build_account_grant_router(state: AccountGrantState) -> Router {
             "/api/v1/accounts/{account_id}/departure",
             get(departure).put(put_departure).delete(delete_departure),
         )
+        .route("/api/v1/accounts/purge-warnings", get(purge_warnings))
         .with_state(state)
 }
 
@@ -1064,6 +1143,58 @@ async fn set_departure_policy(
             StatusCode::OK,
         ),
         Err(err) => departure_error(err),
+    }
+}
+
+// ---------------------------------------------------------------- pre-purge warning HTTP
+
+fn purge_warning_list(warnings: &[PurgeWarning], now: i64) -> Vec<serde_json::Value> {
+    warnings.iter().map(|w| w.json(now)).collect()
+}
+
+/// `station_admin` sees every account whose purge is within the warning
+/// window (station #139).
+async fn purge_warnings(State(state): State<AccountGrantState>, headers: HeaderMap) -> Response {
+    let now = match admin(&state, &headers) {
+        Ok((_, now)) => now,
+        Err(err) => return err.into_response(),
+    };
+    match load_purge_warnings(&state.db_path, None, now) {
+        Ok(warnings) => private_response(
+            json!({
+                "warning_days": PURGE_WARNING_DAYS,
+                "accounts": purge_warning_list(&warnings, now),
+            }),
+            StatusCode::OK,
+        ),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+    }
+}
+
+/// The account holder sees their own account's warning, and no other. This
+/// uses the holder's mail credential, like the other holder routes, and not
+/// the account's grant: once the departure time passes the grant authorizes
+/// nothing, and that is when the warning matters most.
+async fn holder_purge_warning(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+    ApiPath(account_id): ApiPath<String>,
+    Json(body): Json<HolderBody>,
+) -> Response {
+    if let Err(response) = holder_gate(&state, &headers, &account_id, &body.password).await {
+        return *response;
+    }
+    let now = state.now();
+    match load_purge_warnings(&state.db_path, Some(&account_id), now) {
+        Ok(warnings) => private_response(
+            json!({
+                "account_id": account_id,
+                "warning_days": PURGE_WARNING_DAYS,
+                "warning": warnings.first().map(|w| w.json(now)),
+            }),
+            StatusCode::OK,
+        ),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
     }
 }
 
@@ -1713,6 +1844,186 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(refused["error"], "account_departed");
         assert!(!allowed(&crew, 2_000));
+    }
+
+    #[test]
+    fn purge_warnings_cover_the_seven_days_before_purge() {
+        let (root, db) = temp_db();
+        let now = 100 * DAY;
+        // Purge = departure + grace. Set at t=0 so departures may lie before `now`.
+        set_departure(&db, "due-edge", now, Some(7), "admin", 0).unwrap();
+        set_departure(&db, "too-late", now + 1, Some(7), "admin", 0).unwrap();
+        set_departure(&db, "overdue", now - 40 * DAY, Some(30), "admin", 0).unwrap();
+        set_departure(&db, "soon", now - 27 * DAY, Some(30), "admin", 0).unwrap();
+        set_departure(&db, "far", now + DAY, Some(30), "admin", 0).unwrap();
+
+        let ids = |warnings: Vec<PurgeWarning>| -> Vec<String> {
+            warnings
+                .into_iter()
+                .map(|w| w.departure.account_id)
+                .collect()
+        };
+        // Soonest purge first; an overdue purge stays until #138 runs it;
+        // exactly 7 days ahead is in, one second later is out.
+        assert_eq!(
+            ids(load_purge_warnings(&db, None, now).unwrap()),
+            ["overdue", "soon", "due-edge"]
+        );
+        let warnings = load_purge_warnings(&db, Some("soon"), now).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].purge_at_unix(), now + 3 * DAY);
+        let shown = warnings[0].json(now);
+        assert_eq!(shown["unsynced_count"], "unknown");
+        assert_eq!(shown["departed"], true);
+        assert_eq!(shown["purge_overdue"], false);
+        assert_eq!(
+            load_purge_warnings(&db, Some("overdue"), now).unwrap()[0].json(now)["purge_overdue"],
+            true
+        );
+        assert!(load_purge_warnings(&db, Some("far"), now)
+            .unwrap()
+            .is_empty());
+        // The window moves with the clock.
+        assert_eq!(
+            ids(load_purge_warnings(&db, Some("too-late"), now + 1).unwrap()),
+            ["too-late"]
+        );
+        // A cancelled departure leaves the list.
+        set_departure(&db, "pending", now + 1, Some(7), "admin", now).unwrap();
+        assert_eq!(
+            load_purge_warnings(&db, Some("pending"), now + 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(cancel_departure(&db, "pending", "admin", now), Ok(true));
+        assert!(load_purge_warnings(&db, Some("pending"), now + 1)
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn admin_sees_every_purge_warning_and_others_are_refused() {
+        let lab = lab(None, 1_000);
+        let (admin_id, admin_key) = lab.pair(5, &[StationPermission::StationAdmin]);
+        let (crew_id, crew_key) = lab.pair(6, &[StationPermission::StationStatusRead]);
+        let admin = lab.login(&admin_id, &admin_key);
+        let crew = lab.login(&crew_id, &crew_key);
+        // A grant for the account is not admin authority over the list.
+        store_grant(
+            &lab.db,
+            &crew_id,
+            "alice",
+            &[AccountPermission::ContextRead],
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(
+            put_dep(&lab, &admin, "alice", 1_000, Some(7)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_dep(&lab, &admin, "bob", 2_000, Some(30)).await.0,
+            StatusCode::OK
+        );
+        let list = |headers: HeaderMap| purge_warnings(State(lab.state.clone()), headers);
+
+        for (headers, expected) in [
+            (HeaderMap::new(), StatusCode::UNAUTHORIZED),
+            (crew.clone(), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(list(headers).await.status(), expected);
+        }
+
+        let (status, got) = body(list(admin.clone()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            got,
+            json!({
+                "warning_days": 7,
+                "accounts": [{
+                    "account_id": "alice", "departure_at_unix": 1_000,
+                    "purge_at_unix": 1_000 + 7 * DAY, "grace_days": 7,
+                    "departed": true, "purge_overdue": false,
+                    "unsynced_count": "unknown",
+                }],
+            })
+        );
+
+        // 23 days on, bob's purge is 7 days away and alice's has passed.
+        lab.clock.store(2_000 + 23 * DAY, Ordering::SeqCst);
+        let admin = lab.login(&admin_id, &admin_key);
+        let (_, got) = body(list(admin).await).await;
+        let accounts = got["accounts"].as_array().unwrap();
+        let ids: Vec<_> = accounts.iter().map(|a| &a["account_id"]).collect();
+        assert_eq!(ids, ["alice", "bob"]);
+        assert_eq!(accounts[0]["purge_overdue"], true);
+        assert_eq!(accounts[1]["departed"], true);
+        assert_eq!(accounts[1]["purge_at_unix"], 2_000 + 30 * DAY);
+    }
+
+    #[tokio::test]
+    async fn the_holder_sees_only_their_own_purge_warning() {
+        let addr = fake_imap("alice", "pw").await;
+        let lab = lab(Some(ImapVerifier { addr }), 1_000);
+        let (admin_id, admin_key) = lab.pair(7, &[StationPermission::StationAdmin]);
+        let (crew_id, crew_key) = lab.pair(8, &[]);
+        let admin = lab.login(&admin_id, &admin_key);
+        assert_eq!(
+            put_dep(&lab, &admin, "alice", 2_000, Some(10)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            put_dep(&lab, &admin, "bob", 2_000, Some(10)).await.0,
+            StatusCode::OK
+        );
+        let ask = |headers: HeaderMap, account: &str, password: &str| {
+            holder_purge_warning(
+                State(lab.state.clone()),
+                headers,
+                ApiPath(account.to_string()),
+                Json(HolderBody {
+                    password: password.into(),
+                }),
+            )
+        };
+
+        // More than 7 days before purge: nothing to warn about yet.
+        let crew = lab.login(&crew_id, &crew_key);
+        let (status, got) = body(ask(crew.clone(), "alice", "pw").await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            got,
+            json!({ "account_id": "alice", "warning_days": 7, "warning": null })
+        );
+
+        // After departure, inside the window. Alice's grants authorize
+        // nothing now, yet her own credential still shows her the warning.
+        lab.clock.store(2_000 + 4 * DAY, Ordering::SeqCst);
+        let crew = lab.login(&crew_id, &crew_key);
+        let (status, got) = body(ask(crew.clone(), "alice", "pw").await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(got["warning"]["account_id"], "alice");
+        assert_eq!(got["warning"]["purge_at_unix"], 2_000 + 10 * DAY);
+        assert_eq!(got["warning"]["departed"], true);
+        assert_eq!(got["warning"]["unsynced_count"], "unknown");
+
+        // Alice's credential does not open bob's warning; nor does a wrong one.
+        for (account, password) in [("bob", "pw"), ("alice", "wrong")] {
+            let (status, refused) = body(ask(crew.clone(), account, password).await).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(refused, json!({ "error": "account_credential_rejected" }));
+        }
+        // No device, no answer.
+        assert_eq!(
+            ask(HeaderMap::new(), "alice", "pw").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // The admin list still names both; the holder route never does.
+        let admin = lab.login(&admin_id, &admin_key);
+        let (_, all) = body(purge_warnings(State(lab.state.clone()), admin).await).await;
+        assert_eq!(all["accounts"].as_array().unwrap().len(), 2);
     }
 
     /// Against a real Dovecot: `OCEANMAIL_TEST_IMAP_ADDR=127.0.0.1:143
