@@ -112,6 +112,9 @@ install_common "$R" oceanmail-station
 for bin in oceanmail-station oceanmail-ocp oceanmail-device-pairing; do
     install -D -m 0755 "$REPO_ROOT/target/release/$bin" "$R/usr/bin/$bin"
 done
+for page in oceanmail-ocp oceanmail-device-pairing; do
+    install_man8 "$R" "$page"
+done
 install -D -m 0644 "$PKG_DIR/units/oceanmail-station.service" "$R/usr/lib/systemd/system/oceanmail-station.service"
 install -D -m 0644 "$PKG_DIR/etc/oceanmail-station.default" "$R/etc/default/oceanmail-station"
 install -D -m 0644 /dev/stdin "$R/usr/lib/sysusers.d/oceanmail-station.conf" <<'SYSUSERS'

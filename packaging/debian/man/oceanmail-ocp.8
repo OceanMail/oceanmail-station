@@ -1,0 +1,372 @@
+.TH OCEANMAIL-OCP 8 "December 2026" "OceanMail Station" "System Administration"
+.SH NAME
+oceanmail-ocp \- OCP mail link for an OceanMail Station, and OCP session tool
+.SH SYNOPSIS
+.B oceanmail-ocp station
+.B \-\-spool
+.I SPOOL
+.B \-\-mycall
+.I NAME
+.B \-\-tnc-port
+.I P
+.RI [ options ]
+.br
+.B oceanmail-ocp enqueue
+.I SPOOL PEER SENDER RECIPIENT
+\&...
+.br
+.B oceanmail-ocp send
+.RB ( \-\-tnc-port
+.I P
+.B \-\-peer
+.IR B " | " \fB\-\-stdio\fR )
+.B \-\-mycall
+.I A
+.RB ( \-\-queue
+.I DIR
+.B \-\-sent
+.IR DIR " | " \fB\-\-from-store\fR " " DIR )
+.B \-\-state
+.I DIR
+.RI [ options ]
+.br
+.B oceanmail-ocp recv
+.B \-\-store
+.I DIR
+.B \-\-station
+.I NAME
+.RI [ options ]
+.br
+.B oceanmail-ocp listen
+.B \-\-tnc-port
+.I P
+.B \-\-store
+.I DIR
+.B \-\-station
+.I NAME
+.RI [ options ]
+.SH DESCRIPTION
+.B oceanmail-ocp
+moves mail between Stations with OCP, the OceanMail custody protocol, over
+the Mercury TNC.
+On a packaged Station,
+.B oceanmail-ocp.service
+runs the
+.B station
+command, and the Postfix
+.B ocp
+transport runs
+.B enqueue
+for each message routed to a peer.
+.BR oceanmail-peer (8)
+creates the peers and their routes.
+.PP
+.BR send ,
+.B recv
+and
+.B listen
+run single OCP sessions for laboratory and diagnostic use.
+They are not part of the mail path.
+.PP
+Custody is not delivery: an item handed to Postfix is logged as
+.B handed_to_postfix
+only.
+.SH COMMANDS
+.TP
+.B station
+The Station's one TNC client.
+It answers calls from known peers (a peer is known when the directory
+.IR SPOOL /out/ PEER
+exists) and calls a peer when it has queued mail or a pull is due.
+Every session is OCP 0.2 and two-way: queued items go out, the peer's
+offered items are pulled into
+.IR SPOOL /in,
+and each new item is handed to Postfix with
+.BR sendmail .
+.IP
+Delivery is fail-closed by default.
+An item is handed to Postfix only for recipients in this Station's own mail
+domain (or in
+.BR \-\-accept-rcpt-domains ),
+and only when its envelope sender is one the sending peer may send for.
+Other items are set aside and recorded.
+.TP
+.BI enqueue " SPOOL PEER SENDER RECIPIENT" \fR...\fP
+Postfix pipe command.
+Wrap the message on standard input as an OCP mail item and queue it
+atomically in
+.IR SPOOL /out/ PEER .
+Items are compressed with xz when that makes them smaller.
+.B enqueue
+reads
+.B OCP_ENQUEUE_MAX_ITEM_BYTES
+from
+.I /etc/default/oceanmail-ocp
+itself (see
+.BR FILES ).
+.TP
+.B send
+One caller session.
+Offers every file in
+.BR \-\-queue ,
+sends what the peer wants, records custody in
+.IR STATE /custody-received.jsonl,
+and moves items with custody to
+.BR \-\-sent .
+With
+.BI \-\-from-store " DIR"
+instead of
+.B \-\-queue
+and
+.BR \-\-sent ,
+it offers every verified item of the
+.B \-\-band
+in a relay's store, and the items stay in the store.
+.TP
+.B recv
+One responder session on standard input and output, for use under a TNC
+helper.
+Custody given is appended to
+.IR DIR /../custody-given.jsonl.
+.TP
+.B listen
+Responder sessions, one after another, on the Mercury TNC.
+Takes the same options as
+.BR recv .
+.SH OPTIONS
+.SS station
+.TP
+.BI \-\-spool " SPOOL"
+The OCP spool:
+.IR SPOOL /out/ PEER
+holds the queue for each peer and
+.IR SPOOL /in
+holds received items.
+Required.
+.TP
+.BI \-\-mycall " NAME"
+This Station's Grid name.
+Required.
+.TP
+.BI \-\-tnc-port " P"
+Mercury TNC control port; the data port is
+.IR P +1.
+Required.
+.TP
+.BI \-\-poll-s " N"
+Check the outbound queues every
+.I N
+seconds (default 30).
+.TP
+.BI \-\-pull-s " N"
+Call each peer at least every
+.I N
+seconds to pull its mail, even with nothing to send (default 3600).
+0 calls a peer only when there is mail for it.
+.TP
+.BI \-\-connect-attempts " N"
+Tries per outgoing call (default 3).
+.TP
+.BI \-\-sendmail " PATH"
+The program each received item is handed to (default
+.IR /usr/sbin/sendmail ).
+.TP
+.BI \-\-max-item-bytes " N"
+Refuse any inbound item larger than
+.I N
+bytes (CUSTODY 2), whether a peer sends it on its call or offers it back on
+ours.
+Refused items are never stored.
+Unset or 0: no limit.
+.TP
+.BI \-\-station-conf " FILE"
+Read this Station's mail domain from the
+.B mail_domain=
+line of
+.I FILE
+(default
+.IR /etc/oceanmail/station.conf ).
+A file named here must exist and hold a valid
+.BR mail_domain= .
+.TP
+.BI \-\-local-domains " D\fR[\fP,D\fR...]\fP"
+This Station's own mail domains, in place of
+.BR \-\-station-conf .
+.TP
+.BR \-\-accept-rcpt-domains " \fID\fR[,\fID\fR...] | " *
+Also hand to Postfix items for recipients in these domains, for a relay or
+gateway Station.
+.B *
+accepts every recipient.
+.TP
+.BR \-\-peer-senders " \fIPEER\fR=\fID\fR[+\fID\fR...]|" * \fR[,\fIPEER\fR=...]\fP
+The sender domains each peer may send for.
+.B *
+as
+.I PEER
+is the fallback for peers not listed, and
+.B *
+as the domain list allows any sender.
+Default: any address outside this Station's own domains.
+.TP
+.BR \-\-band ", " \-\-progress-s ", " \-\-guard-s ", " \-\-sealing ", " \-\-max-version
+As under
+.BR "Session options" .
+.SS send
+.TP
+.BI \-\-tnc-port " P"
+Call through the Mercury TNC on control port
+.IR P ,
+with
+.BI \-\-peer " B"
+as the station to call.
+.TP
+.B \-\-stdio
+Run the session on standard input and output instead of the TNC.
+.TP
+.BI \-\-mycall " A"
+This station's name.
+Required.
+.TP
+.BI \-\-queue " DIR" "\fR, \fP\-\-sent " DIR
+Items to offer, and where items with custody are moved.
+.TP
+.BI \-\-from-store " DIR"
+Offer the items of a relay's store instead.
+.TP
+.BI \-\-state " DIR"
+Where custody records are written.
+Required.
+.TP
+.BI \-\-inbox " DIR"
+OCP 0.2: also want every item the responder offers back, and store it in
+.IR DIR .
+Custody given is appended to
+.IR STATE /custody-given.jsonl.
+With
+.B \-\-inbox
+and an empty queue the call still runs, to pull only.
+Without it the responder's manifest is still pulled but nothing is wanted.
+.TP
+.BI \-\-connect-attempts " N"
+Tries to connect (default 3).
+.TP
+.BI \-\-tnc-log " FILE"
+Accepted so that the laboratory harness can pass the same arguments to
+either implementation; it is ignored.
+Like every option not listed on this page, it is accepted with its value and
+has no effect.
+.SS recv and listen
+.TP
+.BI \-\-store " DIR"
+Where received items are stored.
+Required.
+.TP
+.BI \-\-station " NAME"
+This station's name.
+Required.
+.TP
+.BI \-\-tnc-port " P"
+.BR listen :
+Mercury TNC control port.
+Required.
+.TP
+.BI \-\-accept-bands " B\fR[,B...]\fP"
+Bands this responder accepts (default: the
+.B \-\-band
+value).
+.TP
+.BI \-\-max-item-bytes " N"
+Refuse any item larger than
+.I N
+bytes.
+Unset or 0: no limit.
+.TP
+.BI \-\-outbox " DIR" "\fR \fP\-\-outbox-sent " DIR2
+OCP 0.2: offer every file in
+.I DIR
+back to the caller and move those that got custody to
+.IR DIR2 .
+.SS Session options
+.TP
+.BI \-\-band " N"
+OCP band, 0 to 3 (default 1).
+.TP
+.BR \-\-sealing " 0|1"
+The sealing setting (default 0).
+It is fixed per deployment and never negotiated: if it differs from the
+peer's, the session ends in an ERROR exchange.
+.TP
+.BI \-\-guard-s " N"
+Give up a session that makes no progress for
+.I N
+seconds (default 900).
+.TP
+.BR \-\-max-version " 0.1|0.2"
+Highest OCP version to speak (default 0.2).
+.TP
+.BI \-\-progress-s " N"
+OCP 0.2: interval between PROGRESS messages while receiving (default 300).
+.SH ENVIRONMENT
+.TP
+.B OCEANMAIL_TNC_HOST
+Host of the Mercury TNC.
+Loopback unless set; set it only in a laboratory with a shared modem.
+.SH FILES
+.TP
+.I /etc/default/oceanmail-ocp
+Settings for
+.BR oceanmail-ocp.service :
+.B OCP_TNC_PORT
+(default 8300) and
+.B OCP_OPTS
+(extra
+.B station
+options).
+.B OCP_ENQUEUE_MAX_ITEM_BYTES=\c
+.I N
+is read by
+.B enqueue
+itself: a message whose queued item would be larger than
+.I N
+bytes (the unit of
+.BR \-\-max-item-bytes ,
+after compression) is refused with exit 69, so Postfix bounces it here
+instead of the peer refusing it over the air.
+Unset or 0: no limit.
+.TP
+.I /var/spool/oceanmail/ocp/
+The packaged Station's spool.
+.SH EXIT STATUS
+.TP
+.B enqueue
+0 queued;
+64 usage error (wrong number of arguments, bad peer name, bad or missing
+recipient);
+65 empty message (Postfix bounces it);
+69 larger than
+.B OCP_ENQUEUE_MAX_ITEM_BYTES
+(Postfix bounces it);
+75 temporary failure (Postfix retries): an unknown peer (no
+.IR SPOOL /out/ PEER ),
+a bad value in or unreadable settings file, or any I/O error.
+.B enqueue
+uses only these codes.
+.TP
+.B send
+0 every item got custody; 1 some did not; 2 the link broke, the guard
+expired, or a protocol error; 3 no session; 5 an ERROR exchange (version,
+sealing or band).
+.TP
+.B recv
+0 the session completed; 2 the link closed or the guard expired; 4 a
+storage I/O error (or ERROR code 4 sent); 5 any other ERROR exchange.
+.TP
+.BR station ", " listen ", " send ", " recv
+64 on a usage error, a bad or missing option, or any other error that stops
+the command, which is printed on standard error first.
+.SH SEE ALSO
+.BR oceanmail-peer (8),
+.BR oceanmail-station-setup (8),
+.BR oceanmail-station-doctor (8),
+.BR oceanmail-radio-setup (8)
