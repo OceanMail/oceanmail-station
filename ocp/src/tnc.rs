@@ -621,7 +621,7 @@ mod tests {
             "CONNECTED",
             "connected testb testa 2300",
             "Connected testb testa 2300",
-            "CONNECTEDtestb testa",
+            "CONNECTEDX TESTB TESTA 2300",
             "DISCONNECTED",
             "PENDING",
         ] {
@@ -649,8 +649,7 @@ mod tests {
             connected_peer("CONNECTED TESTB", "testa").as_deref(),
             Some("testb")
         );
-        // Neither call sign is ours: the first one is reported, and the
-        // bandwidth token is never read as a call sign.
+        // Neither call sign is ours: the first other call sign is reported.
         assert_eq!(
             connected_peer("CONNECTED testc testb 2300", "testa").as_deref(),
             Some("testc")
@@ -1005,9 +1004,13 @@ mod tests {
         });
         let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
         queued_rx.await.unwrap();
-        // Give the control reader time to queue the line. (wait_line would
-        // discard it, so don't use it here.)
-        sleep(Duration::from_millis(200)).await;
+        // Wait until the control reader has queued both lines. (wait_line
+        // would discard them, so poll the queue length instead.)
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tnc.ctl.lines.len() < 2 {
+            assert!(Instant::now() < deadline, "lines never queued");
+            sleep(Duration::from_millis(10)).await;
+        }
         let got = tnc.dial("TESTB", 3, Duration::from_secs(5)).await.unwrap();
         assert_eq!(got, Dial::Inbound("testc".into()));
         drop(tnc);
