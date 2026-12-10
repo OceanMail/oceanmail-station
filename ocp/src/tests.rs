@@ -902,6 +902,59 @@ async fn caller_refuses_pulled_items_over_its_size_limit() {
     cleanup(&rd);
 }
 
+// --- receiver admission check (station #187) -------------------------------------------
+
+#[tokio::test]
+async fn admit_refusal_gives_custody_2_on_both_paths_and_writes_nothing() {
+    let (cd, rd) = (temp_dir("admit-c"), temp_dir("admit-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let up = vec![item(50, 1, 1), item(60, 2, 1)];
+    let down = vec![item(70, 3, 1), item(80, 4, 1)];
+    // Each side admits only items under 55 / 75 bytes.
+    let r_admit = |e: &OfferEntry| e.size < 55;
+    let c_admit = |e: &OfferEntry| e.size < 75;
+    let (c, r) = exchange(
+        &CallerConfig::new("BOAT", 1, false),
+        &up,
+        Some(Inbox::admitting(&cstore, &c_admit)),
+        &ResponderConfig::new("SHORE", 1, false),
+        Inbox::admitting(&rstore, &r_admit),
+        &down,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.end, SessionEnd::Complete);
+    // Responder path: the second item is refused, not wanted, not written.
+    assert_eq!(
+        c.custody,
+        vec![Some(CustodyStatus::Stored), Some(CustodyStatus::Refused)]
+    );
+    assert_eq!(r.wanted, 1);
+    assert_eq!(c.item_bytes_sent, 50);
+    assert_eq!(rstore.have(&wire::fingerprint(&up[1].data)), 0);
+    assert!(!rstore.is_complete(&wire::fingerprint(&up[1].data)));
+    // Caller (0.2 pull) path: the same.
+    assert_eq!(c.wanted_from_peer, 1);
+    assert_eq!(
+        r.outbound_custody,
+        vec![Some(CustodyStatus::Stored), Some(CustodyStatus::Refused)]
+    );
+    assert_eq!(r.item_bytes_sent, 70);
+    assert_eq!(cstore.have(&wire::fingerprint(&down[1].data)), 0);
+    assert!(!cstore.is_complete(&wire::fingerprint(&down[1].data)));
+    // Both refusals are in the custody-given records.
+    assert!(r
+        .custody_given
+        .iter()
+        .any(|e| e.size == 60 && e.status == CustodyStatus::Refused));
+    assert!(c
+        .custody_given
+        .iter()
+        .any(|e| e.size == 80 && e.status == CustodyStatus::Refused));
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
 #[test]
 fn config_max_item_bytes() {
     let mut v = HashMap::new();
@@ -1027,10 +1080,12 @@ async fn selection_leaves_items_offered_for_later() {
     let ci = Inbox {
         store: &cstore,
         select: &small,
+        admit: None,
     };
     let ri = Inbox {
         store: &rstore,
         select: &small,
+        admit: None,
     };
     let (c, r) = exchange(&ccfg, &up, Some(ci), &rcfg, ri, &down).await;
     assert_eq!(c.end, SessionEnd::Complete);
