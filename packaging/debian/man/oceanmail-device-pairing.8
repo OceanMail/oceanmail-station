@@ -58,7 +58,9 @@ Create a one-time pairing code, valid for 5 minutes, and print it with its
 the permissions it grants, and
 .BR ca_sha256 ,
 the SHA-256 of the Station CA that the device must pin on the TLS LAN
-listener.
+listener
+.RB ( null
+while the Station has no LAN TLS CA yet).
 The code is shown only this once.
 .TP
 .B list

@@ -119,8 +119,9 @@ instead of
 .B \-\-queue
 and
 .BR \-\-sent ,
-it offers every verified item a relay's store holds, and the items stay in
-the store.
+it offers every verified item of the
+.B \-\-band
+in a relay's store, and the items stay in the store.
 .TP
 .B recv
 One responder session on standard input and output, for use under a TNC
@@ -208,7 +209,7 @@ is the fallback for peers not listed, and
 as the domain list allows any sender.
 Default: any address outside this Station's own domains.
 .TP
-.BR \-\-band ", " \-\-progress-s ", " \-\-guard-s ", " \-\-sealing
+.BR \-\-band ", " \-\-progress-s ", " \-\-guard-s ", " \-\-sealing ", " \-\-max-version
 As under
 .BR "Session options" .
 .SS send
@@ -253,6 +254,8 @@ Tries to connect (default 3).
 .BI \-\-tnc-log " FILE"
 Accepted so that the laboratory harness can pass the same arguments to
 either implementation; it is ignored.
+Like every option not listed on this page, it is accepted with its value and
+has no effect.
 .SS recv and listen
 .TP
 .BI \-\-store " DIR"
@@ -337,19 +340,31 @@ The packaged Station's spool.
 .SH EXIT STATUS
 .TP
 .B enqueue
-0 queued; 69 larger than
-.BR OCP_ENQUEUE_MAX_ITEM_BYTES ;
-75 (temporary failure) on any I/O error, or on a bad value or unreadable
-settings file.
+0 queued;
+64 usage error (wrong number of arguments, bad peer name, bad or missing
+recipient);
+65 empty message (Postfix bounces it);
+69 larger than
+.B OCP_ENQUEUE_MAX_ITEM_BYTES
+(Postfix bounces it);
+75 temporary failure (Postfix retries): an unknown peer (no
+.IR SPOOL /out/ PEER ),
+a bad value in or unreadable settings file, or any I/O error.
+.B enqueue
+uses only these codes.
 .TP
 .B send
 0 every item got custody; 1 some did not; 2 the link broke, the guard
 expired, or a protocol error; 3 no session; 5 an ERROR exchange (version,
 sealing or band).
 .TP
-any command
-64 on a usage error, a bad or missing option, or any other error, which is
-printed on standard error first.
+.B recv
+0 the session completed; 2 the link closed or the guard expired; 4 a
+storage I/O error (or ERROR code 4 sent); 5 any other ERROR exchange.
+.TP
+.BR station ", " listen ", " send ", " recv
+64 on a usage error, a bad or missing option, or any other error that stops
+the command, which is printed on standard error first.
 .SH SEE ALSO
 .BR oceanmail-peer (8),
 .BR oceanmail-station-setup (8),
