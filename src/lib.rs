@@ -522,6 +522,9 @@ pub fn initialize_station(db_path: &Path, requested_name: &str) -> Result<Statio
 
     let mut connection = Connection::open(db_path)?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Refuse a database from a newer build before touching it at all, so an
+    // older binary never writes into a schema it does not understand.
+    refuse_newer_schema(&connection, db_path)?;
     initialize_schema(&connection)?;
     // BEGIN IMMEDIATE (not the default DEFERRED) so a concurrent writer
     // contends at BEGIN, where busy_timeout retries it. A deferred
@@ -530,6 +533,7 @@ pub fn initialize_station(db_path: &Path, requested_name: &str) -> Result<Statio
     // lock, SQLite returns SQLITE_BUSY immediately to avoid an upgrade
     // deadlock, without ever invoking the busy handler.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    record_schema_version(&transaction, db_path)?;
 
     let station_id =
         metadata_get(&transaction, "station_id")?.unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -558,6 +562,123 @@ pub fn initialize_station(db_path: &Path, requested_name: &str) -> Result<Statio
         service_version: SERVICE_VERSION,
         capabilities: StationCapabilities::default(),
     })
+}
+
+/// Schema version this build writes to `PRAGMA user_version` (#143).
+///
+/// Version 1 is the layout that existed before versioning: every table is
+/// created with `CREATE TABLE IF NOT EXISTS`. A future migration bumps this
+/// and upgrades databases that report a lower number.
+pub const STATION_SCHEMA_VERSION: i64 = 1;
+
+/// Columns of the tables `initialize_schema` owns, as created at version 1.
+/// An unversioned database is stamped as version 1 only when these match.
+const STATION_SCHEMA_V1_TABLES: &[(&str, &[&str])] = &[
+    ("station_metadata", &["key", "value"]),
+    (
+        "observed_outbound_jobs",
+        &[
+            "observation_id",
+            "queue_id",
+            "arrival_time_unix",
+            "first_seen_at_unix",
+            "last_seen_at_unix",
+            "last_queue_name",
+            "last_delivery_state",
+            "sender",
+            "message_size",
+            "recipients_json",
+            "present_in_postfix",
+            "left_postfix_at_unix",
+        ],
+    ),
+    (
+        "observed_outbound_events",
+        &[
+            "event_id",
+            "observation_id",
+            "observed_at_unix",
+            "event_type",
+            "queue_name",
+            "delivery_state",
+        ],
+    ),
+];
+
+/// Read `PRAGMA user_version` (0 when the database has never been stamped).
+pub fn station_schema_version(connection: &Connection) -> Result<i64, AnyError> {
+    Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+fn newer_schema_error(db_path: &Path, found: i64) -> AnyError {
+    format!(
+        "station database {} has schema version {found}, but this oceanmail-station \
+         build ({SERVICE_VERSION}) understands schema version {STATION_SCHEMA_VERSION} \
+         at most; refusing to start. Run a newer build, or restore a backup taken \
+         by this one.",
+        db_path.display()
+    )
+    .into()
+}
+
+fn refuse_newer_schema(connection: &Connection, db_path: &Path) -> Result<(), AnyError> {
+    let found = station_schema_version(connection)?;
+    if found > STATION_SCHEMA_VERSION {
+        return Err(newer_schema_error(db_path, found));
+    }
+    Ok(())
+}
+
+/// Stamp the schema version inside the start-up transaction. A new or
+/// unversioned database becomes version 1 once its tables have the v1
+/// columns; a newer one (written by another process since the first check)
+/// is refused.
+fn record_schema_version(transaction: &Transaction<'_>, db_path: &Path) -> Result<(), AnyError> {
+    let found = station_schema_version(transaction)?;
+    if found > STATION_SCHEMA_VERSION {
+        return Err(newer_schema_error(db_path, found));
+    }
+    if found == STATION_SCHEMA_VERSION {
+        return Ok(());
+    }
+    if found != 0 {
+        // Unreachable while STATION_SCHEMA_VERSION is 1; a later bump puts
+        // its migrations here.
+        return Err(format!(
+            "station database {} has schema version {found} and no migration to \
+             version {STATION_SCHEMA_VERSION} exists; refusing to start.",
+            db_path.display()
+        )
+        .into());
+    }
+    verify_v1_tables(transaction, db_path)?;
+    transaction.pragma_update(None, "user_version", STATION_SCHEMA_VERSION)?;
+    Ok(())
+}
+
+fn verify_v1_tables(connection: &Connection, db_path: &Path) -> Result<(), AnyError> {
+    for (table, expected) in STATION_SCHEMA_V1_TABLES {
+        let mut statement = connection.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let present: HashSet<String> = statement
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        let missing: Vec<&str> = expected
+            .iter()
+            .copied()
+            .filter(|column| !present.contains(*column))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "station database {} has no schema version, and its {table} table \
+                 is missing column(s) {}; refusing to treat it as schema version \
+                 {STATION_SCHEMA_VERSION}.",
+                db_path.display(),
+                missing.join(", ")
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn initialize_schema(connection: &Connection) -> Result<(), AnyError> {
@@ -931,6 +1052,103 @@ mod tests {
         assert_eq!(second.station_name, "first-name");
         assert_eq!(first.created_at_unix, second.created_at_unix);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn schema_test_db(label: &str) -> (PathBuf, PathBuf) {
+        let root = env::temp_dir().join(format!("oceanmail-schema-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create test dir");
+        let db = root.join("station.db");
+        (root, db)
+    }
+
+    fn user_version(db: &Path) -> i64 {
+        station_schema_version(&Connection::open(db).expect("open")).expect("user_version")
+    }
+
+    #[test]
+    fn new_database_records_schema_version() {
+        let (root, db) = schema_test_db("new");
+        initialize_station(&db, "new-db").expect("initialize");
+        assert_eq!(user_version(&db), STATION_SCHEMA_VERSION);
+        // A restart keeps the version and the identity.
+        initialize_station(&db, "new-db").expect("restart");
+        assert_eq!(user_version(&db), STATION_SCHEMA_VERSION);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unversioned_database_is_verified_and_stamped_version_1() {
+        let (root, db) = schema_test_db("unversioned");
+        {
+            // A database as written before #143: same tables, user_version 0.
+            let connection = Connection::open(&db).expect("open");
+            initialize_schema(&connection).expect("pre-#143 schema");
+            connection
+                .execute(
+                    "INSERT INTO station_metadata(key, value) VALUES ('station_id', 'legacy-id'),\
+                     ('station_name', 'legacy-name'), ('created_at_unix', '1700000000')",
+                    [],
+                )
+                .expect("legacy metadata");
+        }
+        assert_eq!(user_version(&db), 0);
+
+        let station = initialize_station(&db, "ignored").expect("initialize legacy");
+        assert_eq!(station.station_id, "legacy-id");
+        assert_eq!(station.station_name, "legacy-name");
+        assert_eq!(station.created_at_unix, 1_700_000_000);
+        assert_eq!(user_version(&db), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unversioned_database_with_unexpected_table_is_refused() {
+        let (root, db) = schema_test_db("mismatch");
+        Connection::open(&db)
+            .expect("open")
+            .execute_batch("CREATE TABLE station_metadata (key TEXT PRIMARY KEY NOT NULL);")
+            .expect("odd table");
+
+        let error = initialize_station(&db, "mismatch")
+            .expect_err("a table without the v1 columns must not be stamped")
+            .to_string();
+        assert!(error.contains("no schema version"), "{error}");
+        assert!(error.contains("station_metadata"), "{error}");
+        assert!(error.contains("value"), "{error}");
+        assert_eq!(user_version(&db), 0, "a refused database stays unversioned");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn newer_database_is_refused_at_start_and_left_untouched() {
+        let (root, db) = schema_test_db("too-new");
+        let newer = STATION_SCHEMA_VERSION + 1;
+        Connection::open(&db)
+            .expect("open")
+            .pragma_update(None, "user_version", newer)
+            .expect("set newer version");
+
+        let error = initialize_station(&db, "too-new")
+            .expect_err("a newer schema must be refused")
+            .to_string();
+        assert!(
+            error.contains(&format!("schema version {newer}")),
+            "{error}"
+        );
+        assert!(error.contains("refusing to start"), "{error}");
+        assert!(error.contains(&db.display().to_string()), "{error}");
+
+        let connection = Connection::open(&db).expect("reopen");
+        assert_eq!(station_schema_version(&connection).expect("version"), newer);
+        let tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count tables");
+        assert_eq!(tables, 0, "no tables are created in a refused database");
         let _ = fs::remove_dir_all(root);
     }
 
