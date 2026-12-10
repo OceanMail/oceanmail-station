@@ -36,6 +36,22 @@ and is 8300 when not set there.
 These checks are read-only: nothing keys the transmitter or changes the
 radio's settings.
 .PP
+It also checks
+.B OCP_ENQUEUE_MAX_ITEM_BYTES
+in
+.IR /etc/default/oceanmail-ocp ,
+the largest item the Postfix ocp transport
+.RB ( "oceanmail\-ocp enqueue" )
+queues for a peer.
+It reads the file by the same rules as enqueue: the last assignment wins,
+lines starting with # are comments, and one pair of matching quotes is
+stripped.
+Unset, empty or 0 means no limit and is reported as OK, as is a valid
+limit, reported with its value.
+Any other value is a FAIL naming the line of the file, and so is a file
+that cannot be read: enqueue then defers every message for peers, which
+would otherwise show only as a growing deferred queue.
+.PP
 Words follow the Station's evidence rules: a message that left the
 Postfix queue for OCP is reported as queued for OCP, not as sent or
 delivered.
