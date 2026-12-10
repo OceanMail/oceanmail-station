@@ -26,6 +26,7 @@ import urllib.parse
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target/debug"
 STATION = TARGET / "oceanmail-station"
+OCP = TARGET / "oceanmail-ocp"
 
 QUEUE_LINE = json.dumps(
     {
@@ -219,7 +220,8 @@ class StatusApiAcceptance(unittest.TestCase):
 
     def test_permissions_are_explicit_and_checked_first(self):
         oid = urllib.parse.quote(self.observation_id(), safe="")
-        for path in ["/api/v1/link", "/api/v1/link/attempts", f"/api/v1/messages/{oid}/evidence"]:
+        for path in ["/api/v1/link", "/api/v1/link/attempts", f"/api/v1/messages/{oid}/evidence",
+                     "/api/v1/link/outbound-queue", "/api/v1/link/outbound-queue/summary"]:
             self.assertEqual(self.request(path)[:2], (401, {"error": "unauthorized"}))
             # owner_captain + station_admin is not an implicit grant.
             self.assertEqual(self.request(path, "captain")[:2], (403, {"error": "forbidden"}))
@@ -368,6 +370,56 @@ class StatusApiAcceptance(unittest.TestCase):
         self.assertEqual(self.request(
             "/api/v1/messages/evidence?message_id=" + urllib.parse.quote("<none@x.invalid>"),
             "evidence")[0], 404)
+
+    def test_outbound_queue_counts_items_written_by_real_enqueue(self):
+        # Station #133. The spool root is the parent of OCEANMAIL_OCP_STATE_DIR.
+        for path in ("/api/v1/link/outbound-queue", "/api/v1/link/outbound-queue/summary"):
+            self.assertEqual(self.request(path, "evidence")[0], 403)
+
+        # No out/ yet: unknown with null counts, never zero.
+        status, queue, headers = self.request("/api/v1/link/outbound-queue", "status")
+        self.assertEqual((status, queue["state"], queue["peers"]), (200, "unknown", None))
+        self.assertEqual(headers["cache-control"], "no-store")
+        status, summary, _ = self.request("/api/v1/link/outbound-queue/summary", "status")
+        self.assertEqual((status, summary["state"], summary["item_count"]), (200, "unknown", None))
+        self.assertIsNone(summary["oldest_item_age_seconds"])
+
+        out = self.root / "out"
+        for peer in ("stationb", "stationc"):
+            (out / peer).mkdir(parents=True)
+        status, summary, _ = self.request("/api/v1/link/outbound-queue/summary", "status")
+        self.assertEqual((summary["state"], summary["item_count"], summary["total_bytes"]),
+                         ("known", 0, 0))
+
+        sizes = []
+        for peer, body in (("stationb", b"x" * 100), ("stationb", b"y" * 300), ("stationc", b"z")):
+            message = b"From: alice@stationa.test\r\nSubject: q\r\n\r\n" + body + b"\r\n"
+            run = subprocess.run(
+                [str(OCP), "enqueue", str(self.root), peer, "alice@stationa.test",
+                 "bob@" + peer + ".test"],
+                input=message, capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        for peer in ("stationb", "stationc"):
+            items = [p for p in (out / peer).iterdir() if not p.name.startswith(".")]
+            sizes.append((peer, len(items), sum(p.stat().st_size for p in items)))
+        # A temp file as enqueue writes it (left by a crash) is not counted.
+        (out / "stationc" / ".1700000000000-0123456789abcdef.tmp").write_bytes(b"t" * 5000)
+
+        status, queue, _ = self.request("/api/v1/link/outbound-queue", "status")
+        self.assertEqual((status, queue["state"], queue["evidence_level"]), (200, "known", "queued"))
+        self.assertEqual([(p["peer"], p["item_count"], p["total_bytes"]) for p in queue["peers"]],
+                         sizes)
+        self.assertEqual(sizes[0][1:2] + sizes[1][1:2], (2, 1))
+        status, summary, _ = self.request("/api/v1/link/outbound-queue/summary", "status")
+        self.assertEqual((summary["state"], summary["item_count"], summary["total_bytes"]),
+                         ("known", 3, sizes[0][2] + sizes[1][2]))
+        self.assertLess(summary["oldest_item_age_seconds"], 60)
+        text = json.dumps(summary)
+        for leak in ("stationb", "stationc", "alice", "bob", str(self.root)):
+            self.assertNotIn(leak, text)
+        text = json.dumps(queue)
+        for leak in ("alice", "bob", str(self.root)):
+            self.assertNotIn(leak, text)
 
 
 def steps_recorded(trail, name):

@@ -17,6 +17,9 @@
 //!   in the link view, and per-message OCP steps joined by Message-ID and
 //!   fingerprint in the evidence trail. It never writes to the spool.
 //!   Session attempts are still not recorded anywhere this API can read.
+//! - The outbound queue routes (station #133) list `SPOOL/out/PEER` read-only:
+//!   item count, bytes and oldest item per peer. That is queued, not sent.
+//!   A queue that cannot be read is `unknown` with null counts, never zero.
 
 use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, StationPermission};
 use crate::radio_observer::SharedRadioObservation;
@@ -51,6 +54,11 @@ pub fn build_status_router(state: StatusApiState) -> Router {
     Router::new()
         .route("/api/v1/link", get(link_summary))
         .route("/api/v1/link/attempts", get(link_attempts))
+        .route("/api/v1/link/outbound-queue", get(outbound_queue))
+        .route(
+            "/api/v1/link/outbound-queue/summary",
+            get(outbound_queue_summary),
+        )
         .route("/api/v1/messages/evidence", get(evidence_by_message_id))
         .route(
             "/api/v1/messages/{observation_id}/evidence",
@@ -1180,6 +1188,258 @@ fn parse_ocp_line(line: &[u8], kind: OcpKind) -> Option<OcpRecord> {
         status,
         ts,
     })
+}
+
+// ---------------------------------------------------------------- OCP outbound queue
+
+/// Why a count is `unknown`. Fixed texts only: no path or OS error detail.
+const QUEUE_OUT_UNREADABLE: &str = "spool_out_unreadable";
+const QUEUE_PEER_UNREADABLE: &str = "peer_queue_unreadable";
+
+const OUTBOUND_QUEUE_NOTE: &str = "Evidence level: queued, not sent. An item is counted while it \
+sits in the OCP spool's out/PEER directory, where oceanmail-ocp enqueue writes it and from which the \
+OCP link moves it only after the next hop reports stored custody. A queued item has not crossed the \
+link; a count that goes down is not proof of delivery (see the custody-received evidence). State \
+unknown means the queue could not be read: its counts are null, never zero.";
+
+/// What one read of a queue directory found. `Unknown` is never zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueCount {
+    Known {
+        items: u64,
+        bytes: u64,
+        /// Modification time of the oldest item, whole seconds.
+        oldest_mtime_unix: Option<i64>,
+    },
+    Unknown(&'static str),
+}
+
+/// One peer directory under `SPOOL/out/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerQueue {
+    pub peer: String,
+    pub count: QueueCount,
+}
+
+/// One read-only pass over `SPOOL/out/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundQueueScan {
+    /// `SPOOL/out/` could not be listed (missing, not a directory, no
+    /// permission): no peer and no count is known.
+    Unknown(&'static str),
+    /// Peers sorted by name.
+    Known(Vec<PeerQueue>),
+}
+
+/// The OCP spool root: the parent of the state directory, as the packaged
+/// `oceanmail-ocp station --spool /var/spool/oceanmail/ocp` lays it out.
+pub fn ocp_spool_root(state_dir: &Path) -> Option<&Path> {
+    state_dir.parent()
+}
+
+/// Same rule as `valid_peer` in `oceanmail-ocp`: a directory with any other
+/// name is not a peer the link calls, so its files are not queued for one.
+fn valid_peer_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Same rule as `read_queue` in `oceanmail-ocp`: a queued item is a regular
+/// file (not a symlink) whose name does not start with `.`. That leaves out
+/// enqueue's `.NAME.tmp` files, written or left behind by a crash.
+pub fn scan_outbound_queue(state_dir: &Path) -> OutboundQueueScan {
+    let Some(root) = ocp_spool_root(state_dir) else {
+        return OutboundQueueScan::Unknown(QUEUE_OUT_UNREADABLE);
+    };
+    let out = root.join("out");
+    let Ok(entries) = std::fs::read_dir(&out) else {
+        return OutboundQueueScan::Unknown(QUEUE_OUT_UNREADABLE);
+    };
+    let mut peers = Vec::new();
+    for entry in entries {
+        // A listing that fails part-way would undercount peers.
+        let Ok(entry) = entry else {
+            return OutboundQueueScan::Unknown(QUEUE_OUT_UNREADABLE);
+        };
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(peer) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_peer_name(&peer) {
+            continue;
+        }
+        let count = count_peer_queue(&entry.path());
+        peers.push(PeerQueue { peer, count });
+    }
+    peers.sort_by(|a, b| a.peer.cmp(&b.peer));
+    OutboundQueueScan::Known(peers)
+}
+
+fn count_peer_queue(dir: &Path) -> QueueCount {
+    let unknown = QueueCount::Unknown(QUEUE_PEER_UNREADABLE);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return unknown;
+    };
+    let (mut items, mut bytes, mut oldest) = (0u64, 0u64, None::<i64>);
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return unknown;
+        };
+        if entry.file_name().as_encoded_bytes().first() == Some(&b'.') {
+            continue;
+        }
+        // DirEntry::metadata does not follow symlinks.
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            // Moved to sent/ (or removed) between listing and stat: it is no
+            // longer queued.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return unknown,
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        items += 1;
+        bytes = bytes.saturating_add(meta.len());
+        if let Some(at) = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+        {
+            oldest = Some(oldest.map_or(at, |o| o.min(at)));
+        }
+    }
+    QueueCount::Known {
+        items,
+        bytes,
+        oldest_mtime_unix: oldest,
+    }
+}
+
+impl QueueCount {
+    fn json(&self, now: i64) -> Value {
+        match self {
+            Self::Known {
+                items,
+                bytes,
+                oldest_mtime_unix,
+            } => json!({
+                "state": "known",
+                "item_count": items,
+                "total_bytes": bytes,
+                "oldest_item_queued_at_unix": oldest_mtime_unix,
+                "oldest_item_age_seconds": oldest_mtime_unix.map(|at| now.saturating_sub(at).max(0)),
+            }),
+            Self::Unknown(reason) => json!({
+                "state": "unknown",
+                "reason": reason,
+                "item_count": null,
+                "total_bytes": null,
+                "oldest_item_queued_at_unix": null,
+                "oldest_item_age_seconds": null,
+            }),
+        }
+    }
+}
+
+impl OutboundQueueScan {
+    /// Every peer's queue added up. Unknown when `out/` or any one peer's
+    /// queue is unknown: a partial total would read as a smaller queue.
+    pub fn total(&self) -> QueueCount {
+        let peers = match self {
+            Self::Unknown(reason) => return QueueCount::Unknown(reason),
+            Self::Known(peers) => peers,
+        };
+        let (mut items, mut bytes, mut oldest) = (0u64, 0u64, None::<i64>);
+        for peer in peers {
+            match &peer.count {
+                QueueCount::Unknown(_) => return QueueCount::Unknown(QUEUE_PEER_UNREADABLE),
+                QueueCount::Known {
+                    items: i,
+                    bytes: b,
+                    oldest_mtime_unix: o,
+                } => {
+                    items = items.saturating_add(*i);
+                    bytes = bytes.saturating_add(*b);
+                    if let Some(o) = o {
+                        oldest = Some(oldest.map_or(*o, |x: i64| x.min(*o)));
+                    }
+                }
+            }
+        }
+        QueueCount::Known {
+            items,
+            bytes,
+            oldest_mtime_unix: oldest,
+        }
+    }
+
+    fn peers_json(&self, now: i64) -> Value {
+        match self {
+            Self::Unknown(_) => Value::Null,
+            Self::Known(peers) => Value::Array(
+                peers
+                    .iter()
+                    .map(|p| {
+                        let mut v = p.count.json(now);
+                        v["peer"] = json!(p.peer);
+                        v
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// Per-peer outbound queue depth (station #133).
+async fn outbound_queue(
+    State(state): State<StatusApiState>,
+    headers: HeaderMap,
+) -> Result<Response, StatusError> {
+    authorize(&state, &headers, StationPermission::StationStatusRead)?;
+    let dir = state.ocp_state_dir.clone();
+    let scan = blocking(move || Ok(scan_outbound_queue(&dir))).await?;
+    let now = crate::now_unix();
+    let mut body = json!({
+        "source": "ocp-spool:out",
+        "evidence_level": "queued",
+        "observed_at_unix": now,
+        "peers": scan.peers_json(now),
+        "note": OUTBOUND_QUEUE_NOTE,
+    });
+    match &scan {
+        OutboundQueueScan::Unknown(reason) => {
+            body["state"] = json!("unknown");
+            body["reason"] = json!(reason);
+        }
+        OutboundQueueScan::Known(_) => body["state"] = json!("known"),
+    }
+    Ok(private_response(body, StatusCode::OK))
+}
+
+/// Whole outbound queue in one line, for Desktop (station #133 AC 6). No
+/// peer names.
+async fn outbound_queue_summary(
+    State(state): State<StatusApiState>,
+    headers: HeaderMap,
+) -> Result<Response, StatusError> {
+    authorize(&state, &headers, StationPermission::StationStatusRead)?;
+    let dir = state.ocp_state_dir.clone();
+    let scan = blocking(move || Ok(scan_outbound_queue(&dir))).await?;
+    let now = crate::now_unix();
+    let mut body = scan.total().json(now);
+    body["source"] = json!("ocp-spool:out");
+    body["evidence_level"] = json!("queued");
+    body["observed_at_unix"] = json!(now);
+    body["note"] = json!(OUTBOUND_QUEUE_NOTE);
+    Ok(private_response(body, StatusCode::OK))
 }
 
 #[cfg(test)]
@@ -2367,6 +2627,302 @@ mod tests {
             .unwrap();
         assert_eq!(status_of(by_mid("alice").await), StatusCode::NOT_FOUND);
         let _ = fs::remove_dir_all(auth_dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // ------------------------------------------------ OCP outbound queue (#133)
+
+    /// A spool root with `state/` and `out/`; returns (root, state dir).
+    fn queue_spool() -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("oceanmail-queue-{}", Uuid::new_v4()));
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(root.join("out")).unwrap();
+        (root, state)
+    }
+
+    fn put(path: &Path, bytes: usize, mtime_unix: u64) {
+        fs::write(path, vec![b'x'; bytes]).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime_unix);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    fn known(items: u64, bytes: u64, oldest: Option<i64>) -> QueueCount {
+        QueueCount::Known {
+            items,
+            bytes,
+            oldest_mtime_unix: oldest,
+        }
+    }
+
+    #[test]
+    fn outbound_queue_counts_items_and_bytes_per_peer_without_temp_files() {
+        let (root, state) = queue_spool();
+        let out = root.join("out");
+        for peer in ["stationb", "stationc", "Bad_Name", "-dash"] {
+            fs::create_dir(out.join(peer)).unwrap();
+        }
+        put(&out.join("stationb/1700000000000-aaaa"), 100, 1_700_000_000);
+        put(&out.join("stationb/1700000100000-bbbb"), 250, 1_700_000_100);
+        // enqueue's temp file (and any other dot file) is not queued.
+        put(
+            &out.join("stationb/.1700000200000-cccc.tmp"),
+            999,
+            1_600_000_000,
+        );
+        put(&out.join("stationb/.hidden"), 7, 1_600_000_000);
+        // A subdirectory is not an item.
+        fs::create_dir(out.join("stationb/sub")).unwrap();
+        put(&out.join("stationb/sub/x"), 5, 1_600_000_000);
+        // Directories the link ignores, and a stray file in out/.
+        put(&out.join("Bad_Name/item"), 11, 1_600_000_000);
+        put(&out.join("-dash/item"), 11, 1_600_000_000);
+        put(&out.join("loose-file"), 11, 1_600_000_000);
+        #[cfg(unix)]
+        {
+            // A symlink is not an item, even to a regular file.
+            std::os::unix::fs::symlink(
+                out.join("stationb/1700000000000-aaaa"),
+                out.join("stationb/link"),
+            )
+            .unwrap();
+        }
+
+        let scan = scan_outbound_queue(&state);
+        assert_eq!(
+            scan,
+            OutboundQueueScan::Known(vec![
+                PeerQueue {
+                    peer: "stationb".into(),
+                    count: known(2, 350, Some(1_700_000_000)),
+                },
+                PeerQueue {
+                    peer: "stationc".into(),
+                    count: known(0, 0, None),
+                },
+            ])
+        );
+        assert_eq!(scan.total(), known(2, 350, Some(1_700_000_000)));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn outbound_queue_without_out_dir_is_unknown_not_zero() {
+        let (root, state) = queue_spool();
+        fs::remove_dir(root.join("out")).unwrap();
+        let scan = scan_outbound_queue(&state);
+        assert_eq!(scan, OutboundQueueScan::Unknown(QUEUE_OUT_UNREADABLE));
+        assert_eq!(scan.total(), QueueCount::Unknown(QUEUE_OUT_UNREADABLE));
+        // out/ as a plain file is unreadable as a directory too.
+        fs::write(root.join("out"), b"").unwrap();
+        assert_eq!(
+            scan_outbound_queue(&state),
+            OutboundQueueScan::Unknown(QUEUE_OUT_UNREADABLE)
+        );
+        // A state dir with no parent has no spool root.
+        assert_eq!(
+            scan_outbound_queue(Path::new("/")),
+            OutboundQueueScan::Unknown(QUEUE_OUT_UNREADABLE)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// One unreadable peer is unknown on its own, and makes the total
+    /// unknown: a partial sum would read as a smaller queue.
+    #[test]
+    fn one_unknown_peer_makes_the_total_unknown() {
+        let scan = OutboundQueueScan::Known(vec![
+            PeerQueue {
+                peer: "stationb".into(),
+                count: known(3, 30, Some(10)),
+            },
+            PeerQueue {
+                peer: "stationc".into(),
+                count: QueueCount::Unknown(QUEUE_PEER_UNREADABLE),
+            },
+        ]);
+        assert_eq!(scan.total(), QueueCount::Unknown(QUEUE_PEER_UNREADABLE));
+        let peers = scan.peers_json(100);
+        assert_eq!(peers[0]["item_count"], 3);
+        assert_eq!(peers[1]["state"], "unknown");
+        assert!(peers[1]["item_count"].is_null());
+        assert!(peers[1]["total_bytes"].is_null());
+    }
+
+    /// The same through the filesystem, where permissions bite (not as root).
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_peer_directory_is_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, state) = queue_spool();
+        let dir = root.join("out").join("stationc");
+        fs::create_dir(&dir).unwrap();
+        put(&dir.join("item"), 10, 1_700_000_000);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = fs::read_dir(&dir).is_ok();
+        let scan = scan_outbound_queue(&state);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable_anyway {
+            assert_eq!(
+                scan,
+                OutboundQueueScan::Known(vec![PeerQueue {
+                    peer: "stationc".into(),
+                    count: QueueCount::Unknown(QUEUE_PEER_UNREADABLE),
+                }])
+            );
+            assert_eq!(scan.total(), QueueCount::Unknown(QUEUE_PEER_UNREADABLE));
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn outbound_queue_routes_check_permission_before_reading() {
+        let (root, state_dir) = queue_spool();
+        let missing = PathBuf::from("/nonexistent/oceanmail/station.db");
+        let (mut state, token, auth_dir) = state_with(&["station_status_read"], missing.clone());
+        state.ocp_state_dir = state_dir.clone();
+        assert_eq!(
+            status_of(outbound_queue(State(state.clone()), HeaderMap::new()).await),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status_of(outbound_queue_summary(State(state.clone()), HeaderMap::new()).await),
+            StatusCode::UNAUTHORIZED
+        );
+        let (mut other, other_token, other_dir) = state_with(&["outbound_evidence_read"], missing);
+        other.ocp_state_dir = state_dir;
+        assert_eq!(
+            status_of(outbound_queue(State(other.clone()), bearer(&other_token)).await),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status_of(outbound_queue_summary(State(other), bearer(&other_token)).await),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status_of(outbound_queue(State(state), bearer(&token)).await),
+            StatusCode::OK
+        );
+        let _ = fs::remove_dir_all(auth_dir);
+        let _ = fs::remove_dir_all(other_dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn outbound_queue_routes_report_queued_counts_and_unknown() {
+        let (root, state_dir) = queue_spool();
+        let out = root.join("out");
+        fs::create_dir(out.join("stationb")).unwrap();
+        fs::create_dir(out.join("stationc")).unwrap();
+        put(&out.join("stationb/a"), 40, 1_700_000_050);
+        put(&out.join("stationc/b"), 60, 1_700_000_000);
+        put(&out.join("stationc/.b.tmp"), 1000, 1_000);
+        let (db_root, db) = temp_db();
+        let (mut state, token, auth_dir) = state_with(&["station_status_read"], db);
+        state.ocp_state_dir = state_dir.clone();
+
+        let value = body(
+            outbound_queue(State(state.clone()), bearer(&token))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(value["state"], "known");
+        assert_eq!(value["evidence_level"], "queued");
+        assert_eq!(value["source"], "ocp-spool:out");
+        assert!(value["note"].as_str().unwrap().contains("queued, not sent"));
+        let peers = value["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(
+            (
+                &peers[0]["peer"],
+                &peers[0]["item_count"],
+                &peers[0]["total_bytes"]
+            ),
+            (&json!("stationb"), &json!(1), &json!(40))
+        );
+        assert_eq!(
+            (
+                &peers[1]["peer"],
+                &peers[1]["item_count"],
+                &peers[1]["total_bytes"]
+            ),
+            (&json!("stationc"), &json!(1), &json!(60))
+        );
+        assert_eq!(peers[1]["oldest_item_queued_at_unix"], 1_700_000_000);
+
+        let summary = body(
+            outbound_queue_summary(State(state.clone()), bearer(&token))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(summary["state"], "known");
+        assert_eq!(summary["evidence_level"], "queued");
+        assert_eq!(summary["item_count"], 2);
+        assert_eq!(summary["total_bytes"], 100);
+        assert_eq!(summary["oldest_item_queued_at_unix"], 1_700_000_000);
+        let age = summary["oldest_item_age_seconds"].as_i64().unwrap();
+        assert!(age >= crate::now_unix() - 1_700_000_000 - 5);
+        // The summary names no peer and no item.
+        let whole = summary.to_string();
+        let root_text = root.display().to_string();
+        for leak in ["stationb", "stationc", "\"a\"", root_text.as_str()] {
+            assert!(!whole.contains(leak), "summary leaks {leak}");
+        }
+
+        // An empty queue is a known zero with no oldest item.
+        fs::remove_file(out.join("stationb/a")).unwrap();
+        fs::remove_file(out.join("stationc/b")).unwrap();
+        let summary = body(
+            outbound_queue_summary(State(state.clone()), bearer(&token))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (
+                &summary["state"],
+                &summary["item_count"],
+                &summary["total_bytes"]
+            ),
+            (&json!("known"), &json!(0), &json!(0))
+        );
+        assert!(summary["oldest_item_age_seconds"].is_null());
+
+        // Spool unreadable: unknown with null counts on both routes, never 0.
+        fs::remove_dir_all(&out).unwrap();
+        let value = body(
+            outbound_queue(State(state.clone()), bearer(&token))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(value["state"], "unknown");
+        assert_eq!(value["reason"], QUEUE_OUT_UNREADABLE);
+        assert!(value["peers"].is_null());
+        let summary = body(
+            outbound_queue_summary(State(state), bearer(&token))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(summary["state"], "unknown");
+        for field in [
+            "item_count",
+            "total_bytes",
+            "oldest_item_queued_at_unix",
+            "oldest_item_age_seconds",
+        ] {
+            assert!(summary[field].is_null(), "{field} must be null");
+        }
+        let _ = fs::remove_dir_all(auth_dir);
+        let _ = fs::remove_dir_all(db_root);
         let _ = fs::remove_dir_all(root);
     }
 }

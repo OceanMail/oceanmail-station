@@ -24,6 +24,8 @@ with no SQLite or path detail).
 | --- | --- | --- |
 | `GET /api/v1/link` | `station_status_read` | Vessel-wide link and radio summary. No message content or addresses. |
 | `GET /api/v1/link/attempts?remote_system=&limit=` | `station_status_read` | Transport attempt records; empty, because the OCP link records no sessions or attempts. `limit` 1..=500, default 50. |
+| `GET /api/v1/link/outbound-queue` | `station_status_read` | OCP outbound queue per peer: item count, bytes, oldest item. Evidence level **queued, not sent**. See [OCP outbound queue](#ocp-outbound-queue). |
+| `GET /api/v1/link/outbound-queue/summary` | `station_status_read` | The same queue as one total for Desktop: item count, bytes, age of the oldest item. No peer names. Evidence level **queued, not sent**. |
 | `GET /api/v1/messages/{observation_id}/evidence` | `outbound_evidence_read` | Evidence trail for one observed outbound job. |
 | `GET /api/v1/messages/evidence?message_id=` | `outbound_evidence_read` | Same trail, looked up through the recorded Message-ID map. With no observation recorded for the Message-ID, an OCP-spool-only trail (see below). |
 
@@ -251,6 +253,89 @@ is valid. A lab `recv` or `listen` run whose `--store` directory sits in the
 same spool root writes the same path and raises the same warning. The text
 carries no path, peer, fingerprint or Message-ID.
 
+## OCP outbound queue
+
+Station #133. Shows how much mail is waiting for each OCP peer, without shell
+access. Both routes are read-only, need `station_status_read`, and are mounted
+with the other status routes: on the loopback listener (Phase 4J bearer) and
+on the ADR-013 TLS listener for paired crew devices (device token).
+
+**Evidence level: queued, not sent.** `oceanmail-ocp enqueue` (the Postfix
+`ocp` transport) writes each item into `SPOOL/out/PEER`, and `oceanmail-ocp
+station` moves it to `SPOOL/sent/PEER` only after the next hop reports stored
+custody. So an item counted here has not crossed the link, and a count that
+goes down says only that items left `out/`: use the `custody_received` counts
+and the evidence trail for what the next hop holds. If that move to `sent/`
+fails after custody, the item stays in `out/` and is still counted (the next
+call offers it again). Nothing here is delivery, mailbox receipt or reading.
+
+**What is counted.** The spool root is the parent of the state directory
+(`OCEANMAIL_OCP_STATE_DIR`, default `/var/spool/oceanmail/ocp/state`, so
+`/var/spool/oceanmail/ocp/out`). The rules match the ones `oceanmail-ocp`
+uses to pick peers and items, so the counts are what the link would offer:
+
+- A peer is a directory under `out/` named with lowercase ASCII letters,
+  digits and `-`, 1 to 32 characters, not starting with `-`. Other entries
+  (bad names, files, symlinks) are skipped. A peer removed with
+  `oceanmail-peer remove` is no longer under `out/` and is not listed.
+- An item is a regular file in the peer directory whose name does not start
+  with `.`. Enqueue's temp files (`.NAME.tmp`, also left behind by a crash),
+  other dot files, subdirectories and symlinks are not counted.
+- `total_bytes` is the sum of the item files' sizes: the queued OCP item
+  bytes (after compression), not the size of the original messages.
+- `oldest_item_queued_at_unix` is the earliest modification time of an item
+  file, which enqueue sets when it writes the item; a copy or `touch` changes
+  it. `oldest_item_age_seconds` is the request time minus that, never below
+  0. Both are `null` when the queue is empty.
+
+**Unknown, never zero.** When `out/` cannot be listed (missing, not a
+directory, no permission), the answer is still `200` with `state: "unknown"`
+and `reason: "spool_out_unreadable"`; the per-peer route has `peers: null`
+and the summary has `item_count`, `total_bytes` and both oldest-item fields
+`null`. A peer directory that cannot be read is listed with
+`state: "unknown"`, `reason: "peer_queue_unreadable"` and null counts, and
+then the summary is `unknown` too, because a partial total would read as a
+smaller queue. An empty queue is `state: "known"` with `item_count: 0`. The
+reasons are fixed texts with no path or OS error.
+
+`GET /api/v1/link/outbound-queue`:
+
+```json
+{
+  "source": "ocp-spool:out",
+  "evidence_level": "queued",
+  "state": "known",
+  "observed_at_unix": 1765340000,
+  "peers": [
+    {"peer": "stationb", "state": "known", "item_count": 2, "total_bytes": 1830,
+     "oldest_item_queued_at_unix": 1765336400, "oldest_item_age_seconds": 3600}
+  ],
+  "note": "Evidence level: queued, not sent. ..."
+}
+```
+
+`GET /api/v1/link/outbound-queue/summary` (for Desktop):
+
+```json
+{
+  "source": "ocp-spool:out",
+  "evidence_level": "queued",
+  "state": "known",
+  "observed_at_unix": 1765340000,
+  "item_count": 2,
+  "total_bytes": 1830,
+  "oldest_item_queued_at_unix": 1765336400,
+  "oldest_item_age_seconds": 3600,
+  "note": "Evidence level: queued, not sent. ..."
+}
+```
+
+Desktop should show the summary as "waiting to go out", not "sent" or
+"delivered", and show `state: "unknown"` as unknown rather than as an empty
+queue. Neither route has sender, recipient, Message-ID, fingerprint or item
+names; the summary has no peer names either. The directory is listed on each
+request (no cap: only names and sizes are read, never item contents).
+
 ## Validation
 
 ```bash
@@ -267,13 +352,21 @@ malformed lines, records with and without `message_id`, byte and line caps);
 custody needs status stored; link view leaks no sender, recipient,
 Message-ID, fingerprint or peer; another account and an ungranted principal get
 no OCP steps; the vessel-wide Message-ID lookup falls back to the spool and the
-per-account one does not; rigctld parser fail-closed cases; only `get_*` commands sent to a fake
+per-account one does not; outbound queue counts items and bytes per peer
+without temp files, dot files, subdirectories, symlinks or badly named peer
+directories, reports a missing `out/` or an unreadable peer as `unknown` with
+null counts (and the summary unknown with it), and checks the permission
+first; rigctld parser fail-closed cases; only `get_*` commands sent to a fake
 rigctld; non-loopback rigctld address rejected.
 
 INTEGRATION: real Station process with fake postqueue and fake rigctld;
 daemon-observed Postfix departure; Message-ID lookup from one test-written
 identity row; link view reports no recorder without a spool directory, and
-spool counts (no message detail) with one; observer failure keeps the stale snapshot and
+spool counts (no message detail) with one; outbound queue counts match items
+written by the real `oceanmail-ocp enqueue`, a left-over `.tmp` file is not
+counted, and the routes answer `unknown` before `out/` exists; the summary is
+served on the TLS listener to a paired device token (`tests/lan_tls.rs`) and
+answers 401 without one; observer failure keeps the stale snapshot and
 reports the error; no secret in logs/SQLite. A manual check against Hamlib
 4.5.5 `rigctld -m 1` (dummy rig) on 2026-12-05 returned frequency and mode
 and `get_ptt: RPRT -11`, which the API reports as `ptt_active: null`.
@@ -281,3 +374,5 @@ and `get_ptt: RPRT -11`, which the API reports as `ptt_active: null`.
 LIVE / PRODUCT: none. No real radio, modem, Mercury session, Desktop GUI
 or LAN service was exercised. The OCP spool reader was tested with fixture
 files only, not against a spool written by a live `oceanmail-ocp station`.
+The outbound queue was tested against items from the real `enqueue` binary,
+not a Postfix-fed or live link spool.
