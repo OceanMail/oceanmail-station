@@ -13,6 +13,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - Account departure (ADR-015 §5): a `station_admin` principal sets, changes or cancels an account's departure date with `GET`/`PUT`/`DELETE /api/v1/accounts/{account}/departure`, and the Station's default grace (30 days) with `/api/v1/accounts/departure-policy`. From the departure time the account's grants authorize nothing. Grace below 7 days needs the account holder's confirmation. Purge is not implemented yet. (#136)
 - `scheduling_harness`: scripted OCP session start, link drop with partial custody, and resume from the stored offset, reported as OCP custody outcomes; enqueue is idempotent so a resume never queues a duplicate payload (station #160). Simulation only, not wired into the daemon (#21).
 - Device pairing: `oceanmail-device-pairing list` shows each device's `key_fingerprint` (SHA-256 of the public key, grouped hex), and the `device_paired` event records that fingerprint, where the request arrived (`loopback` or `lan_tls`, with the peer address) and who created the code. (#141)
+- Device pairing: `GET /api/v1/devices` returns each device's `key_fingerprint` and its recorded pairing source (`pairing`: `source`, `peer`, `code_created_by`, or `null` for devices paired before #141), like the console `list`. Both list a device whose stored permissions do not parse, with `permissions: null`; it stays unusable. (#192)
 
 ### Removed
 
@@ -26,6 +27,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Changed
 
+- Device pairing: the `device_paired` record's `source` now comes from the listener that took the request (each listener tags its requests), not from the peer address, so a TLS pairing from the Station host is `lan_tls`. The pair route refuses an untagged request instead of recording `in_process`, which only in-process callers (tests) use. (#192)
 - OCP mail items are xz-compressed (`OCEANMAIL-MAIL 2`: same header, message as one xz stream, preset 9|extreme, CRC64, headers kept) unless that is not smaller than `OCEANMAIL-MAIL 1`. Version 1 items still deliver; a version 2 message over 32 MiB decompressed is set aside, not delivered. New pinned dependency `liblzma` (bundled, static). No wire change. (#111)
 - The Station runs on OCP only. The required check `phase4i` is now the gate of the Station packages workflow (packages plus two-Station OCP mail, amd64 and arm64).
 - Status API: trail steps `uucp_job_created` and `queued_at_transport_attempt_start` are gone; `remote_mailbox_receipt_observed` and `returned_remote_receipt_observed` have no recorder; `/api/v1/link` and `/api/v1/link/attempts` report no transport recorder (OCP records are in its spool, not read yet).

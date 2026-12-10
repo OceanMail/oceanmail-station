@@ -385,6 +385,132 @@ fn tokens_do_not_survive_restart() {
     );
 }
 
+/// Grouped SHA-256 of a key, computed here rather than by the Station, so
+/// the test checks the format and not just agreement with itself.
+fn expected_fingerprint(key: &SigningKey) -> String {
+    use sha2::Digest;
+    let digest: String = sha2::Sha256::digest(key.verifying_key().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    digest
+        .as_bytes()
+        .chunks(4)
+        .map(|g| std::str::from_utf8(g).unwrap())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn admin_device_list_shows_key_fingerprint_and_pairing_source() {
+    // Station #192: an admin on a paired device can confirm the right device
+    // paired, through `GET /api/v1/devices`.
+    let s = start();
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let code = console(&s, &["start", "--permission", "station_admin"]);
+    let admin_key = SigningKey::from_bytes(&[11; 32]);
+    let (status, admin) = pair(&s, code["code"].as_str().unwrap(), &admin_key, "Admin");
+    assert_eq!(status, 201);
+    let admin_id = admin["device_id"].as_str().unwrap().to_string();
+    let admin_token = login(&s, &admin_id, &admin_key, &station_id).unwrap();
+
+    // The crew code comes from the admin API, so the record names the admin.
+    let (status, crew_code) = request(
+        &s,
+        "POST",
+        "/api/v1/devices/pairings",
+        Some(&admin_token),
+        Some(json!({})),
+    )
+    .unwrap();
+    assert_eq!(status, 201);
+    let crew_key = SigningKey::from_bytes(&[12; 32]);
+    let (status, crew) = pair(&s, crew_code["code"].as_str().unwrap(), &crew_key, "Crew");
+    assert_eq!(status, 201);
+    let crew_id = crew["device_id"].as_str().unwrap().to_string();
+
+    let (status, list) = request(&s, "GET", "/api/v1/devices", Some(&admin_token), None).unwrap();
+    assert_eq!(status, 200);
+    let devices = list["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    let find = |id: &str| devices.iter().find(|d| d["device_id"] == id).unwrap();
+    let (admin_row, crew_row) = (find(&admin_id), find(&crew_id));
+    assert_eq!(
+        admin_row["key_fingerprint"],
+        expected_fingerprint(&admin_key)
+    );
+    assert_eq!(crew_row["key_fingerprint"], expected_fingerprint(&crew_key));
+    assert_eq!(
+        admin_row["pairing"],
+        json!({"source": "loopback", "peer": "127.0.0.1", "code_created_by": "station-console"})
+    );
+    assert_eq!(
+        crew_row["pairing"],
+        json!({
+            "source": "loopback",
+            "peer": "127.0.0.1",
+            "code_created_by": format!("device_key_token:device:{admin_id}@{admin_id}"),
+        })
+    );
+
+    // The console list carries the same fields.
+    let console_list = console(&s, &["list"]);
+    for row in console_list.as_array().unwrap() {
+        let api_row = find(row["device_id"].as_str().unwrap());
+        assert_eq!(row["key_fingerprint"], api_row["key_fingerprint"]);
+        assert_eq!(row["pairing"], api_row["pairing"]);
+    }
+}
+
+#[test]
+fn admin_device_list_keeps_devices_paired_before_141_and_with_bad_permissions() {
+    let s = start();
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let code = console(&s, &["start", "--permission", "station_admin"]);
+    let admin_key = SigningKey::from_bytes(&[13; 32]);
+    let (_, admin) = pair(&s, code["code"].as_str().unwrap(), &admin_key, "Admin");
+    let admin_id = admin["device_id"].as_str().unwrap().to_string();
+    let admin_token = login(&s, &admin_id, &admin_key, &station_id).unwrap();
+
+    // A device row from before #141 (no recorded source) whose permissions
+    // no longer parse.
+    let old_key = SigningKey::from_bytes(&[14; 32]);
+    let old_hex: String = old_key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    rusqlite::Connection::open(db(&s.root))
+        .unwrap()
+        .execute(
+            "INSERT INTO paired_devices(device_id, public_key_hex, label, permissions_json, \
+             pairing_id, paired_at_unix) VALUES ('old-device', ?1, 'Old', '{', 'p', 1)",
+            [&old_hex],
+        )
+        .unwrap();
+
+    let (status, list) = request(&s, "GET", "/api/v1/devices", Some(&admin_token), None).unwrap();
+    assert_eq!(status, 200);
+    let old = list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == "old-device")
+        .expect("device with unparseable permissions is listed");
+    assert_eq!(old["permissions"], Value::Null);
+    assert_eq!(old["pairing"], Value::Null);
+    assert_eq!(old["key_fingerprint"], expected_fingerprint(&old_key));
+    // Listed, but it still cannot get a token (fails closed).
+    assert!(login(&s, "old-device", &old_key, &station_id).is_none());
+}
+
 /// Minimal IMAP server for one account: LOGIN with synchronizing literals.
 fn fake_imap(user: &'static str, pass: &'static str) -> u16 {
     use std::io::{BufRead, BufReader};
