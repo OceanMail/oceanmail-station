@@ -61,8 +61,18 @@ Station runs a Postfix policy service for this on a Unix socket
 kernel-reported peer uid is the Postfix user (`postfix`, or
 `OCEANMAIL_POSTFIX_UID`); anything else is closed unanswered, so no other
 local process can forge a binding. It records
-`(queue_id, sasl_username, sasl_method, time)` and always answers
-`action=DUNNO`: it never accepts, rejects or delays mail.
+`(queue_id, sasl_username, sasl_method, time)` and answers
+`action=DUNNO`: recording never accepts, rejects or delays mail.
+
+One exception (ADR-015 §5, #140): when the `sasl_username` is an account
+whose departure time on this Station has passed, the answer is
+`action=550 5.7.1 This account has left this Station and can no longer send
+mail from it`, so Postfix refuses the new message, and nothing is recorded.
+This holds during grace and after it. Mail already queued is not touched.
+If the departure record cannot be read the answer stays DUNNO (logged), as
+when the Station is down. The check runs in any protocol state, so the same
+`check_policy_service` line may also go in `smtpd_recipient_restrictions`
+to refuse at `RCPT TO` instead of after the upload.
 
 Socket directory (the Debian package creates it when Postfix is installed):
 `install -d -o oceanmail -g postfix -m 2750 /var/spool/postfix/oceanmail`.

@@ -278,10 +278,13 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
   `device_events` with the acting principal (`account_departure_set`,
   `account_departure_changed`, `account_departure_cancelled`,
   `departure_default_grace_changed`).
+- From the departure time the Postfix submission policy service refuses new
+  outbound mail from the account with a permanent `550 5.7.1` (#140; see
+  `docs/STATION_STATUS_API.md`). Queued mail keeps draining during grace.
 - Not in this slice: purge at the end of grace (#138), the pre-purge warning
-  (#139), refusing new outbound mail after departure (#140), and the
-  departure notice to the Server (Server frozen). Nothing uses
-  `grace_ends_at_unix` yet.
+  (#139), and the departure notice to the Server (Server frozen). Nothing
+  uses `grace_ends_at_unix` yet. Purge must keep the submission refusal
+  working once it removes the account's rows.
 
 Storage: `account_departures` (one row per account) and
 `account_departure_policy` (one row) in the Station SQLite database.

@@ -146,7 +146,8 @@ async fn main() -> Result<(), AnyError> {
     }
 
     // ADR-013 §5: Postfix policy service recording the SMTP AUTH account of
-    // each submitted message. Unix socket, Postfix uid only; always DUNNO.
+    // each submitted message. Unix socket, Postfix uid only; DUNNO except for
+    // a departed account (ADR-015 §5), which is refused.
     if let Some(value) = env::var_os("OCEANMAIL_SUBMISSION_POLICY_SOCKET") {
         let allowed_uid = oceanmail_station::submission::postfix_uid()?;
         let listener = oceanmail_station::submission::bind_policy_socket(&PathBuf::from(value))?;
