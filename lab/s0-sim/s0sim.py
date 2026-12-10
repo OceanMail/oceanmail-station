@@ -21,6 +21,14 @@ Time: the sim owns virtual time (20 ms per block) and paces it to wall clock
 (speed 1.0 by default), because the transport on top of Mercury (OCP) runs
 on wall-clock timers. Lateness against wall clock is recorded; a run with large lateness is flagged, not hidden.
 
+Path delay: --delay-s D adds a fixed one-way delay of D seconds (rounded to
+whole 20 ms blocks) to every directed link, for example a split-site IP leg
+(gate gap SIM-2). The delay sits in front of each channel model: a station's
+TX audio and its keying enter the channel D later, while the channel's own
+noise floor and fading keep running in real time. Every block is still
+exchanged with every station in lockstep; only what each one hears is late.
+D = 0 (the default) is the original, undelayed simulator.
+
 Control: a line-oriented UNIX socket (--control) accepts
     blackout <a-b|all> <seconds>   feed silence into the link(s): the far end
                                    hears only noise (a deep fade / dropout)
@@ -39,6 +47,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 import numpy as np
 
@@ -61,7 +70,7 @@ PROFILES = {
 
 
 class Channel:
-    def __init__(self, wbin, src, dst, preset, no_dbhz, seed, logdir):
+    def __init__(self, wbin, src, dst, preset, no_dbhz, seed, logdir, delay_blocks=0):
         args = [wbin, "-", "-", "--No", "%.2f" % no_dbhz]
         if preset:
             args.append(preset)
@@ -76,6 +85,22 @@ class Channel:
                                   cwd=os.path.dirname(wbin))
         self.blackout_until = 0
         self.last_out = np.zeros(BLOCK, dtype=np.int16)
+        # fixed one-way path delay, in blocks, in front of the channel model
+        self.delay_blocks = delay_blocks
+        self.delay_q = deque()
+        # last block whose channel input carried keyed audio (after the delay)
+        self.last_keyed_block = -10**9
+
+    def delayed(self, samples, keyed):
+        """Push this block's TX and keying into the delay line; return the
+        (samples, keyed) that leave it now. Silence and unkeyed until the
+        line has filled."""
+        if self.delay_blocks <= 0:
+            return samples, keyed
+        self.delay_q.append((samples, keyed))
+        if len(self.delay_q) > self.delay_blocks:
+            return self.delay_q.popleft()
+        return np.zeros(BLOCK, dtype=np.int16), False
 
     def process(self, samples):
         self.p.stdin.write(samples.astype("<i2").tobytes())
@@ -143,11 +168,13 @@ class Sim:
             no = a.no
         self.stations = {n: Station(n, os.path.join(a.run_dir, "%s.sock" % n)) for n in self.nodes}
         self.chans = {}
+        self.delay_blocks = int(round(a.delay_s * 1000 / BLOCK_MS))
         seed = a.seed
         for (x, y) in self.links:
             for (s, d) in ((x, y), (y, x)):
                 seed += 1
-                self.chans[(s, d)] = Channel(a.watterson, s, d, preset, no, seed, a.run_dir)
+                self.chans[(s, d)] = Channel(a.watterson, s, d, preset, no, seed, a.run_dir,
+                                              self.delay_blocks)
         # neighbour lists and the fixed noise link per node
         self.incoming = {n: [k for k in self.chans if k[1] == n] for n in self.nodes}
         self.block = 0
@@ -205,6 +232,7 @@ class Sim:
             "simulator": "oceanmail-s0sim",
             "evidence_level": "SIMULATOR",
             "profile": self.profile, "preset": self.preset, "No_dBHz": self.no,
+            "one_way_delay_s": self.delay_blocks * BLOCK_MS / 1000.0,
             "block": self.block, "virtual_s": self.block * BLOCK_MS / 1000.0,
             "late_blocks": self.late_blocks, "max_late_ms": round(self.max_late_ms, 1),
             "airtime_s": {n: s.keyed_blocks * BLOCK_MS / 1000.0 for n, s in self.stations.items()},
@@ -232,7 +260,7 @@ class Sim:
                 for n in self.nodes:
                     inc = self.incoming[n]
                     active = [c for c in inc
-                              if k - self.stations[c[0]].last_keyed_block <= HANGOVER_BLOCKS]
+                              if k - self.chans[c].last_keyed_block <= HANGOVER_BLOCKS]
                     if not active and inc:
                         active = [inc[0]]
                     acc = np.zeros(BLOCK, dtype=np.int32)
@@ -265,10 +293,13 @@ class Sim:
                         keylog.write("%d %s off\n" % (k, n))
                         st._key_start = None
                     st.ptt = ptt
-                # 4) push TX through every outgoing channel
+                # 4) push TX through every outgoing channel, behind its path delay
                 for (s, d), ch in self.chans.items():
-                    src = self.stations[s].tx if k >= ch.blackout_until else zero
-                    ch.process(src)
+                    st = self.stations[s]
+                    src, keyed = ch.delayed(st.tx, st.ptt == 1)
+                    if keyed:
+                        ch.last_keyed_block = k
+                    ch.process(src if k >= ch.blackout_until else zero)
                 self.block += 1
             # 5) pace to wall clock
             if a.speed > 0:
@@ -298,12 +329,17 @@ def main():
     p.add_argument("--profile", default="good", choices=sorted(PROFILES))
     p.add_argument("--no", type=float, default=None, help="override No dB/Hz")
     p.add_argument("--seed", type=int, default=1000)
+    p.add_argument("--delay-s", type=float, default=0.0,
+                   help="fixed one-way delay added to every link, seconds "
+                        "(rounded to 20 ms blocks); default 0")
     p.add_argument("--speed", type=float, default=1.0, help="virtual/wall ratio; 0 = free-run")
     p.add_argument("--watterson", required=True)
     p.add_argument("--run-dir", required=True)
     p.add_argument("--control", required=True)
     p.add_argument("--accept-timeout", type=float, default=60)
     a = p.parse_args()
+    if a.delay_s < 0:
+        p.error("--delay-s must be >= 0")
     sim = Sim(a)
     try:
         sim.run()
