@@ -294,3 +294,50 @@ second either side of departure.
 INTEGRATION: none added; the existing `device_pairing` tests still pass
 against a real Station process.
 LIVE / PRODUCT: none.
+
+## Account purge (ADR-015 §5, station #138)
+
+At the end of grace (`grace_ends_at_unix`, the departure time plus grace) the
+Station purges the account's grants and device-to-account links and keeps
+one non-content purge record. The daemon checks every
+`OCEANMAIL_PURGE_INTERVAL_SECONDS` (default 600) and once at startup. No
+route starts or schedules a purge; it follows the departure the admin set.
+
+- **Removed:** every `device_account_grants` row for the account, and the
+  account name in the `device_events` grant events
+  (`account_grant_added`, `account_grant_removed`) that link a device to
+  it. Those events stay with their device, time and actor; only the account
+  name is cleared. Other accounts' grants and events are untouched.
+- **Kept:** the admin's departure events, and the departure itself, which
+  moves from `account_departures` into the purge record. A purged account
+  still reads as departed: its departure cannot be changed or cancelled
+  (409 `departure_passed`), adding a grant answers 409 `account_departed`
+  after the credential check, and the submission policy service keeps
+  refusing its new mail (#140), because both read the departure the same
+  way.
+- **Devices:** after purge a device gets the same answers for the account as
+  for an account this Station never had: no grant in
+  `GET /api/v1/devices/self/accounts`, 403 on account routes, and
+  `removed: false` from `DELETE /api/v1/devices/self/accounts/{account}`.
+- **Purge record** (`account_purges`, one row per account; also written as an
+  `account_purged` event): account, departure time, grace, start and finish
+  time, and item counts (`account_grants`, `device_account_links`). The
+  unsynced count is `unknown`: there is no sync model yet. Nothing from the
+  account's mail is read or kept.
+- **Steps:** start (`account_purge_started` event), grants, device links,
+  finish. Each step is one SQLite transaction that also records the next
+  step, so a purge cut off by a power cut or restart finishes on the next
+  run, and running it again changes nothing.
+- **Not in this slice:** content keys and mail copies (encryption-at-rest
+  gate, #12), relay copies, the Server copy, and stripping the account
+  binding from transport evidence (`observed_submission_accounts`). There is
+  no route to bring a purged account back.
+
+STATIC / UNIT (`cargo test --locked --lib account_grants`), with an injected
+clock: nothing before the end of grace and purge at the exact second;
+counts and other accounts untouched; a kill after each step, then a restart
+that finishes with the same record; repeat runs change nothing; the record
+holds no content; a purged account still reads as departed (departure
+fixed, no grant authorizes); devices get the unknown-account answers.
+INTEGRATION: none added.
+LIVE / PRODUCT: none.

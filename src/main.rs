@@ -111,6 +111,12 @@ async fn main() -> Result<(), AnyError> {
         postqueue_timeout,
     ));
 
+    // ADR-015 §5 (station #138): purge departed accounts whose grace has
+    // ended. The first tick runs at startup, so a purge cut off by a restart
+    // finishes then.
+    let purge_interval_seconds = positive_seconds_env("OCEANMAIL_PURGE_INTERVAL_SECONDS", 600)?;
+    tokio::spawn(account_purge_loop(db_path.clone(), purge_interval_seconds));
+
     let radio: SharedRadioObservation = match env::var("OCEANMAIL_RIGCTLD_ADDR") {
         Ok(value) => {
             // Fail startup on a bad or non-loopback address rather than
@@ -361,6 +367,27 @@ fn positive_seconds_env(name: &str, default: u64) -> Result<u64, AnyError> {
             )
             .into()),
         },
+    }
+}
+
+async fn account_purge_loop(db_path: PathBuf, interval_seconds: u64) {
+    let mut ticker = interval(Duration::from_secs(interval_seconds));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        let db = db_path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            oceanmail_station::account_grants::run_due_purges(&db, now_unix())
+        })
+        .await;
+        match result {
+            // Counts only; the purge records name the accounts.
+            Ok(Ok(finished)) if !finished.is_empty() => {
+                eprintln!("account purge: {} account(s) purged", finished.len())
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => eprintln!("account purge: run failed; retrying next interval"),
+        }
     }
 }
 

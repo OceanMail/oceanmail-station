@@ -190,6 +190,26 @@ pub(crate) fn log_event(
     Ok(())
 }
 
+/// ADR-015 §5 purge (station #138): drop the device-to-account links that
+/// the device event log holds for `account_id`. Those are the events that
+/// name a device together with the account (grant added or removed). The
+/// event itself stays, so the log still shows that the device changed a
+/// grant at that time; only the account name is removed. Events without a
+/// device, such as the admin's departure events, are not links and are kept.
+/// Returns the number of links removed; a second call removes none.
+pub(crate) fn remove_account_links(
+    connection: &Connection,
+    account_id: &str,
+) -> rusqlite::Result<usize> {
+    initialize_device_schema(connection)?;
+    connection.execute(
+        "UPDATE device_events SET detail = NULL\n\
+         WHERE device_id IS NOT NULL AND detail = ?1\n\
+           AND event_type IN ('account_grant_added', 'account_grant_removed')",
+        params![account_id],
+    )
+}
+
 #[derive(Debug, Serialize)]
 pub struct PairingCode {
     pub pairing_id: String,

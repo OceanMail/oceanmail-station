@@ -72,6 +72,17 @@ pub fn initialize_account_grant_schema(connection: &Connection) -> rusqlite::Res
          CREATE TABLE IF NOT EXISTS account_departure_policy (\n\
              id INTEGER PRIMARY KEY CHECK (id = 1),\n\
              default_grace_days INTEGER NOT NULL\n\
+         );\n\
+         CREATE TABLE IF NOT EXISTS account_purges (\n\
+             account_id TEXT PRIMARY KEY NOT NULL,\n\
+             departure_at_unix INTEGER NOT NULL,\n\
+             grace_days INTEGER NOT NULL,\n\
+             short_grace_confirmed INTEGER NOT NULL,\n\
+             step TEXT NOT NULL,\n\
+             started_at_unix INTEGER NOT NULL,\n\
+             completed_at_unix INTEGER,\n\
+             grants_removed INTEGER NOT NULL DEFAULT 0,\n\
+             device_links_removed INTEGER NOT NULL DEFAULT 0\n\
          );",
     )
 }
@@ -94,7 +105,9 @@ fn open(db: &Path) -> rusqlite::Result<Connection> {
 
 /// The grants that authorize a request at `now`. A grant for an account
 /// whose departure time has passed (ADR-015 §5) authorizes nothing, although
-/// its row stays until purge. Read on every request, like revocation.
+/// its row stays until purge. A purged account (station #138) has no rows
+/// left; any that appeared would authorize nothing either. Read on every
+/// request, like revocation.
 pub fn load_account_grants(
     db: &Path,
     device_id: &str,
@@ -106,6 +119,7 @@ pub fn load_account_grants(
          WHERE g.device_id = ?1 AND NOT EXISTS (\n\
              SELECT 1 FROM account_departures d\n\
              WHERE d.account_id = g.account_id AND d.departure_at_unix <= ?2)\n\
+         AND NOT EXISTS (SELECT 1 FROM account_purges p WHERE p.account_id = g.account_id)\n\
          ORDER BY g.account_id",
     )?;
     let rows = statement.query_map(params![device_id, now], |row| {
@@ -298,7 +312,35 @@ impl From<rusqlite::Error> for DepartureError {
     }
 }
 
+/// The account's departure. After purge (station #138) the departure row is
+/// gone and the purge record answers instead, so a purged account still
+/// reads as departed: its departure cannot be changed or cancelled, no grant
+/// can be added, and the submission policy keeps refusing its new mail.
 fn read_departure(
+    connection: &Connection,
+    account_id: &str,
+) -> rusqlite::Result<Option<Departure>> {
+    if let Some(departure) = read_departure_row(connection, account_id)? {
+        return Ok(Some(departure));
+    }
+    connection
+        .query_row(
+            "SELECT departure_at_unix, grace_days, short_grace_confirmed\n\
+             FROM account_purges WHERE account_id = ?1",
+            params![account_id],
+            |row| {
+                Ok(Departure {
+                    account_id: account_id.to_string(),
+                    departure_at_unix: row.get(0)?,
+                    grace_days: row.get(1)?,
+                    short_grace_confirmed: row.get::<_, i64>(2)? != 0,
+                })
+            },
+        )
+        .optional()
+}
+
+fn read_departure_row(
     connection: &Connection,
     account_id: &str,
 ) -> rusqlite::Result<Option<Departure>> {
@@ -470,6 +512,264 @@ pub fn cancel_departure(
     )?;
     transaction.commit()?;
     Ok(true)
+}
+
+// ---------------------------------------------------------------- purge
+
+// ADR-015 §5 (station #138): at the end of grace the Station removes the
+// account's grants and device-to-account links and keeps one non-content
+// purge record. The departure moves into that record, so the account still
+// reads as departed after purge (`read_departure`).
+
+/// One step of an account purge (ADR-015 §5, station #138). Each step is its
+/// own transaction and records the next step in the purge row, so a purge
+/// cut off between steps (a power cut) carries on from where it stopped the
+/// next time [`run_due_purges`] runs, and running a step twice changes
+/// nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PurgeStep {
+    /// The purge row exists; the account's grants are next.
+    Grants,
+    /// Grants are gone; the device-to-account links are next.
+    DeviceLinks,
+    /// Links are gone; the last step moves the departure into the record.
+    Finish,
+    /// Purged. Nothing is left to do.
+    Done,
+}
+
+impl PurgeStep {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Grants => "grants",
+            Self::DeviceLinks => "device_links",
+            Self::Finish => "finish",
+            Self::Done => "done",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "grants" => Self::Grants,
+            "device_links" => Self::DeviceLinks,
+            "finish" => Self::Finish,
+            "done" => Self::Done,
+            _ => return None,
+        })
+    }
+}
+
+/// The non-content purge record (ADR-015 §5 "Purge record"): the account
+/// reference, its departure, when the purge ran and how many items it
+/// removed. Never anything from the account's mail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PurgeRecord {
+    pub account_id: String,
+    pub departure_at_unix: i64,
+    pub grace_days: i64,
+    pub started_at_unix: i64,
+    /// None while the purge is still in progress.
+    pub purged_at_unix: Option<i64>,
+    pub grants_removed: i64,
+    pub device_links_removed: i64,
+}
+
+impl PurgeRecord {
+    pub fn json(&self) -> serde_json::Value {
+        json!({
+            "account_id": self.account_id,
+            "departure_at_unix": self.departure_at_unix,
+            "grace_days": self.grace_days,
+            "started_at_unix": self.started_at_unix,
+            "purged_at_unix": self.purged_at_unix,
+            "items": {
+                "account_grants": self.grants_removed,
+                "device_account_links": self.device_links_removed,
+            },
+            // ADR-015 owner answer 2 asks for the unsynced count. There is
+            // no sync model yet, so the Station cannot know it. Never 0.
+            "unsynced_count": "unknown",
+        })
+    }
+
+    fn detail(&self) -> String {
+        format!(
+            "{} departure_at_unix={} grace_days={} account_grants={} device_account_links={} unsynced_count=unknown",
+            self.account_id,
+            self.departure_at_unix,
+            self.grace_days,
+            self.grants_removed,
+            self.device_links_removed
+        )
+    }
+}
+
+fn read_purge(
+    connection: &Connection,
+    account_id: &str,
+) -> rusqlite::Result<Option<(PurgeRecord, Option<PurgeStep>)>> {
+    connection
+        .query_row(
+            "SELECT departure_at_unix, grace_days, started_at_unix, completed_at_unix,\n\
+                    grants_removed, device_links_removed, step\n\
+             FROM account_purges WHERE account_id = ?1",
+            params![account_id],
+            |row| {
+                Ok((
+                    PurgeRecord {
+                        account_id: account_id.to_string(),
+                        departure_at_unix: row.get(0)?,
+                        grace_days: row.get(1)?,
+                        started_at_unix: row.get(2)?,
+                        purged_at_unix: row.get(3)?,
+                        grants_removed: row.get(4)?,
+                        device_links_removed: row.get(5)?,
+                    },
+                    PurgeStep::parse(&row.get::<_, String>(6)?),
+                ))
+            },
+        )
+        .optional()
+}
+
+/// The account's purge record, finished or in progress.
+pub fn load_purge_record(db: &Path, account_id: &str) -> rusqlite::Result<Option<PurgeRecord>> {
+    Ok(read_purge(&open(db)?, account_id)?.map(|(record, _)| record))
+}
+
+/// Run the next step of `account_id`'s purge at `now` and return the step
+/// that is next afterwards. A purge starts only once the account's grace has
+/// ended; before that, or for an account with no departure, this does
+/// nothing and returns `Ok(None)`. Each call is one transaction.
+pub fn purge_step(db: &Path, account_id: &str, now: i64) -> rusqlite::Result<Option<PurgeStep>> {
+    let mut connection = open(db)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let next = match read_purge(&transaction, account_id)? {
+        None => {
+            let Some(departure) = read_departure_row(&transaction, account_id)? else {
+                return Ok(None);
+            };
+            if departure.grace_ends_at_unix() > now {
+                return Ok(None);
+            }
+            transaction.execute(
+                "INSERT INTO account_purges(account_id, departure_at_unix, grace_days,\n\
+                     short_grace_confirmed, step, started_at_unix)\n\
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    account_id,
+                    departure.departure_at_unix,
+                    departure.grace_days,
+                    departure.short_grace_confirmed,
+                    PurgeStep::Grants.as_str(),
+                    now
+                ],
+            )?;
+            log_departure_event(
+                &transaction,
+                now,
+                "account_purge_started",
+                "station",
+                account_id,
+            )?;
+            PurgeStep::Grants
+        }
+        // An unknown step name means a newer Station wrote this row: leave
+        // it alone rather than guess.
+        Some((_, None)) => return Ok(None),
+        Some((_, Some(PurgeStep::Done))) => PurgeStep::Done,
+        Some((_, Some(PurgeStep::Grants))) => {
+            let removed = transaction.execute(
+                "DELETE FROM device_account_grants WHERE account_id = ?1",
+                params![account_id],
+            )?;
+            transaction.execute(
+                "UPDATE account_purges SET grants_removed = grants_removed + ?2, step = ?3\n\
+                 WHERE account_id = ?1",
+                params![account_id, removed as i64, PurgeStep::DeviceLinks.as_str()],
+            )?;
+            PurgeStep::DeviceLinks
+        }
+        Some((_, Some(PurgeStep::DeviceLinks))) => {
+            let removed = crate::devices::remove_account_links(&transaction, account_id)?;
+            transaction.execute(
+                "UPDATE account_purges SET device_links_removed = device_links_removed + ?2,\n\
+                     step = ?3\n\
+                 WHERE account_id = ?1",
+                params![account_id, removed as i64, PurgeStep::Finish.as_str()],
+            )?;
+            PurgeStep::Finish
+        }
+        Some((_, Some(PurgeStep::Finish))) => {
+            transaction.execute(
+                "DELETE FROM account_departures WHERE account_id = ?1",
+                params![account_id],
+            )?;
+            transaction.execute(
+                "UPDATE account_purges SET completed_at_unix = ?2, step = ?3 WHERE account_id = ?1",
+                params![account_id, now, PurgeStep::Done.as_str()],
+            )?;
+            let (record, _) = read_purge(&transaction, account_id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            log_departure_event(
+                &transaction,
+                now,
+                "account_purged",
+                "station",
+                &record.detail(),
+            )?;
+            PurgeStep::Done
+        }
+    };
+    transaction.commit()?;
+    Ok(Some(next))
+}
+
+/// Purge `account_id` to the end, if its grace has ended at `now`. Returns
+/// the finished record, or None when no purge is due.
+pub fn purge_account(
+    db: &Path,
+    account_id: &str,
+    now: i64,
+) -> rusqlite::Result<Option<PurgeRecord>> {
+    loop {
+        match purge_step(db, account_id, now)? {
+            None => return Ok(None),
+            Some(PurgeStep::Done) => return load_purge_record(db, account_id),
+            Some(_) => {}
+        }
+    }
+}
+
+/// Every account whose grace has ended at `now` and that is not yet fully
+/// purged, including purges cut off part way.
+fn due_purges(db: &Path, now: i64) -> rusqlite::Result<Vec<String>> {
+    let connection = open(db)?;
+    let mut statement = connection.prepare(
+        "SELECT account_id FROM account_purges WHERE completed_at_unix IS NULL\n\
+         UNION\n\
+         SELECT account_id FROM account_departures\n\
+         WHERE departure_at_unix + grace_days * ?1 <= ?2\n\
+         ORDER BY account_id",
+    )?;
+    let rows = statement.query_map(params![DAY_SECONDS, now], |row| row.get(0))?;
+    rows.collect()
+}
+
+/// The periodic purge (main.rs): finish every purge that is due at `now`.
+/// One account's failure does not stop the others; it is tried again on the
+/// next run. Returns the records finished by this run.
+pub fn run_due_purges(db: &Path, now: i64) -> rusqlite::Result<Vec<PurgeRecord>> {
+    let mut finished = Vec::new();
+    for account_id in due_purges(db, now)? {
+        match purge_account(db, &account_id, now) {
+            Ok(Some(record)) => finished.push(record),
+            Ok(None) => {}
+            // No account name in the log line: the purge record has it.
+            Err(_) => eprintln!("account purge: a purge step failed; retrying next run"),
+        }
+    }
+    Ok(finished)
 }
 
 /// Record that the account holder agreed to a grace below the floor for the
@@ -1201,6 +1501,315 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // ------------------------------------------------------------ purge (#138)
+
+    /// Departure at `PT`, 30 days grace: purge is due at `PURGE_AT`.
+    const PT: i64 = 1_800_000_000;
+    const PURGE_AT: i64 = PT + 30 * DAY_SECONDS;
+
+    /// alice on dev-1 and dev-2 (dev-3 granted and removed again), bob on
+    /// dev-1, alice departs at `PT`.
+    fn purge_fixture() -> (PathBuf, PathBuf) {
+        let (root, db) = temp_db();
+        let perms = [AccountPermission::ContextRead];
+        for device in ["dev-1", "dev-2", "dev-3"] {
+            store_grant(&db, device, "alice", &perms, PT - 10 * DAY_SECONDS).unwrap();
+        }
+        assert!(remove_grant(&db, "dev-3", "alice", PT - 9 * DAY_SECONDS).unwrap());
+        store_grant(&db, "dev-1", "bob", &perms, PT - 10 * DAY_SECONDS).unwrap();
+        set_departure(&db, "alice", PT, None, "admin-device", PT - DAY_SECONDS).unwrap();
+        (root, db)
+    }
+
+    fn grant_rows(db: &Path, account: &str) -> i64 {
+        open(db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM device_account_grants WHERE account_id = ?1",
+                params![account],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Device events that still link a device to `account`.
+    fn link_rows(db: &Path, account: &str) -> i64 {
+        open(db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM device_events WHERE device_id IS NOT NULL AND detail = ?1",
+                params![account],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn departure_rows(db: &Path) -> i64 {
+        open(db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM account_departures", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn expected_record(purged_at: i64) -> PurgeRecord {
+        PurgeRecord {
+            account_id: "alice".into(),
+            departure_at_unix: PT,
+            grace_days: 30,
+            started_at_unix: purged_at,
+            purged_at_unix: Some(purged_at),
+            grants_removed: 2,
+            // Three grants added, one removed.
+            device_links_removed: 4,
+        }
+    }
+
+    #[test]
+    fn purge_runs_at_the_end_of_grace_with_an_injected_clock() {
+        let (root, db) = purge_fixture();
+        // Not before the end of grace, not even one second.
+        for now in [PT - 1, PT, PURGE_AT - 1] {
+            assert!(run_due_purges(&db, now).unwrap().is_empty());
+            assert_eq!(purge_step(&db, "alice", now).unwrap(), None);
+        }
+        assert_eq!(load_purge_record(&db, "alice").unwrap(), None);
+        assert_eq!(grant_rows(&db, "alice"), 2);
+        assert_eq!(link_rows(&db, "alice"), 4);
+
+        assert_eq!(
+            run_due_purges(&db, PURGE_AT).unwrap(),
+            vec![expected_record(PURGE_AT)]
+        );
+        assert_eq!(grant_rows(&db, "alice"), 0);
+        assert_eq!(link_rows(&db, "alice"), 0);
+        assert_eq!(departure_rows(&db), 0);
+        // Another account on the same Station keeps its grant and links.
+        assert_eq!(grant_rows(&db, "bob"), 1);
+        assert_eq!(link_rows(&db, "bob"), 1);
+        assert_eq!(
+            load_account_grants(&db, "dev-1", PURGE_AT).unwrap().len(),
+            1
+        );
+        // The grant events stay, without the account: the device's own
+        // history is kept, the link to the account is not.
+        let events = event_types(&db);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.starts_with("account_grant_"))
+                .count(),
+            5
+        );
+        assert!(events.ends_with(&["account_purge_started".into(), "account_purged".into()]));
+
+        // Idempotent: later runs find nothing to do and change nothing.
+        let before = event_types(&db);
+        assert!(run_due_purges(&db, PURGE_AT + DAY_SECONDS)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            purge_account(&db, "alice", PURGE_AT + DAY_SECONDS).unwrap(),
+            Some(expected_record(PURGE_AT))
+        );
+        assert_eq!(
+            purge_step(&db, "alice", PURGE_AT + DAY_SECONDS).unwrap(),
+            Some(PurgeStep::Done)
+        );
+        assert_eq!(event_types(&db), before);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn purge_record_holds_no_content() {
+        let (root, db) = purge_fixture();
+        let record = purge_account(&db, "alice", PURGE_AT).unwrap().unwrap();
+        assert_eq!(
+            record.json(),
+            json!({
+                "account_id": "alice",
+                "departure_at_unix": PT,
+                "grace_days": 30,
+                "started_at_unix": PURGE_AT,
+                "purged_at_unix": PURGE_AT,
+                "items": { "account_grants": 2, "device_account_links": 4 },
+                "unsynced_count": "unknown",
+            })
+        );
+        let detail: String = open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM device_events WHERE event_type = 'account_purged'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            detail,
+            format!(
+                "alice departure_at_unix={PT} grace_days=30 account_grants=2 \
+                 device_account_links=4 unsynced_count=unknown"
+            )
+        );
+        // The purge row carries only these columns: no message, folder,
+        // header or credential column exists to fill.
+        let connection = open(&db).unwrap();
+        let mut statement = connection
+            .prepare("PRAGMA table_info(account_purges)")
+            .unwrap();
+        let columns: Vec<String> = statement
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                "account_id",
+                "departure_at_unix",
+                "grace_days",
+                "short_grace_confirmed",
+                "step",
+                "started_at_unix",
+                "completed_at_unix",
+                "grants_removed",
+                "device_links_removed",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A kill (power cut) after each step: the Station restarts, the next
+    /// periodic run finishes the purge, and the result matches an
+    /// uninterrupted purge.
+    #[test]
+    fn purge_resumes_after_a_kill_between_any_two_steps() {
+        let expected_next = [
+            PurgeStep::Grants,
+            PurgeStep::DeviceLinks,
+            PurgeStep::Finish,
+            PurgeStep::Done,
+        ];
+        for steps_before_kill in 1..=3 {
+            let (root, db) = purge_fixture();
+            for next in &expected_next[..steps_before_kill] {
+                assert_eq!(purge_step(&db, "alice", PURGE_AT).unwrap(), Some(*next));
+            }
+            // State at the kill.
+            let record = load_purge_record(&db, "alice").unwrap().unwrap();
+            assert_eq!(record.purged_at_unix, None);
+            assert_eq!(
+                grant_rows(&db, "alice"),
+                if steps_before_kill < 2 { 2 } else { 0 }
+            );
+            assert_eq!(
+                link_rows(&db, "alice"),
+                if steps_before_kill < 3 { 4 } else { 0 }
+            );
+            assert_eq!(departure_rows(&db), 1);
+            // Still departed while the purge is half done.
+            assert!(load_departure(&db, "alice")
+                .unwrap()
+                .unwrap()
+                .departed(PURGE_AT));
+            assert!(load_account_grants(&db, "dev-2", PURGE_AT)
+                .unwrap()
+                .is_empty());
+
+            // Restart an hour later: the periodic run finishes it.
+            let restart = PURGE_AT + 3_600;
+            let finished = run_due_purges(&db, restart).unwrap();
+            let mut expected = expected_record(restart);
+            expected.started_at_unix = PURGE_AT;
+            assert_eq!(finished, vec![expected], "kill after {steps_before_kill}");
+            assert_eq!(grant_rows(&db, "alice"), 0);
+            assert_eq!(link_rows(&db, "alice"), 0);
+            assert_eq!(departure_rows(&db), 0);
+            assert!(run_due_purges(&db, restart + 1).unwrap().is_empty());
+            let purged = event_types(&db)
+                .iter()
+                .filter(|e| *e == "account_purged")
+                .count();
+            assert_eq!(purged, 1);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// The submission policy (station #140) and the grant path both read the
+    /// departure through `load_departure`. After purge the departure row is
+    /// gone but the account still reads as departed, so new mail stays
+    /// refused and no grant can come back.
+    #[test]
+    fn a_purged_account_still_reads_as_departed() {
+        let (root, db) = purge_fixture();
+        let departure = load_departure(&db, "alice").unwrap().unwrap();
+        purge_account(&db, "alice", PURGE_AT).unwrap().unwrap();
+        assert_eq!(departure_rows(&db), 0);
+        assert_eq!(load_departure(&db, "alice").unwrap(), Some(departure));
+        for now in [PURGE_AT, PURGE_AT + 365 * DAY_SECONDS] {
+            assert!(load_departure(&db, "alice").unwrap().unwrap().departed(now));
+            assert_eq!(
+                set_departure(&db, "alice", now + DAY_SECONDS, None, "admin", now),
+                Err(DepartureError::Passed)
+            );
+            assert_eq!(
+                cancel_departure(&db, "alice", "admin", now),
+                Err(DepartureError::Passed)
+            );
+        }
+        // A grant row written behind the API's back still authorizes nothing.
+        store_grant(
+            &db,
+            "dev-9",
+            "alice",
+            &[AccountPermission::ContextRead],
+            PURGE_AT + 10,
+        )
+        .unwrap();
+        assert!(load_account_grants(&db, "dev-9", PURGE_AT + 10)
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nothing_is_purged_without_a_passed_grace() {
+        let (root, db) = temp_db();
+        store_grant(
+            &db,
+            "dev-1",
+            "carol",
+            &[AccountPermission::ContextRead],
+            1_000,
+        )
+        .unwrap();
+        // No departure.
+        assert!(run_due_purges(&db, i64::MAX / 2).unwrap().is_empty());
+        // A departure cancelled before it passed.
+        set_departure(&db, "carol", 2_000, Some(7), "admin", 1_000).unwrap();
+        assert!(cancel_departure(&db, "carol", "admin", 1_500).unwrap());
+        assert!(run_due_purges(&db, 2_000 + 8 * DAY_SECONDS)
+            .unwrap()
+            .is_empty());
+        assert_eq!(grant_rows(&db, "carol"), 1);
+        // Grace 0 days: purge is due at the departure second itself.
+        set_departure(&db, "carol", 3_000, Some(7), "admin", 2_000).unwrap();
+        assert!(confirm_short_grace(&db, "carol", 2_000).unwrap());
+        set_departure(&db, "carol", 3_000, Some(0), "admin", 2_000).unwrap();
+        assert!(run_due_purges(&db, 2_999).unwrap().is_empty());
+        let finished = run_due_purges(&db, 3_000).unwrap();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].grants_removed, 1);
+        assert!(
+            load_departure(&db, "carol")
+                .unwrap()
+                .unwrap()
+                .short_grace_confirmed
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     // ------------------------------------------------------------ departure
 
     use crate::devices::{create_pairing_code, token_message, DeviceRegistry};
@@ -1511,6 +2120,81 @@ mod tests {
             .await,
         )
         .await
+    }
+
+    /// After purge a device asking about the account gets exactly the answer
+    /// it gets for an account this Station never had: no grant listed, the
+    /// account denied on the request path, nothing to remove.
+    #[tokio::test]
+    async fn after_purge_devices_get_the_unknown_account_denial() {
+        let addr = fake_imap("alice", "pw").await;
+        let lab = lab(Some(ImapVerifier { addr }), 1_000);
+        let (crew_id, crew_key) = lab.pair(5, &[]);
+        let crew = lab.login(&crew_id, &crew_key);
+        let add = |headers: HeaderMap| {
+            add_own(
+                State(lab.state.clone()),
+                headers,
+                Json(AddBody {
+                    account: "alice".into(),
+                    password: "pw".into(),
+                    permissions: None,
+                }),
+            )
+        };
+        assert_eq!(add(crew.clone()).await.status(), StatusCode::CREATED);
+        set_departure(&lab.db, "alice", 2_000, Some(7), "admin", 1_000).unwrap();
+        let purge_at = 2_000 + 7 * DAY;
+        assert_eq!(run_due_purges(&lab.db, purge_at).unwrap().len(), 1);
+        lab.clock.store(purge_at, Ordering::SeqCst);
+        let crew = lab.login(&crew_id, &crew_key);
+
+        let denial = |account: &str| {
+            lab.state
+                .auth
+                .authenticate(&crew, purge_at)
+                .unwrap()
+                .require_account(account, AccountPermission::ContextRead)
+        };
+        assert_eq!(denial("alice"), Err(AuthError::Forbidden));
+        assert_eq!(denial("alice"), denial("never-here"));
+        let (status, own) = body(list_own(State(lab.state.clone()), crew.clone()).await).await;
+        assert_eq!(
+            (status, own),
+            (StatusCode::OK, json!({ "account_grants": [] }))
+        );
+        for account in ["alice", "never-here"] {
+            let (status, removed) = body(
+                remove_own(
+                    State(lab.state.clone()),
+                    crew.clone(),
+                    ApiPath(account.to_string()),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(removed["removed"], false);
+        }
+        // The holder, with their own credential, sees no device left.
+        let (status, devices) = body(
+            holder_list(
+                State(lab.state.clone()),
+                crew.clone(),
+                ApiPath("alice".into()),
+                Json(HolderBody {
+                    password: "pw".into(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(devices["devices"], json!([]));
+        // The holder's credential still cannot bring the account back here.
+        let (status, refused) = body(add(crew.clone()).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"], "account_departed");
     }
 
     #[tokio::test]
