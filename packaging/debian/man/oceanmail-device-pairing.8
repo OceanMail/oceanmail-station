@@ -1,0 +1,136 @@
+.TH OCEANMAIL-DEVICE-PAIRING 8 "December 2026" "OceanMail Station" "System Administration"
+.SH NAME
+oceanmail-device-pairing \- pair, list and revoke crew devices from the Station console
+.SH SYNOPSIS
+.B oceanmail-device-pairing start
+.RB [ \-\-permission
+.IR P ]...
+.RB [ \-\-state-db
+.IR PATH ]
+.RB [ \-\-tls-dir
+.IR PATH ]
+.br
+.B oceanmail-device-pairing list
+.RB [ \-\-state-db
+.IR PATH ]
+.br
+.B oceanmail-device-pairing revoke
+.B \-\-device-id
+.I ID
+.RB [ \-\-state-db
+.IR PATH ]
+.SH DESCRIPTION
+.B oceanmail-device-pairing
+is the Station console tool for pairing crew devices.
+Whoever can run it as the Station service user already controls the
+Station's state database, so it is how the first administrator device is
+paired.
+.PP
+It never prints or stores a device secret.
+Devices keep their private keys, and only a SHA-256 of each pairing code is
+stored.
+.PP
+Run it as the owner of the state database: the
+.B oceanmail
+service user on a packaged Station, for example
+.PP
+.RS
+.nf
+runuser \-u oceanmail \-\- oceanmail-device-pairing start
+.fi
+.RE
+.PP
+It refuses a database owned by another user (running as root would leave
+root-owned
+.I \-wal
+and
+.I \-shm
+files the service cannot open), and it never creates a database: a code
+minted into a fresh one would look valid but be rejected by the running
+Station.
+Each command prints one line of JSON.
+.SH COMMANDS
+.TP
+.B start
+Create a one-time pairing code, valid for 5 minutes, and print it with its
+.BR pairing_id ,
+.BR expires_at_unix ,
+the permissions it grants, and
+.BR ca_sha256 ,
+the SHA-256 of the Station CA that the device must pin on the TLS LAN
+listener.
+The code is shown only this once.
+.TP
+.B list
+Print the paired devices.
+Each carries
+.BR key_fingerprint ,
+the SHA-256 of the device's public key in grouped hex, to compare with the
+fingerprint the device shows.
+.TP
+.B revoke
+Revoke the device named by
+.BR \-\-device-id .
+The running Station re-reads the device on every request, so revocation
+takes effect at once, without a restart.
+.SH OPTIONS
+.TP
+.BI \-\-permission " P"
+.BR start :
+a Station permission to grant the device; repeat it for more than one.
+.I P
+is one of
+.BR auth_context_read ,
+.BR station_status_read ,
+.B outbound_evidence_read
+(explicit grant only; no role implies it) and
+.BR station_admin .
+.TP
+.BI \-\-device-id " ID"
+.BR revoke :
+the device to revoke.
+Required.
+.TP
+.BI \-\-state-db " PATH"
+The Station state database.
+See
+.BR FILES
+for the default.
+.TP
+.BI \-\-tls-dir " PATH"
+.BR start :
+where the Station's LAN TLS CA is kept (default:
+.BR OCEANMAIL_TLS_DIR ,
+or
+.I tls
+next to the state database).
+.SH ENVIRONMENT
+.TP
+.B OCEANMAIL_STATE_DB
+The state database, when
+.B \-\-state-db
+is not given.
+.TP
+.B OCEANMAIL_TLS_DIR
+The TLS directory, when
+.B \-\-tls-dir
+is not given.
+.SH FILES
+.TP
+.I /var/lib/oceanmail-station/station.db
+The packaged Station's state database, used when neither
+.B \-\-state-db
+nor
+.B OCEANMAIL_STATE_DB
+is set and it exists.
+Otherwise the default is
+.IR $XDG_STATE_HOME/oceanmail-station/station.db ,
+or
+.IR ~/.local/state/oceanmail-station/station.db .
+.SH EXIT STATUS
+0 on success; non-zero, with the reason on standard error, on a usage error,
+a missing or foreign-owned database, or any other failure.
+.SH SEE ALSO
+.BR oceanmail-station-setup (8),
+.BR oceanmail-station-doctor (8),
+.BR runuser (1)
