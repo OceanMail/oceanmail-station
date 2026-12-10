@@ -43,6 +43,14 @@ struct QueueObserverStatus {
     last_observed_entry_count: Option<usize>,
     consecutive_failures: u64,
     last_error: Option<String>,
+    /// Computed when the route is read (station #174): seconds since the
+    /// last successful poll, `None` before the first one.
+    last_success_age_seconds: Option<i64>,
+    /// Computed when the route is read: more than three poll intervals since
+    /// the last success, or since start when there has been none.
+    stale: bool,
+    #[serde(skip)]
+    started_at_unix: i64,
 }
 
 impl QueueObserverStatus {
@@ -55,7 +63,19 @@ impl QueueObserverStatus {
             last_observed_entry_count: None,
             consecutive_failures: 0,
             last_error: None,
+            last_success_age_seconds: None,
+            stale: false,
+            started_at_unix: now_unix(),
         }
+    }
+
+    /// This status as seen at `now`, with the age and `stale` filled in.
+    fn at(&self, now: i64) -> Self {
+        let mut s = self.clone();
+        let since = s.last_success_at_unix.unwrap_or(s.started_at_unix);
+        s.last_success_age_seconds = s.last_success_at_unix.map(|t| now - t);
+        s.stale = now - since > 3 * s.poll_interval_seconds as i64;
+        s
     }
 }
 
@@ -449,7 +469,7 @@ async fn observe_postfix_once(
 async fn queue_observer_status(
     Extension(status): Extension<Arc<RwLock<QueueObserverStatus>>>,
 ) -> Json<QueueObserverStatus> {
-    Json(status.read().await.clone())
+    Json(status.read().await.at(now_unix()))
 }
 
 async fn storage_security() -> Json<StorageSecurityStatus> {
@@ -482,6 +502,54 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod observer_status_tests {
+    use super::QueueObserverStatus;
+
+    fn status(started_at: i64, last_success: Option<i64>) -> QueueObserverStatus {
+        let mut s = QueueObserverStatus::new(10);
+        s.started_at_unix = started_at;
+        s.last_success_at_unix = last_success;
+        s
+    }
+
+    #[test]
+    fn stale_after_more_than_three_intervals() {
+        // Never succeeded: measured from start.
+        let fresh = status(1_000, None).at(1_000);
+        assert!(!fresh.stale);
+        assert_eq!(fresh.last_success_age_seconds, None);
+        assert!(!status(1_000, None).at(1_030).stale, "exactly 3 intervals");
+        assert!(status(1_000, None).at(1_031).stale, "past 3 intervals");
+
+        // After a success: measured from it.
+        let at_boundary = status(1_000, Some(2_000)).at(2_030);
+        assert!(!at_boundary.stale);
+        assert_eq!(at_boundary.last_success_age_seconds, Some(30));
+        assert!(status(1_000, Some(2_000)).at(2_031).stale);
+    }
+
+    #[test]
+    fn recent_success_after_failures_clears_stale() {
+        let mut s = status(1_000, None);
+        s.consecutive_failures = 9;
+        assert!(s.at(1_100).stale);
+        s.last_success_at_unix = Some(1_095);
+        s.consecutive_failures = 0;
+        let now = s.at(1_100);
+        assert!(!now.stale);
+        assert_eq!(now.last_success_age_seconds, Some(5));
+    }
+
+    #[test]
+    fn start_time_is_not_serialized() {
+        let v = serde_json::to_value(status(1_000, None).at(1_000)).unwrap();
+        assert!(v.get("started_at_unix").is_none(), "{v}");
+        assert_eq!(v["stale"], false);
+        assert!(v["last_success_age_seconds"].is_null());
     }
 }
 

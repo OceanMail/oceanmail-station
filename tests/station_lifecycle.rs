@@ -304,6 +304,26 @@ fn hung_postqueue_is_killed_and_reported_as_a_failed_observation() {
     }
 }
 
+/// Station #174: an observer that never succeeds reports `stale` once more
+/// than three poll intervals have passed since start.
+#[test]
+fn failing_observer_reports_stale() {
+    let s = spawn("exit 1", &[("OCEANMAIL_QUEUE_POLL_SECONDS", "1")]);
+    wait_healthy(&s);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let (_, v) = get(s.port, "/api/v1/queues/outbound/observer").unwrap();
+        if v["stale"] == true {
+            assert!(v["consecutive_failures"].as_u64().unwrap_or(0) > 0, "{v}");
+            assert!(v["last_success_age_seconds"].is_null(), "{v}");
+            assert!(v.get("started_at_unix").is_none(), "{v}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "observer never went stale: {v}");
+        sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn sigterm_shuts_down_cleanly() {
     let mut s = spawn("exit 0", &[]);

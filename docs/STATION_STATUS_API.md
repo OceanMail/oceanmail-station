@@ -42,6 +42,17 @@ are still loopback only and never mounted on the TLS listener.
 `/api/v1/health` is the only public route. Lab and CI scripts get a per-run
 laboratory token from `scripts/lab-auth.sh`.
 
+`GET /api/v1/queues/outbound/observer` reports the daemon's Postfix queue
+observer: `mode`, `poll_interval_seconds` (`OCEANMAIL_QUEUE_POLL_SECONDS`),
+`last_attempt_at_unix`, `last_success_at_unix`, `last_observed_entry_count`,
+`consecutive_failures` and `last_error`, plus two fields computed when the
+route is read (station #174). `last_success_age_seconds` is the seconds since
+the last successful `postqueue -j` poll, `null` before the first.
+`stale` is `true` when more than 3 × `poll_interval_seconds` have passed since
+the last success, or since daemon start when there has been none. A stale
+observer means the Station's view of the Postfix queue is out of date; it says
+nothing about delivery. A successful poll clears it.
+
 ## Per-account Sent evidence (ADR-013 §5)
 
 | Route | Permission | Scope |
