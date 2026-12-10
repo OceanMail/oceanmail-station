@@ -36,7 +36,15 @@ headers. No credential value is returned or included in configuration errors.
 
 ## Runtime provisioning (synthetic lab identities only)
 
-`OCEANMAIL_LAB_AUTH_FILE` names a regular, owner-only JSON file owned by the
+The file is honoured only in lab mode, `OCEANMAIL_LAB_MODE=1` (station #188).
+The packaged unit and `/etc/default/oceanmail-station` never set either
+variable. Outside lab mode a set `OCEANMAIL_LAB_AUTH_FILE` is ignored and the
+Station logs `warning: OCEANMAIL_LAB_AUTH_FILE is set but OCEANMAIL_LAB_MODE is
+not 1; ignoring it ...`, so no laboratory bearer is accepted; any
+`OCEANMAIL_LAB_MODE` value other than `1` fails startup. The package smoke job
+(`packaging/ci-install-smoke.sh`) checks both.
+
+In lab mode, `OCEANMAIL_LAB_AUTH_FILE` names a regular, owner-only JSON file owned by the
 Station process's effective UID (for example mode 0600 in a restricted tmpfs
 runtime directory). Ownership/mode are checked on the opened file descriptor;
 even a root-run Station rejects another UID's 0600 file. Use random 32-byte tokens encoded

@@ -22,14 +22,17 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ### Security
 
 - Loopback diagnostic routes `/api/v1/station`, `/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`, `/api/v1/queues/outbound/observer` and `/api/v1/security/storage` require a `station_status_read` credential (401 without one, 403 without the permission). `/api/v1/health` stays public. Lab and CI scripts use a per-run laboratory token (`scripts/lab-auth.sh`). (#116)
+- The laboratory bearer file `OCEANMAIL_LAB_AUTH_FILE` is honoured only when `OCEANMAIL_LAB_MODE=1`. Outside lab mode (every packaged Station) a set file is ignored with a logged warning and no laboratory bearer is accepted; any other `OCEANMAIL_LAB_MODE` value fails startup. The package smoke job checks that the shipped unit and defaults leave lab mode off and that a stray file is ignored. Lab and CI scripts set `OCEANMAIL_LAB_MODE=1`. (#188)
 
 ### Changed
 
+- OCP mail items are xz-compressed (`OCEANMAIL-MAIL 2`: same header, message as one xz stream, preset 9|extreme, CRC64, headers kept) unless that is not smaller than `OCEANMAIL-MAIL 1`. Version 1 items still deliver; a version 2 message over 32 MiB decompressed is set aside, not delivered. New pinned dependency `liblzma` (bundled, static). No wire change. (#111)
 - The Station runs on OCP only. The required check `phase4i` is now the gate of the Station packages workflow (packages plus two-Station OCP mail, amd64 and arm64).
 - Status API: trail steps `uucp_job_created` and `queued_at_transport_attempt_start` are gone; `remote_mailbox_receipt_observed` and `returned_remote_receipt_observed` have no recorder; `/api/v1/link` and `/api/v1/link/attempts` report no transport recorder (OCP records are in its spool, not read yet).
 - Capability `constrained_transport` is `ocp-mercury` (was `hermes-mercury`).
 - `oceanmail-station-radio` no longer depends on `uucp` or `postfix`; `oceanmail-station-mail` no longer depends on `uucp`.
 - OCP spool evidence: `deliver_pending` records set-aside items, failed Postfix hand-offs (once per distinct error) and hand-offs left in doubt by a crash, a `sendmail` timeout or a `sendmail` killed by a signal in `state/handoff-exceptions.jsonl` (#123). A failed set-aside marker write is logged. A `handed_to_postfix` record that cannot be written is written on a later pass (`delivered/FP.handed`), only from stored bytes that still match the fingerprint.
+- **Inbound OCP mail is fail-closed by default (#134).** `oceanmail-ocp station` hands an item to Postfix only for recipients in the Station's own mail domain (`mail_domain` in `station.conf`), and sets aside an item whose envelope sender claims that domain. Relaying for other domains needs `--accept-rcpt-domains`; `--local-domains` and `--peer-senders` adjust the rest. Items that fail are set aside and recorded in `state/handoff-exceptions.jsonl`; recipients left out of a hand-off are recorded as `recipients_dropped`.
 
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
