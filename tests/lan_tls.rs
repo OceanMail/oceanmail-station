@@ -294,6 +294,73 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
     );
 }
 
+/// Pair `key` over TLS with a console code and log it in; returns
+/// (device_id, access token).
+async fn tls_pair_and_login(
+    s: &Station,
+    ca: &str,
+    station_id: &str,
+    permission: &str,
+    key: &SigningKey,
+) -> (String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
+        .args(["start", "--permission", permission, "--state-db"])
+        .arg(s.root.join("station.db"))
+        .output()
+        .unwrap();
+    let code: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = json!({"code": code["code"], "public_key": hexs(key.verifying_key().as_bytes()), "label": "d"});
+    let (status, dev) = https(s, ca, "POST", "/api/v1/devices/pair", None, Some(body))
+        .await
+        .unwrap();
+    assert_eq!(status, 201);
+    let id = dev["device_id"].as_str().unwrap().to_string();
+    let path = format!("/api/v1/devices/{id}/challenge");
+    let (_, ch) = https(s, ca, "POST", &path, None, None).await.unwrap();
+    let ch_hex = ch["challenge"].as_str().unwrap().to_string();
+    let mut challenge = [0u8; 32];
+    for (i, b) in challenge.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&ch_hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let sig = key.sign(&token_message(station_id, &id, &challenge));
+    let body = json!({"challenge": ch_hex, "signature": hexs(&sig.to_bytes())});
+    let path = format!("/api/v1/devices/{id}/token");
+    let (status, tok) = https(s, ca, "POST", &path, None, Some(body)).await.unwrap();
+    assert_eq!(status, 200);
+    (id, tok["access_token"].as_str().unwrap().to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_pairing_is_recorded_as_lan_tls_even_from_a_loopback_peer() {
+    // Station #192: the TLS listener tags its requests. The test client
+    // connects from 127.0.0.1, which the old peer-address rule recorded as
+    // `loopback`.
+    let s = start("127.0.0.1");
+    let ca = std::fs::read_to_string(s.root.join("tls/ca.pem")).unwrap();
+    let (_, health) = https(&s, &ca, "GET", "/api/v1/health", None, None)
+        .await
+        .unwrap();
+    let station_id = health["station_id"].as_str().unwrap().to_string();
+    let admin_key = SigningKey::from_bytes(&[21; 32]);
+    let (admin_id, admin_token) =
+        tls_pair_and_login(&s, &ca, &station_id, "station_admin", &admin_key).await;
+
+    let (status, list) = https(&s, &ca, "GET", "/api/v1/devices", Some(&admin_token), None)
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    let row = &list["devices"][0];
+    assert_eq!(row["device_id"], admin_id.as_str());
+    assert_eq!(
+        row["pairing"],
+        json!({"source": "lan_tls", "peer": "127.0.0.1", "code_created_by": "station-console"})
+    );
+    use sha2::Digest;
+    let digest = hexs(&sha2::Sha256::digest(admin_key.verifying_key().as_bytes()));
+    let grouped: Vec<&str> = (0..16).map(|i| &digest[i * 4..i * 4 + 4]).collect();
+    assert_eq!(row["key_fingerprint"], grouped.join(" "));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lab_runtime_tokens_work_on_loopback_only() {
     let token = "ab".repeat(32);

@@ -3,7 +3,9 @@ use oceanmail_station::account_grants::{
     build_account_grant_router, parse_imap_verify_addr, AccountGrantState,
 };
 use oceanmail_station::auth::{build_auth_router, LabAuth};
-use oceanmail_station::devices::{build_device_router, DeviceApiState, DeviceRegistry};
+use oceanmail_station::devices::{
+    build_device_router, DeviceApiState, DeviceRegistry, ListenerKind,
+};
 use oceanmail_station::lan_tls::{default_tls_dir, ensure_tls_material, parse_sans, TlsListener};
 use oceanmail_station::ocp::{OcpConfig, OcpMode};
 use oceanmail_station::radio_observer::{
@@ -218,7 +220,11 @@ async fn main() -> Result<(), AnyError> {
             axum::serve::Listener::local_addr(&listener)?,
             material.ca_sha256
         );
-        let lan_app = build_health_router(state.clone()).merge(authenticated_router(lan_auth));
+        // Station #192: tag the listener, so a pairing records `lan_tls`
+        // from the listener and not from the peer address.
+        let lan_app = build_health_router(state.clone())
+            .merge(authenticated_router(lan_auth))
+            .layer(Extension(ListenerKind::LanTls));
         let mut stop = lan_stop.clone();
         lan_task = Some(tokio::spawn(async move {
             let service = lan_app
@@ -247,6 +253,7 @@ async fn main() -> Result<(), AnyError> {
         .merge(authenticated)
         .merge(diagnostics)
         .layer(Extension(observer_status))
+        .layer(Extension(ListenerKind::Loopback))
         // Host/Origin guard for the loopback listener (station #11). Not
         // authentication; every route but health also checks credentials.
         .layer(axum::middleware::from_fn(oceanmail_station::loopback_guard));
