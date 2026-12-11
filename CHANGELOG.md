@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- `oceanmail-ocp station` stops cleanly on SIGTERM/SIGINT: no new call starts, a running session gets `--stop-grace-s` (default 30) to finish and then ends as a link loss with its custody recorded, the TNC session is disconnected, the reason is logged and the process exits 0; a second signal exits 1 at once (station #130).
 - `repair_store::DurableRepairs`: applies each ADR-005 delivery-repair event and saves the new state in the same transaction, returning load and save errors; restart test covers probe, back-off and re-injection (#159).
 - `scheduler_store::DurableScheduler`: route backoff and Band 2 fairness state saved to the scheduler store after every change, with failed saves returned as errors (station #158). Not wired into the daemon yet (#7/#21).
 - Account departure (ADR-015 §5): a `station_admin` principal sets, changes or cancels an account's departure date with `GET`/`PUT`/`DELETE /api/v1/accounts/{account}/departure`, and the Station's default grace (30 days) with `/api/v1/accounts/departure-policy`. From the departure time the account's grants authorize nothing. Grace below 7 days needs the account holder's confirmation. Purge is not implemented yet. (#136)
@@ -32,6 +33,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - Capability `constrained_transport` is `ocp-mercury` (was `hermes-mercury`).
 - `oceanmail-station-radio` no longer depends on `uucp` or `postfix`; `oceanmail-station-mail` no longer depends on `uucp`.
 - OCP spool evidence: `deliver_pending` records set-aside items, failed Postfix hand-offs (once per distinct error) and hand-offs left in doubt by a crash, a `sendmail` timeout or a `sendmail` killed by a signal in `state/handoff-exceptions.jsonl` (#123). A failed set-aside marker write is logged. A `handed_to_postfix` record that cannot be written is written on a later pass (`delivered/FP.handed`), only from stored bytes that still match the fingerprint.
+- **Inbound OCP mail is fail-closed by default (#134).** `oceanmail-ocp station` hands an item to Postfix only for recipients in the Station's own mail domain (`mail_domain` in `station.conf`), and sets aside an item whose envelope sender claims that domain. Relaying for other domains needs `--accept-rcpt-domains`; `--local-domains` and `--peer-senders` adjust the rest. Items that fail are set aside and recorded in `state/handoff-exceptions.jsonl`; recipients left out of a hand-off are recorded as `recipients_dropped`.
 
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
