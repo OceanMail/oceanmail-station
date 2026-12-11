@@ -34,6 +34,16 @@ pub struct ItemStore {
     dir: PathBuf,
 }
 
+/// Names one durability step for the crash-point test (station #198). In a
+/// test child process whose `OCP_STORE_CRASH_AT` is `<step>` or
+/// `<step>@<n>`, the process aborts at the first (or `n`th) time it reaches
+/// that step, as a kill would. This compiles to nothing outside tests.
+#[inline]
+fn crash_point(_step: &str) {
+    #[cfg(test)]
+    tests::maybe_crash(_step);
+}
+
 fn hex(fp: &Fingerprint) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -86,10 +96,13 @@ impl ItemStore {
         }
         let tmp = self.dir.join(format!(".{}.meta.tmp", uuid::Uuid::new_v4()));
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        let publish = (|| {
+        let publish = (|| -> io::Result<()> {
             file.write_all(&expected)?;
             file.sync_all()?;
-            fs::hard_link(&tmp, self.metadata_path(&e.fp))
+            crash_point("meta-synced");
+            fs::hard_link(&tmp, self.metadata_path(&e.fp))?;
+            crash_point("meta-linked");
+            Ok(())
         })();
         let _ = fs::remove_file(tmp);
         match publish {
@@ -161,7 +174,9 @@ impl ItemStore {
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(data)?;
         f.set_len(offset + data.len() as u64)?;
+        crash_point("written");
         f.sync_all()?;
+        crash_point("synced");
         Ok(())
     }
 
@@ -194,6 +209,7 @@ impl ItemStore {
             let _ = fs::remove_file(&part);
             return Ok(CustodyStatus::Mismatch);
         }
+        crash_point("verified");
         if size == 0 {
             File::create(&part)?.sync_all()?;
         }
@@ -203,7 +219,9 @@ impl ItemStore {
             }
         }
         fs::rename(&part, self.complete_path(fp))?;
+        crash_point("renamed");
         File::open(&self.dir)?.sync_all()?;
+        crash_point("dir-synced");
         Ok(CustodyStatus::Stored)
     }
 
@@ -298,6 +316,162 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CRASH_AT: &str = "OCP_STORE_CRASH_AT";
+    const CRASH_DIR: &str = "OCP_STORE_CRASH_DIR";
+    #[cfg(unix)]
+    const CHILD: &str = "store::tests::crash_point_child";
+    /// Printed by the child only after the store returned `Stored`, the one
+    /// result a responder turns into CUSTODY 0.
+    const CUSTODY_MARK: &str = "OCP-STORE-CUSTODY-STORED";
+    const ITEM: &[u8] = b"crash-point item, written in two chunks";
+
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn maybe_crash(step: &str) {
+        let Ok(want) = std::env::var(CRASH_AT) else {
+            return;
+        };
+        let (name, nth) = match want.split_once('@') {
+            Some((name, n)) => (name.to_owned(), n.parse().unwrap()),
+            None => (want, 1),
+        };
+        if name == step && HITS.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+            std::process::abort();
+        }
+    }
+
+    fn crash_offer() -> OfferEntry {
+        OfferEntry {
+            fp: fingerprint(ITEM),
+            size: ITEM.len() as u64,
+            band: 2,
+            flags: super::super::wire::FLAG_SEALED,
+        }
+    }
+
+    /// The responder side of one item, as `session` drives the store: two
+    /// ITEM chunks, then verification and custody. Run only as a child of
+    /// `crash_points_never_leave_custody_for_an_incomplete_item`.
+    #[test]
+    #[ignore = "child process of the crash-point test"]
+    fn crash_point_child() {
+        let Ok(dir) = std::env::var(CRASH_DIR) else {
+            return;
+        };
+        let store = ItemStore::open(dir).unwrap();
+        let e = crash_offer();
+        let half = ITEM.len() / 2;
+        store.write(&e.fp, 0, &ITEM[..half]).unwrap();
+        store.write(&e.fp, half as u64, &ITEM[half..]).unwrap();
+        if store.finish_offered(&e).unwrap() == CustodyStatus::Stored {
+            println!("{CUSTODY_MARK}");
+        }
+    }
+
+    /// Station #198 (pre-RF gate G-1, row OCP-1). Kill the responder at
+    /// every store step and check that custody is never reported for an
+    /// incomplete item and that a restart resumes cleanly. A process abort
+    /// loses no data the kernel already holds, so this proves the ordering
+    /// of the store's steps, not power-loss durability. Evidence: STATIC / UNIT.
+    #[cfg(unix)]
+    #[test]
+    fn crash_points_never_leave_custody_for_an_incomplete_item() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        // (crash point, whether the item is complete under its final name
+        // when the process dies there)
+        let points = [
+            ("written", false),
+            ("synced", false),
+            ("written@2", false),
+            ("synced@2", false),
+            ("verified", false),
+            ("meta-synced", false),
+            ("meta-linked", false),
+            ("renamed", true),
+            ("dir-synced", true),
+        ];
+        let e = crash_offer();
+        for (point, complete) in points {
+            let dir = temp_dir("crash");
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([CHILD, "--exact", "--ignored", "--nocapture"])
+                .args(["--test-threads", "1"])
+                .env(CRASH_AT, point)
+                .env(CRASH_DIR, &dir)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(
+                out.status.signal(),
+                Some(6),
+                "{point}: the child must die at the crash point: {:?}",
+                out.status
+            );
+            assert!(
+                !stdout.contains(CUSTODY_MARK),
+                "{point}: custody reported before the crash"
+            );
+
+            // Restart: a fresh store over the same directory.
+            let store = ItemStore::open(&dir).unwrap();
+            assert_eq!(store.is_complete(&e.fp), complete, "{point}");
+            if complete {
+                // Anything under the final name is the whole, verified item.
+                assert_eq!(store.read_complete(&e.fp).unwrap(), ITEM, "{point}");
+            } else {
+                // A partial item is a clean prefix to resume from.
+                let have = store.have(&e.fp) as usize;
+                assert!(have <= ITEM.len(), "{point}");
+                if have > 0 {
+                    let part = fs::read(store.part_path(&e.fp)).unwrap();
+                    assert_eq!(part, &ITEM[..have], "{point}");
+                }
+            }
+
+            // Resume as `session` does: confirm a complete item, finish a
+            // full partial one, or write the rest and finish.
+            let status = if store.is_complete(&e.fp) {
+                store.confirm_offered(&e).unwrap()
+            } else {
+                let have = store.have(&e.fp);
+                if have < e.size {
+                    store.write(&e.fp, have, &ITEM[have as usize..]).unwrap();
+                }
+                store.finish_offered(&e).unwrap()
+            };
+            assert_eq!(status, CustodyStatus::Stored, "{point}");
+            let (items, bad) = store.complete_items().unwrap();
+            assert!(bad.is_empty(), "{point}: {bad:?}");
+            assert_eq!(
+                items,
+                vec![StoredItem {
+                    fp: e.fp,
+                    data: ITEM.to_vec(),
+                    band: 2,
+                    sealed: true,
+                }],
+                "{point}"
+            );
+            assert_eq!(store.have(&e.fp), 0, "{point}: partial left behind");
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        // Control: with no crash point the child reports custody.
+        let dir = temp_dir("crash-none");
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([CHILD, "--exact", "--ignored", "--nocapture"])
+            .env(CRASH_DIR, &dir)
+            .env_remove(CRASH_AT)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains(CUSTODY_MARK));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn write_resume_finish() {
