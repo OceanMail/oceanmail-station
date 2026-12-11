@@ -950,9 +950,11 @@ async fn custody_log_appends_one_line_per_record() {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["direction", "fp", "impl", "peer", "repeat", "status", "ts"]
+            ["direction", "fp", "impl", "peer", "peer_auth", "repeat", "status", "ts"]
         );
         assert_eq!(line["peer"], "N0");
+        // ADR-026 §6 (#311): no link keys in this pair, so unauthenticated.
+        assert_eq!(line["peer_auth"], "unauthenticated");
         assert_eq!(line["fp"], ev.fp.as_str());
         assert_eq!(line["status"], CustodyStatus::Stored as u8);
         assert_eq!(line["repeat"], false);
