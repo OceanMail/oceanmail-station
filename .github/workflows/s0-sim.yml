@@ -363,10 +363,12 @@ jobs:
           - {name: twoway-poor-small-s1, args: "--profile poor --workload small --return-workload small --seed 1"}
           # CMP-4 (station #295): compressed OCEANMAIL-MAIL 2 items, a drop
           # inside the item, resume from the offset. Each seed runs twice and
-          # the two deterministic checks must be byte-identical.
-          - {name: cmp4-mail2-drop50-s1, check: cmp4, args: "--profile good --workload attach --item-format mail-v2 --drop-at 0.5 --seed 1"}
-          - {name: cmp4-mail2-drop50-s2, check: cmp4, args: "--profile good --workload attach --item-format mail-v2 --drop-at 0.5 --seed 2"}
-          - {name: cmp4-mail2-drop50-s3, check: cmp4, args: "--profile good --workload attach --item-format mail-v2 --drop-at 0.5 --seed 3"}
+          # the two deterministic checks must be byte-identical. A 240 s
+          # blackout does not end the Mercury session (ARQ rides it out, so
+          # nothing resumes); 900 s does, as in drop50-bo900-s1.
+          - {name: cmp4-mail2-drop50-bo900-s1, check: cmp4, args: "--profile good --workload attach --item-format mail-v2 --drop-at 0.5 --blackout-s 900 --seed 1"}
+          - {name: cmp4-mail2-drop50-bo900-s2, check: cmp4, args: "--profile good --workload attach --item-format mail-v2 --drop-at 0.5 --blackout-s 900 --seed 2"}
+          - {name: cmp4-mail2-drop50-bo900-s3, check: cmp4, args: "--profile good --workload attach --item-format mail-v2 --drop-at 0.5 --blackout-s 900 --seed 3"}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
