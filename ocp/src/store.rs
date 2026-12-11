@@ -19,6 +19,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Make a rename or a new entry in `dir` durable (station #294).
+///
+/// Unix: fsync the directory itself, so the entry survives a crash.
+/// Windows: a no-op. `File::open` cannot open a directory there ("Access is
+/// denied", os error 5), and NTFS journals metadata changes such as a rename
+/// itself, so there is no directory handle to flush. Item bytes are still
+/// fsynced on every platform before custody is reported.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoredItem {
     pub fp: Fingerprint,
@@ -125,7 +144,7 @@ impl ItemStore {
                 return Ok(CustodyStatus::Refused)
             }
             Ok(_) => {
-                File::open(&self.dir)?.sync_all()?;
+                sync_dir(&self.dir)?;
                 return Ok(CustodyStatus::Stored);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -137,7 +156,7 @@ impl ItemStore {
         if !self.record_metadata(e)? {
             return Ok(CustodyStatus::Refused);
         }
-        File::open(&self.dir)?.sync_all()?;
+        sync_dir(&self.dir)?;
         Ok(CustodyStatus::Stored)
     }
 
@@ -220,7 +239,7 @@ impl ItemStore {
         }
         fs::rename(&part, self.complete_path(fp))?;
         crash_point("renamed");
-        File::open(&self.dir)?.sync_all()?;
+        sync_dir(&self.dir)?;
         crash_point("dir-synced");
         Ok(CustodyStatus::Stored)
     }
