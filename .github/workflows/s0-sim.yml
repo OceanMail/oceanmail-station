@@ -2,7 +2,9 @@ name: S0 transport simulator
 
 # Stage S0 of the transport measurement plan (oceanmail-research). SIMULATOR
 # results only: no radio, no on-air evidence. The PR job is a short smoke test;
-# the full matrix runs only on manual dispatch.
+# the full matrix runs only on manual dispatch. A daily scheduled run on main
+# (the regression run, #121) repeats the unit tests and the smoke test and adds
+# a forced-drop resume run; a failure opens or updates one issue.
 
 on:
   pull_request:
@@ -50,6 +52,10 @@ on:
       calls_seeds:
         description: "call-cost and contention only: seeds, space separated"
         default: "1"
+  # Scheduled S0 regression run (#121): daily, off-peak UTC, on the default
+  # branch. job=regression on manual dispatch runs the same jobs on demand.
+  schedule:
+    - cron: "41 3 * * *"
 
 permissions:
   contents: read
@@ -60,7 +66,7 @@ concurrency:
 
 jobs:
   ocp-unit:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.job == 'regression')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -72,9 +78,10 @@ jobs:
         run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py
 
   smoke:
-    if: github.event_name == 'pull_request'
+    # Also the scheduled regression run (#121), which adds the resume step below.
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.job == 'regression')
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 120 }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -104,6 +111,16 @@ jobs:
             --profile good --workload small --return-workload small --out "$RUNNER_TEMP/s0res/c4-v02-twoway.json"
           python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['arm']=='C4-OCP-0.2', r; assert r['completion']==1.0 and r['return_completion']==1.0, r" "$RUNNER_TEMP/s0res/c4-v02-twoway.json" || {
             sudo sh -c 'for f in /tmp/s0runs/c4-*-ret-small/ocp-N*/*.log; do echo "== $f"; tail -n 30 "$f"; done'; exit 1; }
+      - name: OCP 0.2 resume after a forced drop (regression run only; Rust both sides, good, medium)
+        # Not on pull requests. A 900 s blackout ends the Mercury session (a
+        # 240 s one does not), so the second session must resume the item.
+        if: github.event_name != 'pull_request'
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          sudo -E python3 lab/s0-sim/arm_c4.py --impl rust --ocp-bin "$PWD/target/release/oceanmail-ocp" \
+            --profile good --workload medium --drop-at 0.5 --blackout-s 900 --out "$RUNNER_TEMP/s0res/c4-v02-resume.json"
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['arm']=='C4-OCP-0.2' and r['evidence_level']=='SIMULATOR', r; assert r['completion']==1.0, r; assert len(r['hop_results'][0]['attempts'])>=2, ('no second session, nothing resumed', r)" "$RUNNER_TEMP/s0res/c4-v02-resume.json" || {
+            sudo sh -c 'for f in /tmp/s0runs/c4-*-drop50-bo900-rs/ocp-N*/*.log; do echo "== $f"; tail -n 30 "$f"; done'; exit 1; }
       - name: Summarize
         if: always()
         run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" || true
@@ -113,6 +130,34 @@ jobs:
           name: s0-smoke-results
           path: ${{ runner.temp }}/s0res
           retention-days: 30
+
+  regression-issue:
+    # Scheduled regression run (#121) failed: open the tracking issue, or add
+    # a comment to it if it is already open. Only this job can write issues.
+    needs: [ocp-unit, smoke]
+    if: github.event_name == 'schedule' && failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update "S0 scheduled regression failing"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UNIT: ${{ needs.ocp-unit.result }}
+          SMOKE: ${{ needs.smoke.result }}
+        run: |
+          title="S0 scheduled regression failing"
+          body="SIMULATOR evidence only (S0, no radio). The scheduled S0 regression run on \`$GITHUB_SHA\` failed: ocp-unit $UNIT, smoke $SMOKE. Run: $RUN_URL"
+          n=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
 
   matrix:
     if: github.event_name == 'workflow_dispatch' && inputs.job == 'matrix'
