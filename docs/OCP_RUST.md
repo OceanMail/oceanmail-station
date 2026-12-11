@@ -13,6 +13,8 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 | `ocp/src/session.rs` | Caller and responder state machines over any ordered reliable byte stream |
 | `ocp/src/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
 | `ocp/src/lib.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
+| `ocp/src/auth.rs` | OCP 0.3 peer-auth handshake (ADR-026), not wired into the session yet |
+| `ocp/src/keydir.rs` | Lab link keys for the handshake: made locally, lab mode only ([Peer authentication](#peer-authentication-adr-026)) |
 | `src/bin/oceanmail-ocp.rs` | CLI with `ocp.py`-compatible arguments: `send` (`--from-store` for a relay), `recv` (stdio), `listen` (TNC) |
 | `ocp/src/conformance.rs` | Every band, bounds and framing case of `lab/s0-sim/test_ocp.py`, run against the Rust responder and caller |
 | `ocp/src/robustness.rs` | 1000 damaged sessions each for responder and caller (fixed seed): no panic, session ends, ERROR last, no unverified custody |
@@ -26,7 +28,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 - Sealing rule (ADR-014 rule 4, ADR-009): in a sealing deployment the caller refuses to offer an unsealed Band 2 item (nothing goes on the link), and the responder answers such an item with `CUSTODY 2` (refused) instead of wanting it.
 - Duplicate fingerprints with identical OFFER metadata share a custody record. Repeated fingerprints with conflicting metadata are refused.
 - An ITEM with no bytes is `ERROR 4`, as in the hardened prototype.
-- Optional store size limit (`max_item_bytes`, CLI `--max-item-bytes`): an item over it that the responder does not already hold gets `CUSTODY 2` and is not wanted. Off by default. `oceanmail-ocp station --max-item-bytes N` applies it to both directions: items a peer sends on its call, and items the Station is offered back when it calls (`CallerConfig::max_item_bytes`). A refused item stays queued at its sender.
+- Optional store size limit (`max_item_bytes`, CLI `--max-item-bytes`): an item over it that the responder does not already hold gets `CUSTODY 2` and is not wanted. Off by default. `oceanmail-ocp station --max-item-bytes N` applies it to both directions: items a peer sends on its call, and items the Station is offered back when it calls (`CallerConfig::max_item_bytes`). A refused item stays queued at its sender. The Station also limits what it holds inbound in total and per peer (station #187, [below](#inbound-spool-limits)).
 - Inbound delivery policy in `oceanmail-ocp station` (station #134): see [Inbound delivery policy](#inbound-delivery-policy). The default is fail-closed.
 - A zero-length item gets custody straight away (the prototype does the same after station PR #62).
 - Caller guard: ends the session only after `guard` with neither a peer message nor link progress (PR #46). Responder: idle guard on peer messages (the prototype responder has none).
@@ -53,8 +55,50 @@ reliable stream.
 | `OCEANMAIL_OCP_ACCEPT_BANDS` | the HELLO band | comma list |
 | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
 | `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store; a larger one not already held gets `CUSTODY 2`. Not the ADR-016 network size limits, which are set later from measurement |
+| `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` ([Peer authentication](#peer-authentication-adr-026)) |
+| `OCEANMAIL_OCP_LAB` | `0` | `1` = lab mode; needed for `OCEANMAIL_OCP_LAB_KEYS` |
+| `OCEANMAIL_OCP_LAB_KEYS` | none | lab link-key directory; set without lab mode, startup fails |
 
 A bad value fails startup. With `responder`, items that get custody are **held in the store, not delivered** to any mailbox: the hand-off from OCP store to mail delivery, and what feeds the caller side's queue, are not decided yet. Mercury serves one TNC client, so do not run the in-daemon responder and `oceanmail-ocp.service` on the same modem.
+
+## Peer authentication (ADR-026)
+
+Station #311 (slice 3 of #208) adds the `peer_auth` setting, lab link keys and the `peer_auth` field in custody records. The 0.3 HELLO that carries the handshake is slice 2 (#310), and its layout lands in the project `ocp-draft` first. Until then no session can authenticate, so:
+
+| `peer_auth` | Today (0.1/0.2 only) | With 0.3 (after #310) |
+|---|---|---|
+| `off` | 0.1/0.2 session, `unauthenticated` | no ephemeral sent, no check (lab and simulator only) |
+| `prefer` (default) | 0.1/0.2 session, `unauthenticated` | authenticate when both HELLOs list 0.3, else 0.2 marked `unauthenticated`; lab mail only |
+| `require` | every session refused | a session that does not authenticate is refused |
+
+Under `require` a negotiated version below 0.3 is answered with `ERROR 1` (`peer_auth require: peer does not authenticate`) and the session closes, right after the version check and before the sealing and band checks. Nothing moves: the caller's items stay queued with no custody. No new ERROR code is used for this. The "unknown peer key" error and the downgrade rule (both HELLOs list 0.3, one side omits `e` or fails the check: the session ends under `prefer` and `require`) come with the 0.3 HELLO.
+
+CLI: `--peer-auth off|prefer|require` on `send`, `recv`, `listen` and `station`. Daemon: `OCEANMAIL_OCP_PEER_AUTH`. A bad value fails startup. The default stays `prefer` until the S0 cost run (#312).
+
+### Lab link keys
+
+Primary's ruling (squad-ops #24): each lab run makes throwaway link keys on the machine that uses them. They are never committed, and Station refuses them outside lab mode. Lab mode is the `send`, `recv` and `listen` subcommands, or the daemon with `OCEANMAIL_OCP_LAB=1`. `oceanmail-ocp station`, the mail path, refuses `--lab-keys`.
+
+`--lab-keys DIR` (or `OCEANMAIL_OCP_LAB_KEYS`) names a directory. On first use the Station makes `DIR/<station>.secret` (mode 0600) and `DIR/<station>.pub`. The lab run copies each Station's `.pub` file into the other Station's directory. Every other `*.pub` file in the directory is a peer key, and one that does not parse fails startup.
+
+```text
+<station>.pub                         <station>.secret (mode 0600)
+oceanmail-ocp lab link key 1          oceanmail-ocp lab link secret 1
+station WKRP                          station WKRP
+key_id lab-<16 hex>                   secret <64 hex>
+public <64 hex>
+not_after <unix seconds>
+```
+
+- `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key, in hex; a file whose `key_id` does not match its key is refused.
+- The file name must match `station` (letters, digits, `-`, `_`).
+- `not_after` is one week after the key was made. An expired peer key counts as unknown (ADR-026 §5).
+- The secret half is read only from a file that group and others cannot read. It never appears in logs, errors or `Debug` output.
+- Keep lab key directories outside the repository. The Server-signed key directory (server #21) replaces these files later with no wire change.
+
+### `peer_auth` in custody records
+
+Every custody record in `custody-received.jsonl` and `custody-given.jsonl` (Station mode and the lab subcommands) carries `peer_auth`: `authenticated(<key id>)` or `unauthenticated` (ADR-026 §6). Records written before station #311 have no field and read as `unauthenticated`, as does a value that does not parse (`PeerAuthStatus::from_record`). Status text follows ADR-026 §6 (`PeerAuthStatus::custody_accepted_by`): "custody accepted by WKRP (authenticated)" or "custody accepted by a peer claiming WKRP (not authenticated)". The status API does not show this wording yet; that is a Station-ship change in `src/status_api.rs`.
 
 ## Measurement (ADR-014 rule 6)
 
@@ -105,14 +149,15 @@ Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a
 
 | File | Written by | Fields |
 |---|---|---|
-| `state/custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, optional `message_id` |
-| `state/custody-given.jsonl` | caller path (`record_call`), per item pulled from the peer | `peer`, `fp`, `status`, `repeat`, `direction` (`pulled`) |
-| `state/custody-given.jsonl` (same file) | responder path (`record_answer`, via `ocp::append_custody_given`), per item a calling peer handed over | `peer`, `fp`, `status`, `repeat`, `impl`, `direction` (`answered`) |
+| `state/custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, `peer_auth`, optional `message_id` |
+| `state/custody-given.jsonl` | caller path (`record_call`), per item pulled from the peer | `peer`, `fp`, `status`, `repeat`, `direction` (`pulled`), `peer_auth` |
+| `state/custody-given.jsonl` (same file) | responder path (`record_answer`, via `ocp::append_custody_given`), per item a calling peer handed over | `peer`, `fp`, `status`, `repeat`, `impl`, `direction` (`answered`), `peer_auth` |
 | `state/handed-to-postfix.jsonl` | `deliver_pending`, per item handed to Postfix | `fp`, `sender`, `rcpts`, `evidence` (`handed_to_postfix`), optional `message_id` |
 | `state/handoff-exceptions.jsonl` | `deliver_pending`, per item set aside | `fp`, `evidence` (`set_aside`), `reason` |
 | `state/handoff-exceptions.jsonl` (same file) | `deliver_pending`, per distinct `sendmail` error for an item | `fp`, `evidence` (`handoff_failed`), `error` |
 | `state/handoff-exceptions.jsonl` (same file) | `deliver_pending`, when a hand-off has no known outcome | `fp`, `evidence` (`handoff_in_doubt`), optional `error` |
 | `state/handoff-exceptions.jsonl` (same file) | `deliver_pending`, per item with recipients that are left out of the hand-off | `fp`, `evidence` (`recipients_dropped`), `rcpts` (the ones left out), `reason` |
+| `state/inbound-refused.jsonl` | both paths, per offered item refused for an [inbound spool limit](#inbound-spool-limits) | `peer`, `fp`, `size` (offered), `status` (`2`), `reason`, `direction` (`answered` or `pulled`) |
 
 Since station #100 every Station-mode custody-given record is in `state/custody-given.jsonl`. Before that, the responder path wrote `custody-given.jsonl` at the spool root. Old root files are not migrated or read, because no Station is installed on a boat yet. The two record shapes share the file and `direction` tells them apart: `pulled` is custody this Station gave for an item it pulled as caller, `answered` is custody it gave while answering a peer's call. Readers must tolerate a missing `direction` on records written before it existed. The lab `recv` and `listen` subcommands still write `--store DIR/../custody-given.jsonl`; their records carry `direction: "answered"` too, because they share `ocp::append_custody_given`.
 
@@ -161,6 +206,24 @@ Domains are compared without regard to case and exactly: `a.test` does not cover
 **Releasing a set-aside item.** A set-aside item stays in the store. After changing the policy, remove `delivered/<fp>.rejected` to have the next pass check the item again. The earlier `set_aside` record stays in the log.
 
 The policy acts on the envelope (the `from` and `rcpt` lines of the mail item), not on message headers. It is not per-user approval (#118) or sender reputation, and it does not change Postfix's own configuration.
+
+## Inbound spool limits
+
+`oceanmail-ocp station` checks what it already holds inbound before it wants an offered item (station #187, with #124 folded in). The check runs on both paths: when a peer calls and offers items (`answered`), and when the Station calls and pulls what the peer offers back (`pulled`). An item that would go over any limit gets `CUSTODY 2`, is not wanted, and has nothing written for it in the store. Each refusal is logged with its reason and appended to `state/inbound-refused.jsonl`. Its `CUSTODY 2` record goes to `state/custody-given.jsonl` like every other custody record. The sender keeps a refused item queued and offers it again on a later call. **Nothing the Station already holds is deleted to make room.**
+
+| Option | Limit | Default |
+|---|---|---|
+| `--max-peer-items N` | items held from the offering peer | 500 |
+| `--max-peer-bytes N` | bytes held from the offering peer | 67108864 (64 MiB) |
+| `--max-total-items N` | items held from all peers | 2000 |
+| `--max-total-bytes N` | bytes held from all peers | 268435456 (256 MiB) |
+| `--min-free-bytes N` | free space that must remain on the file system that holds `SPOOL/in` after the item is stored | 268435456 (256 MiB) |
+
+`0` turns a limit off. The limits are on by default (station #187 AC1, captain's decision on #124's open point). They are conservative for a Station: at HF data rates 64 MiB from one peer is many hours of airtime, so they bind only when hand-off to Postfix has stalled (for example the policy is held, above) or a peer floods the Station. The effective values are logged at start-up. Add options through `OCP_OPTS` in `/etc/default/oceanmail-ocp`. These limits are separate from `--max-item-bytes` (one item) and from the ADR-016 network message limits.
+
+**What counts as held.** Items in `SPOOL/in` that are not yet handed to Postfix: a complete item without a `delivered/<fp>` done marker (set-aside items are included because they stay), plus every partial item. A partial item counts at its **offered** size, not the bytes received so far, so resuming it cannot push the store past a limit, and the resume itself adds nothing. To know the offered size and peer of a partial item, the Station writes `delivered/<fp>.offered` (`PEER SIZE` per line) just before it wants an item. It is never written for a refused item. Items already handed to Postfix stay on disk until retention (#117) removes them. They don't count toward the item and byte limits, but they do use the free space that the floor checks.
+
+**Per peer.** An item counts for each peer that offered it (`.offered`) or gave custody of it (`.from`, above). As with the delivery policy, this is the link-level peer name and is not authenticated (project #89). Several items in one OFFER add up: each wanted item counts against the next. If the store or the free space cannot be read, every new item in that session is refused, and the reason says so.
 
 ## Evidence
 

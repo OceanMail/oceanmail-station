@@ -20,9 +20,19 @@
 //! Evidence rule: custody here means "the next hop holds a verified durable
 //! copy". It is never delivery to a mailbox or a reader (ADR-005).
 
+#![warn(missing_docs)]
+
+// Station #155 documents `wire` and `tnc`; the other modules' docs are a
+// follow-up, so missing_docs is allowed there until then.
+#[allow(missing_docs)]
 pub mod auth;
+#[allow(missing_docs)]
+pub mod keydir;
+#[allow(missing_docs)]
 pub mod relay_retention;
+#[allow(missing_docs)]
 pub mod session;
+#[allow(missing_docs)]
 pub mod store;
 pub mod tnc;
 pub mod wire;
@@ -43,21 +53,35 @@ pub enum OcpMode {
 /// Daemon configuration for OCP, read from the environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcpConfig {
+    /// Whether the in-daemon responder runs.
     pub mode: OcpMode,
     /// Mercury TNC control port; the data port is the next one.
     pub tnc_port: u16,
+    /// Our call sign and Station name, sent as `MYCALL` and in our HELLO.
     pub mycall: String,
+    /// Directory of the durable item store.
     pub store_dir: PathBuf,
     /// Band announced in our HELLO.
     pub band: u8,
+    /// Bands the responder accepts, indexed 0–3.
     pub accepted_bands: [bool; 4],
     /// Fixed deployment setting (ADR-009): Band 2 is sealed.
     pub sealing: bool,
+    /// Idle guard: a session with no traffic for this long ends.
     pub guard: Duration,
     /// Largest item taken into the store; larger ones get CUSTODY 2.
     pub max_item_bytes: Option<u64>,
+    /// ADR-026 §4 `peer_auth` policy; default `prefer` (station #311).
+    pub peer_auth: session::PeerAuth,
+    /// Lab mode (`OCEANMAIL_OCP_LAB=1`): the only mode that loads lab link
+    /// keys.
+    pub lab: bool,
+    /// Lab link-key directory ([`keydir`]); lab mode only.
+    pub lab_keys: Option<PathBuf>,
 }
 
+/// The environment variable that switches the in-daemon responder; every
+/// other OCP variable starts with it.
 pub const ENV_MODE: &str = "OCEANMAIL_OCP";
 
 impl OcpConfig {
@@ -76,6 +100,9 @@ impl OcpConfig {
     /// | `OCEANMAIL_OCP_SEALING` | required when on | `0` or `1`; must match the deployment |
     /// | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
     /// | `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store |
+    /// | `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` (ADR-026 §4) |
+    /// | `OCEANMAIL_OCP_LAB` | `0` | `1` = lab mode, needed for `OCEANMAIL_OCP_LAB_KEYS` |
+    /// | `OCEANMAIL_OCP_LAB_KEYS` | none | lab link-key directory ([`keydir`]) |
     pub fn from_env(state_dir: &std::path::Path) -> Result<Self, String> {
         let vars: HashMap<String, String> = std::env::vars()
             .filter(|(k, _)| k.starts_with(ENV_MODE))
@@ -83,6 +110,8 @@ impl OcpConfig {
         Self::from_vars(&vars, state_dir)
     }
 
+    /// [`OcpConfig::from_env`] over the given variables instead of the
+    /// process environment.
     pub fn from_vars(
         vars: &HashMap<String, String>,
         state_dir: &std::path::Path,
@@ -138,6 +167,27 @@ impl OcpConfig {
                     .ok_or_else(|| format!("OCEANMAIL_OCP_MAX_ITEM_BYTES={v:?}: bad value"))?,
             ),
         };
+        let peer_auth = match get("OCEANMAIL_OCP_PEER_AUTH").as_deref() {
+            None | Some("") => session::PeerAuth::default(),
+            Some(v) => v
+                .parse()
+                .map_err(|e| format!("OCEANMAIL_OCP_PEER_AUTH: {e}"))?,
+        };
+        let lab = match get("OCEANMAIL_OCP_LAB").as_deref() {
+            None | Some("") | Some("0") => false,
+            Some("1") => true,
+            Some(other) => return Err(format!("OCEANMAIL_OCP_LAB={other:?}: expected 0 or 1")),
+        };
+        let lab_keys = get("OCEANMAIL_OCP_LAB_KEYS")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        if lab_keys.is_some() && !lab {
+            return Err(
+                "OCEANMAIL_OCP_LAB_KEYS: lab link keys are refused outside lab mode \
+                 (OCEANMAIL_OCP_LAB=1)"
+                    .into(),
+            );
+        }
         let mycall = get("OCEANMAIL_OCP_MYCALL").unwrap_or_default();
         let store_dir = get("OCEANMAIL_OCP_STORE")
             .map(PathBuf::from)
@@ -161,14 +211,32 @@ impl OcpConfig {
             sealing: sealing.unwrap_or(false),
             guard,
             max_item_bytes,
+            peer_auth,
+            lab,
+            lab_keys,
         })
     }
 
+    /// Load the lab link keys named by `OCEANMAIL_OCP_LAB_KEYS`, if any.
+    pub fn load_lab_keys(&self) -> Result<Option<std::sync::Arc<keydir::LabKeys>>, String> {
+        let Some(dir) = &self.lab_keys else {
+            return Ok(None);
+        };
+        let mode = if self.lab {
+            keydir::LabMode::Lab
+        } else {
+            keydir::LabMode::NotLab
+        };
+        keydir::LabKeys::open(dir, &self.mycall, mode, unix_now()).map(Some)
+    }
+
+    /// The session settings for the in-daemon responder.
     pub fn responder_config(&self) -> session::ResponderConfig {
         let mut c = session::ResponderConfig::new(self.mycall.clone(), self.band, self.sealing);
         c.accepted_bands = self.accepted_bands;
         c.idle_guard = self.guard;
         c.max_item_bytes = self.max_item_bytes;
+        c.peer_auth = self.peer_auth;
         c
     }
 }
@@ -177,7 +245,8 @@ impl OcpConfig {
 /// fsynced line each. Field names follow the prototype's
 /// `custody-given.jsonl` (`peer`, `fp`, `status`, `repeat`, `ts`), plus
 /// `impl` and `direction` (`answered`: custody given while answering a
-/// call, as opposed to the Station caller path's `pulled`).
+/// call, as opposed to the Station caller path's `pulled`), and `peer_auth`
+/// (ADR-026 §6: `authenticated(<key id>)` or `unauthenticated`).
 pub fn append_custody_given(
     path: &std::path::Path,
     rep: &session::ResponderReport,
@@ -200,6 +269,7 @@ pub fn append_custody_given(
             "repeat": e.repeat,
             "impl": "rust",
             "direction": "answered",
+            "peer_auth": rep.peer_auth,
             "ts": ts,
         });
         lines.push_str(&format!("{rec}\n"));
@@ -225,7 +295,14 @@ pub async fn run_responder(cfg: OcpConfig) {
             return;
         }
     };
-    let rcfg = cfg.responder_config();
+    let mut rcfg = cfg.responder_config();
+    match cfg.load_lab_keys() {
+        Ok(k) => rcfg.link_keys = k,
+        Err(e) => {
+            eprintln!("OCP responder not started: lab link keys: {e}");
+            return;
+        }
+    }
     let log = cfg.store_dir.with_file_name("ocp-custody-given.jsonl");
     let res = tnc::listen(cfg.tnc_port, &cfg.mycall, |data, signals| {
         let (rcfg, store, log) = (&rcfg, &store, &log);
@@ -234,8 +311,9 @@ pub async fn run_responder(cfg: OcpConfig) {
             let (r, w) = data.split();
             let rep = session::respond(rcfg, store, signals, r, w).await;
             eprintln!(
-                "OCP session from {:?}: offered={} wanted={} custody_records={} end: {}",
+                "OCP session from {:?} ({}): offered={} wanted={} custody_records={} end: {}",
                 rep.peer_station,
+                rep.peer_auth,
                 rep.offered,
                 rep.wanted,
                 rep.custody_given.len(),
@@ -251,6 +329,14 @@ pub async fn run_responder(cfg: OcpConfig) {
     if let Err(e) = res {
         eprintln!("OCP responder stopped: {e}");
     }
+}
+
+/// Seconds since the Unix epoch (key expiry checks).
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn parse_band(v: &str) -> Result<u8, String> {

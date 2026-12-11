@@ -44,6 +44,7 @@
 //!   ERROR 4 (malformed) and the session closes;
 //! - in 0.1 an unknown message type is an error (spec §2): ERROR 4.
 
+use super::keydir::LabKeys;
 use super::store::ItemStore;
 use super::wire::{self, CustodyStatus, Fingerprint, Hello, OfferEntry, Range, Version, WantEntry};
 use serde::Serialize;
@@ -63,6 +64,127 @@ pub const DEFAULT_GUARD: Duration = Duration::from_secs(900);
 
 /// Band that Band 2 sealing applies to (ADR-009).
 const PERSONAL_BAND: u8 = 2;
+
+// --- peer authentication policy (ADR-026 §4-§6, station #311) ------------------
+
+/// First OCP version whose HELLO carries the ADR-026 handshake. Defined
+/// here, not in `wire`, until the 0.3 layout lands (station #310, project
+/// `ocp-draft`); `wire::SUPPORTED_VERSIONS` does not list it yet.
+pub const AUTH_VERSION: Version = Version { major: 0, minor: 3 };
+
+/// Deployment setting `peer_auth` (ADR-026 §4).
+///
+/// Until 0.3 is on the wire (station #310) no session can authenticate, so
+/// today `off` and `prefer` both run 0.1/0.2 sessions marked
+/// unauthenticated, and `require` refuses every session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerAuth {
+    /// Lab and simulator only: send no ephemeral, run no check.
+    Off,
+    /// Authenticate when both HELLOs list 0.3; otherwise a 0.2 session
+    /// marked unauthenticated. Lab mail only. Default until the S0 cost run
+    /// (station #312).
+    #[default]
+    Prefer,
+    /// Refuse any session that does not authenticate: ERROR 1 and close.
+    /// Required before any non-lab mail moves over OCP.
+    Require,
+}
+
+impl std::str::FromStr for PeerAuth {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "off" => Ok(PeerAuth::Off),
+            "prefer" => Ok(PeerAuth::Prefer),
+            "require" => Ok(PeerAuth::Require),
+            other => Err(format!(
+                "peer_auth {other:?}: expected off, prefer or require"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for PeerAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PeerAuth::Off => "off",
+            PeerAuth::Prefer => "prefer",
+            PeerAuth::Require => "require",
+        })
+    }
+}
+
+/// What a session proved about its peer, as written into custody records
+/// (ADR-026 §6): `authenticated(<key id>)` or `unauthenticated`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PeerAuthStatus {
+    Authenticated {
+        key_id: String,
+    },
+    #[default]
+    Unauthenticated,
+}
+
+impl fmt::Display for PeerAuthStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeerAuthStatus::Authenticated { key_id } => write!(f, "authenticated({key_id})"),
+            PeerAuthStatus::Unauthenticated => f.write_str("unauthenticated"),
+        }
+    }
+}
+
+impl Serialize for PeerAuthStatus {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl PeerAuthStatus {
+    /// Read the `peer_auth` field of a custody record. A record written
+    /// before station #311, or one whose field does not parse, reads as
+    /// unauthenticated: the trail never claims a check it cannot show.
+    pub fn from_record(rec: &serde_json::Value) -> Self {
+        rec.get("peer_auth")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.strip_prefix("authenticated("))
+            .and_then(|s| s.strip_suffix(')'))
+            .filter(|id| !id.is_empty() && !id.contains(['(', ')']))
+            .map(|id| PeerAuthStatus::Authenticated {
+                key_id: id.to_string(),
+            })
+            .unwrap_or(PeerAuthStatus::Unauthenticated)
+    }
+
+    /// Status wording for a custody step (ADR-026 §6): "custody accepted by
+    /// WKRP (authenticated)" or "custody accepted by a peer claiming WKRP
+    /// (not authenticated)".
+    pub fn custody_accepted_by(&self, peer: &str) -> String {
+        match self {
+            PeerAuthStatus::Authenticated { .. } => {
+                format!("custody accepted by {peer} (authenticated)")
+            }
+            PeerAuthStatus::Unauthenticated => {
+                format!("custody accepted by a peer claiming {peer} (not authenticated)")
+            }
+        }
+    }
+}
+
+/// `peer_auth` check after version negotiation: under `require` a session
+/// below [`AUTH_VERSION`] is refused with ERROR 1, before the sealing and
+/// band checks (it is a version refusal: nothing both sides accept).
+fn check_peer_auth(policy: PeerAuth, v: Version) -> Result<(), (u8, &'static str)> {
+    if policy == PeerAuth::Require && v < AUTH_VERSION {
+        return Err((
+            wire::ERR_NO_COMMON_VERSION,
+            "peer_auth require: peer does not authenticate",
+        ));
+    }
+    Ok(())
+}
 
 // --- link progress -------------------------------------------------------------
 
@@ -151,6 +273,9 @@ pub struct ResponderReport {
     pub peer_station: Option<String>,
     pub peer_band: Option<u8>,
     pub version: Option<(u8, u8)>,
+    /// What this session proved about the peer (ADR-026 §6). Goes into
+    /// every custody record of the session.
+    pub peer_auth: PeerAuthStatus,
     pub offered: usize,
     pub wanted: usize,
     /// Custody records this responder sent, in order.
@@ -182,6 +307,8 @@ pub struct ResponderReport {
 pub struct CallerReport {
     pub peer_station: Option<String>,
     pub version: Option<(u8, u8)>,
+    /// What this session proved about the peer (ADR-026 §6).
+    pub peer_auth: PeerAuthStatus,
     /// Custody status per offered item, by OFFER index; `None` = no record,
     /// the item stays queued and is offered again next session.
     pub custody: Vec<Option<CustodyStatus>>,
@@ -458,10 +585,12 @@ fn peer_error(body: &[u8]) -> Stop {
 fn check_hello(
     ours: &[Version],
     sealing: bool,
+    policy: PeerAuth,
     peer: &Hello,
 ) -> Result<Version, (u8, &'static str)> {
     let v = wire::common_version(ours, &peer.versions)
         .ok_or((wire::ERR_NO_COMMON_VERSION, "no common version"))?;
+    check_peer_auth(policy, v)?;
     if peer.sealing != sealing {
         return Err((wire::ERR_SEALING_MISMATCH, "sealing mismatch"));
     }
@@ -487,11 +616,20 @@ pub fn want_all(_: &OfferEntry) -> bool {
     true
 }
 
+/// Receiver admission check (station #187): called once for each item
+/// `select` would want, in offer order, just before it is wanted. `false`
+/// refuses it: CUSTODY 2, not wanted, nothing written for it. The caller
+/// keeps any running totals (several items in one OFFER add up) and the
+/// reason. Items already held complete never reach it.
+pub type Admit<'a> = &'a (dyn Fn(&OfferEntry) -> bool + Send + Sync);
+
 /// Where received items go, and which offered items to take.
 #[derive(Clone, Copy)]
 pub struct Inbox<'a> {
     pub store: &'a ItemStore,
     pub select: Select<'a>,
+    /// `None` admits every selected item (no limits).
+    pub admit: Option<Admit<'a>>,
 }
 
 impl<'a> Inbox<'a> {
@@ -499,6 +637,15 @@ impl<'a> Inbox<'a> {
         Self {
             store,
             select: &want_all,
+            admit: None,
+        }
+    }
+
+    /// As `all`, with an admission check (station #187).
+    pub fn admitting(store: &'a ItemStore, admit: Admit<'a>) -> Self {
+        Self {
+            admit: Some(admit),
+            ..Self::all(store)
         }
     }
 }
@@ -519,12 +666,16 @@ struct Plan {
 /// Decide per offered item: already held, refused, wanted from an offset,
 /// or left for later by `select` (spec §4).
 fn plan_wants(
-    store: &ItemStore,
+    inbox: Inbox<'_>,
     offer: &[OfferEntry],
     sealing: bool,
     max_item_bytes: Option<u64>,
-    select: Select<'_>,
 ) -> std::io::Result<Plan> {
+    let Inbox {
+        store,
+        select,
+        admit,
+    } = inbox;
     let mut p = Plan::default();
     let mut first_of: HashMap<Fingerprint, u64> = HashMap::new();
     for (i, e) in offer.iter().enumerate() {
@@ -563,6 +714,9 @@ fn plan_wants(
             p.initial.push((i, CustodyStatus::Refused, false));
         } else if !select(e) {
             p.declined += 1 + p.followers.get(&i).map_or(0, Vec::len);
+        } else if admit.is_some_and(|ok| !ok(e)) {
+            // Over a receiver limit (station #187): refused, never wanted.
+            p.initial.push((i, CustodyStatus::Refused, false));
         } else {
             let have = store.have(&e.fp);
             p.expect.insert(i, have);
@@ -874,6 +1028,10 @@ pub struct ResponderConfig {
     /// `None` = no limit (the prototype has none). The network-wide message
     /// size limits of ADR-016 are separate and not set here.
     pub max_item_bytes: Option<u64>,
+    /// ADR-026 §4 policy. Default `prefer`.
+    pub peer_auth: PeerAuth,
+    /// Lab link keys (ADR-026 §7, [`LabKeys`]); used by the 0.3 handshake.
+    pub link_keys: Option<Arc<LabKeys>>,
 }
 
 impl ResponderConfig {
@@ -891,6 +1049,8 @@ impl ResponderConfig {
             progress_every: DEFAULT_PROGRESS_EVERY,
             versions: wire::SUPPORTED_VERSIONS.to_vec(),
             max_item_bytes: None,
+            peer_auth: PeerAuth::default(),
+            link_keys: None,
         }
     }
 
@@ -939,6 +1099,7 @@ where
         peer_station: None,
         peer_band: None,
         version: None,
+        peer_auth: PeerAuthStatus::Unauthenticated,
         offered: 0,
         wanted: 0,
         custody_given: Vec::new(),
@@ -993,7 +1154,7 @@ where
     };
     rep.peer_station = Some(peer.station.clone());
     rep.peer_band = Some(peer.band);
-    let v = match check_hello(&cfg.versions, cfg.sealing, &peer) {
+    let v = match check_hello(&cfg.versions, cfg.sealing, cfg.peer_auth, &peer) {
         Ok(v) => v,
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
@@ -1022,14 +1183,7 @@ where
         return Err(link.fail(wire::ERR_BAND_REFUSED, "band refused").await);
     }
     rep.offered = offer.len();
-    let mut plan = plan_wants(
-        inbox.store,
-        &offer,
-        cfg.sealing,
-        cfg.max_item_bytes,
-        inbox.select,
-    )
-    .map_err(io_stop)?;
+    let mut plan = plan_wants(inbox, &offer, cfg.sealing, cfg.max_item_bytes).map_err(io_stop)?;
     rep.wanted = plan.wants.len();
     rep.declined = plan.declined;
 
@@ -1164,6 +1318,10 @@ pub struct CallerConfig {
     /// the peer offers that is not already held gets CUSTODY 2 (refused)
     /// and is not wanted, as on the responder side. `None` = no limit.
     pub max_item_bytes: Option<u64>,
+    /// ADR-026 §4 policy. Default `prefer`.
+    pub peer_auth: PeerAuth,
+    /// Lab link keys (ADR-026 §7, [`LabKeys`]); used by the 0.3 handshake.
+    pub link_keys: Option<Arc<LabKeys>>,
 }
 
 impl CallerConfig {
@@ -1176,6 +1334,8 @@ impl CallerConfig {
             progress_every: DEFAULT_PROGRESS_EVERY,
             versions: wire::SUPPORTED_VERSIONS.to_vec(),
             max_item_bytes: None,
+            peer_auth: PeerAuth::default(),
+            link_keys: None,
         }
     }
 }
@@ -1278,6 +1438,7 @@ where
     let mut rep = CallerReport {
         peer_station: None,
         version: None,
+        peer_auth: PeerAuthStatus::Unauthenticated,
         custody: vec![None; items.len()],
         item_bytes_sent: 0,
         peer_progress: vec![None; items.len()],
@@ -1346,7 +1507,7 @@ where
         Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad HELLO").await),
     };
     rep.peer_station = Some(peer.station.clone());
-    let v = match check_hello(&cfg.versions, cfg.sealing, &peer) {
+    let v = match check_hello(&cfg.versions, cfg.sealing, cfg.peer_auth, &peer) {
         Ok(v) => v,
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
@@ -1391,8 +1552,7 @@ where
         }
         rep.peer_offered = offer.len();
         let plan = match inbox {
-            Some(ib) => plan_wants(ib.store, &offer, cfg.sealing, cfg.max_item_bytes, ib.select)
-                .map_err(io_stop)?,
+            Some(ib) => plan_wants(ib, &offer, cfg.sealing, cfg.max_item_bytes).map_err(io_stop)?,
             None => Plan {
                 declined: offer.len(),
                 ..Plan::default()

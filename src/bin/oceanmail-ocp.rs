@@ -25,6 +25,10 @@
 //!
 //! Common options: [--max-version 0.1|0.2] (default 0.2: speak up to it)
 //!                 [--progress-s 300] (0.2: PROGRESS interval while receiving)
+//!                 [--peer-auth off|prefer|require] (ADR-026 §4, default prefer;
+//!                 also for `station`)
+//!                 [--lab-keys DIR] (send/recv/listen only: lab link keys,
+//!                 made in DIR on first use; refused by `station`)
 //!
 //! oceanmail-ocp recv   --store DIR --station NAME [--band 1] [--sealing 0]
 //!                      [--accept-bands 1] [--guard-s 900] [--max-item-bytes N]
@@ -54,6 +58,9 @@
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
 //!                       [--connect-attempts 3] [--sendmail /usr/sbin/sendmail]
 //!                       [--max-item-bytes N] [--stop-grace-s 30]
+//!                       [--max-peer-items 500] [--max-peer-bytes 67108864]
+//!                       [--max-total-items 2000] [--max-total-bytes 268435456]
+//!                       [--min-free-bytes 268435456]
 //!                       [--station-conf /etc/oceanmail/station.conf]
 //!                       [--local-domains D[,D...]] [--accept-rcpt-domains D[,D...]|*]
 //!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
@@ -65,6 +72,13 @@
 //!     With --max-item-bytes N, an inbound item larger than N bytes is
 //!     refused (CUSTODY 2) and never stored, whether a peer sends it on
 //!     its call or offers it back on ours. Unset or 0: no limit.
+//!     Inbound spool limits (station #187; 0 turns each off): items held
+//!     inbound (in SPOOL/in, not yet handed to Postfix; partial items at
+//!     their offered size) per offering peer and in total, by count and
+//!     bytes, and a free-disk floor for SPOOL/in. An offered item that
+//!     would go over any of them is refused (CUSTODY 2), not wanted, and
+//!     recorded with its reason in SPOOL/state/inbound-refused.jsonl.
+//!     Nothing already held is deleted to make room.
 //!     Delivery policy (fail-closed by default): an item is handed to
 //!     Postfix only for recipients in this Station's own mail domain
 //!     (`mail_domain=` in --station-conf, or --local-domains) or in
@@ -86,6 +100,7 @@
 //! it is not smaller than version 1. Custody is not delivery: handing an
 //! item to Postfix is logged as `handed_to_postfix` only.
 
+use oceanmail_station::ocp::keydir::LabMode;
 use oceanmail_station::ocp::{
     session::{
         self, CallerConfig, CallerReport, Inbox, LinkSignals, OutItem, ResponderConfig,
@@ -219,6 +234,28 @@ impl Args {
     }
     fn progress(&self) -> Result<Duration, String> {
         Ok(Duration::from_secs(self.num("progress-s", 300u64)?))
+    }
+    /// `--peer-auth off|prefer|require` (ADR-026 §4); default `prefer`.
+    fn peer_auth(&self) -> Result<session::PeerAuth, String> {
+        self.get("peer-auth")
+            .map_or(Ok(session::PeerAuth::default()), str::parse)
+            .map_err(|e| format!("--peer-auth: {e}"))
+    }
+    /// `--lab-keys DIR`: lab link keys for `station`. `send`, `recv` and
+    /// `listen` are lab mode and make throwaway keys in DIR on first use;
+    /// the `station` mail path passes `NotLab` and is refused.
+    fn lab_keys(
+        &self,
+        station: &str,
+        mode: oceanmail_station::ocp::keydir::LabMode,
+    ) -> Result<Option<std::sync::Arc<oceanmail_station::ocp::keydir::LabKeys>>, String> {
+        let Some(dir) = self.get("lab-keys") else {
+            return Ok(None);
+        };
+        let now = oceanmail_station::ocp::unix_now();
+        oceanmail_station::ocp::keydir::LabKeys::open(Path::new(dir), station, mode, now)
+            .map(Some)
+            .map_err(|e| format!("--lab-keys: {e}"))
     }
     fn sealing(&self) -> Result<bool, String> {
         match self.get("sealing").unwrap_or("0") {
@@ -366,6 +403,8 @@ async fn do_send(a: &Args) -> Result<u8, String> {
     cfg.guard = Duration::from_secs(a.num("guard-s", 900u64)?);
     cfg.versions = a.versions()?;
     cfg.progress_every = a.progress()?;
+    cfg.peer_auth = a.peer_auth()?;
+    cfg.link_keys = a.lab_keys(&mycall, LabMode::Lab)?;
     let inbox_store = match a.get("inbox") {
         Some(d) => Some(ItemStore::open(d).map_err(|e| format!("{d}: {e}"))?),
         None => None,
@@ -458,6 +497,7 @@ async fn do_send(a: &Args) -> Result<u8, String> {
                     "fp": hex(&items[i].entry().fp),
                     "status": *st as u8,
                     "impl": "rust",
+                    "peer_auth": rep.peer_auth,
                 }),
             );
         }
@@ -479,6 +519,7 @@ async fn do_send(a: &Args) -> Result<u8, String> {
                 serde_json::json!({
                     "peer": rep.peer_station, "fp": e.fp, "status": e.status as u8,
                     "repeat": e.repeat, "impl": "rust", "direction": "pulled",
+                    "peer_auth": rep.peer_auth,
                 }),
             );
         }
@@ -580,6 +621,8 @@ fn responder_config(a: &Args) -> Result<ResponderConfig, String> {
     cfg.max_item_bytes = a.max_item_bytes()?;
     cfg.versions = a.versions()?;
     cfg.progress_every = a.progress()?;
+    cfg.peer_auth = a.peer_auth()?;
+    cfg.link_keys = a.lab_keys(&cfg.station.clone(), LabMode::Lab)?;
     Ok(cfg)
 }
 
@@ -605,7 +648,7 @@ impl Outbox {
     async fn respond<R, W>(
         this: Option<&Self>,
         cfg: &ResponderConfig,
-        store: &ItemStore,
+        inbox: Inbox<'_>,
         signals: LinkSignals,
         r: R,
         w: W,
@@ -622,7 +665,7 @@ impl Outbox {
             }
             None => (Vec::new(), Vec::new()),
         };
-        let rep = session::respond_exchange(cfg, Inbox::all(store), &items, signals, r, w).await;
+        let rep = session::respond_exchange(cfg, inbox, &items, signals, r, w).await;
         if let Some(o) = this {
             for (i, st) in rep.outbound_custody.iter().enumerate() {
                 if *st == Some(session_stored()) {
@@ -651,9 +694,10 @@ fn record_given_at(clog: &Path, rep: &ResponderReport) {
     log(
         "recv",
         &format!(
-            "peer {:?} version {:?} offer={} want={} declined={} custody={} progress_tx={} | \
+            "peer {:?} ({}) version {:?} offer={} want={} declined={} custody={} progress_tx={} | \
              back_offer={} back_custody={} back_bytes={} progress_rx={} end: {} timeline: {}",
             rep.peer_station,
+            rep.peer_auth,
             rep.version,
             rep.offered,
             rep.wanted,
@@ -691,7 +735,7 @@ async fn do_recv(a: &Args) -> Result<u8, String> {
     let rep = Outbox::respond(
         outbox.as_ref(),
         &cfg,
-        &store,
+        Inbox::all(&store),
         LinkSignals::default(),
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -717,10 +761,12 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
             let mut data = data;
             let rep = if lab_write_delay().is_zero() {
                 let (r, w) = data.split();
-                Outbox::respond(outbox, cfg, store, signals, r, w).await
+                Outbox::respond(outbox, cfg, Inbox::all(store), signals, r, w).await
             } else {
                 let (rep, d) = with_lab_delay(data, |mut r, mut w| async {
-                    let rep = Outbox::respond(outbox, cfg, store, signals, &mut r, &mut w).await;
+                    let rep =
+                        Outbox::respond(outbox, cfg, Inbox::all(store), signals, &mut r, &mut w)
+                            .await;
                     (rep, r, w)
                 })
                 .await;
@@ -1400,6 +1446,8 @@ struct Spool {
     root: PathBuf,
     sendmail: String,
     policy: DeliveryPolicy,
+    /// Station #187: inbound spool limits, checked before each WANT.
+    limits: InboundLimits,
     /// "Inbound items are held" has been logged (once, not every pass).
     held_logged: std::sync::atomic::AtomicBool,
     /// `sendmail` is killed after this long (120 s outside tests).
@@ -1525,6 +1573,41 @@ impl Spool {
                 );
             }
         }
+    }
+
+    /// Station #187: remember that `peer` offered an item we are about to
+    /// want, and its offered size, in `delivered/<fp>.offered` ("PEER SIZE"
+    /// per line), so a partial item counts at its offered size and for its
+    /// peer until it completes. Written only for items that are wanted.
+    fn note_offer(&self, fp: &str, peer: &str, size: u64) {
+        let path = self.delivered().join(format!("{fp}.offered"));
+        let line = format!("{peer} {size}");
+        let seen = fs::read_to_string(&path).unwrap_or_default();
+        if seen.lines().any(|l| l == line) {
+            return;
+        }
+        let res = fs::create_dir_all(self.delivered())
+            .and_then(|()| fs::write(&path, format!("{seen}{line}\n")));
+        if let Err(e) = res {
+            log("station", &format!("{fp}: cannot record offer ({e})"));
+        }
+    }
+
+    /// The (peer, offered size) pairs recorded by `note_offer`.
+    fn offers(&self, fp: &str) -> Vec<(String, u64)> {
+        fs::read_to_string(self.delivered().join(format!("{fp}.offered")))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (p, n) = l.rsplit_once(' ')?;
+                Some((p.to_string(), n.parse().ok()?))
+            })
+            .collect()
+    }
+
+    /// Station #187: inbound items refused for a limit, with the reason.
+    fn refused_log(&self) -> PathBuf {
+        self.state().join("inbound-refused.jsonl")
     }
 
     /// The peers recorded by `note_givers` for an item.
@@ -1916,6 +1999,271 @@ impl Spool {
     }
 }
 
+// --- Station #187: inbound spool limits ------------------------------------------------------
+
+/// Limits on what the Station holds inbound, checked before each WANT on
+/// both the answered (responder) and the pulled (caller) path. An item over
+/// any limit gets CUSTODY 2, is not wanted, and has nothing written for it.
+/// `0` turns a limit off. Nothing already held is ever deleted to make room.
+///
+/// "Held" means items in `SPOOL/in` not yet handed to Postfix: complete
+/// items without a `delivered/<fp>` marker (set-aside items included, they
+/// stay), plus partial items at their offered size (station #124: a resume
+/// cannot push the store past a limit). Items already handed over still use
+/// disk until retention (#117) removes them; the free-space floor covers
+/// that. Per-peer counts use the link-level peer name that offered the item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InboundLimits {
+    peer_items: u64,
+    peer_bytes: u64,
+    total_items: u64,
+    total_bytes: u64,
+    /// Refuse an item when storing it would leave less than this free on
+    /// the file system that holds `SPOOL/in`.
+    min_free_bytes: u64,
+}
+
+const MIB: u64 = 1 << 20;
+
+impl InboundLimits {
+    /// Conservative defaults (station #187 AC1). At HF data rates even the
+    /// per-peer byte limit is many hours of airtime, so they bind only when
+    /// hand-off to Postfix has stalled or a peer floods the Station.
+    const DEFAULT: Self = Self {
+        peer_items: 500,
+        peer_bytes: 64 * MIB,
+        total_items: 2000,
+        total_bytes: 256 * MIB,
+        min_free_bytes: 256 * MIB,
+    };
+
+    #[cfg(test)]
+    const OFF: Self = Self {
+        peer_items: 0,
+        peer_bytes: 0,
+        total_items: 0,
+        total_bytes: 0,
+        min_free_bytes: 0,
+    };
+
+    fn from_args(a: &Args) -> Result<Self, String> {
+        let d = Self::DEFAULT;
+        Ok(Self {
+            peer_items: a.num("max-peer-items", d.peer_items)?,
+            peer_bytes: a.num("max-peer-bytes", d.peer_bytes)?,
+            total_items: a.num("max-total-items", d.total_items)?,
+            total_bytes: a.num("max-total-bytes", d.total_bytes)?,
+            min_free_bytes: a.num("min-free-bytes", d.min_free_bytes)?,
+        })
+    }
+
+    fn is_off(&self) -> bool {
+        *self
+            == Self {
+                peer_items: 0,
+                peer_bytes: 0,
+                total_items: 0,
+                total_bytes: 0,
+                min_free_bytes: 0,
+            }
+    }
+}
+
+/// One held item, as the limits count it.
+struct HeldItem {
+    /// Bytes counted: the file size of a complete item, the offered size of
+    /// a partial one (its bytes so far when no offer was recorded).
+    bytes: u64,
+    /// Peers that offered it or gave custody of it.
+    peers: BTreeSet<String>,
+}
+
+/// What `SPOOL/in` holds inbound, by fingerprint.
+fn held_inbound(spool: &Spool, store: &ItemStore) -> std::io::Result<HashMap<String, HeldItem>> {
+    let mut held = HashMap::new();
+    for entry in fs::read_dir(store.dir())? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let (fp, partial) = match name.strip_suffix(".part") {
+            Some(fp) => (fp.to_string(), true),
+            None => (name.clone(), false),
+        };
+        if fp.len() != 32 || !fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            continue; // `.meta` sidecars, temp files
+        }
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        if !partial && spool.delivered().join(&fp).exists() {
+            continue; // handed to Postfix: no longer held for delivery
+        }
+        let len = entry.metadata()?.len();
+        let offers = spool.offers(&fp);
+        let bytes = match (partial, offers.iter().map(|(_, s)| *s).max()) {
+            (true, Some(offered)) => offered.max(len),
+            _ => len,
+        };
+        let mut peers: BTreeSet<String> = offers.into_iter().map(|(p, _)| p).collect();
+        peers.extend(spool.givers(&fp));
+        let it = held.entry(fp).or_insert(HeldItem {
+            bytes: 0,
+            peers: BTreeSet::new(),
+        });
+        // A complete item and a stale `.part` of it count once.
+        it.bytes = it.bytes.max(bytes);
+        it.peers.extend(peers);
+    }
+    Ok(held)
+}
+
+/// Free bytes for an unprivileged writer on the file system holding `dir`.
+fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` is a valid
+    // out-pointer for the duration of the call.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)] // the field types differ by platform
+    Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+/// Held items by fingerprint, and free bytes left for `SPOOL/in`.
+type HeldView = (HashMap<String, HeldItem>, u64);
+
+/// The running state of one session's admission checks.
+struct AdmitState {
+    /// `None` until the first check (a session offered nothing new reads
+    /// nothing); `Err` when the store or free space could not be read.
+    view: Option<Result<HeldView, String>>,
+    refused: Vec<(String, u64, String)>,
+}
+
+/// The admission check for one session with `peer` (station #187). Several
+/// items in one OFFER add up: each admitted item counts for the next.
+struct Admission<'a> {
+    spool: &'a Spool,
+    store: &'a ItemStore,
+    peer: String,
+    state: std::sync::Mutex<AdmitState>,
+}
+
+impl<'a> Admission<'a> {
+    fn new(spool: &'a Spool, store: &'a ItemStore, peer: &str) -> Self {
+        Self {
+            spool,
+            store,
+            peer: peer.to_string(),
+            state: std::sync::Mutex::new(AdmitState {
+                view: None,
+                refused: Vec::new(),
+            }),
+        }
+    }
+
+    /// `true`: want it (and record the offer, so a partial counts at its
+    /// offered size). `false`: refuse it with CUSTODY 2; the reason is kept
+    /// for `record_refusals`.
+    fn admit(&self, e: &wire::OfferEntry) -> bool {
+        let lim = self.spool.limits;
+        if lim.is_off() {
+            return true;
+        }
+        let fp = hex(&e.fp);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let view = st.view.get_or_insert_with(|| {
+            let held = held_inbound(self.spool, self.store)
+                .map_err(|e| format!("cannot read the inbound store ({e})"))?;
+            let free = if lim.min_free_bytes > 0 {
+                free_bytes(self.store.dir())
+                    .map_err(|e| format!("cannot read free disk space ({e})"))?
+            } else {
+                u64::MAX
+            };
+            Ok((held, free))
+        });
+        let verdict = match view {
+            Err(why) => Err(why.clone()),
+            Ok((held, free)) => {
+                let peer = &self.peer;
+                let (mut pi, mut pb, mut ti, mut tb) = (0u64, 0u64, 0u64, 0u64);
+                for it in held.values() {
+                    ti += 1;
+                    tb += it.bytes;
+                    if it.peers.contains(peer) {
+                        pi += 1;
+                        pb += it.bytes;
+                    }
+                }
+                let prior = held.get(&fp);
+                let counted = prior.map_or(0, |it| it.bytes);
+                let mine = prior.is_some_and(|it| it.peers.contains(peer));
+                // What admitting it adds, at its offered size.
+                let add_b = e.size.saturating_sub(counted);
+                let (add_ti, add_pi) = (u64::from(prior.is_none()), u64::from(!mine));
+                let add_pb = if mine { add_b } else { e.size };
+                // Bytes still to arrive, against free space.
+                let to_write = e.size.saturating_sub(self.store.have(&e.fp));
+                let over =
+                    |limit: u64, now: u64, add: u64| limit > 0 && add > 0 && now + add > limit;
+                if over(lim.peer_items, pi, add_pi) {
+                    Err(format!("peer item limit ({} items)", lim.peer_items))
+                } else if over(lim.peer_bytes, pb, add_pb) {
+                    Err(format!("peer byte limit ({} bytes)", lim.peer_bytes))
+                } else if over(lim.total_items, ti, add_ti) {
+                    Err(format!("total item limit ({} items)", lim.total_items))
+                } else if over(lim.total_bytes, tb, add_b) {
+                    Err(format!("total byte limit ({} bytes)", lim.total_bytes))
+                } else if lim.min_free_bytes > 0
+                    && free.saturating_sub(to_write) < lim.min_free_bytes
+                {
+                    Err(format!("free disk floor ({} bytes)", lim.min_free_bytes))
+                } else {
+                    *free = free.saturating_sub(to_write);
+                    let it = held.entry(fp.clone()).or_insert(HeldItem {
+                        bytes: 0,
+                        peers: BTreeSet::new(),
+                    });
+                    it.bytes = it.bytes.max(e.size);
+                    it.peers.insert(peer.clone());
+                    Ok(())
+                }
+            }
+        };
+        match verdict {
+            Ok(()) => {
+                self.spool.note_offer(&fp, &self.peer, e.size);
+                true
+            }
+            Err(why) => {
+                st.refused.push((fp, e.size, why));
+                false
+            }
+        }
+    }
+
+    /// Log each refusal with its reason and append it to
+    /// `state/inbound-refused.jsonl`. The CUSTODY 2 record itself goes to
+    /// `state/custody-given.jsonl` with every other custody record.
+    fn record_refusals(&self, direction: &str) {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for (fp, size, why) in &st.refused {
+            log(
+                "station",
+                &format!("{}: refused {fp} ({size} bytes): {why}", self.peer),
+            );
+            jlog(
+                &self.spool.refused_log(),
+                serde_json::json!({"peer": self.peer, "fp": fp, "size": size,
+                    "status": 2, "reason": why, "direction": direction}),
+            );
+        }
+    }
+}
+
 /// Station mode: the responder and caller configuration from the command
 /// line. `--max-item-bytes` bounds inbound items in both directions.
 fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerConfig), String> {
@@ -1926,11 +2274,16 @@ fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerCon
     rcfg.progress_every = a.progress()?;
     rcfg.idle_guard = Duration::from_secs(a.num("guard-s", 900u64)?);
     rcfg.max_item_bytes = a.max_item_bytes()?;
+    rcfg.peer_auth = a.peer_auth()?;
+    // The mail path is not lab mode: `--lab-keys` is refused here.
+    rcfg.link_keys = a.lab_keys(mycall, LabMode::NotLab)?;
     let mut ccfg = CallerConfig::new(mycall, band, sealing);
     ccfg.versions = rcfg.versions.clone();
     ccfg.progress_every = rcfg.progress_every;
     ccfg.guard = rcfg.idle_guard;
     ccfg.max_item_bytes = rcfg.max_item_bytes;
+    ccfg.peer_auth = rcfg.peer_auth;
+    ccfg.link_keys = rcfg.link_keys.clone();
     Ok((rcfg, ccfg))
 }
 
@@ -1945,6 +2298,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             .unwrap_or("/usr/sbin/sendmail")
             .to_string(),
         policy: DeliveryPolicy::from_args(a)?,
+        limits: InboundLimits::from_args(a)?,
         held_logged: Default::default(),
         sendmail_timeout: Duration::from_secs(120),
     };
@@ -1954,6 +2308,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             "delivery policy: local domains {:?}, relay {:?}, peer senders {:?}",
             spool.policy.local, spool.policy.relay, spool.policy.peer_senders
         ),
+    );
+    log(
+        "station",
+        &format!("inbound limits (0 = off): {:?}", spool.limits),
     );
     let mycall = a.req("mycall")?.to_string();
     let port: u16 = a.num("tnc-port", 0)?;
@@ -2282,7 +2640,11 @@ async fn answer(
         let signals = stop.session_signals(t.ctl.signals());
         let data = t.data().map_err(|e| log("station", &e.to_string()))?;
         let (r, w) = data.split();
-        let rep = Outbox::respond(Some(&outbox), rcfg, store, signals, r, w).await;
+        let adm = Admission::new(spool, store, peer);
+        let admit = |e: &wire::OfferEntry| adm.admit(e);
+        let inbox = Inbox::admitting(store, &admit);
+        let rep = Outbox::respond(Some(&outbox), rcfg, inbox, signals, r, w).await;
+        adm.record_refusals("answered");
         record_answer(spool, &rep);
         spool.note_givers(peer, &rep.custody_given);
         last_call.insert(peer.to_string(), std::time::Instant::now());
@@ -2322,7 +2684,8 @@ fn record_call(
                 &clog,
                 with_message_id(
                     serde_json::json!({"peer": peer, "name": names[i],
-                        "fp": hex(&items[i].entry().fp), "status": *st as u8}),
+                        "fp": hex(&items[i].entry().fp), "status": *st as u8,
+                        "peer_auth": rep.peer_auth}),
                     id,
                 ),
             );
@@ -2341,7 +2704,7 @@ fn record_call(
         jlog(
             &glog,
             serde_json::json!({"peer": peer, "fp": e.fp, "status": e.status as u8,
-                "repeat": e.repeat, "direction": "pulled"}),
+                "repeat": e.repeat, "direction": "pulled", "peer_auth": rep.peer_auth}),
         );
     }
 }
@@ -2371,14 +2734,17 @@ async fn call_peer(
     let signals = stop.session_signals(t.ctl.signals());
     let Ok(data) = t.data() else { return 2 };
     let (r, w) = data.split();
-    let rep =
-        match session::call_exchange(cfg, &items, Some(Inbox::all(store)), signals, r, w).await {
-            Ok(rep) => rep,
-            Err(e) => {
-                log("station", &format!("call {peer}: {e}"));
-                return 2;
-            }
-        };
+    let adm = Admission::new(spool, store, peer);
+    let admit = |e: &wire::OfferEntry| adm.admit(e);
+    let inbox = Inbox::admitting(store, &admit);
+    let rep = match session::call_exchange(cfg, &items, Some(inbox), signals, r, w).await {
+        Ok(rep) => rep,
+        Err(e) => {
+            log("station", &format!("call {peer}: {e}"));
+            return 2;
+        }
+    };
+    adm.record_refusals("pulled");
     record_call(spool, peer, &names, &items, &rep);
     log(
         "station",
@@ -2905,6 +3271,7 @@ mod mail_item_tests {
                 policy: DeliveryPolicy::accept_all(),
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
+                limits: InboundLimits::OFF,
             };
             for d in [s.out(peer), s.inbox(), s.state()] {
                 fs::create_dir_all(d).unwrap();
@@ -2928,7 +3295,14 @@ mod mail_item_tests {
         let (yr, yw) = tokio::io::split(y);
         let (crep, rrep) = tokio::join!(
             session::call_exchange(&ccfg, &items, None, LinkSignals::default(), xr, xw),
-            Outbox::respond(None, &rcfg, &store_b, LinkSignals::default(), yr, yw)
+            Outbox::respond(
+                None,
+                &rcfg,
+                Inbox::all(&store_b),
+                LinkSignals::default(),
+                yr,
+                yw
+            )
         );
         let crep = crep.expect("session completes");
         record_answer(&b, &rrep);
@@ -3120,6 +3494,7 @@ mod station_custody_given_tests {
             root,
             sendmail: "/bin/false".into(),
             policy: DeliveryPolicy::accept_all(),
+            limits: InboundLimits::OFF,
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
         };
@@ -3190,7 +3565,7 @@ mod station_custody_given_tests {
             Outbox::respond(
                 Some(&outbox),
                 &rcfg,
-                &store_b,
+                Inbox::all(&store_b),
                 LinkSignals::default(),
                 yr,
                 yw
@@ -3212,6 +3587,16 @@ mod station_custody_given_tests {
         assert_eq!(accepted[0]["peer"], "A");
         assert_eq!(accepted[0]["impl"], "rust");
         assert_eq!(accepted[0]["direction"], "answered");
+        // Station #311 (ADR-026 §6): every record says what was proved about
+        // the peer; no 0.3 session yet, so unauthenticated.
+        assert_eq!(pulled[0]["peer_auth"], "unauthenticated");
+        assert_eq!(accepted[0]["peer_auth"], "unauthenticated");
+        let received = fs::read_to_string(a.state().join("custody-received.jsonl")).unwrap();
+        for line in received.lines() {
+            let rec: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(rec["peer_auth"], "unauthenticated", "{rec}");
+        }
+        assert!(!received.is_empty());
         for spool in [&a, &b] {
             assert!(
                 !spool.root.join("custody-given.jsonl").exists(),
@@ -3219,6 +3604,38 @@ mod station_custody_given_tests {
             );
             let _ = fs::remove_dir_all(&spool.root);
         }
+    }
+
+    /// Station #311: `--peer-auth` reaches both station configs; the mail
+    /// path refuses lab link keys (Primary's ruling, squad-ops #24).
+    #[test]
+    fn station_peer_auth_and_no_lab_keys() {
+        let args = Args::parse(&["--peer-auth".into(), "require".into()]).unwrap();
+        let (rcfg, ccfg) = station_configs(&args, "A").unwrap();
+        assert_eq!(rcfg.peer_auth, session::PeerAuth::Require);
+        assert_eq!(ccfg.peer_auth, session::PeerAuth::Require);
+        let none = Args::parse(&[]).unwrap();
+        let (rcfg, _) = station_configs(&none, "A").unwrap();
+        assert_eq!(rcfg.peer_auth, session::PeerAuth::Prefer);
+        let bad = Args::parse(&["--peer-auth".into(), "maybe".into()]).unwrap();
+        assert!(station_configs(&bad, "A").is_err());
+        let dir = std::env::temp_dir().join(format!("ocp-labkeys-{}", std::process::id()));
+        let lab = Args::parse(&["--lab-keys".into(), dir.to_string_lossy().into_owned()]).unwrap();
+        let e = station_configs(&lab, "A").unwrap_err();
+        assert!(e.contains("outside lab mode"), "{e}");
+        assert!(!dir.exists(), "no key made for the mail path");
+        // Lab subcommands make throwaway keys on first use.
+        let lab = Args::parse(&[
+            "--station".into(),
+            "B".into(),
+            "--lab-keys".into(),
+            dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let rcfg = responder_config(&lab).unwrap();
+        assert_eq!(rcfg.link_keys.as_ref().map(|k| k.station()), Some("B"));
+        assert!(dir.join("B.pub").exists() && dir.join("B.secret").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn queue_mail(dir: &Path, name: &str, body_len: usize) -> Vec<u8> {
@@ -3274,7 +3691,7 @@ mod station_custody_given_tests {
             Outbox::respond(
                 Some(&outbox),
                 &rcfg,
-                &store_b,
+                Inbox::all(&store_b),
                 LinkSignals::default(),
                 yr,
                 yw
@@ -3372,6 +3789,7 @@ mod handoff_evidence_tests {
                 root,
                 sendmail: script.to_string_lossy().into_owned(),
                 policy,
+                limits: InboundLimits::OFF,
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
             };
@@ -4402,5 +4820,334 @@ mod handoff_evidence_tests {
             assert_eq!(rec["fp"], fp);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod inbound_limits_tests {
+    //! Station #187 (with #124 folded in): inbound spool limits.
+    use super::*;
+    use oceanmail_station::ocp::wire::{fingerprint, CustodyStatus, OfferEntry};
+
+    fn spool(tag: &str, limits: InboundLimits) -> (Spool, ItemStore) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-limits-{}-{nanos}-{tag}",
+            std::process::id()
+        ));
+        let spool = Spool {
+            root,
+            sendmail: "/bin/false".into(),
+            policy: DeliveryPolicy::accept_all(),
+            limits,
+            held_logged: Default::default(),
+            sendmail_timeout: Duration::from_secs(120),
+        };
+        for d in [spool.inbox(), spool.state(), spool.delivered()] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let store = ItemStore::open(spool.inbox()).unwrap();
+        (spool, store)
+    }
+
+    fn only(f: impl FnOnce(&mut InboundLimits)) -> InboundLimits {
+        let mut l = InboundLimits::OFF;
+        f(&mut l);
+        l
+    }
+
+    fn data(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
+    }
+
+    fn entry(d: &[u8]) -> OfferEntry {
+        OfferEntry {
+            fp: fingerprint(d),
+            size: d.len() as u64,
+            band: 1,
+            flags: 0,
+        }
+    }
+
+    /// Hold `d` complete, with custody given by `peer`.
+    fn hold(spool: &Spool, store: &ItemStore, d: &[u8], peer: &str) {
+        let fp = fingerprint(d);
+        store.write(&fp, 0, d).unwrap();
+        store.finish(&fp, d.len() as u64).unwrap();
+        fs::write(
+            spool.delivered().join(format!("{}.from", hex(&fp))),
+            format!("{peer}\n"),
+        )
+        .unwrap();
+    }
+
+    fn refused(spool: &Spool) -> Vec<serde_json::Value> {
+        fs::read_to_string(spool.refused_log())
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn defaults_are_on_and_zero_turns_each_off() {
+        let a = Args::parse(&[]).unwrap();
+        let l = InboundLimits::from_args(&a).unwrap();
+        assert_eq!(l, InboundLimits::DEFAULT);
+        assert!(l.peer_items > 0 && l.peer_bytes > 0 && l.total_items > 0);
+        assert!(l.total_bytes > 0 && l.min_free_bytes > 0);
+        let argv: Vec<String> = [
+            "--max-peer-items",
+            "0",
+            "--max-peer-bytes",
+            "0",
+            "--max-total-items",
+            "0",
+            "--max-total-bytes",
+            "0",
+            "--min-free-bytes",
+            "0",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(InboundLimits::from_args(&Args::parse(&argv).unwrap())
+            .unwrap()
+            .is_off());
+        let bad: Vec<String> = ["--max-peer-items", "x"].map(String::from).to_vec();
+        assert!(InboundLimits::from_args(&Args::parse(&bad).unwrap()).is_err());
+    }
+
+    #[test]
+    fn under_every_limit_the_item_is_wanted_and_its_offer_recorded() {
+        let (sp, store) = spool("under", InboundLimits::DEFAULT);
+        hold(&sp, &store, &data(100, 1), "P");
+        let d = data(200, 2);
+        let adm = Admission::new(&sp, &store, "P");
+        assert!(adm.admit(&entry(&d)));
+        assert_eq!(sp.offers(&hex(&fingerprint(&d))), vec![("P".into(), 200)]);
+        adm.record_refusals("answered");
+        assert!(refused(&sp).is_empty());
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    #[test]
+    fn per_peer_limits_refuse_that_peer_only() {
+        let (sp, store) = spool("peer", only(|l| l.peer_items = 2));
+        hold(&sp, &store, &data(10, 1), "P");
+        hold(&sp, &store, &data(10, 2), "P");
+        let d = data(10, 3);
+        let p = Admission::new(&sp, &store, "P");
+        assert!(!p.admit(&entry(&d)), "P holds 2 of 2");
+        p.record_refusals("answered");
+        let r = refused(&sp);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["peer"], "P");
+        assert_eq!(r[0]["status"], 2);
+        assert!(r[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("peer item limit"));
+        assert!(
+            sp.offers(&hex(&fingerprint(&d))).is_empty(),
+            "nothing written"
+        );
+        assert!(
+            Admission::new(&sp, &store, "Q").admit(&entry(&d)),
+            "Q holds none"
+        );
+        let _ = fs::remove_dir_all(&sp.root);
+
+        let (sp, store) = spool("peerb", only(|l| l.peer_bytes = 25));
+        hold(&sp, &store, &data(20, 1), "P");
+        assert!(!Admission::new(&sp, &store, "P").admit(&entry(&data(6, 2))));
+        assert!(Admission::new(&sp, &store, "P").admit(&entry(&data(5, 2))));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    #[test]
+    fn total_limits_count_every_peer() {
+        let (sp, store) = spool("total", only(|l| l.total_bytes = 100));
+        hold(&sp, &store, &data(60, 1), "P");
+        hold(&sp, &store, &data(30, 2), "Q");
+        let adm = Admission::new(&sp, &store, "R");
+        assert!(!adm.admit(&entry(&data(11, 3))));
+        assert!(adm.admit(&entry(&data(10, 4))));
+        adm.record_refusals("pulled");
+        let r = refused(&sp);
+        assert!(r[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("total byte limit"));
+        assert_eq!(r[0]["direction"], "pulled");
+        let _ = fs::remove_dir_all(&sp.root);
+
+        let (sp, store) = spool("totali", only(|l| l.total_items = 2));
+        hold(&sp, &store, &data(1, 1), "P");
+        hold(&sp, &store, &data(1, 2), "Q");
+        assert!(!Admission::new(&sp, &store, "R").admit(&entry(&data(1, 3))));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    #[test]
+    fn items_in_one_offer_add_up() {
+        let (sp, store) = spool("addup", only(|l| l.total_items = 2));
+        let adm = Admission::new(&sp, &store, "P");
+        assert!(adm.admit(&entry(&data(5, 1))));
+        assert!(adm.admit(&entry(&data(5, 2))));
+        assert!(!adm.admit(&entry(&data(5, 3))));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    #[test]
+    fn free_disk_floor_refuses_and_a_low_floor_admits() {
+        let (sp, store) = spool("floor", only(|l| l.min_free_bytes = u64::MAX / 2));
+        let adm = Admission::new(&sp, &store, "P");
+        assert!(!adm.admit(&entry(&data(10, 1))));
+        adm.record_refusals("answered");
+        assert!(refused(&sp)[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("free disk floor"));
+        let _ = fs::remove_dir_all(&sp.root);
+        let (sp, store) = spool("floorok", only(|l| l.min_free_bytes = 1));
+        assert!(Admission::new(&sp, &store, "P").admit(&entry(&data(10, 1))));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #124 AC 2: a partial item counts at its offered size, so a
+    /// resume cannot push the store past a limit, and resuming it adds
+    /// nothing.
+    #[test]
+    fn partial_item_counts_at_its_offered_size() {
+        let (sp, store) = spool("partial", only(|l| l.total_bytes = 1500));
+        let big = data(1000, 1);
+        assert!(Admission::new(&sp, &store, "P").admit(&entry(&big)));
+        store.write(&fingerprint(&big), 0, &big[..10]).unwrap(); // the link broke
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(!adm.admit(&entry(&data(600, 2))), "1000 + 600 > 1500");
+        assert!(adm.admit(&entry(&data(500, 3))), "1000 + 500 = 1500");
+        // The resume of the partial adds nothing, even with the store full.
+        assert!(Admission::new(&sp, &store, "P").admit(&entry(&big)));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    #[test]
+    fn items_handed_to_postfix_no_longer_count() {
+        let (sp, store) = spool("handed", only(|l| l.total_items = 1));
+        let d = data(10, 1);
+        hold(&sp, &store, &d, "P");
+        assert!(!Admission::new(&sp, &store, "P").admit(&entry(&data(10, 2))));
+        fs::write(sp.delivered().join(hex(&fingerprint(&d))), "").unwrap();
+        assert!(Admission::new(&sp, &store, "P").admit(&entry(&data(10, 2))));
+        assert!(
+            store.is_complete(&fingerprint(&d)),
+            "held items are never deleted"
+        );
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #124 AC 1 and 3: both the responder (answered) and the
+    /// caller (0.2 pull) path refuse an over-limit item with CUSTODY 2,
+    /// want none of it, write nothing for it, and the refusal reaches
+    /// `state/custody-given.jsonl` like any other CUSTODY 2 record.
+    #[tokio::test]
+    async fn both_paths_refuse_over_limit_items_with_custody_2() {
+        // A calls B. Each holds one item from the other already, limit 1.
+        let lim = only(|l| l.peer_items = 1);
+        let (a, store_a) = spool("a", lim);
+        let (b, store_b) = spool("b", lim);
+        hold(&a, &store_a, &data(10, 1), "B");
+        hold(&b, &store_b, &data(10, 2), "A");
+        for (sp, peer) in [(&a, "B"), (&b, "A")] {
+            fs::create_dir_all(sp.out(peer)).unwrap();
+        }
+        let up = mail_item("a@a.test", &["b@b.test".into()], b"Subject: up\n\nhi\n");
+        let down = mail_item("b@b.test", &["a@a.test".into()], b"Subject: down\n\nhi\n");
+        fs::write(a.out("B").join("m1"), &up).unwrap();
+        fs::write(b.out("A").join("m2"), &down).unwrap();
+        let ccfg = CallerConfig::new("A", 1, false);
+        let rcfg = ResponderConfig::new("B", 1, false);
+        let (names, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        let outbox = Outbox {
+            dir: b.out("A"),
+            sent: b.sent("A"),
+        };
+        let (adm_a, adm_b) = (
+            Admission::new(&a, &store_a, "B"),
+            Admission::new(&b, &store_b, "A"),
+        );
+        let (fa, fb) = (
+            |e: &OfferEntry| adm_a.admit(e),
+            |e: &OfferEntry| adm_b.admit(e),
+        );
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (xr, xw) = tokio::io::split(x);
+        let (yr, yw) = tokio::io::split(y);
+        let (crep, rrep) = tokio::join!(
+            session::call_exchange(
+                &ccfg,
+                &items,
+                Some(Inbox::admitting(&store_a, &fa)),
+                LinkSignals::default(),
+                xr,
+                xw
+            ),
+            Outbox::respond(
+                Some(&outbox),
+                &rcfg,
+                Inbox::admitting(&store_b, &fb),
+                LinkSignals::default(),
+                yr,
+                yw
+            )
+        );
+        let crep = crep.expect("items accepted");
+        adm_a.record_refusals("pulled");
+        adm_b.record_refusals("answered");
+        record_call(&a, "B", &names, &items, &crep);
+        record_answer(&b, &rrep);
+
+        // Responder path: A's item is refused at B and nothing is written.
+        assert_eq!(crep.custody, vec![Some(CustodyStatus::Refused)]);
+        assert_eq!(rrep.wanted, 0);
+        assert_eq!(crep.item_bytes_sent, 0);
+        // Caller path: B's item is refused at A and nothing is written.
+        assert_eq!(crep.wanted_from_peer, 0);
+        assert_eq!(rrep.outbound_custody, vec![Some(CustodyStatus::Refused)]);
+        assert_eq!(rrep.item_bytes_sent, 0);
+        for (sp, store, d, peer, dir) in [
+            (&a, &store_a, &down, "B", "pulled"),
+            (&b, &store_b, &up, "A", "answered"),
+        ] {
+            let fp = fingerprint(d);
+            assert_eq!(store.have(&fp), 0);
+            assert!(!store.is_complete(&fp));
+            assert!(sp.offers(&hex(&fp)).is_empty());
+            let given: Vec<serde_json::Value> = fs::read_to_string(sp.given_log())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(given.len(), 1);
+            assert_eq!(given[0]["fp"], hex(&fp));
+            assert_eq!(given[0]["status"], 2);
+            assert_eq!(given[0]["direction"], dir);
+            let r = refused(sp);
+            assert_eq!(r.len(), 1);
+            assert_eq!(r[0]["peer"], peer);
+            assert_eq!(r[0]["fp"], hex(&fp));
+            assert_eq!(r[0]["direction"], dir);
+        }
+        // Nothing already held was touched.
+        assert!(store_a.is_complete(&fingerprint(&data(10, 1))));
+        assert!(store_b.is_complete(&fingerprint(&data(10, 2))));
+        // The refused item stays queued at A for a later call.
+        assert!(a.out("B").join("m1").exists());
+        for sp in [&a, &b] {
+            let _ = fs::remove_dir_all(&sp.root);
+        }
     }
 }
