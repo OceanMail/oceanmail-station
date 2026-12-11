@@ -707,11 +707,20 @@ pub fn want_all(_: &OfferEntry) -> bool {
     true
 }
 
+/// Receiver admission check (station #187): called once for each item
+/// `select` would want, in offer order, just before it is wanted. `false`
+/// refuses it: CUSTODY 2, not wanted, nothing written for it. The caller
+/// keeps any running totals (several items in one OFFER add up) and the
+/// reason. Items already held complete never reach it.
+pub type Admit<'a> = &'a (dyn Fn(&OfferEntry) -> bool + Send + Sync);
+
 /// Where received items go, and which offered items to take.
 #[derive(Clone, Copy)]
 pub struct Inbox<'a> {
     pub store: &'a ItemStore,
     pub select: Select<'a>,
+    /// `None` admits every selected item (no limits).
+    pub admit: Option<Admit<'a>>,
 }
 
 impl<'a> Inbox<'a> {
@@ -719,6 +728,15 @@ impl<'a> Inbox<'a> {
         Self {
             store,
             select: &want_all,
+            admit: None,
+        }
+    }
+
+    /// As `all`, with an admission check (station #187).
+    pub fn admitting(store: &'a ItemStore, admit: Admit<'a>) -> Self {
+        Self {
+            admit: Some(admit),
+            ..Self::all(store)
         }
     }
 }
@@ -747,13 +765,17 @@ struct Plan {
 /// that needs no transfer would be a durable change for the OFFER
 /// (ADR-026 §2), so such items go to [`Plan::deferred`] instead.
 fn plan_wants(
-    store: &ItemStore,
+    inbox: Inbox<'_>,
     offer: &[OfferEntry],
     sealing: bool,
     max_item_bytes: Option<u64>,
-    select: Select<'_>,
     defer: bool,
 ) -> std::io::Result<Plan> {
+    let Inbox {
+        store,
+        select,
+        admit,
+    } = inbox;
     let mut p = Plan::default();
     let mut first_of: HashMap<Fingerprint, u64> = HashMap::new();
     for (i, e) in offer.iter().enumerate() {
@@ -796,6 +818,9 @@ fn plan_wants(
             p.initial.push((i, CustodyStatus::Refused, false));
         } else if !select(e) {
             p.declined += 1 + p.followers.get(&i).map_or(0, Vec::len);
+        } else if admit.is_some_and(|ok| !ok(e)) {
+            // Over a receiver limit (station #187): refused, never wanted.
+            p.initial.push((i, CustodyStatus::Refused, false));
         } else {
             let have = store.have(&e.fp);
             p.expect.insert(i, have);
@@ -1382,11 +1407,10 @@ where
     }
     rep.offered = offer.len();
     let mut plan = plan_wants(
-        inbox.store,
+        inbox,
         &offer,
         cfg.sealing,
         cfg.max_item_bytes,
-        inbox.select,
         handshake.is_some(),
     )
     .map_err(io_stop)?;
@@ -1840,15 +1864,9 @@ where
         }
         rep.peer_offered = offer.len();
         let plan = match inbox {
-            Some(ib) => plan_wants(
-                ib.store,
-                &offer,
-                cfg.sealing,
-                cfg.max_item_bytes,
-                ib.select,
-                false,
-            )
-            .map_err(io_stop)?,
+            Some(ib) => {
+                plan_wants(ib, &offer, cfg.sealing, cfg.max_item_bytes, false).map_err(io_stop)?
+            }
             None => Plan {
                 declined: offer.len(),
                 ..Plan::default()
