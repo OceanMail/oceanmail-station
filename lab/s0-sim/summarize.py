@@ -55,6 +55,8 @@ def main():
             "occupancy_s_per_kb": r.get("occupancy_s_per_delivered_kb"),
             "tnc_up_per_object": r.get("tnc_up_per_object"),
             "tnc_up_total": r.get("tnc_bytes_up_total"),
+            # absent in results written before station #114: shown as "–"
+            "resent_item_bytes_received": r.get("resent_item_bytes_received"),
             "attempts": len((r.get("hop_results") or [{}])[0].get("attempts", [])) if r.get("hop_results") else None,
             "late_blocks": (r.get("sim_final") or {}).get("late_blocks"),
         })
@@ -105,16 +107,20 @@ def main():
         base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and x["arm"] == r["arm"]
                 and x["profile"] == r["profile"] and x["workload"] == r["workload"] and x["completion"] == 1.0
                 and x["tnc_up_total"]]
-        r["resume_waste_bytes"] = (r["tnc_up_total"] - statistics.median(base)) if base and r["tnc_up_total"] else None
+        # TNC writes, not air: includes bytes Mercury discarded on link loss
+        r["tnc_write_excess_bytes"] = (r["tnc_up_total"] - statistics.median(base)) if base and r["tnc_up_total"] else None
         r["baseline_n"] = len(base)
     if drops:
         out += ["", "Forced drop during the 100 KB attachment (channel blacked out until the session dropped):", "",
-                "| Arm | Profile | Drop at | Seed | Completion | Extra bytes vs no-drop median (resume waste) | Attempts | Duplicates |",
-                "|---|---|---|---|---|---|---|---|"]
+                "| Arm | Profile | Drop at | Seed | Completion | Extra TNC bytes written vs no-drop median | "
+                "Item bytes the receiver got twice | Attempts | Duplicates |",
+                "|---|---|---|---|---|---|---|---|---|"]
         for r in sorted(drops, key=lambda x: (x["arm"], x["drop_at"], x["seed"])):
-            out.append("| %s | %s | %d%% | %d | %.0f%% | %s | %s | %s |" % (
+            out.append("| %s | %s | %d%% | %d | %.0f%% | %s | %s | %s | %s |" % (
                 r["arm"], r["profile"], int(r["drop_at"] * 100), r["seed"], 100 * (r["completion"] or 0),
-                r["resume_waste_bytes"], r["attempts"], r["duplicates"]))
+                r["tnc_write_excess_bytes"],
+                "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
+                r["attempts"], r["duplicates"]))
     md = "\n".join(out) + "\n"
     if a.md:
         open(a.md, "w").write(md)
