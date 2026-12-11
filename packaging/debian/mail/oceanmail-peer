@@ -56,14 +56,14 @@ cmd="${1:-}"
 case "$cmd" in
 add)
     need_setup
-    NAME="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+    NAME="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
     [ $# -gt 0 ] && shift
     DOMAIN=""
     DEFAULT=0
     while [ $# -gt 0 ]; do
         case "$1" in
-            --mail-domain) DOMAIN="$(printf '%s' "${2:-}" | tr 'A-Z' 'a-z')"; shift 2 ;;
-            --mail-domain=*) DOMAIN="$(printf '%s' "${1#*=}" | tr 'A-Z' 'a-z')"; shift ;;
+            --mail-domain) DOMAIN="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
+            --mail-domain=*) DOMAIN="$(printf '%s' "${1#*=}" | tr '[:upper:]' '[:lower:]')"; shift ;;
             --default-route) DEFAULT=1; shift ;;
             *) usage ;;
         esac
@@ -91,7 +91,7 @@ add)
     ;;
 remove)
     need_setup
-    NAME="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+    NAME="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
     valid_grid_name "$NAME" || usage
     [ -d "$OCP_SPOOL/out/$NAME" ] || die "no such peer: $NAME"
     strip_peer "$NAME"

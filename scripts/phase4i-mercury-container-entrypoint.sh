@@ -17,7 +17,7 @@ cleanup() {
     if [[ -n "$PID_A" ]]; then kill "$PID_A" >/dev/null 2>&1 || true; fi
     if [[ -n "$PID_B" ]]; then kill "$PID_B" >/dev/null 2>&1 || true; fi
     for id in "${MODULE_IDS[@]:-}"; do
-        [[ -n "$id" ]] && pactl unload-module "$id" >/dev/null 2>&1 || true
+        if [[ -n "$id" ]]; then pactl unload-module "$id" >/dev/null 2>&1 || true; fi
     done
     pulseaudio -k >/dev/null 2>&1 || true
     rm -f "$HOST_TMP/oceanmail-mercury-ready"
