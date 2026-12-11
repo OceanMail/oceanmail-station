@@ -43,6 +43,7 @@ Historical handoff files remain useful for evidence lineage and design history, 
 - [`PHASE4J_AUTH_FOUNDATION.md`](PHASE4J_AUTH_FOUNDATION.md) — loopback-only laboratory authentication foundation (server-derived identity endpoints); not production identity.
 - [`DEVICE_PAIRING.md`](DEVICE_PAIRING.md) — ADR-013 crew-device pairing, device-key access tokens, admin device management and the optional TLS LAN listener.
 - [`STATION_STATUS_API.md`](STATION_STATUS_API.md) — laboratory read API for link/radio status and the evidence trail; no write paths.
+- [`STATION_WEB_UI.md`](STATION_WEB_UI.md) — built-in read-only Station web UI preview (operator overview, compact watch) and the lab-host runbook.
 - [`ARCHITECTURE_SUPPORT.md`](ARCHITECTURE_SUPPORT.md) — supported build targets (x86_64 for development/CI, aarch64 for onboard Stations) and how CI covers both.
 - [`DEPLOYMENT_HARDWARE_NETWORKING.md`](DEPLOYMENT_HARDWARE_NETWORKING.md) — Station role model, reference hardware profiles and networking behavior (local AP, not a general Internet router).
 - [`DEVELOPMENT_ENVIRONMENT.md`](DEVELOPMENT_ENVIRONMENT.md) — Debian/Linux as the default Station development and integration environment.
