@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- `oceanmail-ocp station` stops cleanly on SIGTERM/SIGINT: no new call starts, a running session gets `--stop-grace-s` (default 30) to finish and then ends as a link loss with its custody recorded, the TNC session is disconnected, the reason is logged and the process exits 0; a second signal exits 1 at once (station #130).
 - CI: `shellcheck.yml` lints the packaging and lab shell scripts with pinned ShellCheck 0.10.0 on PRs that touch them (informational, not a required check). Existing findings fixed, or suppressed on the line with a reason; `oceanmail-station-setup` waits for #113. `oceanmail-radio-setup --disable` had its SC2086 suppression on the wrong line, now moved back to the `systemctl disable` it was written for. (station #144)
 - `repair_store::DurableRepairs`: applies each ADR-005 delivery-repair event and saves the new state in the same transaction, returning load and save errors; restart test covers probe, back-off and re-injection (#159).
 - `scheduler_store::DurableScheduler`: route backoff and Band 2 fairness state saved to the scheduler store after every change, with failed saves returned as errors (station #158). Not wired into the daemon yet (#7/#21).
