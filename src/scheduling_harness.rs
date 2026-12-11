@@ -13,13 +13,33 @@
 //! run of this harness as transport, throughput, or scheduler field
 //! evidence (see AGENTS.md's evidence-truthfulness rules).
 //!
-//! A scenario may carry a `capacity_tier_label`
-//! (`docs/decisions/ADR-007-hf-link-capacity-tiers-and-survival-mode.md`)
-//! purely as evidence metadata echoed into the trace. This harness does
-//! **not** implement ADR-007's tier-based eligibility/cost gating; a
-//! "survival" label documents a scenario author's assumption, not an
-//! enforced rule. Capacity-tier eligibility remains separate, outstanding
-//! work.
+//! A scenario carries a `capacity_tier_label` as evidence metadata echoed
+//! into the trace. On its own the label is only a scenario author's
+//! assumption, not an enforced rule.
+//!
+//! ## ADR-007 capacity tiers (station #178)
+//!
+//! A scenario may also configure real tiers with
+//! [`Harness::with_capacity_tiers`]: `capacity_tier::TierThresholds`,
+//! `TierWeights` and an estimator window. Each tick's scripted
+//! [`Tick::throughput`] samples go into the real `TierEstimator`, and the
+//! tier it derives is applied that tick:
+//! - Eligibility: `capacity_tier::tier_allows` runs on every classified
+//!   candidate, so survival defers Background work only. Band 1 control,
+//!   route setup, ordinary mail and Emergency stay eligible.
+//! - Cost: each Band 2 item's airtime is replaced by
+//!   `TierWeights::scaled` (relay items are those in `Group::Relay`)
+//!   before `band2_fairness::select_band2` sees it, keeping whether it was
+//!   measured or estimated.
+//! - Unknown: until a sample with elapsed time arrives, the tier is unknown.
+//!   The trace reports it as unknown (`capacity_tier: null`) and the harness
+//!   applies the survival tier, the most conservative one, rather than
+//!   treating an unmeasured link as normal.
+//!
+//! The samples are scripted. Derived tiers, scaled costs and selections are
+//! SIMULATOR bookkeeping, not throughput, airtime or RF evidence. Not
+//! modelled: measuring throughput from OCP (station #19), ADR-007's
+//! per-message survival relay rule, and daemon wiring.
 //!
 //! Each tick's `WorkKind`s are run through the real `classify::classify`,
 //! not hand-built `TrafficClass` values, so this harness actually
@@ -93,7 +113,13 @@
 //! `Stored` here means only that the modelled peer holds every byte, never
 //! delivery (ADR-005).
 
-use crate::band2_fairness::{self, FairnessLedger, Item as Band2Item, Selection, SelectionPolicy};
+use crate::band2_fairness::{
+    self, AirtimeCost, FairnessLedger, Group, Item as Band2Item, Selection, SelectionPolicy,
+};
+use crate::capacity_tier::{
+    self, CapacityTier, ThroughputSample, TierEstimator, TierPolicyError, TierThresholds,
+    TierWeights,
+};
 use crate::classify::{self, AuthorizedEmergency, Candidate, ServerPromotion, WorkKind};
 use crate::lease::{Decision, LeaseController, LeasePolicy, Work};
 use crate::ocp::session::SessionEnd;
@@ -132,6 +158,10 @@ pub struct Tick {
     pub route_outcome: Option<(RouteId, AttemptOutcome)>,
     /// One scripted OCP session event this tick. See [`OcpEvent`].
     pub ocp: Option<OcpEvent>,
+    /// Scripted delivered-throughput samples, recorded into the tier
+    /// estimator at the start of this tick. Ignored unless the harness was
+    /// built [`Harness::with_capacity_tiers`].
+    pub throughput: Vec<ThroughputSample>,
 }
 
 /// A scripted OCP session event (station #160). Byte budgets are
@@ -436,6 +466,19 @@ pub struct TraceEvent {
     pub control_used_ms: u64,
     pub route_outcome_note: Option<String>,
     pub ocp: Option<OcpOutcome>,
+    /// ADR-007 tier number the estimator derived this tick; `None` when no
+    /// tiers are configured or no sample has elapsed time yet (unknown).
+    pub capacity_tier: Option<u8>,
+    /// Tier number actually applied: the derived tier, or 0 (survival) for
+    /// an unknown tier. `None` when no tiers are configured.
+    pub capacity_tier_applied: Option<u8>,
+    /// Delivered bits per second over the estimator window, if known.
+    pub delivered_bps: Option<u64>,
+    /// Whether `tier_allows` deferred any Background candidate this tick.
+    pub background_deferred: bool,
+    /// Band 2 cost per item offered to selection, in ms (tier-scaled when
+    /// tiers are configured).
+    pub band2_costs_ms: Vec<(String, u64)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -467,6 +510,7 @@ pub struct Harness {
     routes: RouteAttemptTracker,
     teardown_reserve: Duration,
     ocp: OcpModel,
+    tiers: Option<(TierEstimator, TierWeights)>,
 }
 
 impl Harness {
@@ -483,7 +527,20 @@ impl Harness {
             routes: RouteAttemptTracker::new(route_policy),
             teardown_reserve,
             ocp: OcpModel::new(),
+            tiers: None,
         }
+    }
+
+    /// Apply ADR-007 capacity tiers from scripted throughput (station #178).
+    /// `window` is the estimator's sample window.
+    pub fn with_capacity_tiers(
+        mut self,
+        thresholds: TierThresholds,
+        weights: TierWeights,
+        window: usize,
+    ) -> Result<Self, TierPolicyError> {
+        self.tiers = Some((TierEstimator::new(thresholds, window)?, weights));
+        Ok(self)
     }
 
     /// Put one OCP mail item in the modelled outbound queue. Idempotent per
@@ -519,6 +576,24 @@ impl Harness {
         for (index, tick) in ticks.into_iter().enumerate() {
             let elapsed = tick.elapsed;
 
+            // ADR-007: derive this tick's tier from the scripted samples.
+            // An unknown tier is reported as unknown and applied as
+            // survival, never as a normal link.
+            let mut derived: Option<CapacityTier> = None;
+            let mut delivered_bps = None;
+            if let Some((estimator, _)) = self.tiers.as_mut() {
+                for sample in &tick.throughput {
+                    estimator.record(*sample);
+                }
+                derived = estimator.tier();
+                delivered_bps = estimator.delivered_bps();
+            }
+            let applied = self
+                .tiers
+                .as_ref()
+                .map(|_| derived.unwrap_or(CapacityTier::Survival));
+            let mut background_deferred = false;
+
             let mut candidates: Vec<Candidate> = tick
                 .work_kinds
                 .iter()
@@ -526,12 +601,21 @@ impl Harness {
                 // `Tick::route_setup_candidate`, the only checked path.
                 .filter(|(kind, _)| !matches!(kind, WorkKind::NecessaryRouteSetup))
                 .filter_map(|(kind, promotion)| classify::classify(kind, promotion.as_ref()).ok())
+                .filter(|class| {
+                    let allowed = applied.is_none_or(|t| capacity_tier::tier_allows(t, *class));
+                    background_deferred |= !allowed;
+                    allowed
+                })
                 .map(Candidate::Classified)
                 .collect();
             if let Some(route) = &tick.route_setup_candidate {
                 if matches!(self.admit_route(route, elapsed), Admission::Admit) {
                     if let Ok(class) = classify::classify(&WorkKind::NecessaryRouteSetup, None) {
-                        candidates.push(Candidate::Classified(class));
+                        // tier_allows never defers route setup; checked
+                        // anyway so the rule lives in one place.
+                        if applied.is_none_or(|t| capacity_tier::tier_allows(t, class)) {
+                            candidates.push(Candidate::Classified(class));
+                        }
                     }
                 }
             }
@@ -554,6 +638,11 @@ impl Harness {
                 control_used_ms: ms(self.lease.control_used()),
                 route_outcome_note: None,
                 ocp: None,
+                capacity_tier: derived.map(CapacityTier::number),
+                capacity_tier_applied: applied.map(CapacityTier::number),
+                delivered_bps,
+                background_deferred,
+                band2_costs_ms: Vec::new(),
             };
             let payload_granted = matches!(
                 decision,
@@ -573,6 +662,25 @@ impl Harness {
                         let usable = max_duration - reserve;
                         event.teardown_reserved_ms = ms(reserve);
 
+                        let mut items = tick.band2_items;
+                        if let (Some((_, weights)), Some(tier)) = (self.tiers.as_ref(), applied) {
+                            for item in &mut items {
+                                let relay = item.scope.group == Group::Relay;
+                                item.cost = match item.cost {
+                                    AirtimeCost::Measured(d) => {
+                                        AirtimeCost::Measured(weights.scaled(d, tier, relay))
+                                    }
+                                    AirtimeCost::Estimated(d) => {
+                                        AirtimeCost::Estimated(weights.scaled(d, tier, relay))
+                                    }
+                                };
+                            }
+                        }
+                        event.band2_costs_ms = items
+                            .iter()
+                            .map(|i| (i.id.clone(), ms(i.cost.duration())))
+                            .collect();
+
                         let Selection {
                             selected,
                             used,
@@ -581,7 +689,7 @@ impl Harness {
                             &mut self.band2_ledger,
                             &self.band2_policy,
                             elapsed,
-                            tick.band2_items,
+                            items,
                             usable,
                         );
                         event.band2_selected = selected;
@@ -1267,5 +1375,214 @@ mod tests {
         assert_eq!(value["capacity_tier_label"], "survival-tier0-label-only");
         assert_eq!(value["events"][0]["decision"], "Payload");
         assert_eq!(value["events"][0]["band2_selected"][0], "m1");
+    }
+
+    // --- ADR-007 capacity tiers (station #178) -------------------------------
+
+    /// Payload 800/400/200/120/100 %, relay on top 1000/400/200/100/100 %.
+    fn tiered(lease_ms: u64) -> Harness {
+        harness(lease_ms, lease_ms.min(40), 0)
+            .with_capacity_tiers(
+                TierThresholds::adr007_initial(),
+                TierWeights::new([800, 400, 200, 120, 100], [1_000, 400, 200, 100, 100]).unwrap(),
+                1,
+            )
+            .unwrap()
+    }
+
+    /// `bps` delivered over one second.
+    fn rate(bps: u64) -> ThroughputSample {
+        ThroughputSample {
+            delivered_bytes: bps / 8,
+            elapsed: Duration::from_secs(1),
+        }
+    }
+
+    fn relay_item(id: &str, cost_ms: u64) -> Item {
+        let mut item = body_item(id, cost_ms);
+        item.scope = Scope {
+            group: Group::Relay,
+            identity: "peer-b".to_string(),
+        };
+        item
+    }
+
+    #[test]
+    fn survival_defers_background_but_not_band1_control() {
+        let mut h = tiered(100);
+        let mut t0 = tick(0);
+        t0.throughput = vec![rate(80)]; // < 0.1 kbps: Tier 0
+        t0.work_kinds = vec![
+            (WorkKind::BackgroundBroadcast, None),
+            (WorkKind::GridDiscovery, None),
+        ];
+        let mut t1 = tick(10);
+        t1.work_kinds = vec![(WorkKind::BackgroundBroadcast, None)];
+        let trace = h.run("survival-tier0", vec![t0, t1]);
+        assert_eq!(trace.events[0].capacity_tier, Some(0));
+        assert_eq!(trace.events[0].delivered_bps, Some(80));
+        assert!(trace.events[0].background_deferred);
+        assert_eq!(trace.events[0].decision, "Control");
+        // Background alone in survival: nothing eligible, the lease releases.
+        assert!(trace.events[1].background_deferred);
+        assert_eq!(trace.events[1].decision, "Release");
+    }
+
+    #[test]
+    fn background_runs_once_the_tier_recovers() {
+        let mut h = tiered(100);
+        let mut t0 = tick(0);
+        t0.throughput = vec![rate(500)]; // Tier 2
+        t0.work_kinds = vec![(WorkKind::BackgroundBroadcast, None)];
+        let trace = h.run("constrained-tier2", vec![t0]);
+        assert_eq!(trace.events[0].capacity_tier, Some(2));
+        assert!(!trace.events[0].background_deferred);
+        assert_eq!(trace.events[0].decision, "Background");
+    }
+
+    #[test]
+    fn survival_keeps_route_setup_and_mail_eligible() {
+        let mut h = tiered(100);
+        let mut t0 = tick(0);
+        t0.throughput = vec![rate(10)];
+        t0.route_setup_candidate = Some("route-a".into());
+        let trace = h.run("survival-tier0", vec![t0]);
+        assert_eq!(trace.events[0].decision, "RouteSetup");
+
+        let mut h = tiered(100);
+        let mut t0 = tick(0);
+        t0.throughput = vec![rate(10)];
+        t0.work_kinds = vec![(WorkKind::AccountMailPayload, None)];
+        t0.band2_items = vec![body_item("m1", 5)];
+        let trace = h.run("survival-tier0", vec![t0]);
+        assert_eq!(trace.events[0].capacity_tier, Some(0));
+        assert_eq!(trace.events[0].decision, "Payload");
+        assert_eq!(trace.events[0].band2_selected, vec!["m1"]);
+    }
+
+    #[test]
+    fn relay_cost_rises_faster_than_payload_cost_as_the_tier_falls() {
+        let costs = |bps: u64| {
+            let mut h = tiered(1_000);
+            let mut t0 = tick(0);
+            t0.throughput = vec![rate(bps)];
+            t0.work_kinds = vec![(WorkKind::AccountMailPayload, None)];
+            t0.band2_items = vec![body_item("local", 10), relay_item("relay", 10)];
+            let trace = h.run("tier-costs", vec![t0]);
+            let c: HashMap<String, u64> = trace.events[0].band2_costs_ms.iter().cloned().collect();
+            (c["local"], c["relay"])
+        };
+        let tiers = [5_000, 2_000, 500, 200, 50]; // Tier 4 down to Tier 0
+        let seen: Vec<(u64, u64)> = tiers.iter().map(|&b| costs(b)).collect();
+        assert_eq!(
+            seen,
+            vec![(10, 10), (12, 12), (20, 40), (40, 160), (80, 800)]
+        );
+        for w in seen.windows(2) {
+            let (pay_up, relay_up) = (w[1].0 * w[0].1, w[1].1 * w[0].0);
+            assert!(
+                relay_up >= pay_up,
+                "relay ratio must rise at least as fast: {w:?}"
+            );
+        }
+        assert!(seen[4].1 / seen[0].1 > seen[4].0 / seen[0].0);
+    }
+
+    #[test]
+    fn scaled_cost_changes_what_fits_a_turn() {
+        // 30 ms usable. At Tier 4 both 10 ms items fit (20 ms); at Tier 2
+        // the local item costs 20 ms and fits, the relay item 40 ms does not.
+        let run = |bps: u64| {
+            let mut h = tiered(30);
+            let mut t0 = tick(0);
+            t0.throughput = vec![rate(bps)];
+            t0.work_kinds = vec![(WorkKind::AccountMailPayload, None)];
+            t0.band2_items = vec![body_item("local", 10), relay_item("relay", 10)];
+            let mut sel = h.run("fit", vec![t0]).events.remove(0).band2_selected;
+            sel.sort();
+            sel
+        };
+        assert_eq!(run(5_000), vec!["local", "relay"]);
+        assert_eq!(run(500), vec!["local"]);
+    }
+
+    #[test]
+    fn unknown_tier_is_reported_unknown_and_applied_as_survival() {
+        let mut h = tiered(1_000);
+        let mut t0 = tick(0);
+        // A zero-length span is no evidence.
+        t0.throughput = vec![ThroughputSample {
+            delivered_bytes: 1_000,
+            elapsed: Duration::ZERO,
+        }];
+        t0.work_kinds = vec![
+            (WorkKind::BackgroundBroadcast, None),
+            (WorkKind::AccountMailPayload, None),
+        ];
+        t0.band2_items = vec![body_item("m1", 10)];
+        let trace = h.run("unmeasured", vec![t0]);
+        let e = &trace.events[0];
+        assert_eq!(e.capacity_tier, None);
+        assert_eq!(e.delivered_bps, None);
+        assert_eq!(e.capacity_tier_applied, Some(0));
+        assert!(e.background_deferred);
+        assert_eq!(e.band2_costs_ms, vec![("m1".to_string(), 80)]);
+    }
+
+    #[test]
+    fn estimated_costs_stay_estimated_when_scaled() {
+        let mut h = tiered(1_000);
+        let mut t0 = tick(0);
+        t0.throughput = vec![rate(500)];
+        t0.work_kinds = vec![(WorkKind::AccountMailPayload, None)];
+        let mut item = body_item("m1", 10);
+        item.cost = AirtimeCost::Estimated(Duration::from_millis(10));
+        t0.band2_items = vec![item];
+        let trace = h.run("estimated", vec![t0]);
+        assert!(trace.events[0].band2_any_estimated);
+        assert_eq!(trace.events[0].band2_costs_ms, vec![("m1".to_string(), 20)]);
+    }
+
+    #[test]
+    fn without_tiers_nothing_is_gated_or_scaled() {
+        let mut h = harness(100, 40, 0);
+        let mut t0 = tick(0);
+        t0.throughput = vec![rate(10)]; // ignored: no tiers configured
+        t0.work_kinds = vec![(WorkKind::BackgroundBroadcast, None)];
+        let trace = h.run("survival-tier0-label-only", vec![t0]);
+        let e = &trace.events[0];
+        assert_eq!(e.decision, "Background");
+        assert_eq!((e.capacity_tier, e.capacity_tier_applied), (None, None));
+        assert!(!e.background_deferred);
+    }
+
+    #[test]
+    fn invalid_tier_policy_is_refused() {
+        assert_eq!(
+            harness(100, 40, 0)
+                .with_capacity_tiers(
+                    TierThresholds::adr007_initial(),
+                    TierWeights::new([100; 5], [100; 5]).unwrap(),
+                    0
+                )
+                .err(),
+            Some(TierPolicyError::ZeroWindow)
+        );
+    }
+
+    #[test]
+    fn tier_fields_serialize_into_the_trace() {
+        let mut h = tiered(100);
+        let mut t0 = tick(0);
+        t0.throughput = vec![rate(200)];
+        t0.work_kinds = vec![(WorkKind::AccountMailPayload, None)];
+        t0.band2_items = vec![relay_item("r1", 10)];
+        let value: serde_json::Value =
+            serde_json::from_str(&h.run("severe-tier1", vec![t0]).to_json()).unwrap();
+        let e = &value["events"][0];
+        assert_eq!(e["capacity_tier"], 1);
+        assert_eq!(e["capacity_tier_applied"], 1);
+        assert_eq!(e["delivered_bps"], 200);
+        assert_eq!(e["band2_costs_ms"][0], serde_json::json!(["r1", 160]));
     }
 }
