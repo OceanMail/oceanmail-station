@@ -1,0 +1,59 @@
+# OCP fuzz targets
+
+cargo-fuzz targets for the OCP wire and session parsers (station #119):
+
+| Target | Input |
+|---|---|
+| `frame` | the frame reader, arbitrary bytes |
+| `hello`, `offer`, `want`, `custody` | one message body each |
+| `responder` | a whole responder session fed arbitrary caller bytes |
+| `caller` | a whole caller session fed arbitrary responder bytes |
+
+STATIC / UNIT evidence only: no radio, no network peer.
+
+## Run
+
+cargo-fuzz needs nightly. From `ocp/fuzz`, with the toolchain and version
+CI pins in `.github/workflows/ocp-fuzz.yml`:
+
+```sh
+cargo +nightly-2026-12-08 install --locked cargo-fuzz --version 0.13.2
+cargo +nightly-2026-12-08 run --locked --example seeds     # fresh seeds into corpus/
+cargo +nightly-2026-12-08 fuzz run frame corpus/frame -- -max_total_time=60
+```
+
+A crash stops the run and writes the input to `artifacts/<target>/`.
+Reproduce with `cargo +nightly-2026-12-08 fuzz run <target> artifacts/<target>/<file>`.
+
+## Corpus
+
+`corpus/<target>/` holds a minimised corpus per target, committed to the
+repository (station #333, gate OCP-8). Every CI run starts from it, adds the
+fresh seeds from `examples/seeds`, and fuzzes on top. Files are named by the
+SHA-1 of their content, as libFuzzer names them.
+
+A fuzz run adds new inputs to `corpus/<target>/`. Don't commit those as they
+are. To refresh the committed corpus, fuzz for a while, minimise, and commit
+the result:
+
+```sh
+cargo +nightly-2026-12-08 fuzz cmin <target> corpus/<target>
+```
+
+`git clean -fd corpus/` drops a local run's additions instead.
+
+## CI
+
+`.github/workflows/ocp-fuzz.yml` fuzzes every target for 60 s on pull
+requests and pushes to main that touch `ocp/`, and for 1 h each night (gate
+OCP-8: at least 1 h per target, no crash). A `workflow_dispatch` with
+`long` set runs the 1 h version on demand. A crash fails the job and uploads
+the crashing input as the artifact `ocp-fuzz-crash-<target>` for 7 days. The
+repository is public, so triage a security-relevant crash in the private
+security-audits repository, not in a public issue.
+
+## Temp dirs
+
+Each fuzz process keeps one item store at `<temp dir>/ocp-fuzz-store-<pid>`,
+emptied before every input but not removed when the process exits. Delete
+leftover `ocp-fuzz-store-*` dirs after a run.
