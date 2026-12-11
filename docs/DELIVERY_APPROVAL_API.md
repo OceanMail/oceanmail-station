@@ -111,8 +111,9 @@ fine at lab scale; paging is a later change.
 No body. Approves a **pending** item (`notice_received`) as the user. Any
 other state is `409`, including an item already approved: approving twice
 does not add a second approval or reset why the item waits. Approvals are
-serialized within the Station process, so of two concurrent approvals of
-the same item exactly one succeeds and the other is `409`.
+serialized within the Station process, together with rule changes (below),
+so of two concurrent approvals of the same item exactly one succeeds and the
+other is `409`. An item a rule has already approved is also `409`.
 
 ### `POST /api/v1/accounts/{account_id}/approvals/{fingerprint}/reject`
 
@@ -187,6 +188,9 @@ A missing, misspelled or extra field is `400`, so a typo is never read as
 "off". The rules replace the account's rules, then every item of the account
 still in `notice_received` is re-evaluated, in the same transaction. Rules
 only approve: turning a rule off does not withdraw approvals already made.
+The re-evaluation takes the same process-wide lock as a user approval, so a
+rule cannot approve an item between a user's pending check and the user's
+approval.
 
 ```json
 {"account_id": "alice", "rules": { ... }, "newly_approved": [ <item>, ... ]}
