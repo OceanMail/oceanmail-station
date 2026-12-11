@@ -23,6 +23,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import corpus  # noqa: E402
+import ocp_rx  # noqa: E402
 import s0lib   # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -115,7 +116,8 @@ def main():
         result.update({"return_workload": a.return_workload, "return_mail_count": len(rmsgs),
                        "return_payload_bytes": sum(len(m) for m in rmsgs),
                        "return_object_bytes": sum(len(o) for o in robjs)})
-    lab = s0lib.Lab(run_dir, names, links, a.profile, seed=1000 * a.seed + 7, slot=a.slot)
+    # capture_data: receiver-side ITEM accounting (resent_item_bytes_received)
+    lab = s0lib.Lab(run_dir, names, links, a.profile, seed=1000 * a.seed + 7, slot=a.slot, capture_data=True)
     listeners = []
     lmap = {}
     hops = []
@@ -249,7 +251,18 @@ def main():
         result["tnc_up_per_payload"] = round(up / result["payload_bytes"], 3)
         result["tnc_up_per_object"] = round(up / result["object_bytes"], 3)
         if drop_state.get("reply"):
-            result["resume_waste_bytes"] = max(0, result["total"]["tnc_bytes"]["N0"]["up"] - result["object_bytes"])
+            # Bytes N0 wrote to its TNC beyond the object bytes. Includes bytes
+            # Mercury dropped from its TX buffer on link loss, which never went
+            # on air, so it is not a re-send count (was resume_waste_bytes).
+            result["tnc_write_excess_bytes"] = max(
+                0, result["total"]["tnc_bytes"]["N0"]["up"] - result["object_bytes"])
+        # Receiver side: ITEM bytes each node got more than once, from the
+        # bytes Mercury handed it (see ocp_rx.py). None if a capture did not parse.
+        rx = {n: ocp_rx.resent_item_bytes(lab.proxies[n]["data"].captures()) for n in names}
+        result["receiver_items"] = rx
+        result["resent_item_bytes_received"] = (
+            None if any(v["parse_errors"] for v in rx.values())
+            else sum(v["resent_item_bytes_received"] for v in rx.values()))
         crec = os.path.join(dirs["N0"], "state", "custody-received.jsonl")
         custody = [json.loads(x) for x in open(crec)] if os.path.exists(crec) else []
         result["evidence"] = {
@@ -275,7 +288,8 @@ def main():
         json.dump(result, f, indent=1)
     print(json.dumps({k: result.get(k) for k in ("run_id", "completion", "airtime_s_per_delivered_kb",
                                                  "occupancy_s_per_delivered_kb", "tnc_up_per_object",
-                                                 "resume_waste_bytes", "return_completion",
+                                                 "tnc_write_excess_bytes", "resent_item_bytes_received",
+                                                 "return_completion",
                                                  "airtime_s_per_delivered_kb_both_ways")}))
 
 

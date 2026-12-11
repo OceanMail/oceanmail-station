@@ -13,6 +13,10 @@
 //!   evidence: it is entered only from the state before it, by its own
 //!   recorder, never inferred from a later one.
 //!
+//! [`store`] keeps notices, records, rules and the evidence trail in the
+//! Station state database; [`select`] turns it into the OCP selection
+//! policy, so only approved items cross the grid (#169).
+//!
 //! Not here (ADR-016 leaves them open or to other work): the sealed-object
 //! and notice wire formats, key records, signature checks, how the notice
 //! reaches the Station, the size-limit values (hard-set network tuning "set
@@ -21,6 +25,9 @@
 //! unknown limit.
 
 use serde::{Deserialize, Serialize};
+
+pub mod select;
+pub mod store;
 
 /// What the recipient's Station knows from a notice before any content moves.
 /// Sizes are the sender's declaration in the notice; transit later carries
