@@ -100,7 +100,6 @@ use oceanmail_station::ocp::{
     tnc, wire,
 };
 use std::{
-    borrow::Cow,
     collections::{BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::Write,
@@ -772,43 +771,20 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 
 // --- Station mail path ---------------------------------------------------------------------
 
-const MAIL_MAGIC: &str = "OCEANMAIL-MAIL 1";
-/// Station #111 (ADR-014, project #38 stage C): same header as version 1,
-/// the message as one xz stream (`xz_compress`).
-const MAIL_MAGIC_XZ: &str = "OCEANMAIL-MAIL 2";
-/// Largest message a version 2 item may decompress to. The Station has no
-/// configured mail size limit (`--max-item-bytes` caps item bytes on the
-/// link, not the message), so this is the fixed bound (Primary's ruling on
-/// station #111). A larger output is refused and the item is set aside.
-const MAX_MAIL_BYTES: usize = 32 * 1024 * 1024;
-/// Decoder memory limit. Preset 9 needs about 65 MiB (64 MiB dictionary);
-/// a stream that asks for more is refused rather than decoded.
-const XZ_DECODER_MEMLIMIT: u64 = 96 * 1024 * 1024;
+// Station #334: the mail-item format moved to the ocp crate so the fuzz
+// crate can reach the parser; behaviour unchanged.
+use oceanmail_station::ocp::mail_item::{
+    addr_ok, mail_item, mail_item_with, parse_mail_item, xz_compress, MAIL_MAGIC_XZ, MAX_MAIL_BYTES,
+};
+#[cfg(test)]
+use oceanmail_station::ocp::mail_item::{
+    parse_mail_item_upto, xz_decompress, XzError, MAIL_MAGIC, MAIL_VERSION_NEWEST,
+};
+
 const EX_USAGE: u8 = 64;
 const EX_DATAERR: u8 = 65;
 const EX_UNAVAILABLE: u8 = 69;
 const EX_TEMPFAIL: u8 = 75;
-
-/// Conservative envelope-address shape:
-/// no option, whitespace or shell syntax.
-fn addr_ok(a: &str) -> bool {
-    if a.is_empty() || a.starts_with('-') || a.len() > 320 {
-        return false;
-    }
-    let (local, domain) = match a.split_once('@') {
-        Some((l, d)) => (l, Some(d)),
-        None => (a, None),
-    };
-    !local.is_empty()
-        && local
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._%+=!#&*/?^`{|}~-".contains(c))
-        && domain.is_none_or(|d| {
-            !d.is_empty()
-                && d.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-        })
-}
 
 fn valid_peer(p: &str) -> bool {
     !p.is_empty()
@@ -816,24 +792,6 @@ fn valid_peer(p: &str) -> bool {
         && p.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !p.starts_with('-')
-}
-
-/// Build a version 1 (uncompressed) OCP mail item. `sender` "" or "<>" is
-/// the null sender.
-fn mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
-    mail_item_with(MAIL_MAGIC, sender, rcpts, message)
-}
-
-fn mail_item_with(magic: &str, sender: &str, rcpts: &[String], body: &[u8]) -> Vec<u8> {
-    let sender = if sender.is_empty() { "<>" } else { sender };
-    let mut out = format!("{magic}\nfrom {sender}\n");
-    for r in rcpts {
-        out.push_str(&format!("rcpt {r}\n"));
-    }
-    out.push('\n');
-    let mut v = out.into_bytes();
-    v.extend_from_slice(body);
-    v
 }
 
 /// The item `enqueue` queues: version 2 (xz) when it is smaller than
@@ -861,156 +819,6 @@ fn compressed_mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u
             v1
         }
     }
-}
-
-/// The message as one xz stream: LZMA2 preset 9|extreme, CRC64 check, as
-/// `uuxcomp_like` in `lab/s0-sim/corpus.py` but with every header kept
-/// (DKIM must survive). Deterministic: liblzma is bundled at a pinned
-/// version and runs single-threaded, so the same input gives the same bytes.
-fn xz_compress(message: &[u8]) -> Result<Vec<u8>, String> {
-    use liblzma::stream::{Action, Check, Status, Stream, PRESET_EXTREME};
-    let mut s =
-        Stream::new_easy_encoder(9 | PRESET_EXTREME, Check::Crc64).map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(message.len() / 2 + 64);
-    loop {
-        let consumed = s.total_in() as usize;
-        if out.len() == out.capacity() {
-            out.reserve(out.capacity().max(4096));
-        }
-        match s
-            .process_vec(&message[consumed..], &mut out, Action::Finish)
-            .map_err(|e| e.to_string())?
-        {
-            Status::StreamEnd => return Ok(out),
-            Status::MemNeeded => return Err("encoder made no progress".into()),
-            Status::Ok | Status::GetCheck => {}
-        }
-    }
-}
-
-/// Why a version 2 body did not decompress.
-#[derive(Debug, PartialEq)]
-enum XzError {
-    /// The output passed this many bytes (the cap): refused, possibly a
-    /// decompression bomb.
-    TooLarge(usize),
-    /// Not one valid xz stream (corrupt, truncated, failed check, trailing
-    /// bytes, or over the decoder memory limit).
-    Bad(String),
-}
-
-impl std::fmt::Display for XzError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            XzError::TooLarge(cap) => write!(f, "message over {cap} bytes decompressed"),
-            XzError::Bad(e) => write!(f, "bad xz body ({e})"),
-        }
-    }
-}
-
-/// Decompress one xz stream into at most `cap` bytes. The check the stream
-/// declares (CRC32, CRC64 or SHA-256) is verified; with flags 0 a stream
-/// that declares no check (`Check::None`) decodes unverified, guarded only
-/// by its xz and LZMA2 structure (`enqueue` always writes CRC64; station
-/// #226 N6). Anything after the stream is an error. The output never
-/// grows past `cap + 1` bytes, whatever the stream claims.
-fn xz_decompress(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
-    use liblzma::stream::{Action, Status, Stream};
-    let mut s = Stream::new_stream_decoder(XZ_DECODER_MEMLIMIT, 0)
-        .map_err(|e| XzError::Bad(e.to_string()))?;
-    let mut out: Vec<u8> = Vec::new();
-    loop {
-        let consumed = s.total_in() as usize;
-        if out.len() > cap {
-            return Err(XzError::TooLarge(cap));
-        }
-        if out.len() == out.capacity() {
-            // Grow in steps, never past one byte over the cap.
-            let room = (cap + 1 - out.len()).min(out.capacity().max(64 * 1024));
-            out.reserve_exact(room);
-        }
-        let status = s
-            .process_vec(&body[consumed..], &mut out, Action::Finish)
-            .map_err(|e| XzError::Bad(e.to_string()))?;
-        if out.len() > cap {
-            return Err(XzError::TooLarge(cap));
-        }
-        match status {
-            Status::StreamEnd => {
-                return if s.total_in() as usize == body.len() {
-                    Ok(out)
-                } else {
-                    Err(XzError::Bad("bytes after the xz stream".into()))
-                };
-            }
-            // No progress with room left for output: the input ended
-            // before the stream did.
-            Status::MemNeeded => return Err(XzError::Bad("truncated xz stream".into())),
-            Status::Ok | Status::GetCheck => {}
-        }
-    }
-}
-
-/// A parsed mail item: sender, recipients and the message (decompressed for
-/// version 2, borrowed from the item for version 1).
-type MailItem<'a> = (String, Vec<String>, Cow<'a, [u8]>);
-
-/// Newest `OCEANMAIL-MAIL` version this Station reads.
-const MAIL_VERSION_NEWEST: u8 = 2;
-
-/// Parse an OCP mail item (version 1 or 2) into (sender, recipients,
-/// message). A version 2 message is decompressed, bounded by
-/// `MAX_MAIL_BYTES`.
-fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, String> {
-    parse_mail_item_upto(item, MAIL_VERSION_NEWEST)
-}
-
-/// `parse_mail_item` for a reader that knows versions up to `newest` only.
-/// Station #233 (CMP-5): `newest` 1 is a reader from before station #111,
-/// which refuses every item that is not version 1 with the error those
-/// builds give. The version line must match exactly: any other version,
-/// spelling or spacing is refused before the rest of the item is read.
-fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, String> {
-    let end = item
-        .windows(2)
-        .position(|w| w == b"\n\n")
-        .ok_or("no header end")?;
-    let head = std::str::from_utf8(&item[..end]).map_err(|_| "header not UTF-8")?;
-    let mut lines = head.split('\n');
-    let compressed = match lines.next() {
-        Some(MAIL_MAGIC) => false,
-        Some(MAIL_MAGIC_XZ) if newest >= 2 => true,
-        _ if newest < 2 => return Err("not an OCEANMAIL-MAIL 1 item".into()),
-        _ => return Err("not an OCEANMAIL-MAIL 1 or 2 item".into()),
-    };
-    let mut sender = None;
-    let mut rcpts = Vec::new();
-    for l in lines {
-        match l.split_once(' ') {
-            Some(("from", a)) if sender.is_none() => sender = Some(a.to_string()),
-            Some(("rcpt", a)) => rcpts.push(a.to_string()),
-            _ => return Err(format!("bad header line {l:?}")),
-        }
-    }
-    let sender = sender.ok_or("no sender")?;
-    let sender = if sender == "<>" || addr_ok(&sender) {
-        sender
-    } else {
-        return Err(format!("bad sender {sender:?}"));
-    };
-    if rcpts.is_empty() {
-        return Err("no recipients".into());
-    }
-    if let Some(r) = rcpts.iter().find(|r| !addr_ok(r)) {
-        return Err(format!("bad recipient {r:?}"));
-    }
-    let body = &item[end + 2..];
-    let msg = if compressed {
-        Cow::Owned(xz_decompress(body, MAX_MAIL_BYTES).map_err(|e| e.to_string())?)
-    } else {
-        Cow::Borrowed(body)
-    };
-    Ok((sender, rcpts, msg))
 }
 
 /// Longest Message-ID recorded in spool evidence (RFC 5322 line limit).

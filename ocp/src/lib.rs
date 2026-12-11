@@ -22,6 +22,7 @@
 
 pub mod auth;
 pub mod keydir;
+pub mod mail_item;
 pub mod relay_retention;
 pub mod session;
 pub mod store;
