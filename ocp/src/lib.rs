@@ -20,11 +20,21 @@
 //! Evidence rule: custody here means "the next hop holds a verified durable
 //! copy". It is never delivery to a mailbox or a reader (ADR-005).
 
+#![warn(missing_docs)]
+
+// Station #155 documents `wire` and `tnc`; the other modules' docs are a
+// follow-up, so missing_docs is allowed there until then.
+#[allow(missing_docs)]
 pub mod auth;
+#[allow(missing_docs)]
 pub mod keydir;
+#[allow(missing_docs)]
 pub mod mail_item;
+#[allow(missing_docs)]
 pub mod relay_retention;
+#[allow(missing_docs)]
 pub mod session;
+#[allow(missing_docs)]
 pub mod store;
 pub mod tnc;
 pub mod wire;
@@ -45,16 +55,21 @@ pub enum OcpMode {
 /// Daemon configuration for OCP, read from the environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcpConfig {
+    /// Whether the in-daemon responder runs.
     pub mode: OcpMode,
     /// Mercury TNC control port; the data port is the next one.
     pub tnc_port: u16,
+    /// Our call sign and Station name, sent as `MYCALL` and in our HELLO.
     pub mycall: String,
+    /// Directory of the durable item store.
     pub store_dir: PathBuf,
     /// Band announced in our HELLO.
     pub band: u8,
+    /// Bands the responder accepts, indexed 0–3.
     pub accepted_bands: [bool; 4],
     /// Fixed deployment setting (ADR-009): Band 2 is sealed.
     pub sealing: bool,
+    /// Idle guard: a session with no traffic for this long ends.
     pub guard: Duration,
     /// Largest item taken into the store; larger ones get CUSTODY 2.
     pub max_item_bytes: Option<u64>,
@@ -67,6 +82,8 @@ pub struct OcpConfig {
     pub lab_keys: Option<PathBuf>,
 }
 
+/// The environment variable that switches the in-daemon responder; every
+/// other OCP variable starts with it.
 pub const ENV_MODE: &str = "OCEANMAIL_OCP";
 
 impl OcpConfig {
@@ -95,6 +112,8 @@ impl OcpConfig {
         Self::from_vars(&vars, state_dir)
     }
 
+    /// [`OcpConfig::from_env`] over the given variables instead of the
+    /// process environment.
     pub fn from_vars(
         vars: &HashMap<String, String>,
         state_dir: &std::path::Path,
@@ -213,6 +232,7 @@ impl OcpConfig {
         keydir::LabKeys::open(dir, &self.mycall, mode, unix_now()).map(Some)
     }
 
+    /// The session settings for the in-daemon responder.
     pub fn responder_config(&self) -> session::ResponderConfig {
         let mut c = session::ResponderConfig::new(self.mycall.clone(), self.band, self.sealing);
         c.accepted_bands = self.accepted_bands;
