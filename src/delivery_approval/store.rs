@@ -4,7 +4,10 @@
 //! [`ItemRecord`]; per account it keeps the [`AutoApproveRules`] and the
 //! address book's `auto_approve` flags. Every state an item enters is also
 //! appended to an evidence table, one row per history entry, in the order
-//! applied, so the trail and the record's history always agree.
+//! applied, so the trail and the record's history always agree. Every
+//! change to an account's rules or address book is recorded too, with the
+//! caller, the policy before and after, and the items it approved, even when
+//! it approves nothing ([`policy_changes`]).
 //!
 //! Each call runs in one SQLite transaction: a refused transition, a
 //! conflicting notice or a failed write leaves the database as it was.
@@ -98,6 +101,47 @@ pub struct EvidenceEntry {
     pub at_unix: i64,
 }
 
+/// Which part of an account's auto-approve policy a [`PolicyChange`] set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyKind {
+    Rules,
+    AddressBook,
+}
+
+impl PolicyKind {
+    fn name(self) -> &'static str {
+        match self {
+            PolicyKind::Rules => "rules",
+            PolicyKind::AddressBook => "address_book",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "rules" => Some(PolicyKind::Rules),
+            "address_book" => Some(PolicyKind::AddressBook),
+            _ => None,
+        }
+    }
+}
+
+/// One change to an account's rules or address book: who made it, when,
+/// the policy before and after (as stored), and the items it approved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PolicyChange {
+    pub kind: PolicyKind,
+    /// [`AutoApproveRules`] for `rules`; the list of [`AddressBookEntry`]
+    /// for `address_book`.
+    pub old: serde_json::Value,
+    pub new: serde_json::Value,
+    /// The device user who made the change.
+    pub actor: String,
+    /// Fingerprints (hex) of the items the change approved, in order.
+    pub newly_approved: Vec<String>,
+    pub at_unix: i64,
+}
+
 /// Create the approval tables if they do not exist. Safe on every start.
 pub fn initialize(connection: &Connection) -> Result<(), ApprovalError> {
     connection.execute_batch(
@@ -131,7 +175,19 @@ pub fn initialize(connection: &Connection) -> Result<(), ApprovalError> {
              at_unix INTEGER NOT NULL\n\
          );\n\
          CREATE INDEX IF NOT EXISTS delivery_approval_evidence_item\n\
-             ON delivery_approval_evidence (account_id, fingerprint, seq);",
+             ON delivery_approval_evidence (account_id, fingerprint, seq);\n\
+         CREATE TABLE IF NOT EXISTS delivery_approval_policy_evidence (\n\
+             seq INTEGER PRIMARY KEY AUTOINCREMENT,\n\
+             account_id TEXT NOT NULL CHECK (length(account_id) > 0),\n\
+             kind TEXT NOT NULL CHECK (kind IN ('rules', 'address_book')),\n\
+             old_json TEXT NOT NULL,\n\
+             new_json TEXT NOT NULL,\n\
+             actor TEXT NOT NULL,\n\
+             newly_approved_json TEXT NOT NULL,\n\
+             at_unix INTEGER NOT NULL\n\
+         );\n\
+         CREATE INDEX IF NOT EXISTS delivery_approval_policy_evidence_account\n\
+             ON delivery_approval_policy_evidence (account_id, seq);",
     )?;
     Ok(())
 }
@@ -308,7 +364,11 @@ fn apply(
     Ok(record.state())
 }
 
-/// The user approved the item on a device.
+/// The user approved the item on a device. Only a pending item
+/// (`notice_received`) can be approved here, checked in the same
+/// transaction as the write: approving an item already approved, by the
+/// user or by a rule, is a [`TransitionError`] and writes nothing, so it
+/// never adds a second approval or replaces the scheduler's wait reason.
 pub fn user_approve(
     connection: &mut Connection,
     account: &str,
@@ -318,6 +378,13 @@ pub fn user_approve(
     now_unix: i64,
 ) -> Result<ItemState, ApprovalError> {
     apply(connection, account, fp, Some(actor), now_unix, |r| {
+        let current = r.state();
+        if current != ItemState::NoticeReceived {
+            return Err(TransitionError {
+                from: current.name(),
+                to: "approved",
+            });
+        }
         r.user_approved(waiting)
     })
 }
@@ -394,7 +461,50 @@ fn reevaluate(
     Ok(approved)
 }
 
-/// Replace an account's rules and re-evaluate its waiting items.
+/// One part of an account's stored policy, as JSON: the rules, or the
+/// address book as stored (one entry per address, sorted).
+fn policy_json(tx: &Connection, account: &str, kind: PolicyKind) -> Result<String, ApprovalError> {
+    let (rules, book) = read_policy(tx, account)?;
+    match kind {
+        PolicyKind::Rules => serde_json::to_string(&rules),
+        PolicyKind::AddressBook => serde_json::to_string(&book),
+    }
+    .map_err(|e| corrupt("policy", e))
+}
+
+/// Append one [`PolicyChange`] in the caller's transaction, after the new
+/// policy is written: `old_json` is [`policy_json`] from before the write.
+fn record_policy_change(
+    tx: &Transaction<'_>,
+    account: &str,
+    kind: PolicyKind,
+    old_json: String,
+    approved: &[Fingerprint],
+    actor: &str,
+    now_unix: i64,
+) -> Result<(), ApprovalError> {
+    let new_json = policy_json(tx, account, kind)?;
+    let approved: Vec<String> = approved.iter().map(fingerprint_hex).collect();
+    let approved = serde_json::to_string(&approved).map_err(|e| corrupt("policy", e))?;
+    tx.execute(
+        "INSERT INTO delivery_approval_policy_evidence \
+         (account_id, kind, old_json, new_json, actor, newly_approved_json, at_unix) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            account,
+            kind.name(),
+            old_json,
+            new_json,
+            actor,
+            approved,
+            now_unix
+        ],
+    )?;
+    Ok(())
+}
+
+/// Replace an account's rules and re-evaluate its waiting items. The change
+/// is recorded with the caller ([`policy_changes`]) whatever it approves.
 pub fn set_rules(
     connection: &mut Connection,
     account: &str,
@@ -405,6 +515,7 @@ pub fn set_rules(
     now_unix: i64,
 ) -> Result<Vec<Fingerprint>, ApprovalError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let old = policy_json(&tx, account, PolicyKind::Rules)?;
     let json = serde_json::to_string(rules).map_err(|e| corrupt("rules", e))?;
     tx.execute(
         "INSERT INTO delivery_approval_rules (account_id, rules_json) VALUES (?1, ?2) \
@@ -412,11 +523,22 @@ pub fn set_rules(
         params![account, json],
     )?;
     let approved = reevaluate(&tx, account, limits, waiting, actor, now_unix)?;
+    record_policy_change(
+        &tx,
+        account,
+        PolicyKind::Rules,
+        old,
+        &approved,
+        actor,
+        now_unix,
+    )?;
     tx.commit()?;
     Ok(approved)
 }
 
-/// Replace an account's address book and re-evaluate its waiting items.
+/// Replace an account's address book and re-evaluate its waiting items. The
+/// change is recorded with the caller ([`policy_changes`]) whatever it
+/// approves.
 pub fn set_address_book(
     connection: &mut Connection,
     account: &str,
@@ -427,6 +549,7 @@ pub fn set_address_book(
     now_unix: i64,
 ) -> Result<Vec<Fingerprint>, ApprovalError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let old = policy_json(&tx, account, PolicyKind::AddressBook)?;
     tx.execute(
         "DELETE FROM delivery_approval_address_book WHERE account_id = ?1",
         params![account],
@@ -441,6 +564,15 @@ pub fn set_address_book(
         )?;
     }
     let approved = reevaluate(&tx, account, limits, waiting, actor, now_unix)?;
+    record_policy_change(
+        &tx,
+        account,
+        PolicyKind::AddressBook,
+        old,
+        &approved,
+        actor,
+        now_unix,
+    )?;
     tx.commit()?;
     Ok(approved)
 }
@@ -503,6 +635,48 @@ pub fn evidence(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// Every rule and address-book change of an account, oldest first. Empty
+/// when none was made. A row that cannot be read back is `Corrupt`.
+pub fn policy_changes(
+    connection: &Connection,
+    account: &str,
+) -> Result<Vec<PolicyChange>, ApprovalError> {
+    let mut stmt = connection.prepare(
+        "SELECT kind, old_json, new_json, actor, newly_approved_json, at_unix \
+         FROM delivery_approval_policy_evidence WHERE account_id = ?1 ORDER BY seq",
+    )?;
+    let rows = stmt
+        .query_map(params![account], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(kind, old, new, actor, approved, at_unix)| {
+            let json = |text: &str| {
+                serde_json::from_str::<serde_json::Value>(text)
+                    .map_err(|e| corrupt("policy change", e))
+            };
+            Ok(PolicyChange {
+                kind: PolicyKind::parse(&kind)
+                    .ok_or_else(|| corrupt("policy change kind", &kind))?,
+                old: json(&old)?,
+                new: json(&new)?,
+                actor,
+                newly_approved: serde_json::from_str(&approved)
+                    .map_err(|e| corrupt("policy change", e))?,
+                at_unix,
+            })
+        })
+        .collect()
 }
 
 /// Whether an offered item of this fingerprint and size may be wanted:
@@ -738,6 +912,248 @@ mod tests {
             item(&c, "ann", &FP_A).unwrap().state(),
             ItemState::Approved { .. }
         ));
+        assert_trail_matches(&c, "ann", &FP_A);
+        assert_trail_matches(&c, "ann", &FP_B);
+    }
+
+    /// #317: every rule change records the caller, the rules before and
+    /// after and what it approved, including a change that approves nothing.
+    #[test]
+    fn rule_changes_are_recorded_even_when_nothing_is_approved() {
+        let mut c = db();
+        register(
+            &mut c,
+            "ann",
+            &FP_A,
+            &notice("x@y.test", 10),
+            &LIMITS,
+            WaitReason::Queued,
+            1,
+        )
+        .unwrap();
+        assert!(policy_changes(&c, "ann").unwrap().is_empty());
+        let size = AutoApproveRules {
+            message_under_size_limit: true,
+            ..Default::default()
+        };
+        set_rules(
+            &mut c,
+            "ann",
+            &size,
+            &LIMITS,
+            WaitReason::Queued,
+            "ann-phone",
+            2,
+        )
+        .unwrap();
+        let off = AutoApproveRules::default();
+        set_rules(
+            &mut c,
+            "ann",
+            &off,
+            &LIMITS,
+            WaitReason::Queued,
+            "ann-laptop",
+            3,
+        )
+        .unwrap();
+        let rules_json = |r: &AutoApproveRules| serde_json::to_value(r).unwrap();
+        assert_eq!(
+            policy_changes(&c, "ann").unwrap(),
+            [
+                PolicyChange {
+                    kind: PolicyKind::Rules,
+                    old: rules_json(&off),
+                    new: rules_json(&size),
+                    actor: "ann-phone".into(),
+                    newly_approved: vec![fingerprint_hex(&FP_A)],
+                    at_unix: 2,
+                },
+                PolicyChange {
+                    kind: PolicyKind::Rules,
+                    old: rules_json(&size),
+                    new: rules_json(&off),
+                    actor: "ann-laptop".into(),
+                    newly_approved: vec![],
+                    at_unix: 3,
+                },
+            ]
+        );
+        // Another account's changes are its own.
+        assert!(policy_changes(&c, "bob").unwrap().is_empty());
+        let serialized = serde_json::to_value(&policy_changes(&c, "ann").unwrap()[1]).unwrap();
+        assert_eq!(serialized["kind"], "rules");
+        assert_eq!(serialized["actor"], "ann-laptop");
+    }
+
+    #[test]
+    fn address_book_changes_are_recorded_as_stored() {
+        let mut c = db();
+        let r = AutoApproveRules {
+            sender_in_auto_approve_group: true,
+            ..Default::default()
+        };
+        set_rules(&mut c, "ann", &r, &LIMITS, WaitReason::Queued, "ann", 1).unwrap();
+        register(
+            &mut c,
+            "ann",
+            &FP_A,
+            &notice("frank@example.test", 5_000),
+            &LIMITS,
+            WaitReason::Queued,
+            2,
+        )
+        .unwrap();
+        // A duplicate address is stored once, flagged if either copy is.
+        let book = [
+            AddressBookEntry {
+                address: "zed@example.test".into(),
+                auto_approve: false,
+            },
+            AddressBookEntry {
+                address: "frank@example.test".into(),
+                auto_approve: false,
+            },
+            AddressBookEntry {
+                address: "frank@example.test".into(),
+                auto_approve: true,
+            },
+        ];
+        set_address_book(
+            &mut c,
+            "ann",
+            &book,
+            &LIMITS,
+            WaitReason::Queued,
+            "ann-phone",
+            3,
+        )
+        .unwrap();
+        set_address_book(
+            &mut c,
+            "ann",
+            &[],
+            &LIMITS,
+            WaitReason::Queued,
+            "ann-phone",
+            4,
+        )
+        .unwrap();
+        let changes = policy_changes(&c, "ann").unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].kind, PolicyKind::Rules);
+        let stored = serde_json::json!([
+            {"address": "frank@example.test", "auto_approve": true},
+            {"address": "zed@example.test", "auto_approve": false}
+        ]);
+        assert_eq!(changes[1].kind, PolicyKind::AddressBook);
+        assert_eq!(changes[1].old, serde_json::json!([]));
+        assert_eq!(changes[1].new, stored);
+        assert_eq!(changes[1].newly_approved, [fingerprint_hex(&FP_A)]);
+        assert_eq!(changes[1].actor, "ann-phone");
+        assert_eq!(changes[2].old, stored);
+        assert_eq!(changes[2].new, serde_json::json!([]));
+        assert!(changes[2].newly_approved.is_empty());
+    }
+
+    /// A rule change that fails (here on a corrupt item) records nothing:
+    /// the change and its record share one transaction.
+    #[test]
+    fn a_failed_rule_change_records_nothing() {
+        let mut c = db();
+        c.execute(
+            "INSERT INTO delivery_approval_items (account_id, fingerprint, record_json) \
+             VALUES ('ann', ?1, 'not json')",
+            params![fingerprint_hex(&FP_A)],
+        )
+        .unwrap();
+        let size = AutoApproveRules {
+            message_under_size_limit: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            set_rules(&mut c, "ann", &size, &LIMITS, WaitReason::Queued, "ann", 1),
+            Err(ApprovalError::Corrupt(_))
+        ));
+        assert!(matches!(
+            set_address_book(&mut c, "ann", &[], &LIMITS, WaitReason::Queued, "ann", 1),
+            Err(ApprovalError::Corrupt(_))
+        ));
+        assert!(policy_changes(&c, "ann").unwrap().is_empty());
+        assert_eq!(rules(&c, "ann").unwrap(), AutoApproveRules::default());
+    }
+
+    #[test]
+    fn an_unreadable_policy_change_is_corrupt() {
+        let c = db();
+        c.execute(
+            "INSERT INTO delivery_approval_policy_evidence \
+             (account_id, kind, old_json, new_json, actor, newly_approved_json, at_unix) \
+             VALUES ('ann', 'rules', '{}', 'not json', 'ann', '[]', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            policy_changes(&c, "ann"),
+            Err(ApprovalError::Corrupt(_))
+        ));
+    }
+
+    /// #317: the store approves for the user only a pending item. A second
+    /// user approval, or one of a rule-approved item, writes nothing and
+    /// keeps the wait reason.
+    #[test]
+    fn user_approval_only_from_notice_received() {
+        let mut c = db();
+        register(
+            &mut c,
+            "ann",
+            &FP_A,
+            &notice("x@y.test", 10),
+            &LIMITS,
+            WaitReason::Queued,
+            1,
+        )
+        .unwrap();
+        user_approve(&mut c, "ann", &FP_A, WaitReason::StationQuota, "ann", 2).unwrap();
+        let before = (
+            item(&c, "ann", &FP_A).unwrap(),
+            evidence(&c, "ann", &FP_A).unwrap(),
+        );
+        match user_approve(&mut c, "ann", &FP_A, WaitReason::Queued, "ann", 3) {
+            Err(ApprovalError::Transition(t)) => {
+                assert_eq!((t.from, t.to), ("approved", "approved"))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            before,
+            (
+                item(&c, "ann", &FP_A).unwrap(),
+                evidence(&c, "ann", &FP_A).unwrap()
+            )
+        );
+
+        let size = AutoApproveRules {
+            message_under_size_limit: true,
+            ..Default::default()
+        };
+        set_rules(&mut c, "ann", &size, &LIMITS, WaitReason::Queued, "ann", 4).unwrap();
+        register(
+            &mut c,
+            "ann",
+            &FP_B,
+            &notice("x@y.test", 20),
+            &LIMITS,
+            WaitReason::Queued,
+            5,
+        )
+        .unwrap();
+        assert!(matches!(
+            user_approve(&mut c, "ann", &FP_B, WaitReason::Queued, "ann", 6),
+            Err(ApprovalError::Transition(_))
+        ));
+        assert_eq!(names(&c, "ann", &FP_B), ["notice_received", "approved"]);
         assert_trail_matches(&c, "ann", &FP_A);
         assert_trail_matches(&c, "ann", &FP_B);
     }
