@@ -18,6 +18,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ocp  # noqa: E402
+import arm_c4  # noqa: E402
 import ocp_rx  # noqa: E402
 import s0lib  # noqa: E402
 from ocp import (BYE, CUSTODY, END, ERROR, HELLO, ITEM, OFFER, WANT, fingerprint,  # noqa: E402
@@ -389,6 +390,67 @@ class ReceiverAccounting(unittest.TestCase):
             srv.close()
         with open(prx.captures()[0], "rb") as f:
             self.assertEqual(f.read(), b"down bytes")
+
+
+class CompressedResume(unittest.TestCase):
+    """arm_c4 (station #295, CMP-4): OCEANMAIL-MAIL 2 items and mid-item resumes."""
+
+    MSG = b"From: a@x.test\r\nTo: b@y.test\r\nSubject: s\r\n\r\n" + b"hello resume " * 400 + b"\r\n"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.n = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def cap(self, raw):
+        p = os.path.join(self.tmp, "c%03d.down" % self.n)
+        self.n += 1
+        with open(p, "wb") as f:
+            f.write(raw)
+        return p
+
+    def test_mail_v2_item_is_stable_smaller_and_decodes(self):
+        it = arm_c4.mail_v2_item(self.MSG)
+        self.assertEqual(it, arm_c4.mail_v2_item(self.MSG))
+        self.assertTrue(it.startswith(b"OCEANMAIL-MAIL 2\nfrom n0@s0.test\nrcpt n1@s0.test\n\n\xfd7zXZ"))
+        self.assertLess(len(it), len(self.MSG))
+        self.assertEqual(arm_c4.mail_v2_message(it), self.MSG)
+
+    def test_mail_v2_reader_refuses_bad_items(self):
+        it = arm_c4.mail_v2_item(self.MSG)
+        head, body = it.split(b"\n\n", 1)
+        for bad in (b"OCEANMAIL-MAIL 1" + it[16:],          # wrong version
+                    head + b"\nexec x\n\n" + body,          # unknown header line
+                    head.replace(b"\nrcpt n1@s0.test", b"") + b"\n\n" + body,  # no recipient
+                    it[:-1],                                # xz stream cut short
+                    it + b"x"):                             # bytes after the stream
+            self.assertIsNone(arm_c4.mail_v2_message(bad), bad[:40])
+
+    def test_drop_inside_an_item_then_resume_from_its_offset(self):
+        d = arm_c4.mail_v2_item(os.urandom(30000))
+        head = hello("N0", 1, 0) + offer([d])
+        s1 = self.cap(head + item(0, 0, d[:8192]) + item(0, 8192, d[8192:16384])[:50])
+        s2 = self.cap(head + item(0, 8192, d[8192:]) + msg(END))
+        r = arm_c4.resume_points([s1, self.cap(b""), s2])
+        self.assertEqual(r["sessions"], 2)
+        self.assertEqual(r["parse_errors"], 0)
+        self.assertEqual(r["mid_item_resumes"],
+                         [{"fp": fingerprint(d).hex(), "session": 2, "offset": 8192, "size": len(d)}])
+
+    def test_restart_from_zero_or_a_gap_is_not_a_resume(self):
+        d, e = os.urandom(20000), os.urandom(20000)
+        s1 = self.cap(hello("N0", 1, 0) + offer([d, e]) + item(0, 0, d[:8192]) + item(1, 0, e[:4096]))
+        # d starts over from 0; e skips ahead of what the receiver holds
+        s2 = self.cap(hello("N0", 1, 0) + offer([d, e]) + item(0, 0, d) + item(1, 8192, e[8192:]))
+        self.assertEqual(arm_c4.resume_points([s1, s2])["mid_item_resumes"], [])
+
+    def test_whole_item_in_one_session_is_not_a_resume(self):
+        d = os.urandom(5000)
+        s1 = self.cap(hello("N0", 1, 0) + offer([d]) + item(0, 0, d) + msg(END))
+        s2 = self.cap(hello("N0", 1, 0) + offer([d]) + item(0, 5000, b""))
+        self.assertEqual(arm_c4.resume_points([s1, s2])["mid_item_resumes"], [])
 
 
 if __name__ == "__main__":
