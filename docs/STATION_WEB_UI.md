@@ -20,7 +20,10 @@ traceability matrix in `OceanMail/oceanmail-project`
 ### Persistent status bar (station #322)
 
 Every view shows the status bar in the header: **Internet**, **Radio**,
-**Grid** (as freshness, "last contact N ago") and **Queued**. The bar is one
+**Grid** (`last custody record HH:MMZ`, or `not reported` with no record;
+never "last contact": a custody record is not proof of contact) and
+**Queued**. Its accessible name carries the same live values, and it reads
+"Status not available" when the summary read fails. The bar is one
 link, so it is keyboard-focusable, and it opens `#status`. It reads
 `GET /api/v1/status/summary` (`station_status_read`, loopback only). Each
 indicator has a `state`: `observed`, `no_record`, `not_configured`,
@@ -30,7 +33,7 @@ indicator has a `state`: `observed`, `no_record`, `not_configured`,
 |---|---|---|
 | Internet | none | No reachability observer exists. The Station contacts no outside host; the bar shows NOT YET. |
 | Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. |
-| Grid | newest record in the OCP spool's `custody-received.jsonl` / `custody-given.jsonl` | A named **proxy** for last peer contact (`ocp_spool_latest_custody_proxy`). Hand-off to Postfix is local and does not count. GRID/CONTROL peer observation is not implemented. |
+| Grid | newest record in the OCP spool's `custody-received.jsonl` / `custody-given.jsonl` | A named **proxy** (`ocp_spool_latest_custody_proxy`), any custody status; shown as `last custody record HH:MMZ`, or `not reported`. Not proof of contact. Hand-off to Postfix is local and does not count. GRID/CONTROL peer observation is not implemented. |
 | Queued | background Postfix queue observer | Count at the last successful poll; the route never runs `postqueue` itself. |
 
 Source: `0.1-prototype@5761fdf:docs/USER-INTERFACE-DESIGN.md`, "Persistent

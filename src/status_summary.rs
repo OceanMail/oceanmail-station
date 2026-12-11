@@ -7,7 +7,7 @@
 //!
 //! - **Radio**: the read-only rigctld observer (`radio_observer`).
 //! - **Grid**: the newest custody record in the OCP spool, named as a
-//!   *proxy* for last peer contact. GRID/CONTROL peer observation is not
+//!   *proxy*; the web UI shows it as "last custody record HH:MMZ". GRID/CONTROL peer observation is not
 //!   implemented, so this is freshness of the last custody exchange, never
 //!   a live link state.
 //! - **Queued**: the Postfix queue count from the background queue
@@ -115,12 +115,12 @@ const INTERNET_NOTE: &str = "No Internet reachability observer exists yet. The S
 contacts no outside host to check, so Internet state is unknown, not offline.";
 
 const GRID_NOTE: &str = "Proxy: the newest custody record in the OCP spool \
-(custody-received.jsonl or custody-given.jsonl). It shows when custody last changed hands \
-with a peer, not that the Grid is reachable now. GRID/CONTROL peer observation is not \
-implemented.";
+(custody-received.jsonl or custody-given.jsonl), of any custody status. It says when that \
+record was written, not that the Grid is reachable now or that a peer was authenticated. \
+GRID/CONTROL peer observation is not implemented.";
 
 const GRID_UNREADABLE_NOTE: &str = "The OCP spool state directory is missing or unreadable, \
-so the last-contact proxy has no source here.";
+so the Grid proxy has no source here.";
 
 const QUEUED_NOTE: &str = "Postfix queue count at the background observer's last successful \
 poll. Queued means Postfix still holds the message; leaving the queue is not delivery.";

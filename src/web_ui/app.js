@@ -274,17 +274,26 @@ const STATE_TEXT = {
 const INDICATORS = [
   ["internet", "Internet", "Whether this Station can reach the Internet."],
   ["radio", "Radio", "What the radio reported at the last read-only rigctld poll (frequency, mode, PTT)."],
-  ["grid", "Grid", "How long since custody of a message last changed hands with a peer. Shown as freshness, never as a live link."],
+  ["grid", "Grid", "When the newest OCP custody record was written (UTC). A custody record is not proof of contact with the Grid, and its absence is not proof of no contact."],
   ["queued", "Queued", "Messages Postfix still holds, at the queue observer's last poll."],
 ];
 
+// "14:03Z": hour and minute of a Unix time, in UTC.
+function hhmmZ(unix) {
+  return new Date(unix * 1000).toISOString().slice(11, 16) + "Z";
+}
+
 function barText(key, ind, now) {
   if (!ind) return "—";
+  if (key === "grid") {
+    // Name the source and claim nothing more (Primary's ruling on #361,
+    // same wording as Desktop): no record is "not reported", never "no
+    // contact".
+    const at = ind.observed_at_unix;
+    return at === null || at === undefined ? "not reported" : "last custody record " + hhmmZ(at);
+  }
   if (ind.state === "not_yet") return "NOT YET";
   if (ind.state === "not_configured") return "not configured";
-  if (key === "grid") {
-    return ind.observed_at_unix === null ? "no contact recorded" : "last contact " + age(ind.observed_at_unix, now);
-  }
   if (key === "queued") {
     const n = ind.count === null || ind.count === undefined ? "?" : String(ind.count);
     return ind.state === "failing" ? n + " (observer failing)" : n;
@@ -293,13 +302,26 @@ function barText(key, ind, now) {
   return ind.value || STATE_TEXT[ind.state] || "—";
 }
 
+// The bar's accessible name carries the same live values as its visible
+// text, so a screen reader hears them too.
 function renderStatusBar(summary, now) {
-  for (const [key] of INDICATORS) {
+  const spoken = [];
+  for (const [key, title] of INDICATORS) {
     const node = document.getElementById("sb-" + key);
     const ind = summary ? summary[key] : null;
     const kind = ind ? STATE_KIND[ind.state] || "error" : "error";
+    const text = summary ? barText(key, ind, now) : "—";
     node.className = "si si-" + (summary ? kind : "notyet");
-    node.querySelector(".si-value").textContent = summary ? barText(key, ind, now) : "—";
+    node.querySelector(".si-value").textContent = text;
+    spoken.push(title + ": " + text);
+  }
+  const bar = document.getElementById("status-bar");
+  if (summary) {
+    bar.setAttribute("aria-label", "Status. " + spoken.join(". ") + ". Open status detail.");
+    bar.removeAttribute("title");
+  } else {
+    bar.setAttribute("aria-label", "Status not available. Open status detail.");
+    bar.setAttribute("title", "Status not available");
   }
 }
 
