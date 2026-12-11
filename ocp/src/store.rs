@@ -23,9 +23,11 @@ use std::{
 ///
 /// Unix: fsync the directory itself, so the entry survives a crash.
 /// Windows: a no-op. `File::open` cannot open a directory there ("Access is
-/// denied", os error 5), and NTFS journals metadata changes such as a rename
-/// itself, so there is no directory handle to flush. Item bytes are still
-/// fsynced on every platform before custody is reported.
+/// denied", os error 5), so there is no directory handle to flush. NTFS
+/// journals metadata, which keeps a rename consistent after a crash but does
+/// not make it durable when the call returns; `MoveFileExW` with
+/// `MOVEFILE_WRITE_THROUGH` would, if Windows custody ever carries real mail.
+/// Item bytes are still fsynced on every platform before custody is reported.
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
