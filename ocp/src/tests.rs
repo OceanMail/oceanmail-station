@@ -816,6 +816,169 @@ fn config_responder() {
     assert_eq!(r.accepted_bands, [true, true, false, true]);
 }
 
+// --- config from the process environment (#222) -----------------------------------------------
+
+/// Serializes every test that reads or writes `OCEANMAIL_OCP*` in the process
+/// environment, so parallel tests never see each other's values.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f` with exactly `set` as the process's `OCEANMAIL_OCP*` variables
+/// (plus `extra`, which must not start with the prefix), then put the
+/// environment back as it was.
+fn with_ocp_env<T>(set: &[(&str, &str)], extra: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k.starts_with(super::ENV_MODE))
+        .collect();
+    for (k, _) in &saved {
+        std::env::remove_var(k);
+    }
+    for (k, v) in set.iter().chain(extra) {
+        std::env::set_var(k, v);
+    }
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    for (k, _) in set.iter().chain(extra) {
+        std::env::remove_var(k);
+    }
+    for (k, v) in &saved {
+        std::env::set_var(k, v);
+    }
+    out.unwrap_or_else(|p| std::panic::resume_unwind(p))
+}
+
+#[test]
+fn config_from_env_reads_only_ocp_variables() {
+    let set = [
+        ("OCEANMAIL_OCP", "responder"),
+        ("OCEANMAIL_OCP_MYCALL", "N1"),
+        ("OCEANMAIL_OCP_SEALING", "1"),
+        ("OCEANMAIL_OCP_BAND", "0"),
+        ("OCEANMAIL_OCP_ACCEPT_BANDS", "0,3"),
+        ("OCEANMAIL_OCP_TNC_PORT", "9100"),
+        ("OCEANMAIL_OCP_STORE", "/srv/ocp-store"),
+        ("OCEANMAIL_OCP_GUARD_SECONDS", "120"),
+        ("OCEANMAIL_OCP_MAX_ITEM_BYTES", "65536"),
+    ];
+    // Look-alikes outside the prefix: each would change the result (or
+    // fail it) if from_env read it.
+    let extra = [
+        ("X_OCEANMAIL_OCP_BAND", "7"),
+        ("OCEANMAIL_OC", "yes"),
+        ("OCEANMAIL_STORE", "/elsewhere"),
+    ];
+    let state = Path::new("/state");
+    let from_env = with_ocp_env(&set, &extra, || OcpConfig::from_env(state)).unwrap();
+    let from_vars = OcpConfig::from_vars(&vars(&set), state).unwrap();
+    assert_eq!(from_env, from_vars);
+    assert_eq!(from_env.mode, OcpMode::Responder);
+    assert_eq!(from_env.mycall, "N1");
+    assert!(from_env.sealing);
+    assert_eq!(from_env.band, 0);
+    assert_eq!(from_env.accepted_bands, [true, false, false, true]);
+    assert_eq!(from_env.tnc_port, 9100);
+    assert_eq!(from_env.store_dir, Path::new("/srv/ocp-store"));
+    assert_eq!(from_env.guard, Duration::from_secs(120));
+    assert_eq!(from_env.max_item_bytes, Some(65536));
+}
+
+#[test]
+fn config_from_env_matches_from_vars_when_off_or_bad() {
+    let state = Path::new("/state");
+    // Nothing set: off, with the packaged defaults.
+    let off = with_ocp_env(&[], &[("OCEANMAIL_OC", "responder")], || {
+        OcpConfig::from_env(state)
+    })
+    .unwrap();
+    assert_eq!(off, OcpConfig::from_vars(&HashMap::new(), state).unwrap());
+    assert_eq!(off.mode, OcpMode::Off);
+    assert_eq!(off.store_dir, Path::new("/state/ocp-store"));
+    // A bad value fails closed through from_env with the same error.
+    let bad = [("OCEANMAIL_OCP", "yes")];
+    let e = with_ocp_env(&bad, &[], || OcpConfig::from_env(state)).unwrap_err();
+    assert_eq!(e, OcpConfig::from_vars(&vars(&bad), state).unwrap_err());
+}
+
+// --- responder custody log (#222) ---------------------------------------------------------------
+
+fn custody_log_lines(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn custody_log_empty_report_writes_nothing() {
+    let dir = temp_dir("custody-log-empty");
+    let store = ItemStore::open(dir.join("store")).unwrap();
+    let (_, rep) = pair(
+        &CallerConfig::new("N0", 1, false),
+        &[],
+        &ResponderConfig::new("N1", 1, false),
+        &store,
+    )
+    .await;
+    assert!(rep.custody_given.is_empty());
+    let log = dir.join("ocp-custody-given.jsonl");
+    super::append_custody_given(&log, &rep).unwrap();
+    assert!(!log.exists(), "an empty report must not create the log");
+    // An existing log is left byte-for-byte as it was.
+    std::fs::write(&log, b"{\"keep\":1}\n").unwrap();
+    super::append_custody_given(&log, &rep).unwrap();
+    assert_eq!(std::fs::read(&log).unwrap(), b"{\"keep\":1}\n");
+}
+
+#[tokio::test]
+async fn custody_log_appends_one_line_per_record() {
+    let dir = temp_dir("custody-log");
+    let store = ItemStore::open(dir.join("store")).unwrap();
+    let ccfg = CallerConfig::new("N0", 1, false);
+    let rcfg = ResponderConfig::new("N1", 1, false);
+    let items = [item(300, 1, 1), item(40, 2, 1)];
+    let log = dir.join("ocp-custody-given.jsonl");
+
+    let (_, first) = pair(&ccfg, &items, &rcfg, &store).await;
+    assert_eq!(first.custody_given.len(), 2);
+    super::append_custody_given(&log, &first).unwrap();
+    let after_first = std::fs::read_to_string(&log).unwrap();
+    let lines = custody_log_lines(&log);
+    assert_eq!(lines.len(), 2);
+    for (line, ev) in lines.iter().zip(&first.custody_given) {
+        let obj = line.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["direction", "fp", "impl", "peer", "repeat", "status", "ts"]
+        );
+        assert_eq!(line["peer"], "N0");
+        assert_eq!(line["fp"], ev.fp.as_str());
+        assert_eq!(line["status"], CustodyStatus::Stored as u8);
+        assert_eq!(line["repeat"], false);
+        assert_eq!(line["impl"], "rust");
+        assert_eq!(line["direction"], "answered");
+        assert!(line["ts"].as_f64().unwrap() > 0.0);
+    }
+
+    // The same items again: held already, so custody is repeated. The second
+    // call appends after the first two lines rather than truncating them.
+    let (_, second) = pair(&ccfg, &items, &rcfg, &store).await;
+    assert_eq!(second.custody_given.len(), 2);
+    super::append_custody_given(&log, &second).unwrap();
+    let all = std::fs::read_to_string(&log).unwrap();
+    assert!(all.starts_with(&after_first), "first lines kept as written");
+    let lines = custody_log_lines(&log);
+    assert_eq!(lines.len(), 4);
+    for (line, ev) in lines[2..].iter().zip(&second.custody_given) {
+        assert_eq!(line["fp"], ev.fp.as_str());
+        assert_eq!(line["repeat"], true);
+        assert_eq!(line["direction"], "answered");
+    }
+    assert_eq!(lines[0]["fp"], lines[2]["fp"]);
+    assert_eq!(lines[1]["fp"], lines[3]["fp"]);
+}
+
 // --- store size limit ------------------------------------------------------------------------
 
 #[tokio::test]
