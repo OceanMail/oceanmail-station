@@ -70,7 +70,7 @@ grep -c ' ok installed$' "$EV/installed-flags.txt" | grep -qx 5 || fail "not eve
 docker exec "$C1" oceanmail-station-setup --show | tee "$EV/setup-flags.txt"
 grep -qx 'grid_name=kl7tst' "$EV/setup-flags.txt" || fail "grid name not set"
 docker exec "$C1" oceanmail-peer list | tee "$EV/peers-flags.txt"
-grep -q '^wde2' "$EV/peers-flags.txt" && grep -q '^shore1' "$EV/peers-flags.txt" || fail "peers missing"
+{ grep -q '^wde2' "$EV/peers-flags.txt" && grep -q '^shore1' "$EV/peers-flags.txt"; } || fail "peers missing"
 docker exec "$C1" postconf -h transport_maps >/dev/null
 docker exec "$C1" grep -q 'ocp:shore1' /etc/postfix/oceanmail-transport || fail "gateway route missing"
 for u in postfix oceanmail-station; do
