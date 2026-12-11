@@ -117,7 +117,8 @@ def resume_points(paths):
     off counts as held too; the resume offset is what it made durable, which
     is never more than that."""
     held = {}  # fingerprint -> bytes held from offset 0 without a gap
-    out = {"sessions": 0, "mid_item_resumes": [], "parse_errors": 0}
+    out = {"sessions": 0, "mid_item_resumes": [], "parse_errors": 0,
+           "first_items": [], "cut_tail_bytes": []}  # diagnostics, not in cmp4_check
     for p in paths:
         with open(p, "rb") as f:
             data = f.read()
@@ -125,6 +126,7 @@ def resume_points(paths):
             continue
         out["sessions"] += 1
         fs, tail = ocp_rx.frames(data)
+        out["cut_tail_bytes"].append(tail)
         if tail:
             fs = fs + [_cut_item(data[len(data) - tail:])]
         offer, seen = [], set()
@@ -143,6 +145,8 @@ def resume_points(paths):
                     h = held.get(f, 0)
                     if f not in seen:
                         seen.add(f)
+                        out["first_items"].append({"session": out["sessions"], "fp": f.hex()[:8],
+                                                   "offset": off, "held": h, "size": size})
                         if 0 < off <= h < size:
                             out["mid_item_resumes"].append(
                                 {"fp": f.hex(), "session": out["sessions"], "offset": off, "size": size})

@@ -403,6 +403,23 @@ jobs:
             $ARGS --out "$R/c4-$NAME-run2.json" --check-out "$R/c4-$NAME.check-2.json" > "$R/c4-$NAME-run2.log" 2>&1 || true
           sudo chmod -R a+rX "$R"
           cat "$R/c4-$NAME.check-1.json"
+          # The same facts as check-run annotations, which the checks API
+          # serves to readers that cannot fetch job logs (blob storage).
+          python3 -c "
+          import json, os, sys
+          for run, res, chk in ((1, sys.argv[1], sys.argv[2]), (2, sys.argv[3], sys.argv[4])):
+              out = {}
+              for k, p in (('check', chk), ('result', res)):
+                  try:
+                      d = json.load(open(p))
+                  except (OSError, ValueError) as e:
+                      out[k] = 'unreadable: %s' % e
+                      continue
+                  out[k] = d if k == 'check' else {x: d.get(x) for x in (
+                      'resume_points', 'drop', 'receiver_items', 'completion', 'hop_results')}
+              msg = json.dumps(out, separators=(',', ':'), default=str)[:60000]
+              print('::notice title=cmp4 run %d::%s' % (run, msg.replace('%', '%25').replace('\\r', '%0D').replace('\\n', '%0A')))
+          " "$R/c4-$NAME.json" "$R/c4-$NAME.check-1.json" "$R/c4-$NAME-run2.json" "$R/c4-$NAME.check-2.json" || true
           cmp "$R/c4-$NAME.check-1.json" "$R/c4-$NAME.check-2.json"
           python3 -c "
           import json, sys
