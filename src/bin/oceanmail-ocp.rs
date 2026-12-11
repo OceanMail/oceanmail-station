@@ -908,8 +908,11 @@ impl std::fmt::Display for XzError {
     }
 }
 
-/// Decompress one xz stream into at most `cap` bytes. The integrity check
-/// is verified; anything after the stream is an error. The output never
+/// Decompress one xz stream into at most `cap` bytes. The check the stream
+/// declares (CRC32, CRC64 or SHA-256) is verified; with flags 0 a stream
+/// that declares no check (`Check::None`) decodes unverified, guarded only
+/// by its xz and LZMA2 structure (`enqueue` always writes CRC64; station
+/// #226 N6). Anything after the stream is an error. The output never
 /// grows past `cap + 1` bytes, whatever the stream claims.
 fn xz_decompress(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
     use liblzma::stream::{Action, Status, Stream};
@@ -952,10 +955,22 @@ fn xz_decompress(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
 /// version 2, borrowed from the item for version 1).
 type MailItem<'a> = (String, Vec<String>, Cow<'a, [u8]>);
 
+/// Newest `OCEANMAIL-MAIL` version this Station reads.
+const MAIL_VERSION_NEWEST: u8 = 2;
+
 /// Parse an OCP mail item (version 1 or 2) into (sender, recipients,
 /// message). A version 2 message is decompressed, bounded by
 /// `MAX_MAIL_BYTES`.
 fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, String> {
+    parse_mail_item_upto(item, MAIL_VERSION_NEWEST)
+}
+
+/// `parse_mail_item` for a reader that knows versions up to `newest` only.
+/// Station #233 (CMP-5): `newest` 1 is a reader from before station #111,
+/// which refuses every item that is not version 1 with the error those
+/// builds give. The version line must match exactly: any other version,
+/// spelling or spacing is refused before the rest of the item is read.
+fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, String> {
     let end = item
         .windows(2)
         .position(|w| w == b"\n\n")
@@ -964,7 +979,8 @@ fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, String> {
     let mut lines = head.split('\n');
     let compressed = match lines.next() {
         Some(MAIL_MAGIC) => false,
-        Some(MAIL_MAGIC_XZ) => true,
+        Some(MAIL_MAGIC_XZ) if newest >= 2 => true,
+        _ if newest < 2 => return Err("not an OCEANMAIL-MAIL 1 item".into()),
         _ => return Err("not an OCEANMAIL-MAIL 1 or 2 item".into()),
     };
     let mut sender = None;
@@ -2830,6 +2846,164 @@ mod mail_item_tests {
         assert!(!valid_peer("../etc"));
         assert!(!valid_peer("TestB"));
         assert!(!valid_peer(""));
+    }
+
+    /// Station #233 (CMP-5): an unknown `OCEANMAIL-MAIL` version, numeric or
+    /// not, is refused with the explicit error, even when the rest of the
+    /// item is a well-formed version 1 or 2 item.
+    #[test]
+    fn unknown_mail_versions_are_refused_with_the_reason() {
+        let rest = b"\nfrom a@x.test\nrcpt b@y.test\n\n";
+        let v1_body = b"Subject: hi\n\nbody\n".to_vec();
+        let v2_body = xz_compress(&text_message()).unwrap();
+        for magic in [
+            "OCEANMAIL-MAIL 3",
+            "OCEANMAIL-MAIL 10",
+            "OCEANMAIL-MAIL 255",
+            "OCEANMAIL-MAIL x",
+            "OCEANMAIL-MAIL two",
+            "OCEANMAIL-MAIL 2x",
+            "OCEANMAIL-MAIL 1.0",
+            "OCEANMAIL-MAIL 01",
+            "OCEANMAIL-MAIL 02",
+            "OCEANMAIL-MAIL -1",
+            "OCEANMAIL-MAIL +2",
+            "OCEANMAIL-MAIL 2 ",
+            "OCEANMAIL-MAIL  2",
+            "OCEANMAIL-MAIL\t2",
+            "OCEANMAIL-MAIL 2\r",
+            "OCEANMAIL-MAIL ２",
+        ] {
+            for body in [&v1_body, &v2_body] {
+                let mut item = magic.as_bytes().to_vec();
+                item.extend_from_slice(rest);
+                item.extend_from_slice(body);
+                assert_eq!(parse_err(&item), NOT_ITEM, "{magic:?}");
+            }
+        }
+    }
+
+    /// Station #233 (CMP-5): a reader that knows version 1 only (builds from
+    /// before station #111) refuses a version 2 item with an explicit error
+    /// and still reads a version 1 item. The current reader takes both.
+    #[test]
+    fn v1_only_reader_refuses_v2_and_reads_v1() {
+        const V1_ONLY: &str = "not an OCEANMAIL-MAIL 1 item";
+        let rcpts = ["b@y.test".to_string()];
+        let msg = text_message();
+        let v1 = mail_item("a@x.test", &rcpts, &msg);
+        let v2 = compressed_mail_item("a@x.test", &rcpts, &msg);
+        assert!(v1.starts_with(b"OCEANMAIL-MAIL 1\n"));
+        assert!(v2.starts_with(b"OCEANMAIL-MAIL 2\n"));
+
+        assert_eq!(parse_mail_item_upto(&v2, 1).unwrap_err(), V1_ONLY);
+        let (s, r, m) = parse_mail_item_upto(&v1, 1).unwrap();
+        assert_eq!(
+            (s.as_str(), r.as_slice(), &*m),
+            ("a@x.test", &rcpts[..], &msg[..])
+        );
+        // Unknown versions get the same error from a version 1 reader.
+        for magic in ["OCEANMAIL-MAIL 3", "OCEANMAIL-MAIL x"] {
+            let item = format!("{magic}\nfrom a@x.test\nrcpt b@y.test\n\nx");
+            assert_eq!(
+                parse_mail_item_upto(item.as_bytes(), 1).unwrap_err(),
+                V1_ONLY,
+                "{magic:?}"
+            );
+        }
+
+        // The Station reader is the version 2 reader.
+        assert_eq!(MAIL_VERSION_NEWEST, 2);
+        assert_eq!(&*parse_mail_item(&v2).unwrap().2, &msg[..]);
+        assert_eq!(&*parse_mail_item(&v1).unwrap().2, &msg[..]);
+    }
+
+    /// Station #233 (CMP-5): items with an unknown version cross the link
+    /// in Station mode and are refused at the existing delivery path: set
+    /// aside with the explicit error, never handed to Postfix. No change to
+    /// `deliver_pending`; this only drives it.
+    ///
+    /// Custody: the responder's store gives CUSTODY 0 (stored) for the
+    /// fingerprint-verified bytes before any item format is read, so these
+    /// items do get CUSTODY 0. That is asserted here as observed, not as a
+    /// requirement; see station #233.
+    #[tokio::test]
+    async fn unknown_version_items_get_no_hand_off() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let spool = |side: &str, peer: &str| {
+            let s = Spool {
+                root: std::env::temp_dir().join(format!(
+                    "oceanmail-ocp-cmp5-{}-{nanos}-{side}",
+                    std::process::id()
+                )),
+                // Never run: a hand-off writes `delivered/<fp>.pending`
+                // before it starts Postfix, and that marker is checked.
+                sendmail: "/bin/false".into(),
+                policy: DeliveryPolicy::accept_all(),
+                held_logged: Default::default(),
+                sendmail_timeout: Duration::from_secs(120),
+            };
+            for d in [s.out(peer), s.inbox(), s.state()] {
+                fs::create_dir_all(d).unwrap();
+            }
+            s
+        };
+        let a = spool("a", "B");
+        let b = spool("b", "A");
+        let v3 = b"OCEANMAIL-MAIL 3\nfrom a@a.test\nrcpt b@b.test\n\nhello\n".to_vec();
+        let vx = b"OCEANMAIL-MAIL x\nfrom a@a.test\nrcpt b@b.test\n\nhello\n".to_vec();
+        fs::write(a.out("B").join("1-v3"), &v3).unwrap();
+        fs::write(a.out("B").join("2-vx"), &vx).unwrap();
+
+        let store_b = ItemStore::open(b.inbox()).unwrap();
+        let ccfg = CallerConfig::new("A", 1, false);
+        let rcfg = ResponderConfig::new("B", 1, false);
+        let (names, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        assert_eq!(names, ["1-v3", "2-vx"]);
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (xr, xw) = tokio::io::split(x);
+        let (yr, yw) = tokio::io::split(y);
+        let (crep, rrep) = tokio::join!(
+            session::call_exchange(&ccfg, &items, None, LinkSignals::default(), xr, xw),
+            Outbox::respond(None, &rcfg, &store_b, LinkSignals::default(), yr, yw)
+        );
+        let crep = crep.expect("session completes");
+        record_answer(&b, &rrep);
+        // Observed, not required: custody is given at the store layer.
+        assert_eq!(crep.custody, vec![Some(session_stored()); 2]);
+
+        b.deliver_pending(&store_b).await;
+        b.deliver_pending(&store_b).await;
+
+        let fp = |d: &[u8]| hex(&oceanmail_station::ocp::wire::fingerprint(d));
+        let recs: Vec<serde_json::Value> = fs::read_to_string(b.exceptions_log())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(recs.len(), 2, "one record per item, not one per pass");
+        for item in [&v3, &vx] {
+            let fp = fp(item);
+            let rec = recs.iter().find(|r| r["fp"] == fp.as_str()).unwrap();
+            assert_eq!(rec["evidence"], "set_aside");
+            assert_eq!(rec["reason"], format!("not a mail item ({NOT_ITEM})"));
+            assert!(b.delivered().join(format!("{fp}.rejected")).is_file());
+            assert!(
+                !b.delivered().join(format!("{fp}.pending")).exists(),
+                "no hand-off started"
+            );
+            assert!(!b.delivered().join(&fp).exists(), "not delivered");
+        }
+        assert!(
+            !b.state().join("handed-to-postfix.jsonl").exists(),
+            "nothing handed to Postfix"
+        );
+        for s in [&a, &b] {
+            let _ = fs::remove_dir_all(&s.root);
+        }
     }
 }
 

@@ -121,10 +121,27 @@ Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a
 
 - **Writing.** `enqueue` writes version 2 unless it is not smaller than version 1, and then writes version 1. This applies to tiny and incompressible messages. A message over 32 MiB also stays version 1, because the delivering Station refuses to decompress past that bound. liblzma is bundled and linked statically at a pinned version (`liblzma` crate, `static` feature) and runs single-threaded, so the same message gives the same bytes. Resumed transfers and fingerprints stay stable. If compression fails, the item is queued as version 1.
 - **Fingerprint.** `fp` and the queue file name cover the item bytes as queued and sent, which for version 2 means the compressed bytes (ocp-draft §2).
-- **Relays.** Compression is end to end inside the item. Relays store and forward bytes, and only the delivering Station decompresses. Nothing changes on the wire, and HELLO does not negotiate a codec.
-- **Reading.** `deliver_pending`, the `handed_to_postfix` record and `message_id` read both versions. A version 2 message may decompress to at most 32 MiB. The Station has no configured mail size limit (`--max-item-bytes` caps item bytes on the link, not the message), so this is a fixed bound. The decoder also refuses streams that need more than 96 MiB of memory (preset 9 needs about 65 MiB). An item over either limit, or one that is not a single valid xz stream (truncated, failed check, bytes after the stream), is set aside: it stays in the store, gets one `set_aside` record and is never handed to Postfix.
+- **Relays.** Compression is end to end inside the item. Relays store and forward bytes, and only the delivering Station decompresses. Nothing changes on the wire, and HELLO does not negotiate a codec, so a sender cannot tell whether the delivering Station reads version 2 (see the upgrade order below).
+- **Reading.** `deliver_pending`, the `handed_to_postfix` record and `message_id` read both versions. A version 2 message may decompress to at most 32 MiB. The Station has no configured mail size limit (`--max-item-bytes` caps item bytes on the link, not the message), so this is a fixed bound. The decoder also refuses streams that need more than 96 MiB of memory (preset 9 needs about 65 MiB). An item over either limit, or one that is not a single valid xz stream (truncated, failed check, bytes after the stream), is set aside: it stays in the store, gets one `set_aside` record and is never handed to Postfix. The decoder verifies the check the stream declares (CRC32, CRC64 or SHA-256). A stream that declares no check is accepted, and then only the xz and LZMA2 structure guards the message. `enqueue` always writes CRC64, and the item's `fp` covers the compressed bytes as sent.
 - **Sealing.** Compression comes before sealing (ADR-009, ADR-014). Sealing (ADR-022) is not built yet. When it is, `enqueue` seals the compressed item, and the fingerprint covers the sealed bytes.
 - **Not here.** The full OMail object (project #38 target B) and a zstd-with-dictionary comparison against xz on the S0 corpus are separate work.
+
+**Upgrading to version 2 (station #226).** Version 2 is not backward compatible. A Station from before #111 reads only version 1: it sets a version 2 item aside with the reason `not a mail item (not an OCEANMAIL-MAIL 1 item)`, and its `delivered/<fp>.rejected` marker keeps the item aside after the Station is upgraded. There is no setting to turn compression off: a Station writes version 2 from the first message it queues after its upgrade.
+
+- **Order.** Upgrade every Station that receives OCP mail before any Station that sends to it is upgraded. In a network where every Station both sends and receives, upgrade them all before mail flows again, or hold mail on the upgraded Stations (stop `oceanmail-ocp`) until the rest are upgraded. Mail queued before an upgrade stays version 1 and still delivers.
+- **Recovery.** On a Station that set version 2 items aside before its upgrade, upgrade it first, then remove only those items' markers. The next pass checks each item again and hands it to Postfix. The earlier `set_aside` records stay in the log. With the packaged spool:
+
+  ```sh
+  cd /var/spool/oceanmail/ocp
+  for m in delivered/*.rejected; do
+    fp=${m#delivered/}; fp=${fp%.rejected}
+    grep -qx 'not a mail item (not an OCEANMAIL-MAIL 1 item)' "$m" &&
+      [ "$(head -n 1 "in/$fp")" = 'OCEANMAIL-MAIL 2' ] &&
+      rm -- "$m"
+  done
+  ```
+
+  An item that the upgraded Station cannot read either (over a limit, or not valid xz) is set aside again with a new `set_aside` record.
 
 ## Station spool evidence records
 
