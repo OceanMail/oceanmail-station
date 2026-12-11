@@ -46,10 +46,11 @@ button {
 main { padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; }
 .preview-note { color: var(--muted); margin: 0 0 16px; }
 .view:not(.watch) {
-  display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
 }
 .panel {
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+  min-width: 0; overflow-x: auto;
 }
 .panel h2 { font-size: 16px; margin: 0 0 10px; display: flex; gap: 8px; align-items: center; }
 .panel table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
