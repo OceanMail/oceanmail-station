@@ -35,7 +35,9 @@ routes below instead.
 
 The pre-existing loopback diagnostic routes (`/api/v1/station`,
 `/api/v1/queues/outbound`, `/api/v1/queues/outbound/history`,
-`/api/v1/queues/outbound/observer`, `/api/v1/security/storage`) also require
+`/api/v1/queues/outbound/observer`, `/api/v1/security/storage`, and the
+status-bar summary `/api/v1/status/summary` added in station #322; see
+[STATION_WEB_UI.md](STATION_WEB_UI.md)) also require
 `station_status_read` (station #116): 401 without a valid credential, 403
 without the permission. With no credential configured they answer 401. They
 are still loopback only and never mounted on the TLS listener.

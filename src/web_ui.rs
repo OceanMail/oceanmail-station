@@ -149,6 +149,31 @@ mod tests {
     }
 
     #[test]
+    fn status_bar_is_one_focusable_control_in_the_header() {
+        // Station #322: in the header (so on every view), a link (so
+        // keyboard-focusable) that opens the #status detail view.
+        let header =
+            &INDEX_HTML[INDEX_HTML.find("<header").unwrap()..INDEX_HTML.find("</header>").unwrap()];
+        assert!(header.contains(r##"<a href="#status" id="status-bar""##));
+        for id in ["sb-internet", "sb-radio", "sb-grid", "sb-queued"] {
+            assert!(header.contains(&format!(r#"id="{id}""#)), "missing {id}");
+        }
+        assert!(INDEX_HTML.contains(r#"<section id="view-status""#));
+        assert!(!header.contains("tabindex=\"-1\""));
+    }
+
+    #[test]
+    fn status_bar_never_says_connected() {
+        // Grid is shown as freshness ("last contact"), and no indicator
+        // text claims a live link.
+        assert!(APP_JS.contains("\"last contact \""));
+        let lower = APP_JS.to_ascii_lowercase();
+        for bad in ["connected", "online"] {
+            assert!(!lower.contains(bad), "app.js says {bad}");
+        }
+    }
+
+    #[test]
     fn token_stays_in_session_storage_only() {
         assert!(APP_JS.contains("sessionStorage"));
         assert!(!APP_JS.contains("localStorage"));
@@ -165,6 +190,7 @@ mod tests {
             "/api/v1/queues/outbound/history",
             "/api/v1/queues/outbound/observer",
             "/api/v1/security/storage",
+            "/api/v1/status/summary",
         ] {
             assert!(APP_JS.contains(&format!("\"{route}\"")), "missing {route}");
         }

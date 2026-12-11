@@ -15,6 +15,28 @@ traceability matrix in `OceanMail/oceanmail-project`
 |---|---|---|
 | Overview (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
 | Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
+| Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
+
+### Persistent status bar (station #322)
+
+Every view shows the status bar in the header: **Internet**, **Radio**,
+**Grid** (as freshness, "last contact N ago") and **Queued**. The bar is one
+link, so it is keyboard-focusable, and it opens `#status`. It reads
+`GET /api/v1/status/summary` (`station_status_read`, loopback only). Each
+indicator has a `state`: `observed`, `no_record`, `not_configured`,
+`failing` or `not_yet`. There is no "connected" state.
+
+| Indicator | Source | Notes |
+|---|---|---|
+| Internet | none | No reachability observer exists. The Station contacts no outside host; the bar shows NOT YET. |
+| Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. |
+| Grid | newest record in the OCP spool's `custody-received.jsonl` / `custody-given.jsonl` | A named **proxy** for last peer contact (`ocp_spool_latest_custody_proxy`). Hand-off to Postfix is local and does not count. GRID/CONTROL peer observation is not implemented. |
+| Queued | background Postfix queue observer | Count at the last successful poll; the route never runs `postqueue` itself. |
+
+Source: `0.1-prototype@5761fdf:docs/USER-INTERFACE-DESIGN.md`, "Persistent
+network/status bar" and "Background communications UX". Out of scope here:
+Grid budgets and credits, transfer progress, trusted time, location and
+registry versions (later slices).
 
 Each panel is marked **REAL** (live Station data), **EMPTY** (real source,
 nothing recorded yet), **NOT YET** (no Station source yet) or **UNAVAILABLE**
@@ -97,7 +119,11 @@ keys a radio: radio units stay idle without `/etc/oceanmail/radio.configured`.
 ## Evidence
 
 STATIC / UNIT: `src/web_ui.rs` tests (headers, CSP, no external resources,
-no HTML writes, read-only routes). INTEGRATION: `tests/station_lifecycle.rs`
+no HTML writes, read-only routes, status bar in the header as one focusable
+link, no "connected" wording); `src/status_summary.rs` tests (no source gives
+null values and `not_yet`/`not_configured`, never connected; Grid proxy uses
+custody only; failures stay visible). INTEGRATION: `tests/station_lifecycle.rs`
 (served on loopback without data, guard refuses cross-site and rebound
-Host), `tests/lan_tls.rs` (not served on the LAN listener). No LIVE/PRODUCT or
+Host; `/api/v1/status/summary` needs `station_status_read` and reports
+sources truthfully), `tests/lan_tls.rs` (not served on the LAN listener). No LIVE/PRODUCT or
 RF evidence.
