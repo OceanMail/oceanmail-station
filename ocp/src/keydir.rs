@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Lab OCP link keys (ADR-026 §1 and §7, station #311, slice 3 of #208).
+//!
+//! Until the Server-signed key directory exists (server #21), a lab run
+//! makes throwaway link keys on the machine that uses them (Primary's
+//! ruling on squad-ops #24, Q17 option A). They are never committed, and
+//! they load only in lab mode: [`LabKeys::open`] refuses them otherwise.
+//! The Server directory replaces this module later with no wire change.
+//!
+//! A lab key directory holds two kinds of file, both plain text:
+//!
+//! ```text
+//! NAME.pub      published half, copied to every peer's directory
+//!   oceanmail-ocp lab link key 1
+//!   station NAME
+//!   key_id lab-<16 hex>
+//!   public <64 hex>
+//!   not_after <unix seconds>
+//!
+//! NAME.secret   own secret half, mode 0600, never leaves the machine
+//!   oceanmail-ocp lab link secret 1
+//!   station NAME
+//!   secret <64 hex>
+//! ```
+//!
+//! `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key,
+//! in hex. The secret is never printed: not in logs, errors or `Debug`.
+//!
+//! Analogy: before the harbour office prints call sign cards, each boat in
+//! a practice run writes its own card for the day and hands copies round.
+//! The cards are thrown away after the run and never accepted for real mail.
+
+use crate::auth::{LinkKey, KEY_LEN};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fmt, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use zeroize::Zeroize;
+
+const PUB_MAGIC: &str = "oceanmail-ocp lab link key 1";
+const SECRET_MAGIC: &str = "oceanmail-ocp lab link secret 1";
+
+/// How long a freshly generated lab key is valid: one week.
+pub const DEFAULT_VALID_SECS: u64 = 7 * 24 * 3600;
+
+/// Whether the process runs in lab mode. Only [`LabMode::Lab`] may load or
+/// make lab keys; the Station mail path passes [`LabMode::NotLab`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabMode {
+    Lab,
+    NotLab,
+}
+
+/// A peer's published link key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerKey {
+    pub station: String,
+    pub key_id: String,
+    pub public: [u8; KEY_LEN],
+    /// Unix seconds after which the key is expired (ADR-026 §5).
+    pub not_after: u64,
+}
+
+/// Why no usable key was found for a peer. Under `peer_auth = require` both
+/// end the session with "unknown peer key" and the item stays queued
+/// (ADR-026 §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyLookup {
+    Unknown,
+    Expired,
+}
+
+impl fmt::Display for KeyLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            KeyLookup::Unknown => "unknown peer key",
+            KeyLookup::Expired => "unknown peer key (expired)",
+        })
+    }
+}
+
+/// Own link key plus the published keys of the peers, as loaded from one
+/// lab key directory.
+pub struct LabKeys {
+    station: String,
+    key_id: String,
+    own: LinkKey,
+    peers: HashMap<String, PeerKey>,
+}
+
+impl fmt::Debug for LabKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `LinkKey`'s own Debug shows the public half only.
+        f.debug_struct("LabKeys")
+            .field("station", &self.station)
+            .field("key_id", &self.key_id)
+            .field("own", &self.own)
+            .field("peers", &self.peers.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl LabKeys {
+    /// Load the lab key directory `dir` for `station`, making a throwaway
+    /// key pair first if `station` has none there yet. Refused outside lab
+    /// mode. Every `*.pub` file other than our own is a peer key; a file
+    /// that does not parse is an error, never skipped.
+    pub fn open(dir: &Path, station: &str, mode: LabMode, now: u64) -> Result<Arc<Self>, String> {
+        if mode != LabMode::Lab {
+            return Err("lab link keys are refused outside lab mode".into());
+        }
+        check_station_name(station)?;
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let secret_path = dir.join(format!("{station}.secret"));
+        if !secret_path.exists() {
+            generate(dir, station, now + DEFAULT_VALID_SECS)?;
+        }
+        let own = read_secret(&secret_path, station)?;
+        let own_pub = read_pub(&dir.join(format!("{station}.pub")))?;
+        if own_pub.station != station || own_pub.public != own.public_bytes() {
+            return Err(format!(
+                "{}: does not match {station}.secret",
+                dir.join(format!("{station}.pub")).display()
+            ));
+        }
+        let mut peers = HashMap::new();
+        let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("pub") {
+                continue;
+            }
+            let k = read_pub(&path)?;
+            if k.station == station {
+                continue;
+            }
+            if peers.insert(k.station.clone(), k).is_some() {
+                return Err(format!("{}: station listed twice", path.display()));
+            }
+        }
+        Ok(Arc::new(Self {
+            station: station.to_string(),
+            key_id: own_pub.key_id,
+            own,
+            peers,
+        }))
+    }
+
+    pub fn station(&self) -> &str {
+        &self.station
+    }
+
+    /// Our own key id, as sent in our 0.3 HELLO.
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    pub fn own(&self) -> &LinkKey {
+        &self.own
+    }
+
+    /// The published key of `station`, if present and not expired at `now`.
+    pub fn peer(&self, station: &str, now: u64) -> Result<&PeerKey, KeyLookup> {
+        let k = self.peers.get(station).ok_or(KeyLookup::Unknown)?;
+        if now > k.not_after {
+            return Err(KeyLookup::Expired);
+        }
+        Ok(k)
+    }
+}
+
+/// `lab-` and the first 8 bytes of SHA-256 over the public key, in hex.
+pub fn key_id(public: &[u8; KEY_LEN]) -> String {
+    let d = Sha256::digest(public);
+    format!("lab-{}", hex(&d[..8]))
+}
+
+/// Write a fresh throwaway key pair for `station` into `dir`:
+/// `station.secret` (mode 0600, written first) and `station.pub`.
+fn generate(dir: &Path, station: &str, not_after: u64) -> Result<(), String> {
+    let mut secret = x25519_dalek::StaticSecret::random().to_bytes();
+    let key = LinkKey::from_secret_bytes(secret);
+    let mut text = format!(
+        "{SECRET_MAGIC}\nstation {station}\nsecret {}\n",
+        hex(&secret)
+    );
+    secret.zeroize();
+    let res = write_new(
+        &dir.join(format!("{station}.secret")),
+        text.as_bytes(),
+        true,
+    );
+    text.zeroize();
+    res?;
+    let public = key.public_bytes();
+    let text = format!(
+        "{PUB_MAGIC}\nstation {station}\nkey_id {}\npublic {}\nnot_after {not_after}\n",
+        key_id(&public),
+        hex(&public)
+    );
+    write_new(&dir.join(format!("{station}.pub")), text.as_bytes(), false)
+}
+
+fn write_new(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(if private { 0o600 } else { 0o644 });
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut f = o
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(bytes)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_pub(path: &Path) -> Result<PeerKey, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bad = |why: &str| format!("{}: {why}", path.display());
+    let f = fields(&text, PUB_MAGIC).ok_or_else(|| bad("not a lab link key file"))?;
+    let station = f
+        .get("station")
+        .ok_or_else(|| bad("no station"))?
+        .to_string();
+    check_station_name(&station).map_err(|e| bad(&e))?;
+    let public = parse_key(f.get("public").ok_or_else(|| bad("no public"))?)
+        .ok_or_else(|| bad("public: expected 64 hex digits"))?;
+    let id = f.get("key_id").ok_or_else(|| bad("no key_id"))?;
+    if *id != key_id(&public) {
+        return Err(bad("key_id does not match the public key"));
+    }
+    let not_after = f
+        .get("not_after")
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or_else(|| bad("not_after: expected unix seconds"))?;
+    if path.file_stem().and_then(|s| s.to_str()) != Some(station.as_str()) {
+        return Err(bad("file name does not match its station"));
+    }
+    Ok(PeerKey {
+        station,
+        key_id: id.to_string(),
+        public,
+        not_after,
+    })
+}
+
+/// Errors from here name the file and the field, never the secret value.
+fn read_secret(path: &Path, station: &str) -> Result<LinkKey, String> {
+    let bad = |why: &str| format!("{}: {why}", path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)
+            .map_err(|e| bad(&e.to_string()))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(bad("readable by group or others; expected mode 0600"));
+        }
+    }
+    let mut text = fs::read_to_string(path).map_err(|e| bad(&e.to_string()))?;
+    let res = (|| {
+        let f = fields(&text, SECRET_MAGIC).ok_or_else(|| bad("not a lab link secret file"))?;
+        if f.get("station").copied() != Some(station) {
+            return Err(bad("station does not match"));
+        }
+        let mut secret = parse_key(f.get("secret").ok_or_else(|| bad("no secret"))?)
+            .ok_or_else(|| bad("secret: expected 64 hex digits"))?;
+        let key = LinkKey::from_secret_bytes(secret);
+        secret.zeroize();
+        Ok(key)
+    })();
+    text.zeroize();
+    res
+}
+
+/// `key value` lines after a fixed first line. `None` if the first line is
+/// wrong, a line has no value, or a key repeats.
+fn fields<'a>(text: &'a str, magic: &str) -> Option<HashMap<&'a str, &'a str>> {
+    let mut lines = text.lines();
+    if lines.next()?.trim_end() != magic {
+        return None;
+    }
+    let mut out = HashMap::new();
+    for line in lines.map(str::trim).filter(|l| !l.is_empty()) {
+        let (k, v) = line.split_once(' ')?;
+        if out.insert(k, v.trim()).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn parse_key(v: &str) -> Option<[u8; KEY_LEN]> {
+    if v.len() != 2 * KEY_LEN || !v.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; KEY_LEN];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&v[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// A station name usable as a file name: letters, digits, `-` and `_`.
+fn check_station_name(s: &str) -> Result<(), String> {
+    if !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(())
+    } else {
+        Err(format!("station {s:?}: expected letters, digits, - or _"))
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Path of the published key file for `station` in `dir` (for lab scripts
+/// that copy it to the peer).
+pub fn pub_path(dir: &Path, station: &str) -> PathBuf {
+    dir.join(format!("{station}.pub"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ocp-keydir-{name}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn refused_outside_lab_mode() {
+        let d = tmp("notlab");
+        let e = LabKeys::open(&d, "WKRP", LabMode::NotLab, 0).unwrap_err();
+        assert!(e.contains("outside lab mode"), "{e}");
+        assert!(
+            fs::read_dir(&d).unwrap().next().is_none(),
+            "nothing generated"
+        );
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn generates_once_and_reloads_the_same_key() {
+        let d = tmp("gen");
+        let a = LabKeys::open(&d, "WKRP", LabMode::Lab, 1000).unwrap();
+        let b = LabKeys::open(&d, "WKRP", LabMode::Lab, 1000).unwrap();
+        assert_eq!(a.own().public_bytes(), b.own().public_bytes());
+        assert_eq!(a.key_id(), key_id(&a.own().public_bytes()));
+        assert!(a.key_id().starts_with("lab-") && a.key_id().len() == 20);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = fs::metadata(d.join("WKRP.secret"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(m & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn peers_are_found_and_expiry_is_checked() {
+        let (da, db) = (tmp("pa"), tmp("pb"));
+        LabKeys::open(&da, "AAA", LabMode::Lab, 1000).unwrap();
+        LabKeys::open(&db, "BBB", LabMode::Lab, 1000).unwrap();
+        fs::copy(pub_path(&db, "BBB"), pub_path(&da, "BBB")).unwrap();
+        let a = LabKeys::open(&da, "AAA", LabMode::Lab, 1000).unwrap();
+        let b = LabKeys::open(&db, "BBB", LabMode::Lab, 1000).unwrap();
+        let k = a.peer("BBB", 1000).unwrap();
+        assert_eq!(k.public, b.own().public_bytes());
+        assert_eq!(k.key_id, b.key_id());
+        assert_eq!(a.peer("CCC", 1000).unwrap_err(), KeyLookup::Unknown);
+        let late = 1000 + DEFAULT_VALID_SECS + 1;
+        assert_eq!(a.peer("BBB", late).unwrap_err(), KeyLookup::Expired);
+        let _ = (fs::remove_dir_all(da), fs::remove_dir_all(db));
+    }
+
+    #[test]
+    fn secret_never_in_debug_or_errors() {
+        let d = tmp("dbg");
+        let k = LabKeys::open(&d, "WKRP", LabMode::Lab, 0).unwrap();
+        let text = fs::read_to_string(d.join("WKRP.secret")).unwrap();
+        let secret = text
+            .lines()
+            .find_map(|l| l.strip_prefix("secret "))
+            .unwrap();
+        assert!(!format!("{k:?}").contains(secret));
+        // A secret file someone made world-readable is refused, and the
+        // error does not quote it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(d.join("WKRP.secret"), fs::Permissions::from_mode(0o644)).unwrap();
+            let e = LabKeys::open(&d, "WKRP", LabMode::Lab, 0).unwrap_err();
+            assert!(e.contains("0600") && !e.contains(secret), "{e}");
+            fs::set_permissions(d.join("WKRP.secret"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // A corrupt secret line names the field, not the value.
+        let broken = text.replace(secret, &format!("{}zz", &secret[..62]));
+        fs::write(d.join("WKRP.secret"), &broken).unwrap();
+        let e = LabKeys::open(&d, "WKRP", LabMode::Lab, 0).unwrap_err();
+        assert!(
+            e.contains("secret: expected") && !e.contains(&secret[..62]),
+            "{e}"
+        );
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn bad_peer_files_are_errors() {
+        let d = tmp("bad");
+        LabKeys::open(&d, "AAA", LabMode::Lab, 0).unwrap();
+        let good = fs::read_to_string(pub_path(&d, "AAA")).unwrap();
+        // A copy under another name whose key id was edited.
+        let edited = good
+            .replace("station AAA", "station BBB")
+            .replace("key_id lab-", "key_id lab-0");
+        fs::write(pub_path(&d, "BBB"), edited).unwrap();
+        let e = LabKeys::open(&d, "AAA", LabMode::Lab, 0).unwrap_err();
+        assert!(e.contains("key_id"), "{e}");
+        // A file whose name and station disagree.
+        fs::write(
+            pub_path(&d, "BBB"),
+            good.replace("station AAA", "station CCC"),
+        )
+        .unwrap();
+        let e = LabKeys::open(&d, "AAA", LabMode::Lab, 0).unwrap_err();
+        assert!(e.contains("file name"), "{e}");
+        fs::remove_file(pub_path(&d, "BBB")).unwrap();
+        // Not a key file at all.
+        fs::write(pub_path(&d, "ZZZ"), "hello\n").unwrap();
+        assert!(LabKeys::open(&d, "AAA", LabMode::Lab, 0).is_err());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn station_names_are_file_safe() {
+        let d = tmp("name");
+        for bad in ["", "../x", "a b", "a/b"] {
+            assert!(LabKeys::open(&d, bad, LabMode::Lab, 0).is_err(), "{bad:?}");
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+}

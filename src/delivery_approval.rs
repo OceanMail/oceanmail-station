@@ -26,6 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod api;
 pub mod select;
 pub mod store;
 
