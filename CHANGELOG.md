@@ -15,6 +15,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - `scheduling_harness`: scripted OCP session start, link drop with partial custody, and resume from the stored offset, reported as OCP custody outcomes; enqueue is idempotent so a resume never queues a duplicate payload (station #160). Simulation only, not wired into the daemon (#21).
 - Device pairing: `oceanmail-device-pairing list` shows each device's `key_fingerprint` (SHA-256 of the public key, grouped hex), and the `device_paired` event records that fingerprint, where the request arrived (`loopback` or `lan_tls`, with the peer address) and who created the code. (#141)
 
+### Fixed
+
+- `oceanmail-ocp station` shutdown no longer waits on a slow Postfix hand-off: once SIGTERM/SIGINT arrives, `deliver_pending` starts no further hand-off (start-up, idle and post-session passes), and a `sendmail` still running when `--stop-grace-s` runs out is killed and recorded as `handoff_in_doubt`, to be handed over again on the next start (station #289).
+
 ### Removed
 
 - UUCP mail path: `oceanmail-hermes-uucpd` package (HERMES `uucpd`/`uuport` and the temporary HERMES patch), the Rhizomatica Taylor UUCP fork build (`BUILD_UUCP`), `oceanmail-uucpd.service`, `oceanmail-uucp-poll.timer`, `rmail`, the UUCP setup in `oceanmail-station-setup`/`oceanmail-peer`, and the UUCP-to-OCP package upgrade step.

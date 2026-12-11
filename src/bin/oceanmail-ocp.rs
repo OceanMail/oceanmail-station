@@ -1634,7 +1634,12 @@ impl Spool {
     /// item whose sender the sending peer may not send for, or with no
     /// accepted recipient, is set aside. Recipients that are not accepted
     /// are left out of the hand-off and recorded.
-    async fn deliver_pending(&self, store: &ItemStore) {
+    ///
+    /// Station #289: once `stop` is requested no new hand-off starts, and
+    /// the one under way is cut off when the stop grace runs out. A cut-off
+    /// hand-off is in doubt (Postfix may hold the message) and is recorded
+    /// as such; the next start hands it over again.
+    async fn deliver_pending(&self, store: &ItemStore, stop: &Stop) {
         use std::sync::atomic::Ordering;
         if self.policy.accepts_nothing() {
             // Nothing could be handed over, and setting every item aside
@@ -1666,6 +1671,13 @@ impl Spool {
         // Markers are checked before any payload is read, so the cost per
         // pass is one directory listing plus the pending items only.
         for fp_bytes in fps {
+            if let Some(why) = stop.reason() {
+                log(
+                    "deliver",
+                    &format!("stopping on {why}: no further hand-offs; the next start resumes"),
+                );
+                return;
+            }
             let fp = hex(&fp_bytes);
             let done = self.delivered().join(&fp);
             let rejected = self.delivered().join(format!("{fp}.rejected"));
@@ -1802,7 +1814,7 @@ impl Spool {
                     &format!("{fp}: earlier hand-off in doubt; handing over again"),
                 );
             }
-            match self.sendmail(&sender, &rcpts, &msg).await {
+            match self.sendmail(&sender, &rcpts, &msg, stop).await {
                 Ok(()) => {
                     // Durable before it counts: a lost marker after a power
                     // cut would hand the same message to Postfix again. The
@@ -1858,7 +1870,16 @@ impl Spool {
         }
     }
 
-    async fn sendmail(&self, sender: &str, rcpts: &[String], msg: &[u8]) -> Result<(), SendError> {
+    /// Hand `msg` to `sendmail`. It is killed after `sendmail_timeout`, or
+    /// sooner when a stop is requested and its grace runs out (station
+    /// #289), so a blocked Postfix cannot hold Station past `--stop-grace-s`.
+    async fn sendmail(
+        &self,
+        sender: &str,
+        rcpts: &[String],
+        msg: &[u8],
+        stop: &Stop,
+    ) -> Result<(), SendError> {
         use tokio::io::AsyncWriteExt;
         let mut child = tokio::process::Command::new(&self.sendmail)
             .arg("-oi")
@@ -1889,7 +1910,18 @@ impl Spool {
                 .await
                 .map_err(|e| SendError::InDoubt(format!("wait: {e}")))
         };
-        match tokio::time::timeout(self.sendmail_timeout, run).await {
+        let mut stop = stop.clone();
+        let grace_over = async move {
+            stop.requested().await;
+            tokio::time::sleep(stop.remaining()).await;
+        };
+        // When the grace runs out first, `run` is dropped with the child,
+        // which `kill_on_drop` kills: outcome unknown, as for the timeout.
+        let res = tokio::select! {
+            r = tokio::time::timeout(self.sendmail_timeout, run) => r,
+            _ = grace_over => return Err(SendError::InDoubt("stop grace over".into())),
+        };
+        match res {
             Err(_) => Err(SendError::InDoubt("timed out".into())),
             Ok(Err(e)) => Err(e),
             Ok(Ok(st)) if st.success() => Ok(()),
@@ -1957,7 +1989,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
-    spool.deliver_pending(&store).await;
+    spool.deliver_pending(&store, &stop).await;
 
     // Last call per peer; a pull is due pull_s after it (0 = only with mail).
     let mut last_call: HashMap<String, std::time::Instant> = HashMap::new();
@@ -2014,7 +2046,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     // waiting for another radio session. Not while stopping:
                     // the next start does it.
                     if stop.reason().is_none() {
-                        spool.deliver_pending(&store).await;
+                        spool.deliver_pending(&store, &stop).await;
                     }
                     for peer in spool.peers() {
                         if stop.reason().is_some() {
@@ -2079,7 +2111,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 break 'session;
                             }
                         }
-                        spool.deliver_pending(&store).await;
+                        spool.deliver_pending(&store, &stop).await;
                     }
                 }
             }
@@ -2132,6 +2164,20 @@ impl Stop {
             std::process::exit(1);
         });
         Ok(Self { rx, grace })
+    }
+
+    /// A `Stop` driven by hand instead of by signals: sending
+    /// `Some((why, Instant::now()))` requests the stop. With the sender
+    /// dropped it never fires.
+    #[cfg(test)]
+    fn manual(
+        grace: Duration,
+    ) -> (
+        Self,
+        tokio::sync::watch::Sender<Option<(&'static str, Instant)>>,
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (Self { rx, grace }, tx)
     }
 
     /// Why a stop was requested, if one was.
@@ -2282,7 +2328,7 @@ async fn answer(
             return Err(());
         }
     }
-    spool.deliver_pending(store).await;
+    spool.deliver_pending(store, &stop).await;
     Ok(())
 }
 
@@ -3229,7 +3275,8 @@ mod handoff_evidence_tests {
         }
 
         async fn pass(&self) {
-            self.spool.deliver_pending(&self.store).await;
+            let (never, _) = Stop::manual(Duration::from_secs(30));
+            self.spool.deliver_pending(&self.store, &never).await;
         }
 
         fn jsonl(&self, name: &str) -> Vec<serde_json::Value> {
@@ -4130,6 +4177,94 @@ mod handoff_evidence_tests {
         fs::remove_file(f.spool.root.join("sleep")).unwrap();
         f.pass().await;
         assert_eq!(f.exceptions().len(), 1);
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// Station #289: once a stop is requested, a pass starts no hand-off.
+    /// The item stays pending for the next start, with nothing recorded.
+    #[tokio::test]
+    async fn a_pass_after_stop_starts_no_handoff() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("stop-before");
+        let fp = f.mail();
+        let (stop, tx) = Stop::manual(Duration::from_secs(30));
+        tx.send(Some(("SIGTERM", Instant::now()))).unwrap();
+        f.spool.deliver_pending(&f.store, &stop).await;
+        assert!(!f.spool.root.join("calls").exists(), "sendmail not run");
+        assert!(f.exceptions().is_empty());
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        // The next start hands it over.
+        f.pass().await;
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// Station #289: a stop during a slow `sendmail` cuts the hand-off off
+    /// when the grace runs out, long before `sendmail_timeout`. The item is
+    /// recorded in doubt, and no further hand-off starts.
+    #[tokio::test]
+    async fn stop_during_slow_sendmail_ends_within_the_grace() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("stop-during");
+        let first = f.mail();
+        let second = f.hold(&mail_item(
+            "a@a.test",
+            &["b@b.test".into()],
+            b"Message-ID: <m2@a.test>\n\nagain\n",
+        ));
+        fs::write(f.spool.root.join("sleep"), "30").unwrap();
+        let grace = Duration::from_millis(500);
+        let (stop, tx) = Stop::manual(grace);
+        let started = Instant::now();
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tx.send(Some(("SIGTERM", Instant::now()))).unwrap();
+            tx
+        });
+        f.spool.deliver_pending(&f.store, &stop).await;
+        let took = started.elapsed();
+        let _tx = stopper.await.unwrap();
+        assert!(
+            took < Duration::from_secs(5),
+            "pass took {took:?}, grace {grace:?}, sendmail timeout 120 s"
+        );
+        let calls = fs::read_to_string(f.spool.root.join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "one hand-off started, not two");
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert_eq!(recs[0]["error"], "stop grace over");
+        let cut = recs[0]["fp"].as_str().unwrap().to_string();
+        assert!(cut == first || cut == second);
+        assert!(!f.marker(&format!("{cut}.pending")).exists());
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        // The next start hands both over; the cut-off one is not
+        // reported in doubt a second time.
+        fs::remove_file(f.spool.root.join("sleep")).unwrap();
+        f.pass().await;
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 2);
+        assert_eq!(f.exceptions().len(), 1);
+    }
+
+    /// Station #289: a hand-off that finishes inside the grace counts as
+    /// handed, even though the stop came while it ran.
+    #[tokio::test]
+    async fn a_handoff_that_ends_inside_the_grace_is_handed() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("stop-inside");
+        let fp = f.mail();
+        fs::write(f.spool.root.join("sleep"), "0.5").unwrap();
+        let (stop, tx) = Stop::manual(Duration::from_secs(10));
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(Some(("SIGTERM", Instant::now()))).unwrap();
+            tx
+        });
+        f.spool.deliver_pending(&f.store, &stop).await;
+        let _tx = stopper.await.unwrap();
+        assert!(f.exceptions().is_empty());
         assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
         assert!(f.marker(&fp).is_file());
     }
