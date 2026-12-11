@@ -874,8 +874,11 @@ impl std::fmt::Display for XzError {
     }
 }
 
-/// Decompress one xz stream into at most `cap` bytes. The integrity check
-/// is verified; anything after the stream is an error. The output never
+/// Decompress one xz stream into at most `cap` bytes. The check the stream
+/// declares (CRC32, CRC64 or SHA-256) is verified; with flags 0 a stream
+/// that declares no check (`Check::None`) decodes unverified, guarded only
+/// by its xz and LZMA2 structure (`enqueue` always writes CRC64; station
+/// #226 N6). Anything after the stream is an error. The output never
 /// grows past `cap + 1` bytes, whatever the stream claims.
 fn xz_decompress(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
     use liblzma::stream::{Action, Status, Stream};
