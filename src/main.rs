@@ -250,6 +250,10 @@ async fn main() -> Result<(), AnyError> {
     let app = build_router(state, loopback_auth)
         .merge(authenticated)
         .merge(diagnostics)
+        // Station web UI preview (M0): static page that reads the routes
+        // above with the operator's credential. Loopback only, never on the
+        // LAN listener; serving the page grants nothing.
+        .merge(oceanmail_station::web_ui::build_web_ui_router())
         .layer(Extension(observer_status))
         // Host/Origin guard for the loopback listener (station #11). Not
         // authentication; every route but health also checks credentials.
