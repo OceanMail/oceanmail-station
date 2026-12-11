@@ -1382,3 +1382,217 @@ async fn zero_length_item_with_wrong_fingerprint_is_a_mismatch() {
     );
     cleanup(&dir);
 }
+
+// --- peer_auth policy (ADR-026 §4-§6, station #311) ------------------------------------
+
+use super::session::{PeerAuth, PeerAuthStatus, AUTH_VERSION};
+
+#[tokio::test]
+async fn peer_auth_off_and_prefer_run_unauthenticated_0_2() {
+    let dir = temp_dir("pa-prefer");
+    let store = ItemStore::open(&dir).unwrap();
+    let items = vec![item(10, 1, 1)];
+    for (cp, rp) in [
+        (PeerAuth::Prefer, PeerAuth::Prefer),
+        (PeerAuth::Off, PeerAuth::Prefer),
+        (PeerAuth::Prefer, PeerAuth::Off),
+    ] {
+        let mut ccfg = CallerConfig::new("N0", 1, false);
+        ccfg.peer_auth = cp;
+        let mut rcfg = ResponderConfig::new("N1", 1, false);
+        rcfg.peer_auth = rp;
+        let (c, r) = pair(&ccfg, &items, &rcfg, &store).await;
+        assert_eq!(c.end, SessionEnd::Complete, "{cp} / {rp}");
+        assert_eq!(r.end, SessionEnd::Complete, "{cp} / {rp}");
+        assert!(c.all_stored());
+        assert_eq!(c.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    }
+    cleanup(&dir);
+}
+
+#[test]
+fn peer_auth_default_is_prefer() {
+    assert_eq!(PeerAuth::default(), PeerAuth::Prefer);
+    assert_eq!(
+        CallerConfig::new("N0", 1, false).peer_auth,
+        PeerAuth::Prefer
+    );
+    assert_eq!(
+        ResponderConfig::new("N1", 1, false).peer_auth,
+        PeerAuth::Prefer
+    );
+    assert!(
+        !wire::SUPPORTED_VERSIONS.contains(&AUTH_VERSION),
+        "0.3 lands with #310"
+    );
+}
+
+#[tokio::test]
+async fn peer_auth_require_responder_refuses_0_2_caller() {
+    let dir = temp_dir("pa-req-r");
+    let store = ItemStore::open(&dir).unwrap();
+    let items = vec![item(10, 1, 1)];
+    let ccfg = CallerConfig::new("N0", 1, false);
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.peer_auth = PeerAuth::Require;
+    let (c, r) = pair(&ccfg, &items, &rcfg, &store).await;
+    assert!(
+        matches!(r.end, SessionEnd::SentError { code: 1, .. }),
+        "{}",
+        r.end
+    );
+    assert!(
+        matches!(c.end, SessionEnd::PeerError { code: 1, .. }),
+        "{}",
+        c.end
+    );
+    // Nothing moved: the item stays queued at the caller, no custody.
+    assert_eq!(c.custody, vec![None]);
+    assert!(r.custody_given.is_empty());
+    assert_eq!(c.item_bytes_sent, 0);
+    assert!(store
+        .read_complete(&wire::fingerprint(&items[0].data))
+        .is_err());
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn peer_auth_require_caller_refuses_0_2_responder() {
+    let dir = temp_dir("pa-req-c");
+    let store = ItemStore::open(&dir).unwrap();
+    let items = vec![item(10, 1, 1)];
+    let mut ccfg = CallerConfig::new("N0", 1, false);
+    ccfg.peer_auth = PeerAuth::Require;
+    let rcfg = ResponderConfig::new("N1", 1, false);
+    let (c, r) = pair(&ccfg, &items, &rcfg, &store).await;
+    assert!(
+        matches!(c.end, SessionEnd::SentError { code: 1, .. }),
+        "{}",
+        c.end
+    );
+    assert!(
+        matches!(r.end, SessionEnd::PeerError { code: 1, .. }),
+        "{}",
+        r.end
+    );
+    assert_eq!(c.custody, vec![None]);
+    assert_eq!(c.item_bytes_sent, 0);
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn peer_auth_require_refuses_before_sealing_and_band_checks() {
+    // A 0.1 HELLO with the wrong sealing flag and a refused band: `require`
+    // answers ERROR 1 (version refusal) first, as ERROR 1 precedes 2 and 3.
+    let dir = temp_dir("pa-order");
+    let store = ItemStore::open(&dir).unwrap();
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.peer_auth = PeerAuth::Require;
+    let (rep, out) = responder_on_bytes(&rcfg, &store, &hello("N0", 3, true)).await;
+    assert_eq!(last_error(&out), Some(wire::ERR_NO_COMMON_VERSION));
+    assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+    cleanup(&dir);
+}
+
+#[test]
+fn peer_auth_parses_and_prints() {
+    for p in [PeerAuth::Off, PeerAuth::Prefer, PeerAuth::Require] {
+        assert_eq!(p.to_string().parse::<PeerAuth>(), Ok(p));
+    }
+    assert!("Require".parse::<PeerAuth>().is_err());
+    assert!("".parse::<PeerAuth>().is_err());
+}
+
+#[test]
+fn peer_auth_status_in_records_and_wording() {
+    let auth = PeerAuthStatus::Authenticated {
+        key_id: "lab-0123456789abcdef".into(),
+    };
+    let j = serde_json::json!({ "peer_auth": auth });
+    assert_eq!(j["peer_auth"], "authenticated(lab-0123456789abcdef)");
+    assert_eq!(PeerAuthStatus::from_record(&j), auth);
+    let j = serde_json::json!({ "peer_auth": PeerAuthStatus::Unauthenticated });
+    assert_eq!(j["peer_auth"], "unauthenticated");
+    assert_eq!(
+        PeerAuthStatus::from_record(&j),
+        PeerAuthStatus::Unauthenticated
+    );
+    // Records from before #311, and anything that does not parse, read as
+    // unauthenticated.
+    for rec in [
+        serde_json::json!({"peer": "WKRP", "fp": "00", "status": 0}),
+        serde_json::json!({"peer_auth": "authenticated()"}),
+        serde_json::json!({"peer_auth": "authenticated(a)(b)"}),
+        serde_json::json!({"peer_auth": "authenticated"}),
+        serde_json::json!({"peer_auth": true}),
+    ] {
+        assert_eq!(
+            PeerAuthStatus::from_record(&rec),
+            PeerAuthStatus::Unauthenticated,
+            "{rec}"
+        );
+    }
+    assert_eq!(
+        auth.custody_accepted_by("WKRP"),
+        "custody accepted by WKRP (authenticated)"
+    );
+    assert_eq!(
+        PeerAuthStatus::Unauthenticated.custody_accepted_by("WKRP"),
+        "custody accepted by a peer claiming WKRP (not authenticated)"
+    );
+}
+
+#[tokio::test]
+async fn custody_given_log_carries_peer_auth() {
+    let dir = temp_dir("pa-log");
+    let store = ItemStore::open(&dir).unwrap();
+    let items = vec![item(10, 1, 1)];
+    let (_, r) = pair(
+        &CallerConfig::new("N0", 1, false),
+        &items,
+        &ResponderConfig::new("N1", 1, false),
+        &store,
+    )
+    .await;
+    let log = dir.join("custody-given.jsonl");
+    super::append_custody_given(&log, &r).unwrap();
+    let text = std::fs::read_to_string(&log).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(rec["peer_auth"], "unauthenticated");
+    assert_eq!(rec["peer"], "N0");
+    cleanup(&dir);
+}
+
+#[test]
+fn config_peer_auth_and_lab_keys() {
+    let p = Path::new("/x");
+    let base = [
+        ("OCEANMAIL_OCP", "responder"),
+        ("OCEANMAIL_OCP_MYCALL", "N1"),
+        ("OCEANMAIL_OCP_SEALING", "0"),
+    ];
+    let with = |extra: &[(&str, &str)]| {
+        let mut v: Vec<(&str, &str)> = base.to_vec();
+        v.extend_from_slice(extra);
+        OcpConfig::from_vars(&vars(&v), p)
+    };
+    let c = with(&[]).unwrap();
+    assert_eq!(c.peer_auth, PeerAuth::Prefer);
+    assert!(!c.lab && c.lab_keys.is_none());
+    assert!(c.load_lab_keys().unwrap().is_none());
+    let c = with(&[("OCEANMAIL_OCP_PEER_AUTH", "require")]).unwrap();
+    assert_eq!(c.peer_auth, PeerAuth::Require);
+    assert_eq!(c.responder_config().peer_auth, PeerAuth::Require);
+    assert!(with(&[("OCEANMAIL_OCP_PEER_AUTH", "yes")]).is_err());
+    assert!(with(&[("OCEANMAIL_OCP_LAB", "2")]).is_err());
+    // Lab keys outside lab mode fail closed.
+    let e = with(&[("OCEANMAIL_OCP_LAB_KEYS", "/tmp/k")]).unwrap_err();
+    assert!(e.contains("outside lab mode"), "{e}");
+    let dir = temp_dir("pa-cfg");
+    let d = dir.to_str().unwrap();
+    let c = with(&[("OCEANMAIL_OCP_LAB", "1"), ("OCEANMAIL_OCP_LAB_KEYS", d)]).unwrap();
+    let k = c.load_lab_keys().unwrap().expect("keys");
+    assert_eq!(k.station(), "N1");
+    cleanup(&dir);
+}

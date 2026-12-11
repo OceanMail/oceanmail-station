@@ -25,6 +25,10 @@
 //!
 //! Common options: [--max-version 0.1|0.2] (default 0.2: speak up to it)
 //!                 [--progress-s 300] (0.2: PROGRESS interval while receiving)
+//!                 [--peer-auth off|prefer|require] (ADR-026 §4, default prefer;
+//!                 also for `station`)
+//!                 [--lab-keys DIR] (send/recv/listen only: lab link keys,
+//!                 made in DIR on first use; refused by `station`)
 //!
 //! oceanmail-ocp recv   --store DIR --station NAME [--band 1] [--sealing 0]
 //!                      [--accept-bands 1] [--guard-s 900] [--max-item-bytes N]
@@ -86,6 +90,7 @@
 //! it is not smaller than version 1. Custody is not delivery: handing an
 //! item to Postfix is logged as `handed_to_postfix` only.
 
+use oceanmail_station::ocp::keydir::LabMode;
 use oceanmail_station::ocp::{
     session::{
         self, CallerConfig, CallerReport, Inbox, LinkSignals, OutItem, ResponderConfig,
@@ -219,6 +224,28 @@ impl Args {
     }
     fn progress(&self) -> Result<Duration, String> {
         Ok(Duration::from_secs(self.num("progress-s", 300u64)?))
+    }
+    /// `--peer-auth off|prefer|require` (ADR-026 §4); default `prefer`.
+    fn peer_auth(&self) -> Result<session::PeerAuth, String> {
+        self.get("peer-auth")
+            .map_or(Ok(session::PeerAuth::default()), str::parse)
+            .map_err(|e| format!("--peer-auth: {e}"))
+    }
+    /// `--lab-keys DIR`: lab link keys for `station`. `send`, `recv` and
+    /// `listen` are lab mode and make throwaway keys in DIR on first use;
+    /// the `station` mail path passes `NotLab` and is refused.
+    fn lab_keys(
+        &self,
+        station: &str,
+        mode: oceanmail_station::ocp::keydir::LabMode,
+    ) -> Result<Option<std::sync::Arc<oceanmail_station::ocp::keydir::LabKeys>>, String> {
+        let Some(dir) = self.get("lab-keys") else {
+            return Ok(None);
+        };
+        let now = oceanmail_station::ocp::unix_now();
+        oceanmail_station::ocp::keydir::LabKeys::open(Path::new(dir), station, mode, now)
+            .map(Some)
+            .map_err(|e| format!("--lab-keys: {e}"))
     }
     fn sealing(&self) -> Result<bool, String> {
         match self.get("sealing").unwrap_or("0") {
@@ -366,6 +393,8 @@ async fn do_send(a: &Args) -> Result<u8, String> {
     cfg.guard = Duration::from_secs(a.num("guard-s", 900u64)?);
     cfg.versions = a.versions()?;
     cfg.progress_every = a.progress()?;
+    cfg.peer_auth = a.peer_auth()?;
+    cfg.link_keys = a.lab_keys(&mycall, LabMode::Lab)?;
     let inbox_store = match a.get("inbox") {
         Some(d) => Some(ItemStore::open(d).map_err(|e| format!("{d}: {e}"))?),
         None => None,
@@ -458,6 +487,7 @@ async fn do_send(a: &Args) -> Result<u8, String> {
                     "fp": hex(&items[i].entry().fp),
                     "status": *st as u8,
                     "impl": "rust",
+                    "peer_auth": rep.peer_auth,
                 }),
             );
         }
@@ -479,6 +509,7 @@ async fn do_send(a: &Args) -> Result<u8, String> {
                 serde_json::json!({
                     "peer": rep.peer_station, "fp": e.fp, "status": e.status as u8,
                     "repeat": e.repeat, "impl": "rust", "direction": "pulled",
+                    "peer_auth": rep.peer_auth,
                 }),
             );
         }
@@ -580,6 +611,8 @@ fn responder_config(a: &Args) -> Result<ResponderConfig, String> {
     cfg.max_item_bytes = a.max_item_bytes()?;
     cfg.versions = a.versions()?;
     cfg.progress_every = a.progress()?;
+    cfg.peer_auth = a.peer_auth()?;
+    cfg.link_keys = a.lab_keys(&cfg.station.clone(), LabMode::Lab)?;
     Ok(cfg)
 }
 
@@ -651,9 +684,10 @@ fn record_given_at(clog: &Path, rep: &ResponderReport) {
     log(
         "recv",
         &format!(
-            "peer {:?} version {:?} offer={} want={} declined={} custody={} progress_tx={} | \
+            "peer {:?} ({}) version {:?} offer={} want={} declined={} custody={} progress_tx={} | \
              back_offer={} back_custody={} back_bytes={} progress_rx={} end: {} timeline: {}",
             rep.peer_station,
+            rep.peer_auth,
             rep.version,
             rep.offered,
             rep.wanted,
@@ -1926,11 +1960,16 @@ fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerCon
     rcfg.progress_every = a.progress()?;
     rcfg.idle_guard = Duration::from_secs(a.num("guard-s", 900u64)?);
     rcfg.max_item_bytes = a.max_item_bytes()?;
+    rcfg.peer_auth = a.peer_auth()?;
+    // The mail path is not lab mode: `--lab-keys` is refused here.
+    rcfg.link_keys = a.lab_keys(mycall, LabMode::NotLab)?;
     let mut ccfg = CallerConfig::new(mycall, band, sealing);
     ccfg.versions = rcfg.versions.clone();
     ccfg.progress_every = rcfg.progress_every;
     ccfg.guard = rcfg.idle_guard;
     ccfg.max_item_bytes = rcfg.max_item_bytes;
+    ccfg.peer_auth = rcfg.peer_auth;
+    ccfg.link_keys = rcfg.link_keys.clone();
     Ok((rcfg, ccfg))
 }
 
@@ -2322,7 +2361,8 @@ fn record_call(
                 &clog,
                 with_message_id(
                     serde_json::json!({"peer": peer, "name": names[i],
-                        "fp": hex(&items[i].entry().fp), "status": *st as u8}),
+                        "fp": hex(&items[i].entry().fp), "status": *st as u8,
+                        "peer_auth": rep.peer_auth}),
                     id,
                 ),
             );
@@ -2341,7 +2381,7 @@ fn record_call(
         jlog(
             &glog,
             serde_json::json!({"peer": peer, "fp": e.fp, "status": e.status as u8,
-                "repeat": e.repeat, "direction": "pulled"}),
+                "repeat": e.repeat, "direction": "pulled", "peer_auth": rep.peer_auth}),
         );
     }
 }
@@ -3212,6 +3252,16 @@ mod station_custody_given_tests {
         assert_eq!(accepted[0]["peer"], "A");
         assert_eq!(accepted[0]["impl"], "rust");
         assert_eq!(accepted[0]["direction"], "answered");
+        // Station #311 (ADR-026 §6): every record says what was proved about
+        // the peer; no 0.3 session yet, so unauthenticated.
+        assert_eq!(pulled[0]["peer_auth"], "unauthenticated");
+        assert_eq!(accepted[0]["peer_auth"], "unauthenticated");
+        let received = fs::read_to_string(a.state().join("custody-received.jsonl")).unwrap();
+        for line in received.lines() {
+            let rec: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(rec["peer_auth"], "unauthenticated", "{rec}");
+        }
+        assert!(!received.is_empty());
         for spool in [&a, &b] {
             assert!(
                 !spool.root.join("custody-given.jsonl").exists(),
@@ -3219,6 +3269,38 @@ mod station_custody_given_tests {
             );
             let _ = fs::remove_dir_all(&spool.root);
         }
+    }
+
+    /// Station #311: `--peer-auth` reaches both station configs; the mail
+    /// path refuses lab link keys (Primary's ruling, squad-ops #24).
+    #[test]
+    fn station_peer_auth_and_no_lab_keys() {
+        let args = Args::parse(&["--peer-auth".into(), "require".into()]).unwrap();
+        let (rcfg, ccfg) = station_configs(&args, "A").unwrap();
+        assert_eq!(rcfg.peer_auth, session::PeerAuth::Require);
+        assert_eq!(ccfg.peer_auth, session::PeerAuth::Require);
+        let none = Args::parse(&[]).unwrap();
+        let (rcfg, _) = station_configs(&none, "A").unwrap();
+        assert_eq!(rcfg.peer_auth, session::PeerAuth::Prefer);
+        let bad = Args::parse(&["--peer-auth".into(), "maybe".into()]).unwrap();
+        assert!(station_configs(&bad, "A").is_err());
+        let dir = std::env::temp_dir().join(format!("ocp-labkeys-{}", std::process::id()));
+        let lab = Args::parse(&["--lab-keys".into(), dir.to_string_lossy().into_owned()]).unwrap();
+        let e = station_configs(&lab, "A").unwrap_err();
+        assert!(e.contains("outside lab mode"), "{e}");
+        assert!(!dir.exists(), "no key made for the mail path");
+        // Lab subcommands make throwaway keys on first use.
+        let lab = Args::parse(&[
+            "--station".into(),
+            "B".into(),
+            "--lab-keys".into(),
+            dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let rcfg = responder_config(&lab).unwrap();
+        assert_eq!(rcfg.link_keys.as_ref().map(|k| k.station()), Some("B"));
+        assert!(dir.join("B.pub").exists() && dir.join("B.secret").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn queue_mail(dir: &Path, name: &str, body_len: usize) -> Vec<u8> {
