@@ -43,10 +43,32 @@
 //!   ranges/offsets against the item size; a violation is answered with
 //!   ERROR 4 (malformed) and the session closes;
 //! - in 0.1 an unknown message type is an error (spec §2): ERROR 4.
+//!
+//! OCP 0.3 (ADR-026, station #310) is 0.2 with peer authentication. Each
+//! HELLO carries a key id, an ephemeral key and a Noise KK handshake tag
+//! ([`wire::HelloAuth`], [`super::auth`]); after the two HELLOs every
+//! message except ERROR is followed by a 16-byte tag. A bad tag ends the
+//! session with ERROR 5, an unknown or expired peer key with ERROR 6, and
+//! nothing is retried. The responder treats the caller's OFFER as
+//! unauthenticated until the caller's first tagged message verifies: until
+//! then it makes no durable change for the OFFER. It still answers it
+//! (CUSTODY for items it already holds, read-only, refusals and WANT), but
+//! those records reach [`ResponderReport::custody_given`] only once the
+//! OFFER is authenticated. Items it could settle only by writing (all bytes
+//! held, zero length, or a held item without recorded metadata) are settled
+//! in its final CUSTODY. A [`ResponderConfig::peer`] binds authentication to
+//! the station being served (ERROR 6 for a HELLO naming another), and an
+//! [`Admit`] callback must hold back what it persists until the report says
+//! the peer authenticated.
+//! A 0.3 ITEM is checked before its bytes reach the store, so it is read
+//! whole instead of streamed (at most [`wire::MAX_BODY`] bytes).
 
+use super::auth::{CallerHandshake, HandshakeMessage, ResponderHandshake, Transport};
 use super::keydir::LabKeys;
 use super::store::ItemStore;
-use super::wire::{self, CustodyStatus, Fingerprint, Hello, OfferEntry, Range, Version, WantEntry};
+use super::wire::{
+    self, CustodyStatus, Fingerprint, Hello, HelloAuth, OfferEntry, Range, Version, WantEntry,
+};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -67,16 +89,33 @@ const PERSONAL_BAND: u8 = 2;
 
 // --- peer authentication policy (ADR-026 §4-§6, station #311) ------------------
 
-/// First OCP version whose HELLO carries the ADR-026 handshake. Defined
-/// here, not in `wire`, until the 0.3 layout lands (station #310, project
-/// `ocp-draft`); `wire::SUPPORTED_VERSIONS` does not list it yet.
-pub const AUTH_VERSION: Version = Version { major: 0, minor: 3 };
+/// First OCP version whose HELLO carries the ADR-026 handshake
+/// ([`wire::V0_3`]).
+pub const AUTH_VERSION: Version = wire::V0_3;
+
+/// The versions a side lists in its HELLO: its configured versions, without
+/// 0.3 and later unless it can authenticate. A side that lists 0.3 must send
+/// the handshake fields, or a 0.3 peer ends the session (ADR-026 §4).
+fn listed_versions(versions: &[Version], can_auth: bool) -> Vec<Version> {
+    versions
+        .iter()
+        .copied()
+        .filter(|v| can_auth || *v < AUTH_VERSION)
+        .collect()
+}
+
+/// Seconds since the Unix epoch, for link-key expiry.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 /// Deployment setting `peer_auth` (ADR-026 §4).
 ///
-/// Until 0.3 is on the wire (station #310) no session can authenticate, so
-/// today `off` and `prefer` both run 0.1/0.2 sessions marked
-/// unauthenticated, and `require` refuses every session.
+/// A side lists 0.3 only when it has link keys ([`LabKeys`]) and the
+/// setting is not `off`; a caller also needs the expected peer
+/// ([`CallerConfig::peer`]) and a valid key for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerAuth {
@@ -278,7 +317,9 @@ pub struct ResponderReport {
     pub peer_auth: PeerAuthStatus,
     pub offered: usize,
     pub wanted: usize,
-    /// Custody records this responder sent, in order.
+    /// Custody records this responder sent, in order. At 0.3 the records
+    /// sent before the OFFER was authenticated are left out when the
+    /// session ends before it is (they may answer a replay).
     pub custody_given: Vec<CustodyEvent>,
     /// Offered items left unwanted by the selection policy (they stay
     /// queued at the sender; no custody record).
@@ -377,6 +418,12 @@ struct Link<R, W> {
     started: Instant,
     /// (phase, milliseconds since session start) for each phase entered.
     timeline: Vec<(&'static str, u64)>,
+    /// 0.3: per-direction keys after the handshake. While set, every message
+    /// except ERROR is sent and received with a tag after it.
+    auth: Option<Transport>,
+    /// Type and length bytes of the message being received, exactly as they
+    /// came off the link (a 0.3 tag covers them).
+    head: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
@@ -391,6 +438,47 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
             phase: Arc::new(Mutex::new("hello")),
             started: Instant::now(),
             timeline: vec![("hello", 0)],
+            auth: None,
+            head: Vec::with_capacity(11),
+        }
+    }
+
+    /// 0.3: `frame` followed by its tag; unchanged before the handshake or
+    /// below 0.3. Frames must be sealed in the order they are sent.
+    async fn seal(&mut self, mut frame: Vec<u8>) -> Step<Vec<u8>> {
+        let Some(t) = self.auth.as_mut() else {
+            return Ok(frame);
+        };
+        match t.tag(&frame) {
+            Ok(tag) => {
+                frame.extend_from_slice(&tag);
+                Ok(frame)
+            }
+            Err(e) => Err(self.fail(wire::ERR_AUTH_FAILED, &e.to_string()).await),
+        }
+    }
+
+    /// 0.3: read the tag after the message just received (`self.head` and
+    /// `body`) and check it. ERROR carries no tag.
+    async fn check_tag(&mut self, t: u8, body: &[u8]) -> Step<()> {
+        if self.auth.is_none() || t == wire::ERROR {
+            return Ok(());
+        }
+        let mut tag = [0u8; wire::TAG_LEN];
+        if !self.read_exact_or_eof(&mut tag).await? {
+            return Err(self.eof());
+        }
+        let mut msg = Vec::with_capacity(self.head.len() + body.len());
+        msg.extend_from_slice(&self.head);
+        msg.extend_from_slice(body);
+        let ok = self
+            .auth
+            .as_mut()
+            .is_some_and(|a| a.verify(&msg, &tag).is_ok());
+        if ok {
+            Ok(())
+        } else {
+            Err(self.fail(wire::ERR_AUTH_FAILED, "bad message tag").await)
         }
     }
 
@@ -459,6 +547,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
                 return Err(self.eof());
             }
             n += 1;
+            self.head.push(c[0]);
             let low = u64::from(c[0] & 0x7f);
             if shift == 63 && low > 1 {
                 return Err(self.fail(wire::ERR_MALFORMED, "malformed frame").await);
@@ -481,6 +570,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         if !self.read_exact_or_eof(&mut t).await? {
             return Err(self.eof());
         }
+        self.head.clear();
+        self.head.push(t[0]);
         let (len, _) = self.read_varint().await?;
         if len > wire::MAX_BODY as u64 {
             return Err(self.fail(wire::ERR_MALFORMED, "malformed frame").await);
@@ -499,11 +590,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         Ok(body)
     }
 
-    /// Next whole message.
+    /// Next whole message; at 0.3 after the handshake, its tag checked.
     async fn recv(&mut self) -> Step<(u8, Vec<u8>)> {
         let (t, len) = self.recv_head().await?;
         let body = self.recv_body(len).await?;
+        self.check_tag(t, &body).await?;
         Ok((t, body))
+    }
+
+    /// The message just received by [`Link::recv`], as framed on the link.
+    fn framed(&self, body: &[u8]) -> Vec<u8> {
+        let mut f = self.head.clone();
+        f.extend_from_slice(body);
+        f
     }
 
     /// Write `bytes`, reading the peer's bytes into `rx_buf` meanwhile, so a
@@ -621,6 +720,10 @@ pub fn want_all(_: &OfferEntry) -> bool {
 /// refuses it: CUSTODY 2, not wanted, nothing written for it. The caller
 /// keeps any running totals (several items in one OFFER add up) and the
 /// reason. Items already held complete never reach it.
+///
+/// A 0.3 responder calls it before the OFFER is authenticated (the OFFER
+/// may be a replay, ADR-026 §2): anything it persists must wait until the
+/// report says [`PeerAuthStatus::Authenticated`], or be dropped.
 pub type Admit<'a> = &'a (dyn Fn(&OfferEntry) -> bool + Send + Sync);
 
 /// Where received items go, and which offered items to take.
@@ -661,15 +764,27 @@ struct Plan {
     /// first index of a fingerprint → later duplicate indices.
     followers: HashMap<u64, Vec<u64>>,
     declined: usize,
+    /// 0.3 responder: items it could settle without a transfer (every byte
+    /// held but not verified, or zero length), left until the OFFER is
+    /// authenticated ([`settle_deferred`]). Not wanted, no early record.
+    deferred: Vec<u64>,
 }
 
 /// Decide per offered item: already held, refused, wanted from an offset,
 /// or left for later by `select` (spec §4).
+///
+/// `defer` (0.3 responder, OFFER not yet authenticated): settling an item
+/// that needs no transfer would be a durable change for the OFFER
+/// (ADR-026 §2), so such items go to [`Plan::deferred`] instead. That covers
+/// every byte held but not verified, a zero-length item, and a held item
+/// whose metadata is not yet recorded; a held item that needs no write is
+/// answered at once, read-only.
 fn plan_wants(
     inbox: Inbox<'_>,
     offer: &[OfferEntry],
     sealing: bool,
     max_item_bytes: Option<u64>,
+    defer: bool,
 ) -> std::io::Result<Plan> {
     let Inbox {
         store,
@@ -695,6 +810,10 @@ fn plan_wants(
             p.initial.push((i, CustodyStatus::Refused, false));
             continue;
         }
+        if !store.is_complete(&e.fp) && store.have(&e.fp) >= e.size && defer {
+            p.deferred.push(i);
+            continue;
+        }
         if !store.is_complete(&e.fp) && store.have(&e.fp) >= e.size {
             // Every byte arrived but the session broke before verification,
             // or a zero-length item. A mismatch discards and re-wants.
@@ -707,7 +826,17 @@ fn plan_wants(
             }
         }
         if store.is_complete(&e.fp) {
-            let status = store.confirm_offered(e)?;
+            let status = if defer {
+                match store.peek_offered(e)? {
+                    Some(st) => st,
+                    None => {
+                        p.deferred.push(i);
+                        continue;
+                    }
+                }
+            } else {
+                store.confirm_offered(e)?
+            };
             p.initial.push((i, status, status == CustodyStatus::Stored));
         } else if max_item_bytes.is_some_and(|max| e.size > max) {
             // Over this side's store size limit: refused, never wanted.
@@ -738,6 +867,32 @@ fn plan_wants(
     }
     p.initial.sort_by_key(|x| x.0);
     Ok(p)
+}
+
+/// 0.3 responder, once the caller's first tagged message verified: settle
+/// the deferred items for the final CUSTODY: verify and store a held but
+/// unverified item, or record the metadata of a held one. Records are
+/// (index, status, repeat); duplicates share the record.
+fn settle_deferred(
+    store: &ItemStore,
+    offer: &[OfferEntry],
+    plan: &Plan,
+) -> std::io::Result<Vec<(u64, CustodyStatus, bool)>> {
+    let mut out = Vec::new();
+    for &i in &plan.deferred {
+        let e = &offer[i as usize];
+        let (st, repeat) = if store.is_complete(&e.fp) {
+            let st = store.confirm_offered(e)?;
+            (st, st == CustodyStatus::Stored)
+        } else {
+            (store.finish_offered(e)?, false)
+        };
+        out.push((i, st, repeat));
+        for &d in plan.followers.get(&i).into_iter().flatten() {
+            out.push((d, st, repeat));
+        }
+    }
+    Ok(out)
 }
 
 fn events(offer: &[OfferEntry], recs: &[(u64, CustodyStatus, bool)]) -> Vec<CustodyEvent> {
@@ -775,6 +930,54 @@ where
 {
     let mut done: Vec<(u64, CustodyStatus)> = Vec::new();
     loop {
+        if link.auth.is_some() {
+            // 0.3: the tag covers the whole message, so read it whole and
+            // check it before any byte reaches the store.
+            let (t, body) = link.recv().await?;
+            match t {
+                wire::ITEM => {
+                    let Ok(c) = wire::decode_item(&body) else {
+                        return Err(link.fail(wire::ERR_MALFORMED, "bad ITEM").await);
+                    };
+                    let (Some(&next), Some(store)) = (plan.expect.get(&c.index), store) else {
+                        return Err(link
+                            .fail(wire::ERR_MALFORMED, "ITEM index not wanted")
+                            .await);
+                    };
+                    let e = &offer[c.index as usize];
+                    let end = c.offset.checked_add(c.data.len() as u64);
+                    if c.offset != next || end.is_none_or(|end| end > e.size) {
+                        return Err(link
+                            .fail(wire::ERR_MALFORMED, "ITEM offset out of bounds")
+                            .await);
+                    }
+                    if c.data.is_empty() {
+                        return Err(link.fail(wire::ERR_MALFORMED, "empty ITEM").await);
+                    }
+                    let end = end.unwrap_or(0);
+                    store.write(&e.fp, c.offset, c.data).map_err(io_stop)?;
+                    plan.expect.insert(c.index, end);
+                    if link.last_tx.elapsed() >= progress_every {
+                        let f = link.seal(wire::encode_progress(&[(c.index, end)])).await?;
+                        link.send(&f).await?;
+                        link.flush().await?;
+                        *progress_sent += 1;
+                    }
+                    if end == e.size {
+                        let st = store.finish_offered(e).map_err(io_stop)?;
+                        plan.expect.remove(&c.index);
+                        done.push((c.index, st));
+                        for &d in plan.followers.get(&c.index).into_iter().flatten() {
+                            done.push((d, st));
+                        }
+                    }
+                }
+                wire::END => return Ok(done),
+                wire::ERROR => return Err(peer_error(&body)),
+                _ => return Err(link.fail(wire::ERR_MALFORMED, "unexpected message").await),
+            }
+            continue;
+        }
         let (t, len) = link.recv_head().await?;
         match t {
             wire::ITEM => {
@@ -884,7 +1087,8 @@ fn validate_wants(items: &[&OutItem], wants: &[WantEntry]) -> Result<(), &'stati
 }
 
 /// Send the wanted ranges as ITEMs, then END (after `prefix`, in the same
-/// write burst). `wants` must have passed [`validate_wants`].
+/// write burst). `wants` must have passed [`validate_wants`]; `prefix` is
+/// already sealed (0.3).
 async fn send_wanted<R, W>(
     link: &mut Link<R, W>,
     prefix: Vec<u8>,
@@ -913,7 +1117,9 @@ where
             let mut o = start;
             while o < end {
                 let e = end.min(o + wire::ITEM_CHUNK);
-                let frame = wire::encode_item(w.index, o as u64, &data[o..e]);
+                let frame = link
+                    .seal(wire::encode_item(w.index, o as u64, &data[o..e]))
+                    .await?;
                 if burst.len() + frame.len() > BATCH_BYTES {
                     link.send(&burst).await?;
                     burst.clear();
@@ -924,7 +1130,8 @@ where
             }
         }
     }
-    burst.extend(wire::encode_empty(wire::END));
+    let end = link.seal(wire::encode_empty(wire::END)).await?;
+    burst.extend(end);
     link.send(&burst).await?;
     link.flush().await?;
     Ok(())
@@ -1032,6 +1239,12 @@ pub struct ResponderConfig {
     pub peer_auth: PeerAuth,
     /// Lab link keys (ADR-026 §7, [`LabKeys`]); used by the 0.3 handshake.
     pub link_keys: Option<Arc<LabKeys>>,
+    /// The station this call is answered for, when the integrator knows it
+    /// (the Station: the caller's TNC callsign, which picks the outbox and
+    /// the records). At 0.3 a HELLO naming another station gets ERROR 6, so
+    /// authentication is bound to the peer being served. `None`: any
+    /// station that authenticates.
+    pub peer: Option<String>,
 }
 
 impl ResponderConfig {
@@ -1051,6 +1264,7 @@ impl ResponderConfig {
             max_item_bytes: None,
             peer_auth: PeerAuth::default(),
             link_keys: None,
+            peer: None,
         }
     }
 
@@ -1144,22 +1358,64 @@ where
     W: AsyncWrite + Unpin,
 {
     // HELLO
-    let (t, body) = link.recv().await?;
-    if t != wire::HELLO {
-        return Err(link.fail(wire::ERR_MALFORMED, "expected HELLO").await);
+    let (t, hello_body) = link.recv().await?;
+    match t {
+        wire::HELLO => {}
+        wire::ERROR => return Err(peer_error(&hello_body)),
+        _ => return Err(link.fail(wire::ERR_MALFORMED, "expected HELLO").await),
     }
-    let peer = match Hello::decode(&body) {
+    let peer = match Hello::decode(&hello_body) {
         Ok(h) => h,
         Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad HELLO").await),
     };
     rep.peer_station = Some(peer.station.clone());
     rep.peer_band = Some(peer.band);
-    let v = match check_hello(&cfg.versions, cfg.sealing, cfg.peer_auth, &peer) {
+    let keys = cfg
+        .link_keys
+        .as_ref()
+        .filter(|_| cfg.peer_auth != PeerAuth::Off);
+    let versions = listed_versions(&cfg.versions, keys.is_some());
+    let v = match check_hello(&versions, cfg.sealing, cfg.peer_auth, &peer) {
         Ok(v) => v,
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
     rep.version = Some((v.major, v.minor));
     link.version = v;
+    // 0.3: the caller's handshake fields and its link key (ADR-026 §2, §5).
+    let mut caller_auth = None;
+    if let (true, Some(keys)) = (v >= AUTH_VERSION, keys) {
+        let ext = match HelloAuth::decode(&hello_body) {
+            Ok(Some(x)) => x,
+            Ok(None) => {
+                return Err(link
+                    .fail(wire::ERR_AUTH_FAILED, "peer sent no ephemeral")
+                    .await)
+            }
+            Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad HELLO").await),
+        };
+        if cfg.peer.as_ref().is_some_and(|p| *p != peer.station) {
+            return Err(link
+                .fail(
+                    wire::ERR_UNKNOWN_PEER_KEY,
+                    "HELLO station is not the peer called",
+                )
+                .await);
+        }
+        let key = match keys.peer(&peer.station, unix_now()) {
+            Ok(k) if k.key_id == ext.key_id => k.public,
+            Ok(_) => {
+                return Err(link
+                    .fail(wire::ERR_UNKNOWN_PEER_KEY, "unknown peer key")
+                    .await)
+            }
+            Err(why) => {
+                return Err(link
+                    .fail(wire::ERR_UNKNOWN_PEER_KEY, &why.to_string())
+                    .await)
+            }
+        };
+        caller_auth = Some((keys, ext, key));
+    }
     if !cfg.accepts(peer.band) {
         return Err(link.fail(wire::ERR_BAND_REFUSED, "band refused").await);
     }
@@ -1169,6 +1425,20 @@ where
     let (t, body) = link.recv().await?;
     if t != wire::OFFER {
         return Err(link.fail(wire::ERR_MALFORMED, "expected OFFER").await);
+    }
+    // 0.3: KK message 1, over the caller's HELLO (without e) and this OFFER.
+    // The OFFER is still unauthenticated after this (replayable).
+    let mut handshake = None;
+    if let Some((keys, ext, key)) = &caller_auth {
+        let hashed = &hello_body[..hello_body.len() - wire::EPHEMERAL_LEN - wire::TAG_LEN];
+        let msg1 = HandshakeMessage {
+            ephemeral: ext.ephemeral,
+            tag: ext.tag,
+        };
+        match ResponderHandshake::accept(keys.own(), key, hashed, &link.framed(&body), &msg1) {
+            Ok(h) => handshake = Some((h, ext.key_id.clone())),
+            Err(e) => return Err(link.fail(wire::ERR_AUTH_FAILED, &e.to_string()).await),
+        }
     }
     let offer = match wire::decode_offer(&body) {
         Ok(o) => o,
@@ -1183,25 +1453,52 @@ where
         return Err(link.fail(wire::ERR_BAND_REFUSED, "band refused").await);
     }
     rep.offered = offer.len();
-    let mut plan = plan_wants(inbox, &offer, cfg.sealing, cfg.max_item_bytes).map_err(io_stop)?;
+    let mut plan = plan_wants(
+        inbox,
+        &offer,
+        cfg.sealing,
+        cfg.max_item_bytes,
+        handshake.is_some(),
+    )
+    .map_err(io_stop)?;
     rep.wanted = plan.wants.len();
     rep.declined = plan.declined;
 
-    let mut out = Hello {
-        versions: cfg.versions.clone(),
+    let hello = Hello {
+        versions,
         caps: vec![],
         station: cfg.station.clone(),
         band: cfg.band,
         sealing: cfg.sealing,
-    }
-    .encode();
+    };
+    let mut caller_key_id = None;
+    let mut out = match (handshake, &caller_auth) {
+        (Some((hs, key_id)), Some((keys, _, _))) => {
+            // KK message 2 over our HELLO (without e); Split() keys tag
+            // everything after it.
+            let hashed = HelloAuth::hashed(&hello, keys.key_id());
+            let (transport, msg2) = match hs.reply(&hashed) {
+                Ok(x) => x,
+                Err(e) => return Err(link.fail(wire::ERR_AUTH_FAILED, &e.to_string()).await),
+            };
+            link.auth = Some(transport);
+            caller_key_id = Some(key_id);
+            HelloAuth::encode(&hashed, &msg2.ephemeral, &msg2.tag)
+        }
+        _ => hello.encode(),
+    };
     if !plan.initial.is_empty() {
         let recs: Vec<(u64, CustodyStatus)> =
             plan.initial.iter().map(|(i, s, _)| (*i, *s)).collect();
-        out.extend(wire::encode_custody(&recs));
-        rep.custody_given.extend(events(&offer, &plan.initial));
+        out.extend(link.seal(wire::encode_custody(&recs)).await?);
+        // 0.3: the OFFER may be a replay until the caller's first tagged
+        // message verifies, so the report gets these records only then
+        // (ADR-026 §2); a session that ends first reports none.
+        if caller_key_id.is_none() {
+            rep.custody_given.extend(events(&offer, &plan.initial));
+        }
     }
-    out.extend(wire::encode_want(&plan.wants));
+    out.extend(link.seal(wire::encode_want(&plan.wants)).await?);
     // 0.2: our manifest for the caller, always sent (possibly empty). Only
     // items in the session band travel; the rest wait for a call in theirs.
     let mut back: Vec<&OutItem> = Vec::new();
@@ -1215,7 +1512,7 @@ where
             }
         }
         let entries: Vec<OfferEntry> = back.iter().map(|it| it.entry()).collect();
-        out.extend(wire::encode_offer(&entries));
+        out.extend(link.seal(wire::encode_offer(&entries)).await?);
     }
     link.send(&out).await?;
     link.flush().await?;
@@ -1227,6 +1524,12 @@ where
         link.set_phase("want");
         back_wants = loop {
             let (t, body) = link.recv().await?;
+            if let (true, Some(key_id)) = (t != wire::ERROR, caller_key_id.take()) {
+                // The caller's first message after Split() verified: the
+                // OFFER is authenticated (ADR-026 §2), not a replay.
+                rep.peer_auth = PeerAuthStatus::Authenticated { key_id };
+                rep.custody_given.extend(events(&offer, &plan.initial));
+            }
             match t {
                 wire::CUSTODY => apply_custody(link, &mut rep.back_custody, &body).await?,
                 wire::WANT => match wire::decode_want(&body) {
@@ -1241,6 +1544,8 @@ where
             return Err(link.fail(wire::ERR_MALFORMED, why).await);
         }
     }
+    // 0.3: now that the OFFER is authenticated, settle what was deferred.
+    let settled = settle_deferred(inbox.store, &offer, &plan).map_err(io_stop)?;
 
     // ITEM stream until END
     link.set_phase("items");
@@ -1254,11 +1559,13 @@ where
     )
     .await;
     let done = done?;
+    let mut recs = settled;
+    recs.extend(done.iter().map(|(i, s)| (*i, *s, false)));
 
     // CUSTODY (always sent, possibly empty, as in the prototype)
     link.set_phase("custody");
-    let custody = wire::encode_custody(&done);
-    let recs: Vec<(u64, CustodyStatus, bool)> = done.iter().map(|(i, s)| (*i, *s, false)).collect();
+    let done: Vec<(u64, CustodyStatus)> = recs.iter().map(|(i, s, _)| (*i, *s)).collect();
+    let custody = link.seal(wire::encode_custody(&done)).await?;
     rep.custody_given.extend(events(&offer, &recs));
 
     if v >= wire::V0_2 {
@@ -1322,6 +1629,11 @@ pub struct CallerConfig {
     pub peer_auth: PeerAuth,
     /// Lab link keys (ADR-026 §7, [`LabKeys`]); used by the 0.3 handshake.
     pub link_keys: Option<Arc<LabKeys>>,
+    /// 0.3: the Station being called. KK needs the responder's link key
+    /// before the first message, so the caller lists 0.3 only when this is
+    /// set and `link_keys` holds a valid key for it; the responder's HELLO
+    /// must then name this Station and that key id.
+    pub peer: Option<String>,
 }
 
 impl CallerConfig {
@@ -1336,6 +1648,7 @@ impl CallerConfig {
             max_item_bytes: None,
             peer_auth: PeerAuth::default(),
             link_keys: None,
+            peer: None,
         }
     }
 }
@@ -1484,15 +1797,39 @@ where
     W: AsyncWrite + Unpin,
 {
     let entries: Vec<OfferEntry> = items.iter().map(OutItem::entry).collect();
-    let mut out = Hello {
-        versions: cfg.versions.clone(),
+    // 0.3 only with our keys and a valid key for the Station we call.
+    let auth = match (&cfg.link_keys, &cfg.peer) {
+        (Some(keys), Some(peer)) if cfg.peer_auth != PeerAuth::Off => keys
+            .peer(peer, unix_now())
+            .ok()
+            .map(|k| (keys, peer, k.clone())),
+        _ => None,
+    };
+    let hello = Hello {
+        versions: listed_versions(&cfg.versions, auth.is_some()),
         caps: vec![],
         station: cfg.station.clone(),
         band: cfg.band,
         sealing: cfg.sealing,
-    }
-    .encode();
-    out.extend(wire::encode_offer(&entries));
+    };
+    let offer_frame = wire::encode_offer(&entries);
+    let mut handshake = None;
+    let mut out = match &auth {
+        Some((keys, _, peer_key)) if hello.versions.contains(&AUTH_VERSION) => {
+            // KK message 1: our HELLO (without e) as prologue, the OFFER
+            // mixed in; e and the payload tag ride in the HELLO.
+            let hashed = HelloAuth::hashed(&hello, keys.key_id());
+            match CallerHandshake::start(keys.own(), &peer_key.public, &hashed, &offer_frame) {
+                Ok((hs, msg1)) => {
+                    handshake = Some(hs);
+                    HelloAuth::encode(&hashed, &msg1.ephemeral, &msg1.tag)
+                }
+                Err(e) => return Err(link.fail(wire::ERR_AUTH_FAILED, &e.to_string()).await),
+            }
+        }
+        _ => hello.encode(),
+    };
+    out.extend(offer_frame);
     link.send(&out).await?;
     link.flush().await?;
 
@@ -1507,12 +1844,39 @@ where
         Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad HELLO").await),
     };
     rep.peer_station = Some(peer.station.clone());
-    let v = match check_hello(&cfg.versions, cfg.sealing, cfg.peer_auth, &peer) {
+    let v = match check_hello(&hello.versions, cfg.sealing, cfg.peer_auth, &peer) {
         Ok(v) => v,
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
     rep.version = Some((v.major, v.minor));
     link.version = v;
+    // 0.3: KK message 2 proves the responder holds the key we looked up.
+    if let (true, Some(hs), Some((_, expected, peer_key))) = (v >= AUTH_VERSION, handshake, &auth) {
+        let ext = match HelloAuth::decode(&body) {
+            Ok(Some(x)) => x,
+            Ok(None) => {
+                return Err(link
+                    .fail(wire::ERR_AUTH_FAILED, "peer sent no ephemeral")
+                    .await)
+            }
+            Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad HELLO").await),
+        };
+        if peer.station != **expected || ext.key_id != peer_key.key_id {
+            return Err(link
+                .fail(wire::ERR_UNKNOWN_PEER_KEY, "unknown peer key")
+                .await);
+        }
+        let hashed = &body[..body.len() - wire::EPHEMERAL_LEN - wire::TAG_LEN];
+        let msg2 = HandshakeMessage {
+            ephemeral: ext.ephemeral,
+            tag: ext.tag,
+        };
+        match hs.finish(hashed, &msg2) {
+            Ok(t) => link.auth = Some(t),
+            Err(e) => return Err(link.fail(wire::ERR_AUTH_FAILED, &e.to_string()).await),
+        }
+        rep.peer_auth = PeerAuthStatus::Authenticated { key_id: ext.key_id };
+    }
 
     link.set_phase("want");
     let wants = loop {
@@ -1552,7 +1916,9 @@ where
         }
         rep.peer_offered = offer.len();
         let plan = match inbox {
-            Some(ib) => plan_wants(ib, &offer, cfg.sealing, cfg.max_item_bytes).map_err(io_stop)?,
+            Some(ib) => {
+                plan_wants(ib, &offer, cfg.sealing, cfg.max_item_bytes, false).map_err(io_stop)?
+            }
             None => Plan {
                 declined: offer.len(),
                 ..Plan::default()
@@ -1563,10 +1929,10 @@ where
         if !plan.initial.is_empty() {
             let recs: Vec<(u64, CustodyStatus)> =
                 plan.initial.iter().map(|(i, s, _)| (*i, *s)).collect();
-            prefix.extend(wire::encode_custody(&recs));
+            prefix.extend(link.seal(wire::encode_custody(&recs)).await?);
             rep.custody_given.extend(events(&offer, &plan.initial));
         }
-        prefix.extend(wire::encode_want(&plan.wants));
+        prefix.extend(link.seal(wire::encode_want(&plan.wants)).await?);
         back = Some((offer, plan));
     }
 
@@ -1597,12 +1963,12 @@ where
             &mut rep.progress_sent,
         )
         .await?;
-        bye.extend(wire::encode_custody(&done));
+        bye.extend(link.seal(wire::encode_custody(&done)).await?);
         let recs: Vec<(u64, CustodyStatus, bool)> =
             done.iter().map(|(i, s)| (*i, *s, false)).collect();
         rep.custody_given.extend(events(&offer, &recs));
     }
-    bye.extend(wire::encode_empty(wire::BYE));
+    bye.extend(link.seal(wire::encode_empty(wire::BYE)).await?);
     link.send(&bye).await?;
     link.flush().await?;
     Ok(())
