@@ -162,6 +162,24 @@ impl ItemStore {
         Ok(CustodyStatus::Stored)
     }
 
+    /// [`confirm_offered`](Self::confirm_offered) without writing: the
+    /// status it would give, or `None` when it would first have to record the
+    /// item's metadata (a held item that has none). For a 0.3 responder
+    /// before the OFFER is authenticated (ADR-026 §2).
+    pub(crate) fn peek_offered(&self, e: &OfferEntry) -> io::Result<Option<CustodyStatus>> {
+        if fs::metadata(self.complete_path(&e.fp))?.len() != e.size {
+            return Ok(Some(CustodyStatus::Mismatch));
+        }
+        match self.metadata(&e.fp) {
+            Ok(metadata) if metadata != [e.band, u8::from(e.sealed())] => {
+                Ok(Some(CustodyStatus::Refused))
+            }
+            Ok(_) => Ok(Some(CustodyStatus::Stored)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(crate) fn finish_offered(&self, e: &OfferEntry) -> io::Result<CustodyStatus> {
         self.finish_item(&e.fp, e.size, Some(e))
     }
