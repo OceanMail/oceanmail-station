@@ -53,7 +53,7 @@
 //! oceanmail-ocp station --spool SPOOL --mycall NAME --tnc-port P
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
 //!                       [--connect-attempts 3] [--sendmail /usr/sbin/sendmail]
-//!                       [--max-item-bytes N]
+//!                       [--max-item-bytes N] [--stop-grace-s 30]
 //!                       [--station-conf /etc/oceanmail/station.conf]
 //!                       [--local-domains D[,D...]] [--accept-rcpt-domains D[,D...]|*]
 //!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
@@ -73,6 +73,10 @@
 //!     address outside the Station's own domains; --peer-senders sets the
 //!     domains per peer, `*` as peer is the fallback). Other items are set
 //!     aside and recorded; see docs/OCP_RUST.md.
+//!     On SIGTERM or SIGINT it starts no new call, gives a running session
+//!     up to --stop-grace-s seconds to finish, then ends it as a link loss
+//!     (custody already settled is recorded; the peer resumes partial items
+//!     on the next session), disconnects, logs why and exits 0.
 //! ```
 //!
 //! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
@@ -97,7 +101,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// S0 lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` holds each burst this
@@ -1915,6 +1919,9 @@ fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerCon
 }
 
 async fn do_station(a: &Args) -> Result<u8, String> {
+    // Before any work, so a stop during start-up is not the default kill.
+    let grace = Duration::from_secs(a.num("stop-grace-s", 30u64)?);
+    let mut stop = Stop::install(grace).map_err(|e| format!("signal handler: {e}"))?;
     let spool = Spool {
         root: PathBuf::from(a.req("spool")?),
         sendmail: a
@@ -1955,8 +1962,15 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     // Last call per peer; a pull is due pull_s after it (0 = only with mail).
     let mut last_call: HashMap<String, std::time::Instant> = HashMap::new();
     let mut backoff = Duration::from_secs(1);
-    loop {
-        let mut t = match tnc::StationTnc::open(port, &mycall).await {
+    'tnc: loop {
+        if stop.reason().is_some() {
+            break 'tnc;
+        }
+        let opened = tokio::select! {
+            r = tnc::StationTnc::open(port, &mycall) => r,
+            _ = stop.requested() => break 'tnc,
+        };
+        let mut t = match opened {
             Ok(t) => {
                 backoff = Duration::from_secs(1);
                 t
@@ -1966,16 +1980,29 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     "station",
                     &format!("TNC: {e}; retry in {}s", backoff.as_secs()),
                 );
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = stop.requested() => break 'tnc,
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(60));
                 continue;
             }
         };
         'session: loop {
-            match t.next_event(poll).await {
+            let event = tokio::select! {
+                ev = t.next_event(poll) => ev,
+                _ = stop.requested() => {
+                    // A call that arrived just now is taken down, not left open.
+                    if t.pending_inbound().is_some() {
+                        stop.disconnect(&mut t, Duration::ZERO).await;
+                    }
+                    break 'tnc;
+                }
+            };
+            match event {
                 tnc::TncEvent::Closed => break 'session,
                 tnc::TncEvent::Inbound(peer) => {
-                    if answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call)
+                    if answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call, &stop)
                         .await
                         .is_err()
                     {
@@ -1984,9 +2011,15 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                 }
                 tnc::TncEvent::Idle => {
                     // Retry local hand-offs that failed (Postfix down) without
-                    // waiting for another radio session.
-                    spool.deliver_pending(&store).await;
+                    // waiting for another radio session. Not while stopping:
+                    // the next start does it.
+                    if stop.reason().is_none() {
+                        spool.deliver_pending(&store).await;
+                    }
                     for peer in spool.peers() {
+                        if stop.reason().is_some() {
+                            break 'tnc;
+                        }
                         let pull_due = pull_s > 0
                             && last_call
                                 .get(&peer)
@@ -1995,12 +2028,28 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             continue;
                         }
                         last_call.insert(peer.clone(), std::time::Instant::now());
-                        match t.dial(&peer, attempts, Duration::from_secs(120)).await {
+                        let dialled = tokio::select! {
+                            d = t.dial(&peer, attempts, Duration::from_secs(120)) => d,
+                            _ = stop.requested() => {
+                                // A CONNECT may be in flight: take it down.
+                                stop.disconnect(&mut t, Duration::ZERO).await;
+                                break 'tnc;
+                            }
+                        };
+                        match dialled {
                             Ok(tnc::Dial::Connected) => {}
                             Ok(tnc::Dial::Inbound(caller)) => {
-                                if answer(&spool, &rcfg, &store, &mut t, &caller, &mut last_call)
-                                    .await
-                                    .is_err()
+                                if answer(
+                                    &spool,
+                                    &rcfg,
+                                    &store,
+                                    &mut t,
+                                    &caller,
+                                    &mut last_call,
+                                    &stop,
+                                )
+                                .await
+                                .is_err()
                                 {
                                     break 'session;
                                 }
@@ -2015,20 +2064,173 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 break 'session;
                             }
                         }
-                        let code = call_peer(&spool, &ccfg, &store, &peer, &mut t).await;
+                        if stop.reason().is_some() {
+                            // Connected just as the stop came: start nothing.
+                            stop.disconnect(&mut t, Duration::ZERO).await;
+                            break 'tnc;
+                        }
+                        let code = call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
                         log("station", &format!("call {peer}: rc={code}"));
-                        if let Err(e) = t.end_session(Duration::from_secs(7200)).await {
-                            log("station", &format!("{e}"));
-                            break 'session;
+                        match stop.end_session(&mut t, Duration::from_secs(7200)).await {
+                            Ended::Ok => {}
+                            Ended::Stopping => break 'tnc,
+                            Ended::TncLost(e) => {
+                                log("station", &format!("{e}"));
+                                break 'session;
+                            }
                         }
                         spool.deliver_pending(&store).await;
                     }
                 }
             }
         }
+        if stop.reason().is_some() {
+            break 'tnc;
+        }
         log("station", "TNC connection closed; reconnecting");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = stop.requested() => break 'tnc,
+        }
     }
+    let why = stop.reason().unwrap_or("stop");
+    log(
+        "station",
+        &format!("stopping on {why}: no new calls; exit 0"),
+    );
+    Ok(0)
+}
+
+/// SIGTERM/SIGINT for Station mode (station #130). After the first signal
+/// no new call starts; a running session has `grace` from the signal to
+/// finish, after which it sees the link as lost and ends through its
+/// normal `LinkClosed` path, so whatever custody it settled is recorded.
+#[derive(Clone)]
+struct Stop {
+    rx: tokio::sync::watch::Receiver<Option<(&'static str, Instant)>>,
+    grace: Duration,
+}
+
+impl Stop {
+    fn install(grace: Duration) -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            let why = tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            };
+            let _ = tx.send(Some((why, Instant::now())));
+            // A second signal means "now": skip the grace, exit non-zero.
+            let again = tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            };
+            log("station", &format!("second signal ({again}): exiting now"));
+            std::process::exit(1);
+        });
+        Ok(Self { rx, grace })
+    }
+
+    /// Why a stop was requested, if one was.
+    fn reason(&self) -> Option<&'static str> {
+        self.rx.borrow().map(|(why, _)| why)
+    }
+
+    /// Time left until the grace after the stop request runs out (the
+    /// whole grace while no stop was requested).
+    fn remaining(&self) -> Duration {
+        match *self.rx.borrow() {
+            Some((_, at)) => (at + self.grace).saturating_duration_since(Instant::now()),
+            None => self.grace,
+        }
+    }
+
+    /// Resolves once a stop is requested.
+    async fn requested(&mut self) {
+        if self.rx.wait_for(|v| v.is_some()).await.is_err() {
+            // The signal task is gone without a signal: never fires.
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// The session's link signals, with the link reported lost also when
+    /// the stop grace runs out.
+    fn session_signals(&self, mut link: LinkSignals) -> LinkSignals {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mercury = link.lost.take();
+        let mut stop = self.clone();
+        tokio::spawn(async move {
+            let mercury_lost = async {
+                if let Some(mut m) = mercury {
+                    if m.wait_for(|v| *v).await.is_ok() {
+                        return;
+                    }
+                }
+                // No link signal, or its sender is gone: never fires.
+                std::future::pending::<()>().await
+            };
+            let grace_over = async {
+                stop.requested().await;
+                tokio::time::sleep(stop.remaining()).await;
+            };
+            tokio::select! {
+                _ = mercury_lost => {}
+                _ = grace_over => {}
+                // The session ended and dropped its signals.
+                _ = tx.closed() => return,
+            }
+            let _ = tx.send(true);
+        });
+        link.lost = Some(rx);
+        link
+    }
+
+    /// Take the current session down while stopping: drain for at most
+    /// `drain` (capped at what is left of the grace), DISCONNECT, and wait
+    /// at most a few more seconds for Mercury to confirm (it may hold
+    /// `DISCONNECTED` for minutes).
+    async fn disconnect(&self, t: &mut tnc::StationTnc, drain: Duration) {
+        let drain = drain.min(self.remaining());
+        let bound = drain + Duration::from_secs(5);
+        if tokio::time::timeout(bound, t.ctl.drain_and_disconnect(drain))
+            .await
+            .is_err()
+        {
+            log("station", "stopping: no DISCONNECTED confirmation in time");
+        }
+    }
+
+    /// `StationTnc::end_session`, unless a stop is or becomes requested:
+    /// then the teardown is cut to [`Stop::disconnect`], so a Mercury that
+    /// holds `DISCONNECTED` (or a long drain) cannot outlast the bound.
+    async fn end_session(&mut self, t: &mut tnc::StationTnc, drain: Duration) -> Ended {
+        if self.reason().is_none() {
+            let res = tokio::select! {
+                r = t.end_session(drain) => Some(r),
+                _ = self.requested() => None,
+            };
+            match res {
+                Some(Ok(())) => return Ended::Ok,
+                Some(Err(e)) => return Ended::TncLost(e),
+                None => {}
+            }
+        }
+        self.disconnect(t, drain).await;
+        Ended::Stopping
+    }
+}
+
+/// How [`Stop::end_session`] left the TNC.
+enum Ended {
+    /// Session ended; listening again.
+    Ok,
+    /// Stopping: the session was taken down; leave the loop.
+    Stopping,
+    /// The data port could not be reopened.
+    TncLost(std::io::Error),
 }
 
 /// Record what one answered (responder) session settled in Station mode.
@@ -2045,7 +2247,9 @@ async fn answer(
     t: &mut tnc::StationTnc,
     peer: &str,
     last_call: &mut HashMap<String, std::time::Instant>,
+    stop: &Stop,
 ) -> Result<(), ()> {
+    let mut stop = stop.clone();
     let known = valid_peer(peer) && spool.out(peer).is_dir();
     let drain = if !known {
         log(
@@ -2059,7 +2263,7 @@ async fn answer(
             dir: spool.out(peer),
             sent: spool.sent(peer),
         };
-        let signals = t.ctl.signals();
+        let signals = stop.session_signals(t.ctl.signals());
         let data = t.data().map_err(|e| log("station", &e.to_string()))?;
         let (r, w) = data.split();
         let rep = Outbox::respond(Some(&outbox), rcfg, store, signals, r, w).await;
@@ -2068,9 +2272,16 @@ async fn answer(
         last_call.insert(peer.to_string(), std::time::Instant::now());
         Duration::from_secs(600)
     };
-    t.end_session(drain)
-        .await
-        .map_err(|e| log("station", &e.to_string()))?;
+    // Stopping: no reconnect and no hand-off now; the next start hands off
+    // what this session stored.
+    match stop.end_session(t, drain).await {
+        Ended::Ok => {}
+        Ended::Stopping => return Err(()),
+        Ended::TncLost(e) => {
+            log("station", &e.to_string());
+            return Err(());
+        }
+    }
     spool.deliver_pending(store).await;
     Ok(())
 }
@@ -2127,6 +2338,7 @@ async fn call_peer(
     store: &ItemStore,
     peer: &str,
     t: &mut tnc::StationTnc,
+    stop: &Stop,
 ) -> u8 {
     let queue = spool.out(peer);
     let (names, items) = match read_queue(&queue, cfg.band) {
@@ -2140,7 +2352,7 @@ async fn call_peer(
         log("station", &format!("queue {peer}: {e}"));
         return 64;
     }
-    let signals = t.ctl.signals();
+    let signals = stop.session_signals(t.ctl.signals());
     let Ok(data) = t.data() else { return 2 };
     let (r, w) = data.split();
     let rep =
@@ -2199,6 +2411,122 @@ mod mail_item_tests {
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 2\nfrom a@x\nrcpt b@y\n\nx").is_err());
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx").is_err());
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom -f@x\nrcpt b@y\n\nx").is_err());
+    }
+
+    const NOT_ITEM: &str = "not an OCEANMAIL-MAIL 1 or 2 item";
+
+    fn parse_err(item: &[u8]) -> String {
+        parse_mail_item(item).unwrap_err()
+    }
+
+    /// Station #129: each malformed version 1 item is refused with its own
+    /// error, not just any error.
+    #[test]
+    fn malformed_mail_items_are_refused_with_the_reason() {
+        // Missing header line: the item starts straight with `from`.
+        assert_eq!(parse_err(b"from a@x.test\nrcpt b@y.test\n\nx"), NOT_ITEM);
+        // Wrong version lines.
+        for magic in [
+            "OCEANMAIL-MAIL 3",
+            "OCEANMAIL-MAIL 0",
+            "OCEANMAIL-MAIL",
+            "oceanmail-mail 1",
+            " OCEANMAIL-MAIL 1",
+        ] {
+            let item = format!("{magic}\nfrom a@x.test\nrcpt b@y.test\n\nx");
+            assert_eq!(parse_err(item.as_bytes()), NOT_ITEM, "{magic:?}");
+        }
+        // No `from`.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nrcpt b@y.test\n\nx"),
+            "no sender"
+        );
+        // A second `from` is not a header line the format has.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nfrom c@x.test\nrcpt b@y.test\n\nx"),
+            r#"bad header line "from c@x.test""#
+        );
+        // No `rcpt`.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\n\nx"),
+            "no recipients"
+        );
+        // Missing blank separator: the headers never end.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\nx"),
+            "no header end"
+        );
+        assert_eq!(parse_err(b""), "no header end");
+        // A header line with no value, or an unknown keyword.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt\n\nx"),
+            r#"bad header line "rcpt""#
+        );
+        // Headers that are not UTF-8.
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b\xff@y.test\n\nx"),
+            "header not UTF-8"
+        );
+    }
+
+    /// The only length bound on a header line is the 320-byte address bound
+    /// in `addr_ok`: one byte over it is refused, at it is accepted.
+    #[test]
+    fn header_address_over_the_length_bound_is_refused() {
+        let at_bound = format!("{}@y.test", "a".repeat(320 - "@y.test".len()));
+        let over = format!("a{at_bound}");
+        assert_eq!((at_bound.len(), over.len()), (320, 321));
+
+        let item = mail_item("a@x.test", std::slice::from_ref(&at_bound), b"x");
+        assert_eq!(parse_mail_item(&item).unwrap().1, vec![at_bound.clone()]);
+
+        let item = mail_item("a@x.test", std::slice::from_ref(&over), b"x");
+        assert_eq!(parse_err(&item), format!("bad recipient {over:?}"));
+        let item = mail_item(&over, &["b@y.test".into()], b"x");
+        assert_eq!(parse_err(&item), format!("bad sender {over:?}"));
+    }
+
+    /// The item format is LF only. An all-CRLF item has no LF LF header end,
+    /// and a stray CR in one header line makes that line's address invalid.
+    #[test]
+    fn crlf_header_lines_are_refused() {
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\r\nfrom a@x.test\r\nrcpt b@y.test\r\n\r\nx"),
+            "no header end"
+        );
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\r\nfrom a@x.test\nrcpt b@y.test\n\nx"),
+            NOT_ITEM
+        );
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\r\nrcpt b@y.test\n\nx"),
+            r#"bad sender "a@x.test\r""#
+        );
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\r\n\nx"),
+            r#"bad recipient "b@y.test\r""#
+        );
+        // CRLF inside the message itself is the message's own business.
+        let msg = b"Subject: hi\r\n\r\nbody\r\n";
+        let item = mail_item("a@x.test", &["b@y.test".into()], msg);
+        assert_eq!(&*parse_mail_item(&item).unwrap().2, msg);
+    }
+
+    /// The header block ends at the first blank line. A message whose first
+    /// line looks like an item header stays message, and adds no recipient.
+    #[test]
+    fn body_starting_with_header_like_lines_stays_body() {
+        let msg = b"rcpt evil@z.test\nfrom evil@z.test\n\nOCEANMAIL-MAIL 1\n";
+        let item = mail_item("a@x.test", &["b@y.test".into()], msg);
+        let (sender, rcpts, body) = parse_mail_item(&item).unwrap();
+        assert_eq!(sender, "a@x.test");
+        assert_eq!(rcpts, vec!["b@y.test"]);
+        assert_eq!(&*body, msg);
+        // An empty message, and one that is only a blank line.
+        for msg in [&b""[..], b"\n"] {
+            let item = mail_item("a@x.test", &["b@y.test".into()], msg);
+            assert_eq!(&*parse_mail_item(&item).unwrap().2, msg);
+        }
     }
 
     /// Deterministic bytes that do not compress (xorshift).
