@@ -22,6 +22,7 @@
 
 pub mod auth;
 pub mod keydir;
+pub mod relay_retention;
 pub mod session;
 pub mod store;
 pub mod tnc;
