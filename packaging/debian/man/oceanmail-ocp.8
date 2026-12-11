@@ -179,6 +179,41 @@ ours.
 Refused items are never stored.
 Unset or 0: no limit.
 .TP
+.BI \-\-max-peer-items " N"
+Refuse an offered item (CUSTODY 2) when the items held from the offering
+peer would go over
+.I N
+(default 500).
+.TP
+.BI \-\-max-peer-bytes " N"
+The same for the bytes held from the offering peer (default 67108864,
+64 MiB).
+.TP
+.BI \-\-max-total-items " N"
+The same for the items held from all peers (default 2000).
+.TP
+.BI \-\-max-total-bytes " N"
+The same for the bytes held from all peers (default 268435456, 256 MiB).
+.TP
+.BI \-\-min-free-bytes " N"
+Refuse an offered item when storing it would leave less than
+.I N
+bytes free on the file system that holds
+.IR SPOOL /in
+(default 268435456, 256 MiB).
+.IP
+These five limits are checked before each WANT, both when a peer calls and
+when this Station pulls.
+Held items are those in
+.IR SPOOL /in
+not yet handed to Postfix; a partial item counts at its offered size.
+0 turns a limit off.
+A refused item is not wanted and nothing is written for it; it is recorded
+with its reason in
+.IR SPOOL /state/inbound-refused.jsonl,
+and the peer offers it again later.
+Nothing already held is deleted.
+.TP
 .BI \-\-stop-grace-s " N"
 On SIGTERM or SIGINT, give a running session up to
 .I N
@@ -337,6 +372,11 @@ only: laboratory link keys, made in
 on first use.
 .B station
 refuses it.
+Each
+.IB NAME .secret
+must have mode 0600 (or stricter); a secret that group or others can read
+is refused, and the error names the fix
+.RB ( "chmod 600" ).
 .SH SIGNALS
 .B station
 stops cleanly on SIGTERM or SIGINT: it starts no new call, gives a running
