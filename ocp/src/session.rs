@@ -51,9 +51,15 @@
 //! session with ERROR 5, an unknown or expired peer key with ERROR 6, and
 //! nothing is retried. The responder treats the caller's OFFER as
 //! unauthenticated until the caller's first tagged message verifies: until
-//! then it makes no durable change for the OFFER (custody for items it
-//! already holds is allowed), and items it could settle without a transfer
-//! (all bytes held, or zero length) are settled in its final CUSTODY.
+//! then it makes no durable change for the OFFER. It still answers it
+//! (CUSTODY for items it already holds, read-only, refusals and WANT), but
+//! those records reach [`ResponderReport::custody_given`] only once the
+//! OFFER is authenticated. Items it could settle only by writing (all bytes
+//! held, zero length, or a held item without recorded metadata) are settled
+//! in its final CUSTODY. A [`ResponderConfig::peer`] binds authentication to
+//! the station being served (ERROR 6 for a HELLO naming another), and an
+//! [`Admit`] callback must hold back what it persists until the report says
+//! the peer authenticated.
 //! A 0.3 ITEM is checked before its bytes reach the store, so it is read
 //! whole instead of streamed (at most [`wire::MAX_BODY`] bytes).
 
@@ -311,7 +317,9 @@ pub struct ResponderReport {
     pub peer_auth: PeerAuthStatus,
     pub offered: usize,
     pub wanted: usize,
-    /// Custody records this responder sent, in order.
+    /// Custody records this responder sent, in order. At 0.3 the records
+    /// sent before the OFFER was authenticated are left out when the
+    /// session ends before it is (they may answer a replay).
     pub custody_given: Vec<CustodyEvent>,
     /// Offered items left unwanted by the selection policy (they stay
     /// queued at the sender; no custody record).
@@ -712,6 +720,10 @@ pub fn want_all(_: &OfferEntry) -> bool {
 /// refuses it: CUSTODY 2, not wanted, nothing written for it. The caller
 /// keeps any running totals (several items in one OFFER add up) and the
 /// reason. Items already held complete never reach it.
+///
+/// A 0.3 responder calls it before the OFFER is authenticated (the OFFER
+/// may be a replay, ADR-026 §2): anything it persists must wait until the
+/// report says [`PeerAuthStatus::Authenticated`], or be dropped.
 pub type Admit<'a> = &'a (dyn Fn(&OfferEntry) -> bool + Send + Sync);
 
 /// Where received items go, and which offered items to take.
@@ -763,7 +775,10 @@ struct Plan {
 ///
 /// `defer` (0.3 responder, OFFER not yet authenticated): settling an item
 /// that needs no transfer would be a durable change for the OFFER
-/// (ADR-026 §2), so such items go to [`Plan::deferred`] instead.
+/// (ADR-026 §2), so such items go to [`Plan::deferred`] instead. That covers
+/// every byte held but not verified, a zero-length item, and a held item
+/// whose metadata is not yet recorded; a held item that needs no write is
+/// answered at once, read-only.
 fn plan_wants(
     inbox: Inbox<'_>,
     offer: &[OfferEntry],
@@ -811,7 +826,17 @@ fn plan_wants(
             }
         }
         if store.is_complete(&e.fp) {
-            let status = store.confirm_offered(e)?;
+            let status = if defer {
+                match store.peek_offered(e)? {
+                    Some(st) => st,
+                    None => {
+                        p.deferred.push(i);
+                        continue;
+                    }
+                }
+            } else {
+                store.confirm_offered(e)?
+            };
             p.initial.push((i, status, status == CustodyStatus::Stored));
         } else if max_item_bytes.is_some_and(|max| e.size > max) {
             // Over this side's store size limit: refused, never wanted.
@@ -845,19 +870,26 @@ fn plan_wants(
 }
 
 /// 0.3 responder, once the caller's first tagged message verified: settle
-/// the deferred items (verify and store, or report the mismatch) for the
-/// final CUSTODY. Duplicates share the record.
+/// the deferred items for the final CUSTODY: verify and store a held but
+/// unverified item, or record the metadata of a held one. Records are
+/// (index, status, repeat); duplicates share the record.
 fn settle_deferred(
     store: &ItemStore,
     offer: &[OfferEntry],
     plan: &Plan,
-) -> std::io::Result<Vec<(u64, CustodyStatus)>> {
+) -> std::io::Result<Vec<(u64, CustodyStatus, bool)>> {
     let mut out = Vec::new();
     for &i in &plan.deferred {
-        let st = store.finish_offered(&offer[i as usize])?;
-        out.push((i, st));
+        let e = &offer[i as usize];
+        let (st, repeat) = if store.is_complete(&e.fp) {
+            let st = store.confirm_offered(e)?;
+            (st, st == CustodyStatus::Stored)
+        } else {
+            (store.finish_offered(e)?, false)
+        };
+        out.push((i, st, repeat));
         for &d in plan.followers.get(&i).into_iter().flatten() {
-            out.push((d, st));
+            out.push((d, st, repeat));
         }
     }
     Ok(out)
@@ -1207,6 +1239,12 @@ pub struct ResponderConfig {
     pub peer_auth: PeerAuth,
     /// Lab link keys (ADR-026 §7, [`LabKeys`]); used by the 0.3 handshake.
     pub link_keys: Option<Arc<LabKeys>>,
+    /// The station this call is answered for, when the integrator knows it
+    /// (the Station: the caller's TNC callsign, which picks the outbox and
+    /// the records). At 0.3 a HELLO naming another station gets ERROR 6, so
+    /// authentication is bound to the peer being served. `None`: any
+    /// station that authenticates.
+    pub peer: Option<String>,
 }
 
 impl ResponderConfig {
@@ -1226,6 +1264,7 @@ impl ResponderConfig {
             max_item_bytes: None,
             peer_auth: PeerAuth::default(),
             link_keys: None,
+            peer: None,
         }
     }
 
@@ -1354,6 +1393,14 @@ where
             }
             Err(_) => return Err(link.fail(wire::ERR_MALFORMED, "bad HELLO").await),
         };
+        if cfg.peer.as_ref().is_some_and(|p| *p != peer.station) {
+            return Err(link
+                .fail(
+                    wire::ERR_UNKNOWN_PEER_KEY,
+                    "HELLO station is not the peer called",
+                )
+                .await);
+        }
         let key = match keys.peer(&peer.station, unix_now()) {
             Ok(k) if k.key_id == ext.key_id => k.public,
             Ok(_) => {
@@ -1444,7 +1491,12 @@ where
         let recs: Vec<(u64, CustodyStatus)> =
             plan.initial.iter().map(|(i, s, _)| (*i, *s)).collect();
         out.extend(link.seal(wire::encode_custody(&recs)).await?);
-        rep.custody_given.extend(events(&offer, &plan.initial));
+        // 0.3: the OFFER may be a replay until the caller's first tagged
+        // message verifies, so the report gets these records only then
+        // (ADR-026 §2); a session that ends first reports none.
+        if caller_key_id.is_none() {
+            rep.custody_given.extend(events(&offer, &plan.initial));
+        }
     }
     out.extend(link.seal(wire::encode_want(&plan.wants)).await?);
     // 0.2: our manifest for the caller, always sent (possibly empty). Only
@@ -1476,6 +1528,7 @@ where
                 // The caller's first message after Split() verified: the
                 // OFFER is authenticated (ADR-026 §2), not a replay.
                 rep.peer_auth = PeerAuthStatus::Authenticated { key_id };
+                rep.custody_given.extend(events(&offer, &plan.initial));
             }
             match t {
                 wire::CUSTODY => apply_custody(link, &mut rep.back_custody, &body).await?,
@@ -1505,15 +1558,14 @@ where
         &mut rep.progress_sent,
     )
     .await;
-    let mut done = done?;
-    if !settled.is_empty() {
-        done.splice(0..0, settled);
-    }
+    let done = done?;
+    let mut recs = settled;
+    recs.extend(done.iter().map(|(i, s)| (*i, *s, false)));
 
     // CUSTODY (always sent, possibly empty, as in the prototype)
     link.set_phase("custody");
+    let done: Vec<(u64, CustodyStatus)> = recs.iter().map(|(i, s, _)| (*i, *s)).collect();
     let custody = link.seal(wire::encode_custody(&done)).await?;
-    let recs: Vec<(u64, CustodyStatus, bool)> = done.iter().map(|(i, s)| (*i, *s, false)).collect();
     rep.custody_given.extend(events(&offer, &recs));
 
     if v >= wire::V0_2 {

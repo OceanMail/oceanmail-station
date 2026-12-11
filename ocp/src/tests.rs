@@ -2289,7 +2289,18 @@ async fn v0_3_replayed_hello_offer_changes_nothing_durable() {
     // Record the caller's first flight (HELLO + OFFER) of a real session.
     let zero = item(0, 0, 1);
     let partial = item(300, 7, 1);
-    let items = vec![zero.clone(), partial.clone()];
+    let held = item(200, 8, 1);
+    let bare = item(250, 9, 1);
+    let refused = item(150, 10, 1);
+    let fresh = item(120, 11, 1);
+    let items = vec![
+        zero.clone(),
+        partial.clone(),
+        held.clone(),
+        bare.clone(),
+        refused.clone(),
+        fresh.clone(),
+    ];
     let first: Arc<Mutex<Vec<u8>>> = Arc::default();
     let f2 = first.clone();
     let st = stores("v03-replay-rec");
@@ -2318,20 +2329,50 @@ async fn v0_3_replayed_hello_offer_changes_nothing_durable() {
 
     // Replay it to a responder that holds every byte of `partial` (not yet
     // verified) and nothing of the zero-length item: both would be settled
-    // without a transfer, which is a durable change.
+    // without a transfer, which is a durable change. It holds `held`
+    // complete with its metadata (answered read-only), and `bare` complete
+    // without metadata (recording it would be a write). Its admission check
+    // refuses `refused` and admits `fresh`.
     let dir = temp_dir("v03-replay");
     let store = ItemStore::open(&dir).unwrap();
-    let fp = wire::fingerprint(&partial.data);
-    store.write(&fp, 0, &partial.data).unwrap();
+    let fp = |it: &OutItem| wire::fingerprint(&it.data);
+    store.write(&fp(&partial), 0, &partial.data).unwrap();
+    store.write(&fp(&held), 0, &held.data).unwrap();
+    assert_eq!(
+        store.finish_offered(&held.entry()).unwrap(),
+        CustodyStatus::Stored
+    );
+    store.write(&fp(&bare), 0, &bare.data).unwrap();
+    assert_eq!(
+        store.finish(&fp(&bare), bare.data.len() as u64).unwrap(),
+        CustodyStatus::Stored
+    );
+    assert_eq!(store.peek_offered(&bare.entry()).unwrap(), None);
+    let calls: Mutex<Vec<wire::Fingerprint>> = Mutex::default();
+    let refuse = fp(&refused);
+    let admit = |e: &OfferEntry| {
+        calls.lock().unwrap().push(e.fp);
+        e.fp != refuse
+    };
     for tail in [Vec::new(), {
         let mut x = wire::encode_want(&[]);
         x.extend([7u8; wire::TAG_LEN]);
         x
     }] {
+        calls.lock().unwrap().clear();
         let mut input = flight.clone();
         input.extend(tail);
         let mut raw = Vec::new();
-        let rep = respond(&rcfg, &store, LinkSignals::default(), &input[..], &mut raw).await;
+        let inbox = Inbox::admitting(&store, &admit);
+        let rep = respond_exchange(
+            &rcfg,
+            inbox,
+            &[],
+            LinkSignals::default(),
+            &input[..],
+            &mut raw,
+        )
+        .await;
         // The responder's HELLO, then tagged frames (ERROR untagged).
         let mut out = Vec::new();
         let mut rd = &raw[..];
@@ -2339,11 +2380,24 @@ async fn v0_3_replayed_hello_offer_changes_nothing_durable() {
             out.push((f[0], f));
         }
         assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+        // It answered the replay (CUSTODY for `held` and `refused`), but
+        // reports no custody record: the integrator persists nothing.
+        assert_eq!(out.iter().filter(|(t, _)| *t == wire::CUSTODY).count(), 1);
         assert!(rep.custody_given.is_empty(), "{:?}", rep.custody_given);
-        assert!(!out.iter().any(|(t, _)| *t == wire::CUSTODY));
-        assert!(!store.is_complete(&fp));
-        assert!(!store.is_complete(&wire::fingerprint(&[])));
-        assert_eq!(store.have(&fp), partial.data.len() as u64);
+        assert!(!store.is_complete(&fp(&partial)));
+        assert!(!store.is_complete(&fp(&zero)));
+        assert_eq!(store.have(&fp(&partial)), partial.data.len() as u64);
+        assert!(store.is_complete(&fp(&held)));
+        assert_eq!(
+            store.peek_offered(&bare.entry()).unwrap(),
+            None,
+            "no metadata written for a replay"
+        );
+        assert!(!store.is_complete(&fp(&fresh)));
+        assert_eq!(store.have(&fp(&fresh)), 0);
+        // Admission is asked (the WANT depends on it) with the report still
+        // unauthenticated: what it records must wait for authentication.
+        assert_eq!(*calls.lock().unwrap(), vec![refuse, fp(&fresh)]);
         assert!(
             matches!(
                 rep.end,
@@ -2353,6 +2407,99 @@ async fn v0_3_replayed_hello_offer_changes_nothing_durable() {
             rep.end
         );
     }
+
+    // The same OFFER from the real caller: every record is reported once
+    // it authenticates, and the deferred items are settled.
+    let (c, r) = relayed_at_inbox(&ccfg, &items, &st.caller, &rcfg, &store, &admit).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.peer_auth, authed(&n0));
+    let mut got: Vec<(u64, CustodyStatus)> = r
+        .custody_given
+        .iter()
+        .map(|e| (e.index, e.status))
+        .collect();
+    got.sort_by_key(|x| x.0);
+    assert_eq!(
+        got,
+        vec![
+            (0, CustodyStatus::Stored),
+            (1, CustodyStatus::Stored),
+            (2, CustodyStatus::Stored),
+            (3, CustodyStatus::Stored),
+            (4, CustodyStatus::Refused),
+            (5, CustodyStatus::Stored),
+        ]
+    );
+    assert_eq!(
+        store.peek_offered(&bare.entry()).unwrap(),
+        Some(CustodyStatus::Stored)
+    );
     cleanup(&dir);
+    cleanup(&kd);
+}
+
+/// A 0.3 session over a plain pipe, the responder with an admission check.
+async fn relayed_at_inbox(
+    ccfg: &CallerConfig,
+    items: &[OutItem],
+    cstore: &ItemStore,
+    rcfg: &ResponderConfig,
+    rstore: &ItemStore,
+    admit: super::session::Admit<'_>,
+) -> (CallerReport, ResponderReport) {
+    let (a, b) = duplex(1 << 16);
+    let (ar, aw) = split(a);
+    let (br, bw) = split(b);
+    let (c, r) = tokio::join!(
+        call_exchange(
+            ccfg,
+            items,
+            Some(Inbox::all(cstore)),
+            LinkSignals::default(),
+            ar,
+            aw
+        ),
+        respond_exchange(
+            rcfg,
+            Inbox::admitting(rstore, admit),
+            &[],
+            LinkSignals::default(),
+            br,
+            bw
+        ),
+    );
+    (c.expect("items accepted"), r)
+}
+
+#[tokio::test]
+async fn v0_3_responder_bound_to_the_peer_it_serves() {
+    let (kd, n0, n1) = lab_pair("v03-bound", now_secs());
+    let (ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+    let items = vec![item(10, 1, 1)];
+    // Called as N2 (the TNC callsign that picks the outbox), but the HELLO
+    // authenticates N0: ERROR 6, nothing moves.
+    rcfg.peer = Some("N2".into());
+    let st = stores("v03-bound-other");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert!(
+        matches!(r.end, SessionEnd::SentError { code: 6, .. }),
+        "{}",
+        r.end
+    );
+    assert!(
+        matches!(c.end, SessionEnd::PeerError { code: 6, .. }),
+        "{}",
+        c.end
+    );
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    assert_eq!(c.custody, vec![None]);
+    assert!(!held(&st.responder, &items[0]));
+    // Bound to the station the HELLO names: authenticated as usual.
+    rcfg.peer = Some("N0".into());
+    let st = stores("v03-bound-same");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.peer_auth, authed(&n0));
+    assert!(held(&st.responder, &items[0]));
     cleanup(&kd);
 }

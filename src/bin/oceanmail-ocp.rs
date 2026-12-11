@@ -2643,7 +2643,13 @@ async fn answer(
         let adm = Admission::new(spool, store, peer);
         let admit = |e: &wire::OfferEntry| adm.admit(e);
         let inbox = Inbox::admitting(store, &admit);
-        let rep = Outbox::respond(Some(&outbox), rcfg, inbox, signals, r, w).await;
+        // At 0.3 the HELLO must name this callsign: authentication is bound
+        // to the peer whose outbox and records this call uses.
+        let rcfg = ResponderConfig {
+            peer: Some(peer.to_string()),
+            ..rcfg.clone()
+        };
+        let rep = Outbox::respond(Some(&outbox), &rcfg, inbox, signals, r, w).await;
         adm.record_refusals("answered");
         record_answer(spool, &rep);
         spool.note_givers(peer, &rep.custody_given);
