@@ -172,9 +172,12 @@ function renderOverview(d, now) {
     const entries = d.queue.data.entries || [];
     const jobs = historyJobs(d.history.data);
     const counts = evidenceCounts(d.history.data);
+    // History is oldest first; show the newest 15, newest at the top.
+    const latest = jobs.slice(-15).reverse();
     const table = el("table", {},
+      el("caption", {}, "Latest " + latest.length + " of " + jobs.length + ", newest first"),
       el("thead", {}, el("tr", {}, el("th", {}, "Queue id"), el("th", {}, "Arrived"), el("th", {}, "Size"), el("th", {}, "Recipients"), el("th", {}, "Strongest evidence"))),
-      el("tbody", {}, ...jobs.slice(0, 15).map((j) => el("tr", {},
+      el("tbody", {}, ...latest.map((j) => el("tr", {},
         el("td", {}, j.queue_id), el("td", {}, age(j.arrival_time_unix, now)), el("td", {}, bytes(j.message_size)),
         el("td", {}, String((j.recipients || []).length)), el("td", {}, j.evidence_state)))));
     out.push(panel("Outbound mail", jobs.length ? "real" : "empty", ROUTES.queue + ", " + ROUTES.history,
