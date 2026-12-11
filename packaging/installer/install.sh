@@ -77,8 +77,11 @@ valid_pair() { printf '%s' "$1" | grep -Eq '^[A-Za-z0-9-]+=[A-Za-z0-9.-]+$'; }
 # ------------------------------------------------------------ preflight
 [ "$(id -u)" = 0 ] || die "run as root (sudo sh $(basename "$0"))"
 [ -r /etc/os-release ] || die "cannot read /etc/os-release"
+# shellcheck source=/dev/null # read on the target host
 OS_ID="$(. /etc/os-release && printf '%s' "${ID:-}")"
+# shellcheck source=/dev/null # read on the target host
 OS_LIKE="$(. /etc/os-release && printf '%s' "${ID_LIKE:-}")"
+# shellcheck source=/dev/null # read on the target host
 OS_CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}")"
 case " $OS_ID $OS_LIKE " in
     *" debian "*) ;;
