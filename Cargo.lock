@@ -677,6 +677,7 @@ name = "oceanmail-ocp"
 version = "0.1.0"
 dependencies = [
  "chacha20poly1305",
+ "liblzma",
  "serde",
  "serde_json",
  "sha2 0.10.9",
