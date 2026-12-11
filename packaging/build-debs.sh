@@ -239,9 +239,8 @@ install -D -m 0755 "$PKG_DIR/mail/oceanmail-station-doctor" "$R/usr/sbin/oceanma
 for page in oceanmail-station-setup oceanmail-peer oceanmail-station-doctor; do
     install_man8 "$R" "$page"
 done
-for unit in oceanmail-ocp.service; do
-    install -D -m 0644 "$PKG_DIR/units/$unit" "$R/usr/lib/systemd/system/$unit"
-done
+unit=oceanmail-ocp.service
+install -D -m 0644 "$PKG_DIR/units/$unit" "$R/usr/lib/systemd/system/$unit"
 install -D -m 0644 "$PKG_DIR/etc/oceanmail-ocp.default" "$R/etc/default/oceanmail-ocp"
 printf '/etc/default/oceanmail-ocp\n' > "$R/DEBIAN/conffiles"
 install -m 0644 "$REPO_ROOT/LICENSE" "$R/usr/share/doc/oceanmail-station-mail/LICENSE"

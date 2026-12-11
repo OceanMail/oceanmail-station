@@ -8,6 +8,9 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- Station web UI preview (M0): a built-in, read-only page at `/` on the loopback listener with an operator overview and a compact watch view, reading the existing status routes with the operator's bearer token. Assets compiled into the binary, strict CSP, nothing loaded from outside the Station, not served on the TLS LAN listener. Runbook for a lab host in `docs/STATION_WEB_UI.md`.
+- `oceanmail-ocp station` stops cleanly on SIGTERM/SIGINT: no new call starts, a running session gets `--stop-grace-s` (default 30) to finish and then ends as a link loss with its custody recorded, the TNC session is disconnected, the reason is logged and the process exits 0; a second signal exits 1 at once (station #130).
+- CI: `shellcheck.yml` lints the packaging and lab shell scripts with pinned ShellCheck 0.10.0 on PRs that touch them (informational, not a required check). Existing findings fixed, or suppressed on the line with a reason; `oceanmail-station-setup` waits for #113. `oceanmail-radio-setup --disable` had its SC2086 suppression on the wrong line, now moved back to the `systemctl disable` it was written for. (station #144)
 - Manual pages `oceanmail-ocp(8)` and `oceanmail-device-pairing(8)`, installed by the `oceanmail-station` package; the package smoke test now checks that every packaged page renders without groff warnings (station #148).
 - `repair_store::DurableRepairs`: applies each ADR-005 delivery-repair event and saves the new state in the same transaction, returning load and save errors; restart test covers probe, back-off and re-injection (#159).
 - `scheduler_store::DurableScheduler`: route backoff and Band 2 fairness state saved to the scheduler store after every change, with failed saves returned as errors (station #158). Not wired into the daemon yet (#7/#21).
@@ -27,7 +30,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Changed
 
-- OCP mail items are xz-compressed (`OCEANMAIL-MAIL 2`: same header, message as one xz stream, preset 9|extreme, CRC64, headers kept) unless that is not smaller than `OCEANMAIL-MAIL 1`. Version 1 items still deliver; a version 2 message over 32 MiB decompressed is set aside, not delivered. New pinned dependency `liblzma` (bundled, static). No wire change. (#111)
+- OCP mail items are xz-compressed (`OCEANMAIL-MAIL 2`: same header, message as one xz stream, preset 9|extreme, CRC64, headers kept) unless that is not smaller than `OCEANMAIL-MAIL 1`. Version 1 items still deliver; a version 2 message over 32 MiB decompressed is set aside, not delivered. New pinned dependency `liblzma` (bundled, static). No wire change, but an **upgrade order** applies: a Station from before this version sets every version 2 item aside, and its `delivered/<fp>.rejected` marker keeps it aside after an upgrade. Upgrade every Station that receives OCP mail before any Station that sends to it runs this version; there is no setting to turn compression off. Items already set aside this way are released by removing their marker after the upgrade (`docs/OCP_RUST.md`, "Upgrading to version 2"). (#111, #226)
 - The Station runs on OCP only. The required check `phase4i` is now the gate of the Station packages workflow (packages plus two-Station OCP mail, amd64 and arm64).
 - Status API: trail steps `uucp_job_created` and `queued_at_transport_attempt_start` are gone; `remote_mailbox_receipt_observed` and `returned_remote_receipt_observed` have no recorder; `/api/v1/link` and `/api/v1/link/attempts` report no transport recorder (OCP records are in its spool, not read yet).
 - Capability `constrained_transport` is `ocp-mercury` (was `hermes-mercury`).

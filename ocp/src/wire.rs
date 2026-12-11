@@ -770,4 +770,301 @@ mod tests {
         let mut cut: &[u8] = &unhex("06030100");
         assert!(read_frame(&mut cut).await.unwrap().is_none());
     }
+
+    // --- round trips (issue #152) -------------------------------------------
+
+    /// Read one framed message through [`read_frame`], the path that
+    /// enforces [`MAX_BODY`], and check it used every byte of `wire`.
+    fn read_one(wire: &[u8]) -> Result<(u8, Vec<u8>), ReadError> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut r = wire;
+        let got = rt.block_on(read_frame(&mut r))?;
+        assert!(r.is_empty(), "{} bytes left after the frame", r.len());
+        Ok(got.expect("a whole frame"))
+    }
+
+    /// `read_frame` refuses `wire` because its body is over [`MAX_BODY`].
+    fn assert_too_large(wire: &[u8]) {
+        assert!(matches!(
+            read_one(wire),
+            Err(ReadError::Wire(WireError::TooLarge(n))) if n > MAX_BODY as u64
+        ));
+    }
+
+    /// Encode, read the frame back, decode, and expect the same value.
+    fn roundtrip<T, D>(wire: &[u8], ty: u8, decode: D, expect: &T)
+    where
+        T: PartialEq + fmt::Debug,
+        D: Fn(&[u8]) -> Result<T, WireError>,
+    {
+        let (t, body) = read_one(wire).unwrap();
+        assert_eq!(t, ty, "type {}", type_name(ty));
+        assert_eq!(&decode(&body).unwrap(), expect);
+    }
+
+    #[test]
+    fn varint_boundaries_roundtrip() {
+        for (n, hex) in [
+            (0u64, "00"),
+            (127, "7f"),
+            (128, "8001"),
+            (u64::MAX, "ffffffffffffffffff01"),
+        ] {
+            let mut b = Vec::new();
+            put_varint(&mut b, n);
+            assert_eq!(b, unhex(hex), "encode {n}");
+            let mut r = Reader::new(&b);
+            assert_eq!(r.varint().unwrap(), n, "decode {n}");
+            assert_eq!(r.finish(), Ok(()), "consumed {n}");
+        }
+    }
+
+    #[test]
+    fn hello_roundtrip() {
+        let empty = Hello {
+            versions: vec![],
+            caps: vec![],
+            station: String::new(),
+            band: 0,
+            sealing: false,
+        };
+        roundtrip(&empty.encode(), HELLO, Hello::decode, &empty);
+
+        let full = Hello {
+            versions: vec![V0_1, V0_2],
+            caps: vec![0, 127, 128, u64::MAX],
+            station: "N1-Ø-station".into(),
+            band: 3,
+            sealing: true,
+        };
+        roundtrip(&full.encode(), HELLO, Hello::decode, &full);
+
+        // the version count is one byte: 255 is the most a HELLO can carry.
+        // `Hello::encode` does not guard 256+ (the count wraps); see #257.
+        let max = Hello {
+            versions: (0..=254u8)
+                .map(|i| Version {
+                    major: i,
+                    minor: 255 - i,
+                })
+                .collect(),
+            caps: vec![u64::MAX; 1000],
+            station: "S".repeat(4096),
+            band: 2,
+            sealing: false,
+        };
+        assert_eq!(max.versions.len(), 255);
+        roundtrip(&max.encode(), HELLO, Hello::decode, &max);
+    }
+
+    #[test]
+    fn offer_roundtrip() {
+        roundtrip(&encode_offer(&[]), OFFER, decode_offer, &vec![]);
+
+        let some: Vec<OfferEntry> = (0..4u8)
+            .map(|band| OfferEntry {
+                fp: [band; 16],
+                size: [0, 127, 128, u64::MAX][usize::from(band)],
+                band,
+                flags: if band % 2 == 0 { 0 } else { FLAG_SEALED },
+            })
+            .collect();
+        roundtrip(&encode_offer(&some), OFFER, decode_offer, &some);
+
+        // the most entries that fit in MAX_BODY: 16 fp + 1 size + band + flags
+        let n = (MAX_BODY - 3) / 19;
+        let max: Vec<OfferEntry> = (0..n)
+            .map(|i| OfferEntry {
+                fp: [(i % 251) as u8; 16],
+                size: (i % 128) as u64,
+                band: (i % 4) as u8,
+                flags: (i % 2) as u8,
+            })
+            .collect();
+        let wire = encode_offer(&max);
+        roundtrip(&wire, OFFER, decode_offer, &max);
+        let mut one_more = max.clone();
+        one_more.push(max[0].clone());
+        assert_too_large(&encode_offer(&one_more));
+    }
+
+    #[test]
+    fn want_roundtrip() {
+        roundtrip(&encode_want(&[]), WANT, decode_want, &vec![]);
+
+        let some = vec![
+            WantEntry {
+                index: 0,
+                ranges: vec![],
+            },
+            WantEntry {
+                index: u64::MAX,
+                ranges: vec![
+                    Range {
+                        start: 0,
+                        length: 0,
+                    },
+                    Range {
+                        start: 128,
+                        length: 127,
+                    },
+                    Range {
+                        start: u64::MAX,
+                        length: u64::MAX,
+                    },
+                ],
+            },
+        ];
+        roundtrip(&encode_want(&some), WANT, decode_want, &some);
+
+        // many items, each with no ranges (2 bytes per entry)
+        let many: Vec<WantEntry> = (0..(MAX_BODY - 3) / 2)
+            .map(|i| WantEntry {
+                index: (i % 128) as u64,
+                ranges: vec![],
+            })
+            .collect();
+        roundtrip(&encode_want(&many), WANT, decode_want, &many);
+        let mut many = many;
+        many.push(many[0].clone());
+        assert_too_large(&encode_want(&many));
+
+        // one item with as many one-byte ranges as fit:
+        // count 3 + index 1 + range count 3, then 2 bytes per range
+        let ranges: Vec<Range> = (0..(MAX_BODY - 5) / 2)
+            .map(|i| Range {
+                start: (i % 128) as u64,
+                length: 0,
+            })
+            .collect();
+        let mut wide = vec![WantEntry { index: 1, ranges }];
+        roundtrip(&encode_want(&wide), WANT, decode_want, &wide);
+        let first = wide[0].ranges[0];
+        wide[0].ranges.push(first);
+        assert_too_large(&encode_want(&wide));
+    }
+
+    #[test]
+    fn item_roundtrip() {
+        let decode = |b: &[u8]| decode_item(b).map(|c| (c.index, c.offset, c.data.to_vec()));
+        roundtrip(&encode_item(0, 0, &[]), ITEM, decode, &(0, 0, vec![]));
+
+        let chunk: Vec<u8> = (0..ITEM_CHUNK).map(|i| i as u8).collect();
+        roundtrip(
+            &encode_item(u64::MAX, u64::MAX, &chunk),
+            ITEM,
+            decode,
+            &(u64::MAX, u64::MAX, chunk.clone()),
+        );
+
+        // data that fills the rest of a MAX_BODY body
+        // index 127 is one byte and offset 128 two, so data is MAX_BODY - 3
+        let big = vec![0xa5u8; MAX_BODY - 3];
+        let wire = encode_item(127, 128, &big);
+        assert_eq!(read_one(&wire).unwrap().1.len(), MAX_BODY);
+        roundtrip(&wire, ITEM, decode, &(127, 128, big));
+        assert_too_large(&encode_item(127, 128, &[0xa5u8; MAX_BODY - 2]));
+    }
+
+    #[test]
+    fn end_and_bye_roundtrip() {
+        for ty in [END, BYE] {
+            let wire = encode_empty(ty);
+            assert_eq!(wire, vec![ty, 0]);
+            assert_eq!(read_one(&wire).unwrap(), (ty, vec![]));
+            assert!(is_known_type(ty, V0_1));
+            assert!(is_known_type(ty, V0_2));
+        }
+    }
+
+    #[test]
+    fn custody_roundtrip() {
+        roundtrip(&encode_custody(&[]), CUSTODY, decode_custody, &vec![]);
+
+        let some = vec![
+            (0, CustodyStatus::Stored),
+            (128, CustodyStatus::Mismatch),
+            (u64::MAX, CustodyStatus::Refused),
+        ];
+        roundtrip(&encode_custody(&some), CUSTODY, decode_custody, &some);
+
+        let statuses = [
+            CustodyStatus::Stored,
+            CustodyStatus::Mismatch,
+            CustodyStatus::Refused,
+        ];
+        let max: Vec<(u64, CustodyStatus)> = (0..(MAX_BODY - 3) / 2)
+            .map(|i| ((i % 128) as u64, statuses[i % 3]))
+            .collect();
+        roundtrip(&encode_custody(&max), CUSTODY, decode_custody, &max);
+        let mut max = max;
+        max.push(max[0]);
+        assert_too_large(&encode_custody(&max));
+    }
+
+    #[test]
+    fn progress_roundtrip() {
+        roundtrip(&encode_progress(&[]), PROGRESS, decode_progress, &vec![]);
+
+        let some = vec![(0, 0), (127, 128), (u64::MAX, u64::MAX)];
+        roundtrip(&encode_progress(&some), PROGRESS, decode_progress, &some);
+
+        let max: Vec<(u64, u64)> = (0..(MAX_BODY - 3) / 2)
+            .map(|i| ((i % 128) as u64, (i % 127) as u64))
+            .collect();
+        roundtrip(&encode_progress(&max), PROGRESS, decode_progress, &max);
+        let mut max = max;
+        max.push(max[0]);
+        assert_too_large(&encode_progress(&max));
+    }
+
+    #[test]
+    fn error_roundtrip() {
+        for code in [
+            0,
+            ERR_NO_COMMON_VERSION,
+            ERR_SEALING_MISMATCH,
+            ERR_BAND_REFUSED,
+            ERR_MALFORMED,
+            u8::MAX,
+        ] {
+            roundtrip(
+                &encode_error(code, ""),
+                ERROR,
+                decode_error,
+                &(code, String::new()),
+            );
+            roundtrip(
+                &encode_error(code, "no common version: 0.1 vs 1.0 ✓"),
+                ERROR,
+                decode_error,
+                &(code, "no common version: 0.1 vs 1.0 ✓".to_string()),
+            );
+        }
+        let long = "r".repeat(MAX_BODY - 4);
+        roundtrip(
+            &encode_error(ERR_MALFORMED, &long),
+            ERROR,
+            decode_error,
+            &(ERR_MALFORMED, long.clone()),
+        );
+        assert_too_large(&encode_error(ERR_MALFORMED, &format!("{long}r")));
+
+        // by design a reason that is not UTF-8 decodes as empty, so the
+        // code still gets through (and a round trip cannot see the damage)
+        let mut bad = vec![ERR_MALFORMED];
+        put_varint(&mut bad, 2);
+        bad.extend_from_slice(&[0xff, 0xfe]);
+        assert_eq!(decode_error(&bad), Ok((ERR_MALFORMED, String::new())));
+    }
+
+    #[test]
+    fn every_type_is_named_and_known() {
+        for ty in [HELLO, OFFER, WANT, ITEM, END, CUSTODY, BYE, PROGRESS, ERROR] {
+            assert_ne!(type_name(ty), "unknown");
+            assert!(is_known_type(ty, V0_2));
+        }
+    }
 }
