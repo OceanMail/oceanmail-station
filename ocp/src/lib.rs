@@ -20,6 +20,7 @@
 //! Evidence rule: custody here means "the next hop holds a verified durable
 //! copy". It is never delivery to a mailbox or a reader (ADR-005).
 
+pub mod auth;
 pub mod relay_retention;
 pub mod session;
 pub mod store;

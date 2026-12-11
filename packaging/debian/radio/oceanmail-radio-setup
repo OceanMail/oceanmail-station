@@ -31,7 +31,7 @@ UNITS="oceanmail-rigctld.service oceanmail-mercury.service"
 LINK=oceanmail-ocp.service
 
 die() { printf 'oceanmail-radio-setup: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 # Values land in systemd EnvironmentFiles: allow only plain characters.
 safe() { printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_.,:/=+@-]+$'; }
@@ -72,7 +72,7 @@ rig_query() { # prints "frequency_hz mode"
         device="$(get_key "$RIG_DEFAULT" RIGCTLD_DEVICE)"
         speed="$(get_key "$RIG_DEFAULT" RIGCTLD_SPEED)"
         conf="$(get_key "$RIG_DEFAULT" RIGCTLD_CONF)"
-        [ -n "$model" ] && [ -n "$device" ] || die "no radio set; run with --rig-model and --cat-device first"
+        { [ -n "$model" ] && [ -n "$device" ]; } || die "no radio set; run with --rig-model and --cat-device first"
         set -- -m "$model" -r "$device"
         [ -z "$speed" ] || set -- "$@" -s "$speed"
         [ -z "$conf" ] || set -- "$@" --set-conf="$conf"
@@ -94,7 +94,7 @@ case "$1" in
 --list-rigs)
     command -v rigctl >/dev/null 2>&1 || die "rigctl (libhamlib-utils) is not installed"
     if [ -n "${2:-}" ]; then
-        rigctl -l | awk -v t="$(printf '%s' "$2" | tr 'A-Z' 'a-z')" 'NR == 1 || index(tolower($0), t)'
+        rigctl -l | awk -v t="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" 'NR == 1 || index(tolower($0), t)'
     else
         rigctl -l
     fi
@@ -125,11 +125,11 @@ case "$1" in
     exit 0 ;;
 --enable)
     need_root
-    [ -n "$(get_key "$RIG_DEFAULT" RIGCTLD_MODEL)" ] && [ -n "$(get_key "$RIG_DEFAULT" RIGCTLD_DEVICE)" ] \
+    { [ -n "$(get_key "$RIG_DEFAULT" RIGCTLD_MODEL)" ] && [ -n "$(get_key "$RIG_DEFAULT" RIGCTLD_DEVICE)" ]; } \
         || die "set the radio first (--rig-model, --cat-device)"
     install -d -m 0755 "$(dirname "$FLAG")"
     : >"$FLAG"
-    # shellcheck disable=SC2086
+    # shellcheck disable=SC2086 # UNITS is a space-separated list of unit names
     systemctl enable --now $UNITS
     systemctl restart "$LINK" >/dev/null 2>&1 || true
     # Let the Station service read the radio's frequency, mode and PTT state
@@ -140,8 +140,8 @@ case "$1" in
     exit 0 ;;
 --disable)
     need_root
-    # shellcheck disable=SC2086
     systemctl stop "$LINK" >/dev/null 2>&1 || true
+    # shellcheck disable=SC2086 # UNITS is a space-separated list of unit names
     systemctl disable --now $UNITS >/dev/null 2>&1 || true
     rm -f "$FLAG"
     unset_key "$STATION_DEFAULT" OCEANMAIL_RIGCTLD_ADDR
@@ -161,7 +161,7 @@ while [ $# -gt 0 ]; do
         --audio-in) AIN="${2:-}"; shift 2 ;;
         --audio-out) AOUT="${2:-}"; shift 2 ;;
         --sound-system) SOUND="${2:-}"; shift 2 ;;
-        --profile) PROFILE="$(printf '%s' "${2:-}" | tr 'A-Z' 'a-z')"; shift 2 ;;
+        --profile) PROFILE="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
         --no-device-check) CHECK_DEVICE=0; shift ;;
         *) usage ;;
     esac
@@ -169,7 +169,7 @@ done
 [ -n "$MODEL$DEVICE$SPEED$CONF$AIN$AOUT$SOUND$PROFILE" ] || usage
 
 if [ -n "$MODEL" ] || [ -n "$DEVICE" ]; then
-    [ -n "$MODEL" ] && [ -n "$DEVICE" ] || die "--rig-model and --cat-device go together"
+    { [ -n "$MODEL" ] && [ -n "$DEVICE" ]; } || die "--rig-model and --cat-device go together"
     case "$MODEL" in ''|*[!0-9]*) die "--rig-model is a Hamlib model number (see --list-rigs)" ;; esac
     [ "$MODEL" != 2 ] || die "model 2 is Hamlib NET rigctl, which Mercury uses to reach rigctld; give the radio's own model"
     if command -v rigctl >/dev/null 2>&1; then

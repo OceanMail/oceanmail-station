@@ -123,7 +123,7 @@ if [[ -z "$CARD" ]]; then
     exit 2
 fi
 printf 'Loopback ALSA card: %s\n' "$CARD"
-cat /proc/asound/cards | tee "$RUN_DIR/asound-cards.txt"
+tee "$RUN_DIR/asound-cards.txt" </proc/asound/cards
 
 section "Start clean two-instance Mercury link"
 # Do not pipe the upstream launcher through tee: its long-lived background ALSA
