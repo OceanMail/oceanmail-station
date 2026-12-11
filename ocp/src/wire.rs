@@ -27,6 +27,14 @@ pub const ERR_NO_COMMON_VERSION: u8 = 1;
 pub const ERR_SEALING_MISMATCH: u8 = 2;
 pub const ERR_BAND_REFUSED: u8 = 3;
 pub const ERR_MALFORMED: u8 = 4;
+/// 0.3: peer authentication failed: a HELLO that lists 0.3 without the
+/// handshake fields, a handshake tag or a message tag that does not verify
+/// (wrong key, altered, injected, replayed, reordered or reflected
+/// message), or a low-order key (ADR-026 §2-§3).
+pub const ERR_AUTH_FAILED: u8 = 5;
+/// 0.3: no valid link key for the peer: unknown station or key id, or an
+/// expired key (ADR-026 §5).
+pub const ERR_UNKNOWN_PEER_KEY: u8 = 6;
 
 /// Largest message body this implementation accepts. The spec sets no
 /// limit; this is a local resource guard so a peer cannot make us allocate
@@ -280,12 +288,22 @@ pub struct Version {
 
 /// Versions this implementation speaks. 0.x are prototypes; 1.0 is reserved
 /// for the first version the owner declares finished (ADR-014).
-pub const SUPPORTED_VERSIONS: &[Version] = &[V0_1, V0_2];
+pub const SUPPORTED_VERSIONS: &[Version] = &[V0_1, V0_2, V0_3];
 
 /// OCP 0.1: one-way caller-to-responder exchange.
 pub const V0_1: Version = Version { major: 0, minor: 1 };
 /// OCP 0.2: two-way exchange in one session, receiver PROGRESS.
 pub const V0_2: Version = Version { major: 0, minor: 2 };
+/// OCP 0.3: 0.2 plus peer authentication (ADR-026): the HELLO carries the
+/// handshake fields ([`HelloAuth`]) and every later message except ERROR
+/// is followed by a [`TAG_LEN`]-byte tag. A side lists 0.3 only when it
+/// can authenticate (it has link keys and `peer_auth` is not `off`).
+pub const V0_3: Version = Version { major: 0, minor: 3 };
+
+/// 0.3: length of the tag after each message and in the HELLO.
+pub const TAG_LEN: usize = 16;
+/// 0.3: length of the HELLO's X25519 ephemeral public key.
+pub const EPHEMERAL_LEN: usize = 32;
 
 /// Highest version both sides list (spec §4).
 pub fn common_version(ours: &[Version], theirs: &[Version]) -> Option<Version> {
@@ -303,6 +321,11 @@ pub struct Hello {
 
 impl Hello {
     pub fn encode(&self) -> Vec<u8> {
+        frame(HELLO, &self.body())
+    }
+
+    /// The HELLO body (0.1 fields only, no 0.3 extension).
+    pub fn body(&self) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(MAGIC);
         b.push(self.versions.len() as u8);
@@ -317,13 +340,16 @@ impl Hello {
         put_str(&mut b, &self.station);
         b.push(self.band);
         b.push(u8::from(self.sealing));
-        frame(HELLO, &b)
+        b
     }
 
     /// Trailing bytes after `sealing` are ignored: a later version may
     /// extend the HELLO, and version negotiation needs the 0.1 fields first.
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
-        let mut r = Reader::new(body);
+        Self::read_fields(&mut Reader::new(body))
+    }
+
+    fn read_fields(r: &mut Reader<'_>) -> Result<Self, WireError> {
         if r.raw(3)? != MAGIC {
             return Err(WireError::BadMagic);
         }
@@ -357,6 +383,64 @@ impl Hello {
             band,
             sealing,
         })
+    }
+}
+
+/// 0.3 HELLO extension (ADR-026 §2), right after `sealing`:
+/// `key_id: str`, `e: bytes(32)`, `tag: bytes(16)`, and nothing after it.
+/// `e` is the sender's ephemeral X25519 key; `tag` is its Noise KK
+/// handshake payload tag (caller: message 1, over the OFFER sent with the
+/// HELLO; responder: message 2). The HELLO "without e" that the handshake
+/// hashes is the body without its last 48 bytes ([`HelloAuth::hashed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloAuth {
+    /// The sender's link-key id (ADR-026 §1).
+    pub key_id: String,
+    /// The sender's fresh X25519 ephemeral public key.
+    pub ephemeral: [u8; EPHEMERAL_LEN],
+    /// The sender's Noise KK handshake payload tag.
+    pub tag: [u8; TAG_LEN],
+}
+
+impl HelloAuth {
+    /// The body prefix the handshake hashes: the HELLO's 0.1 fields and
+    /// `key_id`, without `e` and `tag`.
+    pub fn hashed(hello: &Hello, key_id: &str) -> Vec<u8> {
+        let mut b = hello.body();
+        put_str(&mut b, key_id);
+        b
+    }
+
+    /// The framed 0.3 HELLO: `hashed` (from [`HelloAuth::hashed`]), `e`, `tag`.
+    pub fn encode(hashed: &[u8], ephemeral: &[u8; EPHEMERAL_LEN], tag: &[u8; TAG_LEN]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(hashed.len() + EPHEMERAL_LEN + TAG_LEN);
+        b.extend_from_slice(hashed);
+        b.extend_from_slice(ephemeral);
+        b.extend_from_slice(tag);
+        frame(HELLO, &b)
+    }
+
+    /// The extension of a HELLO body, if any. `Ok(None)`: nothing after
+    /// `sealing`. Bytes after `sealing` that are not exactly one extension
+    /// are malformed. Only meaningful when the session runs at 0.3: an
+    /// earlier version ignores these bytes ([`Hello::decode`]).
+    pub fn decode(body: &[u8]) -> Result<Option<Self>, WireError> {
+        let mut r = Reader::new(body);
+        Hello::read_fields(&mut r)?;
+        if r.pos == body.len() {
+            return Ok(None);
+        }
+        let key_id = r.str()?;
+        let mut ephemeral = [0u8; EPHEMERAL_LEN];
+        ephemeral.copy_from_slice(r.raw(EPHEMERAL_LEN)?);
+        let mut tag = [0u8; TAG_LEN];
+        tag.copy_from_slice(r.raw(TAG_LEN)?);
+        r.finish()?;
+        Ok(Some(Self {
+            key_id,
+            ephemeral,
+            tag,
+        }))
     }
 }
 
@@ -588,8 +672,8 @@ pub fn type_name(t: u8) -> &'static str {
     }
 }
 
-/// Message types defined at `v` (spec §2: in 0.1 and 0.2 an unknown type
-/// is an error). Before a version is negotiated, `v` is 0.1.
+/// Message types defined at `v` (spec §2: in 0.1, 0.2 and 0.3 an unknown
+/// type is an error; 0.3 adds no type). Before a version is negotiated, `v` is 0.1.
 pub fn is_known_type(t: u8, v: Version) -> bool {
     matches!(t, HELLO | OFFER | WANT | ITEM | END | CUSTODY | BYE | ERROR)
         || (t == PROGRESS && v >= V0_2)
