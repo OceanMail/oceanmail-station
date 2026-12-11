@@ -34,6 +34,10 @@ PROFILES = {
     "good": ("--ccir-good", 15.0),
     "moderate": ("--ccir-moderate", 8.0),
     "poor": ("--ccir-poor", 3.0),
+    # ADR-007 Tier 0-1 (delivered rate below 0.3 kbps; station #213, gate
+    # SIM-1): CCIR Poor fading at 0 dB in-burst SNR3k, low enough that
+    # Mercury stays in its most robust modes. Measured rates: README.
+    "tier01": ("--ccir-poor", 0.0),
 }
 
 
