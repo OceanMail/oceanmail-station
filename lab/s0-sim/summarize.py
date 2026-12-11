@@ -6,6 +6,11 @@
 
 All numbers are SIMULATOR results (evidence_level=SIMULATOR). The Markdown
 says so in its first line.
+
+Arm results (schema oceanmail-s0-result-1) fill the CSV and the arm tables.
+Calling and contention results (oceanmail-s0-calls-1, arm_calls.py) get
+their own tables after those. A file with any other schema is skipped, with
+one line on stderr naming it.
 """
 import argparse
 import csv
@@ -13,7 +18,11 @@ import glob
 import json
 import os
 import statistics
+import sys
 from collections import defaultdict
+
+RESULT_SCHEMA = "oceanmail-s0-result-1"
+CALLS_SCHEMA = "oceanmail-s0-calls-1"
 
 
 def pct(vals, q):
@@ -29,19 +38,63 @@ def fmt(x, d=1):
     return "–" if x is None else ("%.*f" % (d, x))
 
 
+def calls_tables(calls):
+    """Markdown lines for call-cost and contention results (arm_calls.py,
+    schema oceanmail-s0-calls-1); none when there are none."""
+    out = []
+    cost = sorted((r for r in calls if r.get("scenario") == "call-cost"),
+                  key=lambda r: (r["profile"], -(r["profile_def"]["target_inburst_snr3k_db"]), r["seed"]))
+    if cost:
+        out += ["", "Connect-call cost (Mercury CONNECT, no mail; connect time in virtual seconds):", "",
+                "| Profile | In-burst SNR3k dB | Seed | Calls | Connected | Miss rate | Connect s median | p90 | "
+                "Caller airtime s / connected call | Shore airtime s / connected call | "
+                "Caller airtime s / missed call | Half-open | Late blocks |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in cost:
+            snr = r["profile_def"]["target_inburst_snr3k_db"]
+            out.append("| %s | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                r["profile"], fmt(snr), " (set)" if r["profile_def"].get("snr_overridden") else "", r["seed"],
+                r.get("calls_made", "–"), r.get("calls_connected", "–"),
+                "–" if r.get("miss_rate") is None else "%.0f%%" % (100 * r["miss_rate"]),
+                fmt(r.get("connect_s_median")), fmt(r.get("connect_s_p90")),
+                fmt(r.get("caller_airtime_s_per_connected_call_median")),
+                fmt(r.get("shore_airtime_s_per_connected_call_median")),
+                fmt(r.get("caller_airtime_s_per_missed_call_median")),
+                r.get("half_open_calls", "–"), r.get("late_blocks", "–")))
+    cont = sorted((r for r in calls if r.get("scenario") == "contention"),
+                  key=lambda r: (r["profile"], r["boats"], r["hidden_boats"], r["backoff_s"], r["seed"]))
+    if cont:
+        out += ["", "Window contention (N boats, one small mail each, one shore Station, one window):", "",
+                "| Profile | Boats | Boats hear each other | Backoff s | Window s | Seed | Completed in window | "
+                "After window | First connect s | All completed s | Call attempts | Airtime s | "
+                "Wasted airtime s | Late blocks |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in cont:
+            out.append("| %s | %s | %s | %s | %s | %s | %s of %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                r["profile"], r["boats"], "no" if r["hidden_boats"] else "yes", fmt(r["backoff_s"], 0),
+                fmt(r["window_s"], 0), r["seed"], r.get("completed_sessions_in_window", "–"), r["boats"],
+                r.get("sessions_completed_after_window", "–"), fmt(r.get("time_to_first_connect_s")),
+                fmt(r.get("time_to_all_completed_s")), r.get("call_attempts_total", "–"),
+                fmt(r.get("airtime_total_s")), fmt(r.get("wasted_airtime_s")), r.get("late_blocks", "–")))
+    return out
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("dir")
     p.add_argument("--csv")
     p.add_argument("--md")
     a = p.parse_args()
-    runs = []
+    runs, calls = [], []
     for f in sorted(glob.glob(os.path.join(a.dir, "*.json"))):
-        r = json.load(open(f))
-        if r.get("schema") != "oceanmail-s0-result-1":
+        with open(f) as fh:
+            r = json.load(fh)
+        schema = r.get("schema") if isinstance(r, dict) else None
+        if schema not in (RESULT_SCHEMA, CALLS_SCHEMA):
+            print("summarize.py: skipped %s (schema %r)" % (f, schema), file=sys.stderr)
             continue
         assert r.get("evidence_level") == "SIMULATOR"
-        runs.append(r)
+        (runs if schema == RESULT_SCHEMA else calls).append(r)
     rows = []
     for r in runs:
         rows.append({
@@ -60,7 +113,7 @@ def main():
             "attempts": len((r.get("hop_results") or [{}])[0].get("attempts", [])) if r.get("hop_results") else None,
             "late_blocks": (r.get("sim_final") or {}).get("late_blocks"),
         })
-    if a.csv:
+    if a.csv and rows:
         with open(a.csv, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
@@ -121,9 +174,11 @@ def main():
                 r["tnc_write_excess_bytes"],
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
+    out += calls_tables(calls)
     md = "\n".join(out) + "\n"
     if a.md:
-        open(a.md, "w").write(md)
+        with open(a.md, "w") as f:
+            f.write(md)
     print(md)
 
 
