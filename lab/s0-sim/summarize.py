@@ -6,6 +6,10 @@
 
 All numbers are SIMULATOR results (evidence_level=SIMULATOR). The Markdown
 says so in its first line.
+
+A run whose simulator fell behind real time (`sim_final.late_blocks > 0`) is
+discarded: it is left out of the CSV and every table, and the Markdown lists it
+under "Discarded runs" (pre-RF gate SIM-5).
 """
 import argparse
 import csv
@@ -29,6 +33,33 @@ def fmt(x, d=1):
     return "–" if x is None else ("%.*f" % (d, x))
 
 
+def late_blocks(r):
+    """The run's `sim_final.late_blocks`, or None if the result has none."""
+    return (r.get("sim_final") or {}).get("late_blocks")
+
+
+def split_late(runs):
+    """(kept, discarded): a run with late_blocks > 0 fell behind real time and
+    is discarded (gate SIM-5). A result without late_blocks is kept."""
+    kept, late = [], []
+    for r in runs:
+        (late if (late_blocks(r) or 0) > 0 else kept).append(r)
+    return kept, late
+
+
+def discarded_md(late):
+    """Markdown lines naming the discarded runs, or [] when there are none."""
+    if not late:
+        return []
+    out = ["", "Discarded runs: %d run(s) fell behind real time (late_blocks > 0) and are left out "
+           "of every table and the CSV (gate SIM-5):" % len(late), "",
+           "| Run | late_blocks | max_late_ms |", "|---|---|---|"]
+    for r in sorted(late, key=lambda x: x["run_id"]):
+        out.append("| %s | %d | %s |" % (r["run_id"], late_blocks(r),
+                                         fmt((r.get("sim_final") or {}).get("max_late_ms"))))
+    return out
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("dir")
@@ -42,6 +73,7 @@ def main():
             continue
         assert r.get("evidence_level") == "SIMULATOR"
         runs.append(r)
+    runs, late = split_late(runs)
     rows = []
     for r in runs:
         rows.append({
@@ -58,9 +90,9 @@ def main():
             # absent in results written before station #114: shown as "–"
             "resent_item_bytes_received": r.get("resent_item_bytes_received"),
             "attempts": len((r.get("hop_results") or [{}])[0].get("attempts", [])) if r.get("hop_results") else None,
-            "late_blocks": (r.get("sim_final") or {}).get("late_blocks"),
+            "late_blocks": late_blocks(r),
         })
-    if a.csv:
+    if a.csv and rows:
         with open(a.csv, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
@@ -121,6 +153,7 @@ def main():
                 r["tnc_write_excess_bytes"],
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
+    out += discarded_md(late)
     md = "\n".join(out) + "\n"
     if a.md:
         open(a.md, "w").write(md)
