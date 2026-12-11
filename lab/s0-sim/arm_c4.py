@@ -13,6 +13,7 @@ equal across arms. evidence_level=SIMULATOR; never present as on-air.
 import argparse
 import hashlib
 import json
+import lzma
 import os
 import shutil
 import random
@@ -31,6 +32,129 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def fp(data):
     return hashlib.sha256(data).digest()[:16].hex()
+
+
+# Station #295 (CMP-4): compressed mail items in S0. The envelope addresses
+# are fixed lab names; the Station's item reader accepts them (addr_ok).
+MAIL_V2_MAGIC = b"OCEANMAIL-MAIL 2"
+MAIL_V2_FROM = b"n0@s0.test"
+MAIL_V2_RCPT = b"n1@s0.test"
+
+
+def mail_v2_item(msg):
+    """An `OCEANMAIL-MAIL 2` item (station #111) holding `msg`: the version 1
+    header, then the message as one xz stream, preset 9|EXTREME with CRC64,
+    as `oceanmail-ocp enqueue` writes it (xz_compress). The same bytes for
+    the same message, so the fingerprint is fixed before the run starts."""
+    head = b"%s\nfrom %s\nrcpt %s\n\n" % (MAIL_V2_MAGIC, MAIL_V2_FROM, MAIL_V2_RCPT)
+    return head + lzma.compress(msg, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64,
+                                preset=9 | lzma.PRESET_EXTREME)
+
+
+def mail_v2_message(item):
+    """The message in an `OCEANMAIL-MAIL 2` item, or None if the item is not
+    one. Same header rules as the Station's reader (parse_mail_item): exact
+    version line, one `from`, at least one `rcpt`, then one xz stream."""
+    head, sep, body = item.partition(b"\n\n")
+    lines = head.split(b"\n")
+    if not sep or lines[0] != MAIL_V2_MAGIC:
+        return None
+    senders = [x for x in lines[1:] if x.startswith(b"from ")]
+    rcpts = [x for x in lines[1:] if x.startswith(b"rcpt ")]
+    if len(senders) != 1 or not rcpts or len(senders) + len(rcpts) != len(lines) - 1:
+        return None
+    try:
+        d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+        msg = d.decompress(body)
+    except lzma.LZMAError:
+        return None
+    if not d.eof or d.unused_data:
+        return None
+    return msg
+
+
+def _offer_entries(body):
+    """[(fingerprint, size)] from an OFFER body (see ocp_rx._parse_offer)."""
+    n, i = ocp_rx._varint(body, 0)
+    out = []
+    for _ in range(n or 0):
+        f = bytes(body[i:i + 16])
+        if len(f) != 16:
+            raise ValueError("short OFFER")
+        size, i = ocp_rx._varint(body, i + 16)
+        if size is None:
+            raise ValueError("short OFFER")
+        i += 2  # band, flags
+        out.append((f, size))
+    if n is None or i != len(body):
+        raise ValueError("malformed OFFER")
+    return out
+
+
+def _cut_item(raw):
+    """(ITEM, body so far) for an ITEM frame the capture cut off after its
+    index and offset; (None, b"") for any other cut-off frame."""
+    if not raw or raw[0] != ocp_rx.ITEM:
+        return None, b""
+    n, j = ocp_rx._varint(raw, 1)
+    if n is None:
+        return None, b""
+    body = raw[j:]
+    idx, i = ocp_rx._varint(body, 0)
+    off, i = ocp_rx._varint(body, i) if idx is not None else (None, i)
+    return (ocp_rx.ITEM, body) if off is not None else (None, b"")
+
+
+def resume_points(paths):
+    """Mid-item resumes, from one receiver's captured sessions in order.
+
+    A mid-item resume is a session whose first ITEM for an item starts at an
+    offset above 0 and no further than the bytes the receiver held from
+    earlier sessions, while it held fewer bytes than the item's size: the
+    link dropped inside that item and the next session went on from an
+    offset instead of from 0. The Rust receiver stores ITEM bytes as they
+    arrive (ocp/src/session.rs), so the data in an ITEM frame the link cut
+    off counts as held too; the resume offset is what it made durable, which
+    is never more than that."""
+    held = {}  # fingerprint -> bytes held from offset 0 without a gap
+    out = {"sessions": 0, "mid_item_resumes": [], "parse_errors": 0,
+           "first_items": [], "cut_tail_bytes": []}  # diagnostics, not in cmp4_check
+    for p in paths:
+        with open(p, "rb") as f:
+            data = f.read()
+        if not data:
+            continue
+        out["sessions"] += 1
+        fs, tail = ocp_rx.frames(data)
+        out["cut_tail_bytes"].append(tail)
+        if tail:
+            fs = fs + [_cut_item(data[len(data) - tail:])]
+        offer, seen = [], set()
+        for t, body in fs:
+            if t is None:
+                continue
+            try:
+                if t == ocp_rx.OFFER:
+                    offer = _offer_entries(body)
+                elif t == ocp_rx.ITEM:
+                    idx, i = ocp_rx._varint(body, 0)
+                    off, i = ocp_rx._varint(body, i)
+                    if idx is None or off is None or idx >= len(offer):
+                        raise ValueError("ITEM outside OFFER")
+                    f, size = offer[idx]
+                    h = held.get(f, 0)
+                    if f not in seen:
+                        seen.add(f)
+                        out["first_items"].append({"session": out["sessions"], "fp": f.hex()[:8],
+                                                   "offset": off, "held": h, "size": size})
+                        if 0 < off <= h < size:
+                            out["mid_item_resumes"].append(
+                                {"fp": f.hex(), "session": out["sessions"], "offset": off, "size": size})
+                    if off <= h:
+                        held[f] = max(h, off + len(body) - i)
+            except ValueError:
+                out["parse_errors"] += 1
+    return out
 
 
 def main():
@@ -59,6 +183,14 @@ def main():
     p.add_argument("--return-workload", default=None, choices=sorted(corpus.WORKLOADS),
                    help="OCP 0.2 two-way test (--impl rust, one hop): N1 also holds this workload "
                         "for N0 and offers it back in the same calls")
+    p.add_argument("--item-format", default="uuxcomp-like", choices=["uuxcomp-like", "mail-v2"],
+                   help="uuxcomp-like: the size model shared with M0. mail-v2: OCEANMAIL-MAIL 2 items "
+                        "(xz, station #111) for the CMP-4 resume check (station #295), always version 2 "
+                        "even where enqueue would keep version 1 (xz not smaller), so its byte counts "
+                        "are not typical compression")
+    p.add_argument("--check-out", default=None,
+                   help="also write the run's deterministic CMP-4 check (no times or byte counts "
+                        "that depend on timing) to this file, for comparing two runs of one seed")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     rust_caller = a.impl in ("rust", "rust-caller")
@@ -69,8 +201,8 @@ def main():
     if a.return_workload and (proto != "0.2" or a.hops != 1):
         p.error("--return-workload needs --impl rust, --max-version 0.2 and --hops 1")
     vargs = ["--max-version", a.max_version]
-    run_id = "c4-%s-%s-uuxcomp-like-h%d-s%d%s%s%s%s%s" % (
-        a.profile, a.workload, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
+    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s" % (
+        a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
         "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
         {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
         "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
@@ -81,7 +213,10 @@ def main():
     names = ["N%d" % i for i in range(a.hops + 1)]
     links = [(names[i], names[i + 1]) for i in range(a.hops)]
     msgs = corpus.workload(a.workload, a.seed)
-    objs = [corpus.uuxcomp_like(m) for m in msgs]
+    make_obj = mail_v2_item if a.item_format == "mail-v2" else corpus.uuxcomp_like
+    objs = [make_obj(m) for m in msgs]
+    msg_by_fp = {fp(o): m for o, m in zip(objs, msgs)}
+    obj_bytes_by_fp = {fp(o): len(o) for o in objs}
     expected = {fp(o): len(m) for o, m in zip(objs, msgs)}
     result = {"schema": "oceanmail-s0-result-1", "evidence_level": "SIMULATOR", "not_on_air": True,
               "arm": "C4-OCP-" + proto, "candidate": True, "protocol": "OCP %s (prototype)" % proto,
@@ -92,7 +227,7 @@ def main():
               "profile_def": {"preset": s0lib.PROFILES[a.profile][0],
                               "target_inburst_snr3k_db": s0lib.PROFILES[a.profile][1],
                               "No_dBHz": s0lib.no_for(a.profile)},
-              "workload": a.workload, "corpus": corpus.CORPUS_VERSION, "compression": "uuxcomp-like",
+              "workload": a.workload, "corpus": corpus.CORPUS_VERSION, "compression": a.item_format,
               "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at, "start_jitter_s": a.start_jitter_s,
               "blackout_s": a.blackout_s if a.drop_at else None,
               "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
@@ -109,7 +244,7 @@ def main():
     ret_expected = {}
     if a.return_workload:
         rmsgs = corpus.workload(a.return_workload, a.seed + 1000)
-        robjs = [corpus.uuxcomp_like(m) for m in rmsgs]
+        robjs = [make_obj(m) for m in rmsgs]
         ret_expected = {fp(o): len(m) for o, m in zip(robjs, rmsgs)}
         for k, o in enumerate(robjs):
             open(os.path.join(dirs["N1"], "outbox", "ret-%03d" % k), "wb").write(o)
@@ -265,6 +400,32 @@ def main():
             else sum(v["resent_item_bytes_received"] for v in rx.values()))
         crec = os.path.join(dirs["N0"], "state", "custody-received.jsonl")
         custody = [json.loads(x) for x in open(crec)] if os.path.exists(crec) else []
+        # Station #295 (CMP-4): did each item resume inside itself after the
+        # drop, arrive once with its fingerprint, and still decode?
+        rp = resume_points(lab.proxies[names[1]]["data"].captures())
+        resumed = {r["fp"] for r in rp["mid_item_resumes"]}
+        ok_custody = [c["fp"] for c in custody if c["status"] == 0]
+        result["resume_points"] = rp
+        check_items = []
+        for f in sorted(expected):
+            matches = None
+            if f in got and a.item_format == "mail-v2":
+                matches = mail_v2_message(open(os.path.join(final, f), "rb").read()) == msg_by_fp[f]
+            check_items.append({"fp": f, "object_bytes": obj_bytes_by_fp[f],
+                                "delivered": f in got, "message_matches": matches,
+                                "mid_item_resumed": f in resumed,
+                                "custody_records": ok_custody.count(f)})
+        result["cmp4_check"] = {
+            "schema": "oceanmail-s0-cmp4-1", "evidence_level": "SIMULATOR", "not_on_air": True,
+            "run_id": run_id, "item_format": a.item_format, "seed": a.seed, "drop_at": a.drop_at,
+            "item_version": "forced-2" if a.item_format == "mail-v2" else None,
+            "items": check_items,
+            "all_delivered_once": all(x["delivered"] and x["custody_records"] == 1 for x in check_items),
+            "all_resumed_mid_item": bool(check_items) and all(x["mid_item_resumed"] for x in check_items),
+            "all_messages_match": (all(x["message_matches"] for x in check_items)
+                                   if a.item_format == "mail-v2" else None),
+            "parse_errors": rp["parse_errors"],
+        }
         result["evidence"] = {
             "sender_observable": "custody_at_next_hop" if len({c["fp"] for c in custody if c["status"] == 0})
             == len(objs) else "partial_custody",
@@ -286,6 +447,10 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
         json.dump(result, f, indent=1)
+    if a.check_out and "cmp4_check" in result:
+        with open(a.check_out, "w") as f:
+            json.dump(result["cmp4_check"], f, indent=1, sort_keys=True)
+            f.write("\n")
     print(json.dumps({k: result.get(k) for k in ("run_id", "completion", "airtime_s_per_delivered_kb",
                                                  "occupancy_s_per_delivered_kb", "tnc_up_per_object",
                                                  "tnc_write_excess_bytes", "resent_item_bytes_received",
