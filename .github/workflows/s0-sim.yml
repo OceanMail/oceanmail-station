@@ -68,8 +68,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: OCP prototype unit tests (no Mercury)
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py
+      - name: OCP prototype and Mercury TNC adapter unit tests (no Mercury)
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py
 
   smoke:
     if: github.event_name == 'pull_request'
