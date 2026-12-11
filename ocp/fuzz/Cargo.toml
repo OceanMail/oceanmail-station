@@ -1,0 +1,85 @@
+# Fuzz targets for the OCP wire and session parsers (station #119).
+# Run with cargo-fuzz on nightly, from ocp/fuzz:
+#   cargo +nightly fuzz run <target> corpus/<target> -- -max_total_time=60
+# Seeds: `cargo run --example seeds` writes corpus/<target>/ from the same
+# encoders the unit tests use. STATIC / UNIT evidence only.
+# Temp dirs: each fuzz process keeps one item store at
+# <temp dir>/ocp-fuzz-store-<pid>, emptied before every input but not removed
+# when the process exits. Delete leftover ocp-fuzz-store-* dirs after a run.
+# The seeds example removes its own ocp-seeds-* dirs.
+[package]
+name = "oceanmail-ocp-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oceanmail-ocp = { path = ".." }
+tokio = { version = "1", features = ["rt", "time", "io-util", "macros"] }
+
+# Not part of the main workspace: it needs nightly and libFuzzer.
+[workspace]
+members = ["."]
+
+[lib]
+path = "src/lib.rs"
+test = false
+doc = false
+
+[[example]]
+name = "seeds"
+path = "src/seeds.rs"
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hello"
+path = "fuzz_targets/hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "offer"
+path = "fuzz_targets/offer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "want"
+path = "fuzz_targets/want.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "custody"
+path = "fuzz_targets/custody.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "responder"
+path = "fuzz_targets/responder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "caller"
+path = "fuzz_targets/caller.rs"
+test = false
+doc = false
+bench = false

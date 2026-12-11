@@ -344,3 +344,66 @@ fn malformed_or_zero_intervals_fail_startup() {
         }
     }
 }
+
+/// Raw GET on the loopback listener with extra request headers.
+fn get_raw(port: u16, path: &str, extra_headers: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra_headers}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    raw
+}
+
+/// Station web UI preview (M0): the page and its assets are served on the
+/// loopback listener without a credential, carry no Station data, and sit
+/// behind the same Host/Origin guard as the API (station #11).
+#[test]
+fn web_ui_is_served_on_loopback_without_station_data() {
+    let s = spawn("exit 0", &[]);
+    wait_healthy(&s);
+    let (_, health) = get_as(s.port, "/api/v1/health", None).unwrap();
+    let station_id = health["station_id"].as_str().unwrap().to_string();
+    for (path, ty) in [
+        ("/", "text/html"),
+        ("/ui/app.js", "text/javascript"),
+        ("/ui/style.css", "text/css"),
+    ] {
+        let raw = get_raw(s.port, path, "");
+        let lower = raw.to_ascii_lowercase();
+        assert!(raw.starts_with("HTTP/1.1 200"), "{path}: {raw}");
+        assert!(lower.contains(&format!("content-type: {ty}")), "{path}");
+        assert!(
+            lower.contains("content-security-policy: default-src 'none'"),
+            "{path}"
+        );
+        assert!(lower.contains("cache-control: no-store"), "{path}");
+        assert!(!raw.contains(&station_id), "{path} leaks the station id");
+    }
+    // The guard still refuses a browser on another site or a rebound Host.
+    let cross = get_raw(s.port, "/", "Origin: http://evil.example\r\n");
+    assert!(cross.starts_with("HTTP/1.1 403"), "{cross}");
+    let mut stream = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: station.example\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut rebound = String::new();
+    stream.read_to_string(&mut rebound).unwrap();
+    assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
+    // Data routes are unchanged: still 401 without a credential.
+    assert_eq!(
+        get_as(s.port, "/api/v1/station", None).map(|r| r.0),
+        Some(401)
+    );
+}
