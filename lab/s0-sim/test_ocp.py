@@ -439,6 +439,22 @@ class CompressedResume(unittest.TestCase):
         self.assertEqual(r["mid_item_resumes"],
                          [{"fp": fingerprint(d).hex(), "session": 2, "offset": 8192, "size": len(d)}])
 
+    def test_bytes_of_a_cut_item_frame_count_as_held(self):
+        # the Rust receiver stores ITEM bytes as they arrive: after a cut
+        # inside the second frame it resumes from 8192 + 3000
+        d = arm_c4.mail_v2_item(os.urandom(30000))
+        head = hello("N0", 1, 0) + offer([d])
+        f2 = item(0, 8192, d[8192:16384])
+        s1 = self.cap(head + item(0, 0, d[:8192]) + f2[:len(f2) - 8192 + 3000])
+        s2 = self.cap(head + item(0, 11192, d[11192:]) + msg(END))
+        r = arm_c4.resume_points([s1, s2])
+        self.assertEqual(r["parse_errors"], 0)
+        self.assertEqual([x["offset"] for x in r["mid_item_resumes"]], [11192])
+        # a cut inside the frame header holds nothing more
+        s3 = self.cap(head + item(0, 0, d[:8192]) + f2[:2])
+        s4 = self.cap(head + item(0, 11192, d[11192:]))
+        self.assertEqual(arm_c4.resume_points([s3, s4])["mid_item_resumes"], [])
+
     def test_restart_from_zero_or_a_gap_is_not_a_resume(self):
         d, e = os.urandom(20000), os.urandom(20000)
         s1 = self.cap(hello("N0", 1, 0) + offer([d, e]) + item(0, 0, d[:8192]) + item(1, 0, e[:4096]))

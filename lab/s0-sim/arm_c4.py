@@ -91,14 +91,31 @@ def _offer_entries(body):
     return out
 
 
+def _cut_item(raw):
+    """(ITEM, body so far) for an ITEM frame the capture cut off after its
+    index and offset; (None, b"") for any other cut-off frame."""
+    if not raw or raw[0] != ocp_rx.ITEM:
+        return None, b""
+    n, j = ocp_rx._varint(raw, 1)
+    if n is None:
+        return None, b""
+    body = raw[j:]
+    idx, i = ocp_rx._varint(body, 0)
+    off, i = ocp_rx._varint(body, i) if idx is not None else (None, i)
+    return (ocp_rx.ITEM, body) if off is not None else (None, b"")
+
+
 def resume_points(paths):
     """Mid-item resumes, from one receiver's captured sessions in order.
 
     A mid-item resume is a session whose first ITEM for an item starts at an
-    offset above 0, exactly where the bytes the receiver held from earlier
-    sessions end, while it held fewer bytes than the item's size: the link
-    dropped inside that item and the next session went on from the offset.
-    Only frames the receiver got whole count (ocp_rx.frames)."""
+    offset above 0 and no further than the bytes the receiver held from
+    earlier sessions, while it held fewer bytes than the item's size: the
+    link dropped inside that item and the next session went on from an
+    offset instead of from 0. The Rust receiver stores ITEM bytes as they
+    arrive (ocp/src/session.rs), so the data in an ITEM frame the link cut
+    off counts as held too; the resume offset is what it made durable, which
+    is never more than that."""
     held = {}  # fingerprint -> bytes held from offset 0 without a gap
     out = {"sessions": 0, "mid_item_resumes": [], "parse_errors": 0}
     for p in paths:
@@ -107,9 +124,13 @@ def resume_points(paths):
         if not data:
             continue
         out["sessions"] += 1
-        fs, _ = ocp_rx.frames(data)
+        fs, tail = ocp_rx.frames(data)
+        if tail:
+            fs = fs + [_cut_item(data[len(data) - tail:])]
         offer, seen = [], set()
         for t, body in fs:
+            if t is None:
+                continue
             try:
                 if t == ocp_rx.OFFER:
                     offer = _offer_entries(body)
@@ -122,7 +143,7 @@ def resume_points(paths):
                     h = held.get(f, 0)
                     if f not in seen:
                         seen.add(f)
-                        if 0 < off == h < size:
+                        if 0 < off <= h < size:
                             out["mid_item_resumes"].append(
                                 {"fp": f.hex(), "session": out["sessions"], "offset": off, "size": size})
                     if off <= h:
@@ -160,7 +181,9 @@ def main():
                         "for N0 and offers it back in the same calls")
     p.add_argument("--item-format", default="uuxcomp-like", choices=["uuxcomp-like", "mail-v2"],
                    help="uuxcomp-like: the size model shared with M0. mail-v2: OCEANMAIL-MAIL 2 items "
-                        "(xz, station #111) for the CMP-4 resume check (station #295)")
+                        "(xz, station #111) for the CMP-4 resume check (station #295), always version 2 "
+                        "even where enqueue would keep version 1 (xz not smaller), so its byte counts "
+                        "are not typical compression")
     p.add_argument("--check-out", default=None,
                    help="also write the run's deterministic CMP-4 check (no times or byte counts "
                         "that depend on timing) to this file, for comparing two runs of one seed")
@@ -391,6 +414,7 @@ def main():
         result["cmp4_check"] = {
             "schema": "oceanmail-s0-cmp4-1", "evidence_level": "SIMULATOR", "not_on_air": True,
             "run_id": run_id, "item_format": a.item_format, "seed": a.seed, "drop_at": a.drop_at,
+            "item_version": "forced-2" if a.item_format == "mail-v2" else None,
             "items": check_items,
             "all_delivered_once": all(x["delivered"] and x["custody_records"] == 1 for x in check_items),
             "all_resumed_mid_item": bool(check_items) and all(x["mid_item_resumed"] for x in check_items),
