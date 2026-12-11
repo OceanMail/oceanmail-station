@@ -26,6 +26,13 @@
 //! `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key,
 //! in hex. The secret is never printed: not in logs, errors or `Debug`.
 //!
+//! On Unix a `NAME.secret` that group or others can read (any of the mode
+//! bits `0o077`, so 0640 and 0644 alike) is refused, as ssh refuses a
+//! private key file; the error names the file and the `chmod 600` that
+//! fixes it (station #337). On other targets the check is skipped: Windows
+//! ACLs are not inspected, so there the directory's own access rights are
+//! the only protection. Keep lab key directories in a per-user location.
+//!
 //! Analogy: before the harbour office prints call sign cards, each boat in
 //! a practice run writes its own card for the day and hands copies round.
 //! The cards are thrown away after the run and never accepted for real mail.
@@ -256,17 +263,7 @@ fn read_pub(path: &Path) -> Result<PeerKey, String> {
 /// Errors from here name the file and the field, never the secret value.
 fn read_secret(path: &Path, station: &str) -> Result<LinkKey, String> {
     let bad = |why: &str| format!("{}: {why}", path.display());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(path)
-            .map_err(|e| bad(&e.to_string()))?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            return Err(bad("readable by group or others; expected mode 0600"));
-        }
-    }
+    check_secret_mode(path)?;
     let mut text = fs::read_to_string(path).map_err(|e| bad(&e.to_string()))?;
     let res = (|| {
         let f = fields(&text, SECRET_MAGIC).ok_or_else(|| bad("not a lab link secret file"))?;
@@ -281,6 +278,32 @@ fn read_secret(path: &Path, station: &str) -> Result<LinkKey, String> {
     })();
     text.zeroize();
     res
+}
+
+/// Refuse a secret file that group or others can access (Unix mode bits
+/// `0o077`). The error names the file, its mode and the fix. Not checked on
+/// non-Unix targets: see the module docs.
+#[cfg(unix)]
+fn check_secret_mode(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "{p}: mode {m:04o} lets group or others read the lab link secret; \
+             expected 0600, fix with: chmod 600 {p}",
+            p = path.display(),
+            m = mode & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_secret_mode(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// `key value` lines after a fixed first line. `None` if the first line is
@@ -421,6 +444,37 @@ mod tests {
             e.contains("secret: expected") && !e.contains(&secret[..62]),
             "{e}"
         );
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// Station #337: 0600 loads; 0640 and 0644 are refused with an error
+    /// naming the path and the fix.
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_mode_is_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("mode");
+        LabKeys::open(&d, "WKRP", LabMode::Lab, 0).unwrap();
+        let path = d.join("WKRP.secret");
+        for (mode, ok) in [
+            (0o600, true),
+            (0o400, true),
+            (0o640, false),
+            (0o644, false),
+            (0o604, false),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            match LabKeys::open(&d, "WKRP", LabMode::Lab, 0) {
+                Ok(_) => assert!(ok, "mode {mode:o} loaded"),
+                Err(e) => {
+                    assert!(!ok, "mode {mode:o} refused: {e}");
+                    let p = path.display().to_string();
+                    assert!(e.starts_with(&p), "{e}");
+                    assert!(e.contains(&format!("mode {mode:04o}")), "{e}");
+                    assert!(e.contains(&format!("chmod 600 {p}")), "{e}");
+                }
+            }
+        }
         let _ = fs::remove_dir_all(d);
     }
 
