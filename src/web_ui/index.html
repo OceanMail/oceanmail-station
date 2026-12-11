@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>OceanMail Station</title>
+<link rel="stylesheet" href="/ui/style.css">
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <span class="name">OceanMail Station</span>
+    <span class="station" id="station-name">—</span>
+  </div>
+  <nav aria-label="Views">
+    <a href="#overview" id="nav-overview">Overview</a>
+    <a href="#watch" id="nav-watch">Watch</a>
+  </nav>
+  <div class="session">
+    <span id="refreshed" aria-live="polite">Not loaded</span>
+    <button type="button" id="refresh">Refresh</button>
+    <button type="button" id="sign-out" hidden>Forget token</button>
+  </div>
+</header>
+
+<main>
+  <p class="preview-note">
+    Preview (M0). Read-only. Each panel is marked
+    <span class="tag tag-real">REAL</span> (live Station data),
+    <span class="tag tag-empty">EMPTY</span> (real source, nothing recorded yet) or
+    <span class="tag tag-notyet">NOT YET</span> (no Station source yet).
+    Radio and queue state are not evidence that any message was sent, delivered or read.
+  </p>
+
+  <section id="signin" class="panel" hidden>
+    <h2>Operator credential</h2>
+    <p>Paste the laboratory operator token for this Station. It is kept only in this
+      browser tab (session storage) and sent only to this Station.</p>
+    <form id="token-form" autocomplete="off">
+      <label for="token">Token</label>
+      <input id="token" name="token" type="password" spellcheck="false" required>
+      <button type="submit">Use token</button>
+    </form>
+    <p class="error" id="signin-error" role="alert"></p>
+  </section>
+
+  <section id="view-overview" class="view" aria-labelledby="nav-overview"></section>
+  <section id="view-watch" class="view watch" aria-labelledby="nav-watch" hidden></section>
+</main>
+</body>
+</html>
