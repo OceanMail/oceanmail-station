@@ -71,6 +71,8 @@ pub fn parse_buffer_line(line: &str) -> Option<u64> {
 }
 
 impl Control {
+    /// Open the TNC control connection on `port` (10 s connect timeout) and
+    /// start reading its lines in the background.
     pub async fn connect(port: u16) -> io::Result<Self> {
         let s = timeout(Duration::from_secs(10), TcpStream::connect(loopback(port)))
             .await
@@ -96,6 +98,7 @@ impl Control {
         })
     }
 
+    /// Send one TNC command; the trailing `\r` is added here.
     pub async fn send(&mut self, cmd: &str) -> io::Result<()> {
         self.w.write_all(format!("{cmd}\r").as_bytes()).await
     }
@@ -118,10 +121,14 @@ impl Control {
         }
     }
 
+    /// `true` once the TNC reported `DISCONNECTED` or the control
+    /// connection closed.
     pub fn disconnected(&self) -> bool {
         *self.disc.borrow()
     }
 
+    /// Link signals for a session on this TNC: ARQ progress (a falling
+    /// `BUFFER`) and link loss.
     pub fn signals(&self) -> LinkSignals {
         LinkSignals {
             progress: Some(self.progress.clone()),
@@ -267,17 +274,28 @@ async fn open_data(port: u16) -> io::Result<TcpStream> {
     open_data_tries(port, 60).await
 }
 
+/// How [`call`] places an outgoing call. [`CallOptions::new`] gives the
+/// prototype's defaults.
 #[derive(Debug, Clone)]
 pub struct CallOptions {
+    /// TNC control port; the data port is `port + 1`.
     pub port: u16,
+    /// Our call sign, sent as `MYCALL`.
     pub mycall: String,
+    /// The call sign to `CONNECT` to.
     pub peer: String,
+    /// `CONNECT` attempts before giving up (at least 1; default 3).
     pub connect_attempts: u32,
+    /// How long each attempt waits for `CONNECTED` (default 120 s).
     pub connect_timeout: Duration,
+    /// Longest wait for Mercury's TX buffer to drain before disconnecting
+    /// (default 2 h); see [`Control::drain_and_disconnect`].
     pub drain_timeout: Duration,
 }
 
 impl CallOptions {
+    /// Options for calling `peer` as `mycall` on TNC `port`, with the
+    /// default attempts and timeouts.
     pub fn new(port: u16, mycall: impl Into<String>, peer: impl Into<String>) -> Self {
         Self {
             port,
@@ -292,7 +310,9 @@ impl CallOptions {
 
 /// An established outgoing Mercury session.
 pub struct CallSession {
+    /// The TNC control connection.
     pub ctl: Control,
+    /// The TNC data connection that carries the OCP session's bytes.
     pub data: TcpStream,
 }
 
@@ -414,9 +434,11 @@ where
 /// Outcome of [`StationTnc::dial`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Dial {
+    /// The call was answered; the session is ready.
     Connected,
     /// Another station's call arrived first; carries its call sign.
     Inbound(String),
+    /// Every attempt failed; no session.
     Failed,
 }
 
@@ -454,6 +476,7 @@ pub fn connected_peer(line: &str, mycall: &str) -> Option<String> {
 pub struct StationTnc {
     port: u16,
     mycall: String,
+    /// The TNC control connection.
     pub ctl: Control,
     data: Option<TcpStream>,
 }
