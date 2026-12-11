@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! OCP 0.1/0.2 wire encoding (`oceanmail-project` `docs/specifications/ocp-draft.md` §2–§3).
+//! OCP 0.1/0.2 wire encoding (`oceanmail-project` `docs/specifications/ocp-draft.md`
+//! §2–§3: [spec §2](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#2-encoding), [spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01), PROGRESS in [spec §7.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#71-new-message)).
 //!
 //! Pure byte-level code: no I/O, no storage. Every decoder is bounds-checked
 //! and returns [`WireError`] instead of panicking on hostile input.
@@ -8,24 +9,42 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// The three bytes every HELLO body starts with ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01), HELLO).
 pub const MAGIC: &[u8; 3] = b"OCP";
 
-/// Message types (spec §3).
+/// Message type HELLO: magic, versions, capabilities, station, band and
+/// sealing flag ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)). See [`Hello`].
 pub const HELLO: u8 = 0x01;
+/// Message type OFFER: the items on offer ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)). See [`OfferEntry`].
 pub const OFFER: u8 = 0x02;
+/// Message type WANT: the byte ranges the receiver still wants ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
+/// See [`WantEntry`].
 pub const WANT: u8 = 0x03;
+/// Message type ITEM: item bytes from an offset ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)). See [`ItemChunk`].
 pub const ITEM: u8 = 0x04;
+/// Message type END, empty: the sender has nothing more to send in this
+/// session ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub const END: u8 = 0x05;
+/// Message type CUSTODY: one [`CustodyStatus`] per item ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub const CUSTODY: u8 = 0x06;
+/// Message type BYE, empty: the caller ends the session ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub const BYE: u8 = 0x07;
-/// 0.2 only: receiver progress (`n`, then `index`, `have` per item).
+/// Message type PROGRESS, 0.2 only: receiver progress (`n`, then `index`,
+/// `have` per item; [spec §7.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#71-new-message)).
 pub const PROGRESS: u8 = 0x08;
+/// Message type ERROR: `code`, `reason`; the sender closes the session
+/// ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)). Codes are the `ERR_*` constants.
 pub const ERROR: u8 = 0x0F;
 
-/// ERROR codes (spec §3).
+/// ERROR code 1: the two HELLOs list no common version ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01), [spec §4](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#4-session-01)).
 pub const ERR_NO_COMMON_VERSION: u8 = 1;
+/// ERROR code 2: the HELLOs' sealing flags differ ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01), [spec §4](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#4-session-01)).
 pub const ERR_SEALING_MISMATCH: u8 = 2;
+/// ERROR code 3: the band is refused, in the HELLO or an OFFER entry
+/// ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01), [spec §4.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#41-receiver-rules-01-and-later) rules 2 and 3).
 pub const ERR_BAND_REFUSED: u8 = 3;
+/// ERROR code 4: a malformed message or a broken receiver rule ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01),
+/// [spec §4.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#41-receiver-rules-01-and-later)).
 pub const ERR_MALFORMED: u8 = 4;
 
 /// Largest message body this implementation accepts. The spec sets no
@@ -38,9 +57,11 @@ pub const MAX_BODY: usize = 1 << 20;
 /// Bytes of item data per ITEM message, as in the Python prototype.
 pub const ITEM_CHUNK: usize = 8192;
 
+/// An item's content fingerprint: the first 16 bytes of SHA-256 over the
+/// item exactly as sent ([spec §2](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#2-encoding)). See [`fingerprint`].
 pub type Fingerprint = [u8; 16];
 
-/// First 16 bytes of SHA-256 over the item exactly as sent (spec §2).
+/// First 16 bytes of SHA-256 over the item exactly as sent ([spec §2](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#2-encoding)).
 pub fn fingerprint(data: &[u8]) -> Fingerprint {
     let digest = Sha256::digest(data);
     let mut fp = [0u8; 16];
@@ -48,6 +69,8 @@ pub fn fingerprint(data: &[u8]) -> Fingerprint {
     fp
 }
 
+/// Why a message body could not be decoded. Every decoder in this module
+/// returns one of these instead of panicking on hostile input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
     /// Message body ended before a field was complete.
@@ -93,7 +116,7 @@ impl std::error::Error for WireError {}
 
 // --- primitives --------------------------------------------------------------
 
-/// Unsigned LEB128.
+/// Append `n` as an unsigned LEB128 varint ([spec §2](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#2-encoding)).
 pub fn put_varint(out: &mut Vec<u8>, mut n: u64) {
     loop {
         let b = (n & 0x7f) as u8;
@@ -106,28 +129,34 @@ pub fn put_varint(out: &mut Vec<u8>, mut n: u64) {
     }
 }
 
+/// Append a `str`: varint length, then the UTF-8 bytes ([spec §2](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#2-encoding)).
 pub fn put_str(out: &mut Vec<u8>, s: &str) {
     put_varint(out, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
 }
 
-/// Cursor over one message body.
+/// Cursor over one message body. Every read is bounds-checked and returns
+/// [`WireError::Short`] when the body ends first.
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
+    /// A reader at the start of `buf`.
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
+    /// One byte.
     pub fn u8(&mut self) -> Result<u8, WireError> {
         let v = *self.buf.get(self.pos).ok_or(WireError::Short)?;
         self.pos += 1;
         Ok(v)
     }
 
+    /// An unsigned LEB128 varint of at most 64 bits ([spec §2](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#2-encoding));
+    /// [`WireError::VarintTooLong`] past that.
     pub fn varint(&mut self) -> Result<u64, WireError> {
         let mut v: u64 = 0;
         let mut shift = 0u32;
@@ -149,6 +178,7 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The next `n` bytes, borrowed from the body.
     pub fn raw(&mut self, n: usize) -> Result<&'a [u8], WireError> {
         let end = self.pos.checked_add(n).ok_or(WireError::Short)?;
         let v = self.buf.get(self.pos..end).ok_or(WireError::Short)?;
@@ -166,24 +196,30 @@ impl<'a> Reader<'a> {
         Ok(n as usize)
     }
 
+    /// A `str` field: varint length, then UTF-8 bytes ([spec §2](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#2-encoding));
+    /// [`WireError::BadUtf8`] if they are not UTF-8.
     pub fn str(&mut self) -> Result<String, WireError> {
         let n = self.count()?;
         let raw = self.raw(n)?;
         String::from_utf8(raw.to_vec()).map_err(|_| WireError::BadUtf8)
     }
 
+    /// A 16-byte [`Fingerprint`].
     pub fn fp(&mut self) -> Result<Fingerprint, WireError> {
         let mut fp = [0u8; 16];
         fp.copy_from_slice(self.raw(16)?);
         Ok(fp)
     }
 
+    /// Everything left in the body (the data of an ITEM).
     pub fn rest(&mut self) -> &'a [u8] {
         let v = &self.buf[self.pos..];
         self.pos = self.buf.len();
         v
     }
 
+    /// `Ok` if the whole body was read, [`WireError::Trailing`] otherwise
+    /// ([spec §4.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#41-receiver-rules-01-and-later) rule 6).
     pub fn finish(&self) -> Result<(), WireError> {
         if self.pos == self.buf.len() {
             Ok(())
@@ -193,7 +229,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Frame one message: `type: u8`, `len: varint`, `body`.
+/// Frame one message: `type: u8`, `len: varint`, `body` ([spec §2](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#2-encoding)).
 pub fn frame(msg_type: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 6);
     out.push(msg_type);
@@ -254,9 +290,13 @@ async fn read_full<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> Result<bo
     Ok(true)
 }
 
+/// Why [`read_frame`] failed.
 #[derive(Debug)]
 pub enum ReadError {
+    /// The link's read failed.
     Io(std::io::Error),
+    /// The frame header was invalid: a length varint too long or a body
+    /// larger than [`MAX_BODY`].
     Wire(WireError),
 }
 
@@ -274,7 +314,9 @@ impl fmt::Display for ReadError {
 /// A protocol version, compared as (major, minor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
+    /// Major version; 0 for every prototype version ([spec §0](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#0-versions)).
     pub major: u8,
+    /// Minor version.
     pub minor: u8,
 }
 
@@ -287,21 +329,31 @@ pub const V0_1: Version = Version { major: 0, minor: 1 };
 /// OCP 0.2: two-way exchange in one session, receiver PROGRESS.
 pub const V0_2: Version = Version { major: 0, minor: 2 };
 
-/// Highest version both sides list (spec §4).
+/// Highest version both sides list ([spec §4](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#4-session-01)), or `None` (then the side
+/// that sees it sends [`ERR_NO_COMMON_VERSION`]).
 pub fn common_version(ours: &[Version], theirs: &[Version]) -> Option<Version> {
     ours.iter().filter(|v| theirs.contains(v)).max().copied()
 }
 
+/// A HELLO message ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)): the first message each side sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
+    /// Every version this side speaks; the session runs at the highest
+    /// common one ([spec §4](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#4-session-01)).
     pub versions: Vec<Version>,
+    /// Capabilities; none are defined in 0.1 or 0.2, so this is empty.
     pub caps: Vec<u64>,
+    /// The sending Station's name.
     pub station: String,
+    /// The session's band, 0–3, in the clear.
     pub band: u8,
+    /// `true` if this deployment seals Band 2. Both sides must agree, or the
+    /// session ends with [`ERR_SEALING_MISMATCH`].
     pub sealing: bool,
 }
 
 impl Hello {
+    /// The framed HELLO message.
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(MAGIC);
@@ -320,7 +372,7 @@ impl Hello {
         frame(HELLO, &b)
     }
 
-    /// Trailing bytes after `sealing` are ignored: a later version may
+    /// Decode a HELLO body. Trailing bytes after `sealing` are ignored: a later version may
     /// extend the HELLO, and version negotiation needs the 0.1 fields first.
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
         let mut r = Reader::new(body);
@@ -360,23 +412,30 @@ impl Hello {
     }
 }
 
-/// One OFFER entry.
+/// One OFFER entry ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfferEntry {
+    /// The item's fingerprint.
     pub fp: Fingerprint,
+    /// The item's size in bytes.
     pub size: u64,
+    /// The item's band, 0–3; it must match the HELLO band ([spec §4.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#41-receiver-rules-01-and-later) rule 3).
     pub band: u8,
+    /// Item flags; bit 0 is [`FLAG_SEALED`].
     pub flags: u8,
 }
 
+/// [`OfferEntry::flags`] bit 0: the item is sealed ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub const FLAG_SEALED: u8 = 0x01;
 
 impl OfferEntry {
+    /// `true` if [`FLAG_SEALED`] is set.
     pub fn sealed(&self) -> bool {
         self.flags & FLAG_SEALED != 0
     }
 }
 
+/// The framed OFFER message for `items` ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub fn encode_offer(items: &[OfferEntry]) -> Vec<u8> {
     let mut b = Vec::new();
     put_varint(&mut b, items.len() as u64);
@@ -389,6 +448,8 @@ pub fn encode_offer(items: &[OfferEntry]) -> Vec<u8> {
     frame(OFFER, &b)
 }
 
+/// Decode an OFFER body ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)). A band outside 0–3 or trailing bytes
+/// is an error.
 pub fn decode_offer(body: &[u8]) -> Result<Vec<OfferEntry>, WireError> {
     let mut r = Reader::new(body);
     let n = r.count()?;
@@ -412,19 +473,25 @@ pub fn decode_offer(body: &[u8]) -> Result<Vec<OfferEntry>, WireError> {
     Ok(out)
 }
 
-/// A wanted byte range; `length == 0` means "to the end" (spec §3).
+/// A wanted byte range; `length == 0` means "to the end" ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
+    /// First wanted byte.
     pub start: u64,
+    /// Number of bytes; 0 means "to the end of the item".
     pub length: u64,
 }
 
+/// One WANT entry ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)): the byte ranges wanted from one offered item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WantEntry {
+    /// Position of the item in the OFFER this WANT answers.
     pub index: u64,
+    /// The wanted ranges ([spec §4.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#41-receiver-rules-01-and-later) rule 7 says which are valid).
     pub ranges: Vec<Range>,
 }
 
+/// The framed WANT message for `wants` ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub fn encode_want(wants: &[WantEntry]) -> Vec<u8> {
     let mut b = Vec::new();
     put_varint(&mut b, wants.len() as u64);
@@ -439,6 +506,8 @@ pub fn encode_want(wants: &[WantEntry]) -> Vec<u8> {
     frame(WANT, &b)
 }
 
+/// Decode a WANT body ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)). Range checks against the OFFER are the
+/// session's job ([spec §4.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#41-receiver-rules-01-and-later) rule 7).
 pub fn decode_want(body: &[u8]) -> Result<Vec<WantEntry>, WireError> {
     let mut r = Reader::new(body);
     let n = r.count()?;
@@ -459,13 +528,20 @@ pub fn decode_want(body: &[u8]) -> Result<Vec<WantEntry>, WireError> {
     Ok(out)
 }
 
+/// One ITEM message ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)), borrowing its data from the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemChunk<'a> {
+    /// Position of the item in the OFFER.
     pub index: u64,
+    /// Offset of `data` in the item; it must be the next expected byte
+    /// ([spec §4.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#41-receiver-rules-01-and-later) rule 6).
     pub offset: u64,
+    /// The item bytes `[offset, offset + data.len())`.
     pub data: &'a [u8],
 }
 
+/// The framed ITEM message carrying `data` at `offset` of item `index`
+/// ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)). Senders split items into chunks of at most [`ITEM_CHUNK`].
 pub fn encode_item(index: u64, offset: u64, data: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(data.len() + 20);
     put_varint(&mut b, index);
@@ -474,6 +550,8 @@ pub fn encode_item(index: u64, offset: u64, data: &[u8]) -> Vec<u8> {
     frame(ITEM, &b)
 }
 
+/// Decode an ITEM body ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)). An ITEM with no data is the session's
+/// error to raise ([spec §4.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#41-receiver-rules-01-and-later) rule 6).
 pub fn decode_item(body: &[u8]) -> Result<ItemChunk<'_>, WireError> {
     let mut r = Reader::new(body);
     let index = r.varint()?;
@@ -485,7 +563,7 @@ pub fn decode_item(body: &[u8]) -> Result<ItemChunk<'_>, WireError> {
     })
 }
 
-/// Per-item custody status (spec §3).
+/// Per-item custody status ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01), CUSTODY).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustodyStatus {
@@ -499,6 +577,8 @@ pub enum CustodyStatus {
 }
 
 impl CustodyStatus {
+    /// The status for wire value `v`; [`WireError::BadStatus`] for anything
+    /// but 0, 1 or 2.
     pub fn from_u8(v: u8) -> Result<Self, WireError> {
         match v {
             0 => Ok(CustodyStatus::Stored),
@@ -509,6 +589,7 @@ impl CustodyStatus {
     }
 }
 
+/// The framed CUSTODY message: `(OFFER index, status)` per item ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub fn encode_custody(records: &[(u64, CustodyStatus)]) -> Vec<u8> {
     let mut b = Vec::new();
     put_varint(&mut b, records.len() as u64);
@@ -519,6 +600,7 @@ pub fn encode_custody(records: &[(u64, CustodyStatus)]) -> Vec<u8> {
     frame(CUSTODY, &b)
 }
 
+/// Decode a CUSTODY body into `(OFFER index, status)` pairs ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub fn decode_custody(body: &[u8]) -> Result<Vec<(u64, CustodyStatus)>, WireError> {
     let mut r = Reader::new(body);
     let n = r.count()?;
@@ -532,7 +614,8 @@ pub fn decode_custody(body: &[u8]) -> Result<Vec<(u64, CustodyStatus)>, WireErro
     Ok(out)
 }
 
-/// PROGRESS (0.2): per item, the bytes the receiver now holds durably.
+/// The framed PROGRESS message (0.2): per item, `(OFFER index, bytes the
+/// receiver now holds durably)` ([spec §7.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#71-new-message)). Never custody.
 pub fn encode_progress(records: &[(u64, u64)]) -> Vec<u8> {
     let mut b = Vec::new();
     put_varint(&mut b, records.len() as u64);
@@ -543,6 +626,8 @@ pub fn encode_progress(records: &[(u64, u64)]) -> Vec<u8> {
     frame(PROGRESS, &b)
 }
 
+/// Decode a PROGRESS body into `(OFFER index, have)` pairs ([spec §7.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#71-new-message)).
+/// Checking `have` against the item size is the session's job.
 pub fn decode_progress(body: &[u8]) -> Result<Vec<(u64, u64)>, WireError> {
     let mut r = Reader::new(body);
     let n = r.count()?;
@@ -554,13 +639,15 @@ pub fn decode_progress(body: &[u8]) -> Result<Vec<(u64, u64)>, WireError> {
     Ok(out)
 }
 
+/// The framed ERROR message with `code` (an `ERR_*` constant) and a
+/// human-readable `reason` ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub fn encode_error(code: u8, reason: &str) -> Vec<u8> {
     let mut b = vec![code];
     put_str(&mut b, reason);
     frame(ERROR, &b)
 }
 
-/// ERROR body: `code`, `reason`. A reason that fails to parse is reported
+/// Decode an ERROR body ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)): `code`, `reason`. A reason that fails to parse is reported
 /// as empty rather than hiding the code.
 pub fn decode_error(body: &[u8]) -> Result<(u8, String), WireError> {
     let mut r = Reader::new(body);
@@ -569,10 +656,12 @@ pub fn decode_error(body: &[u8]) -> Result<(u8, String), WireError> {
     Ok((code, reason))
 }
 
+/// The framed message `msg_type` with an empty body (END, BYE; [spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub fn encode_empty(msg_type: u8) -> Vec<u8> {
     frame(msg_type, &[])
 }
 
+/// The message type's name for logs, or `"unknown"`.
 pub fn type_name(t: u8) -> &'static str {
     match t {
         HELLO => "HELLO",
@@ -588,7 +677,7 @@ pub fn type_name(t: u8) -> &'static str {
     }
 }
 
-/// Message types defined at `v` (spec §2: in 0.1 and 0.2 an unknown type
+/// Message types defined at `v` ([spec §2](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#2-encoding): in 0.1 and 0.2 an unknown type
 /// is an error). Before a version is negotiated, `v` is 0.1.
 pub fn is_known_type(t: u8, v: Version) -> bool {
     matches!(t, HELLO | OFFER | WANT | ITEM | END | CUSTODY | BYE | ERROR)

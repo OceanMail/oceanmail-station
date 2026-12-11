@@ -1,0 +1,70 @@
+name: OCP fuzz (informational)
+
+# cargo-fuzz over the OCP wire and session parsers (station #119): frame
+# reader, HELLO / OFFER / WANT / CUSTODY bodies, and whole responder and
+# caller sessions fed arbitrary peer bytes. 60 s per target, seeded from
+# the unit tests' encoders and sessions (ocp/fuzz/src/seeds.rs).
+# STATIC / UNIT evidence only: no radio, no network peer.
+#
+# Informational: not a required check (branch protection is the owner's).
+# A crash fails the job and libFuzzer prints the panic in the log. No crash
+# input is uploaded as an artifact: this repository is public, and a
+# security-relevant crash goes to the private security-audits repository.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ocp/**"
+      - ".github/workflows/ocp-fuzz.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ocp/**"
+      - ".github/workflows/ocp-fuzz.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocp-fuzz-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # cargo-fuzz needs nightly (-Z sanitizer). Pinned so runs are comparable.
+  FUZZ_TOOLCHAIN: nightly-2026-12-08
+  CARGO_FUZZ_VERSION: 0.13.2
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [frame, hello, offer, want, custody, responder, caller]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned ephemeral nightly toolchain
+        run: |
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          export CARGO_HOME="$RUNNER_TEMP/cargo"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$FUZZ_TOOLCHAIN"
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Install pinned cargo-fuzz
+        run: cargo +"$FUZZ_TOOLCHAIN" install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
+      - name: Seed corpus from the unit-test encoders and sessions
+        working-directory: ocp/fuzz
+        run: cargo +"$FUZZ_TOOLCHAIN" run --locked --example seeds
+      - name: Fuzz ${{ matrix.target }} for 60 s
+        working-directory: ocp/fuzz
+        run: |
+          cargo +"$FUZZ_TOOLCHAIN" fuzz run ${{ matrix.target }} "corpus/${{ matrix.target }}" \
+            -- -max_total_time=60 -print_final_stats=1
