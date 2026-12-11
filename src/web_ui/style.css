@@ -1,0 +1,97 @@
+/* OceanMail Station web UI, preview M0. System fonts only; nothing loaded
+   from outside the Station. Dark by default for night watch. */
+:root {
+  --bg: #0d1117;
+  --panel: #161b22;
+  --line: #30363d;
+  --text: #e6edf3;
+  --muted: #9da7b3;
+  --real: #3fb950;
+  --empty: #9da7b3;
+  --notyet: #d29922;
+  --error: #f85149;
+  --accent: #58a6ff;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f6f8fa; --panel: #ffffff; --line: #d0d7de; --text: #1f2328;
+    --muted: #59636e; --real: #1a7f37; --empty: #59636e; --notyet: #9a6700;
+    --error: #cf222e; --accent: #0969da; color-scheme: light;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.bar {
+  display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center;
+  justify-content: space-between; padding: 10px 20px;
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.brand .name { font-weight: 700; margin-right: 10px; }
+.brand .station { color: var(--muted); font-family: ui-monospace, monospace; }
+nav a {
+  color: var(--text); text-decoration: none; padding: 6px 12px; border-radius: 6px;
+}
+nav a[aria-current="page"] { background: var(--line); }
+nav a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.session { display: flex; gap: 8px; align-items: center; color: var(--muted); }
+button {
+  font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer;
+}
+main { padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; }
+.preview-note { color: var(--muted); margin: 0 0 16px; }
+.view:not(.watch) {
+  display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
+}
+.panel {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+  min-width: 0; overflow-x: auto;
+}
+.panel h2 { font-size: 16px; margin: 0 0 10px; display: flex; gap: 8px; align-items: center; }
+.panel table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+.panel th, .panel td { text-align: left; padding: 4px 6px; border-top: 1px solid var(--line); }
+.panel th { color: var(--muted); font-weight: 600; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.note, .source { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+.source { font-family: ui-monospace, monospace; }
+.warn { color: var(--notyet); font-size: 13px; }
+.error { color: var(--error); }
+.tag {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
+  border: 1px solid currentColor; border-radius: 4px; padding: 1px 5px;
+}
+.tag-real { color: var(--real); }
+.tag-empty { color: var(--empty); }
+.tag-notyet { color: var(--notyet); }
+.tag-error { color: var(--error); }
+#signin form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#signin input {
+  font: 14px ui-monospace, monospace; min-width: 28em; padding: 5px 8px;
+  color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+}
+/* Compact watch: large, glanceable, minimal chrome. */
+body.watching .preview-note { display: none; }
+.watch-grid {
+  display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+}
+.cell {
+  background: var(--panel); border: 1px solid var(--line); border-left: 6px solid var(--empty);
+  border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+}
+.cell .label { color: var(--muted); font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; }
+.cell .value { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.cell-real { border-left-color: var(--real); }
+.cell-error { border-left-color: var(--error); }
+.cell-error .value { color: var(--error); }
+.cell-notyet { border-left-color: var(--notyet); }
+@media (max-width: 600px) {
+  #signin input { min-width: 0; width: 100%; }
+  .cell .value { font-size: 22px; }
+}
