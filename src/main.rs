@@ -3,6 +3,7 @@ use oceanmail_station::account_grants::{
     build_account_grant_router, parse_imap_verify_addr, AccountGrantState,
 };
 use oceanmail_station::auth::{build_auth_router, LabAuth};
+use oceanmail_station::delivery_approval::api as approval_api;
 use oceanmail_station::devices::{build_device_router, DeviceApiState, DeviceRegistry};
 use oceanmail_station::lan_tls::{default_tls_dir, ensure_tls_material, parse_sans, TlsListener};
 use oceanmail_station::ocp::{OcpConfig, OcpMode};
@@ -194,6 +195,9 @@ async fn main() -> Result<(), AnyError> {
                 auth: auth.clone(),
                 radio: radio.clone(),
             }))
+            .merge(approval_api::build_approval_router(
+                approval_api::ApprovalApiState::new(auth.clone(), db_path.clone()),
+            ))
             .merge(build_device_router(DeviceApiState {
                 auth,
                 registry: registry.clone(),
