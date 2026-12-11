@@ -3,6 +3,10 @@
 #   cargo +nightly fuzz run <target> corpus/<target> -- -max_total_time=60
 # Seeds: `cargo run --example seeds` writes corpus/<target>/ from the same
 # encoders the unit tests use. STATIC / UNIT evidence only.
+# Temp dirs: each fuzz process keeps one item store at
+# <temp dir>/ocp-fuzz-store-<pid>, emptied before every input but not removed
+# when the process exits. Delete leftover ocp-fuzz-store-* dirs after a run.
+# The seeds example removes its own ocp-seeds-* dirs.
 [package]
 name = "oceanmail-ocp-fuzz"
 version = "0.0.0"
