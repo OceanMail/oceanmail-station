@@ -38,7 +38,7 @@ account permissions rather than adding approval-specific ones (which would
 belong in `src/auth.rs`). **Known gap:** `POST /api/v1/devices/self/accounts`
 currently grants `context_read` and `sent_evidence_read` by default; a device
 must ask for the two retrieval-plan permissions explicitly in its
-`permissions` list until the default changes in `src/account_grants.rs`.
+`permissions` list until the default changes in `src/account_grants.rs` (#316).
 
 Responses carry `Cache-Control: no-store` and `Vary: Authorization`.
 
@@ -103,11 +103,16 @@ Lists the account's items in one state, ordered by fingerprint. `state` is
 {"account_id": "alice", "state": "pending", "items": [ <item>, ... ]}
 ```
 
+There is no paging yet: the whole list for the account is returned. That is
+fine at lab scale; paging is a later change.
+
 ### `POST /api/v1/accounts/{account_id}/approvals/{fingerprint}/approve`
 
 No body. Approves a **pending** item (`notice_received`) as the user. Any
 other state is `409`, including an item already approved: approving twice
-does not add a second approval or reset why the item waits.
+does not add a second approval or reset why the item waits. Approvals are
+serialized within the Station process, so of two concurrent approvals of
+the same item exactly one succeeds and the other is `409`.
 
 ### `POST /api/v1/accounts/{account_id}/approvals/{fingerprint}/reject`
 
@@ -191,7 +196,7 @@ Each newly approved item's trail records the rule and the caller as `actor`.
 
 **Known gap:** a rule change that approves nothing leaves no evidence entry,
 because the store's trail is per item. Recording rule changes themselves
-needs a store change (#169's files).
+needs a store change (#169's files; #317).
 
 ## Out of scope
 

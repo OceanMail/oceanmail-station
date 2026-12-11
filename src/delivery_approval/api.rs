@@ -38,7 +38,17 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Serializes user approvals in this process: the "only a pending notice"
+/// check and the store's write are separate transactions (the store opens
+/// its own), so without this two concurrent approvals could both pass the
+/// check. One lock for the process, because the loopback and LAN listeners
+/// each build their own [`ApprovalApiState`]. This API is the only caller
+/// of [`store::user_approve`].
+static APPROVALS: Mutex<()> = Mutex::new(());
 
 /// Largest accepted `PUT approval-rules` body. The real body is four
 /// booleans; anything near this is not a rules document.
@@ -56,6 +66,9 @@ pub struct ApprovalApiState {
     /// not know quota or link state; the scheduler records the real reason
     /// with [`store`]'s recorders once it runs.
     pub waiting: WaitReason,
+    /// Set once [`store::initialize`] has succeeded on `db_path`, so the
+    /// tables are created on the first request, not on every one.
+    initialized: Arc<AtomicBool>,
 }
 
 impl ApprovalApiState {
@@ -66,6 +79,7 @@ impl ApprovalApiState {
             db_path,
             limits: SizeLimits::default(),
             waiting: WaitReason::Queued,
+            initialized: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -185,7 +199,10 @@ fn open(state: &ApprovalApiState) -> Result<Connection, ApprovalApiError> {
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|_| ApprovalApiError::Unavailable)?;
-    store::initialize(&connection)?;
+    if !state.initialized.load(Ordering::Acquire) {
+        store::initialize(&connection)?;
+        state.initialized.store(true, Ordering::Release);
+    }
     Ok(connection)
 }
 
@@ -295,7 +312,10 @@ async fn decide(
                 // already approved, as a wait-reason change; from the API
                 // that would overwrite the scheduler's reason with ours and
                 // add a second user approval to the trail. Only a pending
-                // notice can be approved here.
+                // notice can be approved here. A poisoned lock fails closed.
+                let _serial = APPROVALS
+                    .lock()
+                    .map_err(|_| ApprovalApiError::Unavailable)?;
                 let current = store::item(&connection, &account, &fp)?.state();
                 if current != ItemState::NoticeReceived {
                     return Err(ApprovalApiError::Conflict {
@@ -873,6 +893,31 @@ mod tests {
         assert_eq!(trail[1]["approved_by"], "user");
         assert_eq!(trail[2]["actor"], trail[1]["actor"]);
         assert_eq!(v["item"]["state"], "declined");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_approvals_record_one_approval() {
+        let lab = std::sync::Arc::new(lab().await);
+        lab.register("alice", FP1, "x@y.test", 500);
+        let path = format!("/api/v1/accounts/alice/approvals/{}/approve", hex(FP1));
+        let calls: Vec<_> = (0..8)
+            .map(|_| {
+                let lab = lab.clone();
+                let path = path.clone();
+                tokio::spawn(
+                    async move { lab.call("POST", &path, Some(TOKEN_ALICE), None).await.0 },
+                )
+            })
+            .collect();
+        let mut statuses = Vec::new();
+        for call in calls {
+            statuses.push(call.await.unwrap());
+        }
+        statuses.sort();
+        assert_eq!(statuses, [200, 409, 409, 409, 409, 409, 409, 409]);
+        let trail = store::evidence(&lab.connection(), "alice", &FP1).unwrap();
+        let states: Vec<_> = trail.iter().map(|e| e.to_state.as_str()).collect();
+        assert_eq!(states, ["notice_received", "approved"]);
     }
 
     #[tokio::test]
