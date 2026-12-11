@@ -391,5 +391,70 @@ class ReceiverAccounting(unittest.TestCase):
             self.assertEqual(f.read(), b"down bytes")
 
 
+
+def offer_entries(entries):
+    """OFFER from raw entries: [(fingerprint, size, band, flags), ...]."""
+    return msg(OFFER, uvarint(len(entries)) + b"".join(
+        fp + uvarint(size) + bytes([band, flags]) for fp, size, band, flags in entries))
+
+
+class ConflictingDuplicate(Base):
+    """ocp-draft 4.1 rule 4 (#327): the same fingerprint twice in one OFFER with
+    a different size, band or flags gives the later entry CUSTODY 2. It is not
+    wanted, and the first entry is transferred and settled as usual."""
+
+    data = b"q" * 300
+
+    def check(self, later):
+        fp = fingerprint(self.data)
+        first = (fp, len(self.data), 1, 0)
+        rc, out = self.respond(hello("N0", 1, 0) + offer_entries([first, later])
+                               + item(0, 0, self.data) + msg(END))
+        self.assertEqual(rc, 0)
+        ms = messages(out)
+        self.assertEqual([t for t, _ in ms], [HELLO, CUSTODY, WANT, CUSTODY])
+        # the later entry is refused up front, with the HELLO
+        self.assertEqual(ms[1], (CUSTODY, uvarint(1) + uvarint(1) + bytes([2])))
+        # only the first entry is wanted, from offset 0
+        self.assertEqual(ms[2], (WANT, uvarint(1) + uvarint(0) + uvarint(1) + uvarint(0) + uvarint(0)))
+        # the first entry's custody is its own; the later entry gets no second record
+        self.assertEqual(ms[3], (CUSTODY, uvarint(1) + uvarint(0) + bytes([0])))
+        self.assertTrue(self.store.complete(fp))
+
+    def test_later_entry_with_other_size_gets_custody_2(self):
+        self.check((fingerprint(self.data), len(self.data) + 1, 1, 0))
+
+    def test_later_entry_with_other_flags_gets_custody_2(self):
+        self.check((fingerprint(self.data), len(self.data), 1, 1))
+
+    def test_later_entry_with_other_band_is_a_band_refusal_first(self):
+        # an entry outside the session band refuses the whole session (ERROR 3)
+        # before rule 4 is reached, in the prototype as in Rust
+        fp = fingerprint(self.data)
+        rc, out = self.respond(hello("N0", 1, 0) + offer_entries([(fp, 300, 1, 0), (fp, 300, 2, 0)]))
+        self.assertEqual(rc, 5)
+        self.assertEqual(error_code(out), 3)
+
+    def test_conflict_with_a_complete_first_entry(self):
+        # the first entry is already held: CUSTODY 0 (repeat) for it, 2 for the later one
+        fp = fingerprint(self.data)
+        self.store.write(fp, 0, self.data)
+        self.assertEqual(self.store.finish(fp, len(self.data)), 0)
+        rc, out = self.respond(hello("N0", 1, 0) + offer_entries([(fp, 300, 1, 0), (fp, 301, 1, 0)]) + msg(END))
+        self.assertEqual(rc, 0)
+        ms = messages(out)
+        self.assertEqual(ms[1], (CUSTODY, uvarint(2) + uvarint(0) + bytes([0]) + uvarint(1) + bytes([2])))
+        self.assertEqual(ms[2], (WANT, uvarint(0)))
+
+    def test_identical_duplicate_after_a_conflict_still_shares_the_first(self):
+        fp = fingerprint(self.data)
+        entries = [(fp, 300, 1, 0), (fp, 300, 1, 1), (fp, 300, 1, 0)]
+        rc, out = self.respond(hello("N0", 1, 0) + offer_entries(entries) + item(0, 0, self.data) + msg(END))
+        self.assertEqual(rc, 0)
+        ms = messages(out)
+        self.assertEqual(ms[1], (CUSTODY, uvarint(1) + uvarint(1) + bytes([2])))
+        self.assertEqual(ms[-1], (CUSTODY, uvarint(2) + uvarint(0) + bytes([0]) + uvarint(2) + bytes([0])))
+
+
 if __name__ == "__main__":
     unittest.main()
