@@ -586,6 +586,85 @@ mod tests {
         assert_eq!(parse_buffer_line("CONNECTED A B 2300"), None);
     }
 
+    #[test]
+    fn buffer_lines_reject_malformed_and_other_case() {
+        // Whitespace after the value is trimmed; anything else is refused.
+        assert_eq!(parse_buffer_line("BUFFER 0"), Some(0));
+        assert_eq!(parse_buffer_line("BUFFER  12 "), Some(12));
+        assert_eq!(
+            parse_buffer_line("BUFFER 18446744073709551615"),
+            Some(u64::MAX)
+        );
+        for line in [
+            "BUFFER",
+            "BUFFER ",
+            "BUFFER -1",
+            "BUFFER 1.5",
+            "BUFFER 12 34",
+            "BUFFER 18446744073709551616",
+            "BUFFER\t12",
+            "BUFFERS 12",
+            " BUFFER 12",
+            "buffer 12",
+            "Buffer 12",
+            "",
+        ] {
+            assert_eq!(parse_buffer_line(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn connected_lines_malformed_mixed_case_and_other_callsigns() {
+        // Not a CONNECTED line: the keyword is case-sensitive and whole.
+        for line in [
+            "",
+            "CONNECTED",
+            "connected testb testa 2300",
+            "Connected testb testa 2300",
+            "CONNECTEDX TESTB TESTA 2300",
+            "DISCONNECTED",
+            "PENDING",
+        ] {
+            assert_eq!(connected_peer(line, "testa"), None, "{line:?}");
+        }
+        // Our own call sign matches in any case; the peer comes back
+        // lowercased whatever case it arrived in.
+        assert_eq!(
+            connected_peer("CONNECTED TeStA TESTB 2300", "tEsTa").as_deref(),
+            Some("testb")
+        );
+        assert_eq!(
+            connected_peer("CONNECTED TestB testa 500", "TESTA").as_deref(),
+            Some("testb")
+        );
+        // Runs of spaces and tabs separate tokens like one space.
+        assert_eq!(
+            connected_peer("CONNECTED  testa\tTESTB   2300", "testa").as_deref(),
+            Some("testb")
+        );
+        // Only our own call sign, once or twice: no peer.
+        assert_eq!(connected_peer("CONNECTED TESTA TESTA 2300", "testa"), None);
+        // A single call sign that is not ours is the peer.
+        assert_eq!(
+            connected_peer("CONNECTED TESTB", "testa").as_deref(),
+            Some("testb")
+        );
+        // Neither call sign is ours: the first other call sign is reported.
+        assert_eq!(
+            connected_peer("CONNECTED testc testb 2300", "testa").as_deref(),
+            Some("testc")
+        );
+        // A prefix or suffix of our call sign is another station.
+        assert_eq!(
+            connected_peer("CONNECTED testa1 testa 2300", "testa").as_deref(),
+            Some("testa1")
+        );
+        assert_eq!(
+            connected_peer("CONNECTED test testa 2300", "testa").as_deref(),
+            Some("test")
+        );
+    }
+
     async fn fake_tnc_ports() -> (TcpListener, TcpListener) {
         loop {
             let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -715,6 +794,423 @@ mod tests {
         );
         drop(s);
         fake.await.unwrap();
+    }
+
+    /// A fake Station TNC on two loopback ports. The control side answers
+    /// the n-th `CONNECT` with `replies[n]` (an empty reply, or a missing
+    /// one, means silence) and returns every command it read once the
+    /// client hangs up. The data connection is held open, so `open_data`
+    /// keeps it.
+    async fn fake_station(
+        replies: Vec<&'static str>,
+    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (_data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            let mut replies = replies.into_iter();
+            let mut log = Vec::new();
+            loop {
+                let mut line = Vec::new();
+                let n = tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                    .await
+                    .unwrap_or(0);
+                if n == 0 {
+                    return log;
+                }
+                let cmd = String::from_utf8_lossy(&line)
+                    .trim_end_matches('\r')
+                    .to_string();
+                if cmd.starts_with("CONNECT ") {
+                    let reply = replies.next().unwrap_or("");
+                    if !reply.is_empty() {
+                        control.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+                log.push(cmd);
+            }
+        });
+        (port, fake)
+    }
+
+    fn connects(log: &[String]) -> usize {
+        log.iter().filter(|c| c.starts_with("CONNECT ")).count()
+    }
+
+    /// Every attempt ends in DISCONNECTED: `dial` sends exactly `attempts`
+    /// CONNECTs, then listens again and reports `Failed`.
+    #[tokio::test]
+    async fn dial_stops_after_attempts() {
+        let (port, fake) = fake_station(vec!["DISCONNECTED\r"; 5]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let got = tnc.dial("TESTB", 3, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(got, Dial::Failed);
+        drop(tnc);
+        let log = fake.await.unwrap();
+        assert_eq!(
+            log,
+            [
+                "MYCALL TESTA",
+                "LISTEN ON",
+                "LISTEN OFF",
+                "CONNECT TESTA TESTB",
+                "CONNECT TESTA TESTB",
+                "CONNECT TESTA TESTB",
+                "LISTEN ON",
+            ]
+        );
+    }
+
+    /// `attempts` of 0 still makes one attempt.
+    #[tokio::test]
+    async fn dial_with_zero_attempts_tries_once() {
+        let (port, fake) = fake_station(vec!["DISCONNECTED\r"; 3]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let got = tnc.dial("TESTB", 0, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(got, Dial::Failed);
+        drop(tnc);
+        assert_eq!(connects(&fake.await.unwrap()), 1);
+    }
+
+    /// The TNC never answers: each attempt waits `limit` and no longer, so
+    /// two attempts take about two limits, not the 120 s default.
+    #[tokio::test]
+    async fn dial_honours_limit_per_attempt() {
+        let (port, fake) = fake_station(vec![]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let limit = Duration::from_millis(300);
+        let t0 = Instant::now();
+        let got = tnc.dial("TESTB", 2, limit).await.unwrap();
+        let took = t0.elapsed();
+        assert_eq!(got, Dial::Failed);
+        assert!(took >= limit * 2, "returned early: {took:?}");
+        assert!(took < Duration::from_secs(5), "ignored limit: {took:?}");
+        drop(tnc);
+        let log = fake.await.unwrap();
+        assert_eq!(connects(&log), 2);
+        assert_eq!(log.last().map(String::as_str), Some("LISTEN ON"));
+    }
+
+    /// Lines that are neither CONNECTED nor DISCONNECTED (BUFFER, PENDING,
+    /// a lowercase `connected`) don't end an attempt; the attempt still
+    /// times out at `limit`.
+    #[tokio::test]
+    async fn dial_ignores_other_lines_until_limit() {
+        let (port, fake) =
+            fake_station(vec!["PENDING\rBUFFER 0\rconnected TESTA TESTB 2300\r"]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let limit = Duration::from_millis(300);
+        let t0 = Instant::now();
+        let got = tnc.dial("TESTB", 1, limit).await.unwrap();
+        assert_eq!(got, Dial::Failed);
+        assert!(t0.elapsed() >= limit);
+        drop(tnc);
+        assert_eq!(connects(&fake.await.unwrap()), 1);
+    }
+
+    /// A failed first attempt is retried; CONNECTED on the second ends the
+    /// dial at once, without LISTEN ON. The peer matches in any case.
+    #[tokio::test]
+    async fn dial_connects_on_a_later_attempt() {
+        let (port, fake) =
+            fake_station(vec!["DISCONNECTED\r", "CONNECTED testa testb 2300\r"]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let got = tnc.dial("TESTB", 3, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(got, Dial::Connected);
+        drop(tnc);
+        let log = fake.await.unwrap();
+        assert_eq!(connects(&log), 2);
+        assert_eq!(log.last().map(String::as_str), Some("CONNECT TESTA TESTB"));
+    }
+
+    /// CONNECTED naming a third station during the dial is an inbound call
+    /// that won the race: reported as `Inbound`, not retried.
+    #[tokio::test]
+    async fn dial_reports_another_callsign_as_inbound() {
+        let (port, fake) = fake_station(vec!["CONNECTED TESTC TESTA 2300\r"]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let got = tnc.dial("TESTB", 3, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(got, Dial::Inbound("testc".into()));
+        drop(tnc);
+        assert_eq!(connects(&fake.await.unwrap()), 1);
+    }
+
+    /// The control connection closes mid-dial: `dial` returns at once
+    /// (Ok or a write error) instead of waiting out `limit` on each of its
+    /// attempts.
+    #[tokio::test]
+    async fn dial_stops_when_control_closes() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (_data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            let mut connects = 0;
+            loop {
+                let mut line = Vec::new();
+                tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                    .await
+                    .unwrap();
+                if line.starts_with(b"CONNECT ") {
+                    connects += 1;
+                    // Hang up the control port without an answer.
+                    return connects;
+                }
+            }
+        });
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let t0 = Instant::now();
+        let got = tnc.dial("TESTB", 5, Duration::from_secs(5)).await;
+        assert!(t0.elapsed() < Duration::from_secs(5), "kept dialling");
+        assert!(!matches!(got, Ok(Dial::Connected)), "{got:?}");
+        assert_eq!(fake.await.unwrap(), 1);
+    }
+
+    /// An inbound CONNECTED already queued before the dial wins: `dial`
+    /// returns it without sending LISTEN OFF or CONNECT.
+    #[tokio::test]
+    async fn dial_returns_a_queued_inbound_call_first() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let (queued_tx, queued_rx) = tokio::sync::oneshot::channel::<()>();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (_data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            control
+                .get_mut()
+                .write_all(b"CONNECTED TESTC TESTA 2300\rBUFFER 0\r")
+                .await
+                .unwrap();
+            queued_tx.send(()).unwrap();
+            let mut log = Vec::new();
+            loop {
+                let mut line = Vec::new();
+                let n = tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                    .await
+                    .unwrap_or(0);
+                if n == 0 {
+                    return log;
+                }
+                log.push(
+                    String::from_utf8_lossy(&line)
+                        .trim_end_matches('\r')
+                        .to_string(),
+                );
+            }
+        });
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        queued_rx.await.unwrap();
+        // Wait until the control reader has queued both lines. (wait_line
+        // would discard them, so poll the queue length instead.)
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tnc.ctl.lines.len() < 2 {
+            assert!(Instant::now() < deadline, "lines never queued");
+            sleep(Duration::from_millis(10)).await;
+        }
+        let got = tnc.dial("TESTB", 3, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(got, Dial::Inbound("testc".into()));
+        drop(tnc);
+        assert_eq!(fake.await.unwrap(), ["MYCALL TESTA", "LISTEN ON"]);
+    }
+
+    /// What [`fake_drainer`] saw: every control command, and how many data
+    /// connections it accepted.
+    struct DrainLog {
+        commands: Vec<String>,
+        data_accepts: usize,
+    }
+
+    /// A fake Station TNC for session teardown. Once the client listens, it
+    /// reports `CONNECTED` and then `report` (BUFFER lines). It answers
+    /// `DISCONNECT` with `DISCONNECTED`, accepts fresh data connections, and
+    /// stops when the client hangs up the control port. With `hang_up`,
+    /// it closes the control connection instead, once the test fires it,
+    /// and then only accepts data connections for a few seconds.
+    async fn fake_drainer(
+        report: &'static str,
+        hang_up: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> (u16, tokio::task::JoinHandle<DrainLog>) {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let mut held = vec![data_l.accept().await.unwrap().0];
+            let mut control = tokio::io::BufReader::new(c);
+            let mut log = DrainLog {
+                commands: Vec::new(),
+                data_accepts: 1,
+            };
+            let mut reported = false;
+            loop {
+                if reported {
+                    if let Some(hang_up) = hang_up {
+                        hang_up.await.unwrap();
+                        drop(control);
+                        while let Ok(Ok((d, _))) =
+                            timeout(Duration::from_secs(3), data_l.accept()).await
+                        {
+                            held.push(d);
+                            log.data_accepts += 1;
+                        }
+                        return log;
+                    }
+                }
+                let mut line = Vec::new();
+                tokio::select! {
+                    n = tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line) => {
+                        if n.unwrap_or(0) == 0 {
+                            return log;
+                        }
+                        let cmd = String::from_utf8_lossy(&line).trim_end_matches('\r').to_string();
+                        if cmd == "LISTEN ON" && !reported {
+                            let w = control.get_mut();
+                            w.write_all(b"CONNECTED TESTB TESTA 2300\r").await.unwrap();
+                            w.write_all(report.as_bytes()).await.unwrap();
+                            reported = true;
+                        } else if cmd == "DISCONNECT" {
+                            control.get_mut().write_all(b"DISCONNECTED\r").await.unwrap();
+                        }
+                        log.commands.push(cmd);
+                    }
+                    d = data_l.accept() => {
+                        held.push(d.unwrap().0);
+                        log.data_accepts += 1;
+                    }
+                }
+            }
+        });
+        (port, fake)
+    }
+
+    /// Open a Station on the fake and wait until it has seen `last`, the
+    /// final line the fake reports.
+    async fn open_reported(port: u16, last: &str) -> StationTnc {
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        tnc.ctl
+            .wait_line(|l| l == last, Duration::from_secs(5))
+            .await
+            .expect("fake reported its lines");
+        tnc
+    }
+
+    /// The buffer never empties (it stays at 9000, or it reads 0 without
+    /// ever having been non-zero): `drain_and_disconnect` gives up at
+    /// `drain_limit`, plus at most one 500 ms poll, then disconnects. (A
+    /// limit counted twice would overrun the margin.)
+    #[tokio::test]
+    async fn drain_and_disconnect_stops_at_the_drain_limit() {
+        for report in ["BUFFER 9000\r", "BUFFER 0\r"] {
+            let (port, fake) = fake_drainer(report, None).await;
+            let mut tnc = open_reported(port, report.trim_end()).await;
+            let limit = Duration::from_secs(2);
+            let t0 = Instant::now();
+            tnc.ctl.drain_and_disconnect(limit).await;
+            let took = t0.elapsed();
+            assert!(took >= limit, "{report:?}: returned early: {took:?}");
+            assert!(
+                took < limit + Duration::from_millis(1200),
+                "{report:?}: overran the drain limit: {took:?}"
+            );
+            assert!(tnc.ctl.disconnected(), "{report:?}");
+            drop(tnc);
+            let log = fake.await.unwrap();
+            assert_eq!(
+                log.commands.last().map(String::as_str),
+                Some("DISCONNECT"),
+                "{report:?}"
+            );
+        }
+    }
+
+    /// A buffer that fills and drains ends the wait early, well before
+    /// the limit.
+    #[tokio::test]
+    async fn drain_and_disconnect_returns_once_drained() {
+        let (port, fake) = fake_drainer("BUFFER 9000\rBUFFER 0\r", None).await;
+        let mut tnc = open_reported(port, "BUFFER 0").await;
+        let t0 = Instant::now();
+        tnc.ctl.drain_and_disconnect(Duration::from_secs(30)).await;
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert!(tnc.ctl.disconnected());
+        drop(tnc);
+        assert_eq!(
+            fake.await.unwrap().commands.last().map(String::as_str),
+            Some("DISCONNECT")
+        );
+    }
+
+    /// `end_session` with a buffer that never empties: back within the
+    /// drain limit plus a margin (one poll, the DISCONNECT round trip and
+    /// the new data port's 500 ms refusal check), on a fresh data
+    /// connection, listening again.
+    #[tokio::test]
+    async fn end_session_stops_at_the_drain_limit() {
+        let (port, fake) = fake_drainer("BUFFER 9000\r", None).await;
+        let mut tnc = open_reported(port, "BUFFER 9000").await;
+        let limit = Duration::from_secs(2);
+        let t0 = Instant::now();
+        tnc.end_session(limit).await.expect("data port reopened");
+        let took = t0.elapsed();
+        assert!(took >= limit, "returned early: {took:?}");
+        assert!(
+            took < limit + Duration::from_secs(2),
+            "overran the drain limit: {took:?}"
+        );
+        assert!(tnc.data().is_ok());
+        drop(tnc);
+        let log = fake.await.unwrap();
+        assert_eq!(log.data_accepts, 2, "a fresh data connection");
+        assert_eq!(
+            log.commands,
+            ["MYCALL TESTA", "LISTEN ON", "DISCONNECT", "LISTEN ON"]
+        );
+    }
+
+    /// The TNC drops the control connection mid-session:
+    /// `drain_and_disconnect` sees the link as lost and returns at once,
+    /// without waiting out the drain limit or the 180 s DISCONNECTED wait.
+    #[tokio::test]
+    async fn drain_and_disconnect_returns_when_control_drops() {
+        let (hang_up, hang_up_rx) = tokio::sync::oneshot::channel();
+        let (port, fake) = fake_drainer("BUFFER 9000\r", Some(hang_up_rx)).await;
+        let mut tnc = open_reported(port, "BUFFER 9000").await;
+        hang_up.send(()).unwrap();
+        let mut lost = tnc.ctl.disc.clone();
+        timeout(Duration::from_secs(5), lost.wait_for(|v| *v))
+            .await
+            .expect("control loss seen")
+            .unwrap();
+        let t0 = Instant::now();
+        tnc.ctl.drain_and_disconnect(Duration::from_secs(30)).await;
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert!(tnc.ctl.disconnected());
+        drop(tnc);
+        fake.await.unwrap();
+    }
+
+    /// The same for `end_session`: it returns promptly, without panicking.
+    /// Reopening the data port works, and the final LISTEN ON goes to a
+    /// closed control port, so the result may be either Ok or an error.
+    #[tokio::test]
+    async fn end_session_returns_when_control_drops() {
+        let (hang_up, hang_up_rx) = tokio::sync::oneshot::channel();
+        let (port, fake) = fake_drainer("BUFFER 9000\r", Some(hang_up_rx)).await;
+        let mut tnc = open_reported(port, "BUFFER 9000").await;
+        hang_up.send(()).unwrap();
+        let mut lost = tnc.ctl.disc.clone();
+        timeout(Duration::from_secs(5), lost.wait_for(|v| *v))
+            .await
+            .expect("control loss seen")
+            .unwrap();
+        let t0 = Instant::now();
+        let _ = tnc.end_session(Duration::from_secs(30)).await;
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        drop(tnc);
+        assert_eq!(fake.await.unwrap().data_accepts, 2);
     }
 
     #[tokio::test]

@@ -13,6 +13,8 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 | `ocp/src/session.rs` | Caller and responder state machines over any ordered reliable byte stream |
 | `ocp/src/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
 | `ocp/src/lib.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
+| `ocp/src/auth.rs` | OCP 0.3 peer-auth handshake (ADR-026), not wired into the session yet |
+| `ocp/src/keydir.rs` | Lab link keys for the handshake: made locally, lab mode only ([Peer authentication](#peer-authentication-adr-026)) |
 | `src/bin/oceanmail-ocp.rs` | CLI with `ocp.py`-compatible arguments: `send` (`--from-store` for a relay), `recv` (stdio), `listen` (TNC) |
 | `ocp/src/conformance.rs` | Every band, bounds and framing case of `lab/s0-sim/test_ocp.py`, run against the Rust responder and caller |
 | `ocp/src/robustness.rs` | 1000 damaged sessions each for responder and caller (fixed seed): no panic, session ends, ERROR last, no unverified custody |
@@ -53,8 +55,50 @@ reliable stream.
 | `OCEANMAIL_OCP_ACCEPT_BANDS` | the HELLO band | comma list |
 | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
 | `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store; a larger one not already held gets `CUSTODY 2`. Not the ADR-016 network size limits, which are set later from measurement |
+| `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` ([Peer authentication](#peer-authentication-adr-026)) |
+| `OCEANMAIL_OCP_LAB` | `0` | `1` = lab mode; needed for `OCEANMAIL_OCP_LAB_KEYS` |
+| `OCEANMAIL_OCP_LAB_KEYS` | none | lab link-key directory; set without lab mode, startup fails |
 
 A bad value fails startup. With `responder`, items that get custody are **held in the store, not delivered** to any mailbox: the hand-off from OCP store to mail delivery, and what feeds the caller side's queue, are not decided yet. Mercury serves one TNC client, so do not run the in-daemon responder and `oceanmail-ocp.service` on the same modem.
+
+## Peer authentication (ADR-026)
+
+Station #311 (slice 3 of #208) adds the `peer_auth` setting, lab link keys and the `peer_auth` field in custody records. The 0.3 HELLO that carries the handshake is slice 2 (#310), and its layout lands in the project `ocp-draft` first. Until then no session can authenticate, so:
+
+| `peer_auth` | Today (0.1/0.2 only) | With 0.3 (after #310) |
+|---|---|---|
+| `off` | 0.1/0.2 session, `unauthenticated` | no ephemeral sent, no check (lab and simulator only) |
+| `prefer` (default) | 0.1/0.2 session, `unauthenticated` | authenticate when both HELLOs list 0.3, else 0.2 marked `unauthenticated`; lab mail only |
+| `require` | every session refused | a session that does not authenticate is refused |
+
+Under `require` a negotiated version below 0.3 is answered with `ERROR 1` (`peer_auth require: peer does not authenticate`) and the session closes, right after the version check and before the sealing and band checks. Nothing moves: the caller's items stay queued with no custody. No new ERROR code is used for this. The "unknown peer key" error and the downgrade rule (both HELLOs list 0.3, one side omits `e` or fails the check: the session ends under `prefer` and `require`) come with the 0.3 HELLO.
+
+CLI: `--peer-auth off|prefer|require` on `send`, `recv`, `listen` and `station`. Daemon: `OCEANMAIL_OCP_PEER_AUTH`. A bad value fails startup. The default stays `prefer` until the S0 cost run (#312).
+
+### Lab link keys
+
+Primary's ruling (squad-ops #24): each lab run makes throwaway link keys on the machine that uses them. They are never committed, and Station refuses them outside lab mode. Lab mode is the `send`, `recv` and `listen` subcommands, or the daemon with `OCEANMAIL_OCP_LAB=1`. `oceanmail-ocp station`, the mail path, refuses `--lab-keys`.
+
+`--lab-keys DIR` (or `OCEANMAIL_OCP_LAB_KEYS`) names a directory. On first use the Station makes `DIR/<station>.secret` (mode 0600) and `DIR/<station>.pub`. The lab run copies each Station's `.pub` file into the other Station's directory. Every other `*.pub` file in the directory is a peer key, and one that does not parse fails startup.
+
+```text
+<station>.pub                         <station>.secret (mode 0600)
+oceanmail-ocp lab link key 1          oceanmail-ocp lab link secret 1
+station WKRP                          station WKRP
+key_id lab-<16 hex>                   secret <64 hex>
+public <64 hex>
+not_after <unix seconds>
+```
+
+- `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key, in hex; a file whose `key_id` does not match its key is refused.
+- The file name must match `station` (letters, digits, `-`, `_`).
+- `not_after` is one week after the key was made. An expired peer key counts as unknown (ADR-026 §5).
+- The secret half is read only from a file that group and others cannot read. It never appears in logs, errors or `Debug` output.
+- Keep lab key directories outside the repository. The Server-signed key directory (server #21) replaces these files later with no wire change.
+
+### `peer_auth` in custody records
+
+Every custody record in `custody-received.jsonl` and `custody-given.jsonl` (Station mode and the lab subcommands) carries `peer_auth`: `authenticated(<key id>)` or `unauthenticated` (ADR-026 §6). Records written before station #311 have no field and read as `unauthenticated`, as does a value that does not parse (`PeerAuthStatus::from_record`). Status text follows ADR-026 §6 (`PeerAuthStatus::custody_accepted_by`): "custody accepted by WKRP (authenticated)" or "custody accepted by a peer claiming WKRP (not authenticated)". The status API does not show this wording yet; that is a Station-ship change in `src/status_api.rs`.
 
 ## Measurement (ADR-014 rule 6)
 
@@ -77,10 +121,27 @@ Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a
 
 - **Writing.** `enqueue` writes version 2 unless it is not smaller than version 1, and then writes version 1. This applies to tiny and incompressible messages. A message over 32 MiB also stays version 1, because the delivering Station refuses to decompress past that bound. liblzma is bundled and linked statically at a pinned version (`liblzma` crate, `static` feature) and runs single-threaded, so the same message gives the same bytes. Resumed transfers and fingerprints stay stable. If compression fails, the item is queued as version 1.
 - **Fingerprint.** `fp` and the queue file name cover the item bytes as queued and sent, which for version 2 means the compressed bytes (ocp-draft §2).
-- **Relays.** Compression is end to end inside the item. Relays store and forward bytes, and only the delivering Station decompresses. Nothing changes on the wire, and HELLO does not negotiate a codec.
-- **Reading.** `deliver_pending`, the `handed_to_postfix` record and `message_id` read both versions. A version 2 message may decompress to at most 32 MiB. The Station has no configured mail size limit (`--max-item-bytes` caps item bytes on the link, not the message), so this is a fixed bound. The decoder also refuses streams that need more than 96 MiB of memory (preset 9 needs about 65 MiB). An item over either limit, or one that is not a single valid xz stream (truncated, failed check, bytes after the stream), is set aside: it stays in the store, gets one `set_aside` record and is never handed to Postfix.
+- **Relays.** Compression is end to end inside the item. Relays store and forward bytes, and only the delivering Station decompresses. Nothing changes on the wire, and HELLO does not negotiate a codec, so a sender cannot tell whether the delivering Station reads version 2 (see the upgrade order below).
+- **Reading.** `deliver_pending`, the `handed_to_postfix` record and `message_id` read both versions. A version 2 message may decompress to at most 32 MiB. The Station has no configured mail size limit (`--max-item-bytes` caps item bytes on the link, not the message), so this is a fixed bound. The decoder also refuses streams that need more than 96 MiB of memory (preset 9 needs about 65 MiB). An item over either limit, or one that is not a single valid xz stream (truncated, failed check, bytes after the stream), is set aside: it stays in the store, gets one `set_aside` record and is never handed to Postfix. The decoder verifies the check the stream declares (CRC32, CRC64 or SHA-256). A stream that declares no check is accepted, and then only the xz and LZMA2 structure guards the message. `enqueue` always writes CRC64, and the item's `fp` covers the compressed bytes as sent.
 - **Sealing.** Compression comes before sealing (ADR-009, ADR-014). Sealing (ADR-022) is not built yet. When it is, `enqueue` seals the compressed item, and the fingerprint covers the sealed bytes.
 - **Not here.** The full OMail object (project #38 target B) and a zstd-with-dictionary comparison against xz on the S0 corpus are separate work.
+
+**Upgrading to version 2 (station #226).** Version 2 is not backward compatible. A Station from before #111 reads only version 1: it sets a version 2 item aside with the reason `not a mail item (not an OCEANMAIL-MAIL 1 item)`, and its `delivered/<fp>.rejected` marker keeps the item aside after the Station is upgraded. There is no setting to turn compression off: a Station writes version 2 from the first message it queues after its upgrade.
+
+- **Order.** Upgrade every Station that receives OCP mail before any Station that sends to it is upgraded. In a network where every Station both sends and receives, upgrade them all before mail flows again, or hold mail on the upgraded Stations (stop `oceanmail-ocp`) until the rest are upgraded. Mail queued before an upgrade stays version 1 and still delivers.
+- **Recovery.** On a Station that set version 2 items aside before its upgrade, upgrade it first, then remove only those items' markers. The next pass checks each item again and hands it to Postfix. The earlier `set_aside` records stay in the log. With the packaged spool:
+
+  ```sh
+  cd /var/spool/oceanmail/ocp
+  for m in delivered/*.rejected; do
+    fp=${m#delivered/}; fp=${fp%.rejected}
+    grep -qx 'not a mail item (not an OCEANMAIL-MAIL 1 item)' "$m" &&
+      [ "$(head -n 1 "in/$fp")" = 'OCEANMAIL-MAIL 2' ] &&
+      rm -- "$m"
+  done
+  ```
+
+  An item that the upgraded Station cannot read either (over a limit, or not valid xz) is set aside again with a new `set_aside` record.
 
 ## Station spool evidence records
 
@@ -88,9 +149,9 @@ Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a
 
 | File | Written by | Fields |
 |---|---|---|
-| `state/custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, optional `message_id` |
-| `state/custody-given.jsonl` | caller path (`record_call`), per item pulled from the peer | `peer`, `fp`, `status`, `repeat`, `direction` (`pulled`) |
-| `state/custody-given.jsonl` (same file) | responder path (`record_answer`, via `ocp::append_custody_given`), per item a calling peer handed over | `peer`, `fp`, `status`, `repeat`, `impl`, `direction` (`answered`) |
+| `state/custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, `peer_auth`, optional `message_id` |
+| `state/custody-given.jsonl` | caller path (`record_call`), per item pulled from the peer | `peer`, `fp`, `status`, `repeat`, `direction` (`pulled`), `peer_auth` |
+| `state/custody-given.jsonl` (same file) | responder path (`record_answer`, via `ocp::append_custody_given`), per item a calling peer handed over | `peer`, `fp`, `status`, `repeat`, `impl`, `direction` (`answered`), `peer_auth` |
 | `state/handed-to-postfix.jsonl` | `deliver_pending`, per item handed to Postfix | `fp`, `sender`, `rcpts`, `evidence` (`handed_to_postfix`), optional `message_id` |
 | `state/handoff-exceptions.jsonl` | `deliver_pending`, per item set aside | `fp`, `evidence` (`set_aside`), `reason` |
 | `state/handoff-exceptions.jsonl` (same file) | `deliver_pending`, per distinct `sendmail` error for an item | `fp`, `evidence` (`handoff_failed`), `error` |

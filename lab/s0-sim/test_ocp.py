@@ -10,6 +10,7 @@ captured output, or two pipes joining a caller and a responder in threads.
 import io
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -17,6 +18,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ocp  # noqa: E402
+import ocp_rx  # noqa: E402
+import s0lib  # noqa: E402
 from ocp import (BYE, CUSTODY, END, ERROR, HELLO, ITEM, OFFER, WANT, fingerprint,  # noqa: E402
                  hello, msg, uvarint)
 
@@ -320,6 +323,72 @@ class EndToEnd(Base):
         res, recs = self.run_pair([b"m" * 50], accept={1}, band=2)
         self.assertEqual(res, {"send": 5, "recv": 5})
         self.assertEqual(recs, [])
+
+
+class ReceiverAccounting(unittest.TestCase):
+    """ocp_rx: ITEM bytes a receiver got more than once, from captured streams."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.n = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def cap(self, raw):
+        p = os.path.join(self.tmp, "c%03d.down" % self.n)
+        self.n += 1
+        with open(p, "wb") as f:
+            f.write(raw)
+        return p
+
+    def test_resume_from_held_offset_counts_nothing_twice(self):
+        d = os.urandom(20000)
+        head = hello("N0", 1, 0) + offer([d])
+        cut = item(0, 8192, d[8192:16384])
+        s1 = self.cap(head + item(0, 0, d[:8192]) + cut[:100])  # link lost mid-frame
+        s2 = self.cap(head + item(0, 8192, d[8192:16384]) + item(0, 16384, d[16384:]) + msg(END))
+        r = ocp_rx.resent_item_bytes([s1, self.cap(b""), s2])
+        self.assertEqual(r["sessions"], 2)
+        self.assertEqual(r["resent_item_bytes_received"], 0)
+        self.assertEqual(r["unique_item_bytes_received"], 20000)
+        self.assertEqual(r["partial_frame_bytes"], 100)
+        self.assertEqual(r["parse_errors"], 0)
+
+    def test_bytes_received_again_are_counted(self):
+        d, e = os.urandom(10000), os.urandom(300)
+        s1 = self.cap(hello("N0", 1, 0) + offer([d]) + item(0, 0, d[:8192]))
+        # next session offers in another order and restarts d from offset 4096
+        s2 = self.cap(hello("N0", 1, 0) + offer([e, d]) + item(1, 4096, d[4096:]) + item(0, 0, e))
+        r = ocp_rx.resent_item_bytes([s1, s2])
+        self.assertEqual(r["resent_item_bytes_received"], 8192 - 4096)
+        self.assertEqual(r["unique_item_bytes_received"], 10300)
+        self.assertEqual(r["item_bytes_received"], 8192 + 5904 + 300)
+
+    def test_item_outside_offer_is_a_parse_error(self):
+        r = ocp_rx.resent_item_bytes([self.cap(offer([b"x" * 10]) + item(3, 0, b"x"))])
+        self.assertEqual(r["parse_errors"], 1)
+
+    def test_proxy_captures_down_bytes_per_connection(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        prx = s0lib.CountingProxy(0, srv.getsockname()[1], "N1-data", capture_dir=self.tmp)
+        try:
+            c = socket.create_connection(("127.0.0.1", prx.ln.getsockname()[1]))
+            u, _ = srv.accept()
+            u.sendall(b"down bytes")
+            c.sendall(b"up")
+            self.assertEqual(u.recv(2), b"up")
+            self.assertEqual(c.recv(10), b"down bytes")
+            u.close()
+            self.assertEqual(c.recv(1), b"")
+            c.close()
+        finally:
+            prx.close()
+            srv.close()
+        with open(prx.captures()[0], "rb") as f:
+            self.assertEqual(f.read(), b"down bytes")
 
 
 if __name__ == "__main__":

@@ -36,13 +36,33 @@ Historical handoff files remain useful for evidence lineage and design history, 
 - [`PHASE4_STORAGE_SECURITY.md`](PHASE4_STORAGE_SECURITY.md) — accepted Phase 4 encryption-at-rest, user-key-separation, and production storage security gate.
 - [`UPSTREAM_BASELINE.md`](UPSTREAM_BASELINE.md) — Mercury upstream baseline, removed HERMES/UUCP inputs, and research basis.
 - [`OCP_RUST.md`](OCP_RUST.md) — the Station's OCP implementation (mail path since #93).
+- [`OCP_TWO_STATION_LAB.md`](OCP_TWO_STATION_LAB.md) — laboratory runbook: two packaged Stations exchanging mail over OCP through a shared lab modem; integration evidence only, no RF.
+- [`LEASE_CONTROLLER.md`](LEASE_CONTROLLER.md) — ADR-008 lease controller and its classification, route-admission, Band 2 fairness and scheduling-harness slices; library only, not wired into the daemon.
+- [`STATION_POLICY_DEFAULTS.md`](STATION_POLICY_DEFAULTS.md) — provisional, unmeasured defaults for scheduler, delivery-repair and radio-borrow tuning values, and their environment overrides.
+- [`RADIO_BORROWING.md`](RADIO_BORROWING.md) — ADR-012 §4 decision rules for borrowing the boat's shared SSB (profiles R1/R2); decision half only, STATIC/UNIT evidence, not RF permission.
+- [`PHASE4J_AUTH_FOUNDATION.md`](PHASE4J_AUTH_FOUNDATION.md) — loopback-only laboratory authentication foundation (server-derived identity endpoints); not production identity.
+- [`DEVICE_PAIRING.md`](DEVICE_PAIRING.md) — ADR-013 crew-device pairing, device-key access tokens, admin device management and the optional TLS LAN listener.
+- [`STATION_STATUS_API.md`](STATION_STATUS_API.md) — laboratory read API for link/radio status and the evidence trail; no write paths.
+- [`STATION_WEB_UI.md`](STATION_WEB_UI.md) — built-in read-only Station web UI preview (operator overview, compact watch) and the lab-host runbook.
+- [`ARCHITECTURE_SUPPORT.md`](ARCHITECTURE_SUPPORT.md) — supported build targets (x86_64 for development/CI, aarch64 for onboard Stations) and how CI covers both.
+- [`DEPLOYMENT_HARDWARE_NETWORKING.md`](DEPLOYMENT_HARDWARE_NETWORKING.md) — Station role model, reference hardware profiles and networking behavior (local AP, not a general Internet router).
+- [`DEVELOPMENT_ENVIRONMENT.md`](DEVELOPMENT_ENVIRONMENT.md) — Debian/Linux as the default Station development and integration environment.
+- [`PUBLIC_CI.md`](PUBLIC_CI.md) — public PR CI: hosted runners, fork-PR safety, pinned actions and what passing checks does not accept.
+- [`RECOVERABLE_APPLIANCE_PROPOSAL.md`](RECOVERABLE_APPLIANCE_PROPOSAL.md) — **proposed**, not accepted: a self-contained, recoverable Linux appliance layout (A/B system slots) for marine Stations.
 - [`testing-hardware-acquisition-plan.md`](testing-hardware-acquisition-plan.md) — current staged validation/hardware-acquisition planning from virtual testing through RF and maritime field trials. It is a plan, **not authorization to start physical-radio Phase 5**, and its RF/unattended language is qualified by the U.S. HF regulatory constraints below.
 - [`PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md) — Station-specific privacy/history/licensing/provenance gates that must be reviewed before any repository publication decision.
 - [`OCEANMAIL_0_2_PRODUCT_STATION_DECISIONS.md`](OCEANMAIL_0_2_PRODUCT_STATION_DECISIONS.md) — Station-specific Client/Station/Server and management decisions, subject to the project-spine decision ledger where program-level semantics have since been centralized.
 - [`research/RADIO_RENDEZVOUS_AND_LINK_REQUIREMENTS.md`](research/RADIO_RENDEZVOUS_AND_LINK_REQUIREMENTS.md) — deferred RF/rendezvous/link research, not current proof requirements.
 - [`research/SINGLE_RADIO_OPERATIONAL_BASELINE.md`](research/SINGLE_RADIO_OPERATIONAL_BASELINE.md) — retained one-HF-transceiver functional baseline for future scheduler/rendezvous work; multi-radio remains an optimization, not a baseline dependency.
 - [`research/US_HF_REGULATORY_CONSTRAINTS.md`](research/US_HF_REGULATORY_CONSTRAINTS.md) — Station-specific engineering constraints derived from the project-spine FCC/Part 80 workstream; explicitly qualifies older OTA/unattended test-plan language and does not itself constitute legal authorization.
+
+## Historical documents
+
+Kept for evidence lineage and design history. They are superseded and are not current authority.
+
 - [`CURRENT_HANDOFF_2026-09-04.md`](CURRENT_HANDOFF_2026-09-04.md) — historical handoff retained as a pointer to the live status document and Git history.
+- [`UPSTREAM_RECONCILIATION.md`](UPSTREAM_RECONCILIATION.md) — HERMES/Mercury reconciliation of 2026-09-26; HERMES and UUCP were removed when the Station moved to OCP only (2026-12-08).
+- [`quality/S1-MEASUREMENT.md`](quality/S1-MEASUREMENT.md) — S1 measured source report from 2026-09-22; historical results, not current-commit evidence.
 
 ## Program decisions Station must consume
 

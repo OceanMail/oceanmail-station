@@ -10,3 +10,9 @@
 # --max-item-bytes N (refuse inbound OCP items larger than N bytes, in both
 # directions; unset or 0 = no limit, which is the default).
 #OCP_OPTS="--poll-s 30 --pull-s 3600"
+# Largest item, in bytes as queued (the unit of --max-item-bytes), that the
+# Postfix ocp transport (oceanmail-ocp enqueue) queues for a peer. A larger
+# message bounces to its sender here instead of being refused over the air.
+# Set it to the smallest --max-item-bytes your peers use. Read by enqueue
+# itself, not by the service; unset or 0 = no limit, which is the default.
+#OCP_ENQUEUE_MAX_ITEM_BYTES=

@@ -68,8 +68,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: OCP prototype unit tests (no Mercury)
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py
+      - name: OCP prototype and Mercury TNC adapter unit tests (no Mercury)
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py
 
   smoke:
     if: github.event_name == 'pull_request'
@@ -288,6 +288,17 @@ jobs:
                 "completion", r["completion"], "airtime_s/KB", r["airtime_s_per_delivered_kb"],
                 "airtime_total_s", t.get("airtime_total_s"),
                 "attempts", [[(x["rc"], x["wall_s"]) for x in h["attempts"]] for h in r.get("hop_results", [])])
+          # Delivered rate per hop as annotations: job logs and artifacts are not
+          # readable from agent sessions, check-run annotations are (squad-ops #3).
+          name = sys.argv[1].rsplit("/", 1)[-1][:-5]
+          late = (r.get("sim_final") or {}).get("late_blocks")
+          for h in r.get("hop_results", []):
+              down = ((h.get("tnc_bytes") or {}).get(h.get("to")) or {}).get("down") or 0
+              bps = down * 8 / h["virtual_s"] if h.get("virtual_s") else None
+              print("::notice title=s0 rate %s hop %d::%s->%s delivered %d B in %.1f virtual s = %s bps; "
+                    "completion %s; late_blocks %s" % (
+                        name, h["hop"], h["from"], h["to"], down, h.get("virtual_s") or 0,
+                        "%.1f" % bps if bps is not None else "n/a", r.get("completion"), late))
           PY
           done
       - name: Results into the job log (base64 tar.gz between markers)
