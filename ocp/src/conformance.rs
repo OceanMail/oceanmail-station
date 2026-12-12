@@ -865,7 +865,7 @@ mod vectors_v03 {
             .collect()
     }
 
-    /// The caller's items (one in several ITEM messages, one empty) and the
+    /// The caller's items (600, 0 and 40 bytes; the empty one has no ITEM) and the
     /// responder's return item; the same bytes as the session tests' `item`.
     fn item(len: usize, seed: u8) -> OutItem {
         OutItem {
