@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! OCP 0.3 peer authentication handshake (ADR-026, option B). Standalone:
-//! nothing in the session uses this module yet (station #253, slice 1 of
-//! #208). Wire encoding, the per-message tag on OCP frames and the
-//! `peer_auth` policy are later slices (#254, #255).
+//! OCP 0.3 peer authentication handshake (ADR-026, option B), station #253
+//! (slice 1 of #208). The session runs it when both HELLOs list 0.3
+//! (station #310); the byte layout is `ocp-draft` §9.
 //!
 //! The handshake is `Noise_KK_25519_ChaChaPoly_SHA256` (Noise revision 34)
 //! with the two documented ADR-026 extensions:

@@ -41,6 +41,7 @@ pub mod scheduling_state;
 pub mod station_policy;
 pub mod status_api;
 pub mod submission;
+pub mod web_ui;
 
 #[cfg(test)]
 mod loopback_guard_tests {

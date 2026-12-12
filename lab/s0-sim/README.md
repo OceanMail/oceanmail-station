@@ -12,14 +12,24 @@ transport A ─ TCP ─ [counting proxy] ─ Mercury A (-x sock) ┐
 transport B ─ TCP ─ [counting proxy] ─ Mercury B (-x sock) ┘  one Watterson channel per direction
 ```
 
-- **Mercury `-x sock`** is Mercury's own framed, virtual-clock lockstep bench transport (`audioio/sock_wire.h` at the pin). The simulator owns time: each Mercury instance only advances when it is handed a 20 ms audio block. `s0sim.py` paces virtual time to wall clock (1×) because the transport above Mercury (OCP) runs on wall-clock timers. Every run records `late_blocks` / `max_late_ms`; a run that fell behind real time is visible, not hidden.
+- **Mercury `-x sock`** is Mercury's own framed, virtual-clock lockstep bench transport (`audioio/sock_wire.h` at the pin). The simulator owns time: each Mercury instance only advances when it is handed a 20 ms audio block. `s0sim.py` paces virtual time to wall clock (1×) because the transport above Mercury (OCP) runs on wall-clock timers. Every run records `late_blocks` / `max_late_ms`; a run that fell behind real time is visible, not hidden. `summarize.py` discards any run with `late_blocks > 0` from the CSV and tables and lists it under "Discarded runs" (pre-RF gate SIM-5).
 - **Channel model:** Mercury's `utils/watterson_test` (Watterson multipath + Gaussian Doppler + AWGN, CCIR 520 / ITU-R F.1487 presets), one process per direction with its own fading seed, so forward and reverse paths fade independently.
-- **Profiles** (`s0lib.PROFILES`): `good` = CCIR Good (0.5 ms, 0.1 Hz) at 15 dB in-burst SNR3k; `moderate` = CCIR Moderate (1 ms, 0.5 Hz) at 8 dB; `poor` = CCIR Poor (2 ms, 1 Hz) at 3 dB; `awgn-clean` for plumbing checks. SNR is set through `--No`: with Mercury's default drive level, in-burst SNR3k = −No − 10.6 dB (calibrated 2026-12-05 from the channel model's own SNR3k report, corrected for duty cycle as Mercury's `socksim_test.go` does).
+- **Profiles** (`s0lib.PROFILES`): `good` = CCIR Good (0.5 ms, 0.1 Hz) at 15 dB in-burst SNR3k; `moderate` = CCIR Moderate (1 ms, 0.5 Hz) at 8 dB; `poor` = CCIR Poor (2 ms, 1 Hz) at 3 dB; `tier01` = CCIR Poor at 0 dB, for ADR-007 Tier 0-1 runs (below); `awgn-clean` for plumbing checks. SNR is set through `--No`: with Mercury's default drive level, in-burst SNR3k = −No − 10.6 dB (calibrated 2026-12-05 from the channel model's own SNR3k report, corrected for duty cycle as Mercury's `socksim_test.go` does).
 - **Airtime ground truth:** every block in which a Mercury instance reports PTT on is counted as that station's airtime, measured in the simulator, outside Mercury. Channel occupancy (first key-up to last key-down of a hop) comes from the same keying log.
 - **Byte counts:** a counting proxy sits between each transport and its Mercury TNC (control + data port), so every arm is measured at the same boundary.
 - **Dropouts:** `blackout <link|all> <seconds>` on the sim control socket feeds silence into the channel(s); the far end hears only noise. Used for the forced-drop resume test.
 - **Re-sent bytes (station #114):** arm C4 captures every byte Mercury hands each node on its data port, one file per data connection, and `ocp_rx.py` replays them. `resent_item_bytes_received` counts ITEM bytes a node got at offsets of an item it had already received; `receiver_items` gives it per node with `partial_frame_bytes` (a frame cut off by link loss, never delivered to OCP, not counted) and `parse_errors` (if any, the total is `null`). `tnc_write_excess_bytes` (named `resume_waste_bytes` in results written before station #114, which are not rewritten) is what the sender wrote to its TNC beyond the object bytes; it includes bytes Mercury discarded from its transmit buffer on link loss, which never went on air, so it is not a re-send count. Airtime spent on bytes the receiver already held is not measured: the simulator times keying per block, not per byte.
 - **Multi-hop:** nodes are joined by a list of links; a node hears every neighbour that is keyed. Short chains run each hop as its own simulated HF link.
+
+## ADR-007 Tier 0-1 profile (`tier01`)
+
+`tier01` (station #213, gate SIM-1) is for runs that need the link in ADR-007 capacity Tier 0 or 1, a delivered rate below 0.3 kbps (`TierThresholds::adr007_initial()`: Tier 1 from 0.1 kbps, Tier 2 from 0.3 kbps). It keeps CCIR Poor fading and drops the in-burst SNR3k to 0 dB, so Mercury stays in its most robust modes. Use it like any other profile, for example for SCH-3 runs:
+
+```sh
+sudo -E python3 lab/s0-sim/arm_c4.py --impl rust --profile tier01 --workload small --out /tmp/t01.json
+```
+
+Delivered rate for a hop = the receiver's TNC data-port bytes (`tnc_bytes.<rx>.down`) x 8 / the hop's `virtual_s`. That is bytes Mercury handed up, so it includes OCP framing. Measured: see the PR that added the profile (S0 dispatch). SIMULATOR only, never on-air evidence. Re-measure after any Mercury pin change, because the rate comes from Mercury's mode choice at this SNR, not from the profile itself.
 
 ## Arms
 
@@ -72,7 +82,12 @@ forced-drop and two-way runs. SIMULATOR evidence only.
 
 `arm_calls.py` runs the two S0 backlog scenarios of the measurement plan
 (section 5.5). SIMULATOR evidence only. Results use schema
-`oceanmail-s0-calls-1`, not the arm result schema, so `summarize.py` skips them.
+`oceanmail-s0-calls-1`, not the arm result schema. `summarize.py` gives them
+their own tables (connect-call cost and window contention) after the arm
+tables, and leaves the arm CSV and tables as they were. The SIM-5 rule applies
+to them too: a calls result with `late_blocks > 0` is left out and listed under
+"Discarded runs". A result file with any other schema is skipped, with one line
+on stderr naming it.
 
 ```sh
 sudo -E python3 lab/s0-sim/arm_calls.py call-cost --profile poor --snr-db -3 --calls 30 --out cc.json

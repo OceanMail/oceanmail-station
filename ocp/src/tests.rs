@@ -816,6 +816,180 @@ fn config_responder() {
     assert_eq!(r.accepted_bands, [true, true, false, true]);
 }
 
+// --- config from the process environment (#222) -----------------------------------------------
+
+/// Serializes every test that reads or writes `OCEANMAIL_OCP*` in the process
+/// environment, so parallel tests never see each other's values.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f` with exactly `set` as the process's `OCEANMAIL_OCP*` variables
+/// (plus `extra`, which must not start with the prefix), then put the
+/// environment back as it was.
+fn with_ocp_env<T>(set: &[(&str, &str)], extra: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k.starts_with(super::ENV_MODE))
+        .collect();
+    for (k, _) in &saved {
+        std::env::remove_var(k);
+    }
+    for (k, v) in set.iter().chain(extra) {
+        std::env::set_var(k, v);
+    }
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    for (k, _) in set.iter().chain(extra) {
+        std::env::remove_var(k);
+    }
+    for (k, v) in &saved {
+        std::env::set_var(k, v);
+    }
+    out.unwrap_or_else(|p| std::panic::resume_unwind(p))
+}
+
+#[test]
+fn config_from_env_reads_only_ocp_variables() {
+    let set = [
+        ("OCEANMAIL_OCP", "responder"),
+        ("OCEANMAIL_OCP_MYCALL", "N1"),
+        ("OCEANMAIL_OCP_SEALING", "1"),
+        ("OCEANMAIL_OCP_BAND", "0"),
+        ("OCEANMAIL_OCP_ACCEPT_BANDS", "0,3"),
+        ("OCEANMAIL_OCP_TNC_PORT", "9100"),
+        ("OCEANMAIL_OCP_STORE", "/srv/ocp-store"),
+        ("OCEANMAIL_OCP_GUARD_SECONDS", "120"),
+        ("OCEANMAIL_OCP_MAX_ITEM_BYTES", "65536"),
+    ];
+    // Look-alikes outside the prefix: each would change the result (or
+    // fail it) if from_env read it.
+    let extra = [
+        ("X_OCEANMAIL_OCP_BAND", "7"),
+        ("OCEANMAIL_OC", "yes"),
+        ("OCEANMAIL_STORE", "/elsewhere"),
+    ];
+    let state = Path::new("/state");
+    let from_env = with_ocp_env(&set, &extra, || OcpConfig::from_env(state)).unwrap();
+    let from_vars = OcpConfig::from_vars(&vars(&set), state).unwrap();
+    assert_eq!(from_env, from_vars);
+    assert_eq!(from_env.mode, OcpMode::Responder);
+    assert_eq!(from_env.mycall, "N1");
+    assert!(from_env.sealing);
+    assert_eq!(from_env.band, 0);
+    assert_eq!(from_env.accepted_bands, [true, false, false, true]);
+    assert_eq!(from_env.tnc_port, 9100);
+    assert_eq!(from_env.store_dir, Path::new("/srv/ocp-store"));
+    assert_eq!(from_env.guard, Duration::from_secs(120));
+    assert_eq!(from_env.max_item_bytes, Some(65536));
+}
+
+#[test]
+fn config_from_env_matches_from_vars_when_off_or_bad() {
+    let state = Path::new("/state");
+    // Nothing set: off, with the packaged defaults.
+    let off = with_ocp_env(&[], &[("OCEANMAIL_OC", "responder")], || {
+        OcpConfig::from_env(state)
+    })
+    .unwrap();
+    assert_eq!(off, OcpConfig::from_vars(&HashMap::new(), state).unwrap());
+    assert_eq!(off.mode, OcpMode::Off);
+    assert_eq!(off.store_dir, Path::new("/state/ocp-store"));
+    // A bad value fails closed through from_env with the same error.
+    let bad = [("OCEANMAIL_OCP", "yes")];
+    let e = with_ocp_env(&bad, &[], || OcpConfig::from_env(state)).unwrap_err();
+    assert_eq!(e, OcpConfig::from_vars(&vars(&bad), state).unwrap_err());
+}
+
+// --- responder custody log (#222) ---------------------------------------------------------------
+
+fn custody_log_lines(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn custody_log_empty_report_writes_nothing() {
+    let dir = temp_dir("custody-log-empty");
+    let store = ItemStore::open(dir.join("store")).unwrap();
+    let (_, rep) = pair(
+        &CallerConfig::new("N0", 1, false),
+        &[],
+        &ResponderConfig::new("N1", 1, false),
+        &store,
+    )
+    .await;
+    assert!(rep.custody_given.is_empty());
+    let log = dir.join("ocp-custody-given.jsonl");
+    super::append_custody_given(&log, &rep).unwrap();
+    assert!(!log.exists(), "an empty report must not create the log");
+    // An existing log is left byte-for-byte as it was.
+    std::fs::write(&log, b"{\"keep\":1}\n").unwrap();
+    super::append_custody_given(&log, &rep).unwrap();
+    assert_eq!(std::fs::read(&log).unwrap(), b"{\"keep\":1}\n");
+}
+
+#[tokio::test]
+async fn custody_log_appends_one_line_per_record() {
+    let dir = temp_dir("custody-log");
+    let store = ItemStore::open(dir.join("store")).unwrap();
+    let ccfg = CallerConfig::new("N0", 1, false);
+    let rcfg = ResponderConfig::new("N1", 1, false);
+    let items = [item(300, 1, 1), item(40, 2, 1)];
+    let log = dir.join("ocp-custody-given.jsonl");
+
+    let (_, first) = pair(&ccfg, &items, &rcfg, &store).await;
+    assert_eq!(first.custody_given.len(), 2);
+    super::append_custody_given(&log, &first).unwrap();
+    let after_first = std::fs::read_to_string(&log).unwrap();
+    let lines = custody_log_lines(&log);
+    assert_eq!(lines.len(), 2);
+    for (line, ev) in lines.iter().zip(&first.custody_given) {
+        let obj = line.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "direction",
+                "fp",
+                "impl",
+                "peer",
+                "peer_auth",
+                "repeat",
+                "status",
+                "ts"
+            ]
+        );
+        assert_eq!(line["peer"], "N0");
+        // ADR-026 §6 (#311): no link keys in this pair, so unauthenticated.
+        assert_eq!(line["peer_auth"], "unauthenticated");
+        assert_eq!(line["fp"], ev.fp.as_str());
+        assert_eq!(line["status"], CustodyStatus::Stored as u8);
+        assert_eq!(line["repeat"], false);
+        assert_eq!(line["impl"], "rust");
+        assert_eq!(line["direction"], "answered");
+        assert!(line["ts"].as_f64().unwrap() > 0.0);
+    }
+
+    // The same items again: held already, so custody is repeated. The second
+    // call appends after the first two lines rather than truncating them.
+    let (_, second) = pair(&ccfg, &items, &rcfg, &store).await;
+    assert_eq!(second.custody_given.len(), 2);
+    super::append_custody_given(&log, &second).unwrap();
+    let all = std::fs::read_to_string(&log).unwrap();
+    assert!(all.starts_with(&after_first), "first lines kept as written");
+    let lines = custody_log_lines(&log);
+    assert_eq!(lines.len(), 4);
+    for (line, ev) in lines[2..].iter().zip(&second.custody_given) {
+        assert_eq!(line["fp"], ev.fp.as_str());
+        assert_eq!(line["repeat"], true);
+        assert_eq!(line["direction"], "answered");
+    }
+    assert_eq!(lines[0]["fp"], lines[2]["fp"]);
+    assert_eq!(lines[1]["fp"], lines[3]["fp"]);
+}
+
 // --- store size limit ------------------------------------------------------------------------
 
 #[tokio::test]
@@ -898,6 +1072,59 @@ async fn caller_refuses_pulled_items_over_its_size_limit() {
     .await;
     assert_eq!(c.wanted_from_peer, 1);
     assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+// --- receiver admission check (station #187) -------------------------------------------
+
+#[tokio::test]
+async fn admit_refusal_gives_custody_2_on_both_paths_and_writes_nothing() {
+    let (cd, rd) = (temp_dir("admit-c"), temp_dir("admit-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let up = vec![item(50, 1, 1), item(60, 2, 1)];
+    let down = vec![item(70, 3, 1), item(80, 4, 1)];
+    // Each side admits only items under 55 / 75 bytes.
+    let r_admit = |e: &OfferEntry| e.size < 55;
+    let c_admit = |e: &OfferEntry| e.size < 75;
+    let (c, r) = exchange(
+        &CallerConfig::new("BOAT", 1, false),
+        &up,
+        Some(Inbox::admitting(&cstore, &c_admit)),
+        &ResponderConfig::new("SHORE", 1, false),
+        Inbox::admitting(&rstore, &r_admit),
+        &down,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.end, SessionEnd::Complete);
+    // Responder path: the second item is refused, not wanted, not written.
+    assert_eq!(
+        c.custody,
+        vec![Some(CustodyStatus::Stored), Some(CustodyStatus::Refused)]
+    );
+    assert_eq!(r.wanted, 1);
+    assert_eq!(c.item_bytes_sent, 50);
+    assert_eq!(rstore.have(&wire::fingerprint(&up[1].data)), 0);
+    assert!(!rstore.is_complete(&wire::fingerprint(&up[1].data)));
+    // Caller (0.2 pull) path: the same.
+    assert_eq!(c.wanted_from_peer, 1);
+    assert_eq!(
+        r.outbound_custody,
+        vec![Some(CustodyStatus::Stored), Some(CustodyStatus::Refused)]
+    );
+    assert_eq!(r.item_bytes_sent, 70);
+    assert_eq!(cstore.have(&wire::fingerprint(&down[1].data)), 0);
+    assert!(!cstore.is_complete(&wire::fingerprint(&down[1].data)));
+    // Both refusals are in the custody-given records.
+    assert!(r
+        .custody_given
+        .iter()
+        .any(|e| e.size == 60 && e.status == CustodyStatus::Refused));
+    assert!(c
+        .custody_given
+        .iter()
+        .any(|e| e.size == 80 && e.status == CustodyStatus::Refused));
     cleanup(&cd);
     cleanup(&rd);
 }
@@ -1027,10 +1254,12 @@ async fn selection_leaves_items_offered_for_later() {
     let ci = Inbox {
         store: &cstore,
         select: &small,
+        admit: None,
     };
     let ri = Inbox {
         store: &rstore,
         select: &small,
+        admit: None,
     };
     let (c, r) = exchange(&ccfg, &up, Some(ci), &rcfg, ri, &down).await;
     assert_eq!(c.end, SessionEnd::Complete);
@@ -1381,4 +1610,1070 @@ async fn zero_length_item_with_wrong_fingerprint_is_a_mismatch() {
         vec![(0, CustodyStatus::Mismatch)]
     );
     cleanup(&dir);
+}
+
+// --- peer_auth policy (ADR-026 §4-§6, station #311) ------------------------------------
+
+use super::session::{PeerAuth, PeerAuthStatus, AUTH_VERSION};
+
+#[tokio::test]
+async fn peer_auth_off_and_prefer_run_unauthenticated_0_2() {
+    let dir = temp_dir("pa-prefer");
+    let store = ItemStore::open(&dir).unwrap();
+    let items = vec![item(10, 1, 1)];
+    for (cp, rp) in [
+        (PeerAuth::Prefer, PeerAuth::Prefer),
+        (PeerAuth::Off, PeerAuth::Prefer),
+        (PeerAuth::Prefer, PeerAuth::Off),
+    ] {
+        let mut ccfg = CallerConfig::new("N0", 1, false);
+        ccfg.peer_auth = cp;
+        let mut rcfg = ResponderConfig::new("N1", 1, false);
+        rcfg.peer_auth = rp;
+        let (c, r) = pair(&ccfg, &items, &rcfg, &store).await;
+        assert_eq!(c.end, SessionEnd::Complete, "{cp} / {rp}");
+        assert_eq!(r.end, SessionEnd::Complete, "{cp} / {rp}");
+        assert!(c.all_stored());
+        assert_eq!(c.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    }
+    cleanup(&dir);
+}
+
+#[test]
+fn peer_auth_default_is_prefer() {
+    assert_eq!(PeerAuth::default(), PeerAuth::Prefer);
+    assert_eq!(
+        CallerConfig::new("N0", 1, false).peer_auth,
+        PeerAuth::Prefer
+    );
+    assert_eq!(
+        ResponderConfig::new("N1", 1, false).peer_auth,
+        PeerAuth::Prefer
+    );
+    assert!(wire::SUPPORTED_VERSIONS.contains(&AUTH_VERSION));
+}
+
+#[tokio::test]
+async fn peer_auth_require_responder_refuses_0_2_caller() {
+    let dir = temp_dir("pa-req-r");
+    let store = ItemStore::open(&dir).unwrap();
+    let items = vec![item(10, 1, 1)];
+    let ccfg = CallerConfig::new("N0", 1, false);
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.peer_auth = PeerAuth::Require;
+    let (c, r) = pair(&ccfg, &items, &rcfg, &store).await;
+    assert!(
+        matches!(r.end, SessionEnd::SentError { code: 1, .. }),
+        "{}",
+        r.end
+    );
+    assert!(
+        matches!(c.end, SessionEnd::PeerError { code: 1, .. }),
+        "{}",
+        c.end
+    );
+    // Nothing moved: the item stays queued at the caller, no custody.
+    assert_eq!(c.custody, vec![None]);
+    assert!(r.custody_given.is_empty());
+    assert_eq!(c.item_bytes_sent, 0);
+    assert!(store
+        .read_complete(&wire::fingerprint(&items[0].data))
+        .is_err());
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn peer_auth_require_caller_refuses_0_2_responder() {
+    let dir = temp_dir("pa-req-c");
+    let store = ItemStore::open(&dir).unwrap();
+    let items = vec![item(10, 1, 1)];
+    let mut ccfg = CallerConfig::new("N0", 1, false);
+    ccfg.peer_auth = PeerAuth::Require;
+    let rcfg = ResponderConfig::new("N1", 1, false);
+    let (c, r) = pair(&ccfg, &items, &rcfg, &store).await;
+    assert!(
+        matches!(c.end, SessionEnd::SentError { code: 1, .. }),
+        "{}",
+        c.end
+    );
+    assert!(
+        matches!(r.end, SessionEnd::PeerError { code: 1, .. }),
+        "{}",
+        r.end
+    );
+    assert_eq!(c.custody, vec![None]);
+    assert_eq!(c.item_bytes_sent, 0);
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn peer_auth_require_refuses_before_sealing_and_band_checks() {
+    // A 0.1 HELLO with the wrong sealing flag and a refused band: `require`
+    // answers ERROR 1 (version refusal) first, as ERROR 1 precedes 2 and 3.
+    let dir = temp_dir("pa-order");
+    let store = ItemStore::open(&dir).unwrap();
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.peer_auth = PeerAuth::Require;
+    let (rep, out) = responder_on_bytes(&rcfg, &store, &hello("N0", 3, true)).await;
+    assert_eq!(last_error(&out), Some(wire::ERR_NO_COMMON_VERSION));
+    assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+    cleanup(&dir);
+}
+
+#[test]
+fn peer_auth_parses_and_prints() {
+    for p in [PeerAuth::Off, PeerAuth::Prefer, PeerAuth::Require] {
+        assert_eq!(p.to_string().parse::<PeerAuth>(), Ok(p));
+    }
+    assert!("Require".parse::<PeerAuth>().is_err());
+    assert!("".parse::<PeerAuth>().is_err());
+}
+
+#[test]
+fn peer_auth_status_in_records_and_wording() {
+    let auth = PeerAuthStatus::Authenticated {
+        key_id: "lab-0123456789abcdef".into(),
+    };
+    let j = serde_json::json!({ "peer_auth": auth });
+    assert_eq!(j["peer_auth"], "authenticated(lab-0123456789abcdef)");
+    assert_eq!(PeerAuthStatus::from_record(&j), auth);
+    let j = serde_json::json!({ "peer_auth": PeerAuthStatus::Unauthenticated });
+    assert_eq!(j["peer_auth"], "unauthenticated");
+    assert_eq!(
+        PeerAuthStatus::from_record(&j),
+        PeerAuthStatus::Unauthenticated
+    );
+    // Records from before #311, and anything that does not parse, read as
+    // unauthenticated.
+    for rec in [
+        serde_json::json!({"peer": "WKRP", "fp": "00", "status": 0}),
+        serde_json::json!({"peer_auth": "authenticated()"}),
+        serde_json::json!({"peer_auth": "authenticated(a)(b)"}),
+        serde_json::json!({"peer_auth": "authenticated"}),
+        serde_json::json!({"peer_auth": true}),
+    ] {
+        assert_eq!(
+            PeerAuthStatus::from_record(&rec),
+            PeerAuthStatus::Unauthenticated,
+            "{rec}"
+        );
+    }
+    assert_eq!(
+        auth.custody_accepted_by("WKRP"),
+        "custody accepted by WKRP (authenticated)"
+    );
+    assert_eq!(
+        PeerAuthStatus::Unauthenticated.custody_accepted_by("WKRP"),
+        "custody accepted by a peer claiming WKRP (not authenticated)"
+    );
+}
+
+#[tokio::test]
+async fn custody_given_log_carries_peer_auth() {
+    let dir = temp_dir("pa-log");
+    let store = ItemStore::open(&dir).unwrap();
+    let items = vec![item(10, 1, 1)];
+    let (_, r) = pair(
+        &CallerConfig::new("N0", 1, false),
+        &items,
+        &ResponderConfig::new("N1", 1, false),
+        &store,
+    )
+    .await;
+    let log = dir.join("custody-given.jsonl");
+    super::append_custody_given(&log, &r).unwrap();
+    let text = std::fs::read_to_string(&log).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(rec["peer_auth"], "unauthenticated");
+    assert_eq!(rec["peer"], "N0");
+    cleanup(&dir);
+}
+
+#[test]
+fn config_peer_auth_and_lab_keys() {
+    let p = Path::new("/x");
+    let base = [
+        ("OCEANMAIL_OCP", "responder"),
+        ("OCEANMAIL_OCP_MYCALL", "N1"),
+        ("OCEANMAIL_OCP_SEALING", "0"),
+    ];
+    let with = |extra: &[(&str, &str)]| {
+        let mut v: Vec<(&str, &str)> = base.to_vec();
+        v.extend_from_slice(extra);
+        OcpConfig::from_vars(&vars(&v), p)
+    };
+    let c = with(&[]).unwrap();
+    assert_eq!(c.peer_auth, PeerAuth::Prefer);
+    assert!(!c.lab && c.lab_keys.is_none());
+    assert!(c.load_lab_keys().unwrap().is_none());
+    let c = with(&[("OCEANMAIL_OCP_PEER_AUTH", "require")]).unwrap();
+    assert_eq!(c.peer_auth, PeerAuth::Require);
+    assert_eq!(c.responder_config().peer_auth, PeerAuth::Require);
+    assert!(with(&[("OCEANMAIL_OCP_PEER_AUTH", "yes")]).is_err());
+    assert!(with(&[("OCEANMAIL_OCP_LAB", "2")]).is_err());
+    // Lab keys outside lab mode fail closed.
+    let e = with(&[("OCEANMAIL_OCP_LAB_KEYS", "/tmp/k")]).unwrap_err();
+    assert!(e.contains("outside lab mode"), "{e}");
+    let dir = temp_dir("pa-cfg");
+    let d = dir.to_str().unwrap();
+    let c = with(&[("OCEANMAIL_OCP_LAB", "1"), ("OCEANMAIL_OCP_LAB_KEYS", d)]).unwrap();
+    let k = c.load_lab_keys().unwrap().expect("keys");
+    assert_eq!(k.station(), "N1");
+    cleanup(&dir);
+}
+
+// --- OCP 0.3: handshake and per-message tags in whole sessions (ADR-026, #310) -------
+
+use super::keydir::{LabKeys, LabMode};
+use super::session::{CallerReport, ResponderReport};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Lab keys for N0 (caller) and N1 (responder) in one directory, each
+/// knowing the other's published key. `n0_made_at` sets when N0's key was
+/// made (its validity is one week from then).
+fn lab_pair(name: &str, n0_made_at: u64) -> (std::path::PathBuf, Arc<LabKeys>, Arc<LabKeys>) {
+    let d = temp_dir(name);
+    LabKeys::open(&d, "N0", LabMode::Lab, n0_made_at).unwrap();
+    let n1 = LabKeys::open(&d, "N1", LabMode::Lab, now_secs()).unwrap();
+    let n0 = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    (d, n0, n1)
+}
+
+fn auth_cfgs(n0: &Arc<LabKeys>, n1: &Arc<LabKeys>) -> (CallerConfig, ResponderConfig) {
+    let mut c = CallerConfig::new("N0", 1, false);
+    c.link_keys = Some(n0.clone());
+    c.peer = Some("N1".into());
+    let mut r = ResponderConfig::new("N1", 1, false);
+    r.link_keys = Some(n1.clone());
+    (c, r)
+}
+
+fn authed(k: &LabKeys) -> PeerAuthStatus {
+    PeerAuthStatus::Authenticated {
+        key_id: k.key_id().to_string(),
+    }
+}
+
+/// Which way a frame travels through [`relayed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    ToResponder,
+    ToCaller,
+}
+
+/// What a relay hook does with frame `n` (counted from 0 per direction,
+/// tag included): the frames to forward in its place.
+type Hook = Arc<Mutex<dyn FnMut(Dir, usize, Vec<u8>) -> Vec<Vec<u8>> + Send>>;
+
+/// One frame off a 0.3 link, tag included. The caller's HELLO and OFFER
+/// and the responder's HELLO carry no tag; every later frame except ERROR
+/// does.
+async fn read_raw_frame<R: AsyncRead + Unpin>(r: &mut R, tagged: bool) -> Option<Vec<u8>> {
+    let mut f = vec![0u8; 1];
+    r.read_exact(&mut f).await.ok()?;
+    let mut len = 0u64;
+    let mut shift = 0;
+    loop {
+        let mut c = [0u8; 1];
+        r.read_exact(&mut c).await.ok()?;
+        f.push(c[0]);
+        len |= u64::from(c[0] & 0x7f) << shift;
+        if c[0] & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    let mut body = vec![
+        0u8;
+        len as usize
+            + if tagged && f[0] != wire::ERROR {
+                wire::TAG_LEN
+            } else {
+                0
+            }
+    ];
+    r.read_exact(&mut body).await.ok()?;
+    f.extend(body);
+    Some(f)
+}
+
+async fn relay_dir<R, W>(mut r: R, mut w: W, dir: Dir, untagged: usize, hook: Hook)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut n = 0;
+    while let Some(f) = read_raw_frame(&mut r, n >= untagged).await {
+        let out = (hook.lock().unwrap())(dir, n, f);
+        n += 1;
+        for o in out {
+            if w.write_all(&o).await.is_err() {
+                return;
+            }
+        }
+        let _ = w.flush().await;
+    }
+    // Flush anything the hook held back, then pass the close on.
+    let rest = (hook.lock().unwrap())(dir, usize::MAX, Vec::new());
+    for o in rest {
+        let _ = w.write_all(&o).await;
+    }
+    let _ = w.shutdown().await;
+}
+
+/// A two-way 0.3 session through a relay that `hook` may tamper with.
+async fn relayed(
+    ccfg: &CallerConfig,
+    items: &[OutItem],
+    cstore: &ItemStore,
+    rcfg: &ResponderConfig,
+    rstore: &ItemStore,
+    back: &[OutItem],
+    hook: Hook,
+) -> (CallerReport, ResponderReport) {
+    relayed_at(ccfg, items, cstore, rcfg, rstore, back, hook, true).await
+}
+
+/// [`relayed`] for a session that runs at 0.3 (`tags`) or below.
+#[allow(clippy::too_many_arguments)]
+async fn relayed_at(
+    ccfg: &CallerConfig,
+    items: &[OutItem],
+    cstore: &ItemStore,
+    rcfg: &ResponderConfig,
+    rstore: &ItemStore,
+    back: &[OutItem],
+    hook: Hook,
+    tags: bool,
+) -> (CallerReport, ResponderReport) {
+    let (to_r, to_c) = if tags {
+        (2, 1)
+    } else {
+        (usize::MAX, usize::MAX)
+    };
+    let (c_side, c_relay) = duplex(1 << 16);
+    let (r_side, r_relay) = duplex(1 << 16);
+    let (cr, cw) = split(c_side);
+    let (rr, rw) = split(r_side);
+    let (c_rel_r, c_rel_w) = split(c_relay);
+    let (r_rel_r, r_rel_w) = split(r_relay);
+    let (c, r, _, _) = tokio::join!(
+        call_exchange(
+            ccfg,
+            items,
+            Some(Inbox::all(cstore)),
+            LinkSignals::default(),
+            cr,
+            cw
+        ),
+        respond_exchange(
+            rcfg,
+            Inbox::all(rstore),
+            back,
+            LinkSignals::default(),
+            rr,
+            rw
+        ),
+        relay_dir(c_rel_r, r_rel_w, Dir::ToResponder, to_r, hook.clone()),
+        relay_dir(r_rel_r, c_rel_w, Dir::ToCaller, to_c, hook),
+    );
+    (c.expect("items accepted"), r)
+}
+
+fn pass() -> Hook {
+    Arc::new(Mutex::new(
+        |_: Dir, _: usize, f: Vec<u8>| {
+            if f.is_empty() {
+                vec![]
+            } else {
+                vec![f]
+            }
+        },
+    ))
+}
+
+fn hook(f: impl FnMut(Dir, usize, Vec<u8>) -> Vec<Vec<u8>> + Send + 'static) -> Hook {
+    Arc::new(Mutex::new(f))
+}
+
+struct Stores {
+    dirs: Vec<std::path::PathBuf>,
+    caller: ItemStore,
+    responder: ItemStore,
+}
+
+fn stores(name: &str) -> Stores {
+    let cd = temp_dir(&format!("{name}-c"));
+    let rd = temp_dir(&format!("{name}-r"));
+    Stores {
+        caller: ItemStore::open(&cd).unwrap(),
+        responder: ItemStore::open(&rd).unwrap(),
+        dirs: vec![cd, rd],
+    }
+}
+
+impl Drop for Stores {
+    fn drop(&mut self) {
+        for d in &self.dirs {
+            cleanup(d);
+        }
+    }
+}
+
+fn held(store: &ItemStore, it: &OutItem) -> bool {
+    store.read_complete(&wire::fingerprint(&it.data)).is_ok()
+}
+
+fn assert_auth_failed(c: &CallerReport, r: &ResponderReport) {
+    let sent = |e: &SessionEnd| matches!(e, SessionEnd::SentError { code: 5, .. });
+    let got = |e: &SessionEnd| matches!(e, SessionEnd::PeerError { code: 5, .. });
+    assert!(
+        (sent(&c.end) && (got(&r.end) || matches!(r.end, SessionEnd::LinkClosed { .. })))
+            || (sent(&r.end) && (got(&c.end) || matches!(c.end, SessionEnd::LinkClosed { .. }))),
+        "caller {} / responder {}",
+        c.end,
+        r.end
+    );
+}
+
+#[tokio::test]
+async fn v0_3_session_authenticates_both_ways() {
+    let (kd, n0, n1) = lab_pair("v03-ok", now_secs());
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let st = stores("v03-ok");
+    // Several ITEM messages, a zero-length item and a return item.
+    let items = vec![item(20_000, 1, 1), item(0, 0, 1), item(5, 2, 1)];
+    let back = vec![item(9_000, 3, 1)];
+    let (c, r) = relayed(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &back,
+        pass(),
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(r.end, SessionEnd::Complete, "{}", r.end);
+    assert_eq!(c.version, Some((0, 3)));
+    assert_eq!(r.version, Some((0, 3)));
+    assert_eq!(c.peer_auth, authed(&n1));
+    assert_eq!(r.peer_auth, authed(&n0));
+    assert!(c.all_stored(), "{:?}", c.custody);
+    assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
+    assert!(items.iter().all(|it| held(&st.responder, it)));
+    assert!(held(&st.caller, &back[0]));
+    // The zero-length item is settled in the final CUSTODY, never early.
+    let zero = r.custody_given.iter().find(|e| e.index == 1).unwrap();
+    assert_eq!(zero.status, CustodyStatus::Stored);
+    assert!(!zero.repeat);
+    cleanup(&kd);
+}
+
+#[tokio::test]
+async fn v0_3_side_meets_0_2_side() {
+    let (kd, n0, n1) = lab_pair("v03-02", now_secs());
+    let items = vec![item(100, 1, 1)];
+    for (caller_keys, responder_keys) in [(true, false), (false, true)] {
+        let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+        if !caller_keys {
+            ccfg.link_keys = None;
+        }
+        if !responder_keys {
+            rcfg.link_keys = None;
+        }
+        let st = stores("v03-02");
+        let (c, r) = relayed_at(
+            &ccfg,
+            &items,
+            &st.caller,
+            &rcfg,
+            &st.responder,
+            &[],
+            pass(),
+            false,
+        )
+        .await;
+        assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+        assert_eq!(c.version, Some((0, 2)));
+        assert_eq!(c.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert!(c.all_stored());
+    }
+    // `off` on either side: no ephemeral, no check, a 0.2 session.
+    for off_caller in [true, false] {
+        let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+        if off_caller {
+            ccfg.peer_auth = PeerAuth::Off;
+        } else {
+            rcfg.peer_auth = PeerAuth::Off;
+        }
+        let st = stores("v03-off");
+        let (c, _) = relayed_at(
+            &ccfg,
+            &items,
+            &st.caller,
+            &rcfg,
+            &st.responder,
+            &[],
+            pass(),
+            false,
+        )
+        .await;
+        assert_eq!(c.version, Some((0, 2)));
+        assert_eq!(c.end, SessionEnd::Complete);
+    }
+    cleanup(&kd);
+}
+
+#[tokio::test]
+async fn v0_3_impostor_caller_and_responder_end_the_session() {
+    let (kd, n0, n1) = lab_pair("v03-imp", now_secs());
+    // Same names, other keys: impostors of N0 and N1. Each impostor knows
+    // the real peer's published key, as anyone could.
+    let fake = temp_dir("v03-imp-fake");
+    LabKeys::open(&fake, "N0", LabMode::Lab, now_secs()).unwrap();
+    LabKeys::open(&fake, "N1", LabMode::Lab, now_secs()).unwrap();
+    let fake_n0 = LabKeys::open(&fake, "N0", LabMode::Lab, now_secs()).unwrap();
+    let fake_n1 = LabKeys::open(&fake, "N1", LabMode::Lab, now_secs()).unwrap();
+    let items = vec![item(50, 1, 1)];
+    for impostor_is_caller in [true, false] {
+        let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+        if impostor_is_caller {
+            ccfg.link_keys = Some(fake_n0.clone());
+        } else {
+            rcfg.link_keys = Some(fake_n1.clone());
+        }
+        let st = stores("v03-imp");
+        let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+        // Key ids differ, so the lookup refuses (ERROR 6) before any tag.
+        let six = |e: &SessionEnd| {
+            matches!(
+                e,
+                SessionEnd::SentError { code: 6, .. } | SessionEnd::PeerError { code: 6, .. }
+            )
+        };
+        assert!(six(&c.end) && six(&r.end), "{} / {}", c.end, r.end);
+        assert_eq!(c.custody, vec![None]);
+        assert!(!held(&st.responder, &items[0]));
+    }
+    // An impostor that copies the real key id but holds another key fails
+    // the handshake tag (ERROR 5).
+    let st = stores("v03-imp2");
+    let (ccfg, rcfg) = auth_cfgs(&fake_n0, &n1);
+    let fake_hello_with_real_id = hook({
+        let real = n0.key_id().to_string();
+        let fake = fake_n0.key_id().to_string();
+        move |d, n, mut f| {
+            if d == Dir::ToResponder && n == 0 {
+                let at = f
+                    .windows(fake.len())
+                    .position(|w| w == fake.as_bytes())
+                    .unwrap();
+                f[at..at + real.len()].copy_from_slice(real.as_bytes());
+            }
+            if f.is_empty() {
+                vec![]
+            } else {
+                vec![f]
+            }
+        }
+    });
+    let (c, r) = relayed(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        fake_hello_with_real_id,
+    )
+    .await;
+    assert!(
+        matches!(r.end, SessionEnd::SentError { code: 5, .. }),
+        "{}",
+        r.end
+    );
+    assert!(
+        matches!(c.end, SessionEnd::PeerError { code: 5, .. }),
+        "{}",
+        c.end
+    );
+    assert!(!held(&st.responder, &items[0]));
+    cleanup(&kd);
+    cleanup(&fake);
+}
+
+#[tokio::test]
+async fn v0_3_unknown_or_expired_peer_key() {
+    // N0's key was made long ago and has expired.
+    let (kd, n0, n1) = lab_pair("v03-exp", 1_000);
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let st = stores("v03-exp");
+    let items = vec![item(10, 1, 1)];
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert!(
+        matches!(r.end, SessionEnd::SentError { code: 6, .. }),
+        "{}",
+        r.end
+    );
+    assert!(
+        matches!(c.end, SessionEnd::PeerError { code: 6, .. }),
+        "{}",
+        c.end
+    );
+    assert_eq!(c.custody, vec![None], "the item stays queued");
+    cleanup(&kd);
+    // The responder has no key for N0 at all.
+    let (kd, n0, _) = lab_pair("v03-unk", now_secs());
+    let lone = temp_dir("v03-unk-r");
+    let n1_alone = LabKeys::open(&lone, "N1", LabMode::Lab, now_secs()).unwrap();
+    // The caller must know the real N1 key: copy it in.
+    std::fs::copy(lone.join("N1.pub"), kd.join("N1.pub")).unwrap();
+    std::fs::remove_file(kd.join("N1.secret")).unwrap();
+    let n0 = LabKeys::open(&kd, "N0", LabMode::Lab, now_secs()).unwrap_or(n0);
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1_alone);
+    let st = stores("v03-unk");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert!(
+        matches!(r.end, SessionEnd::SentError { code: 6, .. }),
+        "{}",
+        r.end
+    );
+    assert_eq!(c.custody, vec![None]);
+    cleanup(&kd);
+    cleanup(&lone);
+}
+
+#[tokio::test]
+async fn v0_3_hello_without_ephemeral_ends_the_session() {
+    let (kd, _, n1) = lab_pair("v03-noe", now_secs());
+    let dir = temp_dir("v03-noe-s");
+    let store = ItemStore::open(&dir).unwrap();
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.link_keys = Some(n1.clone());
+    // A HELLO that lists 0.3 but carries no handshake fields.
+    let mut input = Hello {
+        versions: wire::SUPPORTED_VERSIONS.to_vec(),
+        caps: vec![],
+        station: "N0".into(),
+        band: 1,
+        sealing: false,
+    }
+    .encode();
+    input.extend(wire::encode_offer(&[]));
+    let (rep, out) = responder_on_bytes(&rcfg, &store, &input).await;
+    assert_eq!(last_error(&out), Some(wire::ERR_AUTH_FAILED));
+    assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+    // Same from the caller's side: a 0.3 responder HELLO without e.
+    let (kd2, n0, _) = lab_pair("v03-noe-c", now_secs());
+    let mut ccfg = CallerConfig::new("N0", 1, false);
+    ccfg.link_keys = Some(n0);
+    ccfg.peer = Some("N1".into());
+    let mut reply = Hello {
+        versions: wire::SUPPORTED_VERSIONS.to_vec(),
+        caps: vec![],
+        station: "N1".into(),
+        band: 1,
+        sealing: false,
+    }
+    .encode();
+    reply.extend(wire::encode_want(&[]));
+    let (crep, cout) = caller_on_bytes(&ccfg, &[item(5, 1, 1)], &reply).await;
+    assert_eq!(last_error(&cout), Some(wire::ERR_AUTH_FAILED));
+    assert_eq!(crep.custody, vec![None]);
+    cleanup(&dir);
+    cleanup(&kd);
+    cleanup(&kd2);
+}
+
+/// Flip one bit near the end of frame `n` in direction `d` (inside the tag
+/// for a tagged frame, so the frame still parses).
+fn flip(d0: Dir, n0: usize, back: usize) -> Hook {
+    hook(move |d, n, mut f| {
+        if d == d0 && n == n0 && !f.is_empty() {
+            let i = f.len() - back;
+            f[i] ^= 0x01;
+        }
+        if f.is_empty() {
+            vec![]
+        } else {
+            vec![f]
+        }
+    })
+}
+
+#[tokio::test]
+async fn v0_3_altered_messages_end_the_session() {
+    let (kd, n0, n1) = lab_pair("v03-alt", now_secs());
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let items = vec![item(20_000, 1, 1)];
+    let back = vec![item(100, 2, 1)];
+    // Caller → responder: 0 HELLO, 1 OFFER, 2 WANT(r), 3.. ITEMs.
+    // Responder → caller: 0 HELLO, 1 WANT(c), 2 OFFER(r), ...
+    let cases = [
+        (
+            "caller OFFER (message 1 payload)",
+            flip(Dir::ToResponder, 1, 1),
+        ),
+        ("caller HELLO ephemeral", flip(Dir::ToResponder, 0, 30)),
+        (
+            // Version list entry 0.1 → 0.0: still parses, still 0.3, but
+            // the prologue differs.
+            "caller HELLO version list",
+            hook(|d, n, mut f| {
+                if d == Dir::ToResponder && n == 0 {
+                    assert_eq!(&f[2..7], b"OCP\x03\x00");
+                    f[7] ^= 0x01;
+                }
+                if f.is_empty() {
+                    vec![]
+                } else {
+                    vec![f]
+                }
+            }),
+        ),
+        ("responder HELLO tag", flip(Dir::ToCaller, 0, 1)),
+        (
+            "responder WANT body",
+            flip(Dir::ToCaller, 1, wire::TAG_LEN + 1),
+        ),
+        ("caller WANT(r) tag", flip(Dir::ToResponder, 2, 1)),
+        (
+            "ITEM data byte",
+            flip(Dir::ToResponder, 3, wire::TAG_LEN + 1),
+        ),
+    ];
+    for (what, h) in cases {
+        let st = stores("v03-alt");
+        let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &back, h).await;
+        assert_auth_failed(&c, &r);
+        assert!(!held(&st.responder, &items[0]), "{what}");
+        assert!(!held(&st.caller, &back[0]), "{what}");
+        assert!(c.custody.iter().all(Option::is_none), "{what}");
+        // An altered ITEM is refused before its bytes reach the store.
+        assert_eq!(
+            st.responder.have(&wire::fingerprint(&items[0].data)),
+            0,
+            "{what}"
+        );
+    }
+    cleanup(&kd);
+}
+
+#[tokio::test]
+async fn v0_3_injected_replayed_reordered_and_reflected_messages_end_the_session() {
+    let (kd, n0, n1) = lab_pair("v03-inj", now_secs());
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let items = vec![item(20_000, 1, 1)];
+    let back = vec![item(100, 2, 1)];
+    type Seen = Arc<Mutex<Vec<(Dir, usize, Vec<u8>)>>>;
+    let seen: Seen = Arc::default();
+    let rec = |seen: &Seen, d, n, f: &Vec<u8>| {
+        seen.lock().unwrap().push((d, n, f.clone()));
+    };
+    // Injected: an untagged-looking PROGRESS with a made-up tag, to the caller.
+    let injected = hook(|d, n, f| {
+        if f.is_empty() {
+            return vec![];
+        }
+        if d == Dir::ToCaller && n == 1 {
+            let mut x = wire::encode_progress(&[(0, 1)]);
+            x.extend([0u8; wire::TAG_LEN]);
+            return vec![x, f];
+        }
+        vec![f]
+    });
+    // Replayed transport message: the responder's WANT sent twice.
+    let replayed = hook(|d, n, f| {
+        if d == Dir::ToCaller && n == 1 {
+            return vec![f.clone(), f];
+        }
+        if f.is_empty() {
+            vec![]
+        } else {
+            vec![f]
+        }
+    });
+    // Reordered: the responder's WANT and OFFER(r) swapped.
+    let held_back: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+    let reordered = hook(move |d, n, f| {
+        let mut h = held_back.lock().unwrap();
+        if d == Dir::ToCaller && n == 1 {
+            *h = Some(f);
+            return vec![];
+        }
+        if d == Dir::ToCaller && n == 2 {
+            return vec![f, h.take().unwrap()];
+        }
+        if f.is_empty() {
+            return h.take().into_iter().collect();
+        }
+        vec![f]
+    });
+    // Reflected: the responder's own WANT sent back to it in place of the
+    // caller's WANT(r).
+    let s2 = seen.clone();
+    let reflected = hook(move |d, n, f| {
+        if f.is_empty() {
+            return vec![];
+        }
+        rec(&s2, d, n, &f);
+        if d == Dir::ToResponder && n == 2 {
+            let mine = s2
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(d, n, _)| *d == Dir::ToCaller && *n == 1)
+                .map(|x| x.2.clone())
+                .unwrap();
+            return vec![mine];
+        }
+        vec![f]
+    });
+    for (what, h) in [
+        ("injected", injected),
+        ("replayed", replayed),
+        ("reordered", reordered),
+        ("reflected", reflected),
+    ] {
+        let st = stores("v03-inj");
+        let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &back, h).await;
+        assert_auth_failed(&c, &r);
+        assert!(!held(&st.responder, &items[0]), "{what}");
+        assert!(c.custody.iter().all(Option::is_none), "{what}");
+    }
+    cleanup(&kd);
+}
+
+#[tokio::test]
+async fn v0_3_replayed_hello_offer_changes_nothing_durable() {
+    let (kd, n0, n1) = lab_pair("v03-replay", now_secs());
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    // Record the caller's first flight (HELLO + OFFER) of a real session.
+    let zero = item(0, 0, 1);
+    let partial = item(300, 7, 1);
+    let held = item(200, 8, 1);
+    let bare = item(250, 9, 1);
+    let refused = item(150, 10, 1);
+    let fresh = item(120, 11, 1);
+    let items = vec![
+        zero.clone(),
+        partial.clone(),
+        held.clone(),
+        bare.clone(),
+        refused.clone(),
+        fresh.clone(),
+    ];
+    let first: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let f2 = first.clone();
+    let st = stores("v03-replay-rec");
+    let recorder = hook(move |d, n, f| {
+        if d == Dir::ToResponder && n < 2 {
+            f2.lock().unwrap().extend_from_slice(&f);
+        }
+        if f.is_empty() {
+            vec![]
+        } else {
+            vec![f]
+        }
+    });
+    let (c, _) = relayed(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        recorder,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    let flight = first.lock().unwrap().clone();
+
+    // Replay it to a responder that holds every byte of `partial` (not yet
+    // verified) and nothing of the zero-length item: both would be settled
+    // without a transfer, which is a durable change. It holds `held`
+    // complete with its metadata (answered read-only), and `bare` complete
+    // without metadata (recording it would be a write). Its admission check
+    // refuses `refused` and admits `fresh`.
+    let dir = temp_dir("v03-replay");
+    let store = ItemStore::open(&dir).unwrap();
+    let fp = |it: &OutItem| wire::fingerprint(&it.data);
+    store.write(&fp(&partial), 0, &partial.data).unwrap();
+    store.write(&fp(&held), 0, &held.data).unwrap();
+    assert_eq!(
+        store.finish_offered(&held.entry()).unwrap(),
+        CustodyStatus::Stored
+    );
+    store.write(&fp(&bare), 0, &bare.data).unwrap();
+    assert_eq!(
+        store.finish(&fp(&bare), bare.data.len() as u64).unwrap(),
+        CustodyStatus::Stored
+    );
+    assert_eq!(store.peek_offered(&bare.entry()).unwrap(), None);
+    let calls: Mutex<Vec<wire::Fingerprint>> = Mutex::default();
+    let refuse = fp(&refused);
+    let admit = |e: &OfferEntry| {
+        calls.lock().unwrap().push(e.fp);
+        e.fp != refuse
+    };
+    for tail in [Vec::new(), {
+        let mut x = wire::encode_want(&[]);
+        x.extend([7u8; wire::TAG_LEN]);
+        x
+    }] {
+        calls.lock().unwrap().clear();
+        let mut input = flight.clone();
+        input.extend(tail);
+        let mut raw = Vec::new();
+        let inbox = Inbox::admitting(&store, &admit);
+        let rep = respond_exchange(
+            &rcfg,
+            inbox,
+            &[],
+            LinkSignals::default(),
+            &input[..],
+            &mut raw,
+        )
+        .await;
+        // The responder's HELLO, then tagged frames (ERROR untagged).
+        let mut out = Vec::new();
+        let mut rd = &raw[..];
+        while let Some(f) = read_raw_frame(&mut rd, !out.is_empty()).await {
+            out.push((f[0], f));
+        }
+        assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+        // It answered the replay (CUSTODY for `held` and `refused`), but
+        // reports no custody record: the integrator persists nothing.
+        assert_eq!(out.iter().filter(|(t, _)| *t == wire::CUSTODY).count(), 1);
+        assert!(rep.custody_given.is_empty(), "{:?}", rep.custody_given);
+        assert!(!store.is_complete(&fp(&partial)));
+        assert!(!store.is_complete(&fp(&zero)));
+        assert_eq!(store.have(&fp(&partial)), partial.data.len() as u64);
+        assert!(store.is_complete(&fp(&held)));
+        assert_eq!(
+            store.peek_offered(&bare.entry()).unwrap(),
+            None,
+            "no metadata written for a replay"
+        );
+        assert!(!store.is_complete(&fp(&fresh)));
+        assert_eq!(store.have(&fp(&fresh)), 0);
+        // Admission is asked (the WANT depends on it) with the report still
+        // unauthenticated: what it records must wait for authentication.
+        assert_eq!(*calls.lock().unwrap(), vec![refuse, fp(&fresh)]);
+        assert!(
+            matches!(
+                rep.end,
+                SessionEnd::LinkClosed { .. } | SessionEnd::SentError { code: 5, .. }
+            ),
+            "{}",
+            rep.end
+        );
+    }
+
+    // The same OFFER from the real caller: every record is reported once
+    // it authenticates, and the deferred items are settled.
+    let (c, r) = relayed_at_inbox(&ccfg, &items, &st.caller, &rcfg, &store, &admit).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.peer_auth, authed(&n0));
+    let mut got: Vec<(u64, CustodyStatus)> = r
+        .custody_given
+        .iter()
+        .map(|e| (e.index, e.status))
+        .collect();
+    got.sort_by_key(|x| x.0);
+    assert_eq!(
+        got,
+        vec![
+            (0, CustodyStatus::Stored),
+            (1, CustodyStatus::Stored),
+            (2, CustodyStatus::Stored),
+            (3, CustodyStatus::Stored),
+            (4, CustodyStatus::Refused),
+            (5, CustodyStatus::Stored),
+        ]
+    );
+    assert_eq!(
+        store.peek_offered(&bare.entry()).unwrap(),
+        Some(CustodyStatus::Stored)
+    );
+    cleanup(&dir);
+    cleanup(&kd);
+}
+
+/// A 0.3 session over a plain pipe, the responder with an admission check.
+async fn relayed_at_inbox(
+    ccfg: &CallerConfig,
+    items: &[OutItem],
+    cstore: &ItemStore,
+    rcfg: &ResponderConfig,
+    rstore: &ItemStore,
+    admit: super::session::Admit<'_>,
+) -> (CallerReport, ResponderReport) {
+    let (a, b) = duplex(1 << 16);
+    let (ar, aw) = split(a);
+    let (br, bw) = split(b);
+    let (c, r) = tokio::join!(
+        call_exchange(
+            ccfg,
+            items,
+            Some(Inbox::all(cstore)),
+            LinkSignals::default(),
+            ar,
+            aw
+        ),
+        respond_exchange(
+            rcfg,
+            Inbox::admitting(rstore, admit),
+            &[],
+            LinkSignals::default(),
+            br,
+            bw
+        ),
+    );
+    (c.expect("items accepted"), r)
+}
+
+#[tokio::test]
+async fn v0_3_responder_bound_to_the_peer_it_serves() {
+    let (kd, n0, n1) = lab_pair("v03-bound", now_secs());
+    let (ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+    let items = vec![item(10, 1, 1)];
+    // Called as N2 (the TNC callsign that picks the outbox), but the HELLO
+    // authenticates N0: ERROR 6, nothing moves.
+    rcfg.peer = Some("N2".into());
+    let st = stores("v03-bound-other");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert!(
+        matches!(r.end, SessionEnd::SentError { code: 6, .. }),
+        "{}",
+        r.end
+    );
+    assert!(
+        matches!(c.end, SessionEnd::PeerError { code: 6, .. }),
+        "{}",
+        c.end
+    );
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    assert_eq!(c.custody, vec![None]);
+    assert!(!held(&st.responder, &items[0]));
+    // Bound to the station the HELLO names: authenticated as usual.
+    rcfg.peer = Some("N0".into());
+    let st = stores("v03-bound-same");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.peer_auth, authed(&n0));
+    assert!(held(&st.responder, &items[0]));
+    cleanup(&kd);
 }
