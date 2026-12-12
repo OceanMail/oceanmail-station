@@ -165,6 +165,24 @@ async fn https(
     token: Option<&str>,
     body: Option<Value>,
 ) -> Result<(u16, Value), String> {
+    let (status, raw) = https_raw(s, ca_pem, method, path, token, body).await?;
+    let json = raw
+        .split("\r\n\r\n")
+        .nth(1)
+        .and_then(|b| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    Ok((status, json))
+}
+
+/// Status and the whole raw response (headers and body).
+async fn https_raw(
+    s: &Station,
+    ca_pem: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<(u16, String), String> {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.tls_port))
         .await
         .map_err(|e| e.to_string())?;
@@ -191,18 +209,13 @@ async fn https(
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     let _ = tls.read_to_end(&mut raw).await;
-    let raw = String::from_utf8_lossy(&raw);
+    let raw = String::from_utf8_lossy(&raw).into_owned();
     let status = raw
         .split(' ')
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or("no status")?;
-    let json = raw
-        .split("\r\n\r\n")
-        .nth(1)
-        .and_then(|b| serde_json::from_str(b).ok())
-        .unwrap_or(Value::Null);
-    Ok((status, json))
+    Ok((status, raw))
 }
 
 fn hexs(bytes: &[u8]) -> String {
@@ -226,8 +239,7 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
         "/api/v1/queues/outbound/history",
         "/api/v1/queues/outbound/observer",
         "/api/v1/security/storage",
-        // Station web UI preview: loopback listener only.
-        "/",
+        // Station web UI preview (M0 operator UI): loopback listener only.
         "/ui/app.js",
         "/ui/style.css",
     ] {
@@ -237,6 +249,42 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
             "{legacy} on LAN"
         );
     }
+
+    // SW-01: the crew pairing screen is served here, over TLS, with the
+    // strict CSP; `/` sends a phone to it and never to the operator UI.
+    let (status, raw) = https_raw(&s, &ca, "GET", "/", None, None).await.unwrap();
+    assert_eq!(status, 303);
+    assert!(
+        raw.to_ascii_lowercase().contains("\r\nlocation: /pair\r\n"),
+        "{raw}"
+    );
+    for (path, ty) in [
+        ("/pair", "text/html"),
+        ("/pair/app.js", "text/javascript"),
+        ("/pair/style.css", "text/css"),
+    ] {
+        let (status, raw) = https_raw(&s, &ca, "GET", path, None, None).await.unwrap();
+        assert_eq!(status, 200, "{path}");
+        let lower = raw.to_ascii_lowercase();
+        assert!(lower.contains(&format!("content-type: {ty}")), "{path}");
+        assert!(
+            raw.contains(oceanmail_station::web_ui::CONTENT_SECURITY_POLICY),
+            "{path} CSP"
+        );
+        assert!(
+            lower.contains("strict-transport-security: max-age="),
+            "{path}"
+        );
+        assert!(lower.contains("cache-control: no-store"), "{path}");
+    }
+    let (_, page) = https_raw(&s, &ca, "GET", "/pair", None, None)
+        .await
+        .unwrap();
+    assert!(page.contains("Pair this device"));
+    assert!(
+        !page.contains("/ui/app.js"),
+        "operator UI script on LAN page"
+    );
 
     // Console code carries the CA fingerprint the device must pin.
     let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))

@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Pair with OceanMail Station</title>
+<link rel="stylesheet" href="/pair/style.css">
+<script src="/pair/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <span class="name">OceanMail Station</span>
+  <span class="station" id="station-id">—</span>
+</header>
+
+<main>
+  <section id="unsupported" class="panel" hidden>
+    <h1>This browser can't pair</h1>
+    <p id="unsupported-reason"></p>
+  </section>
+
+  <section id="pair" class="panel" hidden>
+    <h1>Pair this device</h1>
+    <p>Enter the pairing code the Station operator gave you. It looks like
+      <span class="mono">XXXXX-XXXXX</span> and works once, for 5 minutes.</p>
+    <form id="pair-form" autocomplete="off" novalidate>
+      <label for="code">Pairing code</label>
+      <input id="code" name="code" inputmode="text" autocapitalize="characters"
+        spellcheck="false" maxlength="13" required aria-describedby="pair-error">
+      <label for="label">Name for this device</label>
+      <input id="label" name="label" maxlength="64" required>
+      <button type="submit" id="pair-submit">Pair</button>
+    </form>
+    <p class="error" id="pair-error" role="alert"></p>
+  </section>
+
+  <section id="paired" class="panel" hidden>
+    <h1>Paired</h1>
+    <dl>
+      <dt>Device name</dt><dd id="paired-label"></dd>
+      <dt>Device id</dt><dd class="mono" id="paired-device"></dd>
+      <dt>Key fingerprint</dt><dd class="mono" id="paired-fingerprint"></dd>
+      <dt>Session</dt><dd id="session-state" aria-live="polite">Not signed in</dd>
+    </dl>
+    <p class="hint">Ask the operator to compare this key fingerprint with the one the
+      Station lists for this device. The private key never leaves this browser.</p>
+    <div class="actions">
+      <button type="button" id="sign-in">Sign in</button>
+      <button type="button" id="sign-out" hidden>Sign out</button>
+      <button type="button" id="forget">Forget this device</button>
+    </div>
+    <p class="error" id="paired-error" role="alert"></p>
+  </section>
+</main>
+</body>
+</html>

@@ -222,7 +222,12 @@ async fn main() -> Result<(), AnyError> {
             axum::serve::Listener::local_addr(&listener)?,
             material.ca_sha256
         );
-        let lan_app = build_health_router(state.clone()).merge(authenticated_router(lan_auth));
+        // SW-01: the crew-device pairing screen is served here only, so it is
+        // reached over TLS and never over plain HTTP. It names no
+        // Station-management route; the M0 operator UI stays loopback only.
+        let lan_app = build_health_router(state.clone())
+            .merge(authenticated_router(lan_auth))
+            .merge(oceanmail_station::pairing_ui::build_pairing_ui_router());
         let mut stop = lan_stop.clone();
         lan_task = Some(tokio::spawn(async move {
             let service = lan_app

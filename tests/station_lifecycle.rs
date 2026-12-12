@@ -386,6 +386,11 @@ fn web_ui_is_served_on_loopback_without_station_data() {
         assert!(lower.contains("cache-control: no-store"), "{path}");
         assert!(!raw.contains(&station_id), "{path} leaks the station id");
     }
+    // SW-01: the crew pairing screen is TLS-only; plain HTTP never serves it.
+    for path in ["/pair", "/pair/app.js", "/pair/style.css"] {
+        let raw = get_raw(s.port, path, "");
+        assert!(raw.starts_with("HTTP/1.1 404"), "{path} on loopback: {raw}");
+    }
     // The guard still refuses a browser on another site or a rebound Host.
     let cross = get_raw(s.port, "/", "Origin: http://evil.example\r\n");
     assert!(cross.starts_with("HTTP/1.1 403"), "{cross}");

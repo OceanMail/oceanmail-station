@@ -23,8 +23,9 @@ evidence that a message was sent, delivered or read (see `AGENTS.md`,
 Evidence truthfulness).
 
 Not in this preview: gateway and relay policy, queue actions, traffic by
-band and lease split, diagnostics detail, identity/users/devices screens,
-and crew-device access over the ADR-013 TLS listener.
+band and lease split, diagnostics detail and identity/users/devices screens.
+Crew devices pair over the ADR-013 TLS listener with a separate page (see
+"Crew-device pairing screen" below); the operator UI is not served there.
 
 ## Security
 
@@ -44,6 +45,43 @@ and crew-device access over the ADR-013 TLS listener.
   cannot inject markup.
 - The station #11 Host/Origin guard applies: a cross-site `Origin` or a
   non-loopback `Host` gets 403.
+
+## Crew-device pairing screen (SW-01)
+
+A separate page for crew phones, served on the ADR-013 TLS LAN listener only
+(`OCEANMAIL_LAN_TLS_BIND`): `https://STATION:PORT/` redirects to `/pair`,
+with assets at `/pair/app.js` and `/pair/style.css`. The loopback listener
+does not serve it (404), so the page and the device key are only reached over
+TLS. The phone must trust the Station CA (`ca_sha256` comes with every
+pairing code) before the browser will open the page.
+
+1. The operator creates a code (`oceanmail-device-pairing start` or the admin
+   API) and gives it to the crew member.
+2. The page checks for a secure context, IndexedDB and WebCrypto Ed25519. If
+   the browser can't make a non-extractable Ed25519 key, it says so and stops;
+   there is no fallback to an exportable key.
+3. The crew member enters the code (`XXXXX-XXXXX`, case and dash optional) and
+   a device name. The page makes the key with `extractable: false`, sends only
+   the raw public key to `POST /api/v1/devices/pair`, and keeps the key pair,
+   device id and Station id in IndexedDB (`oceanmail-station-pairing`). A
+   record for another Station id is never used here.
+4. Sign-in follows `docs/DEVICE_PAIRING.md`: challenge, Ed25519 signature
+   over the token message, token. The token is kept in the tab's
+   `sessionStorage` only. **Sign out** drops it; **Forget this device** also
+   deletes the key from the browser (the operator should then revoke the
+   device on the Station).
+5. The page shows the key fingerprint in the format of
+   `oceanmail-device-pairing list`, so the operator can confirm the right
+   device paired.
+
+Security: same CSP, `no-store`, `nosniff`, `no-referrer` and
+`X-Frame-Options` as the operator UI, plus `Strict-Transport-Security`. Text
+only (`textContent`), no links, fetches with `credentials: "omit"` and
+`redirect: "error"`. The script calls only health, pair, challenge, token and
+auth context, with GET and POST; it names no Station-management route
+(pairing-code creation, device list/permissions/revoke, departures, loopback
+diagnostics). The page grants nothing: a new device has no permissions until
+the code or an admin gives some. Account access is a later slice (SW-02).
 
 ## Preview on a lab host (for example HAL 9000)
 
@@ -99,5 +137,9 @@ keys a radio: radio units stay idle without `/etc/oceanmail/radio.configured`.
 STATIC / UNIT: `src/web_ui.rs` tests (headers, CSP, no external resources,
 no HTML writes, read-only routes). INTEGRATION: `tests/station_lifecycle.rs`
 (served on loopback without data, guard refuses cross-site and rebound
-Host), `tests/lan_tls.rs` (not served on the LAN listener). No LIVE/PRODUCT or
-RF evidence.
+Host, pairing screen 404 on loopback), `tests/lan_tls.rs` (operator UI not
+served on the LAN listener; pairing screen served there with CSP and HSTS,
+`/` redirects to it). `src/pairing_ui.rs` tests: non-extractable Ed25519 key
+generation, public key only exported, IndexedDB, signed-message domain
+matches `devices.rs`, only pairing/sign-in routes, no management routes or
+links. No LIVE/PRODUCT or RF evidence.
