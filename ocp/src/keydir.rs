@@ -362,6 +362,30 @@ fn utc_date(secs: u64) -> String {
         .unwrap_or_else(|| secs.to_string())
 }
 
+/// Make a fresh lab key pair for `station` in `dir` (station #339): the
+/// `lab-keygen` example's work. Refused outside lab mode, and refused if
+/// `station.secret` already exists (it never replaces a key). Writes
+/// `station.secret` (mode 0600) and `station.pub`, valid for one week from
+/// `now`, and returns the text of `station.pub` to hand to the peers. The
+/// secret is never returned or printed.
+pub fn keygen(dir: &Path, station: &str, mode: LabMode, now: u64) -> Result<String, String> {
+    if mode != LabMode::Lab {
+        return Err("lab link keys are refused outside lab mode".into());
+    }
+    check_station_name(station)?;
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let secret_path = dir.join(format!("{station}.secret"));
+    if secret_path.exists() {
+        return Err(format!(
+            "{}: already exists; a lab key is never replaced (move it aside first)",
+            secret_path.display()
+        ));
+    }
+    generate(dir, station, now + DEFAULT_VALID_SECS)?;
+    let path = pub_path(dir, station);
+    fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// `lab-` and the first 8 bytes of SHA-256 over the public key, in hex.
 pub fn key_id(public: &[u8; KEY_LEN]) -> String {
     let d = Sha256::digest(public);

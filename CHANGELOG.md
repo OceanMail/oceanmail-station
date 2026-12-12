@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- `lab-keygen` example in the `ocp` crate (`OCEANMAIL_OCP_LAB=1 cargo run -p oceanmail-ocp --example lab-keygen -- DIR STATION`): makes a throwaway OCP lab link key, lab mode only, never replacing an existing key, and prints only the public entry (station #339).
 - `ocp` lab link keys: link-key rotation. A `NAME.pub` may list several keys for its Station. A responder accepts the caller's HELLO under either key id while that key is valid, a caller uses the key valid longest, and an expired key counts as unknown. (station #336)
 - Station web UI preview (M0): a built-in, read-only page at `/` on the loopback listener with an operator overview and a compact watch view, reading the existing status routes with the operator's bearer token. Assets compiled into the binary, strict CSP, nothing loaded from outside the Station, not served on the TLS LAN listener. Runbook for a lab host in `docs/STATION_WEB_UI.md`.
 - `oceanmail-ocp station` stops cleanly on SIGTERM/SIGINT: no new call starts, a running session gets `--stop-grace-s` (default 30) to finish and then ends as a link loss with its custody recorded, the TNC session is disconnected, the reason is logged and the process exits 0; a second signal exits 1 at once (station #130).
