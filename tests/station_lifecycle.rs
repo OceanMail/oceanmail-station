@@ -144,6 +144,7 @@ fn loopback_diagnostic_routes_require_station_status_read() {
         "/api/v1/queues/outbound/history",
         "/api/v1/queues/outbound/observer",
         "/api/v1/security/storage",
+        "/api/v1/status/summary",
     ] {
         let status = |token| get_as(s.port, path, token).map(|r| r.0);
         assert_eq!(status(None), Some(401), "{path} without a credential");
@@ -166,6 +167,54 @@ fn loopback_diagnostic_routes_require_station_status_read() {
         assert_eq!(code, 200);
         assert_eq!(health["status"], "ok");
     }
+}
+
+/// Station #322: the status-bar summary reports only what the Station
+/// observes. With no radio observer, no OCP spool and no Internet observer,
+/// nothing is reported as observed except the queue count once the
+/// background observer has polled; and nothing is ever "connected".
+#[test]
+fn status_summary_reports_sources_truthfully() {
+    // A spool with one custody record (at 1700000000) and one local
+    // hand-off, which is not peer contact and must not count.
+    let spool = std::env::temp_dir().join(format!("oceanmail-summary-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&spool).unwrap();
+    let fp = "ab".repeat(32);
+    std::fs::write(
+        spool.join("custody-given.jsonl"),
+        format!("{{\"ts\":1700000000,\"fp\":\"{fp}\",\"status\":0}}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        spool.join("handed-to-postfix.jsonl"),
+        format!("{{\"ts\":1800000000,\"fp\":\"{fp}\",\"evidence\":\"handed_to_postfix\"}}\n"),
+    )
+    .unwrap();
+    let s = spawn(
+        "exit 0",
+        &[("OCEANMAIL_OCP_STATE_DIR", spool.to_str().unwrap())],
+    );
+    wait_healthy(&s);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let body = loop {
+        let (code, body) = get(s.port, "/api/v1/status/summary").unwrap();
+        assert_eq!(code, 200, "{body}");
+        if body["queued"]["state"] == "observed" || Instant::now() > deadline {
+            break body;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(body["internet"]["state"], "not_yet", "{body}");
+    assert_eq!(body["internet"]["value"], serde_json::Value::Null);
+    assert_eq!(body["radio"]["state"], "not_configured", "{body}");
+    assert_eq!(body["radio"]["value"], serde_json::Value::Null);
+    assert_eq!(body["grid"]["source"], "ocp_spool_latest_custody_proxy");
+    assert_eq!(body["grid"]["state"], "observed", "{body}");
+    assert_eq!(body["grid"]["observed_at_unix"], 1_700_000_000);
+    assert_eq!(body["queued"]["state"], "observed", "{body}");
+    assert_eq!(body["queued"]["count"], 0);
+    assert!(!body.to_string().to_ascii_lowercase().contains("connected"));
+    std::fs::remove_dir_all(spool).unwrap();
 }
 
 /// Station #188: outside lab mode (`OCEANMAIL_LAB_MODE` unset) a set
@@ -261,6 +310,7 @@ fn loopback_diagnostic_routes_fail_closed_without_configured_credentials() {
         "/api/v1/queues/outbound/history",
         "/api/v1/queues/outbound/observer",
         "/api/v1/security/storage",
+        "/api/v1/status/summary",
     ] {
         for token in [None, Some(STATUS_TOKEN)] {
             assert_eq!(
