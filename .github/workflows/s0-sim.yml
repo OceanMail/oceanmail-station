@@ -2,7 +2,9 @@ name: S0 transport simulator
 
 # Stage S0 of the transport measurement plan (oceanmail-research). SIMULATOR
 # results only: no radio, no on-air evidence. The PR job is a short smoke test;
-# the full matrix runs only on manual dispatch.
+# the full matrix runs only on manual dispatch. A daily scheduled run on main
+# (the regression run, #121) repeats the unit tests and the smoke test and adds
+# a forced-drop resume run; a failure opens or updates one issue.
 
 on:
   pull_request:
@@ -15,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       job:
-        description: 'matrix, c4-poor-attach (OCP 0.1, poor profile, 103 KB attachment, seeds 1-3), c4-rust (Rust OCP vs the Python prototype: drops and multi-hop, seeds 1-3), c4-drops (OCP 0.1 forced drops with full logs), c4-v02 (Rust OCP 0.2: poor attach, drops, two-way), call-cost (Mercury connect-call duration and miss rate vs SNR), or contention (N boats calling one shore Station in one window)'
+        description: 'matrix, c4-poor-attach (OCP 0.1, poor profile, 103 KB attachment, seeds 1-3), c4-rust (Rust OCP vs the Python prototype: drops and multi-hop, seeds 1-3), c4-drops (OCP 0.1 forced drops with full logs), c4-v02 (Rust OCP 0.2: poor attach, drops, two-way, CMP-4 compressed resume), call-cost (Mercury connect-call duration and miss rate vs SNR), or contention (N boats calling one shore Station in one window)'
         default: matrix
       arms:
         description: "comma list: c4,c4rs,m0 (c4rs needs the Rust build; use c4-rust)"
@@ -50,6 +52,10 @@ on:
       calls_seeds:
         description: "call-cost and contention only: seeds, space separated"
         default: "1"
+  # Scheduled S0 regression run (#121): daily, off-peak UTC, on the default
+  # branch. job=regression on manual dispatch runs the same jobs on demand.
+  schedule:
+    - cron: "41 3 * * *"
 
 permissions:
   contents: read
@@ -60,7 +66,7 @@ concurrency:
 
 jobs:
   ocp-unit:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.job == 'regression')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -69,12 +75,13 @@ jobs:
         with:
           persist-credentials: false
       - name: OCP prototype and Mercury TNC adapter unit tests (no Mercury)
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py
 
   smoke:
-    if: github.event_name == 'pull_request'
+    # Also the scheduled regression run (#121), which adds the resume step below.
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.job == 'regression')
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 120 }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -104,6 +111,16 @@ jobs:
             --profile good --workload small --return-workload small --out "$RUNNER_TEMP/s0res/c4-v02-twoway.json"
           python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['arm']=='C4-OCP-0.2', r; assert r['completion']==1.0 and r['return_completion']==1.0, r" "$RUNNER_TEMP/s0res/c4-v02-twoway.json" || {
             sudo sh -c 'for f in /tmp/s0runs/c4-*-ret-small/ocp-N*/*.log; do echo "== $f"; tail -n 30 "$f"; done'; exit 1; }
+      - name: OCP 0.2 resume after a forced drop (regression run only; Rust both sides, good, medium)
+        # Not on pull requests. A 900 s blackout ends the Mercury session (a
+        # 240 s one does not), so the second session must resume the item.
+        if: github.event_name != 'pull_request'
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          sudo -E python3 lab/s0-sim/arm_c4.py --impl rust --ocp-bin "$PWD/target/release/oceanmail-ocp" \
+            --profile good --workload medium --drop-at 0.5 --blackout-s 900 --out "$RUNNER_TEMP/s0res/c4-v02-resume.json"
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['arm']=='C4-OCP-0.2' and r['evidence_level']=='SIMULATOR', r; assert r['completion']==1.0, r; assert len(r['hop_results'][0]['attempts'])>=2, ('no second session, nothing resumed', r)" "$RUNNER_TEMP/s0res/c4-v02-resume.json" || {
+            sudo sh -c 'for f in /tmp/s0runs/c4-*-drop50-bo900-rs/ocp-N*/*.log; do echo "== $f"; tail -n 30 "$f"; done'; exit 1; }
       - name: Summarize
         if: always()
         run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" || true
@@ -113,6 +130,34 @@ jobs:
           name: s0-smoke-results
           path: ${{ runner.temp }}/s0res
           retention-days: 30
+
+  regression-issue:
+    # Scheduled regression run (#121) failed: open the tracking issue, or add
+    # a comment to it if it is already open. Only this job can write issues.
+    needs: [ocp-unit, smoke]
+    if: github.event_name == 'schedule' && failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update "S0 scheduled regression failing"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UNIT: ${{ needs.ocp-unit.result }}
+          SMOKE: ${{ needs.smoke.result }}
+        run: |
+          title="S0 scheduled regression failing"
+          body="SIMULATOR evidence only (S0, no radio). The scheduled S0 regression run on \`$GITHUB_SHA\` failed: ocp-unit $UNIT, smoke $SMOKE. Run: $RUN_URL"
+          n=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
 
   matrix:
     if: github.event_name == 'workflow_dispatch' && inputs.job == 'matrix'
@@ -288,6 +333,17 @@ jobs:
                 "completion", r["completion"], "airtime_s/KB", r["airtime_s_per_delivered_kb"],
                 "airtime_total_s", t.get("airtime_total_s"),
                 "attempts", [[(x["rc"], x["wall_s"]) for x in h["attempts"]] for h in r.get("hop_results", [])])
+          # Delivered rate per hop as annotations: job logs and artifacts are not
+          # readable from agent sessions, check-run annotations are (squad-ops #3).
+          name = sys.argv[1].rsplit("/", 1)[-1][:-5]
+          late = (r.get("sim_final") or {}).get("late_blocks")
+          for h in r.get("hop_results", []):
+              down = ((h.get("tnc_bytes") or {}).get(h.get("to")) or {}).get("down") or 0
+              bps = down * 8 / h["virtual_s"] if h.get("virtual_s") else None
+              print("::notice title=s0 rate %s hop %d::%s->%s delivered %d B in %.1f virtual s = %s bps; "
+                    "completion %s; late_blocks %s" % (
+                        name, h["hop"], h["from"], h["to"], down, h.get("virtual_s") or 0,
+                        "%.1f" % bps if bps is not None else "n/a", r.get("completion"), late))
           PY
           done
       - name: Results into the job log (base64 tar.gz between markers)
@@ -361,6 +417,14 @@ jobs:
           - {name: drop50-bo900-s1, args: "--profile good --workload attach --seed 1 --drop-at 0.5 --blackout-s 900"}
           - {name: twoway-good-medium-s1, args: "--profile good --workload medium --return-workload medium --seed 1"}
           - {name: twoway-poor-small-s1, args: "--profile poor --workload small --return-workload small --seed 1"}
+          # CMP-4 (station #295): compressed OCEANMAIL-MAIL 2 items, a drop
+          # inside the item, resume from the offset. Each seed runs twice and
+          # the two deterministic checks must be byte-identical. A 240 s
+          # blackout does not end the Mercury session (ARQ rides it out, so
+          # nothing resumes); 900 s does, as in drop50-bo900-s1.
+          - {name: cmp4-mail2-drop50-bo900-s1, check: cmp4, args: "--profile good --workload attach --item-format mail-v2 --drop-at 0.5 --blackout-s 900 --seed 1"}
+          - {name: cmp4-mail2-drop50-bo900-s2, check: cmp4, args: "--profile good --workload attach --item-format mail-v2 --drop-at 0.5 --blackout-s 900 --seed 2"}
+          - {name: cmp4-mail2-drop50-bo900-s3, check: cmp4, args: "--profile good --workload attach --item-format mail-v2 --drop-at 0.5 --blackout-s 900 --seed 3"}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -384,6 +448,46 @@ jobs:
           sudo sh -c 'cd /tmp/s0runs && find . -name "*.log" -o -name sim.out | tar czf "$1" -T -' _ "$RUNNER_TEMP/s0res/runlogs.tgz" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
           cat "$RUNNER_TEMP/s0res/c4-$NAME.log" | tail -n 3
+      - name: CMP-4 check (second run of the same seed, then compare)
+        if: matrix.check == 'cmp4'
+        env:
+          ARGS: ${{ matrix.args }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          R="$RUNNER_TEMP/s0res"
+          python3 -c "import json,sys; c=json.load(open(sys.argv[1]))['cmp4_check']; print(json.dumps(c, indent=1, sort_keys=True))" "$R/c4-$NAME.json" > "$R/c4-$NAME.check-1.json"
+          timeout 20400 sudo -E python3 lab/s0-sim/arm_c4.py --impl rust --ocp-bin "$PWD/target/release/oceanmail-ocp" \
+            $ARGS --out "$R/c4-$NAME-run2.json" --check-out "$R/c4-$NAME.check-2.json" > "$R/c4-$NAME-run2.log" 2>&1 || true
+          sudo chmod -R a+rX "$R"
+          cat "$R/c4-$NAME.check-1.json"
+          # The same facts as check-run annotations, which the checks API
+          # serves to readers that cannot fetch job logs (blob storage).
+          python3 -c "
+          import json, os, sys
+          for run, res, chk in ((1, sys.argv[1], sys.argv[2]), (2, sys.argv[3], sys.argv[4])):
+              out = {}
+              for k, p in (('check', chk), ('result', res)):
+                  try:
+                      d = json.load(open(p))
+                  except (OSError, ValueError) as e:
+                      out[k] = 'unreadable: %s' % e
+                      continue
+                  out[k] = d if k == 'check' else {x: d.get(x) for x in (
+                      'resume_points', 'drop', 'receiver_items', 'completion', 'hop_results')}
+              msg = json.dumps(out, separators=(',', ':'), default=str)[:60000]
+              print('::notice title=cmp4 run %d::%s' % (run, msg.replace('%', '%25').replace('\\r', '%0D').replace('\\n', '%0A')))
+          " "$R/c4-$NAME.json" "$R/c4-$NAME.check-1.json" "$R/c4-$NAME-run2.json" "$R/c4-$NAME.check-2.json" || true
+          cmp "$R/c4-$NAME.check-1.json" "$R/c4-$NAME.check-2.json"
+          python3 -c "
+          import json, sys
+          c = json.load(open(sys.argv[1]))
+          assert c['evidence_level'] == 'SIMULATOR' and c['item_format'] == 'mail-v2', c
+          assert c['all_resumed_mid_item'], 'no mid-item resume: %r' % c
+          assert c['all_delivered_once'], 'not delivered exactly once: %r' % c
+          assert c['all_messages_match'], 'a delivered item did not decode to its message: %r' % c
+          assert c['parse_errors'] == 0, c
+          " "$R/c4-$NAME.check-1.json"
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |

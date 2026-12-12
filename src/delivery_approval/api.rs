@@ -42,12 +42,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Serializes user approvals in this process: the "only a pending notice"
-/// check and the store's write are separate transactions (the store opens
-/// its own), so without this two concurrent approvals could both pass the
-/// check. One lock for the process, because the loopback and LAN listeners
-/// each build their own [`ApprovalApiState`]. This API is the only caller
-/// of [`store::user_approve`].
+/// Serializes every approval this API makes in this process: a user
+/// approval (the "only a pending notice" check plus [`store::user_approve`])
+/// and a rule change's re-evaluation ([`store::set_rules`]). The check and
+/// the store's write are separate transactions (the store opens its own),
+/// so without this a second approval, by the user or by a rule, could land
+/// between them. One lock for the process, because the loopback and LAN
+/// listeners each build their own [`ApprovalApiState`]. This API is the
+/// only caller of [`store::user_approve`] and [`store::set_rules`].
 static APPROVALS: Mutex<()> = Mutex::new(());
 
 /// Largest accepted `PUT approval-rules` body. The real body is four
@@ -445,6 +447,12 @@ async fn put_rules(
     let account = account_id.clone();
     let newly_approved = blocking(move || {
         let mut connection = open(&state)?;
+        // Re-evaluation approves items, so it takes the same lock as a user
+        // approval: a rule cannot approve an item between a user's pending
+        // check and the user's write. A poisoned lock fails closed.
+        let _serial = APPROVALS
+            .lock()
+            .map_err(|_| ApprovalApiError::Unavailable)?;
         let approved = store::set_rules(
             &mut connection,
             &account,
@@ -915,6 +923,120 @@ mod tests {
         }
         statuses.sort();
         assert_eq!(statuses, [200, 409, 409, 409, 409, 409, 409, 409]);
+        let trail = store::evidence(&lab.connection(), "alice", &FP1).unwrap();
+        let states: Vec<_> = trail.iter().map(|e| e.to_state.as_str()).collect();
+        assert_eq!(states, ["notice_received", "approved"]);
+    }
+
+    /// A user approval of an item a rule already approved is refused with
+    /// 409 and writes nothing: the engine allows approved -> approved only
+    /// for the same approver, so the trail keeps the one rule approval.
+    #[tokio::test]
+    async fn approving_a_rule_approved_item_is_409_and_writes_nothing() {
+        let lab = lab().await;
+        lab.register("alice", FP1, "x@y.test", 500);
+        let (status, _) = lab
+            .call(
+                "PUT",
+                "/api/v1/accounts/alice/approval-rules",
+                Some(TOKEN_ALICE),
+                Some(RULES_SIZE),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let rows = lab.evidence_rows();
+        let path = format!("/api/v1/accounts/alice/approvals/{}/approve", hex(FP1));
+        let (status, v) = lab.call("POST", &path, Some(TOKEN_ALICE), None).await;
+        assert_eq!(status, 409);
+        assert_eq!(
+            v,
+            json!({"error": "illegal_transition", "state": "approved", "requested": "approved"})
+        );
+        assert_eq!(lab.evidence_rows(), rows);
+        let trail = store::evidence(&lab.connection(), "alice", &FP1).unwrap();
+        let steps: Vec<_> = trail
+            .iter()
+            .map(|e| (e.to_state.as_str(), e.approved_by.as_deref()))
+            .collect();
+        assert_eq!(
+            steps,
+            [("notice_received", None), ("approved", Some("rule"))]
+        );
+    }
+
+    /// `PUT approval-rules` waits for the approvals lock: while another
+    /// approval holds it, the rule change neither answers nor approves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rule_change_waits_for_the_approvals_lock() {
+        let lab = std::sync::Arc::new(lab().await);
+        lab.register("alice", FP1, "x@y.test", 500);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = APPROVALS.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let put = {
+            let lab = lab.clone();
+            tokio::spawn(async move {
+                lab.call(
+                    "PUT",
+                    "/api/v1/accounts/alice/approval-rules",
+                    Some(TOKEN_ALICE),
+                    Some(RULES_SIZE),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!put.is_finished());
+        assert_eq!(lab.state_of("alice", FP1), "notice_received");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let (status, v) = put.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(v["newly_approved"][0]["fingerprint"], hex(FP1));
+        assert_eq!(lab.state_of("alice", FP1), "approved");
+    }
+
+    /// Rule changes racing user approvals: exactly one approval lands, by
+    /// the user or by the rule, and the trail holds it once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rule_changes_racing_approvals_record_one_approval() {
+        let lab = std::sync::Arc::new(lab().await);
+        lab.register("alice", FP1, "x@y.test", 500);
+        let approve = format!("/api/v1/accounts/alice/approvals/{}/approve", hex(FP1));
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
+                let lab = lab.clone();
+                let approve = approve.clone();
+                tokio::spawn(async move {
+                    if i % 2 == 0 {
+                        let (status, _) = lab.call("POST", &approve, Some(TOKEN_ALICE), None).await;
+                        (status, usize::from(status == 200))
+                    } else {
+                        let (status, v) = lab
+                            .call(
+                                "PUT",
+                                "/api/v1/accounts/alice/approval-rules",
+                                Some(TOKEN_ALICE),
+                                Some(RULES_SIZE),
+                            )
+                            .await;
+                        (status, v["newly_approved"].as_array().map_or(0, Vec::len))
+                    }
+                })
+            })
+            .collect();
+        let mut approvals = 0;
+        for call in calls {
+            let (status, approved) = call.await.unwrap();
+            assert!(status == 200 || status == 409, "status {status}");
+            approvals += approved;
+        }
+        assert_eq!(approvals, 1);
         let trail = store::evidence(&lab.connection(), "alice", &FP1).unwrap();
         let states: Vec<_> = trail.iter().map(|e| e.to_state.as_str()).collect();
         assert_eq!(states, ["notice_received", "approved"]);

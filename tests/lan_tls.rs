@@ -226,6 +226,10 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
         "/api/v1/queues/outbound/history",
         "/api/v1/queues/outbound/observer",
         "/api/v1/security/storage",
+        // Station web UI preview: loopback listener only.
+        "/",
+        "/ui/app.js",
+        "/ui/style.css",
     ] {
         assert_eq!(
             https(&s, &ca, "GET", legacy, None, None).await.unwrap().0,
