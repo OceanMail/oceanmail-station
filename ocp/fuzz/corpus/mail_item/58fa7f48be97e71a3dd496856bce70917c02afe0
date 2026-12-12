@@ -1,0 +1,12 @@
+OCEANMAIL-MAIL 1
+from <>
+rcpt b@y.test
+rcpt c@y.te
+rcpt b@ytest
+rcpt c@y.te
+rcpt b@y.test
+rcpt c@y.test
+
+From:Suœ•ect: seed
+
+Hell
