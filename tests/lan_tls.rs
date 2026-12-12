@@ -289,6 +289,17 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
             .0,
         200
     );
+    // Station #133 AC 6: the outbound queue summary is on the LAN listener
+    // for a paired device with station_status_read, and needs its token.
+    let summary = "/api/v1/link/outbound-queue/summary";
+    let (status, body) = https(&s, &ca, "GET", summary, Some(&token), None)
+        .await
+        .unwrap();
+    assert_eq!((status, &body["evidence_level"]), (200, &json!("queued")));
+    assert_eq!(
+        https(&s, &ca, "GET", summary, None, None).await.unwrap().0,
+        401
+    );
     assert_eq!(
         https(&s, &ca, "GET", "/api/v1/link", None, None)
             .await
