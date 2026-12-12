@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- `ocp` fuzz targets `auth_hello` (the 0.3 HELLO extension decoder) and `auth_session` (0.3 responder and caller sessions with lab link keys, including a responder that accepted a real first flight and then reads tagged messages), seeded from a recorded 0.3 session and run in `ocp-fuzz.yml`. (station #335)
 - Station web UI preview (M0): a built-in, read-only page at `/` on the loopback listener with an operator overview and a compact watch view, reading the existing status routes with the operator's bearer token. Assets compiled into the binary, strict CSP, nothing loaded from outside the Station, not served on the TLS LAN listener. Runbook for a lab host in `docs/STATION_WEB_UI.md`.
 - `oceanmail-ocp station` stops cleanly on SIGTERM/SIGINT: no new call starts, a running session gets `--stop-grace-s` (default 30) to finish and then ends as a link loss with its custody recorded, the TNC session is disconnected, the reason is logged and the process exits 0; a second signal exits 1 at once (station #130).
 - CI: `shellcheck.yml` lints the packaging and lab shell scripts with pinned ShellCheck 0.10.0 on PRs that touch them (informational, not a required check). Existing findings fixed, or suppressed on the line with a reason; `oceanmail-station-setup` waits for #113. `oceanmail-radio-setup --disable` had its SC2086 suppression on the wrong line, now moved back to the `systemctl disable` it was written for. (station #144)

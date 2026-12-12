@@ -230,5 +230,26 @@ fn main() {
         "three",
         body_of(&wire::encode_custody(&custody)),
     );
+    // 0.3 (station #335): a two-way session with lab link keys. The caller's
+    // bytes seed responder case 0 whole and case 1 after its first flight
+    // (HELLO and OFFER, both untagged); the responder's bytes seed caller
+    // case 2. Both HELLO bodies seed `auth_hello`.
+    let (ccfg, rcfg) = oceanmail_ocp_fuzz::auth_configs();
+    let (c, r) = rt.block_on(session(&ccfg, &items, &rcfg, &back, "v03"));
+    let auth = corpus.join("auth_session");
+    put(&auth, "v03-responder", &[&[0u8][..], &c].concat());
+    let (first, _) = rt.block_on(oceanmail_ocp_fuzz::frames(&c));
+    let flight: usize = first
+        .iter()
+        .take(2)
+        .map(|(_, body)| wire::frame(0, body).len())
+        .sum();
+    put(&auth, "v03-tagged", &[&[1u8][..], &c[flight..]].concat());
+    put(&auth, "v03-caller", &[&[2u8][..], &r].concat());
+    put(&corpus.join("frame"), "v03-caller", &c);
+    let (rf, _) = rt.block_on(oceanmail_ocp_fuzz::frames(&r));
+    put(&corpus.join("auth_hello"), "v03-caller-hello", &first[0].1);
+    put(&corpus.join("auth_hello"), "v03-responder-hello", &rf[0].1);
+    put(&corpus.join("auth_hello"), "v03-fixed", body_of(&v03));
     println!("seed corpus written to {}", corpus.display());
 }

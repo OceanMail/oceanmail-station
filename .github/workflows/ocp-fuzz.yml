@@ -2,8 +2,10 @@ name: OCP fuzz (informational)
 
 # cargo-fuzz over the OCP wire and session parsers (station #119): frame
 # reader, HELLO / OFFER / WANT / CUSTODY bodies, and whole responder and
-# caller sessions fed arbitrary peer bytes. 60 s per target, seeded from
-# the unit tests' encoders and sessions (ocp/fuzz/src/seeds.rs).
+# caller sessions fed arbitrary peer bytes, plus the OCP 0.3 HELLO extension
+# and tagged-message paths with lab link keys (station #335). 60 s per
+# target, seeded from the unit tests' encoders and sessions
+# (ocp/fuzz/src/seeds.rs).
 # STATIC / UNIT evidence only: no radio, no network peer.
 #
 # Informational: not a required check (branch protection is the owner's).
@@ -50,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [frame, hello, offer, want, custody, responder, caller]
+        target: [frame, hello, offer, want, custody, responder, caller, auth_hello, auth_session]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
