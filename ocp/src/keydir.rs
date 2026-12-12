@@ -23,6 +23,13 @@
 //!   secret <64 hex>
 //! ```
 //!
+//! During a rotation (station #336, ADR-026 §1) a Station publishes its old
+//! and new key in one `NAME.pub`, one record after the other, each starting
+//! with the magic line. A peer then accepts either key id in a HELLO while
+//! that key is valid ([`LabKeys::peer_key`]), and calls the Station with
+//! the key valid longest ([`LabKeys::peer`]). An expired key counts as
+//! unknown.
+//!
 //! `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key,
 //! in hex. The secret is never printed: not in logs, errors or `Debug`.
 //!
@@ -113,7 +120,8 @@ pub struct LabKeys {
     station: String,
     key_id: String,
     own: LinkKey,
-    peers: HashMap<String, PeerKey>,
+    /// Every published key of each peer (more than one during a rotation).
+    peers: HashMap<String, Vec<PeerKey>>,
 }
 
 impl fmt::Debug for LabKeys {
@@ -169,11 +177,12 @@ impl LabKeys {
             if path.extension().and_then(|x| x.to_str()) != Some("pub") {
                 continue;
             }
-            let k = read_pub(&path)?;
-            if k.station == station {
+            let keys = read_pubs(&path)?;
+            let name = keys[0].station.clone();
+            if name == station {
                 continue;
             }
-            if peers.insert(k.station.clone(), k).is_some() {
+            if peers.insert(name, keys).is_some() {
                 return Err(format!("{}: station listed twice", path.display()));
             }
         }
@@ -198,9 +207,27 @@ impl LabKeys {
         &self.own
     }
 
-    /// The published key of `station`, if present and not expired at `now`.
+    /// The key to call `station` with: of its published keys not expired
+    /// at `now`, the one valid longest (during a rotation, the new one).
+    /// `Expired` when it has keys but all are expired.
     pub fn peer(&self, station: &str, now: u64) -> Result<&PeerKey, KeyLookup> {
-        let k = self.peers.get(station).ok_or(KeyLookup::Unknown)?;
+        let keys = self.peers.get(station).ok_or(KeyLookup::Unknown)?;
+        keys.iter()
+            .filter(|k| now <= k.not_after)
+            .max_by_key(|k| k.not_after)
+            .ok_or(KeyLookup::Expired)
+    }
+
+    /// The published key `key_id` of `station`, as named in its HELLO
+    /// (station #336): during a rotation either key authenticates while it
+    /// is valid. An expired key counts as unknown (ADR-026 §5), reported as
+    /// `Expired`.
+    pub fn peer_key(&self, station: &str, key_id: &str, now: u64) -> Result<&PeerKey, KeyLookup> {
+        let k = self
+            .peers
+            .get(station)
+            .and_then(|keys| keys.iter().find(|k| k.key_id == key_id))
+            .ok_or(KeyLookup::Unknown)?;
         if now > k.not_after {
             return Err(KeyLookup::Expired);
         }
@@ -239,17 +266,15 @@ fn rebuild_pub(dir: &Path, station: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Our own secret and published key, checked against each other.
+/// Our own secret and its record in our published key file, which may
+/// also list another key of ours during a rotation (station #336).
 fn read_own(dir: &Path, station: &str) -> Result<(LinkKey, PeerKey), String> {
     let own = read_secret(&dir.join(format!("{station}.secret")), station)?;
     let pub_path = pub_path(dir, station);
-    let own_pub = read_pub(&pub_path)?;
-    if own_pub.station != station || own_pub.public != own.public_bytes() {
-        return Err(format!(
-            "{}: does not match {station}.secret",
-            pub_path.display()
-        ));
-    }
+    let own_pub = read_pubs(&pub_path)?
+        .into_iter()
+        .find(|k| k.station == station && k.public == own.public_bytes())
+        .ok_or_else(|| format!("{}: does not match {station}.secret", pub_path.display()))?;
     Ok((own, own_pub))
 }
 
@@ -259,7 +284,7 @@ fn read_own(dir: &Path, station: &str) -> Result<(LinkKey, PeerKey), String> {
 /// leaves the secret without its `.pub`, which [`finish_retire`] completes
 /// at the next start. Returns the old `not_after` and where the secret went.
 fn retire(dir: &Path, station: &str, now: u64) -> Result<(u64, PathBuf), String> {
-    let old = read_pub(&pub_path(dir, station))?.not_after;
+    let old = read_own(dir, station)?.1.not_after;
     let date = utc_date(now);
     let free = |n: u32| {
         let tag = if n == 1 {
@@ -387,10 +412,43 @@ fn write_new(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn read_pub(path: &Path) -> Result<PeerKey, String> {
+/// Every key record in a `.pub` file (station #336: during a rotation a
+/// Station publishes its old and new key in one file, each record starting
+/// with the magic line). All records must name the file's station, and no
+/// key id may repeat.
+fn read_pubs(path: &Path) -> Result<Vec<PeerKey>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bad = |why: &str| format!("{}: {why}", path.display());
-    let f = fields(&text, PUB_MAGIC).ok_or_else(|| bad("not a lab link key file"))?;
+    let mut records: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.trim_end() == PUB_MAGIC {
+            records.push(String::new());
+        } else if records.is_empty() && !line.trim().is_empty() {
+            return Err(bad("not a lab link key file"));
+        }
+        if let Some(r) = records.last_mut() {
+            r.push_str(line);
+            r.push('\n');
+        }
+    }
+    if records.is_empty() {
+        return Err(bad("not a lab link key file"));
+    }
+    let mut keys: Vec<PeerKey> = Vec::new();
+    for r in &records {
+        let k = parse_pub(path, r)?;
+        if keys.iter().any(|x| x.key_id == k.key_id) {
+            return Err(bad("key_id listed twice"));
+        }
+        keys.push(k);
+    }
+    Ok(keys)
+}
+
+/// One key record of a `.pub` file.
+fn parse_pub(path: &Path, text: &str) -> Result<PeerKey, String> {
+    let bad = |why: &str| format!("{}: {why}", path.display());
+    let f = fields(text, PUB_MAGIC).ok_or_else(|| bad("not a lab link key file"))?;
     let station = f
         .get("station")
         .ok_or_else(|| bad("no station"))?

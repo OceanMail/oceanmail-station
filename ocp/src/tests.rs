@@ -2907,3 +2907,182 @@ fn mismatched_own_pub_is_still_refused() {
     cleanup(&d);
     cleanup(&other);
 }
+
+// --- Link-key rotation (station #336, ADR-026 §1 and §5) ------------------------------
+
+/// N0 with key `a`, then rotated to key `b`; N1 holds one `N0.pub` listing
+/// both. `a_not_after` overrides `a`'s validity in N1's copy. Returns (N0
+/// keys on `a`, N0 keys on `b`, N1 keys, dirs to clean).
+fn rotation(
+    name: &str,
+    a_not_after: Option<u64>,
+) -> (
+    Arc<LabKeys>,
+    Arc<LabKeys>,
+    Arc<LabKeys>,
+    Vec<std::path::PathBuf>,
+) {
+    use super::keydir::pub_path;
+    let (da, db, d1) = (
+        temp_dir(&format!("{name}-a")),
+        temp_dir(&format!("{name}-b")),
+        temp_dir(&format!("{name}-n1")),
+    );
+    let now = now_secs();
+    LabKeys::open(&da, "N0", LabMode::Lab, now).unwrap();
+    LabKeys::open(&db, "N0", LabMode::Lab, now).unwrap();
+    LabKeys::open(&d1, "N1", LabMode::Lab, now).unwrap();
+    for d in [&da, &db] {
+        std::fs::copy(pub_path(&d1, "N1"), pub_path(d, "N1")).unwrap();
+    }
+    let mut rec_a = std::fs::read_to_string(pub_path(&da, "N0")).unwrap();
+    if let Some(t) = a_not_after {
+        let old = rec_a
+            .lines()
+            .find(|l| l.starts_with("not_after "))
+            .unwrap()
+            .to_string();
+        rec_a = rec_a.replace(&old, &format!("not_after {t}"));
+    }
+    let rec_b = std::fs::read_to_string(pub_path(&db, "N0")).unwrap();
+    std::fs::write(pub_path(&d1, "N0"), format!("{rec_a}\n{rec_b}")).unwrap();
+    let a = LabKeys::open(&da, "N0", LabMode::Lab, now).unwrap();
+    let b = LabKeys::open(&db, "N0", LabMode::Lab, now).unwrap();
+    let n1 = LabKeys::open(&d1, "N1", LabMode::Lab, now).unwrap();
+    (a, b, n1, vec![da, db, d1])
+}
+
+#[tokio::test]
+async fn rotation_either_key_id_authenticates_while_valid() {
+    let (a, b, n1, dirs) = rotation("rot-both", None);
+    assert_ne!(a.key_id(), b.key_id());
+    // N1 knows both of N0's keys by id; calling N0 it would use the one
+    // valid longest (here the later one, b).
+    let now = now_secs();
+    assert_eq!(
+        n1.peer_key("N0", a.key_id(), now).unwrap().key_id,
+        a.key_id()
+    );
+    assert_eq!(
+        n1.peer_key("N0", b.key_id(), now).unwrap().key_id,
+        b.key_id()
+    );
+    assert_eq!(
+        n1.peer_key("N0", "lab-0000000000000000", now).unwrap_err(),
+        super::keydir::KeyLookup::Unknown
+    );
+    assert_eq!(n1.peer("N0", now).unwrap().key_id, b.key_id());
+    let items = vec![item(40, 1, 1)];
+    for n0 in [&a, &b] {
+        let (ccfg, mut rcfg) = auth_cfgs(n0, &n1);
+        rcfg.peer_auth = PeerAuth::Require;
+        let st = stores("rot-both");
+        let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+        assert_eq!(c.end, SessionEnd::Complete, "{}", n0.key_id());
+        assert_eq!(r.peer_auth, authed(n0));
+        assert!(held(&st.responder, &items[0]));
+    }
+    dirs.iter().for_each(|d| cleanup(d));
+}
+
+#[tokio::test]
+async fn rotation_expired_key_under_require_is_unknown_and_the_item_stays_queued() {
+    // N0's old key `a` expired long ago; `b` is still valid.
+    let (a, b, n1, dirs) = rotation("rot-req", Some(1_000));
+    let now = now_secs();
+    assert_eq!(
+        n1.peer_key("N0", a.key_id(), now).unwrap_err(),
+        super::keydir::KeyLookup::Expired
+    );
+    let items = vec![item(40, 2, 1)];
+    let (ccfg, mut rcfg) = auth_cfgs(&a, &n1);
+    rcfg.peer_auth = PeerAuth::Require;
+    let st = stores("rot-req");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert!(
+        matches!(&r.end, SessionEnd::SentError { code: 6, .. }),
+        "{}",
+        r.end
+    );
+    assert!(
+        matches!(&c.end, SessionEnd::PeerError { code: 6, .. }),
+        "{}",
+        c.end
+    );
+    assert_eq!(c.custody, vec![None], "the item stays queued");
+    assert!(!held(&st.responder, &items[0]));
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    // The same call on the new key authenticates.
+    let (ccfg, _) = auth_cfgs(&b, &n1);
+    let st = stores("rot-req-b");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.peer_auth, authed(&b));
+    dirs.iter().for_each(|d| cleanup(d));
+}
+
+#[tokio::test]
+async fn rotation_expired_key_under_prefer_falls_back_only_without_0_3() {
+    let (a, _b, n1, dirs) = rotation("rot-prefer", Some(1_000));
+    let items = vec![item(40, 3, 1)];
+    // N0 on its expired key offers 0.3 with its ephemeral: the session
+    // ends (ERROR 6), nothing moves (ADR-026 §4).
+    let (ccfg, rcfg) = auth_cfgs(&a, &n1);
+    assert_eq!(rcfg.peer_auth, PeerAuth::Prefer);
+    let st = stores("rot-prefer-e");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert!(
+        matches!(&r.end, SessionEnd::SentError { code: 6, .. }),
+        "{}",
+        r.end
+    );
+    assert_eq!(c.custody, vec![None]);
+    assert!(!held(&st.responder, &items[0]));
+    // The same peer offering no 0.3 (no ephemeral): an unauthenticated 0.2
+    // session, which moves the item.
+    let mut ccfg = ccfg;
+    ccfg.versions = vec![wire::V0_1, wire::V0_2];
+    let st = stores("rot-prefer-02");
+    let (c, r) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.version, Some((0, 2)));
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    assert!(held(&st.responder, &items[0]));
+    dirs.iter().for_each(|d| cleanup(d));
+}
+
+/// Station #336: a `.pub` with two records for one Station loads both; a
+/// record for another Station, or a key id listed twice, is refused.
+#[test]
+fn rotation_pub_file_records_are_checked() {
+    use super::keydir::pub_path;
+    let (_a, _b, _n1, dirs) = rotation("rot-file", None);
+    let d1 = &dirs[2];
+    let two = std::fs::read_to_string(pub_path(d1, "N0")).unwrap();
+    let first = two.split("\n\n").next().unwrap().to_string();
+    // Same key twice.
+    std::fs::write(pub_path(d1, "N0"), format!("{first}\n{first}")).unwrap();
+    let e = LabKeys::open(d1, "N1", LabMode::Lab, now_secs()).unwrap_err();
+    assert!(e.contains("key_id listed twice"), "{e}");
+    // A second record naming another station.
+    let other = first.replace("station N0", "station N9");
+    std::fs::write(pub_path(d1, "N0"), format!("{first}\n{other}")).unwrap();
+    let e = LabKeys::open(d1, "N1", LabMode::Lab, now_secs()).unwrap_err();
+    assert!(e.contains("file name"), "{e}");
+    // Text before the first record.
+    std::fs::write(pub_path(d1, "N0"), format!("junk\n{two}")).unwrap();
+    assert!(LabKeys::open(d1, "N1", LabMode::Lab, now_secs()).is_err());
+    std::fs::write(pub_path(d1, "N0"), &two).unwrap();
+    LabKeys::open(d1, "N1", LabMode::Lab, now_secs()).unwrap();
+    dirs.iter().for_each(|d| cleanup(d));
+}
