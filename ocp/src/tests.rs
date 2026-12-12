@@ -2810,19 +2810,100 @@ fn own_lab_key_retire_interrupted_between_renames_is_finished() {
         secret
     );
     assert!(pub_path(&d, "N0").is_file());
-    // A secret whose .pub is simply missing (no retired copy of its key)
-    // is not touched by this: it stays an error naming the file.
+    // A secret whose .pub is simply missing (the retired copy next to it
+    // holds another key) is not moved aside: its .pub is rebuilt instead
+    // (#374) and the same key stays in use.
     let lone = temp_dir("own-key-retire-lone");
-    LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap();
+    let kl = LabKeys::open(&lone, "N0", LabMode::Lab, now_secs()).unwrap();
     std::fs::remove_file(pub_path(&lone, "N0")).unwrap();
     std::fs::copy(
         d.join("N0.pub.expired-2026-12-08"),
         lone.join("N0.pub.expired-2026-12-08"),
     )
     .unwrap();
-    let e = LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap_err();
-    assert!(e.contains("N0.pub"), "{e}");
+    let again = LabKeys::open(&lone, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), kl.own().public_bytes());
     assert!(lone.join("N0.secret").is_file());
+    assert!(!lone.join("N0.secret.expired-2026-12-08").exists());
     cleanup(&d);
     cleanup(&lone);
+}
+
+/// Station #374: a `NAME.secret` whose `NAME.pub` is missing gets the
+/// `.pub` rebuilt from it, with `not_after` a week after the secret was
+/// made; a `.pub` that does not match its secret is still refused.
+#[test]
+fn missing_own_pub_is_rebuilt_from_the_secret() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("rebuild-pub");
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    let original = std::fs::read_to_string(pub_path(&d, "N0")).unwrap();
+    // Pretend the secret was made at a known time (one day ago, whole
+    // seconds), then lose the .pub.
+    let made = now_secs() - 24 * 3600;
+    std::fs::File::options()
+        .write(true)
+        .open(d.join("N0.secret"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(made))
+        .unwrap();
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let again = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), k.own().public_bytes());
+    assert_eq!(again.key_id(), k.key_id());
+    let rebuilt = std::fs::read_to_string(pub_path(&d, "N0")).unwrap();
+    let field = |t: &str, f: &str| {
+        t.lines()
+            .find_map(|l| l.strip_prefix(f))
+            .unwrap()
+            .to_string()
+    };
+    for f in ["station ", "key_id ", "public "] {
+        assert_eq!(field(&rebuilt, f), field(&original, f), "{f}");
+    }
+    assert_eq!(
+        field(&rebuilt, "not_after "),
+        (made + DEFAULT_VALID_SECS).to_string()
+    );
+    // A peer reading the rebuilt file sees the same key.
+    let peer = temp_dir("rebuild-pub-peer");
+    LabKeys::open(&peer, "N1", LabMode::Lab, now_secs()).unwrap();
+    std::fs::copy(pub_path(&d, "N0"), pub_path(&peer, "N0")).unwrap();
+    let n1 = LabKeys::open(&peer, "N1", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(
+        n1.peer("N0", now_secs()).unwrap().public,
+        k.own().public_bytes()
+    );
+    // A rebuilt .pub never extends a key's life: a secret made more than a
+    // week ago gets an expired .pub, which the next step remakes (#373).
+    std::fs::File::options()
+        .write(true)
+        .open(d.join("N0.secret"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(made - DEFAULT_VALID_SECS))
+        .unwrap();
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let remade = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_ne!(remade.own().public_bytes(), k.own().public_bytes());
+    cleanup(&d);
+    cleanup(&peer);
+}
+
+/// Station #374: an own `.pub` that does not match the secret is refused,
+/// with its path in the error, and is not rebuilt.
+#[test]
+fn mismatched_own_pub_is_still_refused() {
+    use super::keydir::pub_path;
+    let d = temp_dir("mismatch-pub");
+    let other = temp_dir("mismatch-pub-other");
+    LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    LabKeys::open(&other, "N0", LabMode::Lab, now_secs()).unwrap();
+    std::fs::copy(pub_path(&other, "N0"), pub_path(&d, "N0")).unwrap();
+    let before = std::fs::read(pub_path(&d, "N0")).unwrap();
+    let e = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap_err();
+    let p = pub_path(&d, "N0").display().to_string();
+    assert!(e.starts_with(&p) && e.contains("does not match"), "{e}");
+    assert_eq!(std::fs::read(pub_path(&d, "N0")).unwrap(), before);
+    cleanup(&d);
+    cleanup(&other);
 }

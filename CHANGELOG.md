@@ -41,6 +41,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- `ocp` lab link keys: a `NAME.secret` without its `NAME.pub` no longer fails every start. The `.pub` is rebuilt from the secret, with `not_after` a week after the secret was made, and one line is logged. A mismatched `.pub` is still refused. (station #374)
 - `ocp` lab link keys: a Station's own key past `not_after` is now remade at start instead of being presented until every peer rejects it. The old pair is kept as `NAME.pub.expired-<date>` and `NAME.secret.expired-<date>`, and one line is logged. Lab mode only. (station #373)
 
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
