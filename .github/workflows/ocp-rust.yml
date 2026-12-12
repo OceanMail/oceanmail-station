@@ -9,10 +9,12 @@ name: OCP 0.1 Rust (interop + S0 simulator)
 #             for one seed varies run to run with Mercury's turn timing, so
 #             compare only over many seeds (run_matrix.py --arms c4,c4rs).
 #             SIMULATOR only: never on-air evidence.
-# Unit tests run in rust-cross-arch.yml (cargo test --all-targets).
 #   portable - the ocp crate alone, built and tested on Windows and macOS
 #             (ADR-012; station #199, pre-RF gate row CMP-8). Crate only: the
 #             native Station path on those platforms is G-11, not this job.
+#             Windows skips the #[cfg(unix)] tests (key-file mode, OCP-1
+#             crash ordering), so that evidence stays Unix-only.
+# Unit tests run in rust-cross-arch.yml (cargo test --all-targets).
 
 on:
   pull_request:
@@ -72,13 +74,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
-        # The hosted Windows and macOS images ship rustup; install the pinned
-        # toolchain with it rather than running sh.rustup.rs under Git Bash.
-        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+        # The hosted Windows and macOS images ship rustup. Install the
+        # toolchain that rust-toolchain.toml pins, as the other jobs use,
+        # rather than running sh.rustup.rs under Git Bash.
+        run: |
+          channel=$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"/\1/p')
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          cargo --version
       - name: Build the ocp crate
-        run: cargo "+$RUST_TOOLCHAIN" build --locked -p oceanmail-ocp --all-targets
+        run: cargo build --locked -p oceanmail-ocp --all-targets
       - name: Test the ocp crate (UNIT, no radio)
-        run: cargo "+$RUST_TOOLCHAIN" test --locked -p oceanmail-ocp --all-targets
+        run: cargo test --locked -p oceanmail-ocp --all-targets
 
   interop:
     runs-on: ubuntu-24.04
