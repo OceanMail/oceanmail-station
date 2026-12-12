@@ -40,6 +40,7 @@ pub mod scheduling_harness;
 pub mod scheduling_state;
 pub mod station_policy;
 pub mod status_api;
+pub mod status_summary;
 pub mod submission;
 pub mod web_ui;
 

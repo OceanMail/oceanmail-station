@@ -1,4 +1,5 @@
-// OceanMail Station web UI, preview M0: operator overview and compact watch.
+// OceanMail Station web UI, preview: operator overview, compact watch, and
+// the persistent status bar with its #status detail view (station #322).
 // Read-only. Every value is written with textContent (never as HTML), so
 // addresses and other strings from Postfix cannot inject markup.
 "use strict";
@@ -13,7 +14,10 @@ const ROUTES = {
   history: "/api/v1/queues/outbound/history",
   observer: "/api/v1/queues/outbound/observer",
   storage: "/api/v1/security/storage",
+  summary: "/api/v1/status/summary",
 };
+
+const VIEWS = ["overview", "watch", "status"];
 
 // Later matrix slices, shown so nothing is silently missing.
 const NOT_YET = [
@@ -247,20 +251,114 @@ function renderWatch(d, now) {
   return [el("div", { class: "watch-grid" }, ...cells)];
 }
 
+// ------------------------------------------------------ status bar (#322)
+
+// Indicator state from /api/v1/status/summary -> display kind. There is no
+// live-link state: a reading is a reading at a time, never a link state.
+const STATE_KIND = {
+  observed: "real",
+  no_record: "empty",
+  not_configured: "empty",
+  failing: "error",
+  not_yet: "notyet",
+};
+
+const STATE_TEXT = {
+  observed: "Observed",
+  no_record: "No record yet",
+  not_configured: "Not configured",
+  failing: "Failing",
+  not_yet: "NOT YET",
+};
+
+const INDICATORS = [
+  ["internet", "Internet", "Whether this Station can reach the Internet."],
+  ["radio", "Radio", "What the radio reported at the last read-only rigctld poll (frequency, mode, PTT)."],
+  ["grid", "Grid", "When the newest OCP custody record was written (UTC). A custody record is not proof of contact with the Grid, and its absence is not proof of no contact."],
+  ["queued", "Queued", "Messages Postfix still holds, at the queue observer's last poll."],
+];
+
+// "14:03Z": hour and minute of a Unix time, in UTC.
+function hhmmZ(unix) {
+  return new Date(unix * 1000).toISOString().slice(11, 16) + "Z";
+}
+
+function barText(key, ind, now) {
+  if (!ind) return "—";
+  if (key === "grid") {
+    // Name the source and claim nothing more (Primary's ruling on #361,
+    // same wording as Desktop): no record is "not reported", never "no
+    // contact".
+    const at = ind.observed_at_unix;
+    return at === null || at === undefined ? "not reported" : "last custody record " + hhmmZ(at);
+  }
+  if (ind.state === "not_yet") return "NOT YET";
+  if (ind.state === "not_configured") return "not configured";
+  if (key === "queued") {
+    const n = ind.count === null || ind.count === undefined ? "?" : String(ind.count);
+    return ind.state === "failing" ? n + " (observer failing)" : n;
+  }
+  if (ind.state === "failing") return "not answering";
+  return ind.value || STATE_TEXT[ind.state] || "—";
+}
+
+// The bar's accessible name carries the same live values as its visible
+// text, so a screen reader hears them too.
+function renderStatusBar(summary, now) {
+  const spoken = [];
+  for (const [key, title] of INDICATORS) {
+    const node = document.getElementById("sb-" + key);
+    const ind = summary ? summary[key] : null;
+    const kind = ind ? STATE_KIND[ind.state] || "error" : "error";
+    const text = summary ? barText(key, ind, now) : "—";
+    node.className = "si si-" + (summary ? kind : "notyet");
+    node.querySelector(".si-value").textContent = text;
+    spoken.push(title + ": " + text);
+  }
+  const bar = document.getElementById("status-bar");
+  if (summary) {
+    bar.setAttribute("aria-label", "Status. " + spoken.join(". ") + ". Open status detail.");
+    bar.removeAttribute("title");
+  } else {
+    bar.setAttribute("aria-label", "Status not available. Open status detail.");
+    bar.setAttribute("title", "Status not available");
+  }
+}
+
+function renderStatus(res, now) {
+  if (!res.data) return [failed("Status summary", res)];
+  const s = res.data;
+  const out = INDICATORS.map(([key, title, what]) => {
+    const ind = s[key];
+    const kind = STATE_KIND[ind.state] || "error";
+    return panel(title, kind, ROUTES.summary + " · " + key, el("p", {}, what), rows([
+      ["Shown as", barText(key, ind, now)],
+      ["State", STATE_TEXT[ind.state] || ind.state],
+      ["Source", ind.source],
+      ["Last observed", ind.observed_at_unix === null ? "never" : age(ind.observed_at_unix, now)],
+    ]), el("p", { class: "note" }, ind.note));
+  });
+  out.push(panel("About these values", "real", ROUTES.summary, el("p", {}, s.note),
+    el("p", { class: "note" }, "NOT YET means the Station has no source for that value. It is unknown, not off or offline.")));
+  return out;
+}
+
 // ------------------------------------------------------------------ main
 
 const state = { loading: false };
 
 function currentView() {
-  return location.hash === "#watch" ? "watch" : "overview";
+  const v = location.hash.slice(1);
+  return VIEWS.includes(v) ? v : "overview";
 }
 
 function showView() {
   const v = currentView();
-  document.getElementById("view-overview").hidden = v !== "overview";
-  document.getElementById("view-watch").hidden = v !== "watch";
-  document.getElementById("nav-overview").setAttribute("aria-current", v === "overview" ? "page" : "false");
-  document.getElementById("nav-watch").setAttribute("aria-current", v === "watch" ? "page" : "false");
+  for (const name of VIEWS) {
+    document.getElementById("view-" + name).hidden = v !== name;
+    document.getElementById("nav-" + name).setAttribute("aria-current", v === name ? "page" : "false");
+  }
+  document.getElementById("status-bar").setAttribute("aria-current", v === "status" ? "page" : "false");
   document.body.classList.toggle("watching", v === "watch");
 }
 
@@ -280,12 +378,14 @@ async function load() {
       showSignin("");
       return;
     }
-    const [station, link, queue, history, observer, storage] = await Promise.all([
+    const [station, link, queue, history, observer, storage, summary] = await Promise.all([
       getJson(ROUTES.station, true), getJson(ROUTES.link, true), getJson(ROUTES.queue, true),
       getJson(ROUTES.history, true), getJson(ROUTES.observer, true), getJson(ROUTES.storage, true),
+      getJson(ROUTES.summary, true),
     ]);
     if (station.status === 401) {
       sessionStorage.removeItem(TOKEN_KEY);
+      renderStatusBar(null, 0);
       showSignin("The Station refused that token (unknown or expired).");
       return;
     }
@@ -298,6 +398,8 @@ async function load() {
     const now = Date.now() / 1000;
     document.getElementById("view-overview").replaceChildren(...renderOverview(d, now));
     document.getElementById("view-watch").replaceChildren(...renderWatch(d, now));
+    document.getElementById("view-status").replaceChildren(...renderStatus(summary, now));
+    renderStatusBar(summary.data, now);
     document.getElementById("refreshed").textContent = "Updated " + new Date().toLocaleTimeString();
   } finally {
     state.loading = false;
@@ -321,6 +423,8 @@ document.addEventListener("DOMContentLoaded", () => {
     sessionStorage.removeItem(TOKEN_KEY);
     document.getElementById("view-overview").replaceChildren();
     document.getElementById("view-watch").replaceChildren();
+    document.getElementById("view-status").replaceChildren();
+    renderStatusBar(null, 0);
     showSignin("");
   });
   document.getElementById("refresh").addEventListener("click", load);
