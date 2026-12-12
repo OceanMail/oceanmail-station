@@ -2789,3 +2789,40 @@ fn own_lab_key_expiry_same_day_and_no_secret_in_errors() {
     cleanup(&d);
     cleanup(&other);
 }
+
+/// Station #373 (review F1): a crash between the two renames of an expired
+/// pair leaves `N0.secret` with only `N0.pub.expired-<date>`. The next
+/// start finishes moving the secret aside and makes a fresh pair.
+#[test]
+fn own_lab_key_retire_interrupted_between_renames_is_finished() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("own-key-retire-crash");
+    let made = 1_796_083_200;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let secret = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    // The state after the .pub rename only.
+    std::fs::rename(pub_path(&d, "N0"), d.join("N0.pub.expired-2026-12-08")).unwrap();
+    let late = made + DEFAULT_VALID_SECS + 1;
+    let fresh = LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    assert_ne!(fresh.own().public_bytes(), k.own().public_bytes());
+    assert_eq!(
+        std::fs::read_to_string(d.join("N0.secret.expired-2026-12-08")).unwrap(),
+        secret
+    );
+    assert!(pub_path(&d, "N0").is_file());
+    // A secret whose .pub is simply missing (no retired copy of its key)
+    // is not touched by this: it stays an error naming the file.
+    let lone = temp_dir("own-key-retire-lone");
+    LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap();
+    std::fs::remove_file(pub_path(&lone, "N0")).unwrap();
+    std::fs::copy(
+        d.join("N0.pub.expired-2026-12-08"),
+        lone.join("N0.pub.expired-2026-12-08"),
+    )
+    .unwrap();
+    let e = LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap_err();
+    assert!(e.contains("N0.pub"), "{e}");
+    assert!(lone.join("N0.secret").is_file());
+    cleanup(&d);
+    cleanup(&lone);
+}

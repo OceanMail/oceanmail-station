@@ -135,6 +135,7 @@ impl LabKeys {
         check_station_name(station)?;
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let secret_path = dir.join(format!("{station}.secret"));
+        finish_retire(dir, station)?;
         if !secret_path.exists() {
             generate(dir, station, now + DEFAULT_VALID_SECS)?;
         }
@@ -214,9 +215,9 @@ fn read_own(dir: &Path, station: &str) -> Result<(LinkKey, PeerKey), String> {
 
 /// Move an expired own key pair aside as `NAME.pub.expired-<date>` and
 /// `NAME.secret.expired-<date>` (`now`'s UTC date, then `.2`, `.3`, ...
-/// while the name is taken). The `.pub` goes first, so a crash in between
-/// leaves only the expired secret, which the next start reads and retires
-/// again. Returns the old `not_after` and where the secret went.
+/// while the name is taken). The `.pub` goes first; a crash in between
+/// leaves the secret without its `.pub`, which [`finish_retire`] completes
+/// at the next start. Returns the old `not_after` and where the secret went.
 fn retire(dir: &Path, station: &str, now: u64) -> Result<(u64, PathBuf), String> {
     let old = read_pub(&pub_path(dir, station))?.not_after;
     let date = utc_date(now);
@@ -237,6 +238,54 @@ fn retire(dir: &Path, station: &str, now: u64) -> Result<(u64, PathBuf), String>
     mv(pub_path(dir, station), &p)?;
     mv(dir.join(format!("{station}.secret")), &s)?;
     Ok((old, s))
+}
+
+/// Finish a [`retire`] that stopped between its two renames: `NAME.secret`
+/// is there, `NAME.pub` is not, and a `NAME.pub.expired-<tag>` holds the
+/// secret's own key. The secret then follows it to `NAME.secret.expired-<tag>`,
+/// and `open` goes on to make a fresh pair. In any other state this does
+/// nothing (a missing `.pub` with no matching retired one is left as an
+/// error naming the file).
+fn finish_retire(dir: &Path, station: &str) -> Result<(), String> {
+    let secret_path = dir.join(format!("{station}.secret"));
+    if !secret_path.exists() || pub_path(dir, station).exists() {
+        return Ok(());
+    }
+    let public = read_secret(&secret_path, station)?.public_bytes();
+    let prefix = format!("{station}.pub.expired-");
+    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        let Some(tag) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let retired = dir.join(&name);
+        // Its name ends in the tag, so only its key is compared.
+        let holds_ours = fs::read_to_string(&retired).ok().is_some_and(|t| {
+            fields(&t, PUB_MAGIC).and_then(|f| f.get("public").and_then(|v| parse_key(v)))
+                == Some(public)
+        });
+        if !holds_ours {
+            continue;
+        }
+        let to = dir.join(format!("{station}.secret.expired-{tag}"));
+        if to.exists() {
+            return Err(format!(
+                "{}: cannot finish retiring the expired key, {} exists",
+                secret_path.display(),
+                to.display()
+            ));
+        }
+        fs::rename(&secret_path, &to).map_err(|e| format!("{}: {e}", secret_path.display()))?;
+        eprintln!(
+            "OCP lab link key for {station}: finished retiring the expired key interrupted \
+             after {}: secret kept as {}",
+            retired.display(),
+            to.display()
+        );
+        return Ok(());
+    }
+    Ok(())
 }
 
 /// `YYYY-MM-DD` (UTC) of unix seconds; the plain number if out of range.
