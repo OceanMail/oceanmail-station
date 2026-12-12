@@ -8,6 +8,7 @@ cargo-fuzz targets for the OCP wire and session parsers (station #119):
 | `hello`, `offer`, `want`, `custody` | one message body each |
 | `responder` | a whole responder session fed arbitrary caller bytes |
 | `caller` | a whole caller session fed arbitrary responder bytes |
+| `mail_item` | the OCEANMAIL-MAIL item parser, v1 and xz-compressed v2 (station #334) |
 
 STATIC / UNIT evidence only: no radio, no network peer.
 

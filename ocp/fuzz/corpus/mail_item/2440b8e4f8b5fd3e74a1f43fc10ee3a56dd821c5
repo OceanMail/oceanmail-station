@@ -1,0 +1,24 @@
+OCEANMAIL-MAIL 1
+from <>
+rcpt b@y.test
+rcpt zc@y.te
+rcpt |||||est
+rcpt zc@y.te
+rcpt b@y.test
+rcpt ||||||g||||~|||
+rcpt zc@y.te
+rcpt b@y.test
+rcpt ||||||g||||~|||||||||||||||||||66666666666666666666666666666666666666666666666||||.test
+rcpt zc@y.te
+rcpt |||||est
+rcpt zc@y.te
+rcpt b@y.test
+rcpt ||||||g||||~|test
+rcpt zc@y.te
+rcpt |||||est
+rcpt zc@y.te
+rcpt b@y.test
+rcpt ||||||g||||~||||||||||.test
+rcpt c@y.test
+
+!7zXÿ
