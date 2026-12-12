@@ -57,7 +57,7 @@
 //! oceanmail-ocp station --spool SPOOL --mycall NAME --tnc-port P
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
 //!                       [--connect-attempts 3] [--sendmail /usr/sbin/sendmail]
-//!                       [--max-item-bytes N] [--stop-grace-s 30]
+//!                       [--max-item-bytes N] [--stop-grace-s 30] [--stale-tmp-s 3600]
 //!                       [--max-peer-items 500] [--max-peer-bytes 67108864]
 //!                       [--max-total-items 2000] [--max-total-bytes 268435456]
 //!                       [--min-free-bytes 268435456]
@@ -91,6 +91,11 @@
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
 //!     on the next session), disconnects, logs why and exits 0.
+//!     At start it deletes `enqueue` temp files (`.NAME.tmp`) in each
+//!     SPOOL/out/PEER older than --stale-tmp-s seconds (default 3600) and
+//!     logs a count per peer: a crash between the write and the rename
+//!     leaves one behind (station #131). A younger one is left alone, as
+//!     `enqueue` may still be writing it.
 //! ```
 //!
 //! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
@@ -2287,6 +2292,62 @@ fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerCon
     Ok((rcfg, ccfg))
 }
 
+/// Station #131: delete `enqueue` temp files (`.NAME.tmp`, see
+/// `queue_item`) in each `out/PEER` whose mtime is at least `max_age` old.
+/// A crash between the write and the rename leaves one behind for good;
+/// a younger one may be an `enqueue` still running, so it stays, and so
+/// does one dated in the future. Returns (peer, removed) for each peer
+/// where anything was removed; each count and each failure is logged.
+fn sweep_stale_enqueue_tmp(spool: &Spool, max_age: Duration) -> Vec<(String, usize)> {
+    let now = SystemTime::now();
+    let mut swept = Vec::new();
+    for peer in spool.peers() {
+        let dir = spool.out(&peer);
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                log("station", &format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let mut removed = 0usize;
+        for e in entries.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with('.') && name.ends_with(".tmp")) {
+                continue;
+            }
+            // Not followed: only a regular file `enqueue` wrote is removed.
+            let Ok(md) = fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            let stale = md.is_file()
+                && md
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= max_age);
+            if !stale {
+                continue;
+            }
+            match fs::remove_file(e.path()) {
+                Ok(()) => removed += 1,
+                Err(err) => log(
+                    "station",
+                    &format!("stale enqueue temp {}: {err}", e.path().display()),
+                ),
+            }
+        }
+        if removed > 0 {
+            log(
+                "station",
+                &format!("{peer}: removed {removed} stale enqueue temp file(s)"),
+            );
+            swept.push((peer, removed));
+        }
+    }
+    swept
+}
+
 async fn do_station(a: &Args) -> Result<u8, String> {
     // Before any work, so a stop during start-up is not the default kill.
     let grace = Duration::from_secs(a.num("stop-grace-s", 30u64)?);
@@ -2321,6 +2382,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let poll = Duration::from_secs(a.num("poll-s", 30u64)?.max(1));
     let pull_s: u64 = a.num("pull-s", 3600u64)?;
     let attempts: u32 = a.num("connect-attempts", 3u32)?;
+    let stale_tmp = Duration::from_secs(a.num("stale-tmp-s", 3600u64)?);
     let (rcfg, ccfg) = station_configs(a, &mycall)?;
     for d in [
         spool.root.join("out"),
@@ -2330,6 +2392,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     ] {
         fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    sweep_stale_enqueue_tmp(&spool, stale_tmp);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
     spool.deliver_pending(&store).await;
 
@@ -5155,5 +5218,65 @@ mod inbound_limits_tests {
         for sp in [&a, &b] {
             let _ = fs::remove_dir_all(&sp.root);
         }
+    }
+}
+
+#[cfg(test)]
+mod stale_enqueue_tmp_tests {
+    use super::*;
+
+    fn test_spool() -> Spool {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Spool {
+            root: std::env::temp_dir().join(format!(
+                "oceanmail-ocp-staletmp-{}-{nanos}",
+                std::process::id()
+            )),
+            sendmail: "/bin/false".into(),
+            policy: DeliveryPolicy::accept_all(),
+            limits: InboundLimits::OFF,
+            held_logged: Default::default(),
+            sendmail_timeout: Duration::from_secs(120),
+        }
+    }
+
+    fn write_aged(path: &Path, age: Duration) {
+        let f = fs::File::create(path).unwrap();
+        f.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    /// Station #131: a stale temp file goes, a fresh one (an `enqueue` that
+    /// may still be writing) and a queued item stay, per peer.
+    #[test]
+    fn sweep_removes_only_stale_enqueue_tmp() {
+        let spool = test_spool();
+        let hour = Duration::from_secs(3600);
+        for p in ["alpha", "bravo"] {
+            fs::create_dir_all(spool.out(p)).unwrap();
+        }
+        let a = spool.out("alpha");
+        write_aged(&a.join(".0000000000001-aaaa.tmp"), hour * 2);
+        write_aged(&a.join(".0000000000002-bbbb.tmp"), hour * 3);
+        write_aged(&a.join(".0000000000003-cccc.tmp"), Duration::from_secs(5));
+        write_aged(&a.join("0000000000004-dddd"), hour * 5);
+        let b = spool.out("bravo");
+        write_aged(&b.join(".0000000000005-eeee.tmp"), Duration::ZERO);
+
+        let swept = sweep_stale_enqueue_tmp(&spool, hour);
+        assert_eq!(swept, vec![("alpha".to_string(), 2)]);
+        let mut left: Vec<String> = fs::read_dir(&a)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec![".0000000000003-cccc.tmp", "0000000000004-dddd"]);
+        assert!(b.join(".0000000000005-eeee.tmp").exists());
+
+        // A second start finds nothing more to do.
+        assert!(sweep_stale_enqueue_tmp(&spool, hour).is_empty());
+        fs::remove_dir_all(&spool.root).unwrap();
     }
 }
