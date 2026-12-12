@@ -38,6 +38,26 @@ nav a {
 }
 nav a[aria-current="page"] { background: var(--line); }
 nav a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Persistent status bar (station #322): one focusable control on every
+   view that opens #status. Colour is never the only signal: each item
+   also carries its text value. */
+.status-bar {
+  display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center;
+  color: var(--text); text-decoration: none; padding: 4px 10px;
+  border: 1px solid var(--line); border-radius: 6px; font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.status-bar:hover { border-color: var(--accent); }
+.status-bar:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.status-bar[aria-current="page"] { background: var(--line); }
+.si { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
+.si-label { font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; font-size: 11px; }
+.si .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--empty); }
+.si-real .dot { background: var(--real); }
+.si-empty .dot { background: var(--empty); }
+.si-notyet .dot { background: var(--notyet); }
+.si-error .dot { background: var(--error); }
+.si-error .si-value { color: var(--error); }
 .session { display: flex; gap: 8px; align-items: center; color: var(--muted); }
 button {
   font: inherit; color: var(--text); background: var(--bg);

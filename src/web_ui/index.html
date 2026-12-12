@@ -17,7 +17,14 @@
   <nav aria-label="Views">
     <a href="#overview" id="nav-overview">Overview</a>
     <a href="#watch" id="nav-watch">Watch</a>
+    <a href="#status" id="nav-status">Status</a>
   </nav>
+  <a href="#status" id="status-bar" class="status-bar">
+    <span class="si si-notyet" id="sb-internet"><span class="dot" aria-hidden="true"></span><span class="si-label">Internet</span> <span class="si-value">—</span></span>
+    <span class="si si-notyet" id="sb-radio"><span class="dot" aria-hidden="true"></span><span class="si-label">Radio</span> <span class="si-value">—</span></span>
+    <span class="si si-notyet" id="sb-grid"><span class="dot" aria-hidden="true"></span><span class="si-label">Grid</span> <span class="si-value">—</span></span>
+    <span class="si si-notyet" id="sb-queued"><span class="dot" aria-hidden="true"></span><span class="si-label">Queued</span> <span class="si-value">—</span></span>
+  </a>
   <div class="session">
     <span id="refreshed" aria-live="polite">Not loaded</span>
     <button type="button" id="refresh">Refresh</button>
@@ -48,6 +55,7 @@
 
   <section id="view-overview" class="view" aria-labelledby="nav-overview"></section>
   <section id="view-watch" class="view watch" aria-labelledby="nav-watch" hidden></section>
+  <section id="view-status" class="view" aria-labelledby="nav-status" hidden></section>
 </main>
 </body>
 </html>
