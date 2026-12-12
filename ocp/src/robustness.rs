@@ -742,11 +742,31 @@ async fn split_session(
             ),
         )
     };
-    let (c, r) = tokio::time::timeout(Duration::from_secs(10), run)
-        .await
-        .unwrap_or_else(|_| {
-            panic!("split {caller_split:?}/{responder_split:?}: session did not end")
-        });
+    // A hang shows as a link that stops moving bytes, so the watchdog is
+    // on progress, not on total time: byte-at-a-time reads in a debug
+    // build on a loaded CI runner can take many times the local run, and a
+    // fixed deadline turned that into a false "did not end". The overall
+    // cap only stops a session that keeps moving bytes without ending.
+    const STALL: Duration = Duration::from_secs(10);
+    const CAP: Duration = Duration::from_secs(300);
+    let moved = || cc.bytes.load(Ordering::Relaxed) + rc.bytes.load(Ordering::Relaxed);
+    let started = tokio::time::Instant::now();
+    let mut run = std::pin::pin!(run);
+    let mut last = moved();
+    let (c, r) = loop {
+        tokio::select! {
+            done = &mut run => break done,
+            _ = tokio::time::sleep(STALL) => {
+                let now = moved();
+                assert!(
+                    now != last && started.elapsed() < CAP,
+                    "split {caller_split:?}/{responder_split:?}: session did not end \
+                     ({now} bytes read, none in the last {STALL:?} or over {CAP:?} in all)"
+                );
+                last = now;
+            }
+        }
+    };
     let c = c.expect("items accepted");
     let progress = (c.progress_sent, r.progress_sent);
     let out = Outcome {
