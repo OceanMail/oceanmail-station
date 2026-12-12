@@ -17,6 +17,7 @@ CONF=/etc/oceanmail/station.conf
 RADIO_FLAG=/etc/oceanmail/radio.configured
 TRANSPORT=/etc/postfix/oceanmail-transport
 OCP_SPOOL=/var/spool/oceanmail/ocp
+OCP_DEFAULTS=/etc/default/oceanmail-ocp
 QUIET=0
 FAILS=0
 WARNS=0
@@ -46,6 +47,43 @@ tnc_port() { # Mercury TNC control port, as the OCP link is told it, else 8300
     p="$(sed -n 's/^OCP_TNC_PORT=//p' /etc/default/oceanmail-ocp 2>/dev/null | tail -n1 | tr -d '"')"
     case "$p" in ''|*[!0-9]*) p=8300 ;; esac
     printf '%s' "$p"
+}
+
+# OCP_ENQUEUE_MAX_ITEM_BYTES in settings file $1, read by the rules
+# oceanmail-ocp enqueue uses (station #135): the last assignment wins, lines
+# starting with # are comments, blanks around the key and value are ignored,
+# one pair of matching quotes is stripped; empty or 0 means no limit, and
+# anything else must be a whole number that fits in 64 bits (an optional
+# leading + is allowed, as enqueue allows it). Prints "none", "limit N" or
+# "bad LINE VALUE", where LINE is the line number of the last assignment.
+enqueue_limit() {
+    awk '
+        function trim(s) { sub(/^[ \t\r\v\f]+/, "", s); sub(/[ \t\r\v\f]+$/, "", s); return s }
+        {
+            line = trim($0)
+            if (substr(line, 1, 1) == "#") next
+            eq = index(line, "=")
+            if (eq == 0) next
+            if (trim(substr(line, 1, eq - 1)) != "OCP_ENQUEUE_MAX_ITEM_BYTES") next
+            val = trim(substr(line, eq + 1)); at = NR; set = 1
+        }
+        END {
+            if (!set) { print "none"; exit }
+            v = val; n = length(v)
+            if (n >= 2 && (substr(v, 1, 1) == "\"" || substr(v, 1, 1) == "\047") \
+                && substr(v, n, 1) == substr(v, 1, 1))
+                v = substr(v, 2, n - 2)
+            if (v == "") { print "none"; exit }
+            d = v; sub(/^\+/, "", d)
+            if (d == "" || d ~ /[^0-9]/) { print "bad " at " " val; exit }
+            sub(/^0+/, "", d)
+            if (d == "") { print "none"; exit }
+            if (length(d) > 20 || (length(d) == 20 && d > "18446744073709551615")) {
+                print "bad " at " " val; exit
+            }
+            print "limit " d
+        }
+    ' "$1"
 }
 
 # Read-only checks that the radio chain is wired together: rigctld answers,
@@ -176,6 +214,26 @@ if [ -d "$OCP_SPOOL/out" ]; then
         find "$OCP_SPOOL/out" -mindepth 2 -maxdepth 2 -type f ! -name '.*' 2>/dev/null \
             | sed "s|^$OCP_SPOOL/out/||" | head -n 5 | while read -r line; do hint "$line"; done
     fi
+fi
+# The size limit the Postfix ocp transport applies. enqueue defers every
+# message (exit 75) when the setting is bad or the file unreadable, which the
+# administrator would otherwise only see as a growing deferred queue.
+if [ ! -e "$OCP_DEFAULTS" ]; then
+    ok "no size limit for mail queued for OCP ($OCP_DEFAULTS not present)"
+elif [ ! -r "$OCP_DEFAULTS" ]; then
+    bad "cannot read $OCP_DEFAULTS: oceanmail-ocp enqueue defers all mail for peers"
+    hint "ls -l $OCP_DEFAULTS"
+else
+    LIMIT="$(enqueue_limit "$OCP_DEFAULTS")"
+    case "$LIMIT" in
+        none) ok "no size limit for mail queued for OCP (OCP_ENQUEUE_MAX_ITEM_BYTES unset or 0)" ;;
+        "limit "*) ok "mail larger than ${LIMIT#limit } bytes as queued bounces to its sender (OCP_ENQUEUE_MAX_ITEM_BYTES)" ;;
+        "bad "*)
+            AT="${LIMIT#bad }"
+            bad "$OCP_DEFAULTS line ${AT%% *}: OCP_ENQUEUE_MAX_ITEM_BYTES=${AT#* } is not a whole number of bytes"
+            hint "oceanmail-ocp enqueue defers all mail for peers until it is fixed; set a number, or 0 for no limit" ;;
+        *) bad "cannot read OCP_ENQUEUE_MAX_ITEM_BYTES from $OCP_DEFAULTS" ;;
+    esac
 fi
 LAST="$(journalctl -u oceanmail-ocp --no-pager -o cat 2>/dev/null | grep -E 'call [a-z0-9-]+: (rc=|no session)' | tail -n 1)"
 [ -z "$LAST" ] || case "$LAST" in
