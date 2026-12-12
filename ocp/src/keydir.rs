@@ -33,6 +33,16 @@
 //! ACLs are not inspected, so there the directory's own access rights are
 //! the only protection. Keep lab key directories in a per-user location.
 //!
+//! Our own key is checked at [`LabKeys::open`] too (station #373): once
+//! `now` is past its `not_after` (one week after it was made), the pair is
+//! moved aside as `NAME.pub.expired-<date>` and `NAME.secret.expired-<date>`
+//! (UTC date of `now`; `.2`, `.3`, ... if that name is taken) and a fresh
+//! pair is made, with one line on stderr saying so. Lab keys are throwaway
+//! and only ever load in lab mode, so remaking is safe, and it keeps a lab
+//! Station that runs past a week from presenting a key every peer rejects
+//! as expired. Peers need the new `NAME.pub` copied to them, as for any new
+//! lab key.
+//!
 //! Analogy: before the harbour office prints call sign cards, each boat in
 //! a practice run writes its own card for the day and hands copies round.
 //! The cards are thrown away after the run and never accepted for real mail.
@@ -113,9 +123,11 @@ impl fmt::Debug for LabKeys {
 
 impl LabKeys {
     /// Load the lab key directory `dir` for `station`, making a throwaway
-    /// key pair first if `station` has none there yet. Refused outside lab
-    /// mode. Every `*.pub` file other than our own is a peer key; a file
-    /// that does not parse is an error, never skipped.
+    /// key pair first if `station` has none there yet, or if its own key
+    /// is past `not_after` at `now` (the old pair is kept, see the module
+    /// docs). Refused outside lab mode. Every `*.pub` file other than our
+    /// own is a peer key; a file that does not parse is an error, never
+    /// skipped.
     pub fn open(dir: &Path, station: &str, mode: LabMode, now: u64) -> Result<Arc<Self>, String> {
         if mode != LabMode::Lab {
             return Err("lab link keys are refused outside lab mode".into());
@@ -126,13 +138,19 @@ impl LabKeys {
         if !secret_path.exists() {
             generate(dir, station, now + DEFAULT_VALID_SECS)?;
         }
-        let own = read_secret(&secret_path, station)?;
-        let own_pub = read_pub(&dir.join(format!("{station}.pub")))?;
-        if own_pub.station != station || own_pub.public != own.public_bytes() {
-            return Err(format!(
-                "{}: does not match {station}.secret",
-                dir.join(format!("{station}.pub")).display()
-            ));
+        let (mut own, mut own_pub) = read_own(dir, station)?;
+        if now > own_pub.not_after {
+            let moved = retire(dir, station, now)?;
+            generate(dir, station, now + DEFAULT_VALID_SECS)?;
+            (own, own_pub) = read_own(dir, station)?;
+            eprintln!(
+                "OCP lab link key for {station} expired {}: kept as {}; new key {} valid until {} \
+                 (copy {station}.pub to the peers)",
+                utc_date(moved.0),
+                moved.1.display(),
+                own_pub.key_id,
+                utc_date(own_pub.not_after)
+            );
         }
         let mut peers = HashMap::new();
         let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -178,6 +196,56 @@ impl LabKeys {
         }
         Ok(k)
     }
+}
+
+/// Our own secret and published key, checked against each other.
+fn read_own(dir: &Path, station: &str) -> Result<(LinkKey, PeerKey), String> {
+    let own = read_secret(&dir.join(format!("{station}.secret")), station)?;
+    let pub_path = pub_path(dir, station);
+    let own_pub = read_pub(&pub_path)?;
+    if own_pub.station != station || own_pub.public != own.public_bytes() {
+        return Err(format!(
+            "{}: does not match {station}.secret",
+            pub_path.display()
+        ));
+    }
+    Ok((own, own_pub))
+}
+
+/// Move an expired own key pair aside as `NAME.pub.expired-<date>` and
+/// `NAME.secret.expired-<date>` (`now`'s UTC date, then `.2`, `.3`, ...
+/// while the name is taken). The `.pub` goes first, so a crash in between
+/// leaves only the expired secret, which the next start reads and retires
+/// again. Returns the old `not_after` and where the secret went.
+fn retire(dir: &Path, station: &str, now: u64) -> Result<(u64, PathBuf), String> {
+    let old = read_pub(&pub_path(dir, station))?.not_after;
+    let date = utc_date(now);
+    let free = |n: u32| {
+        let tag = if n == 1 {
+            format!("expired-{date}")
+        } else {
+            format!("expired-{date}.{n}")
+        };
+        let p = dir.join(format!("{station}.pub.{tag}"));
+        let s = dir.join(format!("{station}.secret.{tag}"));
+        (!p.exists() && !s.exists()).then_some((p, s))
+    };
+    let (p, s) = (1..).find_map(free).expect("some suffix is free");
+    let mv = |from: PathBuf, to: &Path| {
+        fs::rename(&from, to).map_err(|e| format!("{}: {e}", from.display()))
+    };
+    mv(pub_path(dir, station), &p)?;
+    mv(dir.join(format!("{station}.secret")), &s)?;
+    Ok((old, s))
+}
+
+/// `YYYY-MM-DD` (UTC) of unix seconds; the plain number if out of range.
+fn utc_date(secs: u64) -> String {
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok())
+        .map(|t| t.date().to_string())
+        .unwrap_or_else(|| secs.to_string())
 }
 
 /// `lab-` and the first 8 bytes of SHA-256 over the public key, in hex.
