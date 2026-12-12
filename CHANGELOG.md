@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- `docs/OCP_RUST.md` threat notes for OCP 0.3: a forged (untagged) ERROR ends a session with nothing durable changed, and a replayed HELLO and OFFER gets only the responder's first reply, which is metadata already readable on air. Both are accepted limits of ADR-026 option B (station #376).
 - `docs/OCP_RUST.md` "Link keys (lab)": the operator page for lab link keys: where the directory lives, file formats and modes, making and exchanging a lab pair, expiry, a missing `.pub`, the stderr lines to expect, and the test that shows each behaviour (station #384).
 - Station web UI preview (M0): a built-in, read-only page at `/` on the loopback listener with an operator overview and a compact watch view, reading the existing status routes with the operator's bearer token. Assets compiled into the binary, strict CSP, nothing loaded from outside the Station, not served on the TLS LAN listener. Runbook for a lab host in `docs/STATION_WEB_UI.md`.
 - `oceanmail-ocp station` stops cleanly on SIGTERM/SIGINT: no new call starts, a running session gets `--stop-grace-s` (default 30) to finish and then ends as a link loss with its custody recorded, the TNC session is disconnected, the reason is logged and the process exits 0; a second signal exits 1 at once (station #130).

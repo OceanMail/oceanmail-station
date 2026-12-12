@@ -79,6 +79,20 @@ The CLI does not run 0.3 yet: `--max-version` stops at 0.2 and the subcommands d
 
 CLI: `--peer-auth off|prefer|require` on `send`, `recv`, `listen` and `station`. Daemon: `OCEANMAIL_OCP_PEER_AUTH`. A bad value fails startup. The default stays `prefer` until the S0 cost run (#312).
 
+### Threat notes: two accepted limits of 0.3
+
+Two things an attacker on the link can do at 0.3 are known limits of [ADR-026](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-026-ocp-peer-station-authentication.md) option B, not bugs. Both came from the crypto review of station #367 (Apollo, notes 2 and 3).
+
+**1. Anyone on the path can end a session with a forged ERROR.** ERROR carries no tag (`ocp-draft` §9.4), because a side may need to send one before it has the session keys. So an injected ERROR is believed and the session ends.
+
+- Consequence: the session ends and nothing durable changes for it. Items without `CUSTODY 0` stay queued and are offered again on the next call, and a receiver never records custody from an ERROR. The cost is one lost session, which is what a jammer on the frequency can already cause.
+- Why accepted: ADR-026 ("Consequences") lists denial of service by jamming as not solvable at this layer, and a forged ERROR does no more harm than jamming. A tagged ERROR could not be sent before the keys exist, so a failed handshake could not be reported.
+
+**2. A replayed caller HELLO and OFFER still gets the responder's first reply.** Message 1 has no replay protection (Noise §7.7; ADR-026 §2). A recorded first flight replayed to the responder verifies, and the responder answers with its HELLO, `CUSTODY` for items it already holds complete, refusals, `WANT` and its own OFFER(r), before the caller's first tagged message fails to verify and the session ends with `ERROR 5`.
+
+- Consequence: metadata only. The replayer learns which offered items the responder already holds, what it refuses, and the fingerprints and sizes of what it would send back. All of that crosses the air in the clear in every real session (ADR-009: nothing is encrypted at this layer). No item content moves and nothing is stored or recorded: no custody record and no metadata write (`v0_3_replayed_hello_offer_changes_nothing_durable`; the `replayed-msg1` vector of station #338 shows it byte for byte).
+- Why accepted: ADR-026 §2 rejected holding the OFFER for one more turnaround, because that costs seconds per session on HF, and what a replay gets is already public on the channel.
+
 ### Lab link keys
 
 Primary's ruling (squad-ops #24): each lab run makes throwaway link keys on the machine that uses them. They are never committed, and Station refuses them outside lab mode. The operator steps, file formats, expiry and log lines are in [Link keys (lab)](#link-keys-lab).
