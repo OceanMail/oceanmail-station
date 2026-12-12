@@ -29,6 +29,8 @@ pub mod auth;
 #[allow(missing_docs)]
 pub mod keydir;
 #[allow(missing_docs)]
+pub mod mail_item;
+#[allow(missing_docs)]
 pub mod relay_retention;
 #[allow(missing_docs)]
 pub mod session;
