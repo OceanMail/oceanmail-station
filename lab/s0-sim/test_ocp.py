@@ -533,5 +533,62 @@ class ConflictingDuplicate(Base):
         self.assertEqual(ms[-1], (CUSTODY, uvarint(2) + uvarint(0) + bytes([0]) + uvarint(2) + bytes([0])))
 
 
+class ProgressCost(unittest.TestCase):
+    """arm_c4 (station #329): PROGRESS counts from the Rust session lines and
+    PROGRESS bytes from the receivers' captures."""
+
+    SEND = ("[ocp-rs send 01:02:03] completed: version Some((0, 2)) custody 3/3 item_bytes=9000 "
+            "progress_rx=4 | peer_offer=0 want=0 declined=0 pulled_custody=0 progress_tx=1 rc=0 "
+            "timeline: hello@0.0s end@99.0s\n")
+    RECV = ("[ocp-rs recv 01:02:03] peer Some(\"N0\") (unauthenticated) version Some((0, 2)) offer=3 want=3 "
+            "declined=0 custody=3 progress_tx=4 | back_offer=0 back_custody=0 back_bytes=0 progress_rx=1 "
+            "end: completed timeline: hello@0.0s end@99.0s\n")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def put(self, name, data):
+        p = os.path.join(self.tmp, name)
+        with open(p, "wb" if isinstance(data, bytes) else "w") as f:
+            f.write(data)
+        return p
+
+    def test_counts_per_role_summed_over_sessions(self):
+        s1 = self.put("sender-0-0.log", "[ocp-rs send 01:00:00] connecting\n" + self.SEND)
+        s2 = self.put("sender-0-1.log", self.SEND)
+        r = self.put("listener.log", "[ocp-rs recv 01:00:00] listening\n" + self.RECV)
+        self.assertEqual(arm_c4.progress_counts([s1, s2], "send"), (2, 8, 2))
+        self.assertEqual(arm_c4.progress_counts([r], "recv"), (4, 1, 1))
+
+    def test_no_rust_lines_is_unknown_not_zero(self):
+        py = self.put("listener.log", "[ocp.py recv] stored 3 items\n")
+        self.assertEqual(arm_c4.progress_counts([py, os.path.join(self.tmp, "missing.log")], "recv"),
+                         (None, None, 0))
+
+    def test_frames_and_bytes_from_captures(self):
+        prog = arm_c4.PROGRESS
+        body = uvarint(1) + uvarint(0) + uvarint(300)        # one record: index 0, have 300
+        whole = bytes([prog]) + uvarint(len(body)) + body
+        other = bytes([CUSTODY]) + uvarint(2) + b"\x00\x00"
+        c1 = self.put("a.down", whole + other + whole)
+        c2 = self.put("b.down", whole + whole[:3])          # the second one cut off: not delivered
+        r = arm_c4.progress_frames([c1, c2])
+        self.assertEqual(r, {"frames": 3, "bytes": 3 * len(whole), "parse_errors": 0})
+
+    def test_cost_upper_bound_is_progress_sent(self):
+        s = self.put("sender-0-0.log", self.SEND)
+        r = self.put("listener.log", self.RECV)
+        c = self.put("n0.down", b"")
+        cost = arm_c4.progress_cost([s], [r], [[c]])
+        self.assertEqual((cost["caller_sent"], cost["responder_sent"]), (1, 4))
+        self.assertEqual(cost["extra_reverse_turns_max"], 5)
+        self.assertEqual(cost["bytes_on_link"], 0)
+        none = arm_c4.progress_cost([], [], [])
+        self.assertIsNone(none["extra_reverse_turns_max"])
+
+
 if __name__ == "__main__":
     unittest.main()
