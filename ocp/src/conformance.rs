@@ -794,3 +794,542 @@ async fn test_v02_caller_progress_index_outside_responder_offer_error_4() {
     responder_sent_error(&r, 4, "PROGRESS out of range");
     assert_eq!(r.outbound_custody, vec![None]);
 }
+
+// --- OCP 0.3 session test vectors (station #338) -----------------------------
+//
+// Four whole 0.3 sessions with fixed link keys and fixed ephemerals, as
+// byte transcripts in `ocp/tests/vectors/ocp-0.3-*.hex`, so another
+// implementation can check its handshake and per-message tags byte for
+// byte (`ocp-draft` §9):
+//
+// - `clean`: a two-way session; both sides authenticate the other.
+// - `bad-tag`: the caller's first tagged message has one tag bit flipped.
+// - `reordered`: the caller's first two tagged messages arrive swapped, so
+//   the first one is checked against the wrong counter.
+// - `replayed-msg1`: the whole clean caller stream is replayed to a
+//   responder that picks a new ephemeral. Message 1 verifies (Noise gives
+//   it no replay protection), but the first tagged message cannot, so the
+//   OFFER never authenticates and no custody record is given.
+//
+// The `clean` transcript comes from a live session through a recording
+// relay. Every case is then reproduced from the file alone: its `C>` bytes
+// are fed to a fresh responder, whose output must equal the `R>` bytes;
+// for `clean` the `R>` bytes are also fed to a fresh caller, whose output
+// must equal the `C>` bytes. Set `OCP_WRITE_VECTORS=1` to rewrite the files
+// after a deliberate wire change.
+
+mod vectors_v03 {
+    use super::super::auth::FIXED_EPHEMERALS;
+    use super::super::keydir::{write_pair, LabKeys, LabMode};
+    use super::super::session::{
+        call_exchange, respond_exchange, CallerConfig, CallerReport, Inbox, LinkSignals, OutItem,
+        PeerAuthStatus, ResponderConfig, ResponderReport, SessionEnd,
+    };
+    use super::super::store::{temp_dir, ItemStore};
+    use super::super::wire;
+    use sha2::{Digest, Sha256};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{duplex, split, AsyncReadExt, AsyncWriteExt};
+
+    const CALLER: &str = "N0";
+    const RESPONDER: &str = "N1";
+    /// 2100-01-01T00:00:00Z: far enough out that the fixed keys never expire.
+    const NOT_AFTER: u64 = 4_102_444_800;
+    /// Frames sent before the handshake finishes carry no tag: the
+    /// caller's HELLO and OFFER, and the responder's HELLO.
+    const CALLER_UNTAGGED: usize = 2;
+    const RESPONDER_UNTAGGED: usize = 1;
+
+    /// A fixed 32-byte secret: SHA-256 of a label, so the file says how
+    /// each one was made.
+    fn fixed(label: &str) -> [u8; 32] {
+        Sha256::digest(label.as_bytes()).into()
+    }
+
+    const CALLER_STATIC: &str = "ocp-0.3 vector N0 static";
+    const RESPONDER_STATIC: &str = "ocp-0.3 vector N1 static";
+    const CALLER_EPHEMERAL: &str = "ocp-0.3 vector N0 ephemeral";
+    const RESPONDER_EPHEMERAL: &str = "ocp-0.3 vector N1 ephemeral";
+    const RESPONDER_EPHEMERAL_2: &str = "ocp-0.3 vector N1 ephemeral 2";
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        assert!(s.len().is_multiple_of(2), "odd hex length");
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// The caller's items (one in several ITEM messages, one empty) and the
+    /// responder's return item; the same bytes as the session tests' `item`.
+    fn item(len: usize, seed: u8) -> OutItem {
+        OutItem {
+            data: (0..len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+                .collect(),
+            band: 1,
+            sealed: false,
+        }
+    }
+
+    fn caller_items() -> Vec<OutItem> {
+        vec![item(600, 1), item(0, 2), item(40, 3)]
+    }
+
+    fn responder_items() -> Vec<OutItem> {
+        vec![item(100, 4)]
+    }
+
+    /// A temporary directory removed on drop.
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new(name: &str) -> Self {
+            Tmp(temp_dir(name))
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Both Stations' lab keys from the fixed secrets, in one directory.
+    fn keys(dir: &Path) -> (Arc<LabKeys>, Arc<LabKeys>) {
+        std::fs::create_dir_all(dir).unwrap();
+        write_pair(dir, CALLER, fixed(CALLER_STATIC), NOT_AFTER).unwrap();
+        write_pair(dir, RESPONDER, fixed(RESPONDER_STATIC), NOT_AFTER).unwrap();
+        let now = 1_800_000_000;
+        (
+            LabKeys::open(dir, CALLER, LabMode::Lab, now).unwrap(),
+            LabKeys::open(dir, RESPONDER, LabMode::Lab, now).unwrap(),
+        )
+    }
+
+    fn configs(n0: &Arc<LabKeys>, n1: &Arc<LabKeys>) -> (CallerConfig, ResponderConfig) {
+        let mut c = CallerConfig::new(CALLER, 1, false);
+        c.link_keys = Some(n0.clone());
+        c.peer = Some(RESPONDER.into());
+        let mut r = ResponderConfig::new(RESPONDER, 1, false);
+        r.link_keys = Some(n1.clone());
+        (c, r)
+    }
+
+    fn set_ephemerals(caller: &str, responder: &str) {
+        FIXED_EPHEMERALS.with(|e| e.set((Some(fixed(caller)), Some(fixed(responder)))));
+    }
+
+    /// Split a byte stream into OCP frames (type, varint length, body, and
+    /// a tag on every frame after the first `untagged` except ERROR).
+    fn frames(mut b: &[u8], untagged: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while !b.is_empty() {
+            let mut at = 1;
+            let mut len = 0usize;
+            let mut shift = 0;
+            loop {
+                let c = b[at];
+                at += 1;
+                len |= usize::from(c & 0x7f) << shift;
+                if c & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            let tag = if out.len() >= untagged && b[0] != wire::ERROR {
+                wire::TAG_LEN
+            } else {
+                0
+            };
+            let end = at + len + tag;
+            assert!(end <= b.len(), "truncated frame {}", out.len());
+            out.push(b[..end].to_vec());
+            b = &b[end..];
+        }
+        out
+    }
+
+    /// One transcript line: who sent it and the frame.
+    type Line = (char, Vec<u8>);
+
+    /// A live clean session through a relay that records every frame in
+    /// the order it crossed.
+    async fn record_clean(dir: &Path) -> (Vec<Line>, CallerReport, ResponderReport) {
+        let (n0, n1) = keys(&dir.join("keys"));
+        let (ccfg, rcfg) = configs(&n0, &n1);
+        let cstore = ItemStore::open(dir.join("c")).unwrap();
+        let rstore = ItemStore::open(dir.join("r")).unwrap();
+        set_ephemerals(CALLER_EPHEMERAL, RESPONDER_EPHEMERAL);
+        let log: Arc<Mutex<Vec<Line>>> = Arc::default();
+        let (c_side, c_relay) = duplex(1 << 16);
+        let (r_side, r_relay) = duplex(1 << 16);
+        let (cr, cw) = split(c_side);
+        let (rr, rw) = split(r_side);
+        let (c_rel_r, c_rel_w) = split(c_relay);
+        let (r_rel_r, r_rel_w) = split(r_relay);
+        let items = caller_items();
+        let back = responder_items();
+        let (c, r, _, _) = tokio::join!(
+            call_exchange(
+                &ccfg,
+                &items,
+                Some(Inbox::all(&cstore)),
+                LinkSignals::default(),
+                cr,
+                cw
+            ),
+            respond_exchange(
+                &rcfg,
+                Inbox::all(&rstore),
+                &back,
+                LinkSignals::default(),
+                rr,
+                rw
+            ),
+            relay(c_rel_r, r_rel_w, 'C', CALLER_UNTAGGED, log.clone()),
+            relay(r_rel_r, c_rel_w, 'R', RESPONDER_UNTAGGED, log.clone()),
+        );
+        FIXED_EPHEMERALS.with(|e| e.set((None, None)));
+        let lines = log.lock().unwrap().clone();
+        (lines, c.expect("items accepted"), r)
+    }
+
+    async fn relay<R, W>(mut r: R, mut w: W, who: char, untagged: usize, log: Arc<Mutex<Vec<Line>>>)
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut n = 0;
+        loop {
+            let mut f = vec![0u8; 1];
+            if r.read_exact(&mut f).await.is_err() {
+                break;
+            }
+            let mut len = 0usize;
+            let mut shift = 0;
+            loop {
+                let mut c = [0u8; 1];
+                if r.read_exact(&mut c).await.is_err() {
+                    return;
+                }
+                f.push(c[0]);
+                len |= usize::from(c[0] & 0x7f) << shift;
+                if c[0] & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            let tag = if n >= untagged && f[0] != wire::ERROR {
+                wire::TAG_LEN
+            } else {
+                0
+            };
+            let mut body = vec![0u8; len + tag];
+            if r.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            f.extend(body);
+            n += 1;
+            log.lock().unwrap().push((who, f.clone()));
+            if w.write_all(&f).await.is_err() {
+                return;
+            }
+        }
+        let _ = w.shutdown().await;
+    }
+
+    /// Feed `input` (the caller's whole stream) to a fresh responder that
+    /// uses `ephemeral`; returns its output bytes and report.
+    async fn feed_responder(
+        dir: &Path,
+        input: &[u8],
+        ephemeral: &str,
+    ) -> (Vec<u8>, ResponderReport) {
+        let (n0, n1) = keys(&dir.join("keys"));
+        let (_, rcfg) = configs(&n0, &n1);
+        let rstore = ItemStore::open(dir.join("r")).unwrap();
+        set_ephemerals(CALLER_EPHEMERAL, ephemeral);
+        let (mut feed, side) = duplex(1 << 20);
+        feed.write_all(input).await.unwrap();
+        let (sr, sw) = split(side);
+        let back = responder_items();
+        let (r, out) = tokio::join!(
+            respond_exchange(
+                &rcfg,
+                Inbox::all(&rstore),
+                &back,
+                LinkSignals::default(),
+                sr,
+                sw
+            ),
+            async {
+                let mut out = Vec::new();
+                let _ = feed.read_to_end(&mut out).await;
+                out
+            }
+        );
+        FIXED_EPHEMERALS.with(|e| e.set((None, None)));
+        (out, r)
+    }
+
+    /// Feed `input` (the responder's whole stream) to a fresh caller.
+    async fn feed_caller(dir: &Path, input: &[u8]) -> (Vec<u8>, CallerReport) {
+        let (n0, n1) = keys(&dir.join("keys"));
+        let (ccfg, _) = configs(&n0, &n1);
+        let cstore = ItemStore::open(dir.join("c")).unwrap();
+        set_ephemerals(CALLER_EPHEMERAL, RESPONDER_EPHEMERAL);
+        let (mut feed, side) = duplex(1 << 20);
+        feed.write_all(input).await.unwrap();
+        let (sr, sw) = split(side);
+        let items = caller_items();
+        let (c, out) = tokio::join!(
+            call_exchange(
+                &ccfg,
+                &items,
+                Some(Inbox::all(&cstore)),
+                LinkSignals::default(),
+                sr,
+                sw
+            ),
+            async {
+                let mut out = Vec::new();
+                let _ = feed.read_to_end(&mut out).await;
+                out
+            }
+        );
+        FIXED_EPHEMERALS.with(|e| e.set((None, None)));
+        (out, c.expect("items accepted"))
+    }
+
+    fn stream(lines: &[Line], who: char) -> Vec<u8> {
+        lines
+            .iter()
+            .filter(|(w, _)| *w == who)
+            .flat_map(|(_, f)| f.clone())
+            .collect()
+    }
+
+    fn end_word(e: &SessionEnd) -> String {
+        match e {
+            SessionEnd::Complete => "complete".into(),
+            SessionEnd::SentError { code, .. } => format!("sent-error-{code}"),
+            SessionEnd::PeerError { code, .. } => format!("peer-error-{code}"),
+            other => panic!("unexpected end in a vector: {other}"),
+        }
+    }
+
+    fn auth_word(a: &PeerAuthStatus) -> &'static str {
+        match a {
+            PeerAuthStatus::Authenticated { .. } => "authenticated",
+            PeerAuthStatus::Unauthenticated => "unauthenticated",
+        }
+    }
+
+    /// One vector file's text.
+    fn render(
+        case: &str,
+        about: &str,
+        responder_ephemeral: &str,
+        outcome: &[String],
+        lines: &[Line],
+    ) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "# OCP 0.3 session test vector: {case} (oceanmail-station #338).\n\
+             # {about}\n\
+             # Handshake and tags: ocp-draft section 9, Noise_KK_25519_ChaChaPoly_SHA256.\n\
+             # Each secret below is SHA-256 of the quoted label. Lab key files use\n\
+             # not_after {NOT_AFTER}. C> is a frame the caller sent, R> one the responder\n\
+             # sent, in hex (type, varint length, body, then the 16-byte tag on every\n\
+             # frame after the HELLO/OFFER turn except ERROR).\n\
+             # Caller items (band 1): 600, 0 and 40 bytes; responder return item: 100\n\
+             # bytes; byte i of an item with seed s is (i*31 + s) mod 256, seeds 1-4.\n\
+             # Generated by ocp/src/conformance.rs; do not edit by hand.\n"
+        ));
+        s.push_str(&format!("case {case}\n"));
+        s.push_str(&format!("caller_station {CALLER}\n"));
+        s.push_str(&format!("responder_station {RESPONDER}\n"));
+        for (name, label) in [
+            ("caller_static_secret", CALLER_STATIC),
+            ("caller_ephemeral_secret", CALLER_EPHEMERAL),
+            ("responder_static_secret", RESPONDER_STATIC),
+            ("responder_ephemeral_secret", responder_ephemeral),
+        ] {
+            s.push_str(&format!(
+                "{name} {} # SHA-256(\"{label}\")\n",
+                hex(&fixed(label))
+            ));
+        }
+        for o in outcome {
+            s.push_str(&format!("expect {o}\n"));
+        }
+        for (who, f) in lines {
+            s.push_str(&format!("{who}> {}\n", hex(f)));
+        }
+        s
+    }
+
+    /// The frames of a vector file, by sender.
+    fn parse(text: &str) -> Vec<Line> {
+        text.lines()
+            .filter_map(|l| {
+                let (who, rest) = l.split_once("> ")?;
+                let who = who.chars().next().filter(|c| *c == 'C' || *c == 'R')?;
+                Some((who, unhex(rest.trim())))
+            })
+            .collect()
+    }
+
+    fn vector_path(case: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors")
+            .join(format!("ocp-0.3-{case}.hex"))
+    }
+
+    /// Compare `text` with the checked-in file (frames by direction and the
+    /// header byte for byte), or write it when `OCP_WRITE_VECTORS=1`.
+    fn check_file(case: &str, text: &str) {
+        let p = vector_path(case);
+        if std::env::var("OCP_WRITE_VECTORS").as_deref() == Ok("1") {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+            return;
+        }
+        let have = std::fs::read_to_string(&p)
+            .unwrap_or_else(|e| panic!("{}: {e} (OCP_WRITE_VECTORS=1 makes it)", p.display()));
+        let header = |t: &str| -> Vec<String> {
+            t.lines()
+                .filter(|l| !l.starts_with("C> ") && !l.starts_with("R> "))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(header(&have), header(text), "{case}: header differs");
+        for who in ['C', 'R'] {
+            assert!(
+                stream(&parse(&have), who) == stream(&parse(text), who),
+                "{case}: {who}> frames differ from {}",
+                p.display()
+            );
+        }
+    }
+
+    /// The responder side of a tampered case: feed `input`, expect ERROR 5,
+    /// no authentication and no custody record.
+    async fn tampered(case: &str, about: &str, input: Vec<Line>, ephemeral: &str) {
+        let tmp = Tmp::new(&format!("v03-vec-{case}"));
+        let bytes = stream(&input, 'C');
+        let (out, r) = feed_responder(&tmp.0, &bytes, ephemeral).await;
+        assert!(
+            matches!(r.end, SessionEnd::SentError { code: 5, .. }),
+            "{case}: responder ended {}",
+            r.end
+        );
+        assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated, "{case}");
+        assert!(r.custody_given.is_empty(), "{case}: {:?}", r.custody_given);
+        let sent = frames(&out, RESPONDER_UNTAGGED);
+        assert_eq!(sent.last().map(|f| f[0]), Some(wire::ERROR), "{case}");
+        let outcome = vec![format!(
+            "responder end={} peer_auth={} custody_records={}",
+            end_word(&r.end),
+            auth_word(&r.peer_auth),
+            r.custody_given.len()
+        )];
+        let mut lines = input;
+        lines.extend(sent.into_iter().map(|f| ('R', f)));
+        let text = render(case, about, ephemeral, &outcome, &lines);
+        check_file(case, &text);
+        // Reproduce from the file alone.
+        let tmp2 = Tmp::new(&format!("v03-vec-{case}-2"));
+        let from_file = parse(&text);
+        let (again, _) = feed_responder(&tmp2.0, &stream(&from_file, 'C'), ephemeral).await;
+        assert_eq!(again, stream(&from_file, 'R'), "{case}: not reproduced");
+    }
+
+    #[tokio::test]
+    async fn ocp_0_3_session_vectors() {
+        let tmp = Tmp::new("v03-vec-clean");
+        let (lines, c, r) = record_clean(&tmp.0).await;
+        assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+        assert_eq!(r.end, SessionEnd::Complete, "{}", r.end);
+        assert_eq!(c.version, Some((0, 3)));
+        assert!(matches!(c.peer_auth, PeerAuthStatus::Authenticated { .. }));
+        assert!(matches!(r.peer_auth, PeerAuthStatus::Authenticated { .. }));
+        assert_eq!(r.custody_given.len(), caller_items().len());
+        let outcome = vec![
+            format!(
+                "caller end={} peer_auth={} custody_records={}",
+                end_word(&c.end),
+                auth_word(&c.peer_auth),
+                c.custody_given.len()
+            ),
+            format!(
+                "responder end={} peer_auth={} custody_records={}",
+                end_word(&r.end),
+                auth_word(&r.peer_auth),
+                r.custody_given.len()
+            ),
+        ];
+        let text = render(
+            "clean",
+            "A two-way session: both sides authenticate the other and give custody.",
+            RESPONDER_EPHEMERAL,
+            &outcome,
+            &lines,
+        );
+        check_file("clean", &text);
+
+        // Each side reproduces its half byte for byte from the other half.
+        let from_file = parse(&text);
+        let (cs, rs) = (stream(&from_file, 'C'), stream(&from_file, 'R'));
+        let t1 = Tmp::new("v03-vec-clean-r");
+        let (r_out, r2) = feed_responder(&t1.0, &cs, RESPONDER_EPHEMERAL).await;
+        assert_eq!(r2.end, SessionEnd::Complete, "{}", r2.end);
+        assert!(r_out == rs, "responder output differs from the R> frames");
+        let t2 = Tmp::new("v03-vec-clean-c");
+        let (c_out, c2) = feed_caller(&t2.0, &rs).await;
+        assert_eq!(c2.end, SessionEnd::Complete, "{}", c2.end);
+        assert!(c_out == cs, "caller output differs from the C> frames");
+
+        let caller: Vec<Line> = lines.iter().filter(|(w, _)| *w == 'C').cloned().collect();
+        assert!(
+            caller.len() >= CALLER_UNTAGGED + 2,
+            "need two tagged caller frames"
+        );
+        let first = CALLER_UNTAGGED;
+
+        let mut bad = caller.clone();
+        let f = &mut bad[first].1;
+        *f.last_mut().unwrap() ^= 0x01;
+        tampered(
+            "bad-tag",
+            "The clean caller stream with the last bit of the first message tag flipped.",
+            bad,
+            RESPONDER_EPHEMERAL,
+        )
+        .await;
+
+        let mut swapped = caller.clone();
+        swapped.swap(first, first + 1);
+        tampered(
+            "reordered",
+            "The clean caller stream with its first two tagged messages swapped.",
+            swapped,
+            RESPONDER_EPHEMERAL,
+        )
+        .await;
+
+        tampered(
+            "replayed-msg1",
+            "The clean caller stream replayed to a responder with a new ephemeral.",
+            caller,
+            RESPONDER_EPHEMERAL_2,
+        )
+        .await;
+    }
+}

@@ -8,6 +8,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Added
 
+- OCP 0.3 session test vectors in `ocp/tests/vectors/ocp-0.3-*.hex`: a clean two-way session, a flipped tag bit, two tagged messages swapped, and a replayed message 1, each with fixed link keys and ephemerals and its expected outcome. A test rebuilds them and checks that the Rust caller and responder reproduce them byte for byte (station #338).
 - Station web UI preview (M0): a built-in, read-only page at `/` on the loopback listener with an operator overview and a compact watch view, reading the existing status routes with the operator's bearer token. Assets compiled into the binary, strict CSP, nothing loaded from outside the Station, not served on the TLS LAN listener. Runbook for a lab host in `docs/STATION_WEB_UI.md`.
 - Station web UI status bar (station #322): a persistent Internet / Radio / Grid freshness / Queued bar on every view, a `#status` detail view, and `GET /api/v1/status/summary` (`station_status_read`, loopback only). Internet has no observer and shows NOT YET; Grid shows the newest OCP custody record as `last custody record HH:MMZ` (or `not reported`); nothing is reported as connected.
 - `oceanmail-ocp station` stops cleanly on SIGTERM/SIGINT: no new call starts, a running session gets `--stop-grace-s` (default 30) to finish and then ends as a link loss with its custody recorded, the TNC session is disconnected, the reason is logged and the process exits 0; a second signal exits 1 at once (station #130).
