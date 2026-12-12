@@ -83,3 +83,10 @@ path = "fuzz_targets/caller.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mail_item"
+path = "fuzz_targets/mail_item.rs"
+test = false
+doc = false
+bench = false

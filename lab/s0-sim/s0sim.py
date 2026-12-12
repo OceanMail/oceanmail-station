@@ -21,6 +21,18 @@ Time: the sim owns virtual time (20 ms per block) and paces it to wall clock
 (speed 1.0 by default), because the transport on top of Mercury (OCP) runs
 on wall-clock timers. Lateness against wall clock is recorded; a run with large lateness is flagged, not hidden.
 
+Added one-way delay (gate SIM-2): --one-way-delay-s D (or the environment
+variable S0_ONE_WAY_DELAY_S, so the arm scripts can pass it through
+`sudo -E` without a flag of their own) delays every station's signal by D
+before it enters its outgoing channels, in whole 20 ms blocks. It models a
+fixed extra path latency, such as a split-site IP leg between a radio and its
+station. Each direction gets D, so a round trip gets 2*D. The channel's noise
+and fading run in real time; only the signal (and which neighbours a node
+counts as keyed, for the hangover rule above) arrives D later. Airtime is
+still counted when the station keys. A blackout silences what enters the
+channel during the window, which is the delayed signal. Default 0: no delay,
+and the simulator behaves exactly as before.
+
 Control: a line-oriented UNIX socket (--control) accepts
     blackout <a-b|all> <seconds>   feed silence into the link(s): the far end
                                    hears only noise (a deep fade / dropout)
@@ -31,6 +43,7 @@ airtime. That is the airtime metric's ground truth.
 """
 import argparse
 import json
+import math
 import os
 import select
 import socket
@@ -47,6 +60,7 @@ BLOCK_MS = 20
 HDR_SIM = 18
 HDR_STA = 11
 HANGOVER_BLOCKS = 10  # keep a link audible 200 ms after its source unkeys
+DELAY_ENV = "S0_ONE_WAY_DELAY_S"
 
 PROFILES = {
     # name: (watterson preset flag or None, No dB/Hz)
@@ -58,6 +72,31 @@ PROFILES = {
     "poor": ("--ccir-poor", -40.0),
     "disturbed": ("--itur-md", -40.0),
 }
+
+
+def delay_blocks(delay_s):
+    """Whole 20 ms blocks for an added one-way delay in seconds (rounded)."""
+    if delay_s < 0:
+        raise ValueError("one-way delay must be >= 0, got %r" % delay_s)
+    return int(round(delay_s * 1000.0 / BLOCK_MS))
+
+
+class DelayLine:
+    """Fixed delay of n steps: push(x) returns what was pushed n steps ago
+    (fill before that). n = 0 returns x itself."""
+
+    def __init__(self, n, fill):
+        self.n = n
+        self.buf = [fill] * n
+        self.pos = 0
+
+    def push(self, x):
+        if self.n == 0:
+            return x
+        out = self.buf[self.pos]
+        self.buf[self.pos] = x
+        self.pos = (self.pos + 1) % self.n
+        return out
 
 
 class Channel:
@@ -99,7 +138,7 @@ class Channel:
 
 
 class Station:
-    def __init__(self, name, path):
+    def __init__(self, name, path, delay=0):
         self.name = name
         self.path = path
         try:
@@ -114,6 +153,10 @@ class Station:
         self.ptt = 0
         self.keyed_blocks = 0
         self.last_keyed_block = -10**9
+        # the far end hears this station's signal and keying `delay` blocks late
+        self.tx_line = DelayLine(delay, np.zeros(BLOCK, dtype=np.int16))
+        self.ptt_line = DelayLine(delay, False)
+        self.heard_keyed_block = -10**9
         self.keyed_intervals = []  # [start_block, end_block)
         self._key_start = None
 
@@ -141,7 +184,9 @@ class Sim:
         preset, no = PROFILES[a.profile]
         if a.no is not None:
             no = a.no
-        self.stations = {n: Station(n, os.path.join(a.run_dir, "%s.sock" % n)) for n in self.nodes}
+        self.delay = delay_blocks(a.one_way_delay_s)
+        self.stations = {n: Station(n, os.path.join(a.run_dir, "%s.sock" % n), self.delay)
+                         for n in self.nodes}
         self.chans = {}
         seed = a.seed
         for (x, y) in self.links:
@@ -206,6 +251,7 @@ class Sim:
             "evidence_level": "SIMULATOR",
             "profile": self.profile, "preset": self.preset, "No_dBHz": self.no,
             "block": self.block, "virtual_s": self.block * BLOCK_MS / 1000.0,
+            "added_one_way_delay_s": self.delay * BLOCK_MS / 1000.0,
             "late_blocks": self.late_blocks, "max_late_ms": round(self.max_late_ms, 1),
             "airtime_s": {n: s.keyed_blocks * BLOCK_MS / 1000.0 for n, s in self.stations.items()},
         }
@@ -232,7 +278,7 @@ class Sim:
                 for n in self.nodes:
                     inc = self.incoming[n]
                     active = [c for c in inc
-                              if k - self.stations[c[0]].last_keyed_block <= HANGOVER_BLOCKS]
+                              if k - self.stations[c[0]].heard_keyed_block <= HANGOVER_BLOCKS]
                     if not active and inc:
                         active = [inc[0]]
                     acc = np.zeros(BLOCK, dtype=np.int32)
@@ -252,8 +298,10 @@ class Sim:
                     smp = np.frombuffer(body[HDR_STA:HDR_STA + 2 * cnt], dtype="<i2")
                     tx = np.zeros(BLOCK, dtype=np.int16)
                     tx[:min(cnt, BLOCK)] = smp[:BLOCK]
-                    st.tx = tx
                     keyed = (ptt == 1)
+                    st.tx = st.tx_line.push(tx)
+                    if st.ptt_line.push(keyed):
+                        st.heard_keyed_block = k
                     if keyed:
                         st.keyed_blocks += 1
                         st.last_keyed_block = k
@@ -303,7 +351,17 @@ def main():
     p.add_argument("--run-dir", required=True)
     p.add_argument("--control", required=True)
     p.add_argument("--accept-timeout", type=float, default=60)
+    p.add_argument("--one-way-delay-s", type=float, default=None,
+                   help="added fixed one-way delay in seconds, whole 20 ms blocks "
+                        "(default: $%s, else 0)" % DELAY_ENV)
     a = p.parse_args()
+    if a.one_way_delay_s is None:
+        try:
+            a.one_way_delay_s = float(os.environ.get(DELAY_ENV) or 0)
+        except ValueError:
+            p.error("%s must be a number of seconds" % DELAY_ENV)
+    if not math.isfinite(a.one_way_delay_s) or a.one_way_delay_s < 0:
+        p.error("--one-way-delay-s must be a finite number >= 0")
     sim = Sim(a)
     try:
         sim.run()
