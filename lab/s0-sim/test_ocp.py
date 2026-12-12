@@ -18,6 +18,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ocp  # noqa: E402
+import arm_c4  # noqa: E402
 import ocp_rx  # noqa: E402
 import s0lib  # noqa: E402
 from ocp import (BYE, CUSTODY, END, ERROR, HELLO, ITEM, OFFER, WANT, fingerprint,  # noqa: E402
@@ -389,6 +390,147 @@ class ReceiverAccounting(unittest.TestCase):
             srv.close()
         with open(prx.captures()[0], "rb") as f:
             self.assertEqual(f.read(), b"down bytes")
+
+
+class CompressedResume(unittest.TestCase):
+    """arm_c4 (station #295, CMP-4): OCEANMAIL-MAIL 2 items and mid-item resumes."""
+
+    MSG = b"From: a@x.test\r\nTo: b@y.test\r\nSubject: s\r\n\r\n" + b"hello resume " * 400 + b"\r\n"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.n = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def cap(self, raw):
+        p = os.path.join(self.tmp, "c%03d.down" % self.n)
+        self.n += 1
+        with open(p, "wb") as f:
+            f.write(raw)
+        return p
+
+    def test_mail_v2_item_is_stable_smaller_and_decodes(self):
+        it = arm_c4.mail_v2_item(self.MSG)
+        self.assertEqual(it, arm_c4.mail_v2_item(self.MSG))
+        self.assertTrue(it.startswith(b"OCEANMAIL-MAIL 2\nfrom n0@s0.test\nrcpt n1@s0.test\n\n\xfd7zXZ"))
+        self.assertLess(len(it), len(self.MSG))
+        self.assertEqual(arm_c4.mail_v2_message(it), self.MSG)
+
+    def test_mail_v2_reader_refuses_bad_items(self):
+        it = arm_c4.mail_v2_item(self.MSG)
+        head, body = it.split(b"\n\n", 1)
+        for bad in (b"OCEANMAIL-MAIL 1" + it[16:],          # wrong version
+                    head + b"\nexec x\n\n" + body,          # unknown header line
+                    head.replace(b"\nrcpt n1@s0.test", b"") + b"\n\n" + body,  # no recipient
+                    it[:-1],                                # xz stream cut short
+                    it + b"x"):                             # bytes after the stream
+            self.assertIsNone(arm_c4.mail_v2_message(bad), bad[:40])
+
+    def test_drop_inside_an_item_then_resume_from_its_offset(self):
+        d = arm_c4.mail_v2_item(os.urandom(30000))
+        head = hello("N0", 1, 0) + offer([d])
+        s1 = self.cap(head + item(0, 0, d[:8192]) + item(0, 8192, d[8192:16384])[:50])
+        s2 = self.cap(head + item(0, 8192, d[8192:]) + msg(END))
+        r = arm_c4.resume_points([s1, self.cap(b""), s2])
+        self.assertEqual(r["sessions"], 2)
+        self.assertEqual(r["parse_errors"], 0)
+        self.assertEqual(r["mid_item_resumes"],
+                         [{"fp": fingerprint(d).hex(), "session": 2, "offset": 8192, "size": len(d)}])
+
+    def test_bytes_of_a_cut_item_frame_count_as_held(self):
+        # the Rust receiver stores ITEM bytes as they arrive: after a cut
+        # inside the second frame it resumes from 8192 + 3000
+        d = arm_c4.mail_v2_item(os.urandom(30000))
+        head = hello("N0", 1, 0) + offer([d])
+        f2 = item(0, 8192, d[8192:16384])
+        s1 = self.cap(head + item(0, 0, d[:8192]) + f2[:len(f2) - 8192 + 3000])
+        s2 = self.cap(head + item(0, 11192, d[11192:]) + msg(END))
+        r = arm_c4.resume_points([s1, s2])
+        self.assertEqual(r["parse_errors"], 0)
+        self.assertEqual([x["offset"] for x in r["mid_item_resumes"]], [11192])
+        # a cut inside the frame header holds nothing more
+        s3 = self.cap(head + item(0, 0, d[:8192]) + f2[:2])
+        s4 = self.cap(head + item(0, 11192, d[11192:]))
+        self.assertEqual(arm_c4.resume_points([s3, s4])["mid_item_resumes"], [])
+
+    def test_restart_from_zero_or_a_gap_is_not_a_resume(self):
+        d, e = os.urandom(20000), os.urandom(20000)
+        s1 = self.cap(hello("N0", 1, 0) + offer([d, e]) + item(0, 0, d[:8192]) + item(1, 0, e[:4096]))
+        # d starts over from 0; e skips ahead of what the receiver holds
+        s2 = self.cap(hello("N0", 1, 0) + offer([d, e]) + item(0, 0, d) + item(1, 8192, e[8192:]))
+        self.assertEqual(arm_c4.resume_points([s1, s2])["mid_item_resumes"], [])
+
+    def test_whole_item_in_one_session_is_not_a_resume(self):
+        d = os.urandom(5000)
+        s1 = self.cap(hello("N0", 1, 0) + offer([d]) + item(0, 0, d) + msg(END))
+        s2 = self.cap(hello("N0", 1, 0) + offer([d]) + item(0, 5000, b""))
+        self.assertEqual(arm_c4.resume_points([s1, s2])["mid_item_resumes"], [])
+
+
+def offer_entries(entries):
+    """OFFER from raw entries: [(fingerprint, size, band, flags), ...]."""
+    return msg(OFFER, uvarint(len(entries)) + b"".join(
+        fp + uvarint(size) + bytes([band, flags]) for fp, size, band, flags in entries))
+
+
+class ConflictingDuplicate(Base):
+    """ocp-draft 4.1 rule 4 (#327): the same fingerprint twice in one OFFER with
+    a different size, band or flags gives the later entry CUSTODY 2. It is not
+    wanted, and the first entry is transferred and settled as usual."""
+
+    data = b"q" * 300
+
+    def check(self, later):
+        fp = fingerprint(self.data)
+        first = (fp, len(self.data), 1, 0)
+        rc, out = self.respond(hello("N0", 1, 0) + offer_entries([first, later])
+                               + item(0, 0, self.data) + msg(END))
+        self.assertEqual(rc, 0)
+        ms = messages(out)
+        self.assertEqual([t for t, _ in ms], [HELLO, CUSTODY, WANT, CUSTODY])
+        # the later entry is refused up front, with the HELLO
+        self.assertEqual(ms[1], (CUSTODY, uvarint(1) + uvarint(1) + bytes([2])))
+        # only the first entry is wanted, from offset 0
+        self.assertEqual(ms[2], (WANT, uvarint(1) + uvarint(0) + uvarint(1) + uvarint(0) + uvarint(0)))
+        # the first entry's custody is its own; the later entry gets no second record
+        self.assertEqual(ms[3], (CUSTODY, uvarint(1) + uvarint(0) + bytes([0])))
+        self.assertTrue(self.store.complete(fp))
+
+    def test_later_entry_with_other_size_gets_custody_2(self):
+        self.check((fingerprint(self.data), len(self.data) + 1, 1, 0))
+
+    def test_later_entry_with_other_flags_gets_custody_2(self):
+        self.check((fingerprint(self.data), len(self.data), 1, 1))
+
+    def test_later_entry_with_other_band_is_a_band_refusal_first(self):
+        # an entry outside the session band refuses the whole session (ERROR 3)
+        # before rule 4 is reached, in the prototype as in Rust
+        fp = fingerprint(self.data)
+        rc, out = self.respond(hello("N0", 1, 0) + offer_entries([(fp, 300, 1, 0), (fp, 300, 2, 0)]))
+        self.assertEqual(rc, 5)
+        self.assertEqual(error_code(out), 3)
+
+    def test_conflict_with_a_complete_first_entry(self):
+        # the first entry is already held: CUSTODY 0 (repeat) for it, 2 for the later one
+        fp = fingerprint(self.data)
+        self.store.write(fp, 0, self.data)
+        self.assertEqual(self.store.finish(fp, len(self.data)), 0)
+        rc, out = self.respond(hello("N0", 1, 0) + offer_entries([(fp, 300, 1, 0), (fp, 301, 1, 0)]) + msg(END))
+        self.assertEqual(rc, 0)
+        ms = messages(out)
+        self.assertEqual(ms[1], (CUSTODY, uvarint(2) + uvarint(0) + bytes([0]) + uvarint(1) + bytes([2])))
+        self.assertEqual(ms[2], (WANT, uvarint(0)))
+
+    def test_identical_duplicate_after_a_conflict_still_shares_the_first(self):
+        fp = fingerprint(self.data)
+        entries = [(fp, 300, 1, 0), (fp, 300, 1, 1), (fp, 300, 1, 0)]
+        rc, out = self.respond(hello("N0", 1, 0) + offer_entries(entries) + item(0, 0, self.data) + msg(END))
+        self.assertEqual(rc, 0)
+        ms = messages(out)
+        self.assertEqual(ms[1], (CUSTODY, uvarint(1) + uvarint(1) + bytes([2])))
+        self.assertEqual(ms[-1], (CUSTODY, uvarint(2) + uvarint(0) + bytes([0]) + uvarint(2) + bytes([0])))
 
 
 if __name__ == "__main__":
