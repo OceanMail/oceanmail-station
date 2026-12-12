@@ -11,6 +11,13 @@ name: OCP fuzz (informational)
 # A crash fails the job and libFuzzer prints the panic in the log. No crash
 # input is uploaded as an artifact: this repository is public, and a
 # security-relevant crash goes to the private security-audits repository.
+#
+# Caches (station #332): the cargo-fuzz binary, keyed on its version and
+# the toolchain; and the fuzz build (ocp/fuzz/target plus the cargo
+# registry), keyed on the toolchain and ocp/fuzz/Cargo.lock with no
+# fallback key, so a changed lockfile always builds from scratch and a
+# stale lockfile still fails `--locked`. All matrix legs share one build
+# cache: the dependencies are the same, each leg rebuilds only its target.
 
 on:
   push:
@@ -59,8 +66,30 @@ jobs:
           printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
           printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Restore cargo-fuzz from cache
+        id: cargo-fuzz-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ env.CARGO_FUZZ_VERSION }}-${{ env.FUZZ_TOOLCHAIN }}
       - name: Install pinned cargo-fuzz
+        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo +"$FUZZ_TOOLCHAIN" install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
+      - name: Restore fuzz build from cache
+        id: fuzz-build-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo/registry/index
+            ${{ runner.temp }}/cargo/registry/cache
+            ${{ runner.temp }}/cargo/git/db
+            ocp/fuzz/target
+          key: ocp-fuzz-build-${{ runner.os }}-${{ env.FUZZ_TOOLCHAIN }}-${{ hashFiles('ocp/fuzz/Cargo.lock') }}
+      - name: Cache status
+        run: |
+          echo "cargo-fuzz cache hit: ${{ steps.cargo-fuzz-cache.outputs.cache-hit == 'true' }}"
+          echo "fuzz build cache hit: ${{ steps.fuzz-build-cache.outputs.cache-hit == 'true' }}"
+          cargo +"$FUZZ_TOOLCHAIN" fuzz --version
       - name: Seed corpus from the unit-test encoders and sessions
         working-directory: ocp/fuzz
         run: cargo +"$FUZZ_TOOLCHAIN" run --locked --example seeds

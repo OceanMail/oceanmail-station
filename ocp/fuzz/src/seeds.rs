@@ -165,6 +165,14 @@ fn main() {
         sealing: true,
     };
     put(&corpus.join("hello"), "v01-v02", body_of(&hello.encode()));
+    // 0.3 (station #310): key id, ephemeral and handshake tag after `sealing`.
+    let hashed = wire::HelloAuth::hashed(&hello, "lab-0123456789abcdef");
+    let v03 = wire::HelloAuth::encode(
+        &hashed,
+        &[0x42; wire::EPHEMERAL_LEN],
+        &[0x17; wire::TAG_LEN],
+    );
+    put(&corpus.join("hello"), "v03-auth", body_of(&v03));
     let offer = [
         OfferEntry {
             fp: wire::fingerprint(b"a"),

@@ -82,7 +82,12 @@ forced-drop and two-way runs. SIMULATOR evidence only.
 
 `arm_calls.py` runs the two S0 backlog scenarios of the measurement plan
 (section 5.5). SIMULATOR evidence only. Results use schema
-`oceanmail-s0-calls-1`, not the arm result schema, so `summarize.py` skips them.
+`oceanmail-s0-calls-1`, not the arm result schema. `summarize.py` gives them
+their own tables (connect-call cost and window contention) after the arm
+tables, and leaves the arm CSV and tables as they were. The SIM-5 rule applies
+to them too: a calls result with `late_blocks > 0` is left out and listed under
+"Discarded runs". A result file with any other schema is skipped, with one line
+on stderr naming it.
 
 ```sh
 sudo -E python3 lab/s0-sim/arm_calls.py call-cost --profile poor --snr-db -3 --calls 30 --out cc.json
