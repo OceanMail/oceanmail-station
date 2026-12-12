@@ -14,7 +14,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 | `ocp/src/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
 | `ocp/src/lib.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
 | `ocp/src/auth.rs` | OCP 0.3 peer-auth handshake (ADR-026); the session runs it when both HELLOs list 0.3 (#310) |
-| `ocp/src/keydir.rs` | Lab link keys for the handshake: made locally, lab mode only ([Peer authentication](#peer-authentication-adr-026)) |
+| `ocp/src/keydir.rs` | Lab link keys for the handshake: made locally, lab mode only ([Link keys (lab)](#link-keys-lab)) |
 | `src/bin/oceanmail-ocp.rs` | CLI with `ocp.py`-compatible arguments: `send` (`--from-store` for a relay), `recv` (stdio), `listen` (TNC) |
 | `ocp/src/conformance.rs` | Every band, bounds and framing case of `lab/s0-sim/test_ocp.py`, run against the Rust responder and caller |
 | `ocp/src/robustness.rs` | 1000 damaged sessions each for responder and caller (fixed seed): no panic, session ends, ERROR last, no unverified custody |
@@ -81,9 +81,24 @@ CLI: `--peer-auth off|prefer|require` on `send`, `recv`, `listen` and `station`.
 
 ### Lab link keys
 
-Primary's ruling (squad-ops #24): each lab run makes throwaway link keys on the machine that uses them. They are never committed, and Station refuses them outside lab mode. Lab mode is the `send`, `recv` and `listen` subcommands, or the daemon with `OCEANMAIL_OCP_LAB=1`. `oceanmail-ocp station`, the mail path, refuses `--lab-keys`.
+Primary's ruling (squad-ops #24): each lab run makes throwaway link keys on the machine that uses them. They are never committed, and Station refuses them outside lab mode. The operator steps, file formats, expiry and log lines are in [Link keys (lab)](#link-keys-lab).
 
-`--lab-keys DIR` (or `OCEANMAIL_OCP_LAB_KEYS`) names a directory. On first use the Station makes `DIR/<station>.secret` (mode 0600) and `DIR/<station>.pub`. The lab run copies each Station's `.pub` file into the other Station's directory. Every other `*.pub` file in the directory is a peer key, and one that does not parse fails startup.
+### `peer_auth` in custody records
+
+Every custody record in `custody-received.jsonl` and `custody-given.jsonl` (Station mode and the lab subcommands) carries `peer_auth`: `authenticated(<key id>)` or `unauthenticated` (ADR-026 §6). Records written before station #311 have no field and read as `unauthenticated`, as does a value that does not parse (`PeerAuthStatus::from_record`). Status text follows ADR-026 §6 (`PeerAuthStatus::custody_accepted_by`): "custody accepted by WKRP (authenticated)" or "custody accepted by a peer claiming WKRP (not authenticated)". The status API does not show this wording yet; that is a Station-ship change in `src/status_api.rs`.
+
+## Link keys (lab)
+
+The operator page for OCP 0.3 link keys until the Server-signed key directory exists (server #21, no wire change when it does). Each statement names the test that shows it: `cargo test -p oceanmail-ocp <name>` for the `ocp` crate, `cargo test --bin oceanmail-ocp <name>` for the CLI.
+
+Analogy: before the harbour office prints call sign cards, each boat in a practice run writes its own card, hands copies round, and throws them away after the run.
+
+### Where the directory lives
+
+- One directory per Station, named with `--lab-keys DIR` on `send`, `recv` and `listen`, or `OCEANMAIL_OCP_LAB_KEYS` with `OCEANMAIL_OCP_LAB=1` for the daemon. These are lab mode. Outside lab mode, the keys are refused: `oceanmail-ocp station` refuses `--lab-keys`, and the daemon fails startup if `OCEANMAIL_OCP_LAB_KEYS` is set without `OCEANMAIL_OCP_LAB=1` (`refused_outside_lab_mode`, `station_peer_auth_and_no_lab_keys`, `config_peer_auth_and_lab_keys`).
+- The directory is made if it does not exist. Keep it outside the repository and in a per-user location (for example `~/ocp-lab/<station>`): on Windows the secret file's permissions are not checked, so the directory's own access rights are the only protection.
+
+### Files and modes
 
 ```text
 <station>.pub                         <station>.secret (mode 0600)
@@ -94,17 +109,70 @@ public <64 hex>
 not_after <unix seconds>
 ```
 
-- `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key, in hex; a file whose `key_id` does not match its key is refused.
-- The file name must match `station` (letters, digits, `-`, `_`).
-- `not_after` is one week after the key was made. An expired peer key counts as unknown (ADR-026 §5).
-- Our own key is checked at start too (station #373). Once it is past `not_after`, the pair is renamed to `NAME.pub.expired-<date>` and `NAME.secret.expired-<date>` (the UTC date, with `.2`, `.3` and so on if that name is taken), and a fresh pair is made. One stderr line names the kept secret file and the new `key_id`. Copy the new `NAME.pub` to the peers. **Why remake instead of refusing to start:** lab keys are throwaway, load only in lab mode, and are made on first start anyway. Refusing would only add a manual delete-and-restart step. Without either, a lab Station running for more than a week would present a key that every peer rejects as `unknown peer key (expired)`. The old pair is kept so a run can still be checked against it. If a crash interrupts the two renames (the `.pub` moves first), the next start finds the secret without its `.pub` next to a `NAME.pub.expired-<date>` holding the same key. It finishes moving the secret aside and makes a fresh pair.
-- A `NAME.secret` whose `NAME.pub` is missing (the `.pub` write failed, or the file was removed) gets the `.pub` rebuilt at start from the secret (station #374). `not_after` is set one week after the secret file's modification time, so a rebuild never extends a key's life, and one stderr line says so. An existing `.pub` that does not match the secret is still refused, naming the file.
-- The secret half is read only from a file that group and others cannot read. It never appears in logs, errors or `Debug` output.
-- Keep lab key directories outside the repository. The Server-signed key directory (server #21) replaces these files later with no wire change.
+- `<station>.secret` is our own secret half, written first, mode 0600. On Unix one that group or others can read (any of the bits `0o077`) is refused, and the error names the file and the `chmod 600` that fixes it (`secret_file_mode_is_checked`). The secret never appears in logs, errors or `Debug` output (`secret_never_in_debug_or_errors`).
+- `<station>.pub` is our published half. Every other `*.pub` in the directory is a peer's published key.
+- `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key, in hex. A file whose `key_id` does not match its key, whose name does not match its `station`, or that does not parse fails startup (`bad_peer_files_are_errors`). Station names are letters, digits, `-` and `_` (`station_names_are_file_safe`).
+- `not_after` is one week after the key was made. An expired peer key counts as unknown: the session ends with `ERROR 6` (`peers_are_found_and_expiry_is_checked`, `v0_3_unknown_or_expired_peer_key`).
 
-### `peer_auth` in custody records
+### Make a lab pair
 
-Every custody record in `custody-received.jsonl` and `custody-given.jsonl` (Station mode and the lab subcommands) carries `peer_auth`: `authenticated(<key id>)` or `unauthenticated` (ADR-026 §6). Records written before station #311 have no field and read as `unauthenticated`, as does a value that does not parse (`PeerAuthStatus::from_record`). Status text follows ADR-026 §6 (`PeerAuthStatus::custody_accepted_by`): "custody accepted by WKRP (authenticated)" or "custody accepted by a peer claiming WKRP (not authenticated)". The status API does not show this wording yet; that is a Station-ship change in `src/status_api.rs`.
+There is no separate key command yet (station #339). A lab subcommand makes the pair the first time it opens the directory, and reloads the same key after that (`generates_once_and_reloads_the_same_key`). With an empty queue, `send --stdio` makes the pair and exits 0 without calling anyone:
+
+```sh
+mkdir -p ~/ocp-lab/empty
+oceanmail-ocp send --stdio --mycall N0 --lab-keys ~/ocp-lab/N0 \
+  --queue ~/ocp-lab/empty --sent ~/ocp-lab/sent --state ~/ocp-lab/state
+oceanmail-ocp send --stdio --mycall N1 --lab-keys ~/ocp-lab/N1 \
+  --queue ~/ocp-lab/empty --sent ~/ocp-lab/sent --state ~/ocp-lab/state
+cp ~/ocp-lab/N0/N0.pub ~/ocp-lab/N1/
+cp ~/ocp-lab/N1/N1.pub ~/ocp-lab/N0/
+ls -l ~/ocp-lab/N0      # N0.pub, N0.secret (-rw-------), N1.pub
+```
+
+On two machines, make each pair on its own machine and copy only the `.pub` files across. Never copy a `.secret`.
+
+### Run a 0.3 session
+
+A session runs at 0.3 when both HELLOs list it. A side lists 0.3 only with link keys and `peer_auth` not `off`; a caller also needs the Station it calls (`CallerConfig::peer`) and a valid key for it. Both sides then end `authenticated(<key id>)` (`v0_3_session_authenticates_both_ways`).
+
+The CLI does not run 0.3 yet: `--max-version` stops at 0.2 and the subcommands do not set the peer. Until station #381 turns it on, run a 0.3 session with the tests:
+
+```sh
+cargo test -p oceanmail-ocp v0_3_                 # whole 0.3 sessions, good and tampered
+cargo test -p oceanmail-ocp ocp_0_3_session_vectors   # fixed-key transcripts (station #338)
+```
+
+This section gets the CLI steps when #381 lands.
+
+### Expiry and a missing `.pub`
+
+Our own key is checked every time the directory is opened:
+
+| Finds | Does | Test |
+|---|---|---|
+| Own key past `not_after` | Renames the pair to `NAME.pub.expired-<date>` and `NAME.secret.expired-<date>` (UTC date; `.2`, `.3` if taken), makes a fresh pair, and logs line 1 below. Copy the new `NAME.pub` to the peers. | `own_lab_key_past_not_after_is_remade`, `own_lab_key_expiry_same_day_and_no_secret_in_errors` |
+| `NAME.secret` alone, next to a `NAME.pub.expired-<date>` with the same key (a crash between the two renames) | Finishes moving the secret aside, makes a fresh pair, logs line 3. | `own_lab_key_retire_interrupted_between_renames_is_finished` |
+| `NAME.secret` alone otherwise (the `.pub` write failed or the file was removed) | Rebuilds `NAME.pub` from the secret, with `not_after` one week after the secret file's modification time so a rebuild never extends the key's life, and logs line 2. | `missing_own_pub_is_rebuilt_from_the_secret` |
+| `NAME.pub` that does not match `NAME.secret` | Refuses to start, naming the file. | `mismatched_own_pub_is_still_refused` |
+| No `NAME.secret` | Makes a fresh pair, no log line. | `generates_once_and_reloads_the_same_key` |
+
+**Why remake an expired key instead of refusing to start:** lab keys are throwaway and load only in lab mode, so refusing would only add a delete-and-restart step. Without either, a lab Station running for more than a week would present a key every peer rejects as `unknown peer key (expired)`. The old pair is kept so a run can still be checked against it.
+
+### Log lines
+
+All on stderr, one line each, never with the secret. In line 1 the first date is the old key's `not_after` and the file name carries the date it was moved aside:
+
+```text
+1  OCP lab link key for N0 expired 2026-12-19: kept as DIR/N0.secret.expired-2026-12-20; new key lab-<16 hex> valid until 2026-12-27 (copy N0.pub to the peers)
+2  OCP lab link key for N0: DIR/N0.pub was missing, rebuilt from DIR/N0.secret (key lab-<16 hex>, valid until 2026-12-19)
+3  OCP lab link key for N0: finished retiring the expired key interrupted after DIR/N0.pub.expired-2026-12-19: secret kept as DIR/N0.secret.expired-2026-12-19
+```
+
+A session that fails on keys says so in its end reason and in the custody records' `peer_auth`: `ERROR 6` for an unknown or expired peer key, `ERROR 5` for a handshake or tag that does not verify ([Peer authentication](#peer-authentication-adr-026)).
+
+### Rotation
+
+Today a Station's directory holds one key per peer, in `<peer>.pub`, so a new peer key replaces the old one at once. Rotation with overlapping key ids (more than one key per peer, the newest valid one used) is station #336; this section is updated when it merges.
 
 ## Measurement (ADR-014 rule 6)
 
