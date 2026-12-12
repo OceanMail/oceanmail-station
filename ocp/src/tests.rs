@@ -4120,3 +4120,60 @@ mod custody_after_durable {
         cleanup(&kd);
     }
 }
+
+// --- station #339: lab-keygen ------------------------------------------------------------
+
+#[test]
+fn keygen_is_lab_only_never_replaces_and_returns_only_the_public_entry() {
+    let d = temp_dir("keygen");
+    let e = super::keydir::keygen(&d, "N0", LabMode::NotLab, 1000).unwrap_err();
+    assert!(e.contains("outside lab mode"), "{e}");
+    assert!(!d.join("N0.secret").exists());
+    let public = super::keydir::keygen(&d, "N0", LabMode::Lab, 1000).unwrap();
+    assert_eq!(public, std::fs::read_to_string(d.join("N0.pub")).unwrap());
+    let secret = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    let hex = secret
+        .lines()
+        .find_map(|l| l.strip_prefix("secret "))
+        .unwrap();
+    assert!(!public.contains(hex), "the secret is never returned");
+    assert!(public.contains("not_after 605800"), "{public}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("N0.secret"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let e = super::keydir::keygen(&d, "N0", LabMode::Lab, 2000).unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    assert_eq!(public, std::fs::read_to_string(d.join("N0.pub")).unwrap());
+    cleanup(&d);
+}
+
+/// Two Stations each make a key with `keygen` on their own machine, swap
+/// only the printed public entries, and authenticate at 0.3.
+#[tokio::test]
+async fn two_stations_set_up_with_keygen_authenticate() {
+    let (d0, d1) = (temp_dir("keygen-n0"), temp_dir("keygen-n1"));
+    let now = now_secs();
+    let p0 = super::keydir::keygen(&d0, "N0", LabMode::Lab, now).unwrap();
+    let p1 = super::keydir::keygen(&d1, "N1", LabMode::Lab, now).unwrap();
+    std::fs::write(d0.join("N1.pub"), p1).unwrap();
+    std::fs::write(d1.join("N0.pub"), p0).unwrap();
+    let n0 = LabKeys::open(&d0, "N0", LabMode::Lab, now).unwrap();
+    let n1 = LabKeys::open(&d1, "N1", LabMode::Lab, now).unwrap();
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let st = stores("keygen");
+    let items = vec![item(500, 1, 1)];
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(c.version, Some((0, 3)));
+    assert_eq!(c.peer_auth, authed(&n1));
+    assert_eq!(r.peer_auth, authed(&n0));
+    assert!(c.all_stored());
+    cleanup(&d0);
+    cleanup(&d1);
+}
