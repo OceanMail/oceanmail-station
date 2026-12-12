@@ -2,14 +2,20 @@ name: OCP fuzz (informational)
 
 # cargo-fuzz over the OCP wire and session parsers (station #119): frame
 # reader, HELLO / OFFER / WANT / CUSTODY bodies, and whole responder and
-# caller sessions fed arbitrary peer bytes. 60 s per target, seeded from
-# the unit tests' encoders and sessions (ocp/fuzz/src/seeds.rs).
+# caller sessions fed arbitrary peer bytes. 60 s per target on PRs and
+# pushes; a nightly run gives every target 1 h (station #333, gate OCP-8).
+# Each run starts from the minimised corpus committed in ocp/fuzz/corpus/
+# plus fresh seeds from the unit tests' encoders and sessions
+# (ocp/fuzz/src/seeds.rs).
 # STATIC / UNIT evidence only: no radio, no network peer.
 #
 # Informational: not a required check (branch protection is the owner's).
-# A crash fails the job and libFuzzer prints the panic in the log. No crash
-# input is uploaded as an artifact: this repository is public, and a
-# security-relevant crash goes to the private security-audits repository.
+# A crash fails the job. The fuzzer's output stays on the runner: the log
+# shows only the target, the panic message and libFuzzer's error kind,
+# never the crashing input, and nothing is uploaded as an artifact
+# (captain ruling, squad-ops #24). This repository is public; reproduce a
+# crash locally and triage a security-relevant one in the private
+# security-audits repository.
 #
 # Caches (station #332): the cargo-fuzz binary, keyed on its version and
 # the toolchain; and the fuzz build (ocp/fuzz/target plus the cargo
@@ -29,7 +35,15 @@ on:
     paths:
       - "ocp/**"
       - ".github/workflows/ocp-fuzz.yml"
+  # Nightly long run (station #333, gate OCP-8): 1 h per target.
+  schedule:
+    - cron: "17 2 * * *"
   workflow_dispatch:
+    inputs:
+      long:
+        description: "Fuzz each target for 1 h, as the nightly run does"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,11 +56,13 @@ env:
   # cargo-fuzz needs nightly (-Z sanitizer). Pinned so runs are comparable.
   FUZZ_TOOLCHAIN: nightly-2026-12-08
   CARGO_FUZZ_VERSION: 0.13.2
+  # 3600 s per target on the nightly schedule or a `long` dispatch, else 60 s.
+  FUZZ_SECONDS: ${{ (github.event_name == 'schedule' || inputs.long) && 3600 || 60 }}
 
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.long) && 90 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -89,11 +105,28 @@ jobs:
           echo "cargo-fuzz cache hit: ${{ steps.cargo-fuzz-cache.outputs.cache-hit == 'true' }}"
           echo "fuzz build cache hit: ${{ steps.fuzz-build-cache.outputs.cache-hit == 'true' }}"
           cargo +"$FUZZ_TOOLCHAIN" fuzz --version
-      - name: Seed corpus from the unit-test encoders and sessions
+      - name: Add fresh seeds to the committed corpus
         working-directory: ocp/fuzz
         run: cargo +"$FUZZ_TOOLCHAIN" run --locked --example seeds
-      - name: Fuzz ${{ matrix.target }} for 60 s
+      - name: Build ${{ matrix.target }}
         working-directory: ocp/fuzz
+        run: cargo +"$FUZZ_TOOLCHAIN" fuzz build ${{ matrix.target }}
+      - name: Fuzz ${{ matrix.target }} for ${{ env.FUZZ_SECONDS }} s
+        working-directory: ocp/fuzz
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          cargo +"$FUZZ_TOOLCHAIN" fuzz run ${{ matrix.target }} "corpus/${{ matrix.target }}" \
-            -- -max_total_time=60 -print_final_stats=1
+          log="$RUNNER_TEMP/fuzz-$TARGET.log"
+          rc=0
+          cargo +"$FUZZ_TOOLCHAIN" fuzz run "$TARGET" "corpus/$TARGET" \
+            -- -max_total_time="$FUZZ_SECONDS" -print_final_stats=1 > "$log" 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            grep -E '^(Done [0-9]+ runs|stat::number_of_executed_units|stat::peak_rss_mb)' "$log" || true
+            exit 0
+          fi
+          # Only the target, the panic message and the error kind: libFuzzer
+          # also prints the crashing input, which must not reach this public log.
+          echo "::error title=ocp fuzz crash::target $TARGET (exit $rc)"
+          sed -n '/panicked at/{p;n;p;}' "$log" | head -n 4
+          grep -m1 -E '^==[0-9]+== ERROR: libFuzzer:' "$log" | sed -E 's/^==[0-9]+== //' || true
+          exit 1
