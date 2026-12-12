@@ -38,6 +38,10 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - OCP spool evidence: `deliver_pending` records set-aside items, failed Postfix hand-offs (once per distinct error) and hand-offs left in doubt by a crash, a `sendmail` timeout or a `sendmail` killed by a signal in `state/handoff-exceptions.jsonl` (#123). A failed set-aside marker write is logged. A `handed_to_postfix` record that cannot be written is written on a later pass (`delivered/FP.handed`), only from stored bytes that still match the fingerprint.
 - **Inbound OCP mail is fail-closed by default (#134).** `oceanmail-ocp station` hands an item to Postfix only for recipients in the Station's own mail domain (`mail_domain` in `station.conf`), and sets aside an item whose envelope sender claims that domain. Relaying for other domains needs `--accept-rcpt-domains`; `--local-domains` and `--peer-senders` adjust the rest. Items that fail are set aside and recorded in `state/handoff-exceptions.jsonl`; recipients left out of a hand-off are recorded as `recipients_dropped`.
 
+### Fixed
+
+- `ocp` lab link keys: a Station's own key past `not_after` is now remade at start instead of being presented until every peer rejects it. The old pair is kept as `NAME.pub.expired-<date>` and `NAME.secret.expired-<date>`, and one line is logged. Lab mode only. (station #373)
+
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
 Version history starts here. Earlier changes are recorded in the git log and merged pull requests.

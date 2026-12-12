@@ -2677,3 +2677,152 @@ async fn v0_3_responder_bound_to_the_peer_it_serves() {
     assert!(held(&st.responder, &items[0]));
     cleanup(&kd);
 }
+
+/// Station #373: our own lab key is used as is until `not_after`; after
+/// that `open` keeps the old pair aside and makes a fresh one.
+#[test]
+fn own_lab_key_past_not_after_is_remade() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("own-key-expiry");
+    // 2026-12-01 00:00 UTC
+    let made = 1_796_083_200;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let first = k.own().public_bytes();
+    let secret_text = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    // Fresh, and on the last valid second: the same key, nothing moved.
+    for now in [made + 1, made + DEFAULT_VALID_SECS] {
+        let k = LabKeys::open(&d, "N0", LabMode::Lab, now).unwrap();
+        assert_eq!(k.own().public_bytes(), first);
+    }
+    let names = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&d), ["N0.pub", "N0.secret"]);
+    // One second later it is expired: remade, the old pair kept by date.
+    let late = made + DEFAULT_VALID_SECS + 1;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    assert_ne!(k.own().public_bytes(), first);
+    assert_eq!(
+        names(&d),
+        [
+            "N0.pub",
+            "N0.pub.expired-2026-12-08",
+            "N0.secret",
+            "N0.secret.expired-2026-12-08"
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("N0.secret.expired-2026-12-08")).unwrap(),
+        secret_text
+    );
+    // The new key is valid a week from `late`, and is what a peer sees.
+    let peer_dir = temp_dir("own-key-expiry-peer");
+    LabKeys::open(&peer_dir, "N1", LabMode::Lab, late).unwrap();
+    std::fs::copy(pub_path(&d, "N0"), pub_path(&peer_dir, "N0")).unwrap();
+    let n1 = LabKeys::open(&peer_dir, "N1", LabMode::Lab, late).unwrap();
+    let seen = n1.peer("N0", late).unwrap();
+    assert_eq!(seen.public, k.own().public_bytes());
+    assert_eq!(seen.key_id, k.key_id());
+    assert_eq!(seen.not_after, late + DEFAULT_VALID_SECS);
+    // The kept pair is not taken for a peer key, and a second expiry on the
+    // same day takes the next free name.
+    let again = late + DEFAULT_VALID_SECS + 1;
+    LabKeys::open(&d, "N0", LabMode::Lab, again).unwrap();
+    let k3 = LabKeys::open(&d, "N0", LabMode::Lab, again + DEFAULT_VALID_SECS + 1).unwrap();
+    assert!(k3.peer("N0", again).is_err());
+    let kept: Vec<String> = names(&d)
+        .into_iter()
+        .filter(|n| n.starts_with("N0.secret.expired-"))
+        .collect();
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    cleanup(&d);
+    cleanup(&peer_dir);
+}
+
+/// Station #373: two expiries on one UTC day keep both old pairs, and no
+/// secret bytes appear in the error a broken expired directory gives.
+#[test]
+fn own_lab_key_expiry_same_day_and_no_secret_in_errors() {
+    use super::keydir::DEFAULT_VALID_SECS;
+    let d = temp_dir("own-key-expiry-day");
+    let made = 1_796_083_200;
+    LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let late = made + DEFAULT_VALID_SECS + 1;
+    LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    // Make the new key expire on the same day by rewriting its not_after
+    // (the .pub only; the secret is unchanged and still matches).
+    let p = d.join("N0.pub");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let na = text
+        .lines()
+        .find_map(|l| l.strip_prefix("not_after "))
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        &p,
+        text.replace(&format!("not_after {na}"), &format!("not_after {late}")),
+    )
+    .unwrap();
+    let secret = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    let secret = secret
+        .lines()
+        .find_map(|l| l.strip_prefix("secret "))
+        .unwrap()
+        .to_string();
+    LabKeys::open(&d, "N0", LabMode::Lab, late + 60).unwrap();
+    assert!(d.join("N0.secret.expired-2026-12-08").is_file());
+    assert!(d.join("N0.secret.expired-2026-12-08.2").is_file());
+    assert!(d.join("N0.pub.expired-2026-12-08.2").is_file());
+    // A .pub that no longer matches the secret is refused, naming the file
+    // and never the secret.
+    let other = temp_dir("own-key-expiry-other");
+    LabKeys::open(&other, "N0", LabMode::Lab, late).unwrap();
+    std::fs::copy(other.join("N0.pub"), d.join("N0.pub")).unwrap();
+    let e = LabKeys::open(&d, "N0", LabMode::Lab, late + 120).unwrap_err();
+    assert!(e.contains("N0.pub") && e.contains("does not match"), "{e}");
+    assert!(!e.contains(&secret), "{e}");
+    cleanup(&d);
+    cleanup(&other);
+}
+
+/// Station #373 (review F1): a crash between the two renames of an expired
+/// pair leaves `N0.secret` with only `N0.pub.expired-<date>`. The next
+/// start finishes moving the secret aside and makes a fresh pair.
+#[test]
+fn own_lab_key_retire_interrupted_between_renames_is_finished() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("own-key-retire-crash");
+    let made = 1_796_083_200;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let secret = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    // The state after the .pub rename only.
+    std::fs::rename(pub_path(&d, "N0"), d.join("N0.pub.expired-2026-12-08")).unwrap();
+    let late = made + DEFAULT_VALID_SECS + 1;
+    let fresh = LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    assert_ne!(fresh.own().public_bytes(), k.own().public_bytes());
+    assert_eq!(
+        std::fs::read_to_string(d.join("N0.secret.expired-2026-12-08")).unwrap(),
+        secret
+    );
+    assert!(pub_path(&d, "N0").is_file());
+    // A secret whose .pub is simply missing (no retired copy of its key)
+    // is not touched by this: it stays an error naming the file.
+    let lone = temp_dir("own-key-retire-lone");
+    LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap();
+    std::fs::remove_file(pub_path(&lone, "N0")).unwrap();
+    std::fs::copy(
+        d.join("N0.pub.expired-2026-12-08"),
+        lone.join("N0.pub.expired-2026-12-08"),
+    )
+    .unwrap();
+    let e = LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap_err();
+    assert!(e.contains("N0.pub"), "{e}");
+    assert!(lone.join("N0.secret").is_file());
+    cleanup(&d);
+    cleanup(&lone);
+}
