@@ -1086,8 +1086,13 @@ process.stdout.write(JSON.stringify({ problems, families: [...states.keys()].sor
         // Text is never dimmed with opacity, which would undercut the
         // contrast test (the offline view did, at 0.6). Only 0 and 1, the
         // visually hidden label pattern, are allowed.
-        for (i, _) in STYLE_CSS.match_indices("opacity:") {
-            let value = STYLE_CSS[i + 8..].trim_start();
+        // Any spacing before the colon counts too (Gaeta N1 on #424).
+        for (i, _) in STYLE_CSS.match_indices("opacity") {
+            let rest = STYLE_CSS[i + 7..].trim_start();
+            let Some(rest) = rest.strip_prefix(':') else {
+                continue;
+            };
+            let value = rest.trim_start();
             let value = value.split([';', ' ', '}']).next().unwrap();
             assert!(
                 value == "0" || value == "1",
