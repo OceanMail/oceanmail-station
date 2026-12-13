@@ -50,9 +50,10 @@
 //! and one line on stderr says so. That is when the secret was made unless
 //! the directory was copied without keeping modification times, which
 //! restarts the week. An existing `.pub` that does not match its secret is
-//! still refused, naming the file. Each file is written to `NAME.*.tmp`
-//! and renamed into place, so a failed write leaves no empty or truncated
-//! key file (#374 review N1).
+//! still refused, naming the file. Each file is written to a temp file,
+//! synced and hard-linked into place, so a failed write leaves no empty or
+//! truncated key file (#374 review N1) and a key file is never replaced,
+//! even by a second start at the same moment (#436 review B1).
 //!
 //! Analogy: before the harbour office prints call sign cards, each boat in
 //! a practice run writes its own card for the day and hands copies round.
@@ -375,23 +376,21 @@ fn generate(dir: &Path, station: &str, not_after: u64) -> Result<(), String> {
 }
 
 /// Write `bytes` as a new file at `path`, never over an existing one, so
-/// that `path` either does not exist or holds all of `bytes`: they go to
-/// `<path>.tmp` (a stale one from an earlier crash is removed first), are
-/// synced, and only then is the file renamed into place and the directory
-/// synced. A write that fails part way (a full disk, a crash) leaves no
-/// empty or truncated `NAME.pub` or `NAME.secret` behind to fail every
-/// later start (#374 review N1). `private` makes it mode 0600, else 0644.
-fn write_new(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+/// that `path` either does not exist or holds all of `bytes`. The bytes go
+/// to a temp file with a name no other writer uses ([`tmp_path`]), are
+/// synced, and the temp file is then published with a hard link to `path`,
+/// which fails if `path` already exists, even when another start of the
+/// same Station creates it at the same moment (#436 review B1). The temp
+/// name is removed whatever happens, and the directory is synced. A write
+/// that fails part way (a full disk, a crash) leaves no empty or truncated
+/// `NAME.pub` or `NAME.secret` behind to fail every later start (#374
+/// review N1). `private` makes it mode 0600, else 0644.
+pub(crate) fn write_new(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     if path.exists() {
         return Err(err(std::io::ErrorKind::AlreadyExists.into()));
     }
     let tmp = tmp_path(path);
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", tmp.display())),
-    }
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -409,15 +408,23 @@ fn write_new(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("{}: {e}", tmp.display()));
     }
-    fs::rename(&tmp, path).map_err(err)?;
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    linked.map_err(err)?;
     sync_parent(path).map_err(err)
 }
 
-/// `<path>.tmp`: where [`write_new`] writes before the rename. Its
-/// extension is not `pub`, so a leftover one is never read as a peer key.
+/// `<path>.tmp.<pid>.<n>`: where [`write_new`] writes before publishing.
+/// The process id and a per-process counter keep two writers (two starts
+/// on one key directory, or two threads) off each other's temp file. Its
+/// extension is never `pub`, so one left by a crash is never read as a
+/// peer key; it is harmless and is not removed.
 fn tmp_path(path: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
+    name.push(format!(".tmp.{}.{n}", std::process::id()));
     path.with_file_name(name)
 }
 
