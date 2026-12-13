@@ -2118,22 +2118,31 @@ impl<'a> Admission<'a> {
         }
     }
 
+    /// The line `finish` logs when it drops this session's admission
+    /// records, or `None` when there is nothing to drop: a 0.3 session that
+    /// ended before its OFFER admitted nothing (station #395).
+    fn dropped_note(&self) -> Option<String> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.offered.is_empty() && st.refused.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}: OFFER not authenticated; {} offers and {} refusals not recorded",
+            self.peer,
+            st.offered.len(),
+            st.refused.len()
+        ))
+    }
+
     /// After the session: when `commit` (see [`admission_commits`]), record
     /// each admitted offer in `delivered/<fp>.offered` and each refusal (see
     /// [`Self::record_refusals`]). Otherwise write nothing: a 0.3 session
     /// whose OFFER never authenticated may be a replay (station #377).
     fn finish(&self, direction: &str, commit: bool) {
         if !commit {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            log(
-                "station",
-                &format!(
-                    "{}: OFFER not authenticated; {} offers and {} refusals not recorded",
-                    self.peer,
-                    st.offered.len(),
-                    st.refused.len()
-                ),
-            );
+            if let Some(line) = self.dropped_note() {
+                log("station", &line);
+            }
             return;
         }
         {
@@ -5136,6 +5145,11 @@ mod inbound_limits_tests {
         assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
         assert_eq!(rep.wanted, 1, "admit ran: one wanted, one refused");
         assert!(!admission_commits(rep.version, &rep.peer_auth));
+        // Station #395: something was dropped, so finish logs it.
+        assert_eq!(
+            adm.dropped_note().as_deref(),
+            Some("A: OFFER not authenticated; 1 offers and 1 refusals not recorded")
+        );
         adm.finish("answered", admission_commits(rep.version, &rep.peer_auth));
         record_answer(&b, &rep);
         for fp in &fps {
@@ -5181,6 +5195,69 @@ mod inbound_limits_tests {
         let r = refused(&b);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0]["fp"], fps[refused_at]);
+        let _ = fs::remove_dir_all(&a.root);
+        let _ = fs::remove_dir_all(&b.root);
+    }
+
+    /// Station #395 (#390 review N3): a 0.3 session that ends before its
+    /// OFFER admitted nothing, so there is no drop line; nothing is written.
+    #[tokio::test]
+    async fn a_0_3_session_ended_before_its_offer_logs_no_drop_line() {
+        use oceanmail_station::ocp::keydir::LabKeys;
+        use oceanmail_station::ocp::session::PeerAuthStatus;
+        let (a, _store_a) = spool("noffer-a", InboundLimits::OFF);
+        let (b, store_b) = spool("noffer-b", InboundLimits::OFF);
+        let kd = b.root.join("keys");
+        let now = oceanmail_station::ocp::unix_now();
+        LabKeys::open(&kd, "A", LabMode::Lab, now).unwrap();
+        let kb = LabKeys::open(&kd, "B", LabMode::Lab, now).unwrap();
+        let ka = LabKeys::open(&kd, "A", LabMode::Lab, now).unwrap();
+        let mut ccfg = CallerConfig::new("A", 1, false);
+        ccfg.link_keys = Some(ka);
+        ccfg.peer = Some("B".into());
+        let mut rcfg = ResponderConfig::new("B", 1, false);
+        rcfg.link_keys = Some(kb);
+        rcfg.peer = Some("A".into());
+        fs::create_dir_all(a.out("B")).unwrap();
+        let one = mail_item("a@a.test", &["b@b.test".into()], b"Subject: 1\n\nhi\n");
+        fs::write(a.out("B").join("m1"), &one).unwrap();
+        let (_, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        let fp = hex(&items[0].entry().fp);
+        let mut flight = Vec::new();
+        let _ = session::call_exchange(
+            &ccfg,
+            &items,
+            None,
+            LinkSignals::default(),
+            &b""[..],
+            &mut flight,
+        )
+        .await;
+        // Only the caller's HELLO reaches B: the link drops before the OFFER.
+        let (t, hello) = wire::read_frame(&mut &flight[..])
+            .await
+            .unwrap()
+            .expect("a HELLO frame");
+        let hello_len = wire::frame(t, &hello).len();
+        let adm = Admission::new(&b, &store_b, "A");
+        let f = |e: &OfferEntry| adm.admit(e);
+        let mut sink = Vec::new();
+        let rep = Outbox::respond(
+            None,
+            &rcfg,
+            Inbox::admitting(&store_b, &f),
+            LinkSignals::default(),
+            &flight[..hello_len],
+            &mut sink,
+        )
+        .await;
+        assert_eq!(rep.version, Some((0, 3)));
+        assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert!(!admission_commits(rep.version, &rep.peer_auth));
+        assert_eq!(adm.dropped_note(), None);
+        adm.finish("answered", false);
+        assert!(b.offers(&fp).is_empty());
+        assert!(refused(&b).is_empty());
         let _ = fs::remove_dir_all(&a.root);
         let _ = fs::remove_dir_all(&b.root);
     }
