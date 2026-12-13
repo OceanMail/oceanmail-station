@@ -3,7 +3,9 @@
 // the collapsible left navigation (SW-16), and the landing dashboard: a few
 // key tiles, each opening the detail view behind it (owner 2026-12-11 17:43Z).
 // Background refresh redraws the views in place without moving keyboard
-// focus, scroll position or open sections (SW-13).
+// focus, scroll position or open sections (SW-13). When the Station stops
+// answering, the last values stay on screen, marked offline and "as of"
+// the last successful read (SW-15).
 // Read-only. Every value is written with textContent (never as HTML), so
 // addresses and other strings from Postfix cannot inject markup.
 "use strict";
@@ -16,6 +18,9 @@ const NAV_KEY = "oceanmail-station-nav-collapsed";
 const THEME_KEY = "oceanmail-station-theme";
 const THEMES = ["auto", "dark", "light"];
 const REFRESH_MS = 10000;
+// A read that has not answered by then counts as no answer, so a hung
+// Station shows as offline instead of leaving the last poll pending.
+const READ_TIMEOUT_MS = 8000;
 const ROUTES = {
   health: "/api/v1/health",
   station: "/api/v1/station",
@@ -61,12 +66,16 @@ function token() {
 async function getJson(route, withToken) {
   const headers = { Accept: "application/json" };
   if (withToken && token()) headers.Authorization = "Bearer " + token();
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), READ_TIMEOUT_MS);
   try {
-    const r = await fetch(route, { method: "GET", headers, cache: "no-store", credentials: "omit" });
+    const r = await fetch(route, { method: "GET", headers, cache: "no-store", credentials: "omit", signal: abort.signal });
     if (!r.ok) return { route, status: r.status, data: null };
     return { route, status: r.status, data: await r.json() };
   } catch (e) {
     return { route, status: 0, data: null };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -263,7 +272,14 @@ function attention(d, summary) {
   }
   const radio = d.link.data && d.link.data.radio;
   if (radio && radio.last_error) items.push(["Radio poll error: " + radio.last_error, "#overview", "radio-error"]);
-  ((d.link.data && d.link.data.warnings) || []).forEach((w, i) => items.push([w, "#overview", "link-warning-" + i]));
+  // Keyed by text (not position), so focus follows the same warning when
+  // another one clears; a repeated text gets a count suffix.
+  const seen = new Map();
+  for (const w of (d.link.data && d.link.data.warnings) || []) {
+    const n = (seen.get(w) || 0) + 1;
+    seen.set(w, n);
+    items.push([w, "#overview", "link-warning-" + w + (n > 1 ? "#" + n : "")]);
+  }
   if (d.storage.data && !d.storage.data.production_storage_ready) {
     items.push(["Storage is not production-ready.", "#overview", "storage"]);
   }
@@ -406,7 +422,8 @@ function renderStatusBar(summary, now) {
   }
   const bar = document.getElementById("status-bar");
   if (summary) {
-    bar.setAttribute("aria-label", "Status. " + spoken.join(". ") + ". Open status detail.");
+    state.barSpoken = spoken.join(". ");
+    bar.setAttribute("aria-label", "Status. " + state.barSpoken + ". Open status detail.");
     bar.removeAttribute("title");
   } else {
     bar.setAttribute("aria-label", "Status not available. Open status detail.");
@@ -530,6 +547,85 @@ function paint(name, render) {
   replaceView(document.getElementById("view-" + name), nodes);
 }
 
+// ---------------------------------------------- offline and unreachable (SW-15)
+
+// The Station is unreachable when the unauthenticated health read gets no
+// answer at all (a network error, including the browser having no
+// network). A route that answers with an error is not "offline"; its panel
+// says UNAVAILABLE instead.
+function unreachable(health) {
+  return health.status === 0;
+}
+
+function setText(id, text) {
+  // Only on change, so a status region is not re-announced every poll.
+  const node = document.getElementById(id);
+  if (node.textContent !== text) node.textContent = text;
+}
+
+// Keep whatever the views show, mark it offline and say when it was read.
+// Nothing claims the link is up: the bar's name starts with "Offline".
+// reason "health": the Station did not answer at all. "reads": it answered
+// the health check, but none of the authenticated status reads arrived.
+function showOffline(now, reason) {
+  if (state.offlineSince === null) {
+    state.offlineSince = now;
+    if (state.last) {
+      // Redraw the last values once, with the health read failed, so no
+      // view still says the Station is answering. Ages stay relative to
+      // the last read, which the banner names.
+      const d = Object.assign({}, state.last.d, { health: { route: ROUTES.health, status: 0, data: null } });
+      const at = state.last.now;
+      paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
+      paint("overview", () => renderOverview(d, at));
+      paint("watch", () => renderWatch(d, at));
+      paint("status", () => renderStatus(state.last.summary, at));
+    }
+  }
+  document.body.classList.add("offline");
+  const banner = document.getElementById("offline-banner");
+  banner.hidden = false;
+  const since = hhmmZ(state.offlineSince);
+  const what = reason === "reads"
+    ? "Offline: the Station answers its health check, but no status read has arrived since " + since + "."
+    : "Offline: the Station has not answered since " + since + ".";
+  if (state.lastGoodAt === null) {
+    setText("offline-banner", what + " Nothing has been read from it yet.");
+  } else {
+    setText("offline-banner", what + " The values below are as of " + hhmmZ(state.lastGoodAt) +
+      ", the last successful read, and may be out of date.");
+  }
+  setText("refreshed", state.lastGoodAt === null ? "Offline" : "Offline · as of " + hhmmZ(state.lastGoodAt));
+  const bar = document.getElementById("status-bar");
+  bar.setAttribute("aria-label", state.barSpoken && state.lastGoodAt !== null
+    ? "Offline. Last known status as of " + hhmmZ(state.lastGoodAt) + ". " + state.barSpoken + ". Open status detail."
+    : "Offline. Status not available. Open status detail.");
+  bar.setAttribute("title", "Offline: last known status");
+}
+
+// The Station answered: drop the offline mark at once, before any sign-in
+// or token check, so it never sits over the sign-in form.
+function clearOffline() {
+  if (state.offlineSince === null) return;
+  state.offlineSince = null;
+  document.body.classList.remove("offline");
+  document.getElementById("offline-banner").hidden = true;
+  setText("offline-banner", "");
+  const bar = document.getElementById("status-bar");
+  if (state.barSpoken) {
+    bar.setAttribute("aria-label", "Status. " + state.barSpoken + ". Open status detail.");
+    bar.removeAttribute("title");
+  } else {
+    bar.setAttribute("aria-label", "Status not available. Open status detail.");
+    bar.setAttribute("title", "Status not available");
+  }
+}
+
+function showReachable(now) {
+  clearOffline();
+  state.lastGoodAt = now;
+}
+
 // ------------------------------------------------- dark / night mode (SW-18)
 
 // "auto" follows the system (prefers-color-scheme); "dark" and "light" set
@@ -558,7 +654,11 @@ function themeAtStart() {
 
 // ------------------------------------------------------------------ main
 
-const state = { loading: false };
+// lastGoodAt: Unix time of the last read that reached the Station.
+// offlineSince: Unix time it first failed after that; null while the Station answers.
+// last: the reads and time of the last successful refresh, redrawn as
+// "Station not answering" when it goes offline.
+const state = { loading: false, lastGoodAt: null, offlineSince: null, barSpoken: null, last: null };
 
 function currentView() {
   const v = location.hash.slice(1);
@@ -586,8 +686,14 @@ async function load() {
   state.loading = true;
   try {
     const health = await getJson(ROUTES.health, false);
+    if (unreachable(health)) {
+      // Leave the views as they are (the last values), marked offline.
+      showOffline(Date.now() / 1000, "health");
+      return;
+    }
     if (health.data) document.getElementById("station-name").textContent = health.data.station_id;
     if (!token()) {
+      clearOffline();
       showSignin("");
       return;
     }
@@ -596,6 +702,15 @@ async function load() {
       getJson(ROUTES.history, true), getJson(ROUTES.observer, true), getJson(ROUTES.storage, true),
       getJson(ROUTES.summary, true),
     ]);
+    if ([station, link, queue, history, observer, storage, summary].every((r) => r.status === 0)) {
+      // Health answered but every authenticated read was lost on the way:
+      // keep the last values rather than replace them with failures.
+      showOffline(Date.now() / 1000, "reads");
+      return;
+    }
+    // From here the Station has answered: no offline mark, even over the
+    // sign-in form after a refused token.
+    clearOffline();
     if (station.status === 401) {
       sessionStorage.removeItem(TOKEN_KEY);
       renderStatusBar(null, 0);
@@ -609,6 +724,8 @@ async function load() {
     }
     const d = { health, station, link, queue, history, observer, storage };
     const now = Date.now() / 1000;
+    showReachable(now);
+    state.last = { d, summary, now };
     paint("dashboard", () => renderDashboard(d, summary.data, now));
     paint("overview", () => renderOverview(d, now));
     paint("watch", () => renderWatch(d, now));
@@ -618,7 +735,7 @@ async function load() {
     } catch (e) {
       renderStatusBar(null, 0);
     }
-    document.getElementById("refreshed").textContent = "Updated " + new Date().toLocaleTimeString();
+    setText("refreshed", "Updated " + new Date().toLocaleTimeString());
   } finally {
     state.loading = false;
   }

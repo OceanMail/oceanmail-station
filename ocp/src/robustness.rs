@@ -539,8 +539,9 @@ async fn check_cut(
         }
     }
 
-    // Partial bytes kept: exactly the ITEM bytes of whole frames that got
-    // through. A frame cut short leaves nothing of itself.
+    // Partial bytes kept: exactly the ITEM bytes that got through, including
+    // the body bytes of a frame cut short (the receiver stores each piece as
+    // it arrives).
     let got_up = delivered(&run.up, up.len()).await;
     let got_down = delivered(&run.down, down.len()).await;
     for (its, got, store) in [(up, &got_up, &rs), (down, &got_down, &cs)] {
@@ -653,8 +654,9 @@ async fn link_cut_at_every_byte() {
     for cut in cuts {
         partials += check_cut(&up, &down, &clean, cut).await;
     }
-    // Every cut inside either multi-byte body but its last byte.
-    assert!(partials >= 2 * 199, "{partials} partial items");
+    // Every cut inside a multi-byte body but after its last byte leaves a
+    // partial: 299 in the 300 B item up, 199 in the 200 B item down.
+    assert!(partials >= 299 + 199, "{partials} partial items");
 }
 
 // --- Link delivers bytes in arbitrary small pieces (issue #185) -------------

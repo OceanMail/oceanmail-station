@@ -672,6 +672,186 @@ process.stdout.write(JSON.stringify(out));
         assert!(APP_JS.contains(r#"el("details", { "data-key": "#));
     }
 
+    /// SW-15: runs load() in Node with a fetch stub. After a good read the
+    /// Station stops answering: the views keep their last values, redrawn
+    /// once so the Station reads "Not answering", the page is marked offline, the banner and the bar say "as of" the last
+    /// good read, and nothing claims the link is up. When the Station
+    /// answers again the mark goes away and the views refresh.
+    #[test]
+    fn offline_keeps_last_values_as_of_the_last_read() {
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+function DomNode() {}
+const doc = { activeElement: null };
+function make(tag) {
+  const value = { textContent: "" };
+  return Object.assign(Object.create(DomNode.prototype), {
+    tagName: tag.toUpperCase(), attrs: {}, children: [], parent: null, className: "",
+    textContent: "", hidden: false, open: false, value,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    append(...c) { for (const n of c) { if (n instanceof DomNode) n.parent = this; this.children.push(n); } },
+    replaceChildren(...c) { this.children = []; this.append(...c); },
+    contains(n) { for (; n; n = n.parent) if (n === this) return true; return false; },
+    querySelectorAll() { return []; },
+    querySelector() { return value; },
+    focus() { doc.activeElement = this; },
+  });
+}
+const nodes = {};
+const classes = new Set();
+Object.assign(doc, {
+  getElementById(id) { return nodes[id] || (nodes[id] = make("x")); }, addEventListener() {},
+  createElement: make, createTextNode(t) { return { t }; },
+  body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+    add(c) { classes.add(c); }, remove(c) { classes.delete(c); } } },
+});
+const t0 = 1700000000;
+let clock = t0;
+let mode = "ok";
+const ind = (state, extra) => Object.assign({ state, source: "s", observed_at_unix: null, value: null, note: "n" }, extra);
+const DATA = {
+  "/api/v1/health": { status: "ok", station_id: "stn" },
+  "/api/v1/station": { station_name: "Lab", station_id: "stn", service_version: "0.2.0", api_version: "1", created_at_unix: t0 },
+  "/api/v1/link": { radio: {}, ocp_spool: {}, note: "n", warnings: [], not_available: [] },
+  "/api/v1/queues/outbound": { entries: [] },
+  "/api/v1/queues/outbound/history": { jobs: [] },
+  "/api/v1/queues/outbound/observer": { mode: "poll", poll_interval_seconds: 30, last_success_at_unix: t0, consecutive_failures: 0, last_error: null },
+  "/api/v1/security/storage": { production_storage_ready: true, note: "n" },
+  "/api/v1/status/summary": { note: "n", internet: ind("not_yet"), radio: ind("not_configured"), grid: ind("no_record"),
+    queued: ind("observed", { count: 0, value: "0", observed_at_unix: t0 }) },
+};
+const ctx = {
+  document: doc, Node: DomNode, console,
+  Date: class extends Date { static now() { return clock * 1000; } },
+  sessionStorage: { getItem() { return "a".repeat(64); }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, setInterval() {},
+  window: { addEventListener() {}, scrollX: 0, scrollY: 0, scrollTo() {} },
+  // "hang": reads never answer until the read timeout aborts them, which
+  // the stub fires at once. Otherwise the timeout never fires.
+  setTimeout(fn) { if (mode === "hang") setImmediate(fn); return 1; }, clearTimeout() {},
+  AbortController,
+  fetch(route, opts) {
+    if (mode === "down") return Promise.reject(new TypeError("Failed to fetch"));
+    if (mode === "hang") return new Promise((_, reject) => opts.signal.addEventListener("abort", () => reject(new Error("aborted"))));
+    if (mode === "reads" && route !== "/api/v1/health") return Promise.reject(new TypeError("Failed to fetch"));
+    if (mode === "401" && route !== "/api/v1/health") return Promise.resolve({ ok: false, status: 401 });
+    return Promise.resolve({ ok: true, status: 200, json: async () => DATA[route] });
+  },
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+// As in index.html: the banner and the sign-in form start hidden.
+doc.getElementById("offline-banner").hidden = true;
+doc.getElementById("signin").hidden = true;
+const view = () => doc.getElementById("view-dashboard");
+const bar = () => doc.getElementById("status-bar");
+const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementById("offline-banner").textContent,
+  bannerHidden: doc.getElementById("offline-banner").hidden, refreshed: doc.getElementById("refreshed").textContent,
+  bar: bar().getAttribute("aria-label") });
+(async () => {
+  const out = {};
+  await ctx.load();
+  out.first = snap();
+  const kept = view().children[0];
+  clock = t0 + 120; mode = "down";
+  await ctx.load();
+  out.down = snap();
+  const txt = (n) => n.t !== undefined ? n.t : (n.children || []).map(txt).join("");
+  out.downView = txt(view());
+  clock = t0 + 180;
+  await ctx.load();
+  out.stillDown = snap();
+  clock = t0 + 240; mode = "ok";
+  await ctx.load();
+  out.back = snap();
+  out.viewRefreshed = view().children[0] !== kept;
+  // #405 B1: back, but the token is refused: no offline mark over sign-in.
+  clock = t0 + 300; mode = "down";
+  await ctx.load();
+  clock = t0 + 360; mode = "401";
+  await ctx.load();
+  out.refused = snap();
+  out.signinShown = doc.getElementById("signin").hidden === false;
+  // N1: a hung Station counts as offline after the read timeout.
+  clock = t0 + 420; mode = "hang";
+  await ctx.load();
+  out.hung = snap();
+  // N2: health answers, every status read is lost.
+  clock = t0 + 480; mode = "ok";
+  await ctx.load();
+  clock = t0 + 540; mode = "reads";
+  await ctx.load();
+  out.reads = snap();
+  process.stdout.write(JSON.stringify(out));
+})();
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        assert_eq!(out["first"]["offline"], false);
+        assert_eq!(out["first"]["bannerHidden"], true);
+        let down = &out["down"];
+        assert_eq!(down["offline"], true);
+        assert_eq!(down["bannerHidden"], false);
+        assert_eq!(
+            down["banner"],
+            "Offline: the Station has not answered since 22:15Z. The values below are as of \
+             22:13Z, the last successful read, and may be out of date."
+        );
+        assert_eq!(down["refreshed"], "Offline · as of 22:13Z");
+        let bar = down["bar"].as_str().unwrap();
+        assert!(
+            bar.starts_with("Offline. Last known status as of 22:13Z. Internet: NOT YET."),
+            "{bar}"
+        );
+        // The last values stay, but nothing says the Station is answering.
+        let down_view = out["downView"].as_str().unwrap();
+        assert!(down_view.contains("Not answering"), "{down_view}");
+        assert!(!down_view.contains("Answering0.2.0"), "{down_view}");
+        assert!(down_view.contains("0 messages"), "{down_view}");
+        assert!(
+            down_view.contains("Station health route is not answering."),
+            "{down_view}"
+        );
+        // "Since" stays at the first failure while it lasts.
+        assert_eq!(out["stillDown"]["banner"], down["banner"]);
+        let back = &out["back"];
+        assert_eq!(back["offline"], false);
+        assert_eq!(back["bannerHidden"], true);
+        assert!(back["bar"].as_str().unwrap().starts_with("Status. "));
+        assert_eq!(out["viewRefreshed"], true);
+        let refused = &out["refused"];
+        assert_eq!(refused["offline"], false, "{refused}");
+        assert_eq!(refused["bannerHidden"], true, "{refused}");
+        assert_eq!(out["signinShown"], true);
+        assert_eq!(out["hung"]["offline"], true, "{}", out["hung"]);
+        assert!(
+            out["hung"]["banner"]
+                .as_str()
+                .unwrap()
+                .starts_with("Offline: the Station has not answered since 22:20Z."),
+            "{}",
+            out["hung"]
+        );
+        assert_eq!(
+            out["reads"]["banner"],
+            "Offline: the Station answers its health check, but no status read has arrived \
+             since 22:22Z. The values below are as of 22:21Z, the last successful read, and \
+             may be out of date."
+        );
+    }
+
+    #[test]
+    fn offline_banner_is_a_status_region_in_main() {
+        let main = &INDEX_HTML[INDEX_HTML.find("<main>").unwrap()..];
+        assert!(main.contains(
+            r#"<p id="offline-banner" class="offline-banner" role="status" hidden></p>"#
+        ));
+    }
+
     /// The custom properties declared in the CSS block that starts at
     /// `selector`, as (name, value) pairs.
     fn css_vars(selector: &str) -> Vec<(String, String)> {
