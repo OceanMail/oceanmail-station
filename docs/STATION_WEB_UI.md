@@ -31,6 +31,18 @@ poll error, OCP link warnings, storage that is not production-ready and any
 status indicator in the `failing` state, each linking to where to look.
 An empty list means only that these checks found nothing.
 
+### Watch mode and navigation collapse (SW-17)
+
+Watch (`/#watch`) and the collapsed navigation are separate settings.
+Entering or leaving Watch never collapses or expands the navigation, and
+collapsing or expanding the navigation never leaves Watch. Both are kept
+for the browser tab: reopening the page without a `#view` in this tab
+returns to Watch if that is where it was left, with the navigation as it
+was; any other view opens the dashboard as usual, and a `#view` in the URL
+always wins. Like the token, the theme and the collapse, they use session
+storage, so they do not survive closing the tab; whether UI preferences may
+persist longer (local storage, never the token) is an open question.
+
 ### Dark and light themes (SW-18)
 
 The page follows the device's light or dark setting (`prefers-color-scheme`)

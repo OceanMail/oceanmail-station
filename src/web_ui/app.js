@@ -17,6 +17,10 @@ const NAV_KEY = "oceanmail-station-nav-collapsed";
 // Theme choice (SW-18), also for this tab only.
 const THEME_KEY = "oceanmail-station-theme";
 const THEMES = ["auto", "dark", "light"];
+// Watch mode (SW-17), for this tab: reopening the page without a #view
+// returns to Watch if that is where the operator left it. It is a setting
+// of its own, separate from the navigation collapse (NAV_KEY).
+const WATCH_KEY = "oceanmail-station-watch";
 const REFRESH_MS = 10000;
 // A read that has not answered by then counts as no answer, so a hung
 // Station shows as offline instead of leaving the last poll pending.
@@ -670,6 +674,20 @@ function currentView() {
   return VIEWS.includes(v) ? v : DEFAULT_VIEW;
 }
 
+// The view to open at start: the one in the URL, else Watch if the tab was
+// last in Watch, else the dashboard.
+function startView() {
+  if (VIEWS.includes(location.hash.slice(1))) return location.hash.slice(1);
+  try {
+    if (sessionStorage.getItem(WATCH_KEY) === "1") return "watch";
+  } catch (e) {
+    // Storage refused: fall through.
+  }
+  return DEFAULT_VIEW;
+}
+
+// Showing a view never touches the navigation collapse, and collapsing the
+// navigation never leaves Watch (SW-17): the two are separate settings.
 function showView() {
   const v = currentView();
   for (const name of VIEWS) {
@@ -678,6 +696,12 @@ function showView() {
   }
   document.getElementById("status-bar").setAttribute("aria-current", v === "status" ? "page" : "false");
   document.body.classList.toggle("watching", v === "watch");
+  try {
+    if (v === "watch") sessionStorage.setItem(WATCH_KEY, "1");
+    else sessionStorage.removeItem(WATCH_KEY);
+  } catch (e) {
+    // Storage refused: Watch lasts until reload.
+  }
 }
 
 function showSignin(message) {
@@ -777,6 +801,8 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("theme").addEventListener("change", (ev) => applyTheme(ev.target.value));
   document.getElementById("refresh").addEventListener("click", load);
   window.addEventListener("hashchange", showView);
+  const first = startView();
+  if (first !== currentView()) location.hash = first;
   showView();
   load();
   setInterval(load, REFRESH_MS);
