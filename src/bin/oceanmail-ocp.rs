@@ -879,11 +879,12 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 // Station #334: the mail-item format moved to the ocp crate so the fuzz
 // crate can reach the parser; behaviour unchanged.
 use oceanmail_station::ocp::mail_item::{
-    addr_ok, mail_item, mail_item_with, parse_mail_item, xz_compress, MAIL_MAGIC_XZ, MAX_MAIL_BYTES,
+    addr_ok, mail_item, mail_item_with, parse_mail_item, xz_compress, MailItemError, MAIL_MAGIC_XZ,
+    MAX_MAIL_BYTES,
 };
 #[cfg(test)]
 use oceanmail_station::ocp::mail_item::{
-    parse_mail_item_upto, xz_decompress, XzError, MAIL_MAGIC, MAIL_VERSION_NEWEST,
+    parse_mail_item_upto, xz_decompress, xz_error, XzError, MAIL_MAGIC, MAIL_VERSION_NEWEST,
 };
 
 const EX_USAGE: u8 = 64;
@@ -1720,6 +1721,10 @@ impl Spool {
             };
             let (sender, all_rcpts, msg) = match parse_mail_item(&data) {
                 Ok(x) => x,
+                Err(MailItemError::Retry(e)) => {
+                    log("deliver", &format!("{fp}: {e}; will retry"));
+                    continue;
+                }
                 Err(e) => {
                     self.set_aside(&fp, &format!("not a mail item ({e})"));
                     continue;
@@ -2152,22 +2157,31 @@ impl<'a> Admission<'a> {
         }
     }
 
+    /// The line `finish` logs when it drops this session's admission
+    /// records, or `None` when there is nothing to drop: a 0.3 session that
+    /// ended before its OFFER admitted nothing (station #395).
+    fn dropped_note(&self) -> Option<String> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.offered.is_empty() && st.refused.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}: OFFER not authenticated; {} offers and {} refusals not recorded",
+            self.peer,
+            st.offered.len(),
+            st.refused.len()
+        ))
+    }
+
     /// After the session: when `commit` (see [`admission_commits`]), record
     /// each admitted offer in `delivered/<fp>.offered` and each refusal (see
     /// [`Self::record_refusals`]). Otherwise write nothing: a 0.3 session
     /// whose OFFER never authenticated may be a replay (station #377).
     fn finish(&self, direction: &str, commit: bool) {
         if !commit {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            log(
-                "station",
-                &format!(
-                    "{}: OFFER not authenticated; {} offers and {} refusals not recorded",
-                    self.peer,
-                    st.offered.len(),
-                    st.refused.len()
-                ),
-            );
+            if let Some(line) = self.dropped_note() {
+                log("station", &line);
+            }
             return;
         }
         {
@@ -2750,7 +2764,7 @@ mod mail_item_tests {
     const NOT_ITEM: &str = "not an OCEANMAIL-MAIL 1 or 2 item";
 
     fn parse_err(item: &[u8]) -> String {
-        parse_mail_item(item).unwrap_err()
+        parse_mail_item(item).unwrap_err().to_string()
     }
 
     /// Station #129: each malformed version 1 item is refused with its own
@@ -2984,13 +2998,75 @@ mod mail_item_tests {
         assert!(bomb.len() < 64 * 1024);
         let item = mail_item_with(MAIL_MAGIC_XZ, "a@x.test", &["b@y.test".into()], &bomb);
         let e = parse_mail_item(&item).unwrap_err();
-        assert!(e.contains("over 33554432 bytes"), "{e}");
+        assert!(matches!(e, MailItemError::Bad(_)), "{e}");
+        assert!(e.to_string().contains("over 33554432 bytes"), "{e}");
         // Exactly at the bound is fine.
         let max = xz_fast(&vec![b'a'; MAX_MAIL_BYTES]);
         assert_eq!(
             xz_decompress(&max, MAX_MAIL_BYTES).unwrap().len(),
             MAX_MAIL_BYTES
         );
+    }
+
+    /// An xz stream of `data` whose LZMA2 dictionary is `dict_size` bytes.
+    fn xz_with_dict(data: &[u8], dict_size: u32) -> Vec<u8> {
+        use liblzma::stream::{Action, Check, Filters, LzmaOptions, Status, Stream};
+        let mut opts = LzmaOptions::new_preset(0).unwrap();
+        opts.dict_size(dict_size);
+        let mut filters = Filters::new();
+        filters.lzma2(&opts);
+        let mut s = Stream::new_stream_encoder(&filters, Check::Crc64).unwrap();
+        let mut out = Vec::with_capacity(data.len() + 4096);
+        loop {
+            let consumed = s.total_in() as usize;
+            match s
+                .process_vec(&data[consumed..], &mut out, Action::Finish)
+                .unwrap()
+            {
+                Status::StreamEnd => return out,
+                _ => out.reserve(out.capacity()),
+            }
+        }
+    }
+
+    /// Station #226 N5: a stream whose dictionary needs more than
+    /// `XZ_DECODER_MEMLIMIT` is refused as bad, not decoded; one that
+    /// fits (preset 9's 64 MiB) decodes.
+    #[test]
+    fn stream_over_decoder_memlimit_is_bad() {
+        let msg = text_message();
+        let over = xz_with_dict(&msg, 128 * 1024 * 1024);
+        match xz_decompress(&over, MAX_MAIL_BYTES) {
+            Err(XzError::Bad(e)) => assert!(e.to_lowercase().contains("memory"), "{e}"),
+            other => panic!("expected XzError::Bad, got {other:?}"),
+        }
+        let item = mail_item_with(MAIL_MAGIC_XZ, "a@x.test", &["b@y.test".into()], &over);
+        assert!(matches!(parse_mail_item(&item), Err(MailItemError::Bad(_))));
+        let fits = xz_with_dict(&msg, 64 * 1024 * 1024);
+        assert_eq!(xz_decompress(&fits, MAX_MAIL_BYTES).unwrap(), msg);
+    }
+
+    /// Station #226 N2: only an allocation failure is retryable. The memory
+    /// limit and corrupt data stay bad, so those items are still set aside.
+    #[test]
+    fn allocation_failure_is_retryable_other_errors_are_bad() {
+        use liblzma::stream::Error;
+        assert_eq!(xz_error(Error::Mem), XzError::NoMemory);
+        for e in [Error::MemLimit, Error::Data, Error::Format, Error::Options] {
+            assert!(matches!(xz_error(e), XzError::Bad(_)));
+        }
+        assert!(matches!(
+            MailItemError::from(XzError::NoMemory),
+            MailItemError::Retry(_)
+        ));
+        assert!(matches!(
+            MailItemError::from(XzError::TooLarge(1)),
+            MailItemError::Bad(_)
+        ));
+        assert!(matches!(
+            MailItemError::from(XzError::Bad("x".into())),
+            MailItemError::Bad(_)
+        ));
     }
 
     #[test]
@@ -3174,7 +3250,10 @@ mod mail_item_tests {
         assert!(v1.starts_with(b"OCEANMAIL-MAIL 1\n"));
         assert!(v2.starts_with(b"OCEANMAIL-MAIL 2\n"));
 
-        assert_eq!(parse_mail_item_upto(&v2, 1).unwrap_err(), V1_ONLY);
+        assert_eq!(
+            parse_mail_item_upto(&v2, 1).unwrap_err(),
+            MailItemError::Bad(V1_ONLY.into())
+        );
         let (s, r, m) = parse_mail_item_upto(&v1, 1).unwrap();
         assert_eq!(
             (s.as_str(), r.as_slice(), &*m),
@@ -3185,7 +3264,7 @@ mod mail_item_tests {
             let item = format!("{magic}\nfrom a@x.test\nrcpt b@y.test\n\nx");
             assert_eq!(
                 parse_mail_item_upto(item.as_bytes(), 1).unwrap_err(),
-                V1_ONLY,
+                MailItemError::Bad(V1_ONLY.into()),
                 "{magic:?}"
             );
         }
@@ -5170,6 +5249,11 @@ mod inbound_limits_tests {
         assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
         assert_eq!(rep.wanted, 1, "admit ran: one wanted, one refused");
         assert!(!admission_commits(rep.version, &rep.peer_auth));
+        // Station #395: something was dropped, so finish logs it.
+        assert_eq!(
+            adm.dropped_note().as_deref(),
+            Some("A: OFFER not authenticated; 1 offers and 1 refusals not recorded")
+        );
         adm.finish("answered", admission_commits(rep.version, &rep.peer_auth));
         record_answer(&b, &rep);
         for fp in &fps {
@@ -5215,6 +5299,69 @@ mod inbound_limits_tests {
         let r = refused(&b);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0]["fp"], fps[refused_at]);
+        let _ = fs::remove_dir_all(&a.root);
+        let _ = fs::remove_dir_all(&b.root);
+    }
+
+    /// Station #395 (#390 review N3): a 0.3 session that ends before its
+    /// OFFER admitted nothing, so there is no drop line; nothing is written.
+    #[tokio::test]
+    async fn a_0_3_session_ended_before_its_offer_logs_no_drop_line() {
+        use oceanmail_station::ocp::keydir::LabKeys;
+        use oceanmail_station::ocp::session::PeerAuthStatus;
+        let (a, _store_a) = spool("noffer-a", InboundLimits::OFF);
+        let (b, store_b) = spool("noffer-b", InboundLimits::OFF);
+        let kd = b.root.join("keys");
+        let now = oceanmail_station::ocp::unix_now();
+        LabKeys::open(&kd, "A", LabMode::Lab, now).unwrap();
+        let kb = LabKeys::open(&kd, "B", LabMode::Lab, now).unwrap();
+        let ka = LabKeys::open(&kd, "A", LabMode::Lab, now).unwrap();
+        let mut ccfg = CallerConfig::new("A", 1, false);
+        ccfg.link_keys = Some(ka);
+        ccfg.peer = Some("B".into());
+        let mut rcfg = ResponderConfig::new("B", 1, false);
+        rcfg.link_keys = Some(kb);
+        rcfg.peer = Some("A".into());
+        fs::create_dir_all(a.out("B")).unwrap();
+        let one = mail_item("a@a.test", &["b@b.test".into()], b"Subject: 1\n\nhi\n");
+        fs::write(a.out("B").join("m1"), &one).unwrap();
+        let (_, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        let fp = hex(&items[0].entry().fp);
+        let mut flight = Vec::new();
+        let _ = session::call_exchange(
+            &ccfg,
+            &items,
+            None,
+            LinkSignals::default(),
+            &b""[..],
+            &mut flight,
+        )
+        .await;
+        // Only the caller's HELLO reaches B: the link drops before the OFFER.
+        let (t, hello) = wire::read_frame(&mut &flight[..])
+            .await
+            .unwrap()
+            .expect("a HELLO frame");
+        let hello_len = wire::frame(t, &hello).len();
+        let adm = Admission::new(&b, &store_b, "A");
+        let f = |e: &OfferEntry| adm.admit(e);
+        let mut sink = Vec::new();
+        let rep = Outbox::respond(
+            None,
+            &rcfg,
+            Inbox::admitting(&store_b, &f),
+            LinkSignals::default(),
+            &flight[..hello_len],
+            &mut sink,
+        )
+        .await;
+        assert_eq!(rep.version, Some((0, 3)));
+        assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert!(!admission_commits(rep.version, &rep.peer_auth));
+        assert_eq!(adm.dropped_note(), None);
+        adm.finish("answered", false);
+        assert!(b.offers(&fp).is_empty());
+        assert!(refused(&b).is_empty());
         let _ = fs::remove_dir_all(&a.root);
         let _ = fs::remove_dir_all(&b.root);
     }
