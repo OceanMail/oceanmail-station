@@ -1387,7 +1387,11 @@ async fn slow_uplink(
     (c.expect("items accepted"), r)
 }
 
-#[tokio::test]
+// On tokio's paused clock: the guard, the PROGRESS interval and the
+// throttle all use tokio time, and time moves only when every task waits,
+// so a slow or loaded runner cannot stretch a 100 ms PROGRESS gap past the
+// 400 ms guard (it flaked on aarch64 and windows-2025 on wall-clock time).
+#[tokio::test(start_paused = true)]
 async fn progress_keeps_a_slow_transfer_alive() {
     // ~16 KB at 256 B / 20 ms ≈ 1.3 s; the caller's guard is 400 ms and the
     // caller hears nothing from the peer while the items stream.
