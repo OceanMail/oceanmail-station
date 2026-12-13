@@ -41,7 +41,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Changed
 
-- `oceanmail-ocp send`, `recv` and `listen` offer OCP 0.3 when lab link keys are present: `--max-version` defaults to 0.3 and `send` uses `--peer` as the Station it authenticates. Without keys, or with `--peer-auth off`, sessions run 0.2 as before. A side with keys that does not get 0.3 logs why: a 0.2 fallback under `prefer`, an `ERROR 1` refusal under `require` (station #381).
+- `oceanmail-ocp send`, `recv` and `listen` offer OCP 0.3 when lab link keys are present: `--max-version` defaults to 0.3 and `send` uses `--peer` as the Station it authenticates. Without keys, or with `--peer-auth off`, sessions run 0.2 as before. A side with keys that does not get 0.3 logs why: a 0.2 fallback under `prefer`, an `ERROR 1` refusal under `require`, or under `prefer` too when it holds a valid key for that peer (Q40) (station #381).
 - `ocp/fuzz/README.md` says what a fuzz crash log can contain: never the input bytes, but the panic message, which can quote input-derived text such as a bad mail-item header (station #391).
 - `ocp` OCP 0.3 under `peer_auth = prefer`: a side that lists 0.3 and holds a valid link key for the peer now refuses a session negotiated below 0.3, with `ERROR 1`, on every band (owner-confirmed Q40, ADR-026 §4). Peers without a valid key held still fall back to an unauthenticated 0.2 session. (station #375 follow-up)
 - `oceanmail-ocp station`: at OCP 0.3 the inbound admission records (`delivered/<fp>.offered`, `state/inbound-refused.jsonl`) are written only after the session authenticates, so a replayed HELLO and OFFER leaves nothing behind. Below 0.3 they are written at the end of the session as before (station #377).

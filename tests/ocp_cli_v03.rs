@@ -186,11 +186,13 @@ fn two_clis_with_lab_keys_run_an_authenticated_0_3_session() {
 }
 
 /// AC 2: a responder without keys; the caller falls back to 0.2 under
-/// `prefer` and says so.
+/// `prefer` and says so. The caller holds no key for N1 here: with one
+/// held, Q40 refuses instead (next test).
 #[test]
 fn a_side_without_keys_falls_back_to_0_2_under_prefer() {
     let root = tmp("fallback");
     let (k0, _) = key_pair(&root);
+    fs::remove_file(k0.join("N1.pub")).unwrap();
     let r = run(&root, &["--lab-keys", s(&k0), "--peer", "N1"], &[]);
     assert_eq!(
         (r.send_rc, r.recv_rc),
@@ -214,6 +216,41 @@ fn a_side_without_keys_falls_back_to_0_2_under_prefer() {
     for rec in records(&root.join("state/custody-received.jsonl")) {
         assert_eq!(peer_auth(&rec), "unauthenticated");
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Q40 (ADR-026 §4): a caller that holds a valid key for N1 does not fall
+/// back when N1 answers without keys. It refuses with ERROR 1 under
+/// `prefer`, names the key file only in its own log, and nothing moves.
+#[test]
+fn a_caller_holding_the_peers_key_refuses_a_keyless_peer_under_prefer() {
+    let root = tmp("pinned");
+    let (k0, _) = key_pair(&root);
+    let r = run(&root, &["--lab-keys", s(&k0), "--peer", "N1"], &[]);
+    assert_eq!(
+        (r.send_rc, r.recv_rc),
+        (5, 5),
+        "{}\n{}",
+        r.send_log,
+        r.recv_log
+    );
+    assert!(
+        r.send_log
+            .contains("peer_auth prefer: no OCP 0.3 session with this peer, refused with ERROR 1")
+            && r.send_log.contains("N1.pub"),
+        "{}",
+        r.send_log
+    );
+    assert!(
+        r.recv_log
+            .contains("peer_auth prefer: peer must authenticate (0.3)")
+            && !r.recv_log.contains(".pub"),
+        "{}",
+        r.recv_log
+    );
+    assert!(records(&root.join("state/custody-received.jsonl")).is_empty());
+    assert!(records(&root.join("r/custody-given.jsonl")).is_empty());
+    assert!(root.join("queue/up").exists(), "the item stays queued");
     let _ = fs::remove_dir_all(&root);
 }
 
