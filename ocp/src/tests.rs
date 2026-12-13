@@ -2084,8 +2084,13 @@ async fn v0_3_session_authenticates_both_ways() {
 async fn v0_3_side_meets_0_2_side() {
     let (kd, n0, n1) = lab_pair("v03-02", now_secs());
     let items = vec![item(100, 1, 1)];
+    // Keys of their own but none for the peer: N0 and N1 in separate
+    // directories. Such a side still falls back to 0.2 under `prefer`.
+    let lone = temp_dir("v03-02-lone");
+    let n0_lone = LabKeys::open(&lone.join("a"), "N0", LabMode::Lab, now_secs()).unwrap();
+    let n1_lone = LabKeys::open(&lone.join("b"), "N1", LabMode::Lab, now_secs()).unwrap();
     for (caller_keys, responder_keys) in [(true, false), (false, true)] {
-        let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+        let (mut ccfg, mut rcfg) = auth_cfgs(&n0_lone, &n1_lone);
         if !caller_keys {
             ccfg.link_keys = None;
         }
@@ -2110,16 +2115,20 @@ async fn v0_3_side_meets_0_2_side() {
         assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
         assert!(c.all_stored());
     }
-    // `off` on either side: no ephemeral, no check, a 0.2 session.
-    for off_caller in [true, false] {
+    cleanup(&lone);
+    // `off` on one side: it sends no ephemeral and runs no check. The other
+    // side holds its key, so it refuses the 0.2 session (Q40, ERROR 1);
+    // with `off` on both sides the session runs at 0.2.
+    for (off_caller, off_responder) in [(true, false), (false, true), (true, true)] {
         let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
         if off_caller {
             ccfg.peer_auth = PeerAuth::Off;
-        } else {
+        }
+        if off_responder {
             rcfg.peer_auth = PeerAuth::Off;
         }
         let st = stores("v03-off");
-        let (c, _) = relayed_at(
+        let (c, r) = relayed_at(
             &ccfg,
             &items,
             &st.caller,
@@ -2130,8 +2139,17 @@ async fn v0_3_side_meets_0_2_side() {
             false,
         )
         .await;
-        assert_eq!(c.version, Some((0, 2)));
-        assert_eq!(c.end, SessionEnd::Complete);
+        if off_caller && off_responder {
+            assert_eq!(c.version, Some((0, 2)));
+            assert_eq!(c.end, SessionEnd::Complete);
+        } else {
+            let refuser = if off_caller { &r.end } else { &c.end };
+            assert!(
+                matches!(refuser, SessionEnd::SentError { code: 1, .. }),
+                "{refuser}"
+            );
+            assert_eq!(c.custody, vec![None]);
+        }
     }
     cleanup(&kd);
 }
@@ -2825,4 +2843,111 @@ fn own_lab_key_retire_interrupted_between_renames_is_finished() {
     assert!(lone.join("N0.secret").is_file());
     cleanup(&d);
     cleanup(&lone);
+}
+
+// --- Key-pinned refusal under `prefer` (owner-confirmed Q40, ADR-026 §4) -------------
+
+/// A side that lists 0.3 and holds a valid link key for the peer refuses a
+/// session negotiated below 0.3 under `prefer` (ERROR 1, nothing moves),
+/// whichever side is pinned and on every band. The error names the key
+/// file.
+#[tokio::test]
+async fn q40_key_pinned_side_refuses_a_session_below_0_3() {
+    let (kd, n0, n1) = lab_pair("q40", now_secs());
+    for band in [0u8, 1, 2, 3] {
+        let items = vec![item(30, band, band)];
+        // The pinned side meets a peer that lists 0.2 only (as after 0.3
+        // was stripped from its HELLO): caller pinned, then responder.
+        for pinned_caller in [true, false] {
+            let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+            ccfg.band = band;
+            rcfg.band = band;
+            rcfg.accepted_bands = [true; 4];
+            assert_eq!(ccfg.peer_auth, PeerAuth::Prefer);
+            if pinned_caller {
+                rcfg.versions = vec![wire::V0_1, wire::V0_2];
+            } else {
+                ccfg.versions = vec![wire::V0_1, wire::V0_2];
+            }
+            let st = stores("q40");
+            let (c, r) = relayed_at(
+                &ccfg,
+                &items,
+                &st.caller,
+                &rcfg,
+                &st.responder,
+                &[],
+                pass(),
+                false,
+            )
+            .await;
+            let (refuser, other) = if pinned_caller {
+                (&c.end, &r.end)
+            } else {
+                (&r.end, &c.end)
+            };
+            match refuser {
+                SessionEnd::SentError { code: 1, reason } => {
+                    let named = if pinned_caller { "N1.pub" } else { "N0.pub" };
+                    assert!(reason.contains(named), "{reason}");
+                }
+                e => panic!("band {band} pinned_caller {pinned_caller}: {e}"),
+            }
+            assert!(
+                matches!(other, SessionEnd::PeerError { code: 1, .. }),
+                "{other}"
+            );
+            assert_eq!(c.custody, vec![None], "the item stays queued");
+            assert!(!held(&st.responder, &items[0]));
+        }
+    }
+    cleanup(&kd);
+}
+
+/// The pin needs a valid key: with the peer's key expired, a `prefer`
+/// side still falls back to an unauthenticated 0.2 session, and `off`
+/// never pins.
+#[tokio::test]
+async fn q40_no_pin_without_a_valid_key_or_under_off() {
+    // N0's key expired: N1 (responder) is not pinned to N0.
+    let (kd, n0, n1) = lab_pair("q40-exp", 1_000);
+    let items = vec![item(30, 5, 1)];
+    let (mut ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    ccfg.versions = vec![wire::V0_1, wire::V0_2];
+    let st = stores("q40-exp");
+    let (c, r) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(r.version, Some((0, 2)));
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    cleanup(&kd);
+    // Valid keys both ways, but the pinned side runs `off`: 0.2 session.
+    let (kd, n0, n1) = lab_pair("q40-off", now_secs());
+    let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+    rcfg.peer_auth = PeerAuth::Off;
+    ccfg.versions = vec![wire::V0_1, wire::V0_2];
+    let st = stores("q40-off");
+    let (c, _) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(c.version, Some((0, 2)));
+    cleanup(&kd);
 }

@@ -225,6 +225,19 @@ fn check_peer_auth(policy: PeerAuth, v: Version) -> Result<(), (u8, &'static str
     Ok(())
 }
 
+/// Key-pinned refusal (owner-confirmed Q40, ADR-026 §4): a side that lists
+/// 0.3 and holds a valid link key for the peer refuses a session negotiated
+/// below 0.3 under `prefer` too, on every band, as `require` would (ERROR 1,
+/// nothing moves). It closes the downgrade where 0.3 is stripped from both
+/// HELLOs. `None` when the session may go on.
+fn check_key_pinned(pinned: Option<&str>, v: Version) -> Option<String> {
+    let station = pinned.filter(|_| v < AUTH_VERSION)?;
+    Some(format!(
+        "peer_auth prefer: link key held for {station} ({station}.pub), peer does not \
+         authenticate; remove that key file if {station} no longer runs OCP 0.3"
+    ))
+}
+
 // --- link progress -------------------------------------------------------------
 
 /// Last time the link itself showed progress (for Mercury: the peer's ARQ
@@ -1379,6 +1392,16 @@ where
         Ok(v) => v,
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
+    // Q40: pinned when we list 0.3 and hold a valid key for the peer: the
+    // station we serve if the integrator named it, else the one the HELLO
+    // names.
+    let caller = cfg.peer.as_deref().unwrap_or(&peer.station);
+    let pinned = keys
+        .filter(|k| versions.contains(&AUTH_VERSION) && k.peer(caller, unix_now()).is_ok())
+        .map(|_| caller);
+    if let Some(why) = check_key_pinned(pinned, v) {
+        return Err(link.fail(wire::ERR_NO_COMMON_VERSION, &why).await);
+    }
     rep.version = Some((v.major, v.minor));
     link.version = v;
     // 0.3: the caller's handshake fields and its link key (ADR-026 §2, §5).
@@ -1848,6 +1871,14 @@ where
         Ok(v) => v,
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
+    // Q40: we listed 0.3 because we hold a valid key for the peer we call.
+    let pinned = auth
+        .as_ref()
+        .filter(|_| hello.versions.contains(&AUTH_VERSION))
+        .map(|(_, p, _)| p.as_str());
+    if let Some(why) = check_key_pinned(pinned, v) {
+        return Err(link.fail(wire::ERR_NO_COMMON_VERSION, &why).await);
+    }
     rep.version = Some((v.major, v.minor));
     link.version = v;
     // 0.3: KK message 2 proves the responder holds the key we looked up.
