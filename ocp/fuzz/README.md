@@ -9,6 +9,8 @@ cargo-fuzz targets for the OCP wire and session parsers (station #119):
 | `responder` | a whole responder session fed arbitrary caller bytes |
 | `caller` | a whole caller session fed arbitrary responder bytes |
 | `mail_item` | the OCEANMAIL-MAIL item parser, v1 and xz-compressed v2 (station #334) |
+| `auth_hello` | the OCP 0.3 HELLO extension decoder (station #335) |
+| `auth_session` | 0.3 responder and caller sessions with lab link keys, including a responder past a real first flight reading tagged messages (station #335) |
 
 STATIC / UNIT evidence only: no radio, no network peer.
 
