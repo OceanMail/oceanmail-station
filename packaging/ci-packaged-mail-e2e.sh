@@ -327,6 +327,30 @@ grep -q '^FAIL  Station service' "$EV/doctor-testb-stopped.txt" || fail "doctor 
 inb systemctl start oceanmail-station.service
 printf 'PASS: oceanmail-station-doctor passes a working Station and fails a broken one\n'
 
+# The size limit enqueue reads (station #261): unset, a valid limit, and a bad
+# value that makes enqueue defer all mail. The packaged file leaves it unset.
+grep -q '^OK    no size limit for mail queued for OCP' "$EV/doctor-testa.txt" \
+    || fail "doctor did not report the unset OCP_ENQUEUE_MAX_ITEM_BYTES"
+ina cp /etc/default/oceanmail-ocp /etc/default/oceanmail-ocp.e2e-saved
+ina sh -ec 'printf "OCP_ENQUEUE_MAX_ITEM_BYTES=\"65536\"\n" >>/etc/default/oceanmail-ocp'
+ina oceanmail-station-doctor >"$EV/doctor-testa-limit.txt" 2>&1 \
+    || fail "doctor failed with a valid OCP_ENQUEUE_MAX_ITEM_BYTES"
+grep -q '^OK    mail larger than 65536 bytes as queued bounces' "$EV/doctor-testa-limit.txt" \
+    || fail "doctor did not report the OCP_ENQUEUE_MAX_ITEM_BYTES limit"
+ina sh -ec 'printf "OCP_ENQUEUE_MAX_ITEM_BYTES=64k\n" >>/etc/default/oceanmail-ocp'
+if ina oceanmail-station-doctor >"$EV/doctor-testa-badlimit.txt" 2>&1; then
+    fail "doctor passed with OCP_ENQUEUE_MAX_ITEM_BYTES=64k"
+fi
+grep -q '^FAIL  /etc/default/oceanmail-ocp line [0-9]*: OCP_ENQUEUE_MAX_ITEM_BYTES=64k is not a whole number' \
+    "$EV/doctor-testa-badlimit.txt" || fail "doctor did not name the bad OCP_ENQUEUE_MAX_ITEM_BYTES line"
+ina sh -ec 'printf "OCP_ENQUEUE_MAX_ITEM_BYTES=0\n" >>/etc/default/oceanmail-ocp'
+ina oceanmail-station-doctor >"$EV/doctor-testa-nolimit.txt" 2>&1 \
+    || fail "doctor failed with OCP_ENQUEUE_MAX_ITEM_BYTES=0"
+grep -q '^OK    no size limit for mail queued for OCP' "$EV/doctor-testa-nolimit.txt" \
+    || fail "doctor did not read OCP_ENQUEUE_MAX_ITEM_BYTES=0 as no limit"
+ina mv /etc/default/oceanmail-ocp.e2e-saved /etc/default/oceanmail-ocp
+printf 'PASS: oceanmail-station-doctor reports the OCP size limit unset, set, and bad\n'
+
 section "Power cut with mail waiting in OCP"
 # ADR: abrupt power removal is a supported operating condition. Queue mail
 # for testb, cut testa's power (SIGKILL to the whole container, no shutdown),
