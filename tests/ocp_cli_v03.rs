@@ -254,6 +254,41 @@ fn a_caller_holding_the_peers_key_refuses_a_keyless_peer_under_prefer() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Q40 from the responder's side (#408 review N2): a responder that holds
+/// N0's key refuses a keyless caller under `prefer`. Only its own log names
+/// the key file; the caller gets the generic reason.
+#[test]
+fn a_responder_holding_the_callers_key_refuses_a_keyless_caller_under_prefer() {
+    let root = tmp("pinned-responder");
+    let (_, k1) = key_pair(&root);
+    let r = run(&root, &[], &["--lab-keys", s(&k1)]);
+    assert_eq!(
+        (r.send_rc, r.recv_rc),
+        (5, 5),
+        "{}\n{}",
+        r.send_log,
+        r.recv_log
+    );
+    assert!(
+        r.recv_log
+            .contains("peer_auth prefer: no OCP 0.3 session with this peer, refused with ERROR 1")
+            && r.recv_log.contains("N0.pub"),
+        "{}",
+        r.recv_log
+    );
+    assert!(
+        r.send_log
+            .contains("peer_auth prefer: peer must authenticate (0.3)")
+            && !r.send_log.contains(".pub"),
+        "{}",
+        r.send_log
+    );
+    assert!(records(&root.join("state/custody-received.jsonl")).is_empty());
+    assert!(records(&root.join("r/custody-given.jsonl")).is_empty());
+    assert!(root.join("queue/up").exists(), "the item stays queued");
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// AC 2: the same responder under `require` refuses the caller that has
 /// no keys, with ERROR 1, a log line, and nothing moved.
 #[test]
