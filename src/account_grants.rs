@@ -1461,7 +1461,13 @@ mod tests {
                 .collect();
             let device = self
                 .registry
-                .pair(None, &code.code, &public, "test device", self.now())
+                .pair(
+                    crate::devices::PairOrigin::IN_PROCESS,
+                    &code.code,
+                    &public,
+                    "test device",
+                    self.now(),
+                )
                 .unwrap();
             (device.device_id, key)
         }
