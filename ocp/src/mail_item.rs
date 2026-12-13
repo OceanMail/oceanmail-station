@@ -97,6 +97,19 @@ pub enum XzError {
     /// Not one valid xz stream (corrupt, truncated, failed check, trailing
     /// bytes, or over the decoder memory limit).
     Bad(String),
+    /// liblzma could not allocate memory (`Error::Mem`). Says nothing about
+    /// the stream, so the item is kept and tried again (station #226 N2).
+    NoMemory,
+}
+
+/// A liblzma decoder error as an `XzError`. Only an allocation failure is
+/// retryable; everything else, `Error::MemLimit` included, is about the
+/// stream.
+pub fn xz_error(e: liblzma::stream::Error) -> XzError {
+    match e {
+        liblzma::stream::Error::Mem => XzError::NoMemory,
+        e => XzError::Bad(e.to_string()),
+    }
 }
 
 impl std::fmt::Display for XzError {
@@ -104,6 +117,7 @@ impl std::fmt::Display for XzError {
         match self {
             XzError::TooLarge(cap) => write!(f, "message over {cap} bytes decompressed"),
             XzError::Bad(e) => write!(f, "bad xz body ({e})"),
+            XzError::NoMemory => write!(f, "out of memory decompressing the xz body"),
         }
     }
 }
@@ -116,8 +130,7 @@ impl std::fmt::Display for XzError {
 /// grows past `cap + 1` bytes, whatever the stream claims.
 pub fn xz_decompress(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
     use liblzma::stream::{Action, Status, Stream};
-    let mut s = Stream::new_stream_decoder(XZ_DECODER_MEMLIMIT, 0)
-        .map_err(|e| XzError::Bad(e.to_string()))?;
+    let mut s = Stream::new_stream_decoder(XZ_DECODER_MEMLIMIT, 0).map_err(xz_error)?;
     let mut out: Vec<u8> = Vec::new();
     loop {
         let consumed = s.total_in() as usize;
@@ -131,7 +144,7 @@ pub fn xz_decompress(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
         }
         let status = s
             .process_vec(&body[consumed..], &mut out, Action::Finish)
-            .map_err(|e| XzError::Bad(e.to_string()))?;
+            .map_err(xz_error)?;
         if out.len() > cap {
             return Err(XzError::TooLarge(cap));
         }
@@ -155,13 +168,52 @@ pub fn xz_decompress(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
 /// version 2, borrowed from the item for version 1).
 pub type MailItem<'a> = (String, Vec<String>, Cow<'a, [u8]>);
 
+/// Why `parse_mail_item` failed.
+#[derive(Debug, PartialEq)]
+pub enum MailItemError {
+    /// The item itself is bad: it is set aside.
+    Bad(String),
+    /// The Station could not decide now (out of memory): the item is kept,
+    /// unmarked, and tried again on a later pass (station #226 N2).
+    Retry(String),
+}
+
+impl std::fmt::Display for MailItemError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MailItemError::Bad(e) | MailItemError::Retry(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<&str> for MailItemError {
+    fn from(e: &str) -> Self {
+        MailItemError::Bad(e.into())
+    }
+}
+
+impl From<String> for MailItemError {
+    fn from(e: String) -> Self {
+        MailItemError::Bad(e)
+    }
+}
+
+impl From<XzError> for MailItemError {
+    fn from(e: XzError) -> Self {
+        match e {
+            XzError::NoMemory => MailItemError::Retry(e.to_string()),
+            e => MailItemError::Bad(e.to_string()),
+        }
+    }
+}
+
 /// Newest `OCEANMAIL-MAIL` version this Station reads.
 pub const MAIL_VERSION_NEWEST: u8 = 2;
 
 /// Parse an OCP mail item (version 1 or 2) into (sender, recipients,
 /// message). A version 2 message is decompressed, bounded by
 /// `MAX_MAIL_BYTES`.
-pub fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, String> {
+pub fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, MailItemError> {
     parse_mail_item_upto(item, MAIL_VERSION_NEWEST)
 }
 
@@ -170,7 +222,7 @@ pub fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, String> {
 /// which refuses every item that is not version 1 with the error those
 /// builds give. The version line must match exactly: any other version,
 /// spelling or spacing is refused before the rest of the item is read.
-pub fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, String> {
+pub fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, MailItemError> {
     let end = item
         .windows(2)
         .position(|w| w == b"\n\n")
@@ -189,24 +241,24 @@ pub fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, Str
         match l.split_once(' ') {
             Some(("from", a)) if sender.is_none() => sender = Some(a.to_string()),
             Some(("rcpt", a)) => rcpts.push(a.to_string()),
-            _ => return Err(format!("bad header line {l:?}")),
+            _ => return Err(format!("bad header line {l:?}").into()),
         }
     }
     let sender = sender.ok_or("no sender")?;
     let sender = if sender == "<>" || addr_ok(&sender) {
         sender
     } else {
-        return Err(format!("bad sender {sender:?}"));
+        return Err(format!("bad sender {sender:?}").into());
     };
     if rcpts.is_empty() {
         return Err("no recipients".into());
     }
     if let Some(r) = rcpts.iter().find(|r| !addr_ok(r)) {
-        return Err(format!("bad recipient {r:?}"));
+        return Err(format!("bad recipient {r:?}").into());
     }
     let body = &item[end + 2..];
     let msg = if compressed {
-        Cow::Owned(xz_decompress(body, MAX_MAIL_BYTES).map_err(|e| e.to_string())?)
+        Cow::Owned(xz_decompress(body, MAX_MAIL_BYTES)?)
     } else {
         Cow::Borrowed(body)
     };
