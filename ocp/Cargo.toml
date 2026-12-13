@@ -20,3 +20,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-uti
 uuid = { version = "1", features = ["v4"] }
 x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets", "zeroize"] }
 zeroize = "1"
+
+[dev-dependencies]
+# Paused tokio clock for timing tests (`#[tokio::test(start_paused = true)]`),
+# so guard and PROGRESS timing never depends on runner load.
+tokio = { version = "1", features = ["test-util"] }

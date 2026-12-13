@@ -17,6 +17,7 @@ import lzma
 import os
 import shutil
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -155,6 +156,91 @@ def resume_points(paths):
             except ValueError:
                 out["parse_errors"] += 1
     return out
+
+
+# Station #329: the cost of OCP 0.2 PROGRESS (spec §7.3). The Rust binary logs
+# one line per session with its PROGRESS counts (src/bin/oceanmail-ocp.rs):
+#   send: "... progress_rx=R | ... progress_tx=T rc=..."
+#   recv: "... progress_tx=T | ... progress_rx=R end: ..."
+PROGRESS = 0x08
+_PROGRESS_LINE = {"send": re.compile(r"\[ocp-rs send [^]]*\].* progress_rx=(\d+) .* progress_tx=(\d+) rc="),
+                  "recv": re.compile(r"\[ocp-rs recv [^]]*\].* progress_tx=(\d+) \| .* progress_rx=(\d+) end: ")}
+
+
+def progress_counts(paths, role):
+    """(sent, received, sessions): PROGRESS counts summed over the Rust
+    session-summary lines of one role ("send" = caller, "recv" = responder)
+    in these logs. (None, None, 0) when no such line exists: the Python
+    prototype speaks OCP 0.1, which has no PROGRESS, and logs no such line."""
+    sent = received = sessions = 0
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                m = _PROGRESS_LINE[role].search(line)
+                if not m:
+                    continue
+                a, b = int(m.group(1)), int(m.group(2))
+                tx, rx = (b, a) if role == "send" else (a, b)
+                sent += tx
+                received += rx
+                sessions += 1
+    return (sent, received, sessions) if sessions else (None, None, 0)
+
+
+def progress_frames(paths):
+    """{"frames", "bytes", "parse_errors"}: PROGRESS frames in one node's
+    captured sessions (what Mercury handed it, see ocp_rx.py) and their bytes
+    on the link, type byte and length varint included. A frame the capture cut
+    off was never delivered and does not count."""
+    out = {"frames": 0, "bytes": 0, "parse_errors": 0}
+    for path in paths:
+        try:
+            with open(path, "rb") as fh:
+                fr, _ = ocp_rx.frames(fh.read())
+        except (OSError, ValueError):
+            out["parse_errors"] += 1
+            continue
+        for t, body in fr:
+            if t == PROGRESS:
+                out["frames"] += 1
+                out["bytes"] += 1 + len(_varint_bytes(len(body))) + len(body)
+    return out
+
+
+def _varint_bytes(n):
+    b = bytearray()
+    while True:
+        c = n & 0x7F
+        n >>= 7
+        b.append(c | (0x80 if n else 0))
+        if not n:
+            return bytes(b)
+
+
+def progress_cost(caller_logs, responder_logs, captures):
+    """The run's PROGRESS cost: what each side sent and received (Rust logs),
+    the PROGRESS bytes that reached a node (captures, all nodes), and
+    `extra_reverse_turns_max`, an upper bound on the link turnarounds PROGRESS
+    cost. Each PROGRESS goes out at most once per interval (300 s default),
+    far longer than one Mercury turn, so each can cost at most one turn; one
+    that rides with other traffic from its side (CUSTODY, a returned ITEM)
+    costs none, which the bound does not subtract. None where unknown."""
+    c_tx, c_rx, c_n = progress_counts(caller_logs, "send")
+    r_tx, r_rx, r_n = progress_counts(responder_logs, "recv")
+    fr = {"frames": 0, "bytes": 0, "parse_errors": 0}
+    for paths in captures:
+        one = progress_frames(paths)
+        for k in fr:
+            fr[k] += one[k]
+    sent = [x for x in (c_tx, r_tx) if x is not None]
+    return {"caller_sent": c_tx, "caller_received": c_rx, "caller_sessions": c_n,
+            "responder_sent": r_tx, "responder_received": r_rx, "responder_sessions": r_n,
+            "frames_on_link": None if fr["parse_errors"] else fr["frames"],
+            "bytes_on_link": None if fr["parse_errors"] else fr["bytes"],
+            "parse_errors": fr["parse_errors"],
+            "extra_reverse_turns_max": sum(sent) if sent else None}
 
 
 def main():
@@ -406,6 +492,12 @@ def main():
         resumed = {r["fp"] for r in rp["mid_item_resumes"]}
         ok_custody = [c["fp"] for c in custody if c["status"] == 0]
         result["resume_points"] = rp
+        # Station #329: PROGRESS sent and received per side, its bytes, its turns
+        result["progress"] = progress_cost(
+            [os.path.join(dirs[n], f) for n in names[:-1] for f in sorted(os.listdir(dirs[n]))
+             if f.startswith("sender-") and f.endswith(".log")],
+            [os.path.join(dirs[n], "listener.log") for n in names[1:]],
+            [lab.proxies[n]["data"].captures() for n in names])
         check_items = []
         for f in sorted(expected):
             matches = None
@@ -453,7 +545,7 @@ def main():
             f.write("\n")
     print(json.dumps({k: result.get(k) for k in ("run_id", "completion", "airtime_s_per_delivered_kb",
                                                  "occupancy_s_per_delivered_kb", "tnc_up_per_object",
-                                                 "tnc_write_excess_bytes", "resent_item_bytes_received",
+                                                 "tnc_write_excess_bytes", "resent_item_bytes_received", "progress",
                                                  "return_completion",
                                                  "airtime_s_per_delivered_kb_both_ways")}))
 

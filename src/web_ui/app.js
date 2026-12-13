@@ -1,10 +1,30 @@
-// OceanMail Station web UI, preview M0: operator overview and compact watch.
+// OceanMail Station web UI, preview: operator overview, compact watch, the
+// persistent status bar with its #status detail view (station #322), and
+// the collapsible left navigation (SW-16), and the landing dashboard: a few
+// key tiles, each opening the detail view behind it (owner 2026-12-11 17:43Z).
+// Background refresh redraws the views in place without moving keyboard
+// focus, scroll position or open sections (SW-13). When the Station stops
+// answering, the last values stay on screen, marked offline and "as of"
+// the last successful read (SW-15).
 // Read-only. Every value is written with textContent (never as HTML), so
 // addresses and other strings from Postfix cannot inject markup.
 "use strict";
 
 const TOKEN_KEY = "oceanmail-station-token";
+// Navigation collapse state. Session storage like the token, so it lasts
+// for this tab only; longer persistence is SW-17's question.
+const NAV_KEY = "oceanmail-station-nav-collapsed";
+// Theme choice (SW-18), also for this tab only.
+const THEME_KEY = "oceanmail-station-theme";
+const THEMES = ["auto", "dark", "light"];
+// Watch mode (SW-17), for this tab: reopening the page without a #view
+// returns to Watch if that is where the operator left it. It is a setting
+// of its own, separate from the navigation collapse (NAV_KEY).
+const WATCH_KEY = "oceanmail-station-watch";
 const REFRESH_MS = 10000;
+// A read that has not answered by then counts as no answer, so a hung
+// Station shows as offline instead of leaving the last poll pending.
+const READ_TIMEOUT_MS = 8000;
 const ROUTES = {
   health: "/api/v1/health",
   station: "/api/v1/station",
@@ -13,7 +33,11 @@ const ROUTES = {
   history: "/api/v1/queues/outbound/history",
   observer: "/api/v1/queues/outbound/observer",
   storage: "/api/v1/security/storage",
+  summary: "/api/v1/status/summary",
 };
+
+const VIEWS = ["dashboard", "overview", "watch", "status"];
+const DEFAULT_VIEW = "dashboard";
 
 // Later matrix slices, shown so nothing is silently missing.
 const NOT_YET = [
@@ -46,12 +70,16 @@ function token() {
 async function getJson(route, withToken) {
   const headers = { Accept: "application/json" };
   if (withToken && token()) headers.Authorization = "Bearer " + token();
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), READ_TIMEOUT_MS);
   try {
-    const r = await fetch(route, { method: "GET", headers, cache: "no-store", credentials: "omit" });
+    const r = await fetch(route, { method: "GET", headers, cache: "no-store", credentials: "omit", signal: abort.signal });
     if (!r.ok) return { route, status: r.status, data: null };
     return { route, status: r.status, data: await r.json() };
   } catch (e) {
     return { route, status: 0, data: null };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -83,7 +111,7 @@ function tag(kind) {
 function panel(title, kind, route, ...body) {
   return el(
     "article",
-    { class: "panel" },
+    { class: "panel", "data-key": "panel-" + title },
     el("h2", {}, title, " ", tag(kind)),
     ...body,
     route ? el("p", { class: "source" }, "Source: " + route) : null
@@ -129,6 +157,13 @@ function historyJobs(history) {
   return (history && history.jobs) || [];
 }
 
+// Arrival time of the oldest queue entry, or null when no entry carries
+// one (never NaN).
+function oldestArrival(entries) {
+  const times = entries.map((e) => e.arrival_time_unix).filter((t) => Number.isFinite(t));
+  return times.length ? Math.min(...times) : null;
+}
+
 // -------------------------------------------------------------- overview
 
 function renderOverview(d, now) {
@@ -165,7 +200,7 @@ function renderOverview(d, now) {
       rows(kinds.map(([name, k]) => [name, k && k.file_present ? k.records + " records, latest " + age(k.latest_record_at_unix, now) : "no file"])),
       el("p", { class: "note" }, l.note),
       l.warnings && l.warnings.length ? el("ul", { class: "warn" }, ...l.warnings.map((w) => el("li", {}, w))) : null,
-      el("details", {}, el("summary", {}, "Not available yet"), el("ul", {}, ...(l.not_available || []).map((g) => el("li", {}, g))))));
+      el("details", { "data-key": "ocp-not-available" }, el("summary", { "data-key": "ocp-not-available-summary" }, "Not available yet"), el("ul", {}, ...(l.not_available || []).map((g) => el("li", {}, g))))));
   } else out.push(failed("Radio and OCP link", d.link));
 
   if (d.queue.data && d.history.data) {
@@ -217,6 +252,84 @@ function renderOverview(d, now) {
   return out;
 }
 
+// ------------------------------------------------------------- dashboard
+
+// One tile: a link to the detail view that explains it. The tile's
+// accessible name is its title and value; colour is never the only signal.
+function tile(title, value, kind, href, detail) {
+  return el("a", { class: "tile tile-" + kind, href: href, "data-key": "tile-" + title },
+    el("span", { class: "tile-title" }, title, " ", tag(kind)),
+    el("span", { class: "tile-value" }, value),
+    detail ? el("span", { class: "tile-detail" }, detail) : null);
+}
+
+// What needs the operator, from the same reads as the detail views. Each
+// item says where to look; an empty list says only that these checks found
+// nothing, not that all is well.
+function attention(d, summary) {
+  // [text, where to look, stable key]. The key outlives a change of text
+  // (a failure count going up), so focus stays on the item across refreshes.
+  const items = [];
+  if (!d.health.data) items.push(["Station health route is not answering.", "#overview", "health"]);
+  if (d.observer.data && d.observer.data.consecutive_failures) {
+    items.push(["Queue observer failing (" + d.observer.data.consecutive_failures + " in a row).", "#overview", "observer"]);
+  }
+  const radio = d.link.data && d.link.data.radio;
+  if (radio && radio.last_error) items.push(["Radio poll error: " + radio.last_error, "#overview", "radio-error"]);
+  // Keyed by text (not position), so focus follows the same warning when
+  // another one clears; a repeated text gets a count suffix.
+  const seen = new Map();
+  for (const w of (d.link.data && d.link.data.warnings) || []) {
+    const n = (seen.get(w) || 0) + 1;
+    seen.set(w, n);
+    items.push([w, "#overview", "link-warning-" + w + (n > 1 ? "#" + n : "")]);
+  }
+  if (d.storage.data && !d.storage.data.production_storage_ready) {
+    items.push(["Storage is not production-ready.", "#overview", "storage"]);
+  }
+  for (const [key, title] of INDICATORS) {
+    if (summary && summary[key] && summary[key].state === "failing") items.push([title + " indicator is failing.", "#status", "indicator-" + key]);
+  }
+  for (const res of [d.station, d.link, d.queue, d.observer, d.storage]) {
+    if (!res.data) items.push(["Could not read " + res.route + ".", "#overview", "read-" + res.route]);
+  }
+  return items;
+}
+
+function renderDashboard(d, summary, now) {
+  const tiles = [];
+  tiles.push(tile("Station", d.health.data ? "Answering" : "Not answering", d.health.data ? "real" : "error",
+    "#overview", d.station.data ? d.station.data.service_version : null));
+
+  const r = d.link.data ? radioState(d.link.data) : { kind: "error", text: "Unavailable" };
+  const radio = (d.link.data && d.link.data.radio) || {};
+  tiles.push(tile("Radio", r.text, r.kind, "#overview",
+    radio.rigctld_address ? "Last poll " + age(radio.last_success_at_unix, now) : null));
+
+  if (d.queue.data) {
+    const entries = d.queue.data.entries || [];
+    const oldest = oldestArrival(entries);
+    const detail = !entries.length ? "Postfix holds nothing" : oldest === null ? "Oldest: arrival time unknown" : "Oldest " + age(oldest, now);
+    tiles.push(tile("Outbound queue", entries.length + (entries.length === 1 ? " message" : " messages"),
+      entries.length ? "real" : "empty", "#overview", detail));
+  } else tiles.push(tile("Outbound queue", "Unavailable", "error", "#overview", null));
+
+  const grid = summary && summary.grid;
+  tiles.push(tile("Grid", grid ? barText("grid", grid, now) : "Unavailable",
+    grid ? STATE_KIND[grid.state] || "error" : "error", "#status", "Not proof of contact"));
+
+  const items = attention(d, summary);
+  const list = items.length
+    ? el("ul", { class: "attention-list" }, ...items.map(([text, href, key]) => el("li", {}, el("a", { href: href, "data-key": "attention-" + key }, text))))
+    : el("p", {}, "These checks found nothing to act on.");
+  return [
+    el("div", { class: "tiles" }, ...tiles),
+    el("article", { class: "panel attention" },
+      el("h2", {}, "Needs attention (" + items.length + ")"), list,
+      el("p", { class: "note" }, "Queue and radio state are not evidence that any message was sent, delivered or read.")),
+  ];
+}
+
 // ------------------------------------------------------------ watch mode
 
 function watchCell(label, value, kind) {
@@ -230,9 +343,9 @@ function renderWatch(d, now) {
   cells.push(watchCell("Radio", r.text, r.kind));
   if (d.queue.data) {
     const entries = d.queue.data.entries || [];
-    const oldest = entries.reduce((m, e) => Math.min(m, e.arrival_time_unix), Infinity);
+    const oldest = oldestArrival(entries);
     cells.push(watchCell("Queued", String(entries.length), entries.length ? "real" : "empty"));
-    cells.push(watchCell("Oldest", entries.length ? age(oldest, now) : "—", entries.length ? "real" : "empty"));
+    cells.push(watchCell("Oldest", !entries.length ? "—" : oldest === null ? "unknown" : age(oldest, now), entries.length ? "real" : "empty"));
   } else {
     cells.push(watchCell("Queued", "Unavailable", "error"));
   }
@@ -247,21 +360,348 @@ function renderWatch(d, now) {
   return [el("div", { class: "watch-grid" }, ...cells)];
 }
 
-// ------------------------------------------------------------------ main
+// ------------------------------------------------------ status bar (#322)
 
-const state = { loading: false };
+// Indicator state from /api/v1/status/summary -> display kind. There is no
+// live-link state: a reading is a reading at a time, never a link state.
+const STATE_KIND = {
+  observed: "real",
+  no_record: "empty",
+  not_configured: "empty",
+  failing: "error",
+  not_yet: "notyet",
+};
 
-function currentView() {
-  return location.hash === "#watch" ? "watch" : "overview";
+const STATE_TEXT = {
+  observed: "Observed",
+  no_record: "No record yet",
+  not_configured: "Not configured",
+  failing: "Failing",
+  not_yet: "NOT YET",
+};
+
+const INDICATORS = [
+  ["internet", "Internet", "Whether this Station can reach the Internet."],
+  ["radio", "Radio", "What the radio reported at the last read-only rigctld poll (frequency, mode, PTT)."],
+  ["grid", "Grid", "When the newest OCP custody record was written (UTC). A custody record is not proof of contact with the Grid, and its absence is not proof of no contact."],
+  ["queued", "Queued", "Messages Postfix still holds, at the queue observer's last poll."],
+];
+
+// "14:03Z": hour and minute of a Unix time, in UTC.
+function hhmmZ(unix) {
+  return new Date(unix * 1000).toISOString().slice(11, 16) + "Z";
 }
 
+function barText(key, ind, now) {
+  if (!ind) return "—";
+  if (key === "grid") {
+    // Name the source and claim nothing more (Primary's ruling on #361,
+    // same wording as Desktop): no record is "not reported", never "no
+    // contact". A failing read says so in words too, not only in colour
+    // (SW-19), as the queued indicator does.
+    const at = ind.observed_at_unix;
+    const text = at === null || at === undefined ? "not reported" : "last custody record " + hhmmZ(at);
+    return ind.state === "failing" ? text + " (read failing)" : text;
+  }
+  if (ind.state === "not_yet") return "NOT YET";
+  if (ind.state === "not_configured") return "not configured";
+  if (key === "queued") {
+    const n = ind.count === null || ind.count === undefined ? "?" : String(ind.count);
+    return ind.state === "failing" ? n + " (observer failing)" : n;
+  }
+  if (ind.state === "failing") return "not answering";
+  return ind.value || STATE_TEXT[ind.state] || "—";
+}
+
+// The bar's accessible name carries the same live values as its visible
+// text, so a screen reader hears them too.
+function renderStatusBar(summary, now) {
+  const spoken = [];
+  for (const [key, title] of INDICATORS) {
+    const node = document.getElementById("sb-" + key);
+    const ind = summary ? summary[key] : null;
+    const kind = ind ? STATE_KIND[ind.state] || "error" : "error";
+    const text = summary ? barText(key, ind, now) : "—";
+    node.className = "si si-" + (summary ? kind : "notyet");
+    node.querySelector(".si-value").textContent = text;
+    spoken.push(title + ": " + text);
+  }
+  const bar = document.getElementById("status-bar");
+  if (summary) {
+    state.barSpoken = spoken.join(". ");
+    bar.setAttribute("aria-label", "Status. " + state.barSpoken + ". Open status detail.");
+    bar.removeAttribute("title");
+  } else {
+    bar.setAttribute("aria-label", "Status not available. Open status detail.");
+    bar.setAttribute("title", "Status not available");
+  }
+}
+
+function renderStatus(res, now) {
+  if (!res.data) return [failed("Status summary", res)];
+  const s = res.data;
+  const out = INDICATORS.map(([key, title, what]) => {
+    const ind = s[key];
+    const kind = STATE_KIND[ind.state] || "error";
+    return panel(title, kind, ROUTES.summary + " · " + key, el("p", {}, what), rows([
+      ["Shown as", barText(key, ind, now)],
+      ["State", STATE_TEXT[ind.state] || ind.state],
+      ["Source", ind.source],
+      ["Last observed", ind.observed_at_unix === null ? "never" : age(ind.observed_at_unix, now)],
+    ]), el("p", { class: "note" }, ind.note));
+  });
+  out.push(panel("About these values", "real", ROUTES.summary, el("p", {}, s.note),
+    el("p", { class: "note" }, "NOT YET means the Station has no source for that value. It is unknown, not off or offline.")));
+  return out;
+}
+
+// ------------------------------------------------- left navigation (SW-16)
+
+// Expanded: icons and labels. Collapsed: icons only; each label stays in
+// the page as the link's accessible name and shows as a tooltip on hover
+// or keyboard focus (style.css), which Esc dismisses. The toggle is a
+// native button named "Menu", so Enter and Space work; its state is only in
+// aria-expanded (a changing name too would be announced twice), and its
+// arrow points the way it will move.
+function setNavCollapsed(collapsed) {
+  document.body.classList.toggle("nav-collapsed", collapsed);
+  const toggle = document.getElementById("nav-toggle");
+  toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  document.getElementById("nav-toggle-icon").textContent = collapsed ? "\u00bb" : "\u00ab";
+  try {
+    if (collapsed) sessionStorage.setItem(NAV_KEY, "1");
+    else sessionStorage.removeItem(NAV_KEY);
+  } catch (e) {
+    // Storage refused (private mode): the state lasts until reload.
+  }
+}
+
+function navCollapsedAtStart() {
+  try {
+    return sessionStorage.getItem(NAV_KEY) === "1";
+  } catch (e) {
+    return false;
+  }
+}
+
+// Esc, pressed anywhere, hides a collapsed-nav tooltip shown by focus or
+// by hover (WCAG 1.4.13) until focus moves or the pointer leaves the nav.
+function navKeydown(ev) {
+  if (ev.key === "Escape") document.body.classList.add("nav-tips-off");
+}
+
+function navFocusMoved() {
+  document.body.classList.remove("nav-tips-off");
+}
+
+function toggleNav() {
+  setNavCollapsed(document.getElementById("nav-toggle").getAttribute("aria-expanded") === "true");
+}
+
+// ------------------------------------------------ in-place refresh (SW-13)
+
+function keyOf(node) {
+  return node && node.getAttribute ? node.getAttribute("data-key") : null;
+}
+
+// Swap a view's content for a fresh render without moving the operator:
+// keyboard focus returns to the element with the same data-key (or to the
+// view itself if that element is gone, never to the top of the page), open
+// <details> stay open, scrolled panels keep their offset, and the window
+// keeps its scroll position.
+function replaceView(container, nodes) {
+  const kept = new Map();
+  for (const n of container.querySelectorAll("[data-key]")) {
+    kept.set(keyOf(n), { open: n.open === true, left: n.scrollLeft || 0, top: n.scrollTop || 0 });
+  }
+  const active = document.activeElement;
+  const hadFocus = active && active !== container && container.contains(active);
+  const focusKey = hadFocus ? keyOf(active) : null;
+  const x = window.scrollX;
+  const y = window.scrollY;
+  container.replaceChildren(...nodes);
+  let target = null;
+  for (const n of container.querySelectorAll("[data-key]")) {
+    const key = keyOf(n);
+    const k = kept.get(key);
+    if (k) {
+      if (k.open) n.open = true;
+      if (k.left) n.scrollLeft = k.left;
+      if (k.top) n.scrollTop = k.top;
+    }
+    if (focusKey !== null && key === focusKey) target = n;
+  }
+  if (hadFocus) {
+    if (!target) {
+      container.setAttribute("tabindex", "-1");
+      target = container;
+    }
+    target.focus({ preventScroll: true });
+  }
+  window.scrollTo(x, y);
+}
+
+// Render one view; if its renderer throws, that view says so and the other
+// views still refresh.
+function paint(name, render) {
+  let nodes;
+  try {
+    nodes = render();
+  } catch (e) {
+    nodes = [panel("This view", "error", null, el("p", {}, "Could not draw this view (" + e.message + "). The other views are unaffected."))];
+  }
+  replaceView(document.getElementById("view-" + name), nodes);
+}
+
+// ---------------------------------------------- offline and unreachable (SW-15)
+
+// The Station is unreachable when the unauthenticated health read gets no
+// answer at all (a network error, including the browser having no
+// network). A route that answers with an error is not "offline"; its panel
+// says UNAVAILABLE instead.
+function unreachable(health) {
+  return health.status === 0;
+}
+
+function setText(id, text) {
+  // Only on change, so a status region is not re-announced every poll.
+  const node = document.getElementById(id);
+  if (node.textContent !== text) node.textContent = text;
+}
+
+// Keep whatever the views show, mark it offline and say when it was read.
+// Nothing claims the link is up: the bar's name starts with "Offline".
+// reason "health": the Station did not answer at all. "reads": it answered
+// the health check, but none of the authenticated status reads arrived.
+function showOffline(now, reason) {
+  if (state.offlineSince === null) {
+    state.offlineSince = now;
+    if (state.last) {
+      // Redraw the last values once, with the health read failed, so no
+      // view still says the Station is answering. Ages stay relative to
+      // the last read, which the banner names.
+      const d = Object.assign({}, state.last.d, { health: { route: ROUTES.health, status: 0, data: null } });
+      const at = state.last.now;
+      paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
+      paint("overview", () => renderOverview(d, at));
+      paint("watch", () => renderWatch(d, at));
+      paint("status", () => renderStatus(state.last.summary, at));
+    }
+  }
+  document.body.classList.add("offline");
+  const banner = document.getElementById("offline-banner");
+  banner.hidden = false;
+  const since = hhmmZ(state.offlineSince);
+  const what = reason === "reads"
+    ? "Offline: the Station answers its health check, but no status read has arrived since " + since + "."
+    : "Offline: the Station has not answered since " + since + ".";
+  if (state.lastGoodAt === null) {
+    setText("offline-banner", what + " Nothing has been read from it yet.");
+  } else {
+    setText("offline-banner", what + " The values below are as of " + hhmmZ(state.lastGoodAt) +
+      ", the last successful read, and may be out of date.");
+  }
+  setText("refreshed", state.lastGoodAt === null ? "Offline" : "Offline · as of " + hhmmZ(state.lastGoodAt));
+  const bar = document.getElementById("status-bar");
+  bar.setAttribute("aria-label", state.barSpoken && state.lastGoodAt !== null
+    ? "Offline. Last known status as of " + hhmmZ(state.lastGoodAt) + ". " + state.barSpoken + ". Open status detail."
+    : "Offline. Status not available. Open status detail.");
+  bar.setAttribute("title", "Offline: last known status");
+}
+
+// The Station answered: drop the offline mark at once, before any sign-in
+// or token check, so it never sits over the sign-in form.
+function clearOffline() {
+  if (state.offlineSince === null) return;
+  state.offlineSince = null;
+  document.body.classList.remove("offline");
+  document.getElementById("offline-banner").hidden = true;
+  setText("offline-banner", "");
+  // Nothing has been read since the Station came back; a successful read
+  // sets "Updated …" (Baltar's note on #405).
+  setText("refreshed", "Not loaded");
+  const bar = document.getElementById("status-bar");
+  if (state.barSpoken) {
+    bar.setAttribute("aria-label", "Status. " + state.barSpoken + ". Open status detail.");
+    bar.removeAttribute("title");
+  } else {
+    bar.setAttribute("aria-label", "Status not available. Open status detail.");
+    bar.setAttribute("title", "Status not available");
+  }
+}
+
+function showReachable(now) {
+  clearOffline();
+  state.lastGoodAt = now;
+}
+
+// ------------------------------------------------- dark / night mode (SW-18)
+
+// "auto" follows the system (prefers-color-scheme); "dark" and "light" set
+// data-theme on <html>, which style.css reads. Unknown values mean "auto".
+function applyTheme(choice) {
+  const theme = THEMES.includes(choice) ? choice : "auto";
+  if (theme === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", theme);
+  document.getElementById("theme").value = theme;
+  try {
+    if (theme === "auto") sessionStorage.removeItem(THEME_KEY);
+    else sessionStorage.setItem(THEME_KEY, theme);
+  } catch (e) {
+    // Storage refused: the choice lasts until reload.
+  }
+  return theme;
+}
+
+function themeAtStart() {
+  try {
+    return sessionStorage.getItem(THEME_KEY) || "auto";
+  } catch (e) {
+    return "auto";
+  }
+}
+
+// ------------------------------------------------------------------ main
+
+// lastGoodAt: Unix time of the last read that reached the Station.
+// offlineSince: Unix time it first failed after that; null while the Station answers.
+// last: the reads and time of the last successful refresh, redrawn as
+// "Station not answering" when it goes offline.
+const state = { loading: false, lastGoodAt: null, offlineSince: null, barSpoken: null, last: null };
+
+function currentView() {
+  const v = location.hash.slice(1);
+  return VIEWS.includes(v) ? v : DEFAULT_VIEW;
+}
+
+// The view to open at start: the one in the URL, else Watch if the tab was
+// last in Watch, else the dashboard.
+function startView() {
+  if (VIEWS.includes(location.hash.slice(1))) return location.hash.slice(1);
+  try {
+    if (sessionStorage.getItem(WATCH_KEY) === "1") return "watch";
+  } catch (e) {
+    // Storage refused: fall through.
+  }
+  return DEFAULT_VIEW;
+}
+
+// Showing a view never touches the navigation collapse, and collapsing the
+// navigation never leaves Watch (SW-17): the two are separate settings.
 function showView() {
   const v = currentView();
-  document.getElementById("view-overview").hidden = v !== "overview";
-  document.getElementById("view-watch").hidden = v !== "watch";
-  document.getElementById("nav-overview").setAttribute("aria-current", v === "overview" ? "page" : "false");
-  document.getElementById("nav-watch").setAttribute("aria-current", v === "watch" ? "page" : "false");
+  for (const name of VIEWS) {
+    document.getElementById("view-" + name).hidden = v !== name;
+    document.getElementById("nav-" + name).setAttribute("aria-current", v === name ? "page" : "false");
+  }
+  document.getElementById("status-bar").setAttribute("aria-current", v === "status" ? "page" : "false");
   document.body.classList.toggle("watching", v === "watch");
+  try {
+    if (v === "watch") sessionStorage.setItem(WATCH_KEY, "1");
+    else sessionStorage.removeItem(WATCH_KEY);
+  } catch (e) {
+    // Storage refused: Watch lasts until reload.
+  }
 }
 
 function showSignin(message) {
@@ -275,17 +715,34 @@ async function load() {
   state.loading = true;
   try {
     const health = await getJson(ROUTES.health, false);
+    if (unreachable(health)) {
+      // Leave the views as they are (the last values), marked offline.
+      showOffline(Date.now() / 1000, "health");
+      return;
+    }
     if (health.data) document.getElementById("station-name").textContent = health.data.station_id;
     if (!token()) {
+      clearOffline();
       showSignin("");
       return;
     }
-    const [station, link, queue, history, observer, storage] = await Promise.all([
+    const [station, link, queue, history, observer, storage, summary] = await Promise.all([
       getJson(ROUTES.station, true), getJson(ROUTES.link, true), getJson(ROUTES.queue, true),
       getJson(ROUTES.history, true), getJson(ROUTES.observer, true), getJson(ROUTES.storage, true),
+      getJson(ROUTES.summary, true),
     ]);
+    if ([station, link, queue, history, observer, storage, summary].every((r) => r.status === 0)) {
+      // Health answered but every authenticated read was lost on the way:
+      // keep the last values rather than replace them with failures.
+      showOffline(Date.now() / 1000, "reads");
+      return;
+    }
+    // From here the Station has answered: no offline mark, even over the
+    // sign-in form after a refused token.
+    clearOffline();
     if (station.status === 401) {
       sessionStorage.removeItem(TOKEN_KEY);
+      renderStatusBar(null, 0);
       showSignin("The Station refused that token (unknown or expired).");
       return;
     }
@@ -296,9 +753,18 @@ async function load() {
     }
     const d = { health, station, link, queue, history, observer, storage };
     const now = Date.now() / 1000;
-    document.getElementById("view-overview").replaceChildren(...renderOverview(d, now));
-    document.getElementById("view-watch").replaceChildren(...renderWatch(d, now));
-    document.getElementById("refreshed").textContent = "Updated " + new Date().toLocaleTimeString();
+    showReachable(now);
+    state.last = { d, summary, now };
+    paint("dashboard", () => renderDashboard(d, summary.data, now));
+    paint("overview", () => renderOverview(d, now));
+    paint("watch", () => renderWatch(d, now));
+    paint("status", () => renderStatus(summary, now));
+    try {
+      renderStatusBar(summary.data, now);
+    } catch (e) {
+      renderStatusBar(null, 0);
+    }
+    setText("refreshed", "Updated " + new Date().toLocaleTimeString());
   } finally {
     state.loading = false;
   }
@@ -319,12 +785,24 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("sign-out").addEventListener("click", () => {
     sessionStorage.removeItem(TOKEN_KEY);
+    document.getElementById("view-dashboard").replaceChildren();
     document.getElementById("view-overview").replaceChildren();
     document.getElementById("view-watch").replaceChildren();
+    document.getElementById("view-status").replaceChildren();
+    renderStatusBar(null, 0);
     showSignin("");
   });
+  document.getElementById("nav-toggle").addEventListener("click", toggleNav);
+  document.addEventListener("keydown", navKeydown);
+  document.getElementById("side-nav").addEventListener("focusin", navFocusMoved);
+  document.getElementById("side-nav").addEventListener("pointerleave", navFocusMoved);
+  setNavCollapsed(navCollapsedAtStart());
+  applyTheme(themeAtStart());
+  document.getElementById("theme").addEventListener("change", (ev) => applyTheme(ev.target.value));
   document.getElementById("refresh").addEventListener("click", load);
   window.addEventListener("hashchange", showView);
+  const first = startView();
+  if (first !== currentView()) location.hash = first;
   showView();
   load();
   setInterval(load, REFRESH_MS);

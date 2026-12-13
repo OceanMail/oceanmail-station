@@ -165,6 +165,24 @@ async fn https(
     token: Option<&str>,
     body: Option<Value>,
 ) -> Result<(u16, Value), String> {
+    let (status, raw) = https_raw(s, ca_pem, method, path, token, body).await?;
+    let json = raw
+        .split("\r\n\r\n")
+        .nth(1)
+        .and_then(|b| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    Ok((status, json))
+}
+
+/// Status and the whole raw response (headers and body).
+async fn https_raw(
+    s: &Station,
+    ca_pem: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<(u16, String), String> {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.tls_port))
         .await
         .map_err(|e| e.to_string())?;
@@ -191,18 +209,13 @@ async fn https(
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     let _ = tls.read_to_end(&mut raw).await;
-    let raw = String::from_utf8_lossy(&raw);
+    let raw = String::from_utf8_lossy(&raw).into_owned();
     let status = raw
         .split(' ')
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or("no status")?;
-    let json = raw
-        .split("\r\n\r\n")
-        .nth(1)
-        .and_then(|b| serde_json::from_str(b).ok())
-        .unwrap_or(Value::Null);
-    Ok((status, json))
+    Ok((status, raw))
 }
 
 fn hexs(bytes: &[u8]) -> String {
@@ -226,8 +239,8 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
         "/api/v1/queues/outbound/history",
         "/api/v1/queues/outbound/observer",
         "/api/v1/security/storage",
-        // Station web UI preview: loopback listener only.
-        "/",
+        "/api/v1/status/summary",
+        // Station web UI preview (M0 operator UI): loopback listener only.
         "/ui/app.js",
         "/ui/style.css",
     ] {
@@ -237,6 +250,42 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
             "{legacy} on LAN"
         );
     }
+
+    // SW-01: the crew pairing screen is served here, over TLS, with the
+    // strict CSP; `/` sends a phone to it and never to the operator UI.
+    let (status, raw) = https_raw(&s, &ca, "GET", "/", None, None).await.unwrap();
+    assert_eq!(status, 303);
+    assert!(
+        raw.to_ascii_lowercase().contains("\r\nlocation: /pair\r\n"),
+        "{raw}"
+    );
+    for (path, ty) in [
+        ("/pair", "text/html"),
+        ("/pair/app.js", "text/javascript"),
+        ("/pair/style.css", "text/css"),
+    ] {
+        let (status, raw) = https_raw(&s, &ca, "GET", path, None, None).await.unwrap();
+        assert_eq!(status, 200, "{path}");
+        let lower = raw.to_ascii_lowercase();
+        assert!(lower.contains(&format!("content-type: {ty}")), "{path}");
+        assert!(
+            raw.contains(oceanmail_station::web_ui::CONTENT_SECURITY_POLICY),
+            "{path} CSP"
+        );
+        assert!(
+            lower.contains("strict-transport-security: max-age="),
+            "{path}"
+        );
+        assert!(lower.contains("cache-control: no-store"), "{path}");
+    }
+    let (_, page) = https_raw(&s, &ca, "GET", "/pair", None, None)
+        .await
+        .unwrap();
+    assert!(page.contains("Pair this device"));
+    assert!(
+        !page.contains("/ui/app.js"),
+        "operator UI script on LAN page"
+    );
 
     // Console code carries the CA fingerprint the device must pin.
     let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
@@ -289,6 +338,17 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
             .0,
         200
     );
+    // Station #133 AC 6: the outbound queue summary is on the LAN listener
+    // for a paired device with station_status_read, and needs its token.
+    let summary = "/api/v1/link/outbound-queue/summary";
+    let (status, body) = https(&s, &ca, "GET", summary, Some(&token), None)
+        .await
+        .unwrap();
+    assert_eq!((status, &body["evidence_level"]), (200, &json!("queued")));
+    assert_eq!(
+        https(&s, &ca, "GET", summary, None, None).await.unwrap().0,
+        401
+    );
     assert_eq!(
         https(&s, &ca, "GET", "/api/v1/link", None, None)
             .await
@@ -296,6 +356,73 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
             .0,
         401
     );
+}
+
+/// Pair `key` over TLS with a console code and log it in; returns
+/// (device_id, access token).
+async fn tls_pair_and_login(
+    s: &Station,
+    ca: &str,
+    station_id: &str,
+    permission: &str,
+    key: &SigningKey,
+) -> (String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
+        .args(["start", "--permission", permission, "--state-db"])
+        .arg(s.root.join("station.db"))
+        .output()
+        .unwrap();
+    let code: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let body = json!({"code": code["code"], "public_key": hexs(key.verifying_key().as_bytes()), "label": "d"});
+    let (status, dev) = https(s, ca, "POST", "/api/v1/devices/pair", None, Some(body))
+        .await
+        .unwrap();
+    assert_eq!(status, 201);
+    let id = dev["device_id"].as_str().unwrap().to_string();
+    let path = format!("/api/v1/devices/{id}/challenge");
+    let (_, ch) = https(s, ca, "POST", &path, None, None).await.unwrap();
+    let ch_hex = ch["challenge"].as_str().unwrap().to_string();
+    let mut challenge = [0u8; 32];
+    for (i, b) in challenge.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&ch_hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let sig = key.sign(&token_message(station_id, &id, &challenge));
+    let body = json!({"challenge": ch_hex, "signature": hexs(&sig.to_bytes())});
+    let path = format!("/api/v1/devices/{id}/token");
+    let (status, tok) = https(s, ca, "POST", &path, None, Some(body)).await.unwrap();
+    assert_eq!(status, 200);
+    (id, tok["access_token"].as_str().unwrap().to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_pairing_is_recorded_as_lan_tls_even_from_a_loopback_peer() {
+    // Station #192: the TLS listener tags its requests. The test client
+    // connects from 127.0.0.1, which the old peer-address rule recorded as
+    // `loopback`.
+    let s = start("127.0.0.1");
+    let ca = std::fs::read_to_string(s.root.join("tls/ca.pem")).unwrap();
+    let (_, health) = https(&s, &ca, "GET", "/api/v1/health", None, None)
+        .await
+        .unwrap();
+    let station_id = health["station_id"].as_str().unwrap().to_string();
+    let admin_key = SigningKey::from_bytes(&[21; 32]);
+    let (admin_id, admin_token) =
+        tls_pair_and_login(&s, &ca, &station_id, "station_admin", &admin_key).await;
+
+    let (status, list) = https(&s, &ca, "GET", "/api/v1/devices", Some(&admin_token), None)
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    let row = &list["devices"][0];
+    assert_eq!(row["device_id"], admin_id.as_str());
+    assert_eq!(
+        row["pairing"],
+        json!({"source": "lan_tls", "peer": "127.0.0.1", "code_created_by": "station-console"})
+    );
+    use sha2::Digest;
+    let digest = hexs(&sha2::Sha256::digest(admin_key.verifying_key().as_bytes()));
+    let grouped: Vec<&str> = (0..16).map(|i| &digest[i * 4..i * 4 + 4]).collect();
+    assert_eq!(row["key_fingerprint"], grouped.join(" "));
 }
 
 #[tokio::test(flavor = "multi_thread")]

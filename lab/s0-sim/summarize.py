@@ -18,6 +18,9 @@ discarded: it is left out of the CSV and every table, and the Markdown lists it
 under "Discarded runs" (pre-RF gate SIM-5).
 
 Arm results (schema oceanmail-s0-result-1) fill the CSV and the arm tables.
+Runs whose Rust sides logged PROGRESS counts also get a per-run PROGRESS
+cost table (station #329).
+
 Calling and contention results (oceanmail-s0-calls-1, arm_calls.py) get
 their own tables after those, under the same SIM-5 rule. A file with any
 other schema is skipped, with one line on stderr naming it.
@@ -183,6 +186,35 @@ def discarded_md(late):
     return out
 
 
+PROGRESS_FIELDS = ("caller_sent", "responder_sent", "frames_on_link", "bytes_on_link",
+                   "extra_reverse_turns_max")
+
+
+def progress_table(rows):
+    """Markdown lines for the OCP 0.2 PROGRESS cost per run (station #329,
+    spec §7.3), for runs where a side logged PROGRESS counts (Rust OCP); none
+    when there are none."""
+    rs = [r for r in rows if r.get("progress_caller_sent") is not None
+          or r.get("progress_responder_sent") is not None]
+    if not rs:
+        return []
+
+    def v(x):
+        return "–" if x is None else str(x)
+    out = ["", "PROGRESS cost per run (OCP 0.2, Rust sides only; extra reverse turns is an upper bound, "
+           "one per PROGRESS sent):", "",
+           "| Run | Profile | Workload | Seed | Drop at | PROGRESS sent by caller | by responder | "
+           "PROGRESS frames on link | PROGRESS bytes on link | Extra reverse turns (max) |",
+           "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in sorted(rs, key=lambda x: x["run_id"]):
+        out.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            r["run_id"], r["profile"], r["workload"], r["seed"],
+            "–" if not r["drop_at"] else "%d%%" % int(r["drop_at"] * 100),
+            v(r["progress_caller_sent"]), v(r["progress_responder_sent"]), v(r["progress_frames_on_link"]),
+            v(r["progress_bytes_on_link"]), v(r["progress_extra_reverse_turns_max"])))
+    return out
+
+
 def calls_tables(calls):
     """Markdown lines for call-cost and contention results (arm_calls.py,
     schema oceanmail-s0-calls-1); none when there are none."""
@@ -278,6 +310,8 @@ def main():
             "resent_item_bytes_received": r.get("resent_item_bytes_received"),
             "attempts": len((r.get("hop_results") or [{}])[0].get("attempts", [])) if r.get("hop_results") else None,
             "late_blocks": late_blocks(r),
+            # station #329; absent in results written before it: shown as "–"
+            **{"progress_" + k: (r.get("progress") or {}).get(k) for k in PROGRESS_FIELDS},
         })
     if a.csv and rows:
         with open(a.csv, "w", newline="") as f:
@@ -340,6 +374,7 @@ def main():
                 r["tnc_write_excess_bytes"],
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
+    out += progress_table(rows)
     out += calls_tables(calls)
     out += discarded_md(late)
     md = "\n".join(out) + "\n"

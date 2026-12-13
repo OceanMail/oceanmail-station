@@ -332,6 +332,13 @@ pub struct Version {
 /// for the first version the owner declares finished (ADR-014).
 pub const SUPPORTED_VERSIONS: &[Version] = &[V0_1, V0_2, V0_3];
 
+/// Most versions a HELLO carries: the count is one byte (spec §3). A
+/// [`Hello`] listing more is encoded with its first 255 only (station #257).
+pub const MAX_HELLO_VERSIONS: usize = u8::MAX as usize;
+
+// This build's own list always fits, so its HELLO is never cut.
+const _: () = assert!(SUPPORTED_VERSIONS.len() <= MAX_HELLO_VERSIONS);
+
 /// OCP 0.1: one-way caller-to-responder exchange.
 pub const V0_1: Version = Version { major: 0, minor: 1 };
 /// OCP 0.2: two-way exchange in one session, receiver PROGRESS.
@@ -377,11 +384,20 @@ impl Hello {
     }
 
     /// The HELLO body (0.1 fields only, no 0.3 extension).
+    ///
+    /// The version count is one byte, so at most [`MAX_HELLO_VERSIONS`]
+    /// versions are written: the first 255, with a count that matches them.
+    /// Before #257 the count wrapped (256 became 0) and the peer decoded the
+    /// version bytes as the rest of the HELLO. `SUPPORTED_VERSIONS` is far
+    /// below the limit (checked at compile time), so no HELLO this build
+    /// sends is cut.
     pub fn body(&self) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(MAGIC);
-        b.push(self.versions.len() as u8);
-        for v in &self.versions {
+        let versions = &self.versions[..self.versions.len().min(MAX_HELLO_VERSIONS)];
+        // Fits: `versions` has at most `MAX_HELLO_VERSIONS` (255) entries.
+        b.push(versions.len() as u8);
+        for v in versions {
             b.push(v.major);
             b.push(v.minor);
         }
@@ -1015,7 +1031,7 @@ mod tests {
         roundtrip(&full.encode(), HELLO, Hello::decode, &full);
 
         // the version count is one byte: 255 is the most a HELLO can carry.
-        // `Hello::encode` does not guard 256+ (the count wraps); see #257.
+        // 256+ is cut to the first 255 (#257, `hello_over_255_versions_*`).
         let max = Hello {
             versions: (0..=254u8)
                 .map(|i| Version {
@@ -1030,6 +1046,45 @@ mod tests {
         };
         assert_eq!(max.versions.len(), 255);
         roundtrip(&max.encode(), HELLO, Hello::decode, &max);
+    }
+
+    /// #257: a HELLO listing more than 255 versions is encoded with the
+    /// first 255 and a matching count, so the peer reads exactly those and
+    /// the rest of the HELLO as sent. Before the fix the count wrapped (256
+    /// became 0) and the version bytes were read as caps and station.
+    #[test]
+    fn hello_over_255_versions_is_cut_to_the_first_255() {
+        let versions: Vec<Version> = (0..=255u8)
+            .chain(0..=43u8)
+            .map(|i| Version {
+                major: i,
+                minor: i.wrapping_mul(7),
+            })
+            .collect();
+        assert_eq!(versions.len(), 300);
+        let over = Hello {
+            versions: versions.clone(),
+            caps: vec![1, u64::MAX],
+            station: "N1".into(),
+            band: 2,
+            sealing: true,
+        };
+        let cut = Hello {
+            versions: versions[..MAX_HELLO_VERSIONS].to_vec(),
+            ..over.clone()
+        };
+        assert_eq!(over.body(), cut.body());
+        roundtrip(&over.encode(), HELLO, Hello::decode, &cut);
+        // Nothing is left after `sealing`, so a 0.3 reader sees no stray
+        // extension either.
+        assert_eq!(HelloAuth::decode(&over.body()), Ok(None));
+        // At exactly 256 the count used to be written as 0.
+        let at_256 = Hello {
+            versions: versions[..256].to_vec(),
+            ..over.clone()
+        };
+        assert_eq!(at_256.body()[MAGIC.len()], 255);
+        assert_eq!(Hello::decode(&at_256.body()).unwrap(), cut);
     }
 
     #[test]

@@ -1,0 +1,317 @@
+// OceanMail Station pairing screen (SW-01, ADR-013). Served on the TLS LAN
+// listener only. A crew device enters the pairing code, makes an Ed25519 key
+// with WebCrypto as non-extractable, keeps it in IndexedDB, pairs, then signs
+// a Station challenge to get a short-lived device token
+// (docs/DEVICE_PAIRING.md). Every value is written with textContent, never
+// as HTML. The page links to no Station-management route.
+"use strict";
+
+const ROUTES = {
+  health: "/api/v1/health",
+  pair: "/api/v1/devices/pair",
+  context: "/api/v1/auth/context",
+};
+const challengeRoute = (id) => "/api/v1/devices/" + encodeURIComponent(id) + "/challenge";
+const tokenRoute = (id) => "/api/v1/devices/" + encodeURIComponent(id) + "/token";
+
+const TOKEN_KEY = "oceanmail-station-device-token";
+const DB_NAME = "oceanmail-station-pairing";
+const DB_STORE = "device";
+const DB_RECORD = "current";
+// Must match TOKEN_DOMAIN in src/devices.rs.
+const TOKEN_DOMAIN = "oceanmail-station-device-token-v1\0";
+// Crockford base32 without I, L, O, U; ten symbols (src/devices.rs).
+const CODE_RE = /^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{10}$/;
+
+let stationId = null;
+
+// ------------------------------------------------------------------ helpers
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function say(id, text) {
+  $(id).textContent = text || "";
+}
+
+function show(id) {
+  for (const s of ["unsupported", "pair", "paired"]) $(s).hidden = s !== id;
+}
+
+function hex(bytes) {
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function unhex(text) {
+  if (typeof text !== "string" || !/^([0-9a-f]{2})*$/i.test(text)) return null;
+  const out = new Uint8Array(text.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(text.substr(i * 2, 2), 16);
+  return out;
+}
+
+/** Uppercase and drop separators, as the Station does; null if invalid. */
+function normalizeCode(value) {
+  const code = String(value).replace(/[-\s]/g, "").toUpperCase();
+  return CODE_RE.test(code) ? code : null;
+}
+
+/** Same format as `oceanmail-device-pairing list`: 16 groups of 4 hex. */
+async function fingerprint(rawPublicKey) {
+  const digest = hex(await crypto.subtle.digest("SHA-256", rawPublicKey));
+  return digest.match(/.{4}/g).join(" ");
+}
+
+/** The signed message: domain || station_id || 0 || device_id || 0 || challenge. */
+function tokenMessage(station, device, challenge) {
+  const head = new TextEncoder().encode(TOKEN_DOMAIN + station + "\0" + device + "\0");
+  const out = new Uint8Array(head.length + challenge.length);
+  out.set(head, 0);
+  out.set(challenge, head.length);
+  return out;
+}
+
+async function call(method, route, body, token) {
+  const headers = { Accept: "application/json" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (token) headers.Authorization = "Bearer " + token;
+  try {
+    const r = await fetch(route, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+      referrerPolicy: "no-referrer",
+    });
+    let data = null;
+    try {
+      data = await r.json();
+    } catch (e) {
+      data = null;
+    }
+    return { status: r.status, data };
+  } catch (e) {
+    return { status: 0, data: null };
+  }
+}
+
+// --------------------------------------------------------------- key store
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(DB_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function store(mode, action) {
+  const db = await openDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, mode);
+      const req = action(tx.objectStore(DB_STORE));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+const loadDevice = () => store("readonly", (s) => s.get(DB_RECORD));
+const saveDevice = (record) => store("readwrite", (s) => s.put(record, DB_RECORD));
+const forgetDevice = () => store("readwrite", (s) => s.delete(DB_RECORD));
+
+/** Ed25519 key pair; the private key is non-extractable (no export path). */
+async function newKeyPair() {
+  const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+  if (pair.privateKey.extractable) throw new Error("private key is extractable");
+  return pair;
+}
+
+// ------------------------------------------------------------------- flows
+
+async function signIn(record) {
+  say("paired-error", "");
+  say("session-state", "Signing in…");
+  const ch = await call("POST", challengeRoute(record.deviceId));
+  const challenge = ch.status === 200 && ch.data ? unhex(ch.data.challenge) : null;
+  if (!challenge || challenge.length !== 32) {
+    say("session-state", "Not signed in");
+    say(
+      "paired-error",
+      ch.status === 401
+        ? "The Station no longer accepts this device. It may have been revoked: ask the operator."
+        : "Could not reach the Station (" + (ch.status || "no answer") + ")."
+    );
+    return;
+  }
+  const signature = await crypto.subtle.sign(
+    { name: "Ed25519" },
+    record.privateKey,
+    tokenMessage(record.stationId, record.deviceId, challenge)
+  );
+  const tok = await call("POST", tokenRoute(record.deviceId), {
+    challenge: ch.data.challenge,
+    signature: hex(signature),
+  });
+  if (tok.status !== 200 || !tok.data || typeof tok.data.access_token !== "string") {
+    say("session-state", "Not signed in");
+    say("paired-error", "The Station refused the signature (" + (tok.status || "no answer") + ").");
+    return;
+  }
+  sessionStorage.setItem(TOKEN_KEY, tok.data.access_token);
+  await showSession(tok.data.expires_at_unix);
+}
+
+async function showSession(expiresAt) {
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  if (!token) {
+    say("session-state", "Not signed in");
+    $("sign-in").hidden = false;
+    $("sign-out").hidden = true;
+    return;
+  }
+  const ctx = await call("GET", ROUTES.context, undefined, token);
+  if (ctx.status === 401) {
+    sessionStorage.removeItem(TOKEN_KEY);
+    return showSession();
+  }
+  let text = "Signed in";
+  if (expiresAt) text += " until " + new Date(expiresAt * 1000).toLocaleTimeString();
+  // 403: signed in, but the device has no auth_context_read yet.
+  text += ".";
+  if (ctx.status === 403) text += " No Station permissions yet.";
+  text += " Account access comes with a later update.";
+  say("session-state", text);
+  $("sign-in").hidden = true;
+  $("sign-out").hidden = false;
+}
+
+function showPaired(record, print) {
+  say("paired-label", record.label);
+  say("paired-device", record.deviceId);
+  say("paired-fingerprint", print);
+  show("paired");
+}
+
+async function pair(event) {
+  event.preventDefault();
+  say("pair-error", "");
+  const code = normalizeCode($("code").value);
+  const label = $("label").value.trim();
+  if (!code) {
+    say("pair-error", "The code is ten letters and digits, like ABCDE-12345.");
+    return;
+  }
+  if (!label || label.length > 64 || /[\u0000-\u001f\u007f]/.test(label)) {
+    say("pair-error", "Give this device a name of up to 64 characters.");
+    return;
+  }
+  const button = $("pair-submit");
+  button.disabled = true;
+  try {
+    const keys = await newKeyPair();
+    const raw = await crypto.subtle.exportKey("raw", keys.publicKey);
+    const r = await call("POST", ROUTES.pair, { code, public_key: hex(raw), label });
+    if (r.status !== 201 || !r.data || typeof r.data.device_id !== "string") {
+      say(
+        "pair-error",
+        r.status === 403
+          ? "The Station did not accept that code. It may be wrong, used or expired: ask the operator for a new one."
+          : r.status === 429
+            ? "Too many attempts. Wait a few minutes and try again."
+            : "Pairing failed (" + (r.status || "no answer") + ")."
+      );
+      return;
+    }
+    if (r.data.station_id !== stationId) {
+      say("pair-error", "The Station answered with a different Station id. Not saved.");
+      return;
+    }
+    const record = {
+      stationId,
+      deviceId: r.data.device_id,
+      label,
+      privateKey: keys.privateKey,
+      publicKey: keys.publicKey,
+      pairedAt: Date.now(),
+    };
+    await saveDevice(record);
+    $("pair-form").reset();
+    showPaired(record, await fingerprint(raw));
+    await signIn(record);
+  } catch (e) {
+    say("pair-error", "Could not make or save the device key on this browser.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function start() {
+  if (!window.isSecureContext || !window.crypto || !crypto.subtle || !window.indexedDB) {
+    say("unsupported-reason", "Open this page over the Station's HTTPS address in a current browser.");
+    show("unsupported");
+    return;
+  }
+  const health = await call("GET", ROUTES.health);
+  if (health.status !== 200 || !health.data || typeof health.data.station_id !== "string") {
+    say("unsupported-reason", "The Station did not answer. Check the Wi-Fi connection and reload.");
+    show("unsupported");
+    return;
+  }
+  stationId = health.data.station_id;
+  say("station-id", stationId);
+
+  let record = null;
+  try {
+    record = await loadDevice();
+  } catch (e) {
+    record = null;
+  }
+  if (record && record.stationId === stationId && record.privateKey) {
+    const raw = await crypto.subtle.exportKey("raw", record.publicKey);
+    showPaired(record, await fingerprint(raw));
+    await showSession();
+    return;
+  }
+  if (record) {
+    // A key for another Station is never sent here.
+    say("pair-error", "This browser is paired with another Station. Pairing here replaces it.");
+  }
+  try {
+    await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+  } catch (e) {
+    say(
+      "unsupported-reason",
+      "This browser can't make a protected Ed25519 device key. Update it, or use another browser."
+    );
+    show("unsupported");
+    return;
+  }
+  show("pair");
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  $("pair-form").addEventListener("submit", pair);
+  $("sign-in").addEventListener("click", async () => {
+    const record = await loadDevice();
+    if (record) await signIn(record);
+  });
+  $("sign-out").addEventListener("click", () => {
+    sessionStorage.removeItem(TOKEN_KEY);
+    showSession();
+  });
+  $("forget").addEventListener("click", async () => {
+    sessionStorage.removeItem(TOKEN_KEY);
+    await forgetDevice();
+    say("pair-error", "This browser forgot its key. Ask the operator to revoke the device on the Station.");
+    show("pair");
+  });
+  start();
+});
