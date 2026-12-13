@@ -1896,7 +1896,17 @@ async fn read_raw_frame<R: AsyncRead + Unpin>(r: &mut R, tagged: bool) -> Option
             break;
         }
         shift += 7;
+        // A relay told the wrong tag layout reads a tag as a frame header;
+        // fail on that here, not with a multi-terabyte allocation.
+        assert!(
+            shift <= 63,
+            "relay misframed: varint too long, head {f:02x?}"
+        );
     }
+    assert!(
+        len <= wire::MAX_BODY as u64,
+        "relay misframed (tags expected: {tagged}): length {len}, head {f:02x?}"
+    );
     let mut body = vec![
         0u8;
         len as usize
@@ -2966,7 +2976,9 @@ async fn q40_relay_that_rewrites_a_0_3_hello_to_0_2_is_refused() {
             &st.responder,
             &[],
             rewrite,
-            false,
+            // Both sides start at 0.3, so every frame after the HELLOs
+            // except ERROR carries a tag: the relay must expect them.
+            true,
         )
         .await;
         // The side that received the rewritten HELLO refuses.
