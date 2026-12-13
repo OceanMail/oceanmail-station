@@ -1280,6 +1280,8 @@ let pushed = 0;
 function makeCtx() {
   const ctx = {
     document: { getElementById: node, documentElement: node("html"),
+      // The SW-20 startup fills the Language menu.
+      createElement() { return { setAttribute() {}, append() {} }; }, createTextNode(t) { return { t }; },
       addEventListener(type, fn) { if (type === "DOMContentLoaded") ready = fn; },
       body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
         add(c) { classes.add(c); }, remove(c) { classes.delete(c); } } } },
@@ -1287,6 +1289,7 @@ function makeCtx() {
       setItem(k, v) { store[k] = String(v); }, removeItem(k) { delete store[k]; } },
     location: loc, window: { addEventListener() {} }, Node: function () {},
     history: { replaceState(_s, _t, url) { loc.hash = url; }, pushState() { pushed++; } },
+    navigator: { languages: ["en"] },
     AbortController, setTimeout() {}, clearTimeout() {},
     setInterval() {}, fetch() { return new Promise(() => {}); }, console,
   };
