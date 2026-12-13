@@ -2041,6 +2041,27 @@ impl<'a> Admission<'a> {
         }
     }
 
+    /// Station #270: the content check for a received item, once it is
+    /// complete and verified and before its custody is chosen. An item this
+    /// Station could never deliver (`parse_mail_item` calls it bad: an
+    /// unknown `OCEANMAIL-MAIL` version, a bad header, corrupt or oversize
+    /// xz) is refused with CUSTODY 2 and its bytes are dropped, so the
+    /// sender keeps it; the refusal is recorded by [`Self::finish`] like an
+    /// admission refusal. An out-of-memory result may pass on a later try,
+    /// so that item is taken and delivery retries it (#226 N2).
+    fn check(&self, e: &wire::OfferEntry, data: &[u8]) -> bool {
+        let why = match parse_mail_item(data) {
+            Ok(_) | Err(MailItemError::Retry(_)) => return true,
+            Err(MailItemError::Bad(why)) => why,
+        };
+        let fp = hex(&e.fp);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.offered.retain(|(f, _)| f != &fp);
+        st.refused
+            .push((fp, e.size, format!("not a mail item ({why})")));
+        false
+    }
+
     /// `true`: want it (the offer is kept, so [`Self::finish`] can record it
     /// and a partial counts at its offered size). `false`: refuse it with
     /// CUSTODY 2; the reason is kept for [`Self::finish`]. Nothing is
@@ -2568,7 +2589,8 @@ async fn answer(
         let (r, w) = data.split();
         let adm = Admission::new(spool, store, peer);
         let admit = |e: &wire::OfferEntry| adm.admit(e);
-        let inbox = Inbox::admitting(store, &admit);
+        let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
+        let inbox = Inbox::admitting(store, &admit).checking(&check);
         // At 0.3 the HELLO must name this callsign: authentication is bound
         // to the peer whose outbox and records this call uses.
         let rcfg = ResponderConfig {
@@ -2668,7 +2690,8 @@ async fn call_peer(
     let (r, w) = data.split();
     let adm = Admission::new(spool, store, peer);
     let admit = |e: &wire::OfferEntry| adm.admit(e);
-    let inbox = Inbox::admitting(store, &admit);
+    let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
+    let inbox = Inbox::admitting(store, &admit).checking(&check);
     let rep = match session::call_exchange(cfg, &items, Some(inbox), signals, r, w).await {
         Ok(rep) => rep,
         Err(e) => {
@@ -3246,10 +3269,11 @@ mod mail_item_tests {
     /// aside with the explicit error, never handed to Postfix. No change to
     /// `deliver_pending`; this only drives it.
     ///
-    /// Custody: the responder's store gives CUSTODY 0 (stored) for the
-    /// fingerprint-verified bytes before any item format is read, so these
-    /// items do get CUSTODY 0. That is asserted here as observed, not as a
-    /// requirement; see station #233.
+    /// Custody: this responder has no content check (as for an item held
+    /// from before station #270), so the store gives CUSTODY 0 for the
+    /// fingerprint-verified bytes and delivery must still set them aside.
+    /// In Station mode the check refuses them on the link with CUSTODY 2:
+    /// `unreadable_items_get_custody_2_in_station_mode`.
     #[tokio::test]
     async fn unknown_version_items_get_no_hand_off() {
         let nanos = SystemTime::now()
@@ -3303,7 +3327,7 @@ mod mail_item_tests {
         );
         let crep = crep.expect("session completes");
         record_answer(&b, &rrep);
-        // Observed, not required: custody is given at the store layer.
+        // No content check: custody is given at the store layer.
         assert_eq!(crep.custody, vec![Some(session_stored()); 2]);
 
         b.deliver_pending(&store_b).await;
@@ -3332,6 +3356,144 @@ mod mail_item_tests {
             !b.state().join("handed-to-postfix.jsonl").exists(),
             "nothing handed to Postfix"
         );
+        for s in [&a, &b] {
+            let _ = fs::remove_dir_all(&s.root);
+        }
+    }
+
+    /// Station #270: in Station mode an item the receiver could never
+    /// deliver is refused on the link with CUSTODY 2, on the answered path
+    /// and on the 0.2 pull path. No bytes, metadata or offer record are
+    /// kept, the refusal is logged with its reason, and a readable item in
+    /// the same session is stored as before.
+    #[tokio::test]
+    async fn unreadable_items_get_custody_2_in_station_mode() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let spool = |side: &str, peer: &str| {
+            let s = Spool {
+                root: std::env::temp_dir().join(format!(
+                    "oceanmail-ocp-270-{}-{nanos}-{side}",
+                    std::process::id()
+                )),
+                sendmail: "/bin/false".into(),
+                policy: DeliveryPolicy::accept_all(),
+                held_logged: Default::default(),
+                sendmail_timeout: Duration::from_secs(120),
+                limits: InboundLimits::OFF,
+            };
+            for d in [s.out(peer), s.sent(peer), s.inbox(), s.state()] {
+                fs::create_dir_all(d).unwrap();
+            }
+            s
+        };
+        let a = spool("a", "B");
+        let b = spool("b", "A");
+        let v3 = b"OCEANMAIL-MAIL 3\nfrom a@a.test\nrcpt b@b.test\n\nhello\n".to_vec();
+        let bad_xz = mail_item_with(MAIL_MAGIC_XZ, "a@a.test", &["b@b.test".into()], b"not xz");
+        let good = mail_item("a@a.test", &["b@b.test".into()], b"hello\n");
+        // A to B (answered by B): two unreadable items and a readable one.
+        fs::write(a.out("B").join("1-v3"), &v3).unwrap();
+        fs::write(a.out("B").join("2-badxz"), &bad_xz).unwrap();
+        fs::write(a.out("B").join("3-good"), &good).unwrap();
+        // B to A (pulled by A at 0.2): one unreadable item.
+        let pulled = b"OCEANMAIL-MAIL 1\nfrom b@b.test\n\nno recipient\n".to_vec();
+        fs::write(b.out("A").join("1-norcpt"), &pulled).unwrap();
+
+        let (store_a, store_b) = (
+            ItemStore::open(a.inbox()).unwrap(),
+            ItemStore::open(b.inbox()).unwrap(),
+        );
+        let ccfg = CallerConfig::new("A", 1, false);
+        let rcfg = ResponderConfig::new("B", 1, false);
+        let (_, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        let (adm_a, adm_b) = (
+            Admission::new(&a, &store_a, "B"),
+            Admission::new(&b, &store_b, "A"),
+        );
+        let (admit_a, check_a) = (
+            |e: &wire::OfferEntry| adm_a.admit(e),
+            |e: &wire::OfferEntry, d: &[u8]| adm_a.check(e, d),
+        );
+        let (admit_b, check_b) = (
+            |e: &wire::OfferEntry| adm_b.admit(e),
+            |e: &wire::OfferEntry, d: &[u8]| adm_b.check(e, d),
+        );
+        let outbox_b = Outbox {
+            dir: b.out("A"),
+            sent: b.sent("A"),
+        };
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (xr, xw) = tokio::io::split(x);
+        let (yr, yw) = tokio::io::split(y);
+        let (crep, rrep) = tokio::join!(
+            session::call_exchange(
+                &ccfg,
+                &items,
+                Some(Inbox::admitting(&store_a, &admit_a).checking(&check_a)),
+                LinkSignals::default(),
+                xr,
+                xw
+            ),
+            Outbox::respond(
+                Some(&outbox_b),
+                &rcfg,
+                Inbox::admitting(&store_b, &admit_b).checking(&check_b),
+                LinkSignals::default(),
+                yr,
+                yw
+            )
+        );
+        let crep = crep.expect("session completes");
+        assert_eq!(crep.version, Some((0, 2)));
+        adm_a.finish("pulled", admission_commits(crep.version, &crep.peer_auth));
+        adm_b.finish("answered", admission_commits(rrep.version, &rrep.peer_auth));
+        let refused = Some(oceanmail_station::ocp::wire::CustodyStatus::Refused);
+        assert_eq!(crep.custody, vec![refused, refused, Some(session_stored())]);
+        assert_eq!(rrep.outbound_custody, vec![refused]);
+
+        let fp = |d: &[u8]| oceanmail_station::ocp::wire::fingerprint(d);
+        assert!(store_b.is_complete(&fp(&good)));
+        for (s, store, item) in [
+            (&b, &store_b, &v3),
+            (&b, &store_b, &bad_xz),
+            (&a, &store_a, &pulled),
+        ] {
+            assert!(!store.is_complete(&fp(item)));
+            assert_eq!(store.have(&fp(item)), 0, "no partial kept");
+            let name = hex(&fp(item));
+            let left: Vec<_> = fs::read_dir(s.inbox())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(&name))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            assert!(!s.delivered().join(format!("{name}.offered")).exists());
+        }
+        let log = |s: &Spool| -> Vec<serde_json::Value> {
+            fs::read_to_string(s.refused_log())
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let (ra, rb) = (log(&a), log(&b));
+        assert_eq!(rb.len(), 2, "{rb:?}");
+        assert_eq!(ra.len(), 1, "{ra:?}");
+        let v3_rec = rb
+            .iter()
+            .find(|r| r["fp"] == hex(&fp(&v3)).as_str())
+            .unwrap();
+        assert_eq!(v3_rec["status"], 2);
+        assert_eq!(v3_rec["direction"], "answered");
+        assert_eq!(
+            v3_rec["reason"],
+            "not a mail item (not an OCEANMAIL-MAIL 1 or 2 item)"
+        );
+        assert_eq!(ra[0]["direction"], "pulled");
+        assert_eq!(ra[0]["reason"], "not a mail item (no recipients)");
         for s in [&a, &b] {
             let _ = fs::remove_dir_all(&s.root);
         }
