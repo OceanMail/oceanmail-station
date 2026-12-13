@@ -2,15 +2,20 @@
 // listener only. A crew device enters the pairing code, makes an Ed25519 key
 // with WebCrypto as non-extractable, keeps it in IndexedDB, pairs, then signs
 // a Station challenge to get a short-lived device token
-// (docs/DEVICE_PAIRING.md). Every value is written with textContent, never
-// as HTML. The page links to no Station-management route.
+// (docs/DEVICE_PAIRING.md). Signed in, the device can add a mail account
+// with that account's own credential (SW-02): the request and its result
+// both name this device and the account, and account views stay locked
+// until a grant exists. Every value is written with textContent, never as
+// HTML. The page links to no Station-management route.
 "use strict";
 
 const ROUTES = {
   health: "/api/v1/health",
   pair: "/api/v1/devices/pair",
   context: "/api/v1/auth/context",
+  accounts: "/api/v1/devices/self/accounts",
 };
+const accountRoute = (account) => ROUTES.accounts + "/" + encodeURIComponent(account);
 const challengeRoute = (id) => "/api/v1/devices/" + encodeURIComponent(id) + "/challenge";
 const tokenRoute = (id) => "/api/v1/devices/" + encodeURIComponent(id) + "/token";
 
@@ -24,6 +29,8 @@ const TOKEN_DOMAIN = "oceanmail-station-device-token-v1\0";
 const CODE_RE = /^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{10}$/;
 
 let stationId = null;
+// The paired device's name, shown in every account request and result.
+let deviceLabel = "";
 
 // ------------------------------------------------------------------ helpers
 
@@ -34,6 +41,27 @@ function $(id) {
 function say(id, text) {
   $(id).textContent = text || "";
 }
+
+/** Same rule as the Station (valid_account_id): 1 to 128 of A-Z a-z 0-9 . _ + @ - */
+function validAccount(value) {
+  return /^[A-Za-z0-9._+@-]{1,128}$/.test(value);
+}
+
+/** What adding `account` grants, naming this device and the account. */
+function requestText(label, account) {
+  if (!account) return "Enter a mail account to see what this device will be allowed to read.";
+  return "This asks the Station to let the device \u201c" + label + "\u201d read the mail account \u201c" +
+    account + "\u201d (account details and sent-message evidence). The Station checks the password once and does not keep it.";
+}
+
+const PERMISSION_TEXT = {
+  context_read: "account details",
+  sent_evidence_read: "sent-message evidence",
+  available_read: "available mail",
+  retrieval_plan_read: "retrieval plan",
+  retrieval_plan_write: "retrieval plan changes",
+  accounting_read: "accounting",
+};
 
 function show(id) {
   for (const s of ["unsupported", "pair", "paired"]) $(s).hidden = s !== id;
@@ -172,6 +200,7 @@ async function signIn(record) {
 async function showSession(expiresAt) {
   const token = sessionStorage.getItem(TOKEN_KEY);
   if (!token) {
+    lockAccounts();
     say("session-state", "Not signed in");
     $("sign-in").hidden = false;
     $("sign-out").hidden = true;
@@ -187,13 +216,121 @@ async function showSession(expiresAt) {
   // 403: signed in, but the device has no auth_context_read yet.
   text += ".";
   if (ctx.status === 403) text += " No Station permissions yet.";
-  text += " Account access comes with a later update.";
   say("session-state", text);
   $("sign-in").hidden = true;
   $("sign-out").hidden = false;
+  await showAccounts();
+}
+
+// ---------------------------------------------------------- accounts (SW-02)
+
+// Locked: no account section, no list, nothing account-related on screen.
+function lockAccounts() {
+  $("accounts").hidden = true;
+  $("accounts-list").replaceChildren();
+  say("account-error", "");
+  say("account-result", "");
+}
+
+/** This device's grants, or null when they could not be read. */
+async function showAccounts() {
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  if (!token) return lockAccounts();
+  const r = await call("GET", ROUTES.accounts, undefined, token);
+  if (r.status === 401) {
+    sessionStorage.removeItem(TOKEN_KEY);
+    lockAccounts();
+    return showSession();
+  }
+  $("accounts").hidden = false;
+  say("account-request", requestText(deviceLabel, $("account").value.trim()));
+  const grants = r.status === 200 && r.data && Array.isArray(r.data.account_grants) ? r.data.account_grants : null;
+  const list = $("accounts-list");
+  if (!grants) {
+    list.replaceChildren();
+    say("accounts-empty", "Could not read the accounts on this device (" + (r.status || "no answer") + ").");
+    $("accounts-empty").hidden = false;
+    return;
+  }
+  // Account views open only for a granted account; with none, they stay locked.
+  $("accounts-empty").hidden = grants.length > 0;
+  say("accounts-empty", "No mail account on this device yet. Account screens stay locked until you add one.");
+  list.replaceChildren(...grants.map((g) => {
+    const item = document.createElement("li");
+    const what = document.createElement("span");
+    what.textContent = "\u201c" + deviceLabel + "\u201d can read \u201c" + g.account_id + "\u201d: " +
+      (g.permissions || []).map((p) => PERMISSION_TEXT[p] || p).join(", ") + ".";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "Remove " + g.account_id;
+    remove.addEventListener("click", () => removeAccount(g.account_id));
+    item.append(what, remove);
+    return item;
+  }));
+}
+
+async function addAccount(event) {
+  event.preventDefault();
+  say("account-error", "");
+  say("account-result", "");
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  const account = $("account").value.trim();
+  const password = $("account-password").value;
+  // The password is sent once and never kept, not even in the form.
+  $("account-password").value = "";
+  if (!token) return showSession();
+  if (!validAccount(account)) {
+    say("account-error", "A mail account is 1 to 128 letters, digits and . _ + @ -");
+    return;
+  }
+  if (!password) {
+    say("account-error", "Enter the mail password for " + account + ".");
+    return;
+  }
+  const button = $("account-submit");
+  button.disabled = true;
+  try {
+    const r = await call("POST", ROUTES.accounts, { account, password }, token);
+    if (r.status === 201) {
+      $("account-form").reset();
+      say("account-result", "Added: the device \u201c" + deviceLabel + "\u201d can now read \u201c" + account + "\u201d.");
+      await showAccounts();
+      return;
+    }
+    if (r.status === 401) {
+      sessionStorage.removeItem(TOKEN_KEY);
+      lockAccounts();
+      return showSession();
+    }
+    const code = r.data && r.data.error;
+    say("account-error",
+      r.status === 403 ? "The Station did not accept that account and password."
+      : r.status === 429 ? "Too many wrong passwords from this device. Wait 10 minutes and try again."
+      : r.status === 409 ? "That account has left this Station."
+      : code === "account_verification_not_configured" ? "This Station can't check mail passwords yet. Ask the operator."
+      : r.status === 400 ? "The Station did not accept that account name."
+      : "Could not add the account (" + (r.status || "no answer") + ").");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function removeAccount(account) {
+  say("account-error", "");
+  say("account-result", "");
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  if (!token) return showSession();
+  const r = await call("DELETE", accountRoute(account), undefined, token);
+  if (r.status === 200) {
+    say("account-result", "Removed: the device \u201c" + deviceLabel + "\u201d no longer reads \u201c" + account + "\u201d.");
+  } else {
+    say("account-error", "Could not remove " + account + " (" + (r.status || "no answer") + ").");
+  }
+  await showAccounts();
 }
 
 function showPaired(record, print) {
+  deviceLabel = record.label;
   say("paired-label", record.label);
   say("paired-device", record.deviceId);
   say("paired-fingerprint", print);
@@ -299,6 +436,8 @@ async function start() {
 
 document.addEventListener("DOMContentLoaded", () => {
   $("pair-form").addEventListener("submit", pair);
+  $("account-form").addEventListener("submit", addAccount);
+  $("account").addEventListener("input", () => say("account-request", requestText(deviceLabel, $("account").value.trim())));
   $("sign-in").addEventListener("click", async () => {
     const record = await loadDevice();
     if (record) await signIn(record);
@@ -309,6 +448,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   $("forget").addEventListener("click", async () => {
     sessionStorage.removeItem(TOKEN_KEY);
+    lockAccounts();
     await forgetDevice();
     say("pair-error", "This browser forgot its key. Ask the operator to revoke the device on the Station.");
     show("pair");
