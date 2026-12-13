@@ -43,6 +43,33 @@ always wins. Like the token, the theme and the collapse, they use session
 storage, so they do not survive closing the tab; whether UI preferences may
 persist longer (local storage, never the token) is an open question.
 
+### Languages and right-to-left layout (SW-20)
+
+Every string the page shows is in one message catalogue,
+`src/web_ui/messages.js`: `MESSAGES` lists them in English, and `LOCALES`
+holds each language's name, direction and translations, keyed by the
+English text (`{0}`, `{1}` mark the values a translation may move). A
+message a language lacks shows in English. Station data (notes, warnings,
+evidence states, routes) is never translated. Tests keep the catalogue
+equal to the strings `app.js` and `index.html` use, and check that each
+translation keeps its placeholders.
+
+The language is the first of the browser's languages the catalogue has
+(`navigator.languages`), else English. The **Language** menu in the header
+changes it for this page only: nothing is stored, and a reload goes back to
+the browser's choice (whether preferences may use local storage is still
+open, Q15).
+
+English is the only language so far. The menu also offers **Right-to-left
+test**, a pseudo-locale that sets `dir="rtl"` and shows each string
+reversed for display, so a string that skips the catalogue stands out. It
+is never picked automatically. The style sheet uses logical properties only
+(inline start and end, never left or right), so the whole layout mirrors:
+the navigation moves to the right and its arrows turn round. In a
+right-to-left language each value inside a message (a time, a route, a
+number) is isolated so it keeps its own direction. All assets are served
+as UTF-8.
+
 ### Dark and light themes (SW-18)
 
 The page follows the device's light or dark setting (`prefers-color-scheme`)
@@ -172,7 +199,7 @@ Crew devices pair over the ADR-013 TLS listener with a separate page (see
 
 ## Security
 
-- The page and its assets (`/`, `/ui/app.js`, `/ui/style.css`) are compiled
+- The page and its assets (`/`, `/ui/app.js`, `/ui/messages.js`, `/ui/style.css`) are compiled
   into the binary and served on the loopback listener only. They are not
   mounted on the TLS LAN listener.
 - The page carries no Station data. It reads the JSON routes above with the
@@ -220,11 +247,39 @@ pairing code) before the browser will open the page.
 Security: same CSP, `no-store`, `nosniff`, `no-referrer` and
 `X-Frame-Options` as the operator UI, plus `Strict-Transport-Security`. Text
 only (`textContent`), no links, fetches with `credentials: "omit"` and
-`redirect: "error"`. The script calls only health, pair, challenge, token and
-auth context, with GET and POST; it names no Station-management route
+`redirect: "error"`. The script calls only health, pair, challenge, token,
+auth context and the device's own account grants (below), with GET and POST,
+and DELETE for one of its own grants; it names no Station-management route
 (pairing-code creation, device list/permissions/revoke, departures, loopback
-diagnostics). The page grants nothing: a new device has no permissions until
-the code or an admin gives some. Account access is a later slice (SW-02).
+diagnostics) and not the account holder's list of every device on an account.
+The page grants no Station permission: a new device has none until the code
+or an admin gives some.
+
+### Mail accounts on the device (SW-02)
+
+Once signed in, the page shows **Mail accounts on this device**. Signed
+out, or with the device forgotten, the section is hidden and its list
+cleared: account screens stay locked.
+
+- With no grant, it says so: account screens stay locked until an account
+  is added.
+- To add one, the crew member enters the mail account and its password.
+  Before anything is sent, the request names this device (its paired name)
+  and the account, and what the grant allows: account details and
+  sent-message evidence (`context_read`, `sent_evidence_read`). The page
+  sends `POST /api/v1/devices/self/accounts` once. The password field is
+  cleared on submit, and the page keeps the password nowhere.
+- The result names the device and the account again, and the list shows
+  each grant the same way, with a **Remove** button that sends `DELETE` for
+  that account only.
+- Refusals get plain messages: wrong account or password (403), too many
+  failures (429, 10 minutes), account has left the Station (409), and a
+  Station that can't check passwords (503).
+
+There is no operator approval step. Since the owner decision of
+2026-12-08 the account's own credential is the authority
+(`docs/DEVICE_PAIRING.md`), so the Station has no approval to show.
+Lock and unlock detail waits on owner question Q9.
 
 ## Preview on a lab host (for example HAL 9000)
 

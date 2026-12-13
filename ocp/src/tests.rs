@@ -802,6 +802,7 @@ fn config_responder() {
             ("OCEANMAIL_OCP_SEALING", "1"),
             ("OCEANMAIL_OCP_ACCEPT_BANDS", "0, 1,3"),
             ("OCEANMAIL_OCP_TNC_PORT", "9000"),
+            ("OCEANMAIL_OCP_PEER_AUTH", "require"),
         ]),
         Path::new("/state"),
     )
@@ -858,6 +859,7 @@ fn config_from_env_reads_only_ocp_variables() {
         ("OCEANMAIL_OCP_STORE", "/srv/ocp-store"),
         ("OCEANMAIL_OCP_GUARD_SECONDS", "120"),
         ("OCEANMAIL_OCP_MAX_ITEM_BYTES", "65536"),
+        ("OCEANMAIL_OCP_PEER_AUTH", "require"),
     ];
     // Look-alikes outside the prefix: each would change the result (or
     // fail it) if from_env read it.
@@ -879,6 +881,7 @@ fn config_from_env_reads_only_ocp_variables() {
     assert_eq!(from_env.store_dir, Path::new("/srv/ocp-store"));
     assert_eq!(from_env.guard, Duration::from_secs(120));
     assert_eq!(from_env.max_item_bytes, Some(65536));
+    assert_eq!(from_env.peer_auth, PeerAuth::Require);
 }
 
 #[test]
@@ -1135,6 +1138,7 @@ fn config_max_item_bytes() {
     v.insert("OCEANMAIL_OCP".to_string(), "responder".to_string());
     v.insert("OCEANMAIL_OCP_MYCALL".to_string(), "N1".to_string());
     v.insert("OCEANMAIL_OCP_SEALING".to_string(), "0".to_string());
+    v.insert("OCEANMAIL_OCP_LAB".to_string(), "1".to_string());
     let c = OcpConfig::from_vars(&v, Path::new("/x")).unwrap();
     assert_eq!(c.max_item_bytes, None);
     v.insert(
@@ -1814,12 +1818,14 @@ fn config_peer_auth_and_lab_keys() {
         v.extend_from_slice(extra);
         OcpConfig::from_vars(&vars(&v), p)
     };
-    let c = with(&[]).unwrap();
+    // The default is `prefer`, which starts only in lab mode (#340).
+    let c = with(&[("OCEANMAIL_OCP_LAB", "1")]).unwrap();
     assert_eq!(c.peer_auth, PeerAuth::Prefer);
-    assert!(!c.lab && c.lab_keys.is_none());
+    assert!(c.lab && c.lab_keys.is_none());
     assert!(c.load_lab_keys().unwrap().is_none());
     let c = with(&[("OCEANMAIL_OCP_PEER_AUTH", "require")]).unwrap();
     assert_eq!(c.peer_auth, PeerAuth::Require);
+    assert!(!c.lab);
     assert_eq!(c.responder_config().peer_auth, PeerAuth::Require);
     assert!(with(&[("OCEANMAIL_OCP_PEER_AUTH", "yes")]).is_err());
     assert!(with(&[("OCEANMAIL_OCP_LAB", "2")]).is_err());
@@ -1832,6 +1838,57 @@ fn config_peer_auth_and_lab_keys() {
     let k = c.load_lab_keys().unwrap().expect("keys");
     assert_eq!(k.station(), "N1");
     cleanup(&dir);
+}
+
+/// Station #340, ADR-026 §4: with OCP on and lab mode off only `require`
+/// is accepted (the default `prefer` included); in lab mode all three are.
+/// With OCP off the policy is not checked.
+#[test]
+fn config_outside_lab_mode_accepts_only_require() {
+    let p = Path::new("/x");
+    let on = [
+        ("OCEANMAIL_OCP", "responder"),
+        ("OCEANMAIL_OCP_MYCALL", "N1"),
+        ("OCEANMAIL_OCP_SEALING", "0"),
+    ];
+    let with = |extra: &[(&str, &str)]| {
+        let mut v: Vec<(&str, &str)> = on.to_vec();
+        v.extend_from_slice(extra);
+        OcpConfig::from_vars(&vars(&v), p)
+    };
+    for lab_off in [&[][..], &[("OCEANMAIL_OCP_LAB", "0")][..]] {
+        for policy in [None, Some("off"), Some("prefer")] {
+            let mut extra = lab_off.to_vec();
+            extra.extend(policy.map(|v| ("OCEANMAIL_OCP_PEER_AUTH", v)));
+            let e = with(&extra).unwrap_err();
+            let shown = policy.unwrap_or("prefer");
+            assert!(
+                e.starts_with(&format!(
+                    "OCEANMAIL_OCP_PEER_AUTH={shown}: outside lab mode"
+                )) && e.contains("require"),
+                "{policy:?}: {e}"
+            );
+        }
+        let mut extra = lab_off.to_vec();
+        extra.push(("OCEANMAIL_OCP_PEER_AUTH", "require"));
+        assert_eq!(with(&extra).unwrap().peer_auth, PeerAuth::Require);
+    }
+    for (policy, want) in [
+        ("off", PeerAuth::Off),
+        ("prefer", PeerAuth::Prefer),
+        ("require", PeerAuth::Require),
+    ] {
+        let c = with(&[
+            ("OCEANMAIL_OCP_LAB", "1"),
+            ("OCEANMAIL_OCP_PEER_AUTH", policy),
+        ])
+        .unwrap();
+        assert!(c.lab);
+        assert_eq!(c.peer_auth, want);
+    }
+    // OCP off: nothing else is checked, whatever the policy says.
+    let off = vars(&[("OCEANMAIL_OCP", "off"), ("OCEANMAIL_OCP_PEER_AUTH", "off")]);
+    assert_eq!(OcpConfig::from_vars(&off, p).unwrap().mode, OcpMode::Off);
 }
 
 // --- OCP 0.3: handshake and per-message tags in whole sessions (ADR-026, #310) -------
@@ -2913,8 +2970,8 @@ fn missing_own_pub_is_rebuilt_from_the_secret() {
         n1.peer("N0", now_secs()).unwrap().public,
         k.own().public_bytes()
     );
-    // A rebuilt .pub never extends a key's life: a secret made more than a
-    // week ago gets an expired .pub, which the next step remakes (#373).
+    // A rebuilt .pub does not extend a key's life: a secret made more than
+    // a week ago gets an expired .pub, which the next step remakes (#373).
     std::fs::File::options()
         .write(true)
         .open(d.join("N0.secret"))
@@ -2945,6 +3002,96 @@ fn mismatched_own_pub_is_still_refused() {
     assert_eq!(std::fs::read(pub_path(&d, "N0")).unwrap(), before);
     cleanup(&d);
     cleanup(&other);
+}
+
+/// #374 review N1: key files are written to a temp file and hard-linked
+/// into place, so no empty or truncated `NAME.pub` (which failed every
+/// later start) is ever published. A temp file left by a crash is never
+/// read as a peer key, and an existing key file is never written over.
+#[test]
+fn lab_key_writes_leave_no_partial_key_file() {
+    use super::keydir::{pub_path, write_new};
+    let d = temp_dir("keys-atomic");
+    // Leftovers of a crash before a key file was published: they are never
+    // read as keys and do not stop a start.
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("N0.secret.tmp.1.0"), b"half a secr").unwrap();
+    std::fs::write(d.join("N0.pub.tmp.1.1"), b"").unwrap();
+    std::fs::write(d.join("N9.pub.tmp.1.2"), b"not a key").unwrap();
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert!(
+        k.peer("N9", now_secs()).is_err(),
+        "a temp file is not a peer key"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("N0.secret"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Only the three leftovers and the two key files: no temp file of ours.
+    let mut names: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "N0.pub",
+            "N0.pub.tmp.1.1",
+            "N0.secret",
+            "N0.secret.tmp.1.0",
+            "N9.pub.tmp.1.2"
+        ]
+    );
+
+    // A key file is never written over: the write fails, the file keeps
+    // every byte, and no temp file is left (#436 review B1).
+    let secret = d.join("N0.secret");
+    let before = std::fs::read(&secret).unwrap();
+    let e = write_new(&secret, b"another secret", true).unwrap_err();
+    assert!(e.contains("N0.secret"), "{e}");
+    assert_eq!(std::fs::read(&secret).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 5);
+
+    // Once the .pub is gone the next start rebuilds the same key.
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let again = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), k.own().public_bytes());
+    cleanup(&d);
+}
+
+/// Two starts of one Station on a fresh key directory at the same moment
+/// leave a directory that opens: one start's key is kept whole, never one
+/// start's secret beside the other's `.pub` (#436 review B1).
+#[test]
+fn simultaneous_first_starts_keep_one_whole_key() {
+    for round in 0..400 {
+        let d = temp_dir(&format!("keys-race-{round}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let starts: Vec<_> = (0..2)
+            .map(|_| {
+                let (d, barrier) = (d.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    // One may fail on the other's half-made pair; that is fine.
+                    let _ = LabKeys::open(&d, "N0", LabMode::Lab, now_secs());
+                })
+            })
+            .collect();
+        for s in starts {
+            s.join().unwrap();
+        }
+        if let Err(e) = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()) {
+            panic!("round {round}: the key directory no longer opens: {e}");
+        }
+        cleanup(&d);
+    }
 }
 
 // --- Key-pinned refusal under `prefer` (owner-confirmed Q40, ADR-026 §4) -------------

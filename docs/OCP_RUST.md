@@ -55,7 +55,7 @@ reliable stream.
 | `OCEANMAIL_OCP_ACCEPT_BANDS` | the HELLO band | comma list |
 | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
 | `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store; a larger one not already held gets `CUSTODY 2`. Not the ADR-016 network size limits, which are set later from measurement |
-| `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` ([Peer authentication](#peer-authentication-adr-026)) |
+| `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` ([Peer authentication](#peer-authentication-adr-026)); with OCP on and lab mode off only `require` starts |
 | `OCEANMAIL_OCP_LAB` | `0` | `1` = lab mode; needed for `OCEANMAIL_OCP_LAB_KEYS` |
 | `OCEANMAIL_OCP_LAB_KEYS` | none | lab link-key directory; set without lab mode, startup fails |
 
@@ -81,6 +81,8 @@ The lab subcommands run 0.3 (station #381): `--max-version` defaults to 0.3, and
 
 CLI: `--peer-auth off|prefer|require` on `send`, `recv`, `listen` and `station`. Daemon: `OCEANMAIL_OCP_PEER_AUTH`. A bad value fails startup. The default stays `prefer` until the S0 cost run (#312).
 
+The daemon's responder starts outside lab mode only with `require` (station #340, ADR-026 §4: `off` is lab and simulator only, `prefer` lab mail only). With `OCEANMAIL_OCP=responder` and `OCEANMAIL_OCP_LAB` unset or `0`, a policy of `off` or `prefer`, the default included, fails startup with an error naming the setting. In lab mode (`OCEANMAIL_OCP_LAB=1`) all three start. `oceanmail-ocp station` is not covered yet: it has no lab mode, and outside lab mode there is no link-key source, so `require` there would refuse every session. It still runs `--peer-auth` as given (default `prefer`), so packaged mail between Stations is unauthenticated until non-lab link keys exist.
+
 ### Lab link keys
 
 Primary's ruling (squad-ops #24): each lab run makes throwaway link keys on the machine that uses them. They are never committed, and Station refuses them outside lab mode. Lab mode is the `send`, `recv` and `listen` subcommands, or the daemon with `OCEANMAIL_OCP_LAB=1`. `oceanmail-ocp station`, the mail path, refuses `--lab-keys`.
@@ -100,7 +102,7 @@ not_after <unix seconds>
 - The file name must match `station` (letters, digits, `-`, `_`).
 - `not_after` is one week after the key was made. An expired peer key counts as unknown (ADR-026 §5).
 - Our own key is checked at start too (station #373). Once it is past `not_after`, the pair is renamed to `NAME.pub.expired-<date>` and `NAME.secret.expired-<date>` (the UTC date, with `.2`, `.3` and so on if that name is taken), and a fresh pair is made. One stderr line names the kept secret file and the new `key_id`. Copy the new `NAME.pub` to the peers. **Why remake instead of refusing to start:** lab keys are throwaway, load only in lab mode, and are made on first start anyway. Refusing would only add a manual delete-and-restart step. Without either, a lab Station running for more than a week would present a key that every peer rejects as `unknown peer key (expired)`. The old pair is kept so a run can still be checked against it. If a crash interrupts the two renames (the `.pub` moves first), the next start finds the secret without its `.pub` next to a `NAME.pub.expired-<date>` holding the same key. It finishes moving the secret aside and makes a fresh pair.
-- A `NAME.secret` whose `NAME.pub` is missing (the `.pub` write failed, or the file was removed) gets the `.pub` rebuilt at start from the secret (station #374). `not_after` is set one week after the secret file's modification time, so a rebuild never extends a key's life, and one stderr line says so. An existing `.pub` that does not match the secret is still refused, naming the file.
+- A `NAME.secret` whose `NAME.pub` is missing (the `.pub` write failed, or the file was removed) gets the `.pub` rebuilt at start from the secret (station #374). `not_after` is set one week after the secret file's modification time, which is when the secret was made unless the directory was copied without keeping modification times (that restarts the week), and one stderr line says so. Key files are written to a temp file, synced and hard-linked into place, so a write that fails part way leaves no empty or truncated `.pub` or `.secret` (#374 review N1), and a key file is never replaced, even by a second start at the same moment (#436 review B1). A temp file (`NAME.pub.tmp.<pid>.<n>`) left by a crash is never read and can be deleted. An existing `.pub` that does not match the secret is still refused, naming the file.
 - The secret half is read only from a file that group and others cannot read. It never appears in logs, errors or `Debug` output.
 - Keep lab key directories outside the repository. The Server-signed key directory (server #21) replaces these files later with no wire change.
 
@@ -234,6 +236,13 @@ The policy acts on the envelope (the `from` and `rcpt` lines of the mail item), 
 **What counts as held.** Items in `SPOOL/in` that are not yet handed to Postfix: a complete item without a `delivered/<fp>` done marker (set-aside items are included because they stay), plus every partial item. A partial item counts at its **offered** size, not the bytes received so far, so resuming it cannot push the store past a limit, and the resume itself adds nothing. To know the offered size and peer of a partial item, the Station writes `delivered/<fp>.offered` (`PEER SIZE` per line) just before it wants an item. It is never written for a refused item. Items already handed to Postfix stay on disk until retention (#117) removes them. They don't count toward the item and byte limits, but they do use the free space that the floor checks.
 
 **Per peer.** An item counts for each peer that offered it (`.offered`) or gave custody of it (`.from`, above). As with the delivery policy, this is the link-level peer name and is not authenticated (project #89). Several items in one OFFER add up: each wanted item counts against the next. If the store or the free space cannot be read, every new item in that session is refused, and the reason says so.
+
+## Forward error correction crate (station #371)
+
+OCP 0.3 FEC will use Reed-Solomon erasure coding from the `reed-solomon-simd` crate (Leopard-RS algorithm, GF(2^16), O(n log n)), chosen in the squad-ops proposal `situation-room/proposals/fec-raptorq-replacement.md` (owner-approved) instead of RaptorQ, which the patent register bars. The crate is MIT AND BSD-3-Clause and is pinned exactly (`=3.1.0`, ADR-028 rule 2). Only the dependency and its checks are in place so far; the OCP encoder and decoder are a separate task.
+
+- **Checked on both architectures.** `rust-cross-arch.yml` runs the crate's own test suite on x86_64 and on native aarch64. Cargo cannot test a non-member dependency in place, so the job copies out the exact source the workspace resolved and tests it against the lockfile the crate ships. The same job runs `ocp/tests/fec_smoke.rs`: a round trip that repairs as many lost shards as there are recovery shards and fails with one more, plus recovery shards from the SIMD engine (Neon on aarch64, AVX2 or SSSE3 on x86_64) that must match the portable engine byte for byte.
+- **Fallback: `reed-solomon-novelpoly`.** `reed-solomon-simd` has a single maintainer. If it is abandoned or an advisory goes unfixed, the fallback is `reed-solomon-novelpoly` (Parity, Apache-2.0 AND MIT, 2.0.0), which implements the same Lin-Chung-Han novel-polynomial-basis construction over GF(2^16). `reed-solomon-simd` already benchmarks against it (a dev-dependency). Whether the two produce the same shards for the same input is not checked yet: the encoder task must check it before a swap can be called wire-compatible.
 
 ## Evidence
 
