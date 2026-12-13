@@ -31,6 +31,18 @@ poll error, OCP link warnings, storage that is not production-ready and any
 status indicator in the `failing` state, each linking to where to look.
 An empty list means only that these checks found nothing.
 
+### Background refresh keeps your place (SW-13)
+
+The views refresh every 10 s (and on **Refresh**) in place. Keyboard focus
+returns to the same tile, link or section after each refresh, even when its
+text changes (a failure count going up); open sections such as "Not
+available yet" stay open; scrolled panels keep their offset; and the page
+does not scroll. If the focused item is gone after a refresh (an attention
+item that cleared), focus moves to the view itself, never to the top of the
+page. A view whose drawing fails says so in that view; the other views and
+the status bar still refresh. Esc hides a collapsed-navigation tooltip
+whether it came from keyboard focus or from hovering.
+
 ### Collapsible left navigation (SW-16)
 
 The views are listed in a left navigation. Expanded, each entry shows an
