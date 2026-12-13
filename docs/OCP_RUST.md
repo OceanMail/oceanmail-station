@@ -55,7 +55,7 @@ reliable stream.
 | `OCEANMAIL_OCP_ACCEPT_BANDS` | the HELLO band | comma list |
 | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
 | `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store; a larger one not already held gets `CUSTODY 2`. Not the ADR-016 network size limits, which are set later from measurement |
-| `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` ([Peer authentication](#peer-authentication-adr-026)) |
+| `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` ([Peer authentication](#peer-authentication-adr-026)); with OCP on and lab mode off only `require` starts |
 | `OCEANMAIL_OCP_LAB` | `0` | `1` = lab mode; needed for `OCEANMAIL_OCP_LAB_KEYS` |
 | `OCEANMAIL_OCP_LAB_KEYS` | none | lab link-key directory; set without lab mode, startup fails |
 
@@ -80,6 +80,8 @@ Under `require` a negotiated version below 0.3 is answered with `ERROR 1` (`peer
 The lab subcommands run 0.3 (station #381): `--max-version` defaults to 0.3, and `send` passes `--peer` (optional with `--stdio`) as `CallerConfig::peer`. 0.3 is listed only with `--lab-keys`, `--peer-auth` not `off`, and for `send` a valid key for `--peer` in the directory, so without keys a session is the 0.2 of before. When a side with keys does not get 0.3, it logs one line saying so: under `prefer` the session ran unauthenticated at 0.2, unless that side holds a valid key for the peer (Q40 above), and under `require` it was refused with `ERROR 1` (`tests/ocp_cli_v03.rs`). `oceanmail-ocp station` refuses lab keys, so the mail path stays at 0.2 until the Server key directory exists.
 
 CLI: `--peer-auth off|prefer|require` on `send`, `recv`, `listen` and `station`. Daemon: `OCEANMAIL_OCP_PEER_AUTH`. A bad value fails startup. The default stays `prefer` until the S0 cost run (#312).
+
+The daemon's responder starts outside lab mode only with `require` (station #340, ADR-026 §4: `off` is lab and simulator only, `prefer` lab mail only). With `OCEANMAIL_OCP=responder` and `OCEANMAIL_OCP_LAB` unset or `0`, a policy of `off` or `prefer`, the default included, fails startup with an error naming the setting. In lab mode (`OCEANMAIL_OCP_LAB=1`) all three start. `oceanmail-ocp station` is not covered yet: it has no lab mode, and outside lab mode there is no link-key source, so `require` there would refuse every session. It still runs `--peer-auth` as given (default `prefer`), so packaged mail between Stations is unauthenticated until non-lab link keys exist.
 
 ### Lab link keys
 
