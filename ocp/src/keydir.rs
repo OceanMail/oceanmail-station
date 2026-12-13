@@ -346,7 +346,19 @@ pub fn key_id(public: &[u8; KEY_LEN]) -> String {
 /// Write a fresh throwaway key pair for `station` into `dir`:
 /// `station.secret` (mode 0600, written first) and `station.pub`.
 fn generate(dir: &Path, station: &str, not_after: u64) -> Result<(), String> {
-    let mut secret = x25519_dalek::StaticSecret::random().to_bytes();
+    let secret = x25519_dalek::StaticSecret::random().to_bytes();
+    write_pair(dir, station, secret, not_after)
+}
+
+/// Write the key pair for `secret` as `station.secret` (mode 0600, written
+/// first) and `station.pub`. [`generate`] passes a fresh secret; the 0.3
+/// test vectors (station #338) pass fixed ones.
+pub(crate) fn write_pair(
+    dir: &Path,
+    station: &str,
+    mut secret: [u8; KEY_LEN],
+    not_after: u64,
+) -> Result<(), String> {
     let key = LinkKey::from_secret_bytes(secret);
     let mut text = format!(
         "{SECRET_MAGIC}\nstation {station}\nsecret {}\n",
