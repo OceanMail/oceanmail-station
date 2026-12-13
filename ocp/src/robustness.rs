@@ -702,7 +702,12 @@ async fn split_session(
     progress: Duration,
 ) -> (Outcome, (u64, u64), Arc<ReadCount>, Arc<ReadCount>) {
     let (cd, rd) = (temp_dir("split-c"), temp_dir("split-r"));
-    let (cs, rs) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    // Framing over tiny reads is under test here, not durability, so the
+    // stores skip their per-write fsync (station #388; the cost on Windows).
+    let (cs, rs) = (
+        ItemStore::open_unsynced(&cd).unwrap(),
+        ItemStore::open_unsynced(&rd).unwrap(),
+    );
     let mut ccfg = CallerConfig::new("BOAT", 1, false);
     ccfg.progress_every = progress;
     let mut rcfg = ResponderConfig::new("SHORE", 1, false);
