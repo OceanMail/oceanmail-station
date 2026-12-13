@@ -1,0 +1,15 @@
+OCEANMAIL-MAIL 2
+from a@xtest
+rcpt O/CEANMAIL c@y.testpt b@y.test
+rcpt c@y.te
+rcpt b@ytest
+rcpt c@y.te
+rcpt brcpt c@y.te
+rcpt test
+rcpt c@y.te
+rcpt bt c@y.te
+rcpt brcpt c@y..test
+rcpt0c@y.test
+
+Ft
+rcpt c@y.te‰æ´M

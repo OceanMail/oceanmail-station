@@ -31,6 +31,15 @@ time = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "io-std", "process", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# Station #150: the binary oceanmail-ocp and the ocp crate's library
+# (oceanmail_ocp) would write the same target/doc/oceanmail_ocp/ page, and
+# the binary's page replaced the library's API docs. The binary's usage is
+# in its man page; rustdoc documents the library.
+[[bin]]
+name = "oceanmail-ocp"
+path = "src/bin/oceanmail-ocp.rs"
+doc = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

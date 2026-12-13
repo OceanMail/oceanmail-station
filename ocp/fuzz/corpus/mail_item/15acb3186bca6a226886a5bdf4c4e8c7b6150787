@@ -1,0 +1,8 @@
+OCEANMAIL-MAIL 2
+from a.test
+rcpt OCMAIL-MAIL 2
+from a@x.test
+rcp;t b@y.test
+rcpt c@y.test
+
+ý6zXËZæ‰ƒƒÿÿÿdM

@@ -34,6 +34,10 @@ PROFILES = {
     "good": ("--ccir-good", 15.0),
     "moderate": ("--ccir-moderate", 8.0),
     "poor": ("--ccir-poor", 3.0),
+    # ADR-007 Tier 0-1 (delivered rate below 0.3 kbps; station #213, gate
+    # SIM-1): CCIR Poor fading at 0 dB in-burst SNR3k, low enough that
+    # Mercury stays in its most robust modes. Measured rates: README.
+    "tier01": ("--ccir-poor", 0.0),
 }
 
 
@@ -49,8 +53,12 @@ class CountingProxy:
     For the control port it also timestamps every status line from Mercury.
     """
 
-    def __init__(self, listen, target, name, log_lines=False, logf=None):
+    def __init__(self, listen, target, name, log_lines=False, logf=None, capture_dir=None):
         self.listen, self.target, self.name = listen, target, name
+        # capture_dir: write every byte Mercury hands the client (down) to
+        # <capture_dir>/<name>-cNNN.down, one file per connection
+        self.capture_dir = capture_dir
+        self.n_conns = 0
         self.up = 0     # client -> Mercury
         self.down = 0   # Mercury -> client
         self.log_lines = log_lines
@@ -78,10 +86,21 @@ class CountingProxy:
                 c.close()
                 continue
             self.conns += [c, u]
+            cap = None
+            if self.capture_dir:
+                os.makedirs(self.capture_dir, exist_ok=True)
+                cap = open(os.path.join(self.capture_dir, "%s-c%03d.down" % (self.name, self.n_conns)), "wb")
+            self.n_conns += 1
             threading.Thread(target=self._pump, args=(c, u, True), daemon=True).start()
-            threading.Thread(target=self._pump, args=(u, c, False), daemon=True).start()
+            threading.Thread(target=self._pump, args=(u, c, False, cap), daemon=True).start()
 
-    def _pump(self, src, dst, upward):
+    def captures(self):
+        """Capture files of this proxy, in connection order."""
+        if not self.capture_dir:
+            return []
+        return [os.path.join(self.capture_dir, "%s-c%03d.down" % (self.name, k)) for k in range(self.n_conns)]
+
+    def _pump(self, src, dst, upward, cap=None):
         buf = ""
         while True:
             try:
@@ -89,11 +108,16 @@ class CountingProxy:
             except OSError:
                 d = b""
             if not d:
+                if cap:
+                    cap.close()
                 try:
                     dst.shutdown(socket.SHUT_WR)
                 except OSError:
                     pass
                 return
+            if cap:
+                cap.write(d)
+                cap.flush()
             with self.lock:
                 if upward:
                     self.up += len(d)
@@ -112,6 +136,8 @@ class CountingProxy:
             try:
                 dst.sendall(d)
             except OSError:
+                if cap:
+                    cap.close()
                 return
 
     def counters(self):
@@ -134,8 +160,9 @@ class CountingProxy:
 class Lab:
     """One simulated radio network: sim + Mercury per node + counting proxies."""
 
-    def __init__(self, run_dir, nodes, links, profile, seed, slot=0, snr_db=None):
+    def __init__(self, run_dir, nodes, links, profile, seed, slot=0, snr_db=None, capture_data=False):
         self.snr_db = snr_db
+        self.capture_data = capture_data
         tnc_base = 20000 + 200 * slot
         mercury_base = 40000 + 200 * slot
         self.run_dir = run_dir
@@ -202,7 +229,8 @@ class Lab:
             logf = open(os.path.join(rd, "tnc-%s-ctl.log" % n), "w")
             self.proxies[n] = {
                 "ctl": CountingProxy(tp, mp, "%s-ctl" % n, log_lines=True, logf=logf),
-                "data": CountingProxy(tp + 1, mp + 1, "%s-data" % n),
+                "data": CountingProxy(tp + 1, mp + 1, "%s-data" % n,
+                                      capture_dir=os.path.join(rd, "capture") if self.capture_data else None),
             }
 
     def sim_cmd(self, cmd):

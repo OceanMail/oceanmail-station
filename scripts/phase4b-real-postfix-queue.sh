@@ -57,7 +57,7 @@ for cmd in cargo rustc rustfmt docker curl python3; do
     }
 done
 
-if ss -ltn 2>/dev/null | grep -q ":$PORT[[:space:]]"; then
+if ss -ltn 2>/dev/null | grep -q ":${PORT}[[:space:]]"; then
     printf 'ERROR: API port %s is already in use\n' "$PORT" >&2
     exit 2
 fi
@@ -187,7 +187,7 @@ printf 'PASS: real Postfix accepted the message locally\n'
 section "Wait for real Postfix to record temporary delivery failure"
 RAW_QUEUE="$RUN_DIR/postqueue-real.jsonl"
 DEFERRED=0
-for attempt in $(seq 1 40); do
+for _ in $(seq 1 40); do
     docker exec "$POSTFIX_NAME" /usr/sbin/postqueue -j >"$RAW_QUEUE"
     if python3 - "$RAW_QUEUE" <<'PY'; then
 import json, pathlib, sys
@@ -207,7 +207,7 @@ if [[ "$DEFERRED" -ne 1 ]]; then
     exit 1
 fi
 
-cat "$RAW_QUEUE" | tee "$RUN_DIR/postqueue-real-copy.jsonl"
+tee "$RUN_DIR/postqueue-real-copy.jsonl" <"$RAW_QUEUE"
 docker exec "$POSTFIX_NAME" /usr/sbin/postqueue -p | tee "$RUN_DIR/postqueue-real-human.txt"
 printf 'PASS: real Postfix reports the message in its deferred queue\n'
 
