@@ -1490,8 +1490,13 @@ async fn return_direction_drop_resumes_from_streamed_bytes() {
 async fn frequent_progress_on_small_buffers_does_not_deadlock() {
     // Review finding: PROGRESS written while the peer is still writing
     // ITEMs must not fill the reverse buffer and stall both sides.
+    // Unsynced stores: the test is about buffering, and one fsync per small
+    // write made it slow on Windows (#388).
     let (cd, rd) = (temp_dir("dl-c"), temp_dir("dl-r"));
-    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let (cstore, rstore) = (
+        ItemStore::open_unsynced(&cd).unwrap(),
+        ItemStore::open_unsynced(&rd).unwrap(),
+    );
     let up = vec![item(200_000, 1, 1)];
     let down = vec![item(200_000, 2, 1)];
     let mut ccfg = CallerConfig::new("BOAT", 1, false);
