@@ -11,6 +11,12 @@ description = "OCP (OceanMail Custody Protocol) 0.1/0.2 prototype: wire format, 
 # from the station binary. Same pin and bundled, static liblzma as the
 # station crate, so compressed bytes don't depend on the host library.
 liblzma = { version = "=0.4.9", default-features = false, features = ["static"] }
+# Station #371: Reed-Solomon erasure coding for OCP 0.3 FEC (squad-ops
+# fec-raptorq-replacement proposal, owner-approved; ADR-028 rules 2 and 3).
+# Exact pin: one maintainer, so upgrades are deliberate. CI runs the
+# crate's own tests on x86_64 and aarch64 (Neon) in rust-cross-arch.yml.
+# Fallback if it is abandoned: reed-solomon-novelpoly (docs/OCP_RUST.md).
+reed-solomon-simd = "=3.1.0"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
