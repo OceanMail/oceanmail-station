@@ -40,7 +40,7 @@ body {
   justify-content: space-between; padding: 10px 20px;
   border-bottom: 1px solid var(--line); background: var(--panel);
 }
-.brand .name { font-weight: 700; margin-right: 10px; }
+.brand .name { font-size: inherit; font-weight: 700; margin: 0 10px 0 0; display: inline; }
 .brand .station { color: var(--muted); font-family: ui-monospace, monospace; }
 /* Collapsible left navigation (SW-16). Expanded: icon and label.
    Collapsed (body.nav-collapsed): a narrow icon rail; each label leaves
@@ -159,7 +159,8 @@ main { flex: 1; min-width: 0; padding: 16px 20px 40px; max-width: 1400px; margin
   border-left: 6px solid var(--error); border-radius: 8px; background: var(--panel);
   color: var(--text); font-weight: 600;
 }
-body.offline main .view { opacity: 0.6; }
+/* Stale values stay at full contrast (SW-19); dashed borders and the banner mark them. */
+body.offline main .view :is(.panel, .tile, .cell) { border-style: dashed; }
 body.offline .status-bar { border-style: dashed; border-color: var(--error); }
 body.offline .status-bar .si-value { color: var(--muted); }
 /* Landing dashboard: a few key tiles, each a link to its detail view. */

@@ -52,6 +52,41 @@ the browser tab (session storage). Both palettes keep every text colour at
 WCAG AA contrast (4.5:1) on the page and panel backgrounds; a test checks
 this. Brand colours wait on Q20.
 
+### Accessibility baseline (SW-19)
+
+One test, `page_and_views_meet_the_accessibility_baseline` in
+`src/web_ui.rs`, checks the page and every view on each test run, so CI
+fails on a regression. It needs no new dependency: the rules run in the
+Node harness the other web UI tests use, over `index.html` and over each
+view as `app.js` draws it for a good, an empty, a failing and an
+unreachable Station.
+
+- **Structure and names.** The page has a language, a title, one `h1`
+  (the "OceanMail Station" name in the header), one `main` and a named
+  `nav`. Ids are unique and every id reference resolves. Every link,
+  button and summary has a name, every form control a label, every table a
+  caption and header cells. Headings never skip a level. No positive
+  `tabindex`, and only known `role` values.
+- **No colour-only state.** Every element coloured by its state (dashboard
+  tile, Watch cell, REAL/EMPTY/NOT YET/UNAVAILABLE tag, status bar
+  indicator) carries text, and the same text never appears in two states.
+  The test found one case: a failing Grid read showed the same words as a
+  healthy one in red. It now adds "(read failing)", as Queued adds
+  "(observer failing)".
+- **Progress exposes numbers.** Any progress bar or meter must carry a
+  numeric value and show digits. There are none yet; the rule guards the
+  transfer screens to come.
+- **Contrast** in both themes is `both_themes_keep_text_contrast` (SW-18).
+  The SW-19 test also refuses any `opacity` other than 0 or 1 in the style
+  sheet: the offline view dimmed the last values to 60 %, below AA. Those
+  values now keep full contrast, with dashed borders and the banner marking
+  them as stale.
+
+The rule set covers the WCAG 2.2 A/AA checks that apply to this page; it
+is not a full audit. axe-core 4 run in Chromium against a mock Station
+(every view, both themes, nav open and collapsed, signed in and out)
+reported no WCAG A/AA violations on this version.
+
 ### Offline and unreachable (SW-15)
 
 When the Station does not answer at all (the health read gets no
@@ -60,8 +95,9 @@ Station hangs), or it answers its health check but none of the status
 reads arrive (the banner says which), the page keeps the
 last values it read and marks them offline: a banner says since when the
 Station has not answered and that the values are **as of** the last
-successful read (`HH:MMZ`, UTC), the views dim, the status bar's border
-turns dashed and its accessible name starts "Offline. Last known status as
+successful read (`HH:MMZ`, UTC), the views' panels, tiles and cells get
+dashed borders (at full contrast, SW-19), the status bar's border turns
+dashed and its accessible name starts "Offline. Last known status as
 of HH:MMZ". The views are redrawn once with the health read failed, so the
 Station tile and the watch view say "Not answering" / "DOWN"; relative ages
 stay relative to that last read. Nothing is shown as live while offline.
@@ -101,8 +137,9 @@ persisting them longer is SW-17.
 ### Persistent status bar (station #322)
 
 Every view shows the status bar in the header: **Internet**, **Radio**,
-**Grid** (`last custody record HH:MMZ`, or `not reported` with no record;
-never "last contact": a custody record is not proof of contact) and
+**Grid** (`last custody record HH:MMZ`, or `not reported` with no record,
+plus `(read failing)` when that indicator fails; never "last contact": a
+custody record is not proof of contact) and
 **Queued**. Its accessible name carries the same live values, and it reads
 "Status not available" when the summary read fails. The bar is one
 link, so it is keyboard-focusable, and it opens `#status`. It reads
