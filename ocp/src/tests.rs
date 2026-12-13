@@ -2913,8 +2913,8 @@ fn missing_own_pub_is_rebuilt_from_the_secret() {
         n1.peer("N0", now_secs()).unwrap().public,
         k.own().public_bytes()
     );
-    // A rebuilt .pub never extends a key's life: a secret made more than a
-    // week ago gets an expired .pub, which the next step remakes (#373).
+    // A rebuilt .pub does not extend a key's life: a secret made more than
+    // a week ago gets an expired .pub, which the next step remakes (#373).
     std::fs::File::options()
         .write(true)
         .open(d.join("N0.secret"))
@@ -2945,6 +2945,53 @@ fn mismatched_own_pub_is_still_refused() {
     assert_eq!(std::fs::read(pub_path(&d, "N0")).unwrap(), before);
     cleanup(&d);
     cleanup(&other);
+}
+
+/// #374 review N1: key files are written to `NAME.*.tmp` and renamed into
+/// place. A write that fails part way leaves no empty or truncated
+/// `NAME.pub` (which failed every later start), a stale `.tmp` from a crash
+/// is removed on the next write and never read as a peer key, and an
+/// existing key file is never written over.
+#[test]
+fn lab_key_writes_leave_no_partial_key_file() {
+    use super::keydir::pub_path;
+    let d = temp_dir("keys-atomic");
+    // Leftovers of a crash before any rename: neither is read, both go.
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("N0.secret.tmp"), b"half a secr").unwrap();
+    std::fs::write(d.join("N0.pub.tmp"), b"").unwrap();
+    std::fs::write(d.join("N9.pub.tmp"), b"not a key").unwrap();
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert!(!d.join("N0.secret.tmp").exists());
+    assert!(!d.join("N0.pub.tmp").exists());
+    assert!(
+        k.peer("N9", now_secs()).is_err(),
+        "a .tmp is not a peer key"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("N0.secret"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // The .pub write fails (here its temp name cannot be cleared): the
+    // start fails naming it, and no N0.pub, empty or not, is left.
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    std::fs::create_dir(d.join("N0.pub.tmp")).unwrap();
+    std::fs::write(d.join("N0.pub.tmp").join("x"), b"x").unwrap();
+    let e = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap_err();
+    assert!(e.contains("N0.pub.tmp"), "{e}");
+    assert!(!pub_path(&d, "N0").exists());
+    // Once the cause is gone the next start rebuilds the same key.
+    std::fs::remove_dir_all(d.join("N0.pub.tmp")).unwrap();
+    let again = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), k.own().public_bytes());
+    assert!(!d.join("N0.pub.tmp").exists());
+    cleanup(&d);
 }
 
 // --- Key-pinned refusal under `prefer` (owner-confirmed Q40, ADR-026 §4) -------------
