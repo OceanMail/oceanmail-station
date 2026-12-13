@@ -12,7 +12,7 @@ Before substantial Station work, read there in order:
 2. `CURRENT_STATE.md`
 3. `DECISIONS.md`
 4. `REPOSITORIES.md`
-5. `workstreams/station.md` and, as applicable, `workstreams/hermes-mercury.md` / `workstreams/identity-accounts.md`
+5. `workstreams/station.md` and, as applicable, `workstreams/mercury.md` / `workstreams/identity-accounts.md`
 6. relevant project ADR/interface/terminology documents
 
 Then read this repository's `docs/CURRENT_STATUS.md`, `docs/STATION_ARCHITECTURE.md`, security/upstream/contract documents, source, open PRs/issues, and tests.

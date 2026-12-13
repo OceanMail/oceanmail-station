@@ -53,7 +53,7 @@ cp "$HERE/installer/install.sh" "$B/install.sh"
 chmod 0755 "$B/install.sh"
 printf '%s\n' "$ARCH" >"$B/ARCH"
 printf '%s\n' "$VERSION" >"$B/VERSION"
-(cd "$B/repo" && ls -1 *.deb) >"$B/PACKAGES.txt"
+(cd "$B/repo" && ls -1 -- *.deb) >"$B/PACKAGES.txt"
 cp "$HERE/installer/README.txt" "$B/README.txt"
 
 tar -C "$B" -czf "$WORK/payload.tar.gz" .

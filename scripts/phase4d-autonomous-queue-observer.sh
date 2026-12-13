@@ -57,7 +57,7 @@ for cmd in cargo rustc rustfmt docker curl python3 ss; do
     }
 done
 
-if ss -ltn 2>/dev/null | grep -q ":$PORT[[:space:]]"; then
+if ss -ltn 2>/dev/null | grep -q ":${PORT}[[:space:]]"; then
     printf 'ERROR: API port %s is already in use\n' "$PORT" >&2
     exit 2
 fi

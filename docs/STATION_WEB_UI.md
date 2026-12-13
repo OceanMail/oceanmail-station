@@ -1,0 +1,162 @@
+# Station web UI (preview M0)
+
+Status: laboratory preview. Read-only. Loopback only.
+
+The Station serves a small built-in web UI at `/` on its loopback listener
+(`OCEANMAIL_BIND`, default `http://127.0.0.1:8080/`). It is the first slice of
+the owner's 2026-12-11 directive to implement the September 2026 Station UI
+requirements in the Station web UI. The requirement mapping is the
+traceability matrix in `OceanMail/oceanmail-project`
+`docs/requirements/station-ui-traceability.md` (in progress).
+
+## What it shows
+
+| View | Panels | Source routes |
+|---|---|---|
+| Dashboard (`/#dashboard`, the landing view) | Four tiles (Station, Radio, Outbound queue, Grid), each a link to the detail view behind it, and a "Needs attention" list | same as Overview, plus `/api/v1/status/summary` |
+| Details (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
+| Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
+| Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
+
+### Landing dashboard
+
+The page opens on the dashboard: only the key items, with drill-down into
+the detail views (owner feedback 2026-12-11 17:43Z). Each tile is one link:
+Station, Radio and Outbound queue open Details; Grid opens Status. Tiles
+carry the same REAL / EMPTY / NOT YET / UNAVAILABLE marks and the same
+wording as the detail views, so the Grid tile reads `last custody record
+HH:MMZ` with "Not proof of contact". **Needs attention** lists what the same
+reads flag: a route that did not answer, a failing queue observer, a radio
+poll error, OCP link warnings, storage that is not production-ready and any
+status indicator in the `failing` state, each linking to where to look.
+An empty list means only that these checks found nothing.
+
+### Collapsible left navigation (SW-16)
+
+The views are listed in a left navigation. Expanded, each entry shows an
+icon and its label. The **Menu** button at the top of the
+navigation narrows it to an icon rail (its arrow shows which way it will
+move); in that state each label shows as a tooltip on hover or keyboard
+focus, Esc dismisses the tooltip, and the label stays the link's accessible
+name. On touch screens (no hover) the rail keeps a small label under each
+icon instead. The toggle is a native button with a fixed name and
+`aria-expanded`, so Enter and Space work and screen readers hear its state
+once. The choice lasts for the browser tab
+(session storage, like the token). On narrow screens the navigation is a
+row of icon-and-label links above the content, and the toggle is hidden.
+Watch mode does not change the navigation; keeping the two independent and
+persisting them longer is SW-17.
+
+### Persistent status bar (station #322)
+
+Every view shows the status bar in the header: **Internet**, **Radio**,
+**Grid** (`last custody record HH:MMZ`, or `not reported` with no record;
+never "last contact": a custody record is not proof of contact) and
+**Queued**. Its accessible name carries the same live values, and it reads
+"Status not available" when the summary read fails. The bar is one
+link, so it is keyboard-focusable, and it opens `#status`. It reads
+`GET /api/v1/status/summary` (`station_status_read`, loopback only). Each
+indicator has a `state`: `observed`, `no_record`, `not_configured`,
+`failing` or `not_yet`. There is no "connected" state.
+
+| Indicator | Source | Notes |
+|---|---|---|
+| Internet | none | No reachability observer exists. The Station contacts no outside host; the bar shows NOT YET. |
+| Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. |
+| Grid | newest record in the OCP spool's `custody-received.jsonl` / `custody-given.jsonl` | A named **proxy** (`ocp_spool_latest_custody_proxy`), any custody status; shown as `last custody record HH:MMZ`, or `not reported`. Not proof of contact. Hand-off to Postfix is local and does not count. GRID/CONTROL peer observation is not implemented. |
+| Queued | background Postfix queue observer | Count at the last successful poll; the route never runs `postqueue` itself. |
+
+Source: `0.1-prototype@5761fdf:docs/USER-INTERFACE-DESIGN.md`, "Persistent
+network/status bar" and "Background communications UX". Out of scope here:
+Grid budgets and credits, transfer progress, trusted time, location and
+registry versions (later slices).
+
+Each panel is marked **REAL** (live Station data), **EMPTY** (real source,
+nothing recorded yet), **NOT YET** (no Station source yet) or **UNAVAILABLE**
+(the route refused or failed). Radio and queue state are never shown as
+evidence that a message was sent, delivered or read (see `AGENTS.md`,
+Evidence truthfulness).
+
+Not in this preview: gateway and relay policy, queue actions, traffic by
+band and lease split, diagnostics detail, identity/users/devices screens,
+and crew-device access over the ADR-013 TLS listener.
+
+## Security
+
+- The page and its assets (`/`, `/ui/app.js`, `/ui/style.css`) are compiled
+  into the binary and served on the loopback listener only. They are not
+  mounted on the TLS LAN listener.
+- The page carries no Station data. It reads the JSON routes above with the
+  operator's bearer token; each route keeps its own authentication and
+  `station_status_read` check. Serving the page is not authorization, and
+  loopback is not authorization.
+- The token is kept in the tab's `sessionStorage` only, sent only to this
+  Station, and dropped on **Forget token** or when the tab closes.
+- Strict Content Security Policy (`default-src 'none'`; same-origin script,
+  style and fetch; no inline script; `frame-ancestors 'none'`), `no-store`,
+  `nosniff`, `no-referrer`. No CDN, fonts, maps or other external resources.
+- All values are written as text (never as HTML), so addresses from Postfix
+  cannot inject markup.
+- The station #11 Host/Origin guard applies: a cross-site `Origin` or a
+  non-loopback `Host` gets 403.
+
+## Preview on a lab host (for example HAL 9000)
+
+Requirements: Debian 13 (trixie), amd64 or arm64, systemd, no other MTA
+(the package brings Postfix). Otherwise use a Debian 13 VM. Nothing here
+keys a radio: radio units stay idle without `/etc/oceanmail/radio.configured`.
+
+1. Install from the CI installer artifact (`oceanmail-station-installer-amd64`
+   or `-arm64` of the Station packages workflow):
+
+   ```sh
+   sudo sh oceanmail-station-installer-VERSION-ARCH.run --yes \
+       --grid-name LABSTATION --mail-domain lab.invalid
+   ```
+
+2. Create a laboratory operator token (six hours) for the service user:
+
+   ```sh
+   TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+   TMP=$(mktemp)
+   python3 - "$TOKEN" > "$TMP" <<'PY'
+   import json, sys, time
+   print(json.dumps({"laboratory_only": True, "credentials": [{
+       "token": sys.argv[1], "user_id": "lab-operator", "role": "operator",
+       "permissions": ["station_status_read"], "device_id": "lab-browser",
+       "device_trusted": True, "account_grants": [],
+       "expires_at_unix": int(time.time()) + 6 * 3600}]}))
+   PY
+   sudo install -d -m 0755 /etc/oceanmail
+   sudo install -o oceanmail -g oceanmail -m 0600 "$TMP" /etc/oceanmail/lab-auth.json
+   rm -f "$TMP"
+   printf 'OCEANMAIL_LAB_MODE=1\nOCEANMAIL_LAB_AUTH_FILE=/etc/oceanmail/lab-auth.json\n' \
+       | sudo tee -a /etc/default/oceanmail-station
+   sudo systemctl restart oceanmail-station
+   echo "$TOKEN"
+   ```
+
+   The file must be owned by the `oceanmail` service user with mode 0600, or
+   the Station refuses it at start.
+   The token is a laboratory credential (station #116, #188), not a
+   production one. Repeat the step for a new token when it expires.
+
+3. On the same host, open `http://127.0.0.1:8080/` and paste the token. From
+   another machine use an SSH tunnel: `ssh -L 8080:127.0.0.1:8080 HOST`.
+
+4. To end the preview: remove the two lines from
+   `/etc/default/oceanmail-station`, delete `/etc/oceanmail/lab-auth.json`
+   and restart the service, or `sudo apt purge oceanmail-station-mail
+   oceanmail-station-radio oceanmail-station`.
+
+## Evidence
+
+STATIC / UNIT: `src/web_ui.rs` tests (headers, CSP, no external resources,
+no HTML writes, read-only routes, status bar in the header as one focusable
+link, no "connected" wording); `src/status_summary.rs` tests (no source gives
+null values and `not_yet`/`not_configured`, never connected; Grid proxy uses
+custody only; failures stay visible). INTEGRATION: `tests/station_lifecycle.rs`
+(served on loopback without data, guard refuses cross-site and rebound
+Host; `/api/v1/status/summary` needs `station_status_read` and reports
+sources truthfully), `tests/lan_tls.rs` (not served on the LAN listener). No LIVE/PRODUCT or
+RF evidence.

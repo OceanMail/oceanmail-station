@@ -3,6 +3,7 @@ use oceanmail_station::account_grants::{
     build_account_grant_router, parse_imap_verify_addr, AccountGrantState,
 };
 use oceanmail_station::auth::{build_auth_router, LabAuth};
+use oceanmail_station::delivery_approval::api as approval_api;
 use oceanmail_station::devices::{build_device_router, DeviceApiState, DeviceRegistry};
 use oceanmail_station::lan_tls::{default_tls_dir, ensure_tls_material, parse_sans, TlsListener};
 use oceanmail_station::ocp::{OcpConfig, OcpMode};
@@ -10,6 +11,9 @@ use oceanmail_station::radio_observer::{
     parse_rigctld_addr, radio_observer_loop, RadioObservation, SharedRadioObservation,
 };
 use oceanmail_station::status_api::{build_status_router, StatusApiState};
+use oceanmail_station::status_summary::{
+    build_status_summary_router, QueueObserverStatus, StatusSummaryState,
+};
 use oceanmail_station::{
     build_health_router, build_router, default_state_db_path, default_station_name,
     initialize_station, now_unix, parse_loopback_bind, parse_postqueue_json_lines,
@@ -32,31 +36,6 @@ struct StorageSecurityStatus {
     per_user_key_separation: bool,
     host_volume_encryption_verified: bool,
     note: &'static str,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct QueueObserverStatus {
-    mode: &'static str,
-    poll_interval_seconds: u64,
-    last_attempt_at_unix: Option<i64>,
-    last_success_at_unix: Option<i64>,
-    last_observed_entry_count: Option<usize>,
-    consecutive_failures: u64,
-    last_error: Option<String>,
-}
-
-impl QueueObserverStatus {
-    fn new(poll_interval_seconds: u64) -> Self {
-        Self {
-            mode: "autonomous_postfix_polling",
-            poll_interval_seconds,
-            last_attempt_at_unix: None,
-            last_success_at_unix: None,
-            last_observed_entry_count: None,
-            consecutive_failures: 0,
-            last_error: None,
-        }
-    }
 }
 
 #[tokio::main]
@@ -194,6 +173,9 @@ async fn main() -> Result<(), AnyError> {
                 auth: auth.clone(),
                 radio: radio.clone(),
             }))
+            .merge(approval_api::build_approval_router(
+                approval_api::ApprovalApiState::new(auth.clone(), db_path.clone()),
+            ))
             .merge(build_device_router(DeviceApiState {
                 auth,
                 registry: registry.clone(),
@@ -239,6 +221,12 @@ async fn main() -> Result<(), AnyError> {
             "/api/v1/queues/outbound/observer",
             get(queue_observer_status),
         )
+        // Station #322: status-bar summary (Internet, Radio, Grid, queued).
+        .merge(build_status_summary_router(StatusSummaryState {
+            radio: radio.clone(),
+            ocp_state_dir: ocp_state_dir.clone(),
+            queue: observer_status.clone(),
+        }))
         .route_layer(axum::middleware::from_fn_with_state(
             loopback_auth.clone(),
             require_station_status_read,
@@ -246,6 +234,10 @@ async fn main() -> Result<(), AnyError> {
     let app = build_router(state, loopback_auth)
         .merge(authenticated)
         .merge(diagnostics)
+        // Station web UI preview (M0): static page that reads the routes
+        // above with the operator's credential. Loopback only, never on the
+        // LAN listener; serving the page grants nothing.
+        .merge(oceanmail_station::web_ui::build_web_ui_router())
         .layer(Extension(observer_status))
         // Host/Origin guard for the loopback listener (station #11). Not
         // authentication; every route but health also checks credentials.
