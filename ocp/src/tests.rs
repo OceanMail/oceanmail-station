@@ -2970,8 +2970,8 @@ fn missing_own_pub_is_rebuilt_from_the_secret() {
         n1.peer("N0", now_secs()).unwrap().public,
         k.own().public_bytes()
     );
-    // A rebuilt .pub never extends a key's life: a secret made more than a
-    // week ago gets an expired .pub, which the next step remakes (#373).
+    // A rebuilt .pub does not extend a key's life: a secret made more than
+    // a week ago gets an expired .pub, which the next step remakes (#373).
     std::fs::File::options()
         .write(true)
         .open(d.join("N0.secret"))
@@ -3002,6 +3002,96 @@ fn mismatched_own_pub_is_still_refused() {
     assert_eq!(std::fs::read(pub_path(&d, "N0")).unwrap(), before);
     cleanup(&d);
     cleanup(&other);
+}
+
+/// #374 review N1: key files are written to a temp file and hard-linked
+/// into place, so no empty or truncated `NAME.pub` (which failed every
+/// later start) is ever published. A temp file left by a crash is never
+/// read as a peer key, and an existing key file is never written over.
+#[test]
+fn lab_key_writes_leave_no_partial_key_file() {
+    use super::keydir::{pub_path, write_new};
+    let d = temp_dir("keys-atomic");
+    // Leftovers of a crash before a key file was published: they are never
+    // read as keys and do not stop a start.
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("N0.secret.tmp.1.0"), b"half a secr").unwrap();
+    std::fs::write(d.join("N0.pub.tmp.1.1"), b"").unwrap();
+    std::fs::write(d.join("N9.pub.tmp.1.2"), b"not a key").unwrap();
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert!(
+        k.peer("N9", now_secs()).is_err(),
+        "a temp file is not a peer key"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("N0.secret"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Only the three leftovers and the two key files: no temp file of ours.
+    let mut names: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "N0.pub",
+            "N0.pub.tmp.1.1",
+            "N0.secret",
+            "N0.secret.tmp.1.0",
+            "N9.pub.tmp.1.2"
+        ]
+    );
+
+    // A key file is never written over: the write fails, the file keeps
+    // every byte, and no temp file is left (#436 review B1).
+    let secret = d.join("N0.secret");
+    let before = std::fs::read(&secret).unwrap();
+    let e = write_new(&secret, b"another secret", true).unwrap_err();
+    assert!(e.contains("N0.secret"), "{e}");
+    assert_eq!(std::fs::read(&secret).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 5);
+
+    // Once the .pub is gone the next start rebuilds the same key.
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let again = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), k.own().public_bytes());
+    cleanup(&d);
+}
+
+/// Two starts of one Station on a fresh key directory at the same moment
+/// leave a directory that opens: one start's key is kept whole, never one
+/// start's secret beside the other's `.pub` (#436 review B1).
+#[test]
+fn simultaneous_first_starts_keep_one_whole_key() {
+    for round in 0..400 {
+        let d = temp_dir(&format!("keys-race-{round}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let starts: Vec<_> = (0..2)
+            .map(|_| {
+                let (d, barrier) = (d.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    // One may fail on the other's half-made pair; that is fine.
+                    let _ = LabKeys::open(&d, "N0", LabMode::Lab, now_secs());
+                })
+            })
+            .collect();
+        for s in starts {
+            s.join().unwrap();
+        }
+        if let Err(e) = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()) {
+            panic!("round {round}: the key directory no longer opens: {e}");
+        }
+        cleanup(&d);
+    }
 }
 
 // --- Key-pinned refusal under `prefer` (owner-confirmed Q40, ADR-026 §4) -------------
