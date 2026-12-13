@@ -540,6 +540,7 @@ async fn do_send(a: &Args) -> Result<u8, String> {
     if let Some(note) = auth_note(
         cfg.link_keys.is_some(),
         cfg.peer_auth,
+        Side::Caller,
         rep.version,
         &rep.end,
     ) {
@@ -765,6 +766,7 @@ async fn do_recv(a: &Args) -> Result<u8, String> {
     if let Some(note) = auth_note(
         cfg.link_keys.is_some(),
         cfg.peer_auth,
+        Side::Responder,
         rep.version,
         &rep.end,
     ) {
@@ -773,33 +775,56 @@ async fn do_recv(a: &Args) -> Result<u8, String> {
     Ok(recv_exit(&rep))
 }
 
+/// Which side of the session a note is for: a caller lists 0.3 only with
+/// a valid key for the peer, a responder whenever it has its own key.
+#[derive(Clone, Copy)]
+enum Side {
+    Caller,
+    Responder,
+}
+
 /// Station #381: one line saying why a side with link keys did not
 /// authenticate, so a fallback or refusal is never silent. `None` when the
 /// session ran at 0.3, when there are no keys, or under `off`.
 fn auth_note(
     has_keys: bool,
     policy: session::PeerAuth,
+    side: Side,
     version: Option<(u8, u8)>,
     end: &SessionEnd,
 ) -> Option<String> {
     if !has_keys || policy == session::PeerAuth::Off || version.is_some_and(|v| v >= (0, 3)) {
         return None;
     }
-    let refused = matches!(
-        end,
-        SessionEnd::SentError { code: 1, .. } | SessionEnd::PeerError { code: 1, .. }
-    );
-    Some(match version {
-        _ if refused => format!(
+    // ERROR 1 is both a peer_auth refusal (`require`, or Q40 under
+    // `prefer`) and a plain no-common-version; every peer_auth reason, ours
+    // or the peer's, starts with "peer_auth".
+    let error_1 = match end {
+        SessionEnd::SentError { code: 1, reason } | SessionEnd::PeerError { code: 1, reason } => {
+            Some(reason.starts_with("peer_auth"))
+        }
+        _ => None,
+    };
+    Some(match (error_1, version) {
+        (Some(true), _) => format!(
             "peer_auth {}: no OCP 0.3 session with this peer, refused with ERROR 1; nothing moved",
             policy
         ),
-        Some((maj, min)) => format!(
-            "peer_auth {}: no OCP 0.3 with this peer (it did not offer 0.3, or we hold no \
-             valid key for it); ran {maj}.{min} unauthenticated",
+        (Some(false), _) => format!(
+            "peer_auth {}: no common OCP version with this peer (ERROR 1); nothing moved",
             policy
         ),
-        None => "peer_auth: the session ended before a version was agreed".to_string(),
+        (None, Some((maj, min))) => {
+            let why = match side {
+                Side::Caller => "it did not offer 0.3, or we hold no valid key for it",
+                Side::Responder => "it did not offer 0.3",
+            };
+            format!(
+                "peer_auth {}: no OCP 0.3 with this peer ({why}); ran {maj}.{min} unauthenticated",
+                policy
+            )
+        }
+        (None, None) => "peer_auth: the session ended before a version was agreed".to_string(),
     })
 }
 
@@ -832,6 +857,15 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
                 rep
             };
             record_given(dir, &rep);
+            if let Some(note) = auth_note(
+                cfg.link_keys.is_some(),
+                cfg.peer_auth,
+                Side::Responder,
+                rep.version,
+                &rep.end,
+            ) {
+                log("listen", &note);
+            }
             data
         }
     })
@@ -5330,5 +5364,102 @@ mod inbound_limits_tests {
         assert!(refused(&b).is_empty());
         let _ = fs::remove_dir_all(&a.root);
         let _ = fs::remove_dir_all(&b.root);
+    }
+}
+
+#[cfg(test)]
+mod auth_note_tests {
+    use super::*;
+    use session::PeerAuth::{Off, Prefer, Require};
+
+    fn err(code: u8, reason: &str, sent: bool) -> SessionEnd {
+        let reason = reason.to_string();
+        if sent {
+            SessionEnd::SentError { code, reason }
+        } else {
+            SessionEnd::PeerError { code, reason }
+        }
+    }
+
+    #[test]
+    fn silent_at_0_3_without_keys_and_under_off() {
+        let end = SessionEnd::Complete;
+        assert_eq!(
+            auth_note(true, Prefer, Side::Caller, Some((0, 3)), &end),
+            None
+        );
+        assert_eq!(
+            auth_note(false, Prefer, Side::Caller, Some((0, 2)), &end),
+            None
+        );
+        assert_eq!(
+            auth_note(true, Off, Side::Responder, Some((0, 2)), &end),
+            None
+        );
+    }
+
+    /// #408 review N3: a responder lists 0.3 without the caller's key, so
+    /// "we hold no valid key for it" is only the caller's reason.
+    #[test]
+    fn fallback_reason_depends_on_the_side() {
+        let end = SessionEnd::Complete;
+        let c = auth_note(true, Prefer, Side::Caller, Some((0, 2)), &end).unwrap();
+        assert!(c.contains("or we hold no valid key for it"), "{c}");
+        let r = auth_note(true, Prefer, Side::Responder, Some((0, 2)), &end).unwrap();
+        assert!(r.contains("(it did not offer 0.3)"), "{r}");
+        assert!(!r.contains("valid key"), "{r}");
+        assert!(r.ends_with("ran 0.2 unauthenticated"), "{r}");
+    }
+
+    /// #408 review N3: ERROR 1 is a peer_auth refusal only when its reason
+    /// says so; a plain no-common-version (a 0.1-only peer) says that.
+    #[test]
+    fn error_1_is_labelled_by_its_reason() {
+        for (end, version) in [
+            (err(1, session::KEY_PINNED_WIRE_REASON, false), Some((0, 2))),
+            (
+                err(1, "peer_auth require: peer does not authenticate", true),
+                Some((0, 2)),
+            ),
+            (
+                err(
+                    1,
+                    &format!(
+                        "{}; link key held for N1 (N1.pub)",
+                        session::KEY_PINNED_WIRE_REASON
+                    ),
+                    true,
+                ),
+                Some((0, 2)),
+            ),
+        ] {
+            let n = auth_note(true, Require, Side::Responder, version, &end).unwrap();
+            assert!(n.contains("refused with ERROR 1; nothing moved"), "{n}");
+        }
+        for sent in [true, false] {
+            let n = auth_note(
+                true,
+                Prefer,
+                Side::Caller,
+                None,
+                &err(1, "no common version", sent),
+            )
+            .unwrap();
+            assert!(
+                n.contains("no common OCP version with this peer (ERROR 1); nothing moved"),
+                "{n}"
+            );
+            assert!(!n.contains("0.3 session"), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_early_end_says_no_version_was_agreed() {
+        let end = SessionEnd::LinkClosed { phase: "hello" };
+        let n = auth_note(true, Prefer, Side::Caller, None, &end).unwrap();
+        assert_eq!(
+            n,
+            "peer_auth: the session ended before a version was agreed"
+        );
     }
 }

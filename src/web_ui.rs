@@ -974,6 +974,88 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(out["unknown"], expect(None, "auto"));
     }
 
+    /// SW-17: runs showView, startView and setNavCollapsed in Node. Watch
+    /// and the navigation collapse are separate settings: entering or
+    /// leaving Watch leaves the collapse alone, collapsing or expanding the
+    /// navigation leaves Watch on, and both are kept for the tab, so a
+    /// reload without a #view returns to Watch with the navigation as it was.
+    #[test]
+    fn watch_mode_and_nav_collapse_are_independent_and_kept() {
+        const HARNESS: &str = r##"
+const vm = require("vm");
+const fs = require("fs");
+const nodes = {};
+function node(id) {
+  if (!nodes[id]) {
+    const attrs = {};
+    nodes[id] = { id, hidden: false, textContent: "", value: "", attrs,
+      setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return k in attrs ? attrs[k] : null; } };
+  }
+  return nodes[id];
+}
+const classes = new Set();
+const store = {};
+const loc = { hash: "" };
+function makeCtx() {
+  const ctx = {
+    document: { getElementById: node, addEventListener() {},
+      body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+        add(c) { classes.add(c); }, remove(c) { classes.delete(c); } } } },
+    sessionStorage: { getItem(k) { return k in store ? store[k] : null; },
+      setItem(k, v) { store[k] = String(v); }, removeItem(k) { delete store[k]; } },
+    location: loc, window: { addEventListener() {} }, Node: function () {},
+    setInterval() {}, fetch() { return new Promise(() => {}); }, console,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx);
+  return ctx;
+}
+const src = fs.readFileSync(0, "utf8");
+let ctx = makeCtx();
+const snap = () => ({ watching: classes.has("watching"), collapsed: classes.has("nav-collapsed"),
+  watchHidden: node("view-watch").hidden });
+const out = {};
+ctx.setNavCollapsed(true);
+loc.hash = "#watch"; ctx.showView();
+out.enterWatch = snap();
+ctx.toggleNav();
+out.expandInWatch = snap();
+ctx.toggleNav();
+out.collapseInWatch = snap();
+// Reload the tab at the bare URL: Watch and the collapse both come back.
+classes.clear(); loc.hash = "";
+ctx = makeCtx();
+out.startView = ctx.startView();
+ctx.setNavCollapsed(ctx.navCollapsedAtStart());
+loc.hash = "#" + out.startView; ctx.showView();
+out.afterReload = snap();
+// Leaving Watch keeps the collapse and forgets Watch.
+loc.hash = "#overview"; ctx.showView();
+out.leaveWatch = snap();
+loc.hash = "";
+out.startAfterLeave = ctx.startView();
+loc.hash = "#status";
+out.urlWins = ctx.startView();
+process.stdout.write(JSON.stringify(out));
+"##;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        let state = |watching: bool, collapsed: bool| {
+            serde_json::json!({
+                "watching": watching, "collapsed": collapsed, "watchHidden": !watching,
+            })
+        };
+        assert_eq!(out["enterWatch"], state(true, true));
+        assert_eq!(out["expandInWatch"], state(true, false));
+        assert_eq!(out["collapseInWatch"], state(true, true));
+        assert_eq!(out["startView"], "watch");
+        assert_eq!(out["afterReload"], state(true, true));
+        assert_eq!(out["leaveWatch"], state(false, true));
+        assert_eq!(out["startAfterLeave"], "dashboard");
+        assert_eq!(out["urlWins"], "status");
+    }
+
     #[test]
     fn token_stays_in_session_storage_only() {
         assert!(APP_JS.contains("sessionStorage"));

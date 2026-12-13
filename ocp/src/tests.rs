@@ -3112,6 +3112,140 @@ async fn q40_no_pin_without_a_valid_key_or_under_off() {
     cleanup(&kd);
 }
 
+// Station #223: the small store and wire helpers the first coverage report
+// (#120) showed at 0%: `ItemStore::complete_fingerprints`, `ItemStore::dir`
+// and `wire::type_name`.
+mod store_and_wire_helpers {
+    use super::super::store::{temp_dir, ItemStore};
+    use super::super::wire::{
+        self, fingerprint, type_name, BYE, CUSTODY, END, ERROR, HELLO, ITEM, OFFER, PROGRESS, WANT,
+    };
+    use std::fs;
+
+    /// Store `data` as a complete item the way a session does: write the
+    /// partial file, then finish it against its fingerprint.
+    fn store_complete(store: &ItemStore, data: &[u8]) -> wire::Fingerprint {
+        let fp = fingerprint(data);
+        store.write(&fp, 0, data).unwrap();
+        assert_eq!(
+            store.finish(&fp, data.len() as u64).unwrap(),
+            wire::CustodyStatus::Stored
+        );
+        fp
+    }
+
+    fn name_of(store: &ItemStore, fp: &wire::Fingerprint) -> String {
+        store
+            .complete_path(fp)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn dir_is_the_directory_the_store_was_opened_on() {
+        let d = temp_dir("helpers-dir");
+        let store = ItemStore::open(&d).unwrap();
+        assert_eq!(store.dir(), d.as_path());
+        // Every item path lives directly under it.
+        let fp = fingerprint(b"x");
+        assert_eq!(store.complete_path(&fp).parent(), Some(store.dir()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn complete_fingerprints_lists_only_complete_items_sorted() {
+        let d = temp_dir("helpers-fps");
+        let store = ItemStore::open(&d).unwrap();
+        assert!(store.complete_fingerprints().unwrap().is_empty());
+
+        let mut complete: Vec<wire::Fingerprint> = [&b"charlie"[..], b"alpha", b"bravo", b""]
+            .into_iter()
+            .map(|data| store_complete(&store, data))
+            .collect();
+
+        // A partial item (written, never finished) is not complete.
+        let partial = fingerprint(b"still arriving");
+        store.write(&partial, 0, b"still").unwrap();
+        assert!(d
+            .join(format!("{}.part", name_of(&store, &partial)))
+            .exists());
+
+        // Unrelated entries: metadata and temp files, names that are not
+        // exactly 32 lowercase hex digits, and a directory with an item name.
+        let some = name_of(&store, &complete[0]);
+        fs::write(d.join(format!("{some}.meta")), b"{}").unwrap();
+        fs::write(d.join(".0123.meta.tmp"), b"").unwrap();
+        fs::write(d.join("notes.txt"), b"").unwrap();
+        // Upper case of a name the store does not hold, so a case-insensitive
+        // file system (macOS, Windows) cannot fold it onto a real item.
+        let upper = name_of(&store, &fingerprint(b"not stored")).to_uppercase();
+        assert_ne!(upper, upper.to_lowercase(), "the name has hex letters");
+        fs::write(d.join(upper), b"").unwrap();
+        fs::write(d.join(&some[..31]), b"").unwrap();
+        fs::write(d.join(format!("{some}0")), b"").unwrap();
+        fs::write(d.join(format!("{}g", &some[..31])), b"").unwrap();
+        let dir_fp = fingerprint(b"a directory, not an item");
+        fs::create_dir(d.join(name_of(&store, &dir_fp))).unwrap();
+
+        complete.sort();
+        let listed = store.complete_fingerprints().unwrap();
+        assert_eq!(
+            listed, complete,
+            "only the four finished items, in byte order"
+        );
+        assert!(listed.windows(2).all(|w| w[0] < w[1]));
+        assert!(!listed.contains(&partial));
+        assert!(!listed.contains(&dir_fp));
+
+        // Finishing the partial item makes it complete.
+        store.write(&partial, 5, b" arriving").unwrap();
+        assert_eq!(
+            store.finish(&partial, 14).unwrap(),
+            wire::CustodyStatus::Stored
+        );
+        complete.push(partial);
+        complete.sort();
+        assert_eq!(store.complete_fingerprints().unwrap(), complete);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn complete_fingerprints_of_a_missing_directory_is_an_error() {
+        let d = temp_dir("helpers-gone");
+        let store = ItemStore::open(&d).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        assert!(store.complete_fingerprints().is_err());
+    }
+
+    #[test]
+    fn type_name_names_every_message_type_and_falls_back_to_unknown() {
+        let named = [
+            (HELLO, "HELLO"),
+            (OFFER, "OFFER"),
+            (WANT, "WANT"),
+            (ITEM, "ITEM"),
+            (END, "END"),
+            (CUSTODY, "CUSTODY"),
+            (BYE, "BYE"),
+            (PROGRESS, "PROGRESS"),
+            (ERROR, "ERROR"),
+        ];
+        for (t, name) in named {
+            assert_eq!(type_name(t), name, "type {t:#04x}");
+        }
+        // Every other byte is unknown, including the gaps between the
+        // defined types and the top of the range.
+        for t in 0..=u8::MAX {
+            if !named.iter().any(|(n, _)| *n == t) {
+                assert_eq!(type_name(t), "unknown", "type {t:#04x}");
+            }
+        }
+    }
+}
+
 // --- CUSTODY Stored only after the item is durable (station #251) ------------
 
 /// Station #251: every CUSTODY Stored a side writes must come after the
