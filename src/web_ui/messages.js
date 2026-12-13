@@ -140,6 +140,7 @@ const MESSAGES = [
   "not reported",
   "last custody record {0}",
   "{0} (observer failing)",
+  "{0} (read failing)",
   "{0}: {1}",
   "Status. {0}. Open status detail.",
   "Status not available. Open status detail.",

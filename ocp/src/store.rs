@@ -241,7 +241,10 @@ impl ItemStore {
     /// [`confirm_offered`](Self::confirm_offered) without writing: the
     /// status it would give, or `None` when it would first have to record the
     /// item's metadata (a held item that has none). For a 0.3 responder
-    /// before the OFFER is authenticated (ADR-026 §2).
+    /// before the OFFER is authenticated (ADR-026 §2). Before answering
+    /// Stored it syncs the directory, as `confirm_offered` does: the item may
+    /// have been renamed in a session that crashed before its directory sync.
+    /// The sync writes nothing the peer chose.
     pub(crate) fn peek_offered(&self, e: &OfferEntry) -> io::Result<Option<CustodyStatus>> {
         if fs::metadata(self.complete_path(&e.fp))?.len() != e.size {
             return Ok(Some(CustodyStatus::Mismatch));
@@ -250,14 +253,31 @@ impl ItemStore {
             Ok(metadata) if metadata != [e.band, u8::from(e.sealed())] => {
                 Ok(Some(CustodyStatus::Refused))
             }
-            Ok(_) => Ok(Some(CustodyStatus::Stored)),
+            Ok(_) => {
+                sync_dir(&self.dir)?;
+                durable(&self.dir, &e.fp);
+                Ok(Some(CustodyStatus::Stored))
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_offered(&self, e: &OfferEntry) -> io::Result<CustodyStatus> {
-        self.finish_item(&e.fp, e.size, Some(e))
+        self.finish_item(&e.fp, e.size, Some(e), None)
+    }
+
+    /// As [`finish_offered`](Self::finish_offered), and once the bytes are
+    /// verified `check` reads them before anything is published: `false`
+    /// discards the bytes and gives [`CustodyStatus::Refused`], so no copy,
+    /// metadata or custody is kept (station #270). `None` is `finish_offered`.
+    pub(crate) fn finish_offered_checked(
+        &self,
+        e: &OfferEntry,
+        check: Option<crate::session::Check<'_>>,
+    ) -> io::Result<CustodyStatus> {
+        self.finish_item(&e.fp, e.size, Some(e), check)
     }
 
     /// A verified copy is held.
@@ -302,7 +322,7 @@ impl ItemStore {
     /// [`CustodyStatus::Stored`] returned. On mismatch the bytes are
     /// discarded.
     pub fn finish(&self, fp: &Fingerprint, size: u64) -> io::Result<CustodyStatus> {
-        self.finish_item(fp, size, None)
+        self.finish_item(fp, size, None, None)
     }
 
     fn finish_item(
@@ -310,6 +330,7 @@ impl ItemStore {
         fp: &Fingerprint,
         size: u64,
         offer: Option<&OfferEntry>,
+        check: Option<crate::session::Check<'_>>,
     ) -> io::Result<CustodyStatus> {
         let part = self.part_path(fp);
         let mut data = Vec::new();
@@ -327,6 +348,12 @@ impl ItemStore {
             return Ok(CustodyStatus::Mismatch);
         }
         crash_point("verified");
+        if let (Some(e), Some(check)) = (offer, check) {
+            if !check(e, &data) {
+                let _ = fs::remove_file(&part);
+                return Ok(CustodyStatus::Refused);
+            }
+        }
         if size == 0 {
             File::create(&part)?.sync_all()?;
         }

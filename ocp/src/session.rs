@@ -757,6 +757,16 @@ pub fn want_all(_: &OfferEntry) -> bool {
 /// report says [`PeerAuthStatus::Authenticated`], or be dropped.
 pub type Admit<'a> = &'a (dyn Fn(&OfferEntry) -> bool + Send + Sync);
 
+/// Receiver content check (station #270): called with the bytes of an item
+/// that has just arrived complete and fingerprint-verified, before its
+/// custody record is chosen. `false` refuses it: CUSTODY 2, and the bytes
+/// are discarded, so the sender keeps its copy and can retry or bounce. A
+/// Station uses it to refuse an item it could never deliver (for example an
+/// unknown mail-item version) instead of giving CUSTODY 0 and setting it
+/// aside later. Items already held complete are not checked again, and a
+/// relay that forwards items it does not read sets none.
+pub type Check<'a> = &'a (dyn Fn(&OfferEntry, &[u8]) -> bool + Send + Sync);
+
 /// Where received items go, and which offered items to take.
 #[derive(Clone, Copy)]
 pub struct Inbox<'a> {
@@ -764,6 +774,8 @@ pub struct Inbox<'a> {
     pub select: Select<'a>,
     /// `None` admits every selected item (no limits).
     pub admit: Option<Admit<'a>>,
+    /// `None` keeps every verified item (no content check).
+    pub check: Option<Check<'a>>,
 }
 
 impl<'a> Inbox<'a> {
@@ -772,6 +784,7 @@ impl<'a> Inbox<'a> {
             store,
             select: &want_all,
             admit: None,
+            check: None,
         }
     }
 
@@ -780,6 +793,14 @@ impl<'a> Inbox<'a> {
         Self {
             admit: Some(admit),
             ..Self::all(store)
+        }
+    }
+
+    /// This inbox with a content check (station #270).
+    pub fn checking(self, check: Check<'a>) -> Self {
+        Self {
+            check: Some(check),
+            ..self
         }
     }
 }
@@ -821,6 +842,7 @@ fn plan_wants(
         store,
         select,
         admit,
+        check,
     } = inbox;
     let mut p = Plan::default();
     let mut first_of: HashMap<Fingerprint, u64> = HashMap::new();
@@ -848,7 +870,7 @@ fn plan_wants(
         if !store.is_complete(&e.fp) && store.have(&e.fp) >= e.size {
             // Every byte arrived but the session broke before verification,
             // or a zero-length item. A mismatch discards and re-wants.
-            let st = store.finish_offered(e)?;
+            let st = store.finish_offered_checked(e, check)?;
             // A zero-length item is settled here either way: CUSTODY 0 only
             // when its fingerprint is that of the empty string, else 1.
             if st == CustodyStatus::Refused || e.size == 0 {
@@ -906,6 +928,7 @@ fn plan_wants(
 /// (index, status, repeat); duplicates share the record.
 fn settle_deferred(
     store: &ItemStore,
+    check: Option<Check<'_>>,
     offer: &[OfferEntry],
     plan: &Plan,
 ) -> std::io::Result<Vec<(u64, CustodyStatus, bool)>> {
@@ -916,7 +939,7 @@ fn settle_deferred(
             let st = store.confirm_offered(e)?;
             (st, st == CustodyStatus::Stored)
         } else {
-            (store.finish_offered(e)?, false)
+            (store.finish_offered_checked(e, check)?, false)
         };
         out.push((i, st, repeat));
         for &d in plan.followers.get(&i).into_iter().flatten() {
@@ -950,6 +973,7 @@ const STREAM_PIECE: usize = 4096;
 async fn receive_items<R, W>(
     link: &mut Link<R, W>,
     store: Option<&ItemStore>,
+    check: Option<Check<'_>>,
     offer: &[OfferEntry],
     plan: &mut Plan,
     progress_every: Duration,
@@ -995,7 +1019,7 @@ where
                         *progress_sent += 1;
                     }
                     if end == e.size {
-                        let st = store.finish_offered(e).map_err(io_stop)?;
+                        let st = store.finish_offered_checked(e, check).map_err(io_stop)?;
                         plan.expect.remove(&c.index);
                         done.push((c.index, st));
                         for &d in plan.followers.get(&c.index).into_iter().flatten() {
@@ -1058,7 +1082,7 @@ where
                     }
                 }
                 if end == e.size {
-                    let st = store.finish_offered(e).map_err(io_stop)?;
+                    let st = store.finish_offered_checked(e, check).map_err(io_stop)?;
                     plan.expect.remove(&index);
                     done.push((index, st));
                     for &d in plan.followers.get(&index).into_iter().flatten() {
@@ -1588,13 +1612,14 @@ where
         }
     }
     // 0.3: now that the OFFER is authenticated, settle what was deferred.
-    let settled = settle_deferred(inbox.store, &offer, &plan).map_err(io_stop)?;
+    let settled = settle_deferred(inbox.store, inbox.check, &offer, &plan).map_err(io_stop)?;
 
     // ITEM stream until END
     link.set_phase("items");
     let done = receive_items(
         link,
         Some(inbox.store),
+        inbox.check,
         &offer,
         &mut plan,
         cfg.progress_every,
@@ -2010,6 +2035,7 @@ where
         let done = receive_items(
             link,
             inbox.map(|ib| ib.store),
+            inbox.and_then(|ib| ib.check),
             &offer,
             &mut plan,
             cfg.progress_every,

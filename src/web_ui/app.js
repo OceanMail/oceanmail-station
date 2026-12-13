@@ -484,9 +484,11 @@ function barText(key, ind, now) {
   if (key === "grid") {
     // Name the source and claim nothing more (Primary's ruling on #361,
     // same wording as Desktop): no record is "not reported", never "no
-    // contact".
+    // contact". A failing read says so in words too, not only in colour
+    // (SW-19), as the queued indicator does.
     const at = ind.observed_at_unix;
-    return at === null || at === undefined ? t("not reported") : t("last custody record {0}", hhmmZ(at));
+    const text = at === null || at === undefined ? t("not reported") : t("last custody record {0}", hhmmZ(at));
+    return ind.state === "failing" ? t("{0} (read failing)", text) : text;
   }
   if (ind.state === "not_yet") return t("NOT YET");
   if (ind.state === "not_configured") return t("not configured");

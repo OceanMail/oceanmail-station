@@ -1255,11 +1255,13 @@ async fn selection_leaves_items_offered_for_later() {
         store: &cstore,
         select: &small,
         admit: None,
+        check: None,
     };
     let ri = Inbox {
         store: &rstore,
         select: &small,
         admit: None,
+        check: None,
     };
     let (c, r) = exchange(&ccfg, &up, Some(ci), &rcfg, ri, &down).await;
     assert_eq!(c.end, SessionEnd::Complete);
@@ -3116,6 +3118,187 @@ async fn q40_no_pin_without_a_valid_key_or_under_off() {
     cleanup(&kd);
 }
 
+// --- Receiver content check (station #270) -----------------------------------
+
+/// Station #270: a receiver content check refuses an item it could never
+/// deliver with CUSTODY 2 and keeps none of its bytes.
+mod content_check {
+    use super::*;
+
+    /// Refuses an item whose first byte is 0xBB (`item(_, 0xBB, _)`).
+    fn readable(_: &OfferEntry, d: &[u8]) -> bool {
+        d.first() != Some(&0xBB)
+    }
+
+    fn fp(it: &OutItem) -> wire::Fingerprint {
+        wire::fingerprint(&it.data)
+    }
+
+    /// Names in `dir` that start with the item's fingerprint: its copy, its
+    /// partial and its metadata.
+    fn files_for(dir: &Path, it: &OutItem) -> Vec<String> {
+        let hex: String = fp(it).iter().map(|b| format!("{b:02x}")).collect();
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&hex))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn unreadable_items_get_custody_2_on_both_paths_and_nothing_is_kept() {
+        let (cd, rd) = (temp_dir("chk-c"), temp_dir("chk-r"));
+        let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+        // Up: answered by the responder. Down: pulled by the caller at 0.2.
+        let up = vec![item(5_000, 1, 1), item(4_000, 0xBB, 1), item(0, 0, 1)];
+        let down = vec![item(3_000, 2, 1), item(6_000, 0xBB, 1)];
+        let ccfg = CallerConfig::new("BOAT", 1, false);
+        let rcfg = ResponderConfig::new("SHORE", 1, false);
+        let (c, r) = exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore).checking(&readable)),
+            &rcfg,
+            Inbox::all(&rstore).checking(&readable),
+            &down,
+        )
+        .await;
+        assert_eq!(c.end, SessionEnd::Complete);
+        assert_eq!(r.end, SessionEnd::Complete);
+        assert_eq!(c.version, Some((0, 2)));
+        let (st, rf) = (Some(CustodyStatus::Stored), Some(CustodyStatus::Refused));
+        assert_eq!(c.custody, vec![st, rf, st]);
+        assert_eq!(r.outbound_custody, vec![st, rf]);
+        // The refused items moved in full (the check reads whole items) and
+        // left nothing behind: no copy, no partial, no metadata.
+        assert_eq!(c.item_bytes_sent, 9_000);
+        assert_eq!(r.item_bytes_sent, 9_000);
+        for (store, dir, good, bad) in [
+            (&rstore, &rd, &up[0], &up[1]),
+            (&cstore, &cd, &down[0], &down[1]),
+        ] {
+            assert!(store.is_complete(&fp(good)));
+            assert!(!store.is_complete(&fp(bad)));
+            assert_eq!(store.have(&fp(bad)), 0);
+            assert_eq!(files_for(dir, bad), Vec::<String>::new());
+        }
+        let refused = |events: &[super::super::session::CustodyEvent]| -> Vec<u64> {
+            events
+                .iter()
+                .filter(|e| e.status == CustodyStatus::Refused)
+                .map(|e| e.index)
+                .collect()
+        };
+        assert_eq!(refused(&r.custody_given), vec![1]);
+        assert_eq!(refused(&c.custody_given), vec![1]);
+
+        // The sender kept them, so a later session can try again: with no
+        // check (the default) the same items are stored as before #270.
+        let (c, r) = exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore)),
+            &rcfg,
+            Inbox::all(&rstore),
+            &down,
+        )
+        .await;
+        assert!(c.all_stored(), "{:?}", c.custody);
+        assert_eq!(r.outbound_custody, vec![st, st]);
+        assert!(rstore.is_complete(&fp(&up[1])));
+        assert!(cstore.is_complete(&fp(&down[1])));
+        cleanup(&cd);
+        cleanup(&rd);
+    }
+
+    #[tokio::test]
+    async fn partials_resume_unchanged_and_an_unreadable_one_is_dropped() {
+        let (cd, rd) = (temp_dir("chk-pc"), temp_dir("chk-pr"));
+        let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+        let good = item(8_000, 3, 1);
+        let bad = item(8_000, 0xBB, 1);
+        let held_bad = item(2_000, 0xBB, 1);
+        // Half of each item arrived in an earlier session; every byte of
+        // `held_bad` arrived but was never verified (settled without a
+        // transfer).
+        rstore.write(&fp(&good), 0, &good.data[..4_000]).unwrap();
+        rstore.write(&fp(&bad), 0, &bad.data[..4_000]).unwrap();
+        rstore.write(&fp(&held_bad), 0, &held_bad.data).unwrap();
+        let up = vec![good.clone(), bad.clone(), held_bad.clone()];
+        let ccfg = CallerConfig::new("BOAT", 1, false);
+        let rcfg = ResponderConfig::new("SHORE", 1, false);
+        let (c, r) = exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore)),
+            &rcfg,
+            Inbox::all(&rstore).checking(&readable),
+            &[],
+        )
+        .await;
+        assert_eq!(c.end, SessionEnd::Complete);
+        assert_eq!(r.end, SessionEnd::Complete);
+        let (st, rf) = (Some(CustodyStatus::Stored), Some(CustodyStatus::Refused));
+        assert_eq!(c.custody, vec![st, rf, rf]);
+        // Resume moved only the missing halves; `held_bad` moved nothing.
+        assert_eq!(c.item_bytes_sent, 8_000);
+        assert!(rstore.is_complete(&fp(&good)));
+        for it in [&bad, &held_bad] {
+            assert!(!rstore.is_complete(&fp(it)));
+            assert_eq!(files_for(&rd, it), Vec::<String>::new());
+        }
+        cleanup(&cd);
+        cleanup(&rd);
+    }
+
+    #[tokio::test]
+    async fn v0_3_responder_checks_transferred_and_deferred_items() {
+        let (kd, n0, n1) = lab_pair("v03-chk", now_secs());
+        let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+        let st = stores("v03-chk");
+        let good = item(3_000, 4, 1);
+        let bad = item(3_000, 0xBB, 1);
+        let held_bad = item(1_000, 0xBB, 1);
+        // Every byte of `held_bad` is held but unverified: a 0.3 responder
+        // settles it only once the OFFER is authenticated.
+        st.responder
+            .write(&fp(&held_bad), 0, &held_bad.data)
+            .unwrap();
+        let items = vec![good.clone(), bad.clone(), held_bad.clone()];
+        let (a, b) = duplex(1 << 16);
+        let (ar, aw) = split(a);
+        let (br, bw) = split(b);
+        let (c, r) = tokio::join!(
+            call_exchange(&ccfg, &items, None, LinkSignals::default(), ar, aw),
+            respond_exchange(
+                &rcfg,
+                Inbox::all(&st.responder).checking(&readable),
+                &[],
+                LinkSignals::default(),
+                br,
+                bw
+            ),
+        );
+        let c = c.expect("items accepted");
+        assert_eq!(c.version, Some((0, 3)));
+        assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+        assert_eq!(r.end, SessionEnd::Complete, "{}", r.end);
+        let (s, rf) = (Some(CustodyStatus::Stored), Some(CustodyStatus::Refused));
+        assert_eq!(c.custody, vec![s, rf, rf]);
+        assert!(st.responder.is_complete(&fp(&good)));
+        for it in [&bad, &held_bad] {
+            assert!(!st.responder.is_complete(&fp(it)));
+            assert_eq!(st.responder.have(&fp(it)), 0);
+        }
+        for d in &st.dirs {
+            cleanup(d);
+        }
+        cleanup(&kd);
+    }
+}
+
 // Station #223: the small store and wire helpers the first coverage report
 // (#120) showed at 0%: `ItemStore::complete_fingerprints`, `ItemStore::dir`
 // and `wire::type_name`.
@@ -3268,11 +3451,32 @@ mod custody_after_durable {
     type Sent = Arc<Mutex<Vec<(Vec<(u64, CustodyStatus)>, u64)>>>;
 
     /// Passes bytes through and stamps each CUSTODY frame once its last
-    /// byte is written. Frames below 0.3 are type, varint length, body.
+    /// byte is written. A frame is type, varint length, body; from frame
+    /// `tagged_from` on (0.3: after the HELLO) every frame but ERROR also
+    /// carries a [`wire::TAG_LEN`]-byte tag after its body.
     struct Stamp<W> {
         inner: W,
         buf: Vec<u8>,
         sent: Sent,
+        frames: usize,
+        tagged_from: usize,
+    }
+
+    impl<W> Stamp<W> {
+        /// Frames below 0.3: never tagged.
+        fn untagged(inner: W, sent: Sent) -> Self {
+            Self::tagged_from(inner, sent, usize::MAX)
+        }
+
+        fn tagged_from(inner: W, sent: Sent, tagged_from: usize) -> Self {
+            Stamp {
+                inner,
+                buf: Vec::new(),
+                sent,
+                frames: 0,
+                tagged_from,
+            }
+        }
     }
 
     fn varint(b: &[u8]) -> Option<(u64, usize)> {
@@ -3297,16 +3501,19 @@ mod custody_after_durable {
             if let Poll::Ready(Ok(n)) = r {
                 this.buf.extend_from_slice(&data[..n]);
                 while let Some((len, k)) = this.buf.get(1..).and_then(varint) {
-                    let end = 1 + k + len as usize;
+                    let body_end = 1 + k + len as usize;
+                    let tag = this.frames >= this.tagged_from && this.buf[0] != wire::ERROR;
+                    let end = body_end + if tag { wire::TAG_LEN } else { 0 };
                     if this.buf.len() < end {
                         break;
                     }
                     if this.buf[0] == wire::CUSTODY {
-                        let recs = wire::decode_custody(&this.buf[1 + k..end]).unwrap();
+                        let recs = wire::decode_custody(&this.buf[1 + k..body_end]).unwrap();
                         let at = durability::tick();
                         this.sent.lock().unwrap().push((recs, at));
                     }
                     this.buf.drain(..end);
+                    this.frames += 1;
                 }
             }
             r
@@ -3365,16 +3572,8 @@ mod custody_after_durable {
         let (a, b) = duplex(1 << 20);
         let (ar, aw) = split(a);
         let (br, bw) = split(b);
-        let aw = Stamp {
-            inner: aw,
-            buf: Vec::new(),
-            sent: c_sent.clone(),
-        };
-        let bw = Stamp {
-            inner: bw,
-            buf: Vec::new(),
-            sent: r_sent.clone(),
-        };
+        let aw = Stamp::untagged(aw, c_sent.clone());
+        let bw = Stamp::untagged(bw, r_sent.clone());
         let (c, r) = tokio::join!(
             call_exchange(
                 ccfg,
@@ -3453,5 +3652,53 @@ mod custody_after_durable {
                 cleanup(d);
             }
         }
+    }
+
+    /// A 0.3 responder answers a held item from `peek_offered` while the
+    /// OFFER is not yet authenticated (a replayed first flight here). That
+    /// CUSTODY Stored must also come after the directory sync, as
+    /// `confirm_offered` does: an item renamed in a session that crashed
+    /// before `dir-synced` may not be on disk yet.
+    #[tokio::test]
+    async fn unauthenticated_0_3_answer_for_a_held_item_comes_after_the_sync() {
+        let (kd, n0, n1) = lab_pair("cad-03", now_secs());
+        let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+        let held = item(200, 8, 1);
+        let up = vec![held.clone()];
+        // The caller's first flight (HELLO and OFFER), recorded off the link.
+        let mut flight = Vec::new();
+        let _ = call_exchange(
+            &ccfg,
+            &up,
+            None,
+            LinkSignals::default(),
+            &b""[..],
+            &mut flight,
+        )
+        .await;
+        let dir = temp_dir("cad-03");
+        let store = ItemStore::open(&dir).unwrap();
+        let fp = wire::fingerprint(&held.data);
+        store.write(&fp, 0, &held.data).unwrap();
+        assert_eq!(
+            store.finish_offered(&held.entry()).unwrap(),
+            CustodyStatus::Stored
+        );
+        let sent = Sent::default();
+        let start = durability::tick();
+        let rep = respond_exchange(
+            &rcfg,
+            Inbox::all(&store),
+            &[],
+            LinkSignals::default(),
+            &flight[..],
+            Stamp::tagged_from(Vec::new(), sent.clone(), 1),
+        )
+        .await;
+        assert_eq!(rep.version, Some((0, 3)));
+        assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert_eq!(check_stored_after_durable(&sent, &up, &store, start), 1);
+        cleanup(&dir);
+        cleanup(&kd);
     }
 }
