@@ -48,10 +48,6 @@ pub struct StoredItem {
     pub sealed: bool,
 }
 
-/// A receiver's check of a verified item's bytes (station #270); see
-/// [`crate::session::Check`].
-pub(crate) type ContentCheck<'a> = &'a (dyn Fn(&OfferEntry, &[u8]) -> bool + Send + Sync);
-
 /// Verified items and paths that failed payload or metadata verification.
 pub type CompleteItems = (Vec<StoredItem>, Vec<PathBuf>);
 
@@ -227,7 +223,7 @@ impl ItemStore {
     pub(crate) fn finish_offered_checked(
         &self,
         e: &OfferEntry,
-        check: Option<ContentCheck<'_>>,
+        check: Option<crate::session::Check<'_>>,
     ) -> io::Result<CustodyStatus> {
         self.finish_item(&e.fp, e.size, Some(e), check)
     }
@@ -282,7 +278,7 @@ impl ItemStore {
         fp: &Fingerprint,
         size: u64,
         offer: Option<&OfferEntry>,
-        check: Option<ContentCheck<'_>>,
+        check: Option<crate::session::Check<'_>>,
     ) -> io::Result<CustodyStatus> {
         let part = self.part_path(fp);
         let mut data = Vec::new();

@@ -3382,7 +3382,9 @@ mod mail_item_tests {
                 policy: DeliveryPolicy::accept_all(),
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
-                limits: InboundLimits::OFF,
+                // The production default: with limits off, `admit` keeps no
+                // offers, so the `.offered` check below could not fail.
+                limits: InboundLimits::DEFAULT,
             };
             for d in [s.out(peer), s.sent(peer), s.inbox(), s.state()] {
                 fs::create_dir_all(d).unwrap();
