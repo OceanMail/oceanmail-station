@@ -525,9 +525,11 @@ pub fn initialize_station(db_path: &Path, requested_name: &str) -> Result<Statio
     let mut connection = Connection::open(db_path)?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
     // Refuse a database from a newer build before touching it at all, so an
-    // older binary never writes into a schema it does not understand.
+    // older binary never writes into a schema it does not understand. This
+    // first check, before the journal mode is set, keeps a newer file as it
+    // was; the check inside the transaction below is the one that holds.
     refuse_newer_schema(&connection, db_path)?;
-    initialize_schema(&connection)?;
+    connection.execute_batch(STATION_CONNECTION_PRAGMAS)?;
     // BEGIN IMMEDIATE (not the default DEFERRED) so a concurrent writer
     // contends at BEGIN, where busy_timeout retries it. A deferred
     // transaction only takes a SHARED lock at its first read; if two
@@ -535,6 +537,12 @@ pub fn initialize_station(db_path: &Path, requested_name: &str) -> Result<Statio
     // lock, SQLite returns SQLITE_BUSY immediately to avoid an upgrade
     // deadlock, without ever invoking the busy handler.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Under the write lock: check the version again (another process may
+    // have upgraded the file since the check above), then create the v1
+    // tables and stamp the version in this same transaction. A refusal
+    // rolls the table creation back, so nothing is left behind (#143).
+    refuse_newer_schema(&transaction, db_path)?;
+    create_station_tables(&transaction)?;
     record_schema_version(&transaction, db_path)?;
 
     let station_id =
@@ -683,11 +691,22 @@ fn verify_v1_tables(connection: &Connection, db_path: &Path) -> Result<(), AnyEr
     Ok(())
 }
 
+/// Per-connection settings. Outside any transaction: SQLite ignores
+/// `foreign_keys` inside one, and the journal mode cannot change inside one.
+const STATION_CONNECTION_PRAGMAS: &str = "PRAGMA journal_mode=WAL;\n\
+     PRAGMA foreign_keys=ON;";
+
 fn initialize_schema(connection: &Connection) -> Result<(), AnyError> {
+    connection.execute_batch(STATION_CONNECTION_PRAGMAS)?;
+    create_station_tables(connection)
+}
+
+/// The tables `initialize_schema` owns (version 1). DDL is transactional in
+/// SQLite, so `initialize_station` runs this inside its start-up
+/// transaction, and a refused database is left without them (#143).
+fn create_station_tables(connection: &Connection) -> Result<(), AnyError> {
     connection.execute_batch(
-        "PRAGMA journal_mode=WAL;\n\
-         PRAGMA foreign_keys=ON;\n\
-         CREATE TABLE IF NOT EXISTS station_metadata (\n\
+        "CREATE TABLE IF NOT EXISTS station_metadata (\n\
              key TEXT PRIMARY KEY NOT NULL,\n\
              value TEXT NOT NULL\n\
          );\n\
@@ -1119,6 +1138,64 @@ mod tests {
         assert!(error.contains("station_metadata"), "{error}");
         assert!(error.contains("value"), "{error}");
         assert_eq!(user_version(&db), 0, "a refused database stays unversioned");
+        assert_eq!(
+            table_names(&db),
+            vec!["station_metadata".to_string()],
+            "a refused database gets none of the other v1 tables"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn table_names(db: &Path) -> Vec<String> {
+        let connection = Connection::open(db).expect("open");
+        let mut statement = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .expect("prepare");
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("names")
+    }
+
+    /// The Codex/Six race (#406 B2): another process stamps a newer version
+    /// after the first check. The start-up transaction must refuse it and
+    /// leave none of the v1 tables behind. A busy handler on the station's
+    /// connection cannot be hooked here, so the newer version is set while a
+    /// second connection holds the write lock, and released once the first
+    /// check has passed (the station waits for the lock in BEGIN IMMEDIATE).
+    #[test]
+    fn newer_version_written_before_the_lock_is_refused_with_no_tables_left() {
+        let (root, db) = schema_test_db("race");
+        let mut other = Connection::open(&db).expect("open other");
+        other
+            .execute_batch("PRAGMA journal_mode=WAL;")
+            .expect("wal");
+        let hold = other
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("hold the write lock");
+        hold.pragma_update(None, "user_version", STATION_SCHEMA_VERSION + 1)
+            .expect("newer version, not yet committed");
+
+        let db_for_station = db.clone();
+        let station = std::thread::spawn(move || initialize_station(&db_for_station, "race"));
+        // The station's first check reads the committed version (0), then
+        // waits for the write lock. Commit the newer version under it.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        hold.commit().expect("commit newer version");
+
+        let error = station
+            .join()
+            .expect("station thread")
+            .expect_err("a version stamped before the lock must be refused")
+            .to_string();
+        assert!(error.contains("refusing to start"), "{error}");
+        assert_eq!(user_version(&db), STATION_SCHEMA_VERSION + 1);
+        assert!(
+            table_names(&db).is_empty(),
+            "no v1 tables left: {:?}",
+            table_names(&db)
+        );
         let _ = fs::remove_dir_all(root);
     }
 
