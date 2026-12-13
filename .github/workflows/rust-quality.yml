@@ -44,6 +44,15 @@ jobs:
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: Clippy, all targets, warnings denied
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Rustdoc, whole workspace, warnings denied
+        # Broken intra-doc links and other doc warnings fail (station #150).
+        # Cargo's own warnings (such as a doc output collision) are checked too.
+        run: |
+          set -o pipefail
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --locked 2>&1 | tee "$RUNNER_TEMP/doc.log"
+          if grep -E '^(warning|error)' "$RUNNER_TEMP/doc.log"; then
+            echo "::error::cargo doc printed warnings"; exit 1
+          fi
       - name: Install pinned cargo-audit
         run: cargo install --locked cargo-audit --version 0.22.2
       - name: Audit Cargo.lock, warnings denied

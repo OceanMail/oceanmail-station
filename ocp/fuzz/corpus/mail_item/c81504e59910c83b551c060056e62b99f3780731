@@ -1,0 +1,9 @@
+OCEANMAIL-MAIL 2
+from arst
+rcpt b
+rcpt c@y>ttest
+rcpt c@y.tewt
+>
+rcpt @est
+
+FoZ

@@ -144,6 +144,7 @@ fn loopback_diagnostic_routes_require_station_status_read() {
         "/api/v1/queues/outbound/history",
         "/api/v1/queues/outbound/observer",
         "/api/v1/security/storage",
+        "/api/v1/status/summary",
     ] {
         let status = |token| get_as(s.port, path, token).map(|r| r.0);
         assert_eq!(status(None), Some(401), "{path} without a credential");
@@ -166,6 +167,54 @@ fn loopback_diagnostic_routes_require_station_status_read() {
         assert_eq!(code, 200);
         assert_eq!(health["status"], "ok");
     }
+}
+
+/// Station #322: the status-bar summary reports only what the Station
+/// observes. With no radio observer, no OCP spool and no Internet observer,
+/// nothing is reported as observed except the queue count once the
+/// background observer has polled; and nothing is ever "connected".
+#[test]
+fn status_summary_reports_sources_truthfully() {
+    // A spool with one custody record (at 1700000000) and one local
+    // hand-off, which is not peer contact and must not count.
+    let spool = std::env::temp_dir().join(format!("oceanmail-summary-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&spool).unwrap();
+    let fp = "ab".repeat(32);
+    std::fs::write(
+        spool.join("custody-given.jsonl"),
+        format!("{{\"ts\":1700000000,\"fp\":\"{fp}\",\"status\":0}}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        spool.join("handed-to-postfix.jsonl"),
+        format!("{{\"ts\":1800000000,\"fp\":\"{fp}\",\"evidence\":\"handed_to_postfix\"}}\n"),
+    )
+    .unwrap();
+    let s = spawn(
+        "exit 0",
+        &[("OCEANMAIL_OCP_STATE_DIR", spool.to_str().unwrap())],
+    );
+    wait_healthy(&s);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let body = loop {
+        let (code, body) = get(s.port, "/api/v1/status/summary").unwrap();
+        assert_eq!(code, 200, "{body}");
+        if body["queued"]["state"] == "observed" || Instant::now() > deadline {
+            break body;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(body["internet"]["state"], "not_yet", "{body}");
+    assert_eq!(body["internet"]["value"], serde_json::Value::Null);
+    assert_eq!(body["radio"]["state"], "not_configured", "{body}");
+    assert_eq!(body["radio"]["value"], serde_json::Value::Null);
+    assert_eq!(body["grid"]["source"], "ocp_spool_latest_custody_proxy");
+    assert_eq!(body["grid"]["state"], "observed", "{body}");
+    assert_eq!(body["grid"]["observed_at_unix"], 1_700_000_000);
+    assert_eq!(body["queued"]["state"], "observed", "{body}");
+    assert_eq!(body["queued"]["count"], 0);
+    assert!(!body.to_string().to_ascii_lowercase().contains("connected"));
+    std::fs::remove_dir_all(spool).unwrap();
 }
 
 /// Station #188: outside lab mode (`OCEANMAIL_LAB_MODE` unset) a set
@@ -261,6 +310,7 @@ fn loopback_diagnostic_routes_fail_closed_without_configured_credentials() {
         "/api/v1/queues/outbound/history",
         "/api/v1/queues/outbound/observer",
         "/api/v1/security/storage",
+        "/api/v1/status/summary",
     ] {
         for token in [None, Some(STATUS_TOKEN)] {
             assert_eq!(
@@ -343,4 +393,72 @@ fn malformed_or_zero_intervals_fail_startup() {
             sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// Raw GET on the loopback listener with extra request headers.
+fn get_raw(port: u16, path: &str, extra_headers: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra_headers}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    raw
+}
+
+/// Station web UI preview (M0): the page and its assets are served on the
+/// loopback listener without a credential, carry no Station data, and sit
+/// behind the same Host/Origin guard as the API (station #11).
+#[test]
+fn web_ui_is_served_on_loopback_without_station_data() {
+    let s = spawn("exit 0", &[]);
+    wait_healthy(&s);
+    let (_, health) = get_as(s.port, "/api/v1/health", None).unwrap();
+    let station_id = health["station_id"].as_str().unwrap().to_string();
+    for (path, ty) in [
+        ("/", "text/html"),
+        ("/ui/app.js", "text/javascript"),
+        ("/ui/style.css", "text/css"),
+    ] {
+        let raw = get_raw(s.port, path, "");
+        let lower = raw.to_ascii_lowercase();
+        assert!(raw.starts_with("HTTP/1.1 200"), "{path}: {raw}");
+        assert!(lower.contains(&format!("content-type: {ty}")), "{path}");
+        assert!(
+            lower.contains("content-security-policy: default-src 'none'"),
+            "{path}"
+        );
+        assert!(lower.contains("cache-control: no-store"), "{path}");
+        assert!(!raw.contains(&station_id), "{path} leaks the station id");
+    }
+    // SW-01: the crew pairing screen is TLS-only; plain HTTP never serves it.
+    for path in ["/pair", "/pair/app.js", "/pair/style.css"] {
+        let raw = get_raw(s.port, path, "");
+        assert!(raw.starts_with("HTTP/1.1 404"), "{path} on loopback: {raw}");
+    }
+    // The guard still refuses a browser on another site or a rebound Host.
+    let cross = get_raw(s.port, "/", "Origin: http://evil.example\r\n");
+    assert!(cross.starts_with("HTTP/1.1 403"), "{cross}");
+    let mut stream = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: station.example\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut rebound = String::new();
+    stream.read_to_string(&mut rebound).unwrap();
+    assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
+    // Data routes are unchanged: still 401 without a credential.
+    assert_eq!(
+        get_as(s.port, "/api/v1/station", None).map(|r| r.0),
+        Some(401)
+    );
 }
