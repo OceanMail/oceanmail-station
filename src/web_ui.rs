@@ -20,6 +20,7 @@ use axum::{
 
 const INDEX_HTML: &str = include_str!("web_ui/index.html");
 const APP_JS: &str = include_str!("web_ui/app.js");
+const MESSAGES_JS: &str = include_str!("web_ui/messages.js");
 const STYLE_CSS: &str = include_str!("web_ui/style.css");
 
 /// Same-origin only. `connect-src 'self'` limits the page's fetches to this
@@ -33,6 +34,7 @@ pub fn build_web_ui_router() -> Router {
     Router::new()
         .route("/", get(index))
         .route("/ui/app.js", get(app_js))
+        .route("/ui/messages.js", get(messages_js))
         .route("/ui/style.css", get(style_css))
 }
 
@@ -42,6 +44,10 @@ async fn index() -> Response {
 
 async fn app_js() -> Response {
     asset("text/javascript; charset=utf-8", APP_JS)
+}
+
+async fn messages_js() -> Response {
+    asset("text/javascript; charset=utf-8", MESSAGES_JS)
 }
 
 async fn style_css() -> Response {
@@ -79,6 +85,11 @@ mod tests {
         for (name, r, ty) in [
             ("index", index().await, "text/html; charset=utf-8"),
             ("app.js", app_js().await, "text/javascript; charset=utf-8"),
+            (
+                "messages.js",
+                messages_js().await,
+                "text/javascript; charset=utf-8",
+            ),
             ("style.css", style_css().await, "text/css; charset=utf-8"),
         ] {
             assert_eq!(r.status(), StatusCode::OK, "{name}");
@@ -105,6 +116,7 @@ mod tests {
         for (name, text) in [
             ("index.html", INDEX_HTML),
             ("app.js", APP_JS),
+            ("messages.js", MESSAGES_JS),
             ("style.css", STYLE_CSS),
         ] {
             for bad in ["http://", "https://", "//cdn", "@import", "url("] {
@@ -131,6 +143,13 @@ mod tests {
             );
         }
         assert!(INDEX_HTML.contains(r#"<script src="/ui/app.js" defer></script>"#));
+        // The catalogue loads first: deferred scripts run in document order.
+        assert!(
+            INDEX_HTML
+                .find(r#"<script src="/ui/messages.js" defer></script>"#)
+                .unwrap()
+                < INDEX_HTML.find(r#"<script src="/ui/app.js""#).unwrap()
+        );
     }
 
     #[test]
@@ -167,11 +186,13 @@ mod tests {
         // Primary's ruling on #361 (Desktop's wording): "last custody
         // record HH:MMZ", or "not reported" with no record. Never "last
         // contact" or "no contact": a custody record is not proof of contact.
-        assert!(APP_JS.contains("\"last custody record \""));
-        assert!(APP_JS.contains("\"not reported\""));
-        let lower = APP_JS.to_ascii_lowercase();
-        for bad in ["connected", "online", "last contact", "no contact recorded"] {
-            assert!(!lower.contains(bad), "app.js says {bad}");
+        assert!(APP_JS.contains("t(\"last custody record {0}\""));
+        assert!(APP_JS.contains("t(\"not reported\")"));
+        for (name, text) in [("app.js", APP_JS), ("messages.js", MESSAGES_JS)] {
+            let lower = text.to_ascii_lowercase();
+            for bad in ["connected", "online", "last contact", "no contact recorded"] {
+                assert!(!lower.contains(bad), "{name} says {bad}");
+            }
         }
     }
 
@@ -258,10 +279,17 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(out["failedTitle"], "Status not available");
     }
 
-    /// Runs `harness` in Node with app.js on its stdin and returns the JSON
+    /// Runs `harness` in Node with messages.js and app.js on its stdin
+    /// (one script) and returns the JSON
     /// it prints. `None` when `node` is missing locally; in CI (`CI` set) a
     /// missing `node` fails the test instead.
     fn run_app_js_in_node(harness: &str) -> Option<serde_json::Value> {
+        run_node_with_stdin(harness, &format!("{MESSAGES_JS}\n{APP_JS}"))
+    }
+
+    /// Runs `harness` in Node with `stdin` on its stdin; as
+    /// `run_app_js_in_node` otherwise.
+    fn run_node_with_stdin(harness: &str, stdin: &str) -> Option<serde_json::Value> {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let child = Command::new("node")
@@ -285,7 +313,7 @@ process.stdout.write(JSON.stringify(out));
             .stdin
             .take()
             .unwrap()
-            .write_all(APP_JS.as_bytes())
+            .write_all(stdin.as_bytes())
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(
@@ -304,12 +332,12 @@ process.stdout.write(JSON.stringify(out));
         // collapsed, so every link keeps its accessible name.
         let start = INDEX_HTML.find(r#"<nav id="side-nav""#).expect("side nav");
         let nav = &INDEX_HTML[start..start + INDEX_HTML[start..].find("</nav>").unwrap()];
-        assert!(nav.contains(r#"aria-label="Views""#));
+        assert!(nav.contains(r#"aria-label="Views" data-i18n-attr="aria-label""#));
         assert!(nav.contains(
             r#"<button type="button" id="nav-toggle" class="nav-toggle" aria-controls="side-nav" aria-expanded="true">"#
         ));
         // Fixed name: the state is only in aria-expanded (Baltar N2 on #394).
-        assert!(nav.contains(r#"<span class="nav-label">Menu</span>"#));
+        assert!(nav.contains(r#"<span class="nav-label" data-i18n>Menu</span>"#));
         for (id, label) in [
             ("nav-dashboard", "Dashboard"),
             ("nav-overview", "Details"),
@@ -325,7 +353,9 @@ process.stdout.write(JSON.stringify(out));
                 "{id}"
             );
             assert!(
-                link.contains(&format!(r#"<span class="nav-label">{label}</span>"#)),
+                link.contains(&format!(
+                    r#"<span class="nav-label" data-i18n>{label}</span>"#
+                )),
                 "{id}"
             );
         }
@@ -704,7 +734,7 @@ const nodes = {};
 const classes = new Set();
 Object.assign(doc, {
   getElementById(id) { return nodes[id] || (nodes[id] = make("x")); }, addEventListener() {},
-  createElement: make, createTextNode(t) { return { t }; },
+  createElement: make, createTextNode(t) { return { t }; }, documentElement: make("html"),
   body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
     add(c) { classes.add(c); }, remove(c) { classes.delete(c); } } },
 });
@@ -764,6 +794,13 @@ const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementByI
   clock = t0 + 180;
   await ctx.load();
   out.stillDown = snap();
+  // #430 review: a language change while offline redraws the kept views,
+  // the bar and the banner at once, in the new language.
+  const relocalized = ctx.changeLanguage("qps-plocm");
+  out.rtl = Object.assign(snap(), { view: txt(view()) });
+  await relocalized;
+  await ctx.changeLanguage("en");
+  out.ltr = Object.assign(snap(), { view: txt(view()) });
   clock = t0 + 240; mode = "ok";
   await ctx.load();
   out.back = snap();
@@ -818,6 +855,23 @@ const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementByI
         );
         // "Since" stays at the first failure while it lasts.
         assert_eq!(out["stillDown"]["banner"], down["banner"]);
+        // A language change while offline: the kept views, the bar and the
+        // banner switch at once (the RTL test locale wraps every string in
+        // U+202E), and switch back the same way.
+        let rtl = &out["rtl"];
+        for key in ["view", "banner", "bar", "refreshed"] {
+            let text = rtl[key].as_str().unwrap();
+            assert!(text.contains('\u{202e}'), "{key}: {text}");
+        }
+        assert_eq!(rtl["offline"], true);
+        // The bar's last-known status inside the label is redrawn too, not
+        // only the "Offline" wording around it.
+        let spoken = rtl["bar"].as_str().unwrap();
+        assert!(spoken.contains("\u{202e}Internet\u{202c}"), "{spoken:?}");
+        let ltr = &out["ltr"];
+        assert_eq!(ltr["banner"], down["banner"]);
+        assert_eq!(ltr["bar"], down["bar"]);
+        assert_eq!(ltr["view"], out["downView"]);
         let back = &out["back"];
         assert_eq!(back["offline"], false);
         assert_eq!(back["bannerHidden"], true);
@@ -851,6 +905,252 @@ const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementByI
         assert!(main.contains(
             r#"<p id="offline-banner" class="offline-banner" role="status" hidden></p>"#
         ));
+    }
+
+    /// SW-19: the accessibility baseline, checked on every test run (so in
+    /// CI) with no new dependency. One rule set, written once in the
+    /// harness below, runs over the page (`index.html`, parsed into the
+    /// same node shape) and over every view as app.js draws it, for a good,
+    /// an empty, a failing and an unreachable Station:
+    /// - the page has `lang`, a title, one `h1`, one `main`, a named `nav`;
+    ///   ids are unique and every id reference (`for`, `aria-labelledby`,
+    ///   `aria-controls`, `aria-describedby`) points at an element;
+    /// - every link, button and summary has a name, every form control a
+    ///   label, every image `alt`, every table a caption and header cells;
+    ///   headings never skip a level and are never empty; no positive
+    ///   `tabindex`; only known `role` values;
+    /// - no colour-only state: every element coloured by state (tile, watch
+    ///   cell, tag, status bar indicator) carries text, and the same text
+    ///   never appears in two states, so the state survives without colour;
+    /// - progress exposes numbers: a `progress` or `meter` element, or a
+    ///   `progressbar` or `meter` role, needs a numeric value and digits in
+    ///   its text.
+    ///
+    /// Text contrast in both themes is `both_themes_keep_text_contrast`.
+    #[test]
+    fn page_and_views_meet_the_accessibility_baseline() {
+        const HARNESS: &str = r##"
+const vm = require("vm");
+const fs = require("fs");
+function DomNode() {}
+function make(tag) {
+  return Object.assign(Object.create(DomNode.prototype), { tag, attrs: {}, children: [], className: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    removeAttribute(k) { delete this.attrs[k]; },
+    append(...c) { this.children.push(...c); } });
+}
+// index.html into the same shape. The page is small and well formed.
+const VOID = new Set(["meta", "link", "input", "br", "img", "hr"]);
+function decode(t) {
+  return t.replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#([0-9]+);/g, (_, d) => String.fromCodePoint(+d))
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&amp;/g, "&");
+}
+function parse(html) {
+  const root = make("#document");
+  const stack = [root];
+  const re = /<!--[\s\S]*?-->|<!DOCTYPE[^>]*>|<(\/?)([a-zA-Z0-9]+)((?:\s+[^\s=>]+(?:="[^"]*")?)*)\s*>|([^<]+)/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const top = stack[stack.length - 1];
+    if (m[4] !== undefined) { top.children.push({ t: decode(m[4]) }); continue; }
+    if (!m[2]) continue;
+    const tag = m[2].toLowerCase();
+    if (m[1]) {
+      if (stack.length < 2 || top.tag !== tag) throw new Error("index.html: unexpected </" + tag + "> inside <" + top.tag + ">");
+      stack.pop();
+      continue;
+    }
+    const n = make(tag);
+    for (const a of m[3].matchAll(/([^\s=>]+)(?:="([^"]*)")?/g)) {
+      if (a[1] === "class") n.className = a[2]; else n.attrs[a[1]] = a[2] === undefined ? "" : decode(a[2]);
+    }
+    top.children.push(n);
+    if (!VOID.has(tag)) stack.push(n);
+  }
+  if (stack.length !== 1) throw new Error("index.html: <" + stack[stack.length - 1].tag + "> not closed");
+  return root;
+}
+function walk(n, f) { if (n && n.tag) { f(n); n.children.forEach((c) => walk(c, f)); } }
+// Accessible name, simplified: aria-label wins, aria-hidden text is skipped.
+function name(n) {
+  if (n.t !== undefined) return n.t;
+  if (n.attrs["aria-hidden"] === "true") return "";
+  if (n.attrs["aria-label"]) return n.attrs["aria-label"];
+  return n.children.map(name).join("");
+}
+const ROLES = new Set(["status", "alert", "region", "group", "list", "listitem", "note", "progressbar", "meter"]);
+const problems = [];
+const states = new Map(); // family -> text -> kind
+function noteState(where, family, kind, text) {
+  text = text.replace(/\s+/g, " ").trim();
+  if (!text) { problems.push(where + ": " + family + "-" + kind + " has no text, only colour"); return; }
+  const seen = states.get(family) || new Map();
+  states.set(family, seen);
+  const was = seen.get(text);
+  if (was && was !== kind) problems.push(where + ": \"" + text + "\" shown as both " + was + " and " + kind + " (colour only)");
+  seen.set(text, kind);
+}
+function check(where, roots, level) {
+  let last = level;
+  for (const root of roots) walk(root, (n) => {
+    const at = where + " <" + n.tag + (n.className ? "." + n.className.split(" ").join(".") : "") + ">";
+    const nm = name(n).trim();
+    const h = /^h([1-6])$/.exec(n.tag);
+    if (h) {
+      if (+h[1] > last + 1) problems.push(at + ": skips from h" + last + " to h" + h[1]);
+      if (!nm) problems.push(at + ": empty heading");
+      last = +h[1];
+    }
+    if (["a", "button", "summary"].includes(n.tag) && !nm) problems.push(at + ": no accessible name");
+    if (n.tag === "a" && !n.attrs.href) problems.push(at + ": link without href");
+    if (n.tag === "img" && !("alt" in n.attrs)) problems.push(at + ": image without alt");
+    if ("tabindex" in n.attrs && +n.attrs.tabindex > 0) problems.push(at + ": positive tabindex");
+    if ("role" in n.attrs && !ROLES.has(n.attrs.role)) problems.push(at + ": unexpected role " + n.attrs.role);
+    if (n.tag === "table") {
+      if (!n.children.some((c) => c.tag === "caption")) problems.push(at + ": table without caption");
+      let th = 0; walk(n, (c) => { if (c.tag === "th") th++; });
+      if (!th) problems.push(at + ": table without header cells");
+    }
+    if (["progress", "meter"].includes(n.tag) || ["progressbar", "meter"].includes(n.attrs.role)) {
+      const v = n.attrs["aria-valuenow"] !== undefined ? n.attrs["aria-valuenow"] : n.attrs.value;
+      if (v === undefined || !isFinite(+v)) problems.push(at + ": progress without a numeric value");
+      if (!/[0-9]/.test(nm)) problems.push(at + ": progress without a number in its text");
+    }
+    const st = /\b(tile|cell|tag|si)-(real|empty|notyet|error)\b/.exec(n.className);
+    if (st) noteState(at, st[1], st[2], st[1] === "si" ? n.children.filter((c) => c.tag).map(name).join(" ") : nm);
+  });
+}
+// ---- the page
+const [APP, PAGE] = fs.readFileSync(0, "utf8").split("\u0000");
+const page = parse(PAGE);
+const all = [];
+walk(page, (n) => all.push(n));
+const byTag = (t) => all.filter((n) => n.tag === t);
+const ids = new Map();
+for (const n of all) if (n.attrs.id !== undefined) {
+  if (ids.has(n.attrs.id)) problems.push("page: duplicate id " + n.attrs.id);
+  ids.set(n.attrs.id, n);
+}
+if (!(byTag("html")[0] || { attrs: {} }).attrs.lang) problems.push("page: <html> without lang");
+if (!byTag("title").length || !name(byTag("title")[0]).trim()) problems.push("page: no title");
+if (byTag("h1").length !== 1) problems.push("page: " + byTag("h1").length + " h1 elements, want 1");
+if (byTag("main").length !== 1) problems.push("page: " + byTag("main").length + " main elements, want 1");
+for (const nav of byTag("nav")) if (!nav.attrs["aria-label"] && !nav.attrs["aria-labelledby"]) problems.push("page: nav without a name");
+for (const n of all) for (const a of ["for", "aria-labelledby", "aria-controls", "aria-describedby"]) {
+  if (n.attrs[a] === undefined) continue;
+  for (const ref of n.attrs[a].split(/\s+/)) if (!ids.has(ref)) problems.push("page: " + a + "=\"" + ref + "\" points at nothing");
+}
+const labelled = new Set(byTag("label").map((l) => l.attrs.for).filter(Boolean));
+for (const l of byTag("label")) walk(l, (c) => { if (c !== l && c.attrs.id) labelled.add(c.attrs.id); });
+for (const n of all) if (["input", "select", "textarea"].includes(n.tag) && n.attrs.type !== "hidden"
+  && !labelled.has(n.attrs.id) && !n.attrs["aria-label"] && !n.attrs["aria-labelledby"]) problems.push("page: <" + n.tag + "#" + n.attrs.id + "> without a label");
+// The page as served, before app.js fills anything in.
+check("page", [page], 0);
+// ---- the views, as app.js draws them
+const statusNodes = {};
+const ctx = {
+  document: {
+    getElementById(id) {
+      if (!id.startsWith("sb-")) return make("x");
+      if (!statusNodes[id]) {
+        const label = make("span"); label.className = "si-label"; label.children.push({ t: id.slice(3) });
+        const value = make("span"); value.className = "si-value";
+        Object.defineProperty(value, "textContent", { set(t) { value.children = [{ t }]; } });
+        const n = make("span"); n.children.push(label, value);
+        n.querySelector = () => value;
+        statusNodes[id] = n;
+      }
+      return statusNodes[id];
+    },
+    addEventListener() {}, createElement: make, createTextNode(t) { return { t }; },
+    body: { classList: { toggle() {} } },
+  },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, window: { addEventListener() {} }, setInterval() {},
+  fetch() { return new Promise(() => {}); }, console,
+};
+ctx.Node = DomNode;
+vm.createContext(ctx);
+vm.runInContext(APP, ctx);
+const now = 1700000600;
+const ok = (route, data) => ({ route, status: 200, data });
+const no = (route, status) => ({ route, status, data: null });
+const ind = (state, extra) => Object.assign({ state, source: "s", observed_at_unix: null, value: null, note: "n" }, extra);
+const spool = (records) => ({ file_present: true, records, latest_record_at_unix: records ? now - 300 : null });
+const good = {
+  health: ok("/api/v1/health", { status: "ok" }),
+  station: ok("/api/v1/station", { station_name: "Lab", station_id: "stn-1", service_version: "0.2.0", api_version: "1", created_at_unix: now - 86400 }),
+  link: ok("/api/v1/link", { radio: { rigctld_address: "127.0.0.1:4532", last_snapshot: { frequency_hz: 14105000, mode: "PKTUSB", ptt_active: true, passband_hz: 2400 }, last_success_at_unix: now - 20, consecutive_failures: 0, note: "n" },
+    ocp_spool: { custody_received: spool(3), custody_given: spool(2), handed_to_postfix: spool(1) }, note: "n", warnings: [], not_available: ["Band split"] }),
+  queue: ok("/api/v1/queues/outbound", { entries: [{ arrival_time_unix: now - 600 }, { arrival_time_unix: null }] }),
+  history: ok("/api/v1/queues/outbound/history", { jobs: [{ queue_id: "A1", arrival_time_unix: now - 900, message_size: 2048, recipients: ["a@b"], evidence_state: "left_postfix_queue" }] }),
+  observer: ok("/api/v1/queues/outbound/observer", { mode: "poll", poll_interval_seconds: 30, last_success_at_unix: now - 10, consecutive_failures: 0, last_error: null }),
+  storage: ok("/api/v1/security/storage", { production_storage_ready: true, note: "n" }),
+};
+const empty = Object.assign({}, good, {
+  link: ok("/api/v1/link", { radio: { rigctld_address: "127.0.0.1:4532" }, ocp_spool: {}, note: "n", warnings: [], not_available: [] }),
+  queue: ok("/api/v1/queues/outbound", { entries: [] }),
+  history: ok("/api/v1/queues/outbound/history", { jobs: [] }),
+});
+const failing = Object.assign({}, good, {
+  link: ok("/api/v1/link", { radio: { rigctld_address: "127.0.0.1:4532", last_error: "timeout" }, ocp_spool: {}, note: "n", warnings: ["1 unreadable line"], not_available: [] }),
+  observer: ok("/api/v1/queues/outbound/observer", { mode: "poll", poll_interval_seconds: 30, last_success_at_unix: now - 900, consecutive_failures: 3, last_error: "boom" }),
+  storage: no("/api/v1/security/storage", 503),
+  history: no("/api/v1/queues/outbound/history", 403),
+});
+const unreachable = Object.fromEntries(Object.entries(good).map(([k, v]) => [k, no(v.route, 0)]));
+const summaries = {
+  good: { internet: ind("not_yet"), radio: ind("observed", { value: "14.105 MHz", observed_at_unix: now - 20 }), grid: ind("observed", { observed_at_unix: now - 300 }), queued: ind("observed", { count: 2, value: "2", observed_at_unix: now - 10 }) },
+  empty: { internet: ind("not_yet"), radio: ind("not_configured"), grid: ind("no_record"), queued: ind("observed", { count: 0, value: "0", observed_at_unix: now - 10 }) },
+  failing: { internet: ind("not_yet"), radio: ind("failing"), grid: ind("failing"), queued: ind("failing", { count: 2 }) },
+};
+for (const [label, d, s] of [["good", good, summaries.good], ["empty", empty, summaries.empty], ["failing", failing, summaries.failing], ["unreachable", unreachable, null]]) {
+  check(label + " dashboard", ctx.renderDashboard(d, s, now), 1);
+  check(label + " overview", ctx.renderOverview(d, now), 1);
+  check(label + " watch", ctx.renderWatch(d, now), 1);
+  check(label + " status", ctx.renderStatus(s ? ok("/api/v1/status/summary", Object.assign({ note: "n" }, s)) : no("/api/v1/status/summary", 0), now), 1);
+  ctx.renderStatusBar(s, now);
+  check(label + " status bar", Object.values(statusNodes), 1);
+}
+process.stdout.write(JSON.stringify({ problems, families: [...states.keys()].sort(), stateTexts: [...states.values()].reduce((a, m) => a + m.size, 0) }));
+"##;
+        // messages.js and app.js, a NUL, then index.html, on the harness's
+        // stdin.
+        let Some(out) = run_node_with_stdin(
+            HARNESS,
+            &format!("{MESSAGES_JS}\n{APP_JS}\u{0}{INDEX_HTML}"),
+        ) else {
+            return;
+        };
+        let problems: Vec<String> = serde_json::from_value(out["problems"].clone()).unwrap();
+        assert!(
+            problems.is_empty(),
+            "accessibility baseline:\n{}",
+            problems.join("\n")
+        );
+        // The colour-only rule saw every family, so it ran on real output.
+        assert_eq!(
+            out["families"],
+            serde_json::json!(["cell", "si", "tag", "tile"])
+        );
+        assert!(out["stateTexts"].as_u64().unwrap() > 20, "{out}");
+        // Text is never dimmed with opacity, which would undercut the
+        // contrast test (the offline view did, at 0.6). Only 0 and 1, the
+        // visually hidden label pattern, are allowed.
+        // Any spacing before the colon counts too (Gaeta N1 on #424).
+        for (i, _) in STYLE_CSS.match_indices("opacity") {
+            let rest = STYLE_CSS[i + 7..].trim_start();
+            let Some(rest) = rest.strip_prefix(':') else {
+                continue;
+            };
+            let value = rest.trim_start();
+            let value = value.split([';', ' ', '}']).next().unwrap();
+            assert!(
+                value == "0" || value == "1",
+                "style.css sets opacity: {value}"
+            );
+        }
     }
 
     /// The custom properties declared in the CSS block that starts at
@@ -922,11 +1222,12 @@ const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementByI
     fn theme_picker_is_a_labelled_native_select() {
         let header =
             &INDEX_HTML[INDEX_HTML.find("<header").unwrap()..INDEX_HTML.find("</header>").unwrap()];
-        assert!(header.contains(r#"<label class="theme-pick" for="theme">Theme"#));
+        assert!(header
+            .contains(r#"<label class="theme-pick" for="theme"><span data-i18n>Theme</span>"#));
         for opt in [
-            r#"<option value="auto">Match system</option>"#,
-            r#"<option value="dark">Dark</option>"#,
-            r#"<option value="light">Light</option>"#,
+            r#"<option value="auto" data-i18n>Match system</option>"#,
+            r#"<option value="dark" data-i18n>Dark</option>"#,
+            r#"<option value="light" data-i18n>Light</option>"#,
         ] {
             assert!(header.contains(opt), "{opt}");
         }
@@ -974,7 +1275,8 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(out["unknown"], expect(None, "auto"));
     }
 
-    /// SW-17: runs showView, startView and setNavCollapsed in Node. Watch
+    /// SW-17: runs showView, startView, setNavCollapsed and the page's
+    /// DOMContentLoaded startup in Node. Watch
     /// and the navigation collapse are separate settings: entering or
     /// leaving Watch leaves the collapse alone, collapsing or expanding the
     /// navigation leaves Watch on, and both are kept for the tab, so a
@@ -989,21 +1291,30 @@ function node(id) {
   if (!nodes[id]) {
     const attrs = {};
     nodes[id] = { id, hidden: false, textContent: "", value: "", attrs,
-      setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return k in attrs ? attrs[k] : null; } };
+      setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return k in attrs ? attrs[k] : null; },
+      removeAttribute(k) { delete attrs[k]; }, addEventListener() {}, replaceChildren() {} };
   }
   return nodes[id];
 }
 const classes = new Set();
 const store = {};
 const loc = { hash: "" };
+let ready = null;
+let pushed = 0;
 function makeCtx() {
   const ctx = {
-    document: { getElementById: node, addEventListener() {},
+    document: { getElementById: node, documentElement: node("html"),
+      // The SW-20 startup fills the Language menu.
+      createElement() { return { setAttribute() {}, append() {} }; }, createTextNode(t) { return { t }; },
+      addEventListener(type, fn) { if (type === "DOMContentLoaded") ready = fn; },
       body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
         add(c) { classes.add(c); }, remove(c) { classes.delete(c); } } } },
     sessionStorage: { getItem(k) { return k in store ? store[k] : null; },
       setItem(k, v) { store[k] = String(v); }, removeItem(k) { delete store[k]; } },
     location: loc, window: { addEventListener() {} }, Node: function () {},
+    history: { replaceState(_s, _t, url) { loc.hash = url; }, pushState() { pushed++; } },
+    navigator: { languages: ["en"] },
+    AbortController, setTimeout() {}, clearTimeout() {},
     setInterval() {}, fetch() { return new Promise(() => {}); }, console,
   };
   vm.createContext(ctx);
@@ -1022,13 +1333,15 @@ ctx.toggleNav();
 out.expandInWatch = snap();
 ctx.toggleNav();
 out.collapseInWatch = snap();
-// Reload the tab at the bare URL: Watch and the collapse both come back.
+// Reload the tab at the bare URL and run the page's own startup:
+// Watch and the collapse both come back, with no new history entry.
 classes.clear(); loc.hash = "";
 ctx = makeCtx();
 out.startView = ctx.startView();
-ctx.setNavCollapsed(ctx.navCollapsedAtStart());
-loc.hash = "#" + out.startView; ctx.showView();
+ready();
 out.afterReload = snap();
+out.hashAfterReload = loc.hash;
+out.pushed = pushed;
 // Leaving Watch keeps the collapse and forgets Watch.
 loc.hash = "#overview"; ctx.showView();
 out.leaveWatch = snap();
@@ -1051,9 +1364,216 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(out["collapseInWatch"], state(true, true));
         assert_eq!(out["startView"], "watch");
         assert_eq!(out["afterReload"], state(true, true));
+        assert_eq!(out["hashAfterReload"], "#watch");
+        assert_eq!(out["pushed"], 0);
         assert_eq!(out["leaveWatch"], state(false, true));
         assert_eq!(out["startAfterLeave"], "dashboard");
         assert_eq!(out["urlWins"], "status");
+    }
+
+    /// SW-20: the message catalogue is complete and exact. Every string
+    /// app.js shows (`t("…")`, or `msg("…")` for a table translated where
+    /// it is shown) and every `data-i18n` text or `data-i18n-attr` value in
+    /// index.html is in MESSAGES, MESSAGES has nothing else and no
+    /// duplicates, every other `t(` takes a known variable (never a string
+    /// built on the spot), and each locale's translations use known keys
+    /// with the same placeholders.
+    #[test]
+    fn message_catalogue_matches_the_strings_in_use() {
+        let harness = format!(
+            "const PAGE = {};\n{}",
+            serde_json::to_string(INDEX_HTML).unwrap(),
+            r##"
+const vm = require("vm");
+const fs = require("fs");
+const src = fs.readFileSync(0, "utf8");
+const ctx = { console, document: { addEventListener() {} } };
+vm.createContext(ctx);
+vm.runInContext(src + "\n;globalThis.__m = { MESSAGES, LOCALES };", ctx);
+const { MESSAGES, LOCALES } = ctx.__m;
+const app = src.slice(src.indexOf("// OceanMail Station web UI, preview"));
+const used = new Set();
+for (const m of app.matchAll(/\b(?:t|msg)\("((?:[^"\\]|\\.)*)"/g)) used.add(JSON.parse('"' + m[1] + '"'));
+for (const m of PAGE.matchAll(/<\w+[^>]*\sdata-i18n(?=[\s>])[^>]*>([^<]*)</g)) used.add(m[1]);
+for (const m of PAGE.matchAll(/<[^>]*\sdata-i18n-attr="([a-z-]+)"[^>]*>/g)) {
+  const value = new RegExp("\\s" + m[1] + '="([^"]*)"').exec(m[0]);
+  used.add(value ? value[1] : "(" + m[1] + " missing)");
+}
+const listed = new Set(MESSAGES);
+const dynamic = [...app.matchAll(/\bt\((?!")([^,)]+)/g)].map((m) => m[1]).sort();
+const ph = (s) => [...s.matchAll(/\{\d+\}/g)].map((m) => m[0]).sort().join();
+const badLocales = [];
+for (const [code, l] of Object.entries(LOCALES)) {
+  if (!["ltr", "rtl"].includes(l.dir) || !l.name) badLocales.push(code + ": name or dir");
+  for (const [k, v] of Object.entries(l.strings || {})) {
+    if (!listed.has(k)) badLocales.push(code + ": unknown key " + k);
+    if (ph(k) !== ph(v)) badLocales.push(code + ": placeholders differ in " + k);
+  }
+}
+process.stdout.write(JSON.stringify({
+  missing: [...used].filter((k) => !listed.has(k)),
+  unused: MESSAGES.filter((k) => !used.has(k)),
+  duplicates: MESSAGES.filter((k, i) => MESSAGES.indexOf(k) !== i),
+  dynamic: [...new Set(dynamic)], badLocales, count: MESSAGES.length,
+}));
+"##
+        );
+        let Some(out) = run_app_js_in_node(&harness) else {
+            return;
+        };
+        for key in ["missing", "unused", "duplicates", "badLocales"] {
+            assert_eq!(out[key], serde_json::json!([]), "{key}: {out}");
+        }
+        // The only keys not written out where they are shown: table entries
+        // marked with msg(), and the page's own English text.
+        assert_eq!(
+            out["dynamic"],
+            serde_json::json!([
+                "STATE_TEXT[ind.state]",
+                "node.getAttribute(\"data-i18n-source\"",
+                "node.getAttribute(key",
+                "text",
+                "title",
+                "what",
+                "why",
+            ]),
+            "{out}"
+        );
+        assert!(out["count"].as_u64().unwrap() > 150, "{out}");
+    }
+
+    /// SW-20: renders every view in the right-to-left test locale, whose
+    /// strings are the English text reversed for display (U+202E). Any text
+    /// the operator would read that is not from the catalogue shows up
+    /// here, apart from Station data and numbers. Also: the locale sets
+    /// `dir="rtl"` and `lang` on <html>, isolates each argument (U+2068 …
+    /// U+2069) so times and routes keep their direction, and English comes
+    /// back unchanged.
+    #[test]
+    fn rtl_test_locale_covers_every_view_and_sets_dir() {
+        const HARNESS: &str = r##"
+const vm = require("vm");
+const fs = require("fs");
+function DomNode() {}
+function make(tag) {
+  return Object.assign(Object.create(DomNode.prototype), { tag, attrs: {}, children: [], className: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    removeAttribute(k) { delete this.attrs[k]; }, append(...c) { this.children.push(...c); } });
+}
+const ids = {};
+const byId = (id) => ids[id] || (ids[id] = Object.assign(make("x"), { querySelector() { return make("x"); } }));
+const html = make("html");
+const stored = [];
+const ctx = {
+  document: { getElementById: byId, documentElement: html, addEventListener() {}, createElement: make,
+    createTextNode(t) { return { t }; }, body: { classList: { toggle() {} } } },
+  sessionStorage: { getItem() { return null; }, setItem(k) { stored.push(k); }, removeItem() {} },
+  location: { hash: "" }, window: { addEventListener() {} }, setInterval() {},
+  fetch() { return new Promise(() => {}); }, console,
+};
+ctx.Node = DomNode;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+function texts(n, out) { if (n.t !== undefined) out.push(n.t); else (n.children || []).forEach((c) => texts(c, out)); return out; }
+const now = 1700000600;
+const ok = (route, data) => ({ route, status: 200, data });
+const no = (route, status) => ({ route, status, data: null });
+const ind = (state, extra) => Object.assign({ state, source: "SRC", observed_at_unix: null, value: null, note: "NOTE" }, extra);
+const spool = (records) => ({ file_present: true, records, latest_record_at_unix: now - 300 });
+const good = {
+  health: ok("/api/v1/health", { status: "ok" }),
+  station: ok("/api/v1/station", { station_name: "Lab", station_id: "stn-1", service_version: "0.2.0", api_version: "1", created_at_unix: now - 86400 }),
+  link: ok("/api/v1/link", { radio: { rigctld_address: "127.0.0.1:4532", last_error: "timeout", last_snapshot: { frequency_hz: 14105000, mode: "PKTUSB", ptt_active: true, passband_hz: 2400 }, last_success_at_unix: now - 20, consecutive_failures: 1, note: "NOTE" },
+    ocp_spool: { custody_received: spool(3), custody_given: spool(2) }, note: "NOTE", warnings: ["WARN"], not_available: ["GAP"] }),
+  queue: ok("/api/v1/queues/outbound", { entries: [{ arrival_time_unix: now - 600 }] }),
+  history: ok("/api/v1/queues/outbound/history", { jobs: [{ queue_id: "A1", arrival_time_unix: now - 900, message_size: 2048, recipients: ["a@b"], evidence_state: "left_postfix_queue" }] }),
+  observer: ok("/api/v1/queues/outbound/observer", { mode: "poll", poll_interval_seconds: 30, last_success_at_unix: now - 10, consecutive_failures: 2, last_error: "boom" }),
+  storage: ok("/api/v1/security/storage", { production_storage_ready: false, note: "NOTE" }),
+};
+const failing = Object.fromEntries(Object.entries(good).map(([k, v]) => [k, no(v.route, k === "station" ? 401 : 503)]));
+const empty = Object.assign({}, good, {
+  link: ok("/api/v1/link", { radio: {}, ocp_spool: {}, note: "NOTE", warnings: [], not_available: [] }),
+  queue: ok("/api/v1/queues/outbound", { entries: [] }),
+  history: ok("/api/v1/queues/outbound/history", { jobs: [] }),
+  observer: ok("/api/v1/queues/outbound/observer", { mode: "poll", poll_interval_seconds: 30, last_success_at_unix: null, consecutive_failures: 0, last_error: null }),
+  storage: ok("/api/v1/security/storage", { production_storage_ready: true, note: "NOTE" }),
+});
+const summary = { note: "NOTE", internet: ind("not_yet"), radio: ind("observed", { value: "14.105 MHz", observed_at_unix: now - 20 }),
+  grid: ind("observed", { observed_at_unix: now - 300 }), queued: ind("failing", { count: 2 }) };
+const data = new Set(["Lab", "stn-1", "0.2.0", "ok", "127.0.0.1:4532", "timeout", "PKTUSB", "NOTE", "WARN", "GAP", "A1",
+  "left_postfix_queue", "poll", "boom", "SRC", "rigctld", "TX", "14.105 MHz", "1970-01-01T00:00:00.000Z"]);
+const out = { english: ctx.t("Oldest {0}", "5 min ago"), lang: null, dir: null, leaks: [] };
+out.picked = [ctx.pickLocale(["fr-CA", "en-GB"]), ctx.pickLocale(["ar"]), ctx.pickLocale([])];
+ctx.applyLocale("qps-plocm");
+out.lang = html.attrs.lang; out.dir = html.attrs.dir;
+out.arg = ctx.t("Oldest {0}", "5 min ago");
+const all = [];
+for (const d of [good, empty, failing]) {
+  for (const nodes of [ctx.renderDashboard(d, summary, now), ctx.renderOverview(d, now), ctx.renderWatch(d, now),
+    ctx.renderStatus(ok("/api/v1/status/summary", summary), now), ctx.renderStatus(no("/api/v1/status/summary", 0), now)]) {
+    for (const n of nodes) texts(n, all);
+  }
+}
+ctx.renderStatusBar(summary, now);
+all.push(byId("status-bar").attrs["aria-label"]);
+for (const s of all) {
+  const plain = String(s).replace(/\u2068[^\u2069]*\u2069/g, "");
+  if (plain.includes("\u202e")) continue;
+  if (/^[\s\d.:·—?()\/,-]*$/.test(plain) || data.has(plain.trim()) || /^\/api\/v1\//.test(plain.trim())
+    || /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(plain)) continue;
+  out.leaks.push(s);
+}
+ctx.applyLocale("en");
+out.back = [html.attrs.lang, html.attrs.dir, ctx.t("Oldest {0}", "5 min ago")];
+out.stored = stored;
+process.stdout.write(JSON.stringify(out));
+"##;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        assert_eq!(out["leaks"], serde_json::json!([]), "{out}");
+        assert_eq!(out["english"], "Oldest 5 min ago");
+        // Only the browser's languages pick a locale; the test locale is
+        // never picked on its own, and nothing about the choice is stored.
+        assert_eq!(out["picked"], serde_json::json!(["en", "en", "en"]));
+        assert_eq!(out["dir"], "rtl");
+        assert_eq!(out["lang"], "en");
+        assert_eq!(
+            out["arg"],
+            "\u{202e}Oldest \u{202c}\u{2068}5 min ago\u{2069}"
+        );
+        assert_eq!(
+            out["back"],
+            serde_json::json!(["en", "ltr", "Oldest 5 min ago"])
+        );
+        assert_eq!(out["stored"], serde_json::json!([]));
+    }
+
+    /// SW-20: the layout mirrors under `dir="rtl"` because the style sheet
+    /// uses logical properties only (inline start and end), never a
+    /// physical left or right; the page declares its direction and UTF-8.
+    #[test]
+    fn layout_uses_logical_properties_and_utf8() {
+        let mut css = STYLE_CSS.to_string();
+        while let Some(start) = css.find("/*") {
+            let end = start + css[start..].find("*/").unwrap() + 2;
+            css.replace_range(start..end, "");
+        }
+        for word in css.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+            for side in ["left", "right"] {
+                assert!(
+                    word != side
+                        && !word.starts_with(&format!("{side}-"))
+                        && !word.ends_with(&format!("-{side}"))
+                        && !word.contains(&format!("-{side}-")),
+                    "style.css uses a physical side: {word}"
+                );
+            }
+        }
+        assert!(INDEX_HTML.contains(r#"<html lang="en" dir="ltr">"#));
+        assert!(INDEX_HTML.contains(r#"<meta charset="utf-8">"#));
+        assert!(INDEX_HTML.contains(r#"<label class="theme-pick" for="language">"#));
+        assert!(STYLE_CSS.contains(r#"[dir="rtl"] .nav-toggle-icon"#));
     }
 
     #[test]

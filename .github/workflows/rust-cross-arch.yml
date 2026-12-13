@@ -2,9 +2,10 @@ name: Rust cross-architecture build and test
 
 # OceanMail onboard Stations are targeting ARM-based devices (aarch64), the same
 # class of hardware HERMES stations run on (Raspberry Pi). This workflow builds
-# and tests the Station daemon and evidence binaries on BOTH x86_64 and native
-# aarch64 GitHub-hosted runners, so an x86-only assumption or an architecture
-# regression is caught in CI rather than on a boat. The aarch64 runner is real
+# and tests the Station daemon and evidence binaries, and the ocp crate, on
+# BOTH x86_64 and native aarch64 GitHub-hosted runners, so an x86-only
+# assumption or an architecture regression is caught in CI rather than on a
+# boat. The aarch64 runner is real
 # ARM hardware, not emulation.
 
 on:
@@ -12,6 +13,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "ocp/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -20,6 +22,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "ocp/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -70,3 +73,17 @@ jobs:
         run: cargo build --locked --all-targets
       - name: Run tests
         run: cargo test --locked --all-targets
+      # Station #371 (ADR-028): the pinned reed-solomon-simd (OCP 0.3 FEC)
+      # runs its own test suite on this architecture, so its Neon (aarch64)
+      # and AVX2/SSSE3 (x86_64) engines are exercised on real hardware.
+      # Cargo cannot test a non-member dependency in place, so the exact
+      # pinned source that the workspace resolved is copied out and tested
+      # against the lockfile the crate ships. ocp's own smoke test
+      # (ocp/tests/fec_smoke.rs) ran in the step above.
+      - name: Test the pinned reed-solomon-simd crate
+        run: |
+          src="$(cargo metadata --locked --format-version 1 \
+            | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["manifest_path"] for p in m["packages"] if p["name"]=="reed-solomon-simd").rsplit("/",1)[0])')"
+          cp -R "$src" "$RUNNER_TEMP/reed-solomon-simd"
+          cd "$RUNNER_TEMP/reed-solomon-simd"
+          cargo test --locked

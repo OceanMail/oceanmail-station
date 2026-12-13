@@ -1,68 +1,73 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>OceanMail Station</title>
 <link rel="stylesheet" href="/ui/style.css">
+<script src="/ui/messages.js" defer></script>
 <script src="/ui/app.js" defer></script>
 </head>
 <body>
 <header class="bar">
   <div class="brand">
-    <span class="name">OceanMail Station</span>
+    <h1 class="name">OceanMail Station</h1>
     <span class="station" id="station-name">—</span>
   </div>
   <a href="#status" id="status-bar" class="status-bar">
-    <span class="si si-notyet" id="sb-internet"><span class="dot" aria-hidden="true"></span><span class="si-label">Internet</span> <span class="si-value">—</span></span>
-    <span class="si si-notyet" id="sb-radio"><span class="dot" aria-hidden="true"></span><span class="si-label">Radio</span> <span class="si-value">—</span></span>
-    <span class="si si-notyet" id="sb-grid"><span class="dot" aria-hidden="true"></span><span class="si-label">Grid</span> <span class="si-value">—</span></span>
-    <span class="si si-notyet" id="sb-queued"><span class="dot" aria-hidden="true"></span><span class="si-label">Queued</span> <span class="si-value">—</span></span>
+    <span class="si si-notyet" id="sb-internet"><span class="dot" aria-hidden="true"></span><span class="si-label" data-i18n>Internet</span> <span class="si-value">—</span></span>
+    <span class="si si-notyet" id="sb-radio"><span class="dot" aria-hidden="true"></span><span class="si-label" data-i18n>Radio</span> <span class="si-value">—</span></span>
+    <span class="si si-notyet" id="sb-grid"><span class="dot" aria-hidden="true"></span><span class="si-label" data-i18n>Grid</span> <span class="si-value">—</span></span>
+    <span class="si si-notyet" id="sb-queued"><span class="dot" aria-hidden="true"></span><span class="si-label" data-i18n>Queued</span> <span class="si-value">—</span></span>
   </a>
   <div class="session">
     <span id="refreshed" aria-live="polite">Not loaded</span>
-    <button type="button" id="refresh">Refresh</button>
-    <button type="button" id="sign-out" hidden>Forget token</button>
-    <label class="theme-pick" for="theme">Theme
+    <button type="button" id="refresh" data-i18n>Refresh</button>
+    <button type="button" id="sign-out" data-i18n hidden>Forget token</button>
+    <label class="theme-pick" for="theme"><span data-i18n>Theme</span>
       <select id="theme">
-        <option value="auto">Match system</option>
-        <option value="dark">Dark</option>
-        <option value="light">Light</option>
+        <option value="auto" data-i18n>Match system</option>
+        <option value="dark" data-i18n>Dark</option>
+        <option value="light" data-i18n>Light</option>
+      </select>
+    </label>
+    <label class="theme-pick" for="language"><span data-i18n>Language</span>
+      <select id="language">
+        <option value="en">English</option>
       </select>
     </label>
   </div>
 </header>
 
 <div class="shell">
-<nav id="side-nav" class="side-nav" aria-label="Views">
+<nav id="side-nav" class="side-nav" aria-label="Views" data-i18n-attr="aria-label">
   <button type="button" id="nav-toggle" class="nav-toggle" aria-controls="side-nav" aria-expanded="true">
-    <span class="nav-icon" id="nav-toggle-icon" aria-hidden="true">&#xAB;</span><span class="nav-label">Menu</span>
+    <span class="nav-icon" id="nav-toggle-icon" aria-hidden="true">&#xAB;</span><span class="nav-label" data-i18n>Menu</span>
   </button>
-  <a href="#dashboard" id="nav-dashboard"><span class="nav-icon" aria-hidden="true">&#x2302;</span><span class="nav-label">Dashboard</span></a>
-  <a href="#overview" id="nav-overview"><span class="nav-icon" aria-hidden="true">&#x25A6;</span><span class="nav-label">Details</span></a>
-  <a href="#watch" id="nav-watch"><span class="nav-icon" aria-hidden="true">&#x25C9;</span><span class="nav-label">Watch</span></a>
-  <a href="#status" id="nav-status"><span class="nav-icon" aria-hidden="true">&#x2261;</span><span class="nav-label">Status</span></a>
+  <a href="#dashboard" id="nav-dashboard"><span class="nav-icon" aria-hidden="true">&#x2302;</span><span class="nav-label" data-i18n>Dashboard</span></a>
+  <a href="#overview" id="nav-overview"><span class="nav-icon" aria-hidden="true">&#x25A6;</span><span class="nav-label" data-i18n>Details</span></a>
+  <a href="#watch" id="nav-watch"><span class="nav-icon" aria-hidden="true">&#x25C9;</span><span class="nav-label" data-i18n>Watch</span></a>
+  <a href="#status" id="nav-status"><span class="nav-icon" aria-hidden="true">&#x2261;</span><span class="nav-label" data-i18n>Status</span></a>
 </nav>
 
 <main>
   <p id="offline-banner" class="offline-banner" role="status" hidden></p>
   <p class="preview-note">
-    Preview (M0). Read-only. Each panel is marked
-    <span class="tag tag-real">REAL</span> (live Station data),
-    <span class="tag tag-empty">EMPTY</span> (real source, nothing recorded yet) or
-    <span class="tag tag-notyet">NOT YET</span> (no Station source yet).
-    Radio and queue state are not evidence that any message was sent, delivered or read.
+    <span data-i18n>Preview (M0). Read-only. Each panel is marked</span>
+    <span class="tag tag-real" data-i18n>REAL</span> <span data-i18n>(live Station data),</span>
+    <span class="tag tag-empty" data-i18n>EMPTY</span> <span data-i18n>(real source, nothing recorded yet) or</span>
+    <span class="tag tag-notyet" data-i18n>NOT YET</span> <span data-i18n>(no Station source yet).</span>
+    <span data-i18n>Radio and queue state are not evidence that any message was sent, delivered or read.</span>
   </p>
 
   <section id="signin" class="panel" hidden>
-    <h2>Operator credential</h2>
-    <p>Paste the laboratory operator token for this Station. It is kept only in this
-      browser tab (session storage) and sent only to this Station.</p>
+    <h2 data-i18n>Operator credential</h2>
+    <p data-i18n>Paste the laboratory operator token for this Station. It is kept only in this browser tab (session storage) and sent only to this Station.</p>
     <form id="token-form" autocomplete="off">
-      <label for="token">Token</label>
+      <label for="token" data-i18n>Token</label>
       <input id="token" name="token" type="password" spellcheck="false" required>
-      <button type="submit">Use token</button>
+      <button type="submit" data-i18n>Use token</button>
     </form>
     <p class="error" id="signin-error" role="alert"></p>
   </section>

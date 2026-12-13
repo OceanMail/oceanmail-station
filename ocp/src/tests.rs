@@ -802,6 +802,7 @@ fn config_responder() {
             ("OCEANMAIL_OCP_SEALING", "1"),
             ("OCEANMAIL_OCP_ACCEPT_BANDS", "0, 1,3"),
             ("OCEANMAIL_OCP_TNC_PORT", "9000"),
+            ("OCEANMAIL_OCP_PEER_AUTH", "require"),
         ]),
         Path::new("/state"),
     )
@@ -858,6 +859,7 @@ fn config_from_env_reads_only_ocp_variables() {
         ("OCEANMAIL_OCP_STORE", "/srv/ocp-store"),
         ("OCEANMAIL_OCP_GUARD_SECONDS", "120"),
         ("OCEANMAIL_OCP_MAX_ITEM_BYTES", "65536"),
+        ("OCEANMAIL_OCP_PEER_AUTH", "require"),
     ];
     // Look-alikes outside the prefix: each would change the result (or
     // fail it) if from_env read it.
@@ -879,6 +881,7 @@ fn config_from_env_reads_only_ocp_variables() {
     assert_eq!(from_env.store_dir, Path::new("/srv/ocp-store"));
     assert_eq!(from_env.guard, Duration::from_secs(120));
     assert_eq!(from_env.max_item_bytes, Some(65536));
+    assert_eq!(from_env.peer_auth, PeerAuth::Require);
 }
 
 #[test]
@@ -1135,6 +1138,7 @@ fn config_max_item_bytes() {
     v.insert("OCEANMAIL_OCP".to_string(), "responder".to_string());
     v.insert("OCEANMAIL_OCP_MYCALL".to_string(), "N1".to_string());
     v.insert("OCEANMAIL_OCP_SEALING".to_string(), "0".to_string());
+    v.insert("OCEANMAIL_OCP_LAB".to_string(), "1".to_string());
     let c = OcpConfig::from_vars(&v, Path::new("/x")).unwrap();
     assert_eq!(c.max_item_bytes, None);
     v.insert(
@@ -1255,11 +1259,13 @@ async fn selection_leaves_items_offered_for_later() {
         store: &cstore,
         select: &small,
         admit: None,
+        check: None,
     };
     let ri = Inbox {
         store: &rstore,
         select: &small,
         admit: None,
+        check: None,
     };
     let (c, r) = exchange(&ccfg, &up, Some(ci), &rcfg, ri, &down).await;
     assert_eq!(c.end, SessionEnd::Complete);
@@ -1812,12 +1818,14 @@ fn config_peer_auth_and_lab_keys() {
         v.extend_from_slice(extra);
         OcpConfig::from_vars(&vars(&v), p)
     };
-    let c = with(&[]).unwrap();
+    // The default is `prefer`, which starts only in lab mode (#340).
+    let c = with(&[("OCEANMAIL_OCP_LAB", "1")]).unwrap();
     assert_eq!(c.peer_auth, PeerAuth::Prefer);
-    assert!(!c.lab && c.lab_keys.is_none());
+    assert!(c.lab && c.lab_keys.is_none());
     assert!(c.load_lab_keys().unwrap().is_none());
     let c = with(&[("OCEANMAIL_OCP_PEER_AUTH", "require")]).unwrap();
     assert_eq!(c.peer_auth, PeerAuth::Require);
+    assert!(!c.lab);
     assert_eq!(c.responder_config().peer_auth, PeerAuth::Require);
     assert!(with(&[("OCEANMAIL_OCP_PEER_AUTH", "yes")]).is_err());
     assert!(with(&[("OCEANMAIL_OCP_LAB", "2")]).is_err());
@@ -1830,6 +1838,57 @@ fn config_peer_auth_and_lab_keys() {
     let k = c.load_lab_keys().unwrap().expect("keys");
     assert_eq!(k.station(), "N1");
     cleanup(&dir);
+}
+
+/// Station #340, ADR-026 §4: with OCP on and lab mode off only `require`
+/// is accepted (the default `prefer` included); in lab mode all three are.
+/// With OCP off the policy is not checked.
+#[test]
+fn config_outside_lab_mode_accepts_only_require() {
+    let p = Path::new("/x");
+    let on = [
+        ("OCEANMAIL_OCP", "responder"),
+        ("OCEANMAIL_OCP_MYCALL", "N1"),
+        ("OCEANMAIL_OCP_SEALING", "0"),
+    ];
+    let with = |extra: &[(&str, &str)]| {
+        let mut v: Vec<(&str, &str)> = on.to_vec();
+        v.extend_from_slice(extra);
+        OcpConfig::from_vars(&vars(&v), p)
+    };
+    for lab_off in [&[][..], &[("OCEANMAIL_OCP_LAB", "0")][..]] {
+        for policy in [None, Some("off"), Some("prefer")] {
+            let mut extra = lab_off.to_vec();
+            extra.extend(policy.map(|v| ("OCEANMAIL_OCP_PEER_AUTH", v)));
+            let e = with(&extra).unwrap_err();
+            let shown = policy.unwrap_or("prefer");
+            assert!(
+                e.starts_with(&format!(
+                    "OCEANMAIL_OCP_PEER_AUTH={shown}: outside lab mode"
+                )) && e.contains("require"),
+                "{policy:?}: {e}"
+            );
+        }
+        let mut extra = lab_off.to_vec();
+        extra.push(("OCEANMAIL_OCP_PEER_AUTH", "require"));
+        assert_eq!(with(&extra).unwrap().peer_auth, PeerAuth::Require);
+    }
+    for (policy, want) in [
+        ("off", PeerAuth::Off),
+        ("prefer", PeerAuth::Prefer),
+        ("require", PeerAuth::Require),
+    ] {
+        let c = with(&[
+            ("OCEANMAIL_OCP_LAB", "1"),
+            ("OCEANMAIL_OCP_PEER_AUTH", policy),
+        ])
+        .unwrap();
+        assert!(c.lab);
+        assert_eq!(c.peer_auth, want);
+    }
+    // OCP off: nothing else is checked, whatever the policy says.
+    let off = vars(&[("OCEANMAIL_OCP", "off"), ("OCEANMAIL_OCP_PEER_AUTH", "off")]);
+    assert_eq!(OcpConfig::from_vars(&off, p).unwrap().mode, OcpMode::Off);
 }
 
 // --- OCP 0.3: handshake and per-message tags in whole sessions (ADR-026, #310) -------
@@ -2847,21 +2906,192 @@ fn own_lab_key_retire_interrupted_between_renames_is_finished() {
         secret
     );
     assert!(pub_path(&d, "N0").is_file());
-    // A secret whose .pub is simply missing (no retired copy of its key)
-    // is not touched by this: it stays an error naming the file.
+    // A secret whose .pub is simply missing (the retired copy next to it
+    // holds another key) is not moved aside: its .pub is rebuilt instead
+    // (#374) and the same key stays in use.
     let lone = temp_dir("own-key-retire-lone");
-    LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap();
+    let kl = LabKeys::open(&lone, "N0", LabMode::Lab, now_secs()).unwrap();
     std::fs::remove_file(pub_path(&lone, "N0")).unwrap();
     std::fs::copy(
         d.join("N0.pub.expired-2026-12-08"),
         lone.join("N0.pub.expired-2026-12-08"),
     )
     .unwrap();
-    let e = LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap_err();
-    assert!(e.contains("N0.pub"), "{e}");
+    let again = LabKeys::open(&lone, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), kl.own().public_bytes());
     assert!(lone.join("N0.secret").is_file());
+    assert!(!lone.join("N0.secret.expired-2026-12-08").exists());
     cleanup(&d);
     cleanup(&lone);
+}
+
+/// Station #374: a `NAME.secret` whose `NAME.pub` is missing gets the
+/// `.pub` rebuilt from it, with `not_after` a week after the secret was
+/// made; a `.pub` that does not match its secret is still refused.
+#[test]
+fn missing_own_pub_is_rebuilt_from_the_secret() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("rebuild-pub");
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    let original = std::fs::read_to_string(pub_path(&d, "N0")).unwrap();
+    // Pretend the secret was made at a known time (one day ago, whole
+    // seconds), then lose the .pub.
+    let made = now_secs() - 24 * 3600;
+    std::fs::File::options()
+        .write(true)
+        .open(d.join("N0.secret"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(made))
+        .unwrap();
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let again = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), k.own().public_bytes());
+    assert_eq!(again.key_id(), k.key_id());
+    let rebuilt = std::fs::read_to_string(pub_path(&d, "N0")).unwrap();
+    let field = |t: &str, f: &str| {
+        t.lines()
+            .find_map(|l| l.strip_prefix(f))
+            .unwrap()
+            .to_string()
+    };
+    for f in ["station ", "key_id ", "public "] {
+        assert_eq!(field(&rebuilt, f), field(&original, f), "{f}");
+    }
+    assert_eq!(
+        field(&rebuilt, "not_after "),
+        (made + DEFAULT_VALID_SECS).to_string()
+    );
+    // A peer reading the rebuilt file sees the same key.
+    let peer = temp_dir("rebuild-pub-peer");
+    LabKeys::open(&peer, "N1", LabMode::Lab, now_secs()).unwrap();
+    std::fs::copy(pub_path(&d, "N0"), pub_path(&peer, "N0")).unwrap();
+    let n1 = LabKeys::open(&peer, "N1", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(
+        n1.peer("N0", now_secs()).unwrap().public,
+        k.own().public_bytes()
+    );
+    // A rebuilt .pub does not extend a key's life: a secret made more than
+    // a week ago gets an expired .pub, which the next step remakes (#373).
+    std::fs::File::options()
+        .write(true)
+        .open(d.join("N0.secret"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(made - DEFAULT_VALID_SECS))
+        .unwrap();
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let remade = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_ne!(remade.own().public_bytes(), k.own().public_bytes());
+    cleanup(&d);
+    cleanup(&peer);
+}
+
+/// Station #374: an own `.pub` that does not match the secret is refused,
+/// with its path in the error, and is not rebuilt.
+#[test]
+fn mismatched_own_pub_is_still_refused() {
+    use super::keydir::pub_path;
+    let d = temp_dir("mismatch-pub");
+    let other = temp_dir("mismatch-pub-other");
+    LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    LabKeys::open(&other, "N0", LabMode::Lab, now_secs()).unwrap();
+    std::fs::copy(pub_path(&other, "N0"), pub_path(&d, "N0")).unwrap();
+    let before = std::fs::read(pub_path(&d, "N0")).unwrap();
+    let e = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap_err();
+    let p = pub_path(&d, "N0").display().to_string();
+    assert!(e.starts_with(&p) && e.contains("does not match"), "{e}");
+    assert_eq!(std::fs::read(pub_path(&d, "N0")).unwrap(), before);
+    cleanup(&d);
+    cleanup(&other);
+}
+
+/// #374 review N1: key files are written to a temp file and hard-linked
+/// into place, so no empty or truncated `NAME.pub` (which failed every
+/// later start) is ever published. A temp file left by a crash is never
+/// read as a peer key, and an existing key file is never written over.
+#[test]
+fn lab_key_writes_leave_no_partial_key_file() {
+    use super::keydir::{pub_path, write_new};
+    let d = temp_dir("keys-atomic");
+    // Leftovers of a crash before a key file was published: they are never
+    // read as keys and do not stop a start.
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("N0.secret.tmp.1.0"), b"half a secr").unwrap();
+    std::fs::write(d.join("N0.pub.tmp.1.1"), b"").unwrap();
+    std::fs::write(d.join("N9.pub.tmp.1.2"), b"not a key").unwrap();
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert!(
+        k.peer("N9", now_secs()).is_err(),
+        "a temp file is not a peer key"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("N0.secret"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Only the three leftovers and the two key files: no temp file of ours.
+    let mut names: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "N0.pub",
+            "N0.pub.tmp.1.1",
+            "N0.secret",
+            "N0.secret.tmp.1.0",
+            "N9.pub.tmp.1.2"
+        ]
+    );
+
+    // A key file is never written over: the write fails, the file keeps
+    // every byte, and no temp file is left (#436 review B1).
+    let secret = d.join("N0.secret");
+    let before = std::fs::read(&secret).unwrap();
+    let e = write_new(&secret, b"another secret", true).unwrap_err();
+    assert!(e.contains("N0.secret"), "{e}");
+    assert_eq!(std::fs::read(&secret).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 5);
+
+    // Once the .pub is gone the next start rebuilds the same key.
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let again = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), k.own().public_bytes());
+    cleanup(&d);
+}
+
+/// Two starts of one Station on a fresh key directory at the same moment
+/// leave a directory that opens: one start's key is kept whole, never one
+/// start's secret beside the other's `.pub` (#436 review B1).
+#[test]
+fn simultaneous_first_starts_keep_one_whole_key() {
+    for round in 0..400 {
+        let d = temp_dir(&format!("keys-race-{round}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let starts: Vec<_> = (0..2)
+            .map(|_| {
+                let (d, barrier) = (d.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    // One may fail on the other's half-made pair; that is fine.
+                    let _ = LabKeys::open(&d, "N0", LabMode::Lab, now_secs());
+                })
+            })
+            .collect();
+        for s in starts {
+            s.join().unwrap();
+        }
+        if let Err(e) = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()) {
+            panic!("round {round}: the key directory no longer opens: {e}");
+        }
+        cleanup(&d);
+    }
 }
 
 // --- Key-pinned refusal under `prefer` (owner-confirmed Q40, ADR-026 §4) -------------
@@ -3114,6 +3344,187 @@ async fn q40_no_pin_without_a_valid_key_or_under_off() {
     assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
     assert_eq!(c.version, Some((0, 2)));
     cleanup(&kd);
+}
+
+// --- Receiver content check (station #270) -----------------------------------
+
+/// Station #270: a receiver content check refuses an item it could never
+/// deliver with CUSTODY 2 and keeps none of its bytes.
+mod content_check {
+    use super::*;
+
+    /// Refuses an item whose first byte is 0xBB (`item(_, 0xBB, _)`).
+    fn readable(_: &OfferEntry, d: &[u8]) -> bool {
+        d.first() != Some(&0xBB)
+    }
+
+    fn fp(it: &OutItem) -> wire::Fingerprint {
+        wire::fingerprint(&it.data)
+    }
+
+    /// Names in `dir` that start with the item's fingerprint: its copy, its
+    /// partial and its metadata.
+    fn files_for(dir: &Path, it: &OutItem) -> Vec<String> {
+        let hex: String = fp(it).iter().map(|b| format!("{b:02x}")).collect();
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&hex))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn unreadable_items_get_custody_2_on_both_paths_and_nothing_is_kept() {
+        let (cd, rd) = (temp_dir("chk-c"), temp_dir("chk-r"));
+        let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+        // Up: answered by the responder. Down: pulled by the caller at 0.2.
+        let up = vec![item(5_000, 1, 1), item(4_000, 0xBB, 1), item(0, 0, 1)];
+        let down = vec![item(3_000, 2, 1), item(6_000, 0xBB, 1)];
+        let ccfg = CallerConfig::new("BOAT", 1, false);
+        let rcfg = ResponderConfig::new("SHORE", 1, false);
+        let (c, r) = exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore).checking(&readable)),
+            &rcfg,
+            Inbox::all(&rstore).checking(&readable),
+            &down,
+        )
+        .await;
+        assert_eq!(c.end, SessionEnd::Complete);
+        assert_eq!(r.end, SessionEnd::Complete);
+        assert_eq!(c.version, Some((0, 2)));
+        let (st, rf) = (Some(CustodyStatus::Stored), Some(CustodyStatus::Refused));
+        assert_eq!(c.custody, vec![st, rf, st]);
+        assert_eq!(r.outbound_custody, vec![st, rf]);
+        // The refused items moved in full (the check reads whole items) and
+        // left nothing behind: no copy, no partial, no metadata.
+        assert_eq!(c.item_bytes_sent, 9_000);
+        assert_eq!(r.item_bytes_sent, 9_000);
+        for (store, dir, good, bad) in [
+            (&rstore, &rd, &up[0], &up[1]),
+            (&cstore, &cd, &down[0], &down[1]),
+        ] {
+            assert!(store.is_complete(&fp(good)));
+            assert!(!store.is_complete(&fp(bad)));
+            assert_eq!(store.have(&fp(bad)), 0);
+            assert_eq!(files_for(dir, bad), Vec::<String>::new());
+        }
+        let refused = |events: &[super::super::session::CustodyEvent]| -> Vec<u64> {
+            events
+                .iter()
+                .filter(|e| e.status == CustodyStatus::Refused)
+                .map(|e| e.index)
+                .collect()
+        };
+        assert_eq!(refused(&r.custody_given), vec![1]);
+        assert_eq!(refused(&c.custody_given), vec![1]);
+
+        // The sender kept them, so a later session can try again: with no
+        // check (the default) the same items are stored as before #270.
+        let (c, r) = exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore)),
+            &rcfg,
+            Inbox::all(&rstore),
+            &down,
+        )
+        .await;
+        assert!(c.all_stored(), "{:?}", c.custody);
+        assert_eq!(r.outbound_custody, vec![st, st]);
+        assert!(rstore.is_complete(&fp(&up[1])));
+        assert!(cstore.is_complete(&fp(&down[1])));
+        cleanup(&cd);
+        cleanup(&rd);
+    }
+
+    #[tokio::test]
+    async fn partials_resume_unchanged_and_an_unreadable_one_is_dropped() {
+        let (cd, rd) = (temp_dir("chk-pc"), temp_dir("chk-pr"));
+        let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+        let good = item(8_000, 3, 1);
+        let bad = item(8_000, 0xBB, 1);
+        let held_bad = item(2_000, 0xBB, 1);
+        // Half of each item arrived in an earlier session; every byte of
+        // `held_bad` arrived but was never verified (settled without a
+        // transfer).
+        rstore.write(&fp(&good), 0, &good.data[..4_000]).unwrap();
+        rstore.write(&fp(&bad), 0, &bad.data[..4_000]).unwrap();
+        rstore.write(&fp(&held_bad), 0, &held_bad.data).unwrap();
+        let up = vec![good.clone(), bad.clone(), held_bad.clone()];
+        let ccfg = CallerConfig::new("BOAT", 1, false);
+        let rcfg = ResponderConfig::new("SHORE", 1, false);
+        let (c, r) = exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore)),
+            &rcfg,
+            Inbox::all(&rstore).checking(&readable),
+            &[],
+        )
+        .await;
+        assert_eq!(c.end, SessionEnd::Complete);
+        assert_eq!(r.end, SessionEnd::Complete);
+        let (st, rf) = (Some(CustodyStatus::Stored), Some(CustodyStatus::Refused));
+        assert_eq!(c.custody, vec![st, rf, rf]);
+        // Resume moved only the missing halves; `held_bad` moved nothing.
+        assert_eq!(c.item_bytes_sent, 8_000);
+        assert!(rstore.is_complete(&fp(&good)));
+        for it in [&bad, &held_bad] {
+            assert!(!rstore.is_complete(&fp(it)));
+            assert_eq!(files_for(&rd, it), Vec::<String>::new());
+        }
+        cleanup(&cd);
+        cleanup(&rd);
+    }
+
+    #[tokio::test]
+    async fn v0_3_responder_checks_transferred_and_deferred_items() {
+        let (kd, n0, n1) = lab_pair("v03-chk", now_secs());
+        let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+        let st = stores("v03-chk");
+        let good = item(3_000, 4, 1);
+        let bad = item(3_000, 0xBB, 1);
+        let held_bad = item(1_000, 0xBB, 1);
+        // Every byte of `held_bad` is held but unverified: a 0.3 responder
+        // settles it only once the OFFER is authenticated.
+        st.responder
+            .write(&fp(&held_bad), 0, &held_bad.data)
+            .unwrap();
+        let items = vec![good.clone(), bad.clone(), held_bad.clone()];
+        let (a, b) = duplex(1 << 16);
+        let (ar, aw) = split(a);
+        let (br, bw) = split(b);
+        let (c, r) = tokio::join!(
+            call_exchange(&ccfg, &items, None, LinkSignals::default(), ar, aw),
+            respond_exchange(
+                &rcfg,
+                Inbox::all(&st.responder).checking(&readable),
+                &[],
+                LinkSignals::default(),
+                br,
+                bw
+            ),
+        );
+        let c = c.expect("items accepted");
+        assert_eq!(c.version, Some((0, 3)));
+        assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+        assert_eq!(r.end, SessionEnd::Complete, "{}", r.end);
+        let (s, rf) = (Some(CustodyStatus::Stored), Some(CustodyStatus::Refused));
+        assert_eq!(c.custody, vec![s, rf, rf]);
+        assert!(st.responder.is_complete(&fp(&good)));
+        for it in [&bad, &held_bad] {
+            assert!(!st.responder.is_complete(&fp(it)));
+            assert_eq!(st.responder.have(&fp(it)), 0);
+        }
+        for d in &st.dirs {
+            cleanup(d);
+        }
+        cleanup(&kd);
+    }
 }
 
 // Station #223: the small store and wire helpers the first coverage report

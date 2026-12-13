@@ -5,7 +5,8 @@
 // Background refresh redraws the views in place without moving keyboard
 // focus, scroll position or open sections (SW-13). When the Station stops
 // answering, the last values stay on screen, marked offline and "as of"
-// the last successful read (SW-15).
+// the last successful read (SW-15). Every string the operator reads goes
+// through t() and the message catalogue in messages.js (SW-20).
 // Read-only. Every value is written with textContent (never as HTML), so
 // addresses and other strings from Postfix cannot inject markup.
 "use strict";
@@ -39,13 +40,99 @@ const ROUTES = {
 const VIEWS = ["dashboard", "overview", "watch", "status"];
 const DEFAULT_VIEW = "dashboard";
 
+// ------------------------------------------------------- languages (SW-20)
+
+// The catalogue (messages.js) is keyed by the English text. A locale with
+// no entry for a message falls back to English. The locale comes from the
+// browser's languages; the Language menu changes it for this page only
+// (nothing is stored: local storage waits on Q15).
+const i18n = { locale: "en" };
+// Pseudo-locale for checking the right-to-left layout (private-use tag).
+const RTL_TEST_LOCALE = "qps-plocm";
+
+function catalogue(code) {
+  if (code === RTL_TEST_LOCALE) return { name: "Right-to-left test", dir: "rtl", test: true, strings: null };
+  return LOCALES[code] || LOCALES.en;
+}
+
+// The first of the browser's languages the catalogue has, by full tag and
+// then by language. The right-to-left test locale is never picked on its
+// own; it is only in the menu.
+function pickLocale(languages) {
+  const codes = Object.keys(LOCALES);
+  for (const lang of languages || []) {
+    const want = String(lang).toLowerCase();
+    const exact = codes.find((c) => c.toLowerCase() === want);
+    if (exact) return exact;
+    const base = codes.find((c) => c.toLowerCase() === want.split("-")[0]);
+    if (base) return base;
+  }
+  return "en";
+}
+
+// msg() only marks a message for the catalogue, for tables translated
+// where they are shown.
+function msg(text) {
+  return text;
+}
+
+// The text of message `text` in the current locale, with {0}, {1}, ...
+// replaced by args. In a right-to-left locale each argument is isolated
+// (U+2068 … U+2069), so a time, route or number keeps its own direction.
+function t(text, ...args) {
+  const c = catalogue(i18n.locale);
+  let out;
+  if (c.test) {
+    // Test locale: the English text, each literal run reversed for display
+    // (U+202E … U+202C) so any string that bypasses the catalogue stands out.
+    out = text.split(/(\{\d+\})/).map((part) => (/^\{\d+\}$/.test(part) || !part ? part : "\u202e" + part + "\u202c")).join("");
+  } else {
+    out = (c.strings && c.strings[text]) || text;
+  }
+  const rtl = c.dir === "rtl";
+  return out.replace(/\{(\d+)\}/g, (_, i) => (rtl ? "\u2068" + args[+i] + "\u2069" : String(args[+i])));
+}
+
+// Sets lang and dir on <html>, the Language menu, and every element of the
+// page marked data-i18n (its English text, kept in data-i18n-source the
+// first time) or data-i18n-attr (that attribute's English value).
+function applyLocale(code) {
+  const locale = code === RTL_TEST_LOCALE || LOCALES[code] ? code : "en";
+  i18n.locale = locale;
+  const root = document.documentElement;
+  root.setAttribute("lang", locale === RTL_TEST_LOCALE ? "en" : locale);
+  root.setAttribute("dir", catalogue(locale).dir);
+  document.getElementById("language").value = locale;
+  if (document.querySelectorAll) {
+    for (const node of document.querySelectorAll("[data-i18n]")) {
+      if (!node.hasAttribute("data-i18n-source")) node.setAttribute("data-i18n-source", node.textContent);
+      node.textContent = t(node.getAttribute("data-i18n-source"));
+    }
+    for (const node of document.querySelectorAll("[data-i18n-attr]")) {
+      const name = node.getAttribute("data-i18n-attr");
+      const key = "data-i18n-source-" + name;
+      if (!node.hasAttribute(key)) node.setAttribute(key, node.getAttribute(name));
+      node.setAttribute(name, t(node.getAttribute(key)));
+    }
+  }
+  return locale;
+}
+
+// The Language menu: each catalogue locale by its own name, then the
+// right-to-left test locale.
+function fillLanguageMenu() {
+  const menu = document.getElementById("language");
+  menu.replaceChildren(...Object.keys(LOCALES).concat([RTL_TEST_LOCALE]).map((code) =>
+    el("option", { value: code }, catalogue(code).name)));
+}
+
 // Later matrix slices, shown so nothing is silently missing.
 const NOT_YET = [
-  ["Gateway and relay policy", "No Station API yet (later slice)."],
-  ["Queue actions (hold, retry, cancel)", "No write path in the preview."],
-  ["Traffic by Band 0–3 and lease split", "Scheduler state has no read API yet."],
-  ["Diagnostics detail", "Later slice."],
-  ["Identity, users and devices", "Device API exists; screens are a later slice."],
+  [msg("Gateway and relay policy"), msg("No Station API yet (later slice).")],
+  [msg("Queue actions (hold, retry, cancel)"), msg("No write path in the preview.")],
+  [msg("Traffic by Band 0–3 and lease split"), msg("Scheduler state has no read API yet.")],
+  [msg("Diagnostics detail"), msg("Later slice.")],
+  [msg("Identity, users and devices"), msg("Device API exists; screens are a later slice.")],
 ];
 
 // ------------------------------------------------------------------ helpers
@@ -84,28 +171,28 @@ async function getJson(route, withToken) {
 }
 
 function age(unix, now) {
-  if (unix === null || unix === undefined) return "never";
+  if (unix === null || unix === undefined) return t("never");
   const s = Math.max(0, Math.round(now - unix));
-  if (s < 90) return s + " s ago";
-  if (s < 5400) return Math.round(s / 60) + " min ago";
-  if (s < 172800) return Math.round(s / 3600) + " h ago";
-  return Math.round(s / 86400) + " d ago";
+  if (s < 90) return t("{0} s ago", s);
+  if (s < 5400) return t("{0} min ago", Math.round(s / 60));
+  if (s < 172800) return t("{0} h ago", Math.round(s / 3600));
+  return t("{0} d ago", Math.round(s / 86400));
 }
 
 function freq(hz) {
   if (hz === null || hz === undefined) return "—";
-  return (hz / 1e6).toFixed(3) + " MHz";
+  return t("{0} MHz", (hz / 1e6).toFixed(3));
 }
 
 function bytes(n) {
-  if (n < 1024) return n + " B";
-  if (n < 1048576) return (n / 1024).toFixed(1) + " KiB";
-  return (n / 1048576).toFixed(1) + " MiB";
+  if (n < 1024) return t("{0} B", n);
+  if (n < 1048576) return t("{0} KiB", (n / 1024).toFixed(1));
+  return t("{0} MiB", (n / 1048576).toFixed(1));
 }
 
 function tag(kind) {
-  const text = { real: "REAL", empty: "EMPTY", notyet: "NOT YET", error: "UNAVAILABLE" }[kind];
-  return el("span", { class: "tag tag-" + kind }, text);
+  const text = { real: msg("REAL"), empty: msg("EMPTY"), notyet: msg("NOT YET"), error: msg("UNAVAILABLE") }[kind];
+  return el("span", { class: "tag tag-" + kind }, t(text));
 }
 
 function panel(title, kind, route, ...body) {
@@ -114,7 +201,7 @@ function panel(title, kind, route, ...body) {
     { class: "panel", "data-key": "panel-" + title },
     el("h2", {}, title, " ", tag(kind)),
     ...body,
-    route ? el("p", { class: "source" }, "Source: " + route) : null
+    route ? el("p", { class: "source" }, t("Source: {0}", route)) : null
   );
 }
 
@@ -126,10 +213,10 @@ function rows(pairs) {
 
 function failed(title, res) {
   const why =
-    res.status === 401 ? "Credential missing or expired."
-    : res.status === 403 ? "This credential lacks station_status_read."
-    : res.status === 0 ? "Station not reachable."
-    : "Station answered " + res.status + ".";
+    res.status === 401 ? t("Credential missing or expired.")
+    : res.status === 403 ? t("This credential lacks station_status_read.")
+    : res.status === 0 ? t("Station not reachable.")
+    : t("Station answered {0}.", res.status);
   return panel(title, "error", res.route, el("p", {}, why));
 }
 
@@ -137,10 +224,10 @@ function failed(title, res) {
 
 function radioState(link) {
   const radio = link && link.radio;
-  if (!radio || !radio.rigctld_address) return { kind: "empty", text: "Radio not configured" };
-  if (radio.last_error && !radio.last_snapshot) return { kind: "error", text: "Radio not answering" };
+  if (!radio || !radio.rigctld_address) return { kind: "empty", text: t("Radio not configured") };
+  if (radio.last_error && !radio.last_snapshot) return { kind: "error", text: t("Radio not answering") };
   const snap = radio.last_snapshot;
-  if (!snap) return { kind: "empty", text: "Waiting for first radio poll" };
+  if (!snap) return { kind: "empty", text: t("Waiting for first radio poll") };
   const ptt = snap.ptt_active === true ? "TX" : snap.ptt_active === false ? "RX" : "PTT ?";
   return { kind: "real", text: freq(snap.frequency_hz) + " " + (snap.mode || "") + " · " + ptt };
 }
@@ -171,37 +258,37 @@ function renderOverview(d, now) {
 
   if (d.station.data) {
     const s = d.station.data;
-    out.push(panel("Station", "real", ROUTES.station, rows([
-      ["Name", s.station_name || "—"],
-      ["Station id", s.station_id],
-      ["Service", s.service_version + " (API " + s.api_version + ")"],
-      ["Created", new Date(s.created_at_unix * 1000).toISOString()],
-      ["Health", d.health.data ? d.health.data.status : "not answering"],
+    out.push(panel(t("Station"), "real", ROUTES.station, rows([
+      [t("Name"), s.station_name || "—"],
+      [t("Station id"), s.station_id],
+      [t("Service"), t("{0} (API {1})", s.service_version, s.api_version)],
+      [t("Created"), new Date(s.created_at_unix * 1000).toISOString()],
+      [t("Health"), d.health.data ? d.health.data.status : t("not answering")],
     ])));
-  } else out.push(failed("Station", d.station));
+  } else out.push(failed(t("Station"), d.station));
 
   if (d.link.data) {
     const l = d.link.data;
     const r = radioState(l);
     const radio = l.radio || {};
     const snap = radio.last_snapshot || {};
-    out.push(panel("Radio", r.kind, ROUTES.link, rows([
-      ["State", r.text],
-      ["rigctld", radio.rigctld_address || "not configured"],
-      ["Last poll", age(radio.last_success_at_unix, now)],
-      ["Passband", snap.passband_hz ? snap.passband_hz + " Hz" : "—"],
-      ["Failures", String(radio.consecutive_failures || 0)],
+    out.push(panel(t("Radio"), r.kind, ROUTES.link, rows([
+      [t("State"), r.text],
+      ["rigctld", radio.rigctld_address || t("not configured")],
+      [t("Last poll"), age(radio.last_success_at_unix, now)],
+      [t("Passband"), snap.passband_hz ? t("{0} Hz", snap.passband_hz) : "—"],
+      [t("Failures"), String(radio.consecutive_failures || 0)],
     ]), el("p", { class: "note" }, radio.note || "")));
 
     const spool = l.ocp_spool || {};
-    const kinds = [["Custody received", spool.custody_received], ["Custody given", spool.custody_given], ["Handed to Postfix", spool.handed_to_postfix]];
+    const kinds = [[t("Custody received"), spool.custody_received], [t("Custody given"), spool.custody_given], [t("Handed to Postfix"), spool.handed_to_postfix]];
     const any = kinds.some(([, k]) => k && k.records > 0);
-    out.push(panel("OCP link", any ? "real" : "empty", ROUTES.link,
-      rows(kinds.map(([name, k]) => [name, k && k.file_present ? k.records + " records, latest " + age(k.latest_record_at_unix, now) : "no file"])),
+    out.push(panel(t("OCP link"), any ? "real" : "empty", ROUTES.link,
+      rows(kinds.map(([name, k]) => [name, k && k.file_present ? t("{0} records, latest {1}", k.records, age(k.latest_record_at_unix, now)) : t("no file")])),
       el("p", { class: "note" }, l.note),
       l.warnings && l.warnings.length ? el("ul", { class: "warn" }, ...l.warnings.map((w) => el("li", {}, w))) : null,
-      el("details", { "data-key": "ocp-not-available" }, el("summary", { "data-key": "ocp-not-available-summary" }, "Not available yet"), el("ul", {}, ...(l.not_available || []).map((g) => el("li", {}, g))))));
-  } else out.push(failed("Radio and OCP link", d.link));
+      el("details", { "data-key": "ocp-not-available" }, el("summary", { "data-key": "ocp-not-available-summary" }, t("Not available yet")), el("ul", {}, ...(l.not_available || []).map((g) => el("li", {}, g))))));
+  } else out.push(failed(t("Radio and OCP link"), d.link));
 
   if (d.queue.data && d.history.data) {
     const entries = d.queue.data.entries || [];
@@ -210,44 +297,44 @@ function renderOverview(d, now) {
     // History is oldest first; show the newest 15, newest at the top.
     const latest = jobs.slice(-15).reverse();
     const table = el("table", {},
-      el("caption", {}, "Latest " + latest.length + " of " + jobs.length + ", newest first"),
-      el("thead", {}, el("tr", {}, el("th", {}, "Queue id"), el("th", {}, "Arrived"), el("th", {}, "Size"), el("th", {}, "Recipients"), el("th", {}, "Strongest evidence"))),
+      el("caption", {}, t("Latest {0} of {1}, newest first", latest.length, jobs.length)),
+      el("thead", {}, el("tr", {}, el("th", {}, t("Queue id")), el("th", {}, t("Arrived")), el("th", {}, t("Size")), el("th", {}, t("Recipients")), el("th", {}, t("Strongest evidence")))),
       el("tbody", {}, ...latest.map((j) => el("tr", {},
         el("td", {}, j.queue_id), el("td", {}, age(j.arrival_time_unix, now)), el("td", {}, bytes(j.message_size)),
         el("td", {}, String((j.recipients || []).length)), el("td", {}, j.evidence_state)))));
-    out.push(panel("Outbound mail", jobs.length ? "real" : "empty", ROUTES.queue + ", " + ROUTES.history,
+    out.push(panel(t("Outbound mail"), jobs.length ? "real" : "empty", ROUTES.queue + ", " + ROUTES.history,
       rows([
-        ["In Postfix queue now", String(entries.length)],
-        ...[...counts.entries()].map(([k, v]) => ["Evidence: " + k, String(v)]),
+        [t("In Postfix queue now"), String(entries.length)],
+        ...[...counts.entries()].map(([k, v]) => [t("Evidence: {0}", k), String(v)]),
       ]),
-      jobs.length ? table : el("p", {}, "No outbound mail observed yet."),
-      el("p", { class: "note" }, "left_postfix_queue means only that Postfix no longer holds the message. It is not delivery.")));
-  } else out.push(failed("Outbound mail", d.queue.data ? d.history : d.queue));
+      jobs.length ? table : el("p", {}, t("No outbound mail observed yet.")),
+      el("p", { class: "note" }, t("left_postfix_queue means only that Postfix no longer holds the message. It is not delivery."))));
+  } else out.push(failed(t("Outbound mail"), d.queue.data ? d.history : d.queue));
 
   if (d.observer.data) {
     const o = d.observer.data;
-    out.push(panel("Queue observer", o.consecutive_failures ? "error" : "real", ROUTES.observer, rows([
-      ["Mode", o.mode],
-      ["Poll every", o.poll_interval_seconds + " s"],
-      ["Last success", age(o.last_success_at_unix, now)],
-      ["Failures in a row", String(o.consecutive_failures)],
-      ["Last error", o.last_error || "none"],
+    out.push(panel(t("Queue observer"), o.consecutive_failures ? "error" : "real", ROUTES.observer, rows([
+      [t("Mode"), o.mode],
+      [t("Poll every"), t("{0} s", o.poll_interval_seconds)],
+      [t("Last success"), age(o.last_success_at_unix, now)],
+      [t("Failures in a row"), String(o.consecutive_failures)],
+      [t("Last error"), o.last_error || t("none")],
     ])));
-  } else out.push(failed("Queue observer", d.observer));
+  } else out.push(failed(t("Queue observer"), d.observer));
 
   if (d.storage.data) {
     const s = d.storage.data;
-    const yn = (b) => (b ? "yes" : "no");
-    out.push(panel("Storage security", "real", ROUTES.storage, rows([
-      ["Production storage ready", yn(s.production_storage_ready)],
-      ["Application storage encryption", yn(s.application_storage_encryption)],
-      ["Per-user key separation", yn(s.per_user_key_separation)],
-      ["Host volume encryption verified", yn(s.host_volume_encryption_verified)],
+    const yn = (b) => (b ? t("yes") : t("no"));
+    out.push(panel(t("Storage security"), "real", ROUTES.storage, rows([
+      [t("Production storage ready"), yn(s.production_storage_ready)],
+      [t("Application storage encryption"), yn(s.application_storage_encryption)],
+      [t("Per-user key separation"), yn(s.per_user_key_separation)],
+      [t("Host volume encryption verified"), yn(s.host_volume_encryption_verified)],
     ]), el("p", { class: "note" }, s.note)));
-  } else out.push(failed("Storage security", d.storage));
+  } else out.push(failed(t("Storage security"), d.storage));
 
-  out.push(panel("Later screens", "notyet", null,
-    el("ul", {}, ...NOT_YET.map(([t, why]) => el("li", {}, el("strong", {}, t), " — ", why)))));
+  out.push(panel(t("Later screens"), "notyet", null,
+    el("ul", {}, ...NOT_YET.map(([what, why]) => el("li", {}, el("strong", {}, t(what)), " — ", t(why))))));
 
   return out;
 }
@@ -270,12 +357,12 @@ function attention(d, summary) {
   // [text, where to look, stable key]. The key outlives a change of text
   // (a failure count going up), so focus stays on the item across refreshes.
   const items = [];
-  if (!d.health.data) items.push(["Station health route is not answering.", "#overview", "health"]);
+  if (!d.health.data) items.push([t("Station health route is not answering."), "#overview", "health"]);
   if (d.observer.data && d.observer.data.consecutive_failures) {
-    items.push(["Queue observer failing (" + d.observer.data.consecutive_failures + " in a row).", "#overview", "observer"]);
+    items.push([t("Queue observer failing ({0} in a row).", d.observer.data.consecutive_failures), "#overview", "observer"]);
   }
   const radio = d.link.data && d.link.data.radio;
-  if (radio && radio.last_error) items.push(["Radio poll error: " + radio.last_error, "#overview", "radio-error"]);
+  if (radio && radio.last_error) items.push([t("Radio poll error: {0}", radio.last_error), "#overview", "radio-error"]);
   // Keyed by text (not position), so focus follows the same warning when
   // another one clears; a repeated text gets a count suffix.
   const seen = new Map();
@@ -285,48 +372,48 @@ function attention(d, summary) {
     items.push([w, "#overview", "link-warning-" + w + (n > 1 ? "#" + n : "")]);
   }
   if (d.storage.data && !d.storage.data.production_storage_ready) {
-    items.push(["Storage is not production-ready.", "#overview", "storage"]);
+    items.push([t("Storage is not production-ready."), "#overview", "storage"]);
   }
   for (const [key, title] of INDICATORS) {
-    if (summary && summary[key] && summary[key].state === "failing") items.push([title + " indicator is failing.", "#status", "indicator-" + key]);
+    if (summary && summary[key] && summary[key].state === "failing") items.push([t("{0} indicator is failing.", t(title)), "#status", "indicator-" + key]);
   }
   for (const res of [d.station, d.link, d.queue, d.observer, d.storage]) {
-    if (!res.data) items.push(["Could not read " + res.route + ".", "#overview", "read-" + res.route]);
+    if (!res.data) items.push([t("Could not read {0}.", res.route), "#overview", "read-" + res.route]);
   }
   return items;
 }
 
 function renderDashboard(d, summary, now) {
   const tiles = [];
-  tiles.push(tile("Station", d.health.data ? "Answering" : "Not answering", d.health.data ? "real" : "error",
+  tiles.push(tile(t("Station"), d.health.data ? t("Answering") : t("Not answering"), d.health.data ? "real" : "error",
     "#overview", d.station.data ? d.station.data.service_version : null));
 
-  const r = d.link.data ? radioState(d.link.data) : { kind: "error", text: "Unavailable" };
+  const r = d.link.data ? radioState(d.link.data) : { kind: "error", text: t("Unavailable") };
   const radio = (d.link.data && d.link.data.radio) || {};
-  tiles.push(tile("Radio", r.text, r.kind, "#overview",
-    radio.rigctld_address ? "Last poll " + age(radio.last_success_at_unix, now) : null));
+  tiles.push(tile(t("Radio"), r.text, r.kind, "#overview",
+    radio.rigctld_address ? t("Last poll {0}", age(radio.last_success_at_unix, now)) : null));
 
   if (d.queue.data) {
     const entries = d.queue.data.entries || [];
     const oldest = oldestArrival(entries);
-    const detail = !entries.length ? "Postfix holds nothing" : oldest === null ? "Oldest: arrival time unknown" : "Oldest " + age(oldest, now);
-    tiles.push(tile("Outbound queue", entries.length + (entries.length === 1 ? " message" : " messages"),
+    const detail = !entries.length ? t("Postfix holds nothing") : oldest === null ? t("Oldest: arrival time unknown") : t("Oldest {0}", age(oldest, now));
+    tiles.push(tile(t("Outbound queue"), entries.length === 1 ? t("{0} message", 1) : t("{0} messages", entries.length),
       entries.length ? "real" : "empty", "#overview", detail));
-  } else tiles.push(tile("Outbound queue", "Unavailable", "error", "#overview", null));
+  } else tiles.push(tile(t("Outbound queue"), t("Unavailable"), "error", "#overview", null));
 
   const grid = summary && summary.grid;
-  tiles.push(tile("Grid", grid ? barText("grid", grid, now) : "Unavailable",
-    grid ? STATE_KIND[grid.state] || "error" : "error", "#status", "Not proof of contact"));
+  tiles.push(tile(t("Grid"), grid ? barText("grid", grid, now) : t("Unavailable"),
+    grid ? STATE_KIND[grid.state] || "error" : "error", "#status", t("Not proof of contact")));
 
   const items = attention(d, summary);
   const list = items.length
     ? el("ul", { class: "attention-list" }, ...items.map(([text, href, key]) => el("li", {}, el("a", { href: href, "data-key": "attention-" + key }, text))))
-    : el("p", {}, "These checks found nothing to act on.");
+    : el("p", {}, t("These checks found nothing to act on."));
   return [
     el("div", { class: "tiles" }, ...tiles),
     el("article", { class: "panel attention" },
-      el("h2", {}, "Needs attention (" + items.length + ")"), list,
-      el("p", { class: "note" }, "Queue and radio state are not evidence that any message was sent, delivered or read.")),
+      el("h2", {}, t("Needs attention ({0})", items.length)), list,
+      el("p", { class: "note" }, t("Queue and radio state are not evidence that any message was sent, delivered or read."))),
   ];
 }
 
@@ -338,24 +425,24 @@ function watchCell(label, value, kind) {
 
 function renderWatch(d, now) {
   const cells = [];
-  cells.push(watchCell("Station", d.health.data ? "OK" : "DOWN", d.health.data ? "real" : "error"));
-  const r = d.link.data ? radioState(d.link.data) : { kind: "error", text: "Unavailable" };
-  cells.push(watchCell("Radio", r.text, r.kind));
+  cells.push(watchCell(t("Station"), d.health.data ? t("OK") : t("DOWN"), d.health.data ? "real" : "error"));
+  const r = d.link.data ? radioState(d.link.data) : { kind: "error", text: t("Unavailable") };
+  cells.push(watchCell(t("Radio"), r.text, r.kind));
   if (d.queue.data) {
     const entries = d.queue.data.entries || [];
     const oldest = oldestArrival(entries);
-    cells.push(watchCell("Queued", String(entries.length), entries.length ? "real" : "empty"));
-    cells.push(watchCell("Oldest", !entries.length ? "—" : oldest === null ? "unknown" : age(oldest, now), entries.length ? "real" : "empty"));
+    cells.push(watchCell(t("Queued"), String(entries.length), entries.length ? "real" : "empty"));
+    cells.push(watchCell(t("Oldest"), !entries.length ? "—" : oldest === null ? t("unknown") : age(oldest, now), entries.length ? "real" : "empty"));
   } else {
-    cells.push(watchCell("Queued", "Unavailable", "error"));
+    cells.push(watchCell(t("Queued"), t("Unavailable"), "error"));
   }
   if (d.observer.data) {
     const o = d.observer.data;
-    cells.push(watchCell("Observer", o.consecutive_failures ? "FAILING" : age(o.last_success_at_unix, now), o.consecutive_failures ? "error" : "real"));
+    cells.push(watchCell(t("Observer"), o.consecutive_failures ? t("FAILING") : age(o.last_success_at_unix, now), o.consecutive_failures ? "error" : "real"));
   }
   if (d.link.data) {
     const given = (d.link.data.ocp_spool || {}).custody_given || {};
-    cells.push(watchCell("Last custody given", age(given.latest_record_at_unix, now), given.records ? "real" : "empty"));
+    cells.push(watchCell(t("Last custody given"), age(given.latest_record_at_unix, now), given.records ? "real" : "empty"));
   }
   return [el("div", { class: "watch-grid" }, ...cells)];
 }
@@ -373,18 +460,18 @@ const STATE_KIND = {
 };
 
 const STATE_TEXT = {
-  observed: "Observed",
-  no_record: "No record yet",
-  not_configured: "Not configured",
-  failing: "Failing",
-  not_yet: "NOT YET",
+  observed: msg("Observed"),
+  no_record: msg("No record yet"),
+  not_configured: msg("Not configured"),
+  failing: msg("Failing"),
+  not_yet: msg("NOT YET"),
 };
 
 const INDICATORS = [
-  ["internet", "Internet", "Whether this Station can reach the Internet."],
-  ["radio", "Radio", "What the radio reported at the last read-only rigctld poll (frequency, mode, PTT)."],
-  ["grid", "Grid", "When the newest OCP custody record was written (UTC). A custody record is not proof of contact with the Grid, and its absence is not proof of no contact."],
-  ["queued", "Queued", "Messages Postfix still holds, at the queue observer's last poll."],
+  ["internet", msg("Internet"), msg("Whether this Station can reach the Internet.")],
+  ["radio", msg("Radio"), msg("What the radio reported at the last read-only rigctld poll (frequency, mode, PTT).")],
+  ["grid", msg("Grid"), msg("When the newest OCP custody record was written (UTC). A custody record is not proof of contact with the Grid, and its absence is not proof of no contact.")],
+  ["queued", msg("Queued"), msg("Messages Postfix still holds, at the queue observer's last poll.")],
 ];
 
 // "14:03Z": hour and minute of a Unix time, in UTC.
@@ -397,18 +484,20 @@ function barText(key, ind, now) {
   if (key === "grid") {
     // Name the source and claim nothing more (Primary's ruling on #361,
     // same wording as Desktop): no record is "not reported", never "no
-    // contact".
+    // contact". A failing read says so in words too, not only in colour
+    // (SW-19), as the queued indicator does.
     const at = ind.observed_at_unix;
-    return at === null || at === undefined ? "not reported" : "last custody record " + hhmmZ(at);
+    const text = at === null || at === undefined ? t("not reported") : t("last custody record {0}", hhmmZ(at));
+    return ind.state === "failing" ? t("{0} (read failing)", text) : text;
   }
-  if (ind.state === "not_yet") return "NOT YET";
-  if (ind.state === "not_configured") return "not configured";
+  if (ind.state === "not_yet") return t("NOT YET");
+  if (ind.state === "not_configured") return t("not configured");
   if (key === "queued") {
     const n = ind.count === null || ind.count === undefined ? "?" : String(ind.count);
-    return ind.state === "failing" ? n + " (observer failing)" : n;
+    return ind.state === "failing" ? t("{0} (observer failing)", n) : n;
   }
-  if (ind.state === "failing") return "not answering";
-  return ind.value || STATE_TEXT[ind.state] || "—";
+  if (ind.state === "failing") return t("not answering");
+  return ind.value || (STATE_TEXT[ind.state] ? t(STATE_TEXT[ind.state]) : "—");
 }
 
 // The bar's accessible name carries the same live values as its visible
@@ -422,34 +511,34 @@ function renderStatusBar(summary, now) {
     const text = summary ? barText(key, ind, now) : "—";
     node.className = "si si-" + (summary ? kind : "notyet");
     node.querySelector(".si-value").textContent = text;
-    spoken.push(title + ": " + text);
+    spoken.push(t("{0}: {1}", t(title), text));
   }
   const bar = document.getElementById("status-bar");
   if (summary) {
     state.barSpoken = spoken.join(". ");
-    bar.setAttribute("aria-label", "Status. " + state.barSpoken + ". Open status detail.");
+    bar.setAttribute("aria-label", t("Status. {0}. Open status detail.", state.barSpoken));
     bar.removeAttribute("title");
   } else {
-    bar.setAttribute("aria-label", "Status not available. Open status detail.");
-    bar.setAttribute("title", "Status not available");
+    bar.setAttribute("aria-label", t("Status not available. Open status detail."));
+    bar.setAttribute("title", t("Status not available"));
   }
 }
 
 function renderStatus(res, now) {
-  if (!res.data) return [failed("Status summary", res)];
+  if (!res.data) return [failed(t("Status summary"), res)];
   const s = res.data;
   const out = INDICATORS.map(([key, title, what]) => {
     const ind = s[key];
     const kind = STATE_KIND[ind.state] || "error";
-    return panel(title, kind, ROUTES.summary + " · " + key, el("p", {}, what), rows([
-      ["Shown as", barText(key, ind, now)],
-      ["State", STATE_TEXT[ind.state] || ind.state],
-      ["Source", ind.source],
-      ["Last observed", ind.observed_at_unix === null ? "never" : age(ind.observed_at_unix, now)],
+    return panel(t(title), kind, ROUTES.summary + " · " + key, el("p", {}, t(what)), rows([
+      [t("Shown as"), barText(key, ind, now)],
+      [t("State"), STATE_TEXT[ind.state] ? t(STATE_TEXT[ind.state]) : ind.state],
+      [t("Source"), ind.source],
+      [t("Last observed"), ind.observed_at_unix === null ? t("never") : age(ind.observed_at_unix, now)],
     ]), el("p", { class: "note" }, ind.note));
   });
-  out.push(panel("About these values", "real", ROUTES.summary, el("p", {}, s.note),
-    el("p", { class: "note" }, "NOT YET means the Station has no source for that value. It is unknown, not off or offline.")));
+  out.push(panel(t("About these values"), "real", ROUTES.summary, el("p", {}, s.note),
+    el("p", { class: "note" }, t("NOT YET means the Station has no source for that value. It is unknown, not off or offline."))));
   return out;
 }
 
@@ -546,7 +635,7 @@ function paint(name, render) {
   try {
     nodes = render();
   } catch (e) {
-    nodes = [panel("This view", "error", null, el("p", {}, "Could not draw this view (" + e.message + "). The other views are unaffected."))];
+    nodes = [panel(t("This view"), "error", null, el("p", {}, t("Could not draw this view ({0}). The other views are unaffected.", e.message)))];
   }
   replaceView(document.getElementById("view-" + name), nodes);
 }
@@ -572,39 +661,61 @@ function setText(id, text) {
 // reason "health": the Station did not answer at all. "reads": it answered
 // the health check, but none of the authenticated status reads arrived.
 function showOffline(now, reason) {
+  state.offlineReason = reason;
   if (state.offlineSince === null) {
     state.offlineSince = now;
-    if (state.last) {
-      // Redraw the last values once, with the health read failed, so no
-      // view still says the Station is answering. Ages stay relative to
-      // the last read, which the banner names.
-      const d = Object.assign({}, state.last.d, { health: { route: ROUTES.health, status: 0, data: null } });
-      const at = state.last.now;
-      paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
-      paint("overview", () => renderOverview(d, at));
-      paint("watch", () => renderWatch(d, at));
-      paint("status", () => renderStatus(state.last.summary, at));
-    }
+    paintLastOffline();
   }
   document.body.classList.add("offline");
   const banner = document.getElementById("offline-banner");
   banner.hidden = false;
   const since = hhmmZ(state.offlineSince);
   const what = reason === "reads"
-    ? "Offline: the Station answers its health check, but no status read has arrived since " + since + "."
-    : "Offline: the Station has not answered since " + since + ".";
+    ? t("Offline: the Station answers its health check, but no status read has arrived since {0}.", since)
+    : t("Offline: the Station has not answered since {0}.", since);
   if (state.lastGoodAt === null) {
-    setText("offline-banner", what + " Nothing has been read from it yet.");
+    setText("offline-banner", what + " " + t("Nothing has been read from it yet."));
   } else {
-    setText("offline-banner", what + " The values below are as of " + hhmmZ(state.lastGoodAt) +
-      ", the last successful read, and may be out of date.");
+    setText("offline-banner", what + " " + t("The values below are as of {0}, the last successful read, and may be out of date.", hhmmZ(state.lastGoodAt)));
   }
-  setText("refreshed", state.lastGoodAt === null ? "Offline" : "Offline · as of " + hhmmZ(state.lastGoodAt));
+  setText("refreshed", state.lastGoodAt === null ? t("Offline") : t("Offline · as of {0}", hhmmZ(state.lastGoodAt)));
   const bar = document.getElementById("status-bar");
   bar.setAttribute("aria-label", state.barSpoken && state.lastGoodAt !== null
-    ? "Offline. Last known status as of " + hhmmZ(state.lastGoodAt) + ". " + state.barSpoken + ". Open status detail."
-    : "Offline. Status not available. Open status detail.");
-  bar.setAttribute("title", "Offline: last known status");
+    ? t("Offline. Last known status as of {0}. {1}. Open status detail.", hhmmZ(state.lastGoodAt), state.barSpoken)
+    : t("Offline. Status not available. Open status detail."));
+  bar.setAttribute("title", t("Offline: last known status"));
+}
+
+// Redraw the last values, with the health read failed, so no view still
+// says the Station is answering. Ages stay relative to the last read, which
+// the banner names.
+function paintLastOffline() {
+  if (!state.last) return;
+  const d = Object.assign({}, state.last.d, { health: { route: ROUTES.health, status: 0, data: null } });
+  const at = state.last.now;
+  paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
+  paint("overview", () => renderOverview(d, at));
+  paint("watch", () => renderWatch(d, at));
+  paint("status", () => renderStatus(state.last.summary, at));
+}
+
+// The Language menu. While the Station answers, load() redraws everything in
+// the new language. Offline it keeps the views as they are, so the kept
+// values, the bar and the banner are redrawn here first (#430 review).
+function changeLanguage(code) {
+  applyLocale(code);
+  if (state.offlineSince !== null) {
+    paintLastOffline();
+    if (state.last) {
+      try {
+        renderStatusBar(state.last.summary.data, state.last.now);
+      } catch (e) {
+        renderStatusBar(null, 0);
+      }
+    }
+    showOffline(state.offlineSince, state.offlineReason);
+  }
+  return load();
 }
 
 // The Station answered: drop the offline mark at once, before any sign-in
@@ -617,14 +728,14 @@ function clearOffline() {
   setText("offline-banner", "");
   // Nothing has been read since the Station came back; a successful read
   // sets "Updated …" (Baltar's note on #405).
-  setText("refreshed", "Not loaded");
+  setText("refreshed", t("Not loaded"));
   const bar = document.getElementById("status-bar");
   if (state.barSpoken) {
-    bar.setAttribute("aria-label", "Status. " + state.barSpoken + ". Open status detail.");
+    bar.setAttribute("aria-label", t("Status. {0}. Open status detail.", state.barSpoken));
     bar.removeAttribute("title");
   } else {
-    bar.setAttribute("aria-label", "Status not available. Open status detail.");
-    bar.setAttribute("title", "Status not available");
+    bar.setAttribute("aria-label", t("Status not available. Open status detail."));
+    bar.setAttribute("title", t("Status not available"));
   }
 }
 
@@ -665,7 +776,7 @@ function themeAtStart() {
 // offlineSince: Unix time it first failed after that; null while the Station answers.
 // last: the reads and time of the last successful refresh, redrawn as
 // "Station not answering" when it goes offline.
-const state = { loading: false, lastGoodAt: null, offlineSince: null, barSpoken: null, last: null };
+const state = { loading: false, lastGoodAt: null, offlineSince: null, offlineReason: null, barSpoken: null, last: null };
 
 function currentView() {
   const v = location.hash.slice(1);
@@ -741,7 +852,7 @@ async function load() {
     if (station.status === 401) {
       sessionStorage.removeItem(TOKEN_KEY);
       renderStatusBar(null, 0);
-      showSignin("The Station refused that token (unknown or expired).");
+      showSignin(t("The Station refused that token (unknown or expired)."));
       return;
     }
     document.getElementById("signin").hidden = true;
@@ -762,7 +873,7 @@ async function load() {
     } catch (e) {
       renderStatusBar(null, 0);
     }
-    setText("refreshed", "Updated " + new Date().toLocaleTimeString());
+    setText("refreshed", t("Updated {0}", new Date().toLocaleTimeString()));
   } finally {
     state.loading = false;
   }
@@ -775,7 +886,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const value = input.value.trim();
     input.value = "";
     if (!/^[0-9a-f]{64}$/.test(value)) {
-      showSignin("A Station token is 64 lowercase hex characters.");
+      showSignin(t("A Station token is 64 lowercase hex characters."));
       return;
     }
     sessionStorage.setItem(TOKEN_KEY, value);
@@ -794,13 +905,19 @@ document.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("keydown", navKeydown);
   document.getElementById("side-nav").addEventListener("focusin", navFocusMoved);
   document.getElementById("side-nav").addEventListener("pointerleave", navFocusMoved);
+  fillLanguageMenu();
+  applyLocale(pickLocale(navigator.languages));
+  setText("refreshed", t("Not loaded"));
+  document.getElementById("language").addEventListener("change", (ev) => changeLanguage(ev.target.value));
   setNavCollapsed(navCollapsedAtStart());
   applyTheme(themeAtStart());
   document.getElementById("theme").addEventListener("change", (ev) => applyTheme(ev.target.value));
   document.getElementById("refresh").addEventListener("click", load);
   window.addEventListener("hashchange", showView);
+  // Replace the history entry rather than add one (and fire hashchange),
+  // the same in every browser; showView then draws the view once.
   const first = startView();
-  if (first !== currentView()) location.hash = first;
+  if (first !== currentView()) history.replaceState(null, "", "#" + first);
   showView();
   load();
   setInterval(load, REFRESH_MS);

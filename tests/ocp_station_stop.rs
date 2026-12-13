@@ -11,14 +11,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use oceanmail_ocp::wire::{self, Hello, V0_1, V0_2};
+
 const BIN: &str = env!("CARGO_BIN_EXE_oceanmail-ocp");
 
 /// Fake TNC: answers `DISCONNECT` with `DISCONNECTED` (unless told to
-/// hold it, as Mercury can for minutes) and passes every control line it
-/// receives to the test.
+/// hold it, as Mercury can for minutes), passes every control line it
+/// receives to the test, and hands the test each data connection.
 struct FakeTnc {
     port: u16,
     control: mpsc::Receiver<TcpStream>,
+    data: mpsc::Receiver<TcpStream>,
     lines: mpsc::Receiver<String>,
 }
 
@@ -33,10 +36,13 @@ fn fake_tnc(answer_disconnect: bool) -> FakeTnc {
         }
     };
     let port = ctl.local_addr().unwrap().port();
-    // Data connections stay open, silent, until the test ends.
+    // Data connections stay open until the test ends; the test gets a
+    // handle to each, to play the caller's side of a session.
+    let (data_tx, data_rx) = mpsc::channel();
     thread::spawn(move || {
         let mut held = Vec::new();
         for s in data.incoming().flatten() {
+            let _ = data_tx.send(s.try_clone().unwrap());
             held.push(s);
         }
     });
@@ -68,6 +74,7 @@ fn fake_tnc(answer_disconnect: bool) -> FakeTnc {
     FakeTnc {
         port,
         control,
+        data: data_rx,
         lines,
     }
 }
@@ -84,6 +91,41 @@ impl FakeTnc {
         }
         false
     }
+}
+
+/// Station #385: `peerb` calls and the responder session is shown to be
+/// running before the test goes on: the caller's HELLO goes over the data
+/// connection and the station's HELLO comes back. A fixed sleep after
+/// `CONNECTED` was not enough on a loaded runner, so SIGTERM sometimes
+/// landed before the session began and the test saw the idle stop. The
+/// responder answers only after the caller's first flight, so the caller
+/// sends HELLO and an empty OFFER; the station answers with its HELLO,
+/// WANT and its own manifest (`m1`), then waits. The caller sends nothing
+/// more, so the session would wait for its idle guard (900 s) without a
+/// stop.
+fn start_session(tnc: &FakeTnc, ctl: &mut TcpStream) -> TcpStream {
+    let mut data = tnc
+        .data
+        .recv_timeout(Duration::from_secs(5))
+        .expect("station opened its data connection");
+    ctl.write_all(b"CONNECTED peerb testa 2300\r").unwrap();
+    let hello = Hello {
+        versions: vec![V0_1, V0_2],
+        caps: vec![],
+        station: "peerb".into(),
+        band: 1,
+        sealing: false,
+    };
+    let mut flight = hello.encode();
+    flight.extend(wire::encode_offer(&[]));
+    data.write_all(&flight).unwrap();
+    data.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut first = [0u8; 1];
+    data.read_exact(&mut first)
+        .expect("station answered the caller's first flight");
+    assert_eq!(first[0], wire::HELLO, "the responder's first frame");
+    data
 }
 
 struct Station {
@@ -222,10 +264,7 @@ fn sigterm_during_a_session_ends_it_within_the_grace_and_disconnects() {
         "station listening"
     );
     let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
-    // peerb calls; the caller then sends nothing, so the responder session
-    // would wait for its idle guard (900 s) without a stop.
-    ctl.write_all(b"CONNECTED peerb testa 2300\r").unwrap();
-    thread::sleep(Duration::from_millis(500));
+    let _session = start_session(&tnc, &mut ctl);
     sigterm(&s);
     let (status, took, err) = wait_exit(&mut s, Duration::from_secs(20));
     assert!(status.success(), "exit after SIGTERM: {status}\n{err}");
@@ -290,8 +329,7 @@ fn second_signal_exits_at_once() {
     );
     let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
     // A known peer's session that would otherwise use the whole grace.
-    ctl.write_all(b"CONNECTED peerb testa 2300\r").unwrap();
-    thread::sleep(Duration::from_millis(500));
+    let _session = start_session(&tnc, &mut ctl);
     sigterm(&s);
     thread::sleep(Duration::from_millis(300));
     sigterm(&s);

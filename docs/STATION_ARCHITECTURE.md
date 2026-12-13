@@ -211,6 +211,8 @@ Stable Station observation identity over real `postqueue -j` state.
 
 Persistent `first_seen`, `queue_state_changed`, `left_postfix_queue`, and `reappeared` events.
 
+A job's recipients are every address Postfix has listed for it: Postfix lists only the recipients it still has to deliver, so a recipient handed on (to the OCP pipe, for one) leaves the listing, and the history keeps it rather than replace the list.
+
 ### Phase 4D — autonomous Postfix observer — COMPLETE
 
 Background polling with explicit observer health/failure state; observer failure cannot fabricate an empty queue.
