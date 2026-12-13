@@ -165,6 +165,11 @@ plain-HTTP fallback.
 - The loopback plain-HTTP listener (`OCEANMAIL_BIND`) stays loopback only.
 - The crew-device pairing screen (`/`, `/pair`, SW-01) is mounted on the TLS
   listener only. See `STATION_WEB_UI.md`.
+- A crew device on the TLS listener gets no Station management, whatever it
+  has been granted short of `station_admin`: the device list, new pairing
+  codes, permission changes (its own included), revoke and the departure
+  routes all answer 403 and change nothing. `tests/lan_tls.rs`
+  `crew_device_on_lan_reaches_no_management_route` checks each one (SW-03).
 
 ### Packaged Station (systemd)
 
