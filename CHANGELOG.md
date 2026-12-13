@@ -45,6 +45,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Changed
 
+- `oceanmail-ocp send`, `recv` and `listen` offer OCP 0.3 when lab link keys are present: `--max-version` defaults to 0.3 and `send` uses `--peer` as the Station it authenticates. Without keys, or with `--peer-auth off`, sessions run 0.2 as before. A side with keys that does not get 0.3 logs why: a 0.2 fallback under `prefer`, an `ERROR 1` refusal under `require`, or under `prefer` too when it holds a valid key for that peer (Q40) (station #381).
 - Device pairing: the `device_paired` record's `source` now comes from the listener that took the request (each listener tags its requests), not from the peer address, so a TLS pairing from the Station host is `lan_tls`. The pair route refuses an untagged request instead of recording `in_process`, which only in-process callers (tests) use. (#192)
 - `ocp/fuzz/README.md` says what a fuzz crash log can contain: never the input bytes, but the panic message, which can quote input-derived text such as a bad mail-item header (station #391).
 - `ocp` OCP 0.3 under `peer_auth = prefer`: a side that lists 0.3 and holds a valid link key for the peer now refuses a session negotiated below 0.3, with `ERROR 1`, on every band (owner-confirmed Q40, ADR-026 §4). Peers without a valid key held still fall back to an unauthenticated 0.2 session. (station #375 follow-up)
