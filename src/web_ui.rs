@@ -974,7 +974,8 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(out["unknown"], expect(None, "auto"));
     }
 
-    /// SW-17: runs showView, startView and setNavCollapsed in Node. Watch
+    /// SW-17: runs showView, startView, setNavCollapsed and the page's
+    /// DOMContentLoaded startup in Node. Watch
     /// and the navigation collapse are separate settings: entering or
     /// leaving Watch leaves the collapse alone, collapsing or expanding the
     /// navigation leaves Watch on, and both are kept for the tab, so a
@@ -989,21 +990,27 @@ function node(id) {
   if (!nodes[id]) {
     const attrs = {};
     nodes[id] = { id, hidden: false, textContent: "", value: "", attrs,
-      setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return k in attrs ? attrs[k] : null; } };
+      setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return k in attrs ? attrs[k] : null; },
+      removeAttribute(k) { delete attrs[k]; }, addEventListener() {}, replaceChildren() {} };
   }
   return nodes[id];
 }
 const classes = new Set();
 const store = {};
 const loc = { hash: "" };
+let ready = null;
+let pushed = 0;
 function makeCtx() {
   const ctx = {
-    document: { getElementById: node, addEventListener() {},
+    document: { getElementById: node, documentElement: node("html"),
+      addEventListener(type, fn) { if (type === "DOMContentLoaded") ready = fn; },
       body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
         add(c) { classes.add(c); }, remove(c) { classes.delete(c); } } } },
     sessionStorage: { getItem(k) { return k in store ? store[k] : null; },
       setItem(k, v) { store[k] = String(v); }, removeItem(k) { delete store[k]; } },
     location: loc, window: { addEventListener() {} }, Node: function () {},
+    history: { replaceState(_s, _t, url) { loc.hash = url; }, pushState() { pushed++; } },
+    AbortController, setTimeout() {}, clearTimeout() {},
     setInterval() {}, fetch() { return new Promise(() => {}); }, console,
   };
   vm.createContext(ctx);
@@ -1022,13 +1029,15 @@ ctx.toggleNav();
 out.expandInWatch = snap();
 ctx.toggleNav();
 out.collapseInWatch = snap();
-// Reload the tab at the bare URL: Watch and the collapse both come back.
+// Reload the tab at the bare URL and run the page's own startup:
+// Watch and the collapse both come back, with no new history entry.
 classes.clear(); loc.hash = "";
 ctx = makeCtx();
 out.startView = ctx.startView();
-ctx.setNavCollapsed(ctx.navCollapsedAtStart());
-loc.hash = "#" + out.startView; ctx.showView();
+ready();
 out.afterReload = snap();
+out.hashAfterReload = loc.hash;
+out.pushed = pushed;
 // Leaving Watch keeps the collapse and forgets Watch.
 loc.hash = "#overview"; ctx.showView();
 out.leaveWatch = snap();
@@ -1051,6 +1060,8 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(out["collapseInWatch"], state(true, true));
         assert_eq!(out["startView"], "watch");
         assert_eq!(out["afterReload"], state(true, true));
+        assert_eq!(out["hashAfterReload"], "#watch");
+        assert_eq!(out["pushed"], 0);
         assert_eq!(out["leaveWatch"], state(false, true));
         assert_eq!(out["startAfterLeave"], "dashboard");
         assert_eq!(out["urlWins"], "status");

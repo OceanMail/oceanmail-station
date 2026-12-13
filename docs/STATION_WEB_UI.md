@@ -95,8 +95,8 @@ icon instead. The toggle is a native button with a fixed name and
 once. The choice lasts for the browser tab
 (session storage, like the token). On narrow screens the navigation is a
 row of icon-and-label links above the content, and the toggle is hidden.
-Watch mode does not change the navigation; keeping the two independent and
-persisting them longer is SW-17.
+Watch mode does not change the navigation; see the SW-17 section for how
+the two are kept.
 
 ### Persistent status bar (station #322)
 
