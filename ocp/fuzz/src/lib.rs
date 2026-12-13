@@ -87,3 +87,68 @@ fn parse_fp(hex: &str) -> Option<oceanmail_ocp::wire::Fingerprint> {
     }
     Some(fp)
 }
+
+/// Lab link keys for N0 (caller) and N1 (responder), each knowing the
+/// other's published key (station #335). Made once per fuzz process in
+/// `<temp dir>/ocp-fuzz-keys-<pid>`, so they differ between processes: a
+/// session seed recorded with other keys still exercises every parse path
+/// up to the first tag or handshake check.
+pub fn lab_keys() -> &'static (
+    std::sync::Arc<oceanmail_ocp::keydir::LabKeys>,
+    std::sync::Arc<oceanmail_ocp::keydir::LabKeys>,
+) {
+    use oceanmail_ocp::keydir::{LabKeys, LabMode};
+    static KEYS: OnceLock<(std::sync::Arc<LabKeys>, std::sync::Arc<LabKeys>)> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("ocp-fuzz-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = unix_now();
+        LabKeys::open(&dir, "N0", LabMode::Lab, now).expect("N0 lab key");
+        let n1 = LabKeys::open(&dir, "N1", LabMode::Lab, now).expect("N1 lab key");
+        let n0 = LabKeys::open(&dir, "N0", LabMode::Lab, now).expect("N0 lab key");
+        (n0, n1)
+    })
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 0.3 caller (N0) and responder (N1) configurations over [`lab_keys`].
+pub fn auth_configs() -> (
+    oceanmail_ocp::session::CallerConfig,
+    oceanmail_ocp::session::ResponderConfig,
+) {
+    let (n0, n1) = lab_keys();
+    let mut c = oceanmail_ocp::session::CallerConfig::new("N0", 1, false);
+    c.link_keys = Some(n0.clone());
+    c.peer = Some("N1".into());
+    let mut r = oceanmail_ocp::session::ResponderConfig::new("N1", 1, false);
+    r.link_keys = Some(n1.clone());
+    (c, r)
+}
+
+/// A real 0.3 caller's first flight (HELLO with key id, ephemeral and
+/// handshake tag, then OFFER of [`outbound`]) under this process's keys,
+/// recorded once. A responder accepts it, so what follows it reaches the
+/// tagged-message path.
+pub fn first_flight() -> &'static [u8] {
+    static FLIGHT: OnceLock<Vec<u8>> = OnceLock::new();
+    FLIGHT.get_or_init(|| {
+        let (ccfg, _) = auth_configs();
+        let mut out = Vec::new();
+        let none: &[u8] = &[];
+        let _ = runtime().block_on(oceanmail_ocp::session::call_exchange(
+            &ccfg,
+            &outbound(),
+            None,
+            oceanmail_ocp::session::LinkSignals::default(),
+            none,
+            &mut out,
+        ));
+        out
+    })
+}
