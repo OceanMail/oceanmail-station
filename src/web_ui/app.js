@@ -661,19 +661,10 @@ function setText(id, text) {
 // reason "health": the Station did not answer at all. "reads": it answered
 // the health check, but none of the authenticated status reads arrived.
 function showOffline(now, reason) {
+  state.offlineReason = reason;
   if (state.offlineSince === null) {
     state.offlineSince = now;
-    if (state.last) {
-      // Redraw the last values once, with the health read failed, so no
-      // view still says the Station is answering. Ages stay relative to
-      // the last read, which the banner names.
-      const d = Object.assign({}, state.last.d, { health: { route: ROUTES.health, status: 0, data: null } });
-      const at = state.last.now;
-      paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
-      paint("overview", () => renderOverview(d, at));
-      paint("watch", () => renderWatch(d, at));
-      paint("status", () => renderStatus(state.last.summary, at));
-    }
+    paintLastOffline();
   }
   document.body.classList.add("offline");
   const banner = document.getElementById("offline-banner");
@@ -693,6 +684,38 @@ function showOffline(now, reason) {
     ? t("Offline. Last known status as of {0}. {1}. Open status detail.", hhmmZ(state.lastGoodAt), state.barSpoken)
     : t("Offline. Status not available. Open status detail."));
   bar.setAttribute("title", t("Offline: last known status"));
+}
+
+// Redraw the last values, with the health read failed, so no view still
+// says the Station is answering. Ages stay relative to the last read, which
+// the banner names.
+function paintLastOffline() {
+  if (!state.last) return;
+  const d = Object.assign({}, state.last.d, { health: { route: ROUTES.health, status: 0, data: null } });
+  const at = state.last.now;
+  paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
+  paint("overview", () => renderOverview(d, at));
+  paint("watch", () => renderWatch(d, at));
+  paint("status", () => renderStatus(state.last.summary, at));
+}
+
+// The Language menu. While the Station answers, load() redraws everything in
+// the new language. Offline it keeps the views as they are, so the kept
+// values, the bar and the banner are redrawn here first (#430 review).
+function changeLanguage(code) {
+  applyLocale(code);
+  if (state.offlineSince !== null) {
+    paintLastOffline();
+    if (state.last) {
+      try {
+        renderStatusBar(state.last.summary.data, state.last.now);
+      } catch (e) {
+        renderStatusBar(null, 0);
+      }
+    }
+    showOffline(state.offlineSince, state.offlineReason);
+  }
+  return load();
 }
 
 // The Station answered: drop the offline mark at once, before any sign-in
@@ -753,7 +776,7 @@ function themeAtStart() {
 // offlineSince: Unix time it first failed after that; null while the Station answers.
 // last: the reads and time of the last successful refresh, redrawn as
 // "Station not answering" when it goes offline.
-const state = { loading: false, lastGoodAt: null, offlineSince: null, barSpoken: null, last: null };
+const state = { loading: false, lastGoodAt: null, offlineSince: null, offlineReason: null, barSpoken: null, last: null };
 
 function currentView() {
   const v = location.hash.slice(1);
@@ -885,10 +908,7 @@ document.addEventListener("DOMContentLoaded", () => {
   fillLanguageMenu();
   applyLocale(pickLocale(navigator.languages));
   setText("refreshed", t("Not loaded"));
-  document.getElementById("language").addEventListener("change", (ev) => {
-    applyLocale(ev.target.value);
-    load();
-  });
+  document.getElementById("language").addEventListener("change", (ev) => changeLanguage(ev.target.value));
   setNavCollapsed(navCollapsedAtStart());
   applyTheme(themeAtStart());
   document.getElementById("theme").addEventListener("change", (ev) => applyTheme(ev.target.value));

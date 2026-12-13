@@ -734,7 +734,7 @@ const nodes = {};
 const classes = new Set();
 Object.assign(doc, {
   getElementById(id) { return nodes[id] || (nodes[id] = make("x")); }, addEventListener() {},
-  createElement: make, createTextNode(t) { return { t }; },
+  createElement: make, createTextNode(t) { return { t }; }, documentElement: make("html"),
   body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
     add(c) { classes.add(c); }, remove(c) { classes.delete(c); } } },
 });
@@ -794,6 +794,13 @@ const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementByI
   clock = t0 + 180;
   await ctx.load();
   out.stillDown = snap();
+  // #430 review: a language change while offline redraws the kept views,
+  // the bar and the banner at once, in the new language.
+  const relocalized = ctx.changeLanguage("qps-plocm");
+  out.rtl = Object.assign(snap(), { view: txt(view()) });
+  await relocalized;
+  await ctx.changeLanguage("en");
+  out.ltr = Object.assign(snap(), { view: txt(view()) });
   clock = t0 + 240; mode = "ok";
   await ctx.load();
   out.back = snap();
@@ -848,6 +855,23 @@ const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementByI
         );
         // "Since" stays at the first failure while it lasts.
         assert_eq!(out["stillDown"]["banner"], down["banner"]);
+        // A language change while offline: the kept views, the bar and the
+        // banner switch at once (the RTL test locale wraps every string in
+        // U+202E), and switch back the same way.
+        let rtl = &out["rtl"];
+        for key in ["view", "banner", "bar", "refreshed"] {
+            let text = rtl[key].as_str().unwrap();
+            assert!(text.contains('\u{202e}'), "{key}: {text}");
+        }
+        assert_eq!(rtl["offline"], true);
+        // The bar's last-known status inside the label is redrawn too, not
+        // only the "Offline" wording around it.
+        let spoken = rtl["bar"].as_str().unwrap();
+        assert!(spoken.contains("\u{202e}Internet\u{202c}"), "{spoken:?}");
+        let ltr = &out["ltr"];
+        assert_eq!(ltr["banner"], down["banner"]);
+        assert_eq!(ltr["bar"], down["bar"]);
+        assert_eq!(ltr["view"], out["downView"]);
         let back = &out["back"];
         assert_eq!(back["offline"], false);
         assert_eq!(back["bannerHidden"], true);
