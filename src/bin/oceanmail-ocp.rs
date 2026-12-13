@@ -845,11 +845,12 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 // Station #334: the mail-item format moved to the ocp crate so the fuzz
 // crate can reach the parser; behaviour unchanged.
 use oceanmail_station::ocp::mail_item::{
-    addr_ok, mail_item, mail_item_with, parse_mail_item, xz_compress, MAIL_MAGIC_XZ, MAX_MAIL_BYTES,
+    addr_ok, mail_item, mail_item_with, parse_mail_item, xz_compress, MailItemError, MAIL_MAGIC_XZ,
+    MAX_MAIL_BYTES,
 };
 #[cfg(test)]
 use oceanmail_station::ocp::mail_item::{
-    parse_mail_item_upto, xz_decompress, XzError, MAIL_MAGIC, MAIL_VERSION_NEWEST,
+    parse_mail_item_upto, xz_decompress, xz_error, XzError, MAIL_MAGIC, MAIL_VERSION_NEWEST,
 };
 
 const EX_USAGE: u8 = 64;
@@ -1686,6 +1687,10 @@ impl Spool {
             };
             let (sender, all_rcpts, msg) = match parse_mail_item(&data) {
                 Ok(x) => x,
+                Err(MailItemError::Retry(e)) => {
+                    log("deliver", &format!("{fp}: {e}; will retry"));
+                    continue;
+                }
                 Err(e) => {
                     self.set_aside(&fp, &format!("not a mail item ({e})"));
                     continue;
@@ -2725,7 +2730,7 @@ mod mail_item_tests {
     const NOT_ITEM: &str = "not an OCEANMAIL-MAIL 1 or 2 item";
 
     fn parse_err(item: &[u8]) -> String {
-        parse_mail_item(item).unwrap_err()
+        parse_mail_item(item).unwrap_err().to_string()
     }
 
     /// Station #129: each malformed version 1 item is refused with its own
@@ -2959,13 +2964,75 @@ mod mail_item_tests {
         assert!(bomb.len() < 64 * 1024);
         let item = mail_item_with(MAIL_MAGIC_XZ, "a@x.test", &["b@y.test".into()], &bomb);
         let e = parse_mail_item(&item).unwrap_err();
-        assert!(e.contains("over 33554432 bytes"), "{e}");
+        assert!(matches!(e, MailItemError::Bad(_)), "{e}");
+        assert!(e.to_string().contains("over 33554432 bytes"), "{e}");
         // Exactly at the bound is fine.
         let max = xz_fast(&vec![b'a'; MAX_MAIL_BYTES]);
         assert_eq!(
             xz_decompress(&max, MAX_MAIL_BYTES).unwrap().len(),
             MAX_MAIL_BYTES
         );
+    }
+
+    /// An xz stream of `data` whose LZMA2 dictionary is `dict_size` bytes.
+    fn xz_with_dict(data: &[u8], dict_size: u32) -> Vec<u8> {
+        use liblzma::stream::{Action, Check, Filters, LzmaOptions, Status, Stream};
+        let mut opts = LzmaOptions::new_preset(0).unwrap();
+        opts.dict_size(dict_size);
+        let mut filters = Filters::new();
+        filters.lzma2(&opts);
+        let mut s = Stream::new_stream_encoder(&filters, Check::Crc64).unwrap();
+        let mut out = Vec::with_capacity(data.len() + 4096);
+        loop {
+            let consumed = s.total_in() as usize;
+            match s
+                .process_vec(&data[consumed..], &mut out, Action::Finish)
+                .unwrap()
+            {
+                Status::StreamEnd => return out,
+                _ => out.reserve(out.capacity()),
+            }
+        }
+    }
+
+    /// Station #226 N5: a stream whose dictionary needs more than
+    /// `XZ_DECODER_MEMLIMIT` is refused as bad, not decoded; one that
+    /// fits (preset 9's 64 MiB) decodes.
+    #[test]
+    fn stream_over_decoder_memlimit_is_bad() {
+        let msg = text_message();
+        let over = xz_with_dict(&msg, 128 * 1024 * 1024);
+        match xz_decompress(&over, MAX_MAIL_BYTES) {
+            Err(XzError::Bad(e)) => assert!(e.to_lowercase().contains("memory"), "{e}"),
+            other => panic!("expected XzError::Bad, got {other:?}"),
+        }
+        let item = mail_item_with(MAIL_MAGIC_XZ, "a@x.test", &["b@y.test".into()], &over);
+        assert!(matches!(parse_mail_item(&item), Err(MailItemError::Bad(_))));
+        let fits = xz_with_dict(&msg, 64 * 1024 * 1024);
+        assert_eq!(xz_decompress(&fits, MAX_MAIL_BYTES).unwrap(), msg);
+    }
+
+    /// Station #226 N2: only an allocation failure is retryable. The memory
+    /// limit and corrupt data stay bad, so those items are still set aside.
+    #[test]
+    fn allocation_failure_is_retryable_other_errors_are_bad() {
+        use liblzma::stream::Error;
+        assert_eq!(xz_error(Error::Mem), XzError::NoMemory);
+        for e in [Error::MemLimit, Error::Data, Error::Format, Error::Options] {
+            assert!(matches!(xz_error(e), XzError::Bad(_)));
+        }
+        assert!(matches!(
+            MailItemError::from(XzError::NoMemory),
+            MailItemError::Retry(_)
+        ));
+        assert!(matches!(
+            MailItemError::from(XzError::TooLarge(1)),
+            MailItemError::Bad(_)
+        ));
+        assert!(matches!(
+            MailItemError::from(XzError::Bad("x".into())),
+            MailItemError::Bad(_)
+        ));
     }
 
     #[test]
@@ -3149,7 +3216,10 @@ mod mail_item_tests {
         assert!(v1.starts_with(b"OCEANMAIL-MAIL 1\n"));
         assert!(v2.starts_with(b"OCEANMAIL-MAIL 2\n"));
 
-        assert_eq!(parse_mail_item_upto(&v2, 1).unwrap_err(), V1_ONLY);
+        assert_eq!(
+            parse_mail_item_upto(&v2, 1).unwrap_err(),
+            MailItemError::Bad(V1_ONLY.into())
+        );
         let (s, r, m) = parse_mail_item_upto(&v1, 1).unwrap();
         assert_eq!(
             (s.as_str(), r.as_slice(), &*m),
@@ -3160,7 +3230,7 @@ mod mail_item_tests {
             let item = format!("{magic}\nfrom a@x.test\nrcpt b@y.test\n\nx");
             assert_eq!(
                 parse_mail_item_upto(item.as_bytes(), 1).unwrap_err(),
-                V1_ONLY,
+                MailItemError::Bad(V1_ONLY.into()),
                 "{magic:?}"
             );
         }
