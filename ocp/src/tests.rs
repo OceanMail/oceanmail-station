@@ -3187,8 +3187,16 @@ mod custody_after_durable {
     }
 
     /// Every Stored record in `sent` names an item of `offered` that
-    /// `store` made durable before the frame left. Returns how many.
-    fn check_stored_after_durable(sent: &Sent, offered: &[OutItem], store: &ItemStore) -> usize {
+    /// `store` made durable in this session (after `start`) and before the
+    /// frame left. An item held from before is confirmed again in the
+    /// session (`confirm_offered` syncs the directory), so it counts only
+    /// for that later point. Returns how many.
+    fn check_stored_after_durable(
+        sent: &Sent,
+        offered: &[OutItem],
+        store: &ItemStore,
+        start: u64,
+    ) -> usize {
         let mut n = 0;
         for (recs, at) in sent.lock().unwrap().iter() {
             for (i, st) in recs {
@@ -3198,8 +3206,8 @@ mod custody_after_durable {
                 let fp = wire::fingerprint(&offered[*i as usize].data);
                 let times = durability::times(store.dir(), &fp);
                 assert!(
-                    times.iter().any(|t| t < at),
-                    "CUSTODY Stored for index {i} left at {at}, durable at {times:?}"
+                    times.iter().any(|t| start < *t && t < at),
+                    "CUSTODY Stored for index {i} left at {at}, durable at {times:?} (session from {start})"
                 );
                 n += 1;
             }
@@ -3278,12 +3286,13 @@ mod custody_after_durable {
             let mut rcfg = ResponderConfig::new("SHORE", 1, false);
             ccfg.versions = vec![version];
             rcfg.versions = vec![version];
+            let start = durability::tick();
             let (c, r, c_sent, r_sent) =
                 run(&ccfg, &up, &st.caller, &rcfg, &st.responder, &down).await;
             // Ordering first, so a CUSTODY sent too early fails here even
             // if the session then breaks.
-            let r_claims = check_stored_after_durable(&r_sent, &up, &st.responder);
-            let c_claims = check_stored_after_durable(&c_sent, &down, &st.caller);
+            let r_claims = check_stored_after_durable(&r_sent, &up, &st.responder, start);
+            let c_claims = check_stored_after_durable(&c_sent, &down, &st.caller, start);
             assert_eq!(c.end, SessionEnd::Complete, "{name}");
             assert_eq!(r.end, SessionEnd::Complete, "{name}");
             assert_eq!(c.version, Some((0, version.minor)));
