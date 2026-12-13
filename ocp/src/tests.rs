@@ -1389,7 +1389,11 @@ async fn slow_uplink(
     (c.expect("items accepted"), r)
 }
 
-#[tokio::test]
+// On tokio's paused clock: the guard, the PROGRESS interval and the
+// throttle all use tokio time, and time moves only when every task waits,
+// so a slow or loaded runner cannot stretch a 100 ms PROGRESS gap past the
+// 400 ms guard (it flaked on aarch64 and windows-2025 on wall-clock time).
+#[tokio::test(start_paused = true)]
 async fn progress_keeps_a_slow_transfer_alive() {
     // ~16 KB at 256 B / 20 ms ≈ 1.3 s; the caller's guard is 400 ms and the
     // caller hears nothing from the peer while the items stream.
@@ -3424,6 +3428,212 @@ mod store_and_wire_helpers {
         for t in 0..=u8::MAX {
             if !named.iter().any(|(n, _)| *n == t) {
                 assert_eq!(type_name(t), "unknown", "type {t:#04x}");
+            }
+        }
+    }
+}
+
+// --- CUSTODY Stored only after the item is durable (station #251) ------------
+
+/// Station #251: every CUSTODY Stored a side writes must come after the
+/// store made that item durable. The store logs its durable points
+/// (`store::durability`, test builds only) and a writer wrapper stamps each
+/// CUSTODY frame as it leaves, on one shared sequence.
+mod custody_after_durable {
+    use super::super::store::durability;
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    /// CUSTODY frames as they left one side: records, and when.
+    type Sent = Arc<Mutex<Vec<(Vec<(u64, CustodyStatus)>, u64)>>>;
+
+    /// Passes bytes through and stamps each CUSTODY frame once its last
+    /// byte is written. Frames below 0.3 are type, varint length, body.
+    struct Stamp<W> {
+        inner: W,
+        buf: Vec<u8>,
+        sent: Sent,
+    }
+
+    fn varint(b: &[u8]) -> Option<(u64, usize)> {
+        let mut n = 0u64;
+        for (k, &x) in b.iter().enumerate().take(10) {
+            n |= u64::from(x & 0x7f) << (7 * k);
+            if x & 0x80 == 0 {
+                return Some((n, k + 1));
+            }
+        }
+        None
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for Stamp<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = &mut *self;
+            let r = Pin::new(&mut this.inner).poll_write(cx, data);
+            if let Poll::Ready(Ok(n)) = r {
+                this.buf.extend_from_slice(&data[..n]);
+                while let Some((len, k)) = this.buf.get(1..).and_then(varint) {
+                    let end = 1 + k + len as usize;
+                    if this.buf.len() < end {
+                        break;
+                    }
+                    if this.buf[0] == wire::CUSTODY {
+                        let recs = wire::decode_custody(&this.buf[1 + k..end]).unwrap();
+                        let at = durability::tick();
+                        this.sent.lock().unwrap().push((recs, at));
+                    }
+                    this.buf.drain(..end);
+                }
+            }
+            r
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Every Stored record in `sent` names an item of `offered` that
+    /// `store` made durable in this session (after `start`) and before the
+    /// frame left. An item held from before is confirmed again in the
+    /// session (`confirm_offered` syncs the directory), so it counts only
+    /// for that later point. Returns how many.
+    fn check_stored_after_durable(
+        sent: &Sent,
+        offered: &[OutItem],
+        store: &ItemStore,
+        start: u64,
+    ) -> usize {
+        let mut n = 0;
+        for (recs, at) in sent.lock().unwrap().iter() {
+            for (i, st) in recs {
+                if *st != CustodyStatus::Stored {
+                    continue;
+                }
+                let fp = wire::fingerprint(&offered[*i as usize].data);
+                let times = durability::times(store.dir(), &fp);
+                assert!(
+                    times.iter().any(|t| start < *t && t < at),
+                    "CUSTODY Stored for index {i} left at {at}, durable at {times:?} (session from {start})"
+                );
+                n += 1;
+            }
+        }
+        n
+    }
+
+    async fn run(
+        ccfg: &CallerConfig,
+        up: &[OutItem],
+        cstore: &ItemStore,
+        rcfg: &ResponderConfig,
+        rstore: &ItemStore,
+        down: &[OutItem],
+    ) -> (CallerReport, ResponderReport, Sent, Sent) {
+        let (c_sent, r_sent) = (Sent::default(), Sent::default());
+        let (a, b) = duplex(1 << 20);
+        let (ar, aw) = split(a);
+        let (br, bw) = split(b);
+        let aw = Stamp {
+            inner: aw,
+            buf: Vec::new(),
+            sent: c_sent.clone(),
+        };
+        let bw = Stamp {
+            inner: bw,
+            buf: Vec::new(),
+            sent: r_sent.clone(),
+        };
+        let (c, r) = tokio::join!(
+            call_exchange(
+                ccfg,
+                up,
+                Some(Inbox::all(cstore)),
+                LinkSignals::default(),
+                ar,
+                aw
+            ),
+            respond_exchange(
+                rcfg,
+                Inbox::all(rstore),
+                down,
+                LinkSignals::default(),
+                br,
+                bw
+            )
+        );
+        (c.expect("items accepted"), r, c_sent, r_sent)
+    }
+
+    #[tokio::test]
+    async fn custody_stored_leaves_only_after_the_item_is_durable() {
+        for (name, version) in [("cad-02", wire::V0_2), ("cad-01", wire::V0_1)] {
+            let st = stores(name);
+            let dup = item(500, 4, 1);
+            let held = item(300, 2, 1);
+            let partial = item(9_000, 3, 1);
+            // Several ITEM messages, a zero-length item, an item already
+            // held (a repeat claim), a resumed partial and a duplicate.
+            let up = vec![
+                item(20_000, 1, 1),
+                item(0, 0, 1),
+                held.clone(),
+                partial.clone(),
+                dup.clone(),
+                dup.clone(),
+            ];
+            let down = vec![item(15_000, 5, 1), item(10, 6, 1), item(0, 0, 1)];
+            let fp = |it: &OutItem| wire::fingerprint(&it.data);
+            st.responder.write(&fp(&held), 0, &held.data).unwrap();
+            st.responder.finish_offered(&held.entry()).unwrap();
+            st.responder
+                .write(&fp(&partial), 0, &partial.data[..4_000])
+                .unwrap();
+            let mut ccfg = CallerConfig::new("BOAT", 1, false);
+            let mut rcfg = ResponderConfig::new("SHORE", 1, false);
+            ccfg.versions = vec![version];
+            rcfg.versions = vec![version];
+            let start = durability::tick();
+            let (c, r, c_sent, r_sent) =
+                run(&ccfg, &up, &st.caller, &rcfg, &st.responder, &down).await;
+            // Ordering first, so a CUSTODY sent too early fails here even
+            // if the session then breaks.
+            let r_claims = check_stored_after_durable(&r_sent, &up, &st.responder, start);
+            let c_claims = check_stored_after_durable(&c_sent, &down, &st.caller, start);
+            assert_eq!(c.end, SessionEnd::Complete, "{name}");
+            assert_eq!(r.end, SessionEnd::Complete, "{name}");
+            assert_eq!(c.version, Some((0, version.minor)));
+            assert!(c.all_stored(), "{name}: {:?}", c.custody);
+            assert_eq!(r_claims, up.len(), "{name}: every up item claimed Stored");
+            if version == wire::V0_2 {
+                assert!(r
+                    .outbound_custody
+                    .iter()
+                    .all(|s| *s == Some(CustodyStatus::Stored)));
+                assert_eq!(
+                    c_claims,
+                    down.len(),
+                    "{name}: every down item claimed Stored"
+                );
+            } else {
+                assert_eq!(c_claims, 0, "{name}: 0.1 is one-way");
+            }
+            for d in &st.dirs {
+                cleanup(d);
             }
         }
     }

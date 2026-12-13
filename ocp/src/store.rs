@@ -69,6 +69,49 @@ fn crash_point(_step: &str) {
     tests::maybe_crash(_step);
 }
 
+/// Station #251: marks the point where an item is durable and the store
+/// is about to answer [`CustodyStatus::Stored`] (bytes and metadata synced,
+/// renamed into place, directory synced). Test builds log it with a
+/// process-wide sequence number, so a test can check that every CUSTODY
+/// Stored left the session after it; this compiles to nothing outside tests.
+#[inline]
+fn durable(_dir: &Path, _fp: &Fingerprint) {
+    #[cfg(test)]
+    durability::record(_dir, _fp);
+}
+
+/// Test-only log of [`durable`] points (station #251).
+#[cfg(test)]
+pub(crate) mod durability {
+    use super::{Fingerprint, Path, PathBuf};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    };
+
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    static LOG: Mutex<Vec<(PathBuf, Fingerprint, u64)>> = Mutex::new(Vec::new());
+
+    /// The next number in one sequence shared by every test in the process.
+    pub(crate) fn tick() -> u64 {
+        CLOCK.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub(super) fn record(dir: &Path, fp: &Fingerprint) {
+        let mut log = LOG.lock().unwrap_or_else(|p| p.into_inner());
+        log.push((dir.to_path_buf(), *fp, tick()));
+    }
+
+    /// When the store in `dir` made `fp` durable, in order.
+    pub(crate) fn times(dir: &Path, fp: &Fingerprint) -> Vec<u64> {
+        let log = LOG.lock().unwrap_or_else(|p| p.into_inner());
+        log.iter()
+            .filter(|(d, f, _)| d == dir && f == fp)
+            .map(|(_, _, t)| *t)
+            .collect()
+    }
+}
+
 fn hex(fp: &Fingerprint) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -178,6 +221,7 @@ impl ItemStore {
             }
             Ok(_) => {
                 sync_dir(&self.dir)?;
+                durable(&self.dir, &e.fp);
                 return Ok(CustodyStatus::Stored);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -190,6 +234,7 @@ impl ItemStore {
             return Ok(CustodyStatus::Refused);
         }
         sync_dir(&self.dir)?;
+        durable(&self.dir, &e.fp);
         Ok(CustodyStatus::Stored)
     }
 
@@ -314,6 +359,7 @@ impl ItemStore {
         crash_point("renamed");
         sync_dir(&self.dir)?;
         crash_point("dir-synced");
+        durable(&self.dir, fp);
         Ok(CustodyStatus::Stored)
     }
 
