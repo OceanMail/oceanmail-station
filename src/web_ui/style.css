@@ -40,8 +40,13 @@ body {
   justify-content: space-between; padding: 10px 20px;
   border-bottom: 1px solid var(--line); background: var(--panel);
 }
-.brand .name { font-weight: 700; margin-right: 10px; }
+.brand .name { font-weight: 700; margin-inline-end: 10px; }
 .brand .station { color: var(--muted); font-family: ui-monospace, monospace; }
+/* Right-to-left (SW-20): the layout uses logical properties only (inline
+   start and end, never left or right), so dir="rtl" mirrors it. The
+   collapse arrows point the way the navigation moves. */
+[dir="rtl"] .nav-toggle-icon { display: inline-block; transform: scaleX(-1); }
+
 /* Collapsible left navigation (SW-16). Expanded: icon and label.
    Collapsed (body.nav-collapsed): a narrow icon rail; each label leaves
    the flow but stays in the page as the accessible name, and shows as a
@@ -50,12 +55,12 @@ body {
 .side-nav {
   position: sticky; top: 0; flex: none; width: 180px; min-height: calc(100vh - 56px);
   display: flex; flex-direction: column; gap: 4px; padding: 12px 8px;
-  border-right: 1px solid var(--line); background: var(--panel);
+  border-inline-end: 1px solid var(--line); background: var(--panel);
 }
 .side-nav a, .nav-toggle {
   position: relative; display: flex; align-items: center; gap: 10px;
   color: var(--text); text-decoration: none; padding: 8px 10px; border-radius: 6px;
-  font: inherit; text-align: left; white-space: nowrap;
+  font: inherit; text-align: start; white-space: nowrap;
 }
 .nav-toggle { background: none; border: 0; color: var(--muted); margin-bottom: 6px; }
 .side-nav a:hover, .nav-toggle:hover { background: var(--bg); }
@@ -63,7 +68,7 @@ body {
 .nav-icon { width: 1.4em; text-align: center; font-size: 18px; line-height: 1; flex: none; }
 body.nav-collapsed .side-nav { width: 56px; }
 body.nav-collapsed .side-nav .nav-label {
-  position: absolute; left: calc(100% + 8px); top: 50%; transform: translateY(-50%);
+  position: absolute; inset-inline-start: calc(100% + 8px); top: 50%; transform: translateY(-50%);
   z-index: 10; padding: 4px 8px; border-radius: 4px; font-size: 13px;
   background: var(--text); color: var(--bg); pointer-events: none;
   /* Hidden visually until hover or focus, but never display:none, so
@@ -130,7 +135,7 @@ main { flex: 1; min-width: 0; padding: 16px 20px 40px; max-width: 1400px; margin
 }
 .panel h2 { font-size: 16px; margin: 0 0 10px; display: flex; gap: 8px; align-items: center; }
 .panel table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-.panel th, .panel td { text-align: left; padding: 4px 6px; border-top: 1px solid var(--line); }
+.panel th, .panel td { text-align: start; padding: 4px 6px; border-top: 1px solid var(--line); }
 .panel th { color: var(--muted); font-weight: 600; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; }
 .kv dt { color: var(--muted); }
@@ -156,7 +161,7 @@ main { flex: 1; min-width: 0; padding: 16px 20px 40px; max-width: 1400px; margin
    when they were read. The banner text, not the colour, carries the state. */
 .offline-banner {
   margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--error);
-  border-left: 6px solid var(--error); border-radius: 8px; background: var(--panel);
+  border-inline-start: 6px solid var(--error); border-radius: 8px; background: var(--panel);
   color: var(--text); font-weight: 600;
 }
 body.offline main .view { opacity: 0.6; }
@@ -167,18 +172,18 @@ body.offline .status-bar .si-value { color: var(--muted); }
 .tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); }
 .tile {
   display: flex; flex-direction: column; gap: 4px; color: var(--text); text-decoration: none;
-  background: var(--panel); border: 1px solid var(--line); border-left: 6px solid var(--empty);
+  background: var(--panel); border: 1px solid var(--line); border-inline-start: 6px solid var(--empty);
   border-radius: 8px; padding: 14px 16px;
 }
 .tile:hover { border-color: var(--accent); }
 .tile-title { color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; display: flex; gap: 8px; align-items: center; }
 .tile-value { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .tile-detail { color: var(--muted); font-size: 13px; }
-.tile-real { border-left-color: var(--real); }
-.tile-notyet { border-left-color: var(--notyet); }
-.tile-error { border-left-color: var(--error); }
+.tile-real { border-inline-start-color: var(--real); }
+.tile-notyet { border-inline-start-color: var(--notyet); }
+.tile-error { border-inline-start-color: var(--error); }
 .tile-error .tile-value { color: var(--error); }
-.attention-list { margin: 0; padding-left: 20px; }
+.attention-list { margin: 0; padding-inline-start: 20px; }
 .attention-list a { color: var(--text); }
 /* Compact watch: large, glanceable, minimal chrome. */
 body.watching .preview-note { display: none; }
@@ -186,21 +191,21 @@ body.watching .preview-note { display: none; }
   display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
 }
 .cell {
-  background: var(--panel); border: 1px solid var(--line); border-left: 6px solid var(--empty);
+  background: var(--panel); border: 1px solid var(--line); border-inline-start: 6px solid var(--empty);
   border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
 }
 .cell .label { color: var(--muted); font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; }
 .cell .value { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.cell-real { border-left-color: var(--real); }
-.cell-error { border-left-color: var(--error); }
+.cell-real { border-inline-start-color: var(--real); }
+.cell-error { border-inline-start-color: var(--error); }
 .cell-error .value { color: var(--error); }
-.cell-notyet { border-left-color: var(--notyet); }
+.cell-notyet { border-inline-start-color: var(--notyet); }
 @media (max-width: 600px) {
   /* Narrow screens: the navigation becomes a row above the content. */
   .shell { flex-direction: column; align-items: stretch; }
   .side-nav, body.nav-collapsed .side-nav {
     position: static; width: auto; min-height: 0; flex-direction: row; flex-wrap: wrap;
-    border-right: 0; border-bottom: 1px solid var(--line);
+    border-inline-end: 0; border-bottom: 1px solid var(--line);
   }
   .nav-toggle { display: none; }
   body.nav-collapsed .side-nav .nav-label { position: static; transform: none; clip-path: none; opacity: 1; background: none; color: inherit; padding: 0; font-size: inherit; }
