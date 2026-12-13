@@ -308,8 +308,11 @@ process.stdout.write(JSON.stringify(out));
         assert!(nav.contains(
             r#"<button type="button" id="nav-toggle" class="nav-toggle" aria-controls="side-nav" aria-expanded="true">"#
         ));
+        // Fixed name: the state is only in aria-expanded (Baltar N2 on #394).
+        assert!(nav.contains(r#"<span class="nav-label">Menu</span>"#));
         for (id, label) in [
-            ("nav-overview", "Overview"),
+            ("nav-dashboard", "Dashboard"),
+            ("nav-overview", "Details"),
             ("nav-watch", "Watch"),
             ("nav-status", "Status"),
         ] {
@@ -336,13 +339,18 @@ process.stdout.write(JSON.stringify(out));
         assert!(!rule.contains("display: none"), "{rule}");
         assert!(!rule.contains("visibility: hidden"), "{rule}");
         assert!(STYLE_CSS.contains("body.nav-collapsed .side-nav a:focus-visible .nav-label"));
+        // Esc dismisses the tooltip, and touch screens keep labels (Baltar
+        // N3 on #394).
+        assert!(STYLE_CSS.contains("body.nav-collapsed.nav-tips-off .side-nav .nav-label"));
+        assert!(STYLE_CSS.contains("@media (hover: none)"));
     }
 
     /// Runs app.js in Node and checks that the toggle collapses and expands
-    /// the navigation, updates aria-expanded and its own name, and that the
-    /// state survives a reload of the tab (session storage).
+    /// the navigation, updates aria-expanded and its arrow (never its name),
+    /// that the state survives a reload of the tab (session storage), and
+    /// that Esc dismisses tooltips until focus moves.
     #[test]
-    fn left_nav_toggle_updates_state_and_name() {
+    fn left_nav_toggle_updates_state_not_name() {
         const HARNESS: &str = r#"
 const vm = require("vm");
 const fs = require("fs");
@@ -362,7 +370,8 @@ const classes = new Set();
 const store = {};
 const ctx = {
   document: { getElementById: node, addEventListener() {},
-    body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); } } } },
+    body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+      add(c) { classes.add(c); }, remove(c) { classes.delete(c); } } } },
   sessionStorage: { getItem(k) { return k in store ? store[k] : null; },
     setItem(k, v) { store[k] = String(v); }, removeItem(k) { delete store[k]; } },
   location: { hash: "" }, window: { addEventListener() {} }, Node: function () {},
@@ -371,14 +380,20 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
 const toggle = node("nav-toggle");
-const label = node("nav-toggle-label");
-const snap = () => ({ expanded: toggle.getAttribute("aria-expanded"), label: label.textContent,
+const icon = node("nav-toggle-icon");
+const snap = () => ({ expanded: toggle.getAttribute("aria-expanded"), icon: icon.textContent,
   collapsed: classes.has("nav-collapsed"), restored: ctx.navCollapsedAtStart() });
 const out = {};
 ctx.setNavCollapsed(ctx.navCollapsedAtStart());
 out.start = snap();
 ctx.toggleNav();
 out.collapsed = snap();
+ctx.navKeydown({ key: "Tab" });
+out.tipsAfterTab = !classes.has("nav-tips-off");
+ctx.navKeydown({ key: "Escape" });
+out.tipsAfterEsc = !classes.has("nav-tips-off");
+ctx.navFocusMoved();
+out.tipsAfterMove = !classes.has("nav-tips-off");
 ctx.toggleNav();
 out.expanded = snap();
 process.stdout.write(JSON.stringify(out));
@@ -386,15 +401,157 @@ process.stdout.write(JSON.stringify(out));
         let Some(out) = run_app_js_in_node(HARNESS) else {
             return;
         };
-        let expect = |expanded: &str, label: &str, collapsed: bool| {
+        let expect = |expanded: &str, icon: &str, collapsed: bool| {
             serde_json::json!({
-                "expanded": expanded, "label": label,
+                "expanded": expanded, "icon": icon,
                 "collapsed": collapsed, "restored": collapsed,
             })
         };
-        assert_eq!(out["start"], expect("true", "Collapse menu", false));
-        assert_eq!(out["collapsed"], expect("false", "Expand menu", true));
-        assert_eq!(out["expanded"], expect("true", "Collapse menu", false));
+        assert_eq!(out["start"], expect("true", "\u{ab}", false));
+        assert_eq!(out["collapsed"], expect("false", "\u{bb}", true));
+        assert_eq!(out["expanded"], expect("true", "\u{ab}", false));
+        assert_eq!(out["tipsAfterTab"], true);
+        assert_eq!(out["tipsAfterEsc"], false);
+        assert_eq!(out["tipsAfterMove"], true);
+    }
+
+    #[test]
+    fn dashboard_is_the_landing_view() {
+        // Owner 2026-12-11 17:43Z: a landing dashboard with the key items,
+        // drilling down into the detail views.
+        assert!(APP_JS.contains(r#"const DEFAULT_VIEW = "dashboard";"#));
+        let nav = &INDEX_HTML[INDEX_HTML.find(r#"<nav id="side-nav""#).unwrap()..];
+        let first_link = &nav[nav.find("<a ").unwrap()..];
+        assert!(first_link.starts_with(r##"<a href="#dashboard" id="nav-dashboard">"##));
+        assert!(INDEX_HTML.contains(
+            r#"<section id="view-dashboard" class="view dashboard" aria-labelledby="nav-dashboard"></section>"#
+        ));
+        // Only the landing view is shown before the script runs.
+        for view in ["overview", "watch", "status"] {
+            let tag = format!(r#"<section id="view-{view}""#);
+            let at = INDEX_HTML.find(&tag).unwrap();
+            let open = &INDEX_HTML[at..at + INDEX_HTML[at..].find('>').unwrap()];
+            assert!(open.ends_with(" hidden"), "{open}");
+        }
+    }
+
+    /// Runs renderDashboard in Node against a small DOM stub: four tiles,
+    /// each a link to its detail view, and a "Needs attention" list built
+    /// from the same reads, with nothing claimed as delivered or connected.
+    #[test]
+    fn dashboard_tiles_drill_down_and_list_what_needs_attention() {
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+// Elements are instances of the context's Node, as app.js's el() expects.
+function DomNode() {}
+function make(tag) {
+  return Object.assign(Object.create(DomNode.prototype), { tag, attrs: {}, children: [], className: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    append(...c) { this.children.push(...c); } });
+}
+function text(n) { return n.t !== undefined ? n.t : n.children.map(text).join(""); }
+function find(n, pred, out) { if (n.tag && pred(n)) out.push(n); (n.children || []).forEach((c) => find(c, pred, out)); return out; }
+const ctx = {
+  document: { getElementById() { return make("x"); }, addEventListener() {}, createElement: make,
+    createTextNode(t) { return { t }; }, body: { classList: { toggle() {} } } },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, window: { addEventListener() {} }, setInterval() {},
+  fetch() { return new Promise(() => {}); }, console,
+};
+ctx.Node = DomNode;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const ok = (route, data) => ({ route, status: 200, data });
+const now = 1700000600;
+const d = {
+  health: ok("/api/v1/health", { status: "ok" }),
+  station: ok("/api/v1/station", { service_version: "0.2.0" }),
+  link: ok("/api/v1/link", { radio: { rigctld_address: "127.0.0.1:4532", last_error: "timeout",
+    last_snapshot: { frequency_hz: 14105000, mode: "PKTUSB", ptt_active: false }, last_success_at_unix: now - 30 },
+    warnings: ["custody-given.jsonl has 1 unreadable line"] }),
+  queue: ok("/api/v1/queues/outbound", { entries: [{ arrival_time_unix: now - 600 }, { arrival_time_unix: now - 60 }] }),
+  history: ok("/api/v1/queues/outbound/history", { jobs: [] }),
+  observer: ok("/api/v1/queues/outbound/observer", { consecutive_failures: 2 }),
+  storage: { route: "/api/v1/security/storage", status: 503, data: null },
+};
+const ind = (state, extra) => Object.assign({ state, source: "s", observed_at_unix: null, value: null, note: "n" }, extra);
+const summary = { internet: ind("not_yet"), radio: ind("observed"), queued: ind("failing", { count: 2 }),
+  grid: ind("observed", { observed_at_unix: 1700000580 }) };
+const out = {};
+const [tiles, attn] = ctx.renderDashboard(d, summary, now);
+out.tiles = find(tiles, (n) => n.tag === "a", []).map((a) => ({ href: a.attrs.href, cls: a.attrs.class, text: text(a) }));
+out.attention = find(attn, (n) => n.tag === "a", []).map((a) => [a.attrs.href, text(a)]);
+const [, empty] = ctx.renderDashboard(Object.assign({}, d, {
+  link: ok("/api/v1/link", { radio: {} }), observer: ok("/api/v1/queues/outbound/observer", { consecutive_failures: 0 }),
+  storage: ok("/api/v1/security/storage", { production_storage_ready: true }) }), { grid: ind("no_record") }, now);
+out.empty = text(empty);
+out.all = text(tiles) + text(attn) + out.empty;
+process.stdout.write(JSON.stringify(out));
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        let tiles = out["tiles"].as_array().unwrap();
+        let tile = |i: usize| {
+            (
+                tiles[i]["href"].as_str().unwrap(),
+                tiles[i]["text"].as_str().unwrap(),
+            )
+        };
+        assert_eq!(tiles.len(), 4, "{tiles:?}");
+        assert_eq!(tile(0), ("#overview", "Station REALAnswering0.2.0"));
+        assert_eq!(tile(1).0, "#overview");
+        assert!(
+            tile(1).1.starts_with("Radio REAL14.105 MHz PKTUSB · RX"),
+            "{}",
+            tile(1).1
+        );
+        assert_eq!(
+            tile(2),
+            (
+                "#overview",
+                "Outbound queue REAL2 messagesOldest 10 min ago"
+            )
+        );
+        assert_eq!(
+            tile(3),
+            (
+                "#status",
+                "Grid REALlast custody record 22:23ZNot proof of contact"
+            )
+        );
+        let attention: Vec<(String, String)> =
+            serde_json::from_value(out["attention"].clone()).unwrap();
+        let want = [
+            ("#overview", "Queue observer failing (2 in a row)."),
+            ("#overview", "Radio poll error: timeout"),
+            ("#overview", "custody-given.jsonl has 1 unreadable line"),
+            ("#status", "Queued indicator is failing."),
+            ("#overview", "Could not read /api/v1/security/storage."),
+        ];
+        assert_eq!(
+            attention,
+            want.map(|(h, t)| (h.to_string(), t.to_string())).to_vec()
+        );
+        assert!(
+            out["empty"]
+                .as_str()
+                .unwrap()
+                .contains("These checks found nothing to act on."),
+            "{}",
+            out["empty"]
+        );
+        let all = out["all"].as_str().unwrap().to_ascii_lowercase();
+        for bad in [
+            "connected",
+            "online",
+            "delivered to",
+            "all good",
+            "no contact",
+        ] {
+            assert!(!all.contains(bad), "dashboard says {bad}");
+        }
     }
 
     #[test]

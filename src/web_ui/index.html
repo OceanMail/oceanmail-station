@@ -30,9 +30,10 @@
 <div class="shell">
 <nav id="side-nav" class="side-nav" aria-label="Views">
   <button type="button" id="nav-toggle" class="nav-toggle" aria-controls="side-nav" aria-expanded="true">
-    <span class="nav-icon" aria-hidden="true">&#x2630;</span><span class="nav-label" id="nav-toggle-label">Collapse menu</span>
+    <span class="nav-icon" id="nav-toggle-icon" aria-hidden="true">&#xAB;</span><span class="nav-label">Menu</span>
   </button>
-  <a href="#overview" id="nav-overview"><span class="nav-icon" aria-hidden="true">&#x25A6;</span><span class="nav-label">Overview</span></a>
+  <a href="#dashboard" id="nav-dashboard"><span class="nav-icon" aria-hidden="true">&#x2302;</span><span class="nav-label">Dashboard</span></a>
+  <a href="#overview" id="nav-overview"><span class="nav-icon" aria-hidden="true">&#x25A6;</span><span class="nav-label">Details</span></a>
   <a href="#watch" id="nav-watch"><span class="nav-icon" aria-hidden="true">&#x25C9;</span><span class="nav-label">Watch</span></a>
   <a href="#status" id="nav-status"><span class="nav-icon" aria-hidden="true">&#x2261;</span><span class="nav-label">Status</span></a>
 </nav>
@@ -58,7 +59,8 @@
     <p class="error" id="signin-error" role="alert"></p>
   </section>
 
-  <section id="view-overview" class="view" aria-labelledby="nav-overview"></section>
+  <section id="view-dashboard" class="view dashboard" aria-labelledby="nav-dashboard"></section>
+  <section id="view-overview" class="view" aria-labelledby="nav-overview" hidden></section>
   <section id="view-watch" class="view watch" aria-labelledby="nav-watch" hidden></section>
   <section id="view-status" class="view" aria-labelledby="nav-status" hidden></section>
 </main>
