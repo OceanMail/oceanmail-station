@@ -54,7 +54,15 @@ shows only the target, the panic message and libFuzzer's error kind (for
 example `deadly signal` or `timeout`). The full fuzzer output, which includes
 the crashing input, stays on the runner, and nothing is uploaded: the
 repository is public (captain ruling, squad-ops #24). To get the input, rerun
-the target locally from the committed corpus (see Run). Triage a
+the target locally from the committed corpus (see Run).
+
+What a crash log can contain (station #391): never the raw input bytes, but
+the panic message is printed (up to four lines), and it can quote text taken
+from the input. For example, `mail_item` calls `expect` on a parse result, so
+a panic there prints the `Err`, and a `parse_mail_item` error can quote a bad
+header line or sender address. The fuzzer makes those inputs, so they are
+not real mail. Still, read a crash log as possibly holding fragments of the
+crashing input. That is one more reason the input stays on the runner. Triage a
 security-relevant crash in the private security-audits repository, not in a
 public issue.
 
