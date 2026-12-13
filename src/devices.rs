@@ -145,27 +145,63 @@ fn display_code(code: &str) -> String {
 /// the raw 32-byte Ed25519 public key, lowercase hex, in 16 groups of four
 /// separated by spaces. `None` if the stored key is not 64 hex characters.
 pub fn key_fingerprint(public_key_hex: &str) -> Option<String> {
-    let key: [u8; 32] = unhex(&public_key_hex.to_ascii_lowercase())?;
-    let digest = hex(&Sha256::digest(key));
-    Some(
-        digest
-            .as_bytes()
-            .chunks(4)
-            .map(|group| std::str::from_utf8(group).expect("hex is ASCII"))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    Some(fingerprint_of(&unhex(
+        &public_key_hex.to_ascii_lowercase(),
+    )?))
 }
 
-/// Where a pairing request arrived, from its peer address. The plain-HTTP
-/// listener binds loopback only, so a non-loopback peer came over the TLS LAN
-/// listener. Any loopback peer is recorded as `loopback`, including one that
-/// reached the TLS listener from the Station host itself.
-fn pairing_source(peer: Option<IpAddr>) -> &'static str {
-    match peer {
-        None => "in_process",
-        Some(address) if address.to_canonical().is_loopback() => "loopback",
-        Some(_) => "lan_tls",
+/// `key_fingerprint` of a key already in raw form; cannot fail.
+fn fingerprint_of(key: &[u8; 32]) -> String {
+    hex(&Sha256::digest(key))
+        .as_bytes()
+        .chunks(4)
+        .map(|group| std::str::from_utf8(group).expect("hex is ASCII"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The Station listener that accepted a request. `main.rs` adds it to each
+/// listener's router as an `Extension`, so the pairing source comes from the
+/// listener itself and not from the peer address (station #192).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenerKind {
+    /// The plain-HTTP listener (`OCEANMAIL_BIND`, loopback only).
+    Loopback,
+    /// The TLS LAN listener (`OCEANMAIL_LAN_TLS_BIND`).
+    LanTls,
+}
+
+/// Where a pairing request came from: a Station listener and the peer that
+/// connected to it, or a caller in this process (tests) with neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairOrigin {
+    listener: Option<ListenerKind>,
+    peer: Option<IpAddr>,
+}
+
+impl PairOrigin {
+    /// A caller in this process with no network peer.
+    pub const IN_PROCESS: Self = Self {
+        listener: None,
+        peer: None,
+    };
+
+    /// A request a listener accepted. The peer is canonicalised once here
+    /// (an IPv4-mapped IPv6 address becomes IPv4), so the lockout key and the
+    /// `device_paired` record agree on dual-stack binds.
+    pub fn network(listener: ListenerKind, peer: IpAddr) -> Self {
+        Self {
+            listener: Some(listener),
+            peer: Some(peer.to_canonical()),
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self.listener {
+            None => "in_process",
+            Some(ListenerKind::Loopback) => "loopback",
+            Some(ListenerKind::LanTls) => "lan_tls",
+        }
     }
 }
 
@@ -310,19 +346,58 @@ pub fn list_devices(db_path: &Path) -> rusqlite::Result<Vec<DeviceRecord>> {
     Ok(rows.into_iter().filter_map(finish_device).collect())
 }
 
-/// `list_devices` for the console tool: each record plus `key_fingerprint`
-/// (`null` when the stored key does not parse). Like `list_devices`, it
-/// leaves out a device whose stored permissions do not parse.
+/// Every device as an admin sees it, for `GET /api/v1/devices` and the
+/// console `list`: the device record plus
+/// - `key_fingerprint`, `null` when the stored key does not parse;
+/// - `pairing`: `source`, `peer` and `code_created_by` from the device's
+///   `device_paired` event, `null` when there is none with a `source`
+///   (devices paired before station #141).
+///
+/// Unlike `list_devices`, a device whose stored permissions do not parse is
+/// listed, with `"permissions": null`. It stays unusable: `load_device`, and
+/// so every token and request check, still refuses it.
 pub fn list_devices_with_fingerprints(db_path: &Path) -> rusqlite::Result<Vec<serde_json::Value>> {
-    Ok(list_devices(db_path)?
+    let connection = open(db_path)?;
+    let mut statement = connection.prepare(&format!(
+        "SELECT {DEVICE_COLUMNS},\n\
+         (SELECT detail FROM device_events AS e\n\
+          WHERE e.device_id = d.device_id AND e.event_type = 'device_paired'\n\
+          ORDER BY e.event_id LIMIT 1)\n\
+         FROM paired_devices AS d ORDER BY paired_at_unix, device_id"
+    ))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row_to_device(row)?, row.get::<_, Option<String>>(6)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
         .into_iter()
-        .map(|device| {
-            let fingerprint = key_fingerprint(&device.public_key_hex);
+        .map(|((device, permissions_json), paired_detail)| {
+            let permissions: Option<Vec<StationPermission>> =
+                serde_json::from_str(&permissions_json).ok();
             let mut value = serde_json::to_value(&device).expect("device record serializes");
-            value["key_fingerprint"] = json!(fingerprint);
+            value["permissions"] = json!(permissions);
+            value["key_fingerprint"] = json!(key_fingerprint(&device.public_key_hex));
+            value["pairing"] = pairing_record(paired_detail.as_deref());
             value
         })
         .collect())
+}
+
+/// The pairing source fields of a `device_paired` event's detail, or `null`.
+fn pairing_record(detail: Option<&str>) -> serde_json::Value {
+    let Some(detail) = detail.and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+    else {
+        return serde_json::Value::Null;
+    };
+    if !detail["source"].is_string() {
+        return serde_json::Value::Null;
+    }
+    json!({
+        "source": detail["source"],
+        "peer": detail["peer"],
+        "code_created_by": detail["code_created_by"],
+    })
 }
 
 pub fn revoke_device(
@@ -503,7 +578,7 @@ impl DeviceRegistry {
 
     pub fn pair(
         &self,
-        peer: Option<IpAddr>,
+        origin: PairOrigin,
         code: &str,
         public_key_hex: &str,
         label: &str,
@@ -515,6 +590,7 @@ impl DeviceRegistry {
         if key.is_weak() || !valid_label(label) {
             return Err(PairError::Invalid);
         }
+        let peer = origin.peer;
         if self.peer_locked(peer, now) {
             return Err(PairError::Rejected);
         }
@@ -581,9 +657,9 @@ impl DeviceRegistry {
         // code (`station-console` is the console tool). Same transaction as
         // the device row: no pairing without this record.
         let detail = json!({
-            "key_fingerprint": key_fingerprint(&key_hex),
-            "source": pairing_source(peer),
-            "peer": peer.map(|address| address.to_canonical().to_string()),
+            "key_fingerprint": fingerprint_of(&key_bytes),
+            "source": origin.source(),
+            "peer": peer.map(|address| address.to_string()),
             "code_created_by": code_created_by,
         })
         .to_string();
@@ -784,14 +860,16 @@ struct PairBody {
     label: String,
 }
 
+/// Both extractors are required: a request without its listener tag or peer
+/// address is refused (500) rather than recorded as `in_process`.
 async fn pair(
     State(state): State<DeviceApiState>,
-    peer: Option<Extension<ConnectInfo<crate::lan_tls::PeerAddr>>>,
+    Extension(listener): Extension<ListenerKind>,
+    ConnectInfo(crate::lan_tls::PeerAddr(peer)): ConnectInfo<crate::lan_tls::PeerAddr>,
     Json(body): Json<PairBody>,
 ) -> Response {
-    let peer = peer.map(|Extension(ConnectInfo(crate::lan_tls::PeerAddr(addr)))| addr.ip());
     match state.registry.pair(
-        peer,
+        PairOrigin::network(listener, peer.ip()),
         &body.code,
         &body.public_key,
         &body.label,
@@ -859,7 +937,7 @@ async fn list(State(state): State<DeviceApiState>, headers: HeaderMap) -> Respon
     if let Err(err) = admin(&state, &headers) {
         return err.into_response();
     }
-    match list_devices(&state.db_path) {
+    match list_devices_with_fingerprints(&state.db_path) {
         Ok(devices) => private_response(json!({ "devices": devices }), StatusCode::OK),
         Err(_) => unavailable(),
     }
@@ -968,7 +1046,7 @@ mod tests {
         let k = key(1);
         let device = reg
             .pair(
-                None,
+                PairOrigin::IN_PROCESS,
                 &code.code.to_lowercase(),
                 &pub_hex(&k),
                 "Galley tablet",
@@ -1027,32 +1105,72 @@ mod tests {
     #[test]
     fn pairing_event_stores_fingerprint_and_source() {
         let (root, db, reg) = setup();
-        let cases: [(Option<IpAddr>, &str, &str, serde_json::Value); 4] = [
-            (None, "station-console", "in_process", json!(null)),
+        let net = |listener, peer: &str| PairOrigin::network(listener, peer.parse().unwrap());
+        // The source is the listener that took the request, never the peer
+        // address: a loopback peer on the TLS listener is `lan_tls`.
+        let cases: [(PairOrigin, &str, &str, serde_json::Value); 9] = [
             (
-                Some("127.0.0.1".parse().unwrap()),
+                PairOrigin::IN_PROCESS,
+                "station-console",
+                "in_process",
+                json!(null),
+            ),
+            (
+                net(ListenerKind::Loopback, "127.0.0.1"),
                 "station-console",
                 "loopback",
                 json!("127.0.0.1"),
             ),
             (
-                Some("192.168.4.23".parse().unwrap()),
+                net(ListenerKind::LanTls, "192.168.4.23"),
                 "device:admin-1",
                 "lan_tls",
                 json!("192.168.4.23"),
             ),
-            // IPv4-mapped loopback is still loopback, stored in IPv4 form.
             (
-                Some("::ffff:127.0.0.1".parse().unwrap()),
+                net(ListenerKind::LanTls, "127.0.0.1"),
+                "station-console",
+                "lan_tls",
+                json!("127.0.0.1"),
+            ),
+            // IPv6 peers. An IPv4-mapped address is stored in IPv4 form.
+            (
+                net(ListenerKind::Loopback, "::1"),
+                "station-console",
+                "loopback",
+                json!("::1"),
+            ),
+            (
+                net(ListenerKind::Loopback, "::ffff:127.0.0.1"),
                 "station-console",
                 "loopback",
                 json!("127.0.0.1"),
             ),
+            (
+                net(ListenerKind::LanTls, "fd00:6f63:6561:6e::23"),
+                "device:admin-1",
+                "lan_tls",
+                json!("fd00:6f63:6561:6e::23"),
+            ),
+            (
+                net(ListenerKind::LanTls, "fe80::1"),
+                "device:admin-1",
+                "lan_tls",
+                json!("fe80::1"),
+            ),
+            (
+                net(ListenerKind::LanTls, "::ffff:192.168.4.23"),
+                "device:admin-1",
+                "lan_tls",
+                json!("192.168.4.23"),
+            ),
         ];
-        for (seed, (peer, created_by, source, stored_peer)) in cases.into_iter().enumerate() {
+        for (seed, (origin, created_by, source, stored_peer)) in cases.into_iter().enumerate() {
             let k = key(seed as u8 + 1);
             let code = create_pairing_code(&db, &[], created_by, 100).unwrap();
-            let device = reg.pair(peer, &code.code, &pub_hex(&k), "a", 101).unwrap();
+            let device = reg
+                .pair(origin, &code.code, &pub_hex(&k), "a", 101)
+                .unwrap();
             let detail = paired_detail(&db, &device.device_id);
             assert_eq!(
                 detail,
@@ -1066,7 +1184,13 @@ mod tests {
         }
         // A rejected pairing writes no device_paired event.
         assert_eq!(
-            reg.pair(None, "00000-00000", &pub_hex(&key(9)), "x", 102),
+            reg.pair(
+                PairOrigin::IN_PROCESS,
+                "00000-00000",
+                &pub_hex(&key(9)),
+                "x",
+                102
+            ),
             Err(PairError::Rejected)
         );
         let paired: i64 = open(&db)
@@ -1077,7 +1201,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(paired, 4);
+        assert_eq!(paired, 9);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1086,7 +1210,9 @@ mod tests {
         let (root, db, reg) = setup();
         let k = key(1);
         let code = create_pairing_code(&db, &[], "station-console", 100).unwrap();
-        let device = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
+        let device = reg
+            .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
+            .unwrap();
         // A stored key that no longer parses is listed with a null fingerprint.
         open(&db)
             .unwrap()
@@ -1110,6 +1236,101 @@ mod tests {
     }
 
     #[test]
+    fn admin_list_shows_fingerprint_pairing_source_and_unparseable_permissions() {
+        let (root, db, reg) = setup();
+        let k = key(1);
+        let code = create_pairing_code(&db, &[], "device:admin-1", 100).unwrap();
+        let origin = PairOrigin::network(ListenerKind::LanTls, "192.168.4.23".parse().unwrap());
+        let device = reg
+            .pair(origin, &code.code, &pub_hex(&k), "a", 101)
+            .unwrap();
+        // Paired before station #141: no `device_paired` source recorded.
+        // Its stored permissions also no longer parse.
+        let connection = open(&db).unwrap();
+        connection
+            .execute(
+                "INSERT INTO paired_devices(device_id, public_key_hex, label, permissions_json,\n\
+                 pairing_id, paired_at_unix) VALUES ('legacy', ?1, 'b', 'not json', 'p', 102)",
+                params![pub_hex(&key(2))],
+            )
+            .unwrap();
+        log_event(
+            &connection,
+            Some("legacy"),
+            Some("p"),
+            102,
+            "device_paired",
+            "pairing_code",
+            None,
+        )
+        .unwrap();
+
+        let listed = list_devices_with_fingerprints(&db).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["device_id"], json!(device.device_id));
+        assert_eq!(listed[0]["permissions"], json!([]));
+        assert_eq!(
+            listed[0]["key_fingerprint"],
+            json!(key_fingerprint(&pub_hex(&k)).unwrap())
+        );
+        assert_eq!(
+            listed[0]["pairing"],
+            json!({
+                "source": "lan_tls",
+                "peer": "192.168.4.23",
+                "code_created_by": "device:admin-1",
+            })
+        );
+        assert_eq!(listed[1]["device_id"], json!("legacy"));
+        assert_eq!(listed[1]["permissions"], json!(null));
+        assert_eq!(
+            listed[1]["key_fingerprint"],
+            json!(key_fingerprint(&pub_hex(&key(2))).unwrap())
+        );
+        assert_eq!(listed[1]["pairing"], json!(null));
+        // Listed, but still unusable: no challenge for it.
+        assert!(load_device(&db, "legacy").unwrap().is_none());
+        assert!(reg.challenge("legacy", 103).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mapped_and_plain_ipv4_peers_share_one_lockout() {
+        let (root, db, reg) = setup();
+        let mapped =
+            PairOrigin::network(ListenerKind::LanTls, "::ffff:192.168.1.66".parse().unwrap());
+        let plain = PairOrigin::network(ListenerKind::LanTls, "192.168.1.66".parse().unwrap());
+        assert_eq!(mapped, plain);
+        for i in 0..PAIR_PEER_FAILURE_LIMIT {
+            assert_eq!(
+                reg.pair(
+                    mapped,
+                    "00000-00000",
+                    &pub_hex(&key(9)),
+                    "x",
+                    101 + i as i64
+                ),
+                Err(PairError::Rejected)
+            );
+        }
+        let code = create_pairing_code(&db, &[], "t", 120).unwrap();
+        assert_eq!(
+            reg.pair(plain, &code.code, &pub_hex(&key(1)), "a", 121),
+            Err(PairError::Rejected)
+        );
+        let locked_peer: String = open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM device_events WHERE event_type = 'pairing_peer_locked_out'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(locked_peer, "192.168.1.66");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn codes_are_single_use_expire_and_store_only_a_hash() {
         let (root, db, reg) = setup();
         let code =
@@ -1122,17 +1343,29 @@ mod tests {
             .unwrap();
         assert!(!stored.contains(&normalize_code(&code.code).unwrap()));
         let d = reg
-            .pair(None, &code.code, &pub_hex(&key(1)), "a", 101)
+            .pair(
+                PairOrigin::IN_PROCESS,
+                &code.code,
+                &pub_hex(&key(1)),
+                "a",
+                101,
+            )
             .unwrap();
         assert_eq!(d.permissions, vec![StationPermission::StationStatusRead]);
         assert_eq!(
-            reg.pair(None, &code.code, &pub_hex(&key(2)), "b", 102),
+            reg.pair(
+                PairOrigin::IN_PROCESS,
+                &code.code,
+                &pub_hex(&key(2)),
+                "b",
+                102
+            ),
             Err(PairError::Rejected)
         );
         let late = create_pairing_code(&db, &[], "t", 100).unwrap();
         assert_eq!(
             reg.pair(
-                None,
+                PairOrigin::IN_PROCESS,
                 &late.code,
                 &pub_hex(&key(3)),
                 "c",
@@ -1147,8 +1380,8 @@ mod tests {
     fn one_peer_is_locked_out_without_harming_other_peers() {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
-        let noisy: Option<IpAddr> = Some("192.168.1.66".parse().unwrap());
-        let honest: Option<IpAddr> = Some("192.168.1.20".parse().unwrap());
+        let noisy = PairOrigin::network(ListenerKind::LanTls, "192.168.1.66".parse().unwrap());
+        let honest = PairOrigin::network(ListenerKind::LanTls, "192.168.1.20".parse().unwrap());
         for i in 0..PAIR_PEER_FAILURE_LIMIT {
             assert_eq!(
                 reg.pair(noisy, "00000-00000", &pub_hex(&key(9)), "x", 101 + i as i64),
@@ -1184,15 +1417,23 @@ mod tests {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
         for i in 0..PAIR_GLOBAL_FAILURE_LIMIT {
-            let peer: Option<IpAddr> =
-                Some(format!("10.0.{}.{}", i / 200, i % 200 + 1).parse().unwrap());
+            let peer = PairOrigin::network(
+                ListenerKind::LanTls,
+                format!("10.0.{}.{}", i / 200, i % 200 + 1).parse().unwrap(),
+            );
             assert_eq!(
                 reg.pair(peer, "00000-00000", &pub_hex(&key(9)), "x", 101),
                 Err(PairError::Rejected)
             );
         }
         assert_eq!(
-            reg.pair(None, &code.code, &pub_hex(&key(1)), "a", 102),
+            reg.pair(
+                PairOrigin::IN_PROCESS,
+                &code.code,
+                &pub_hex(&key(1)),
+                "a",
+                102
+            ),
             Err(PairError::Rejected)
         );
         let _ = std::fs::remove_dir_all(root);
@@ -1203,7 +1444,9 @@ mod tests {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
         let k = key(1);
-        let device = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
+        let device = reg
+            .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
+            .unwrap();
         let (first, _) = reg.challenge(&device.device_id, 102).unwrap();
         // Someone else asks for challenges for the same device id.
         for _ in 0..(MAX_CHALLENGES_PER_DEVICE - 1) {
@@ -1227,23 +1470,41 @@ mod tests {
         let (root, db, reg) = setup();
         let c1 = create_pairing_code(&db, &[], "t", 100).unwrap();
         assert_eq!(
-            reg.pair(None, &c1.code, "zz", "a", 101),
+            reg.pair(PairOrigin::IN_PROCESS, &c1.code, "zz", "a", 101),
             Err(PairError::Invalid)
         );
         assert_eq!(
-            reg.pair(None, &c1.code, &hex(&[0u8; 32]), "a", 101),
+            reg.pair(PairOrigin::IN_PROCESS, &c1.code, &hex(&[0u8; 32]), "a", 101),
             Err(PairError::Invalid),
             "weak key"
         );
         assert_eq!(
-            reg.pair(None, &c1.code, &pub_hex(&key(1)), "bad\nlabel", 101),
+            reg.pair(
+                PairOrigin::IN_PROCESS,
+                &c1.code,
+                &pub_hex(&key(1)),
+                "bad\nlabel",
+                101
+            ),
             Err(PairError::Invalid)
         );
-        reg.pair(None, &c1.code, &pub_hex(&key(1)), "a", 101)
-            .unwrap();
+        reg.pair(
+            PairOrigin::IN_PROCESS,
+            &c1.code,
+            &pub_hex(&key(1)),
+            "a",
+            101,
+        )
+        .unwrap();
         let c2 = create_pairing_code(&db, &[], "t", 100).unwrap();
         assert_eq!(
-            reg.pair(None, &c2.code, &pub_hex(&key(1)), "again", 102),
+            reg.pair(
+                PairOrigin::IN_PROCESS,
+                &c2.code,
+                &pub_hex(&key(1)),
+                "again",
+                102
+            ),
             Err(PairError::Invalid)
         );
         let _ = std::fs::remove_dir_all(root);
@@ -1254,7 +1515,9 @@ mod tests {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
         let k = key(1);
-        let d = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
+        let d = reg
+            .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
+            .unwrap();
         let id = d.device_id.as_str();
 
         let (ch, _) = reg.challenge(id, 110).unwrap();
@@ -1287,7 +1550,9 @@ mod tests {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
         let k = key(1);
-        let d = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
+        let d = reg
+            .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
+            .unwrap();
         let token = login(&reg, &d.device_id, &k, 110).unwrap();
 
         assert!(set_device_permissions(
@@ -1318,7 +1583,9 @@ mod tests {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, &[], "t", 100).unwrap();
         let k = key(1);
-        let d = reg.pair(None, &code.code, &pub_hex(&k), "a", 101).unwrap();
+        let d = reg
+            .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
+            .unwrap();
         let token = login(&reg, &d.device_id, &k, 110).unwrap();
         Connection::open(&db)
             .unwrap()

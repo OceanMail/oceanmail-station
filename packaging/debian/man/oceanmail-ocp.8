@@ -343,8 +343,11 @@ Give up a session that makes no progress for
 .I N
 seconds (default 900).
 .TP
-.BR \-\-max-version " 0.1|0.2"
-Highest OCP version to speak (default 0.2).
+.BR \-\-max-version " 0.1|0.2|0.3"
+Highest OCP version to speak (default 0.3).
+0.3 is offered only with lab link keys and a peer authentication policy other than
+.BR off ;
+otherwise the session runs at 0.2 at most.
 .TP
 .BI \-\-progress-s " N"
 OCP 0.2: interval between PROGRESS messages while receiving (default 300).
