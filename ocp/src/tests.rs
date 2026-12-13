@@ -3451,11 +3451,32 @@ mod custody_after_durable {
     type Sent = Arc<Mutex<Vec<(Vec<(u64, CustodyStatus)>, u64)>>>;
 
     /// Passes bytes through and stamps each CUSTODY frame once its last
-    /// byte is written. Frames below 0.3 are type, varint length, body.
+    /// byte is written. A frame is type, varint length, body; from frame
+    /// `tagged_from` on (0.3: after the HELLO) every frame but ERROR also
+    /// carries a [`wire::TAG_LEN`]-byte tag after its body.
     struct Stamp<W> {
         inner: W,
         buf: Vec<u8>,
         sent: Sent,
+        frames: usize,
+        tagged_from: usize,
+    }
+
+    impl<W> Stamp<W> {
+        /// Frames below 0.3: never tagged.
+        fn untagged(inner: W, sent: Sent) -> Self {
+            Self::tagged_from(inner, sent, usize::MAX)
+        }
+
+        fn tagged_from(inner: W, sent: Sent, tagged_from: usize) -> Self {
+            Stamp {
+                inner,
+                buf: Vec::new(),
+                sent,
+                frames: 0,
+                tagged_from,
+            }
+        }
     }
 
     fn varint(b: &[u8]) -> Option<(u64, usize)> {
@@ -3480,16 +3501,19 @@ mod custody_after_durable {
             if let Poll::Ready(Ok(n)) = r {
                 this.buf.extend_from_slice(&data[..n]);
                 while let Some((len, k)) = this.buf.get(1..).and_then(varint) {
-                    let end = 1 + k + len as usize;
+                    let body_end = 1 + k + len as usize;
+                    let tag = this.frames >= this.tagged_from && this.buf[0] != wire::ERROR;
+                    let end = body_end + if tag { wire::TAG_LEN } else { 0 };
                     if this.buf.len() < end {
                         break;
                     }
                     if this.buf[0] == wire::CUSTODY {
-                        let recs = wire::decode_custody(&this.buf[1 + k..end]).unwrap();
+                        let recs = wire::decode_custody(&this.buf[1 + k..body_end]).unwrap();
                         let at = durability::tick();
                         this.sent.lock().unwrap().push((recs, at));
                     }
                     this.buf.drain(..end);
+                    this.frames += 1;
                 }
             }
             r
@@ -3548,16 +3572,8 @@ mod custody_after_durable {
         let (a, b) = duplex(1 << 20);
         let (ar, aw) = split(a);
         let (br, bw) = split(b);
-        let aw = Stamp {
-            inner: aw,
-            buf: Vec::new(),
-            sent: c_sent.clone(),
-        };
-        let bw = Stamp {
-            inner: bw,
-            buf: Vec::new(),
-            sent: r_sent.clone(),
-        };
+        let aw = Stamp::untagged(aw, c_sent.clone());
+        let bw = Stamp::untagged(bw, r_sent.clone());
         let (c, r) = tokio::join!(
             call_exchange(
                 ccfg,
@@ -3636,5 +3652,53 @@ mod custody_after_durable {
                 cleanup(d);
             }
         }
+    }
+
+    /// A 0.3 responder answers a held item from `peek_offered` while the
+    /// OFFER is not yet authenticated (a replayed first flight here). That
+    /// CUSTODY Stored must also come after the directory sync, as
+    /// `confirm_offered` does: an item renamed in a session that crashed
+    /// before `dir-synced` may not be on disk yet.
+    #[tokio::test]
+    async fn unauthenticated_0_3_answer_for_a_held_item_comes_after_the_sync() {
+        let (kd, n0, n1) = lab_pair("cad-03", now_secs());
+        let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+        let held = item(200, 8, 1);
+        let up = vec![held.clone()];
+        // The caller's first flight (HELLO and OFFER), recorded off the link.
+        let mut flight = Vec::new();
+        let _ = call_exchange(
+            &ccfg,
+            &up,
+            None,
+            LinkSignals::default(),
+            &b""[..],
+            &mut flight,
+        )
+        .await;
+        let dir = temp_dir("cad-03");
+        let store = ItemStore::open(&dir).unwrap();
+        let fp = wire::fingerprint(&held.data);
+        store.write(&fp, 0, &held.data).unwrap();
+        assert_eq!(
+            store.finish_offered(&held.entry()).unwrap(),
+            CustodyStatus::Stored
+        );
+        let sent = Sent::default();
+        let start = durability::tick();
+        let rep = respond_exchange(
+            &rcfg,
+            Inbox::all(&store),
+            &[],
+            LinkSignals::default(),
+            &flight[..],
+            Stamp::tagged_from(Vec::new(), sent.clone(), 1),
+        )
+        .await;
+        assert_eq!(rep.version, Some((0, 3)));
+        assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert_eq!(check_stored_after_durable(&sent, &up, &store, start), 1);
+        cleanup(&dir);
+        cleanup(&kd);
     }
 }
