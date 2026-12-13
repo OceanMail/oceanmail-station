@@ -894,8 +894,10 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("theme").addEventListener("change", (ev) => applyTheme(ev.target.value));
   document.getElementById("refresh").addEventListener("click", load);
   window.addEventListener("hashchange", showView);
+  // Replace the history entry rather than add one (and fire hashchange),
+  // the same in every browser; showView then draws the view once.
   const first = startView();
-  if (first !== currentView()) location.hash = first;
+  if (first !== currentView()) history.replaceState(null, "", "#" + first);
   showView();
   load();
   setInterval(load, REFRESH_MS);
