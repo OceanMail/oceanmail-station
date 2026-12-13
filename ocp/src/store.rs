@@ -241,7 +241,10 @@ impl ItemStore {
     /// [`confirm_offered`](Self::confirm_offered) without writing: the
     /// status it would give, or `None` when it would first have to record the
     /// item's metadata (a held item that has none). For a 0.3 responder
-    /// before the OFFER is authenticated (ADR-026 §2).
+    /// before the OFFER is authenticated (ADR-026 §2). Before answering
+    /// Stored it syncs the directory, as `confirm_offered` does: the item may
+    /// have been renamed in a session that crashed before its directory sync.
+    /// The sync writes nothing the peer chose.
     pub(crate) fn peek_offered(&self, e: &OfferEntry) -> io::Result<Option<CustodyStatus>> {
         if fs::metadata(self.complete_path(&e.fp))?.len() != e.size {
             return Ok(Some(CustodyStatus::Mismatch));
@@ -250,7 +253,11 @@ impl ItemStore {
             Ok(metadata) if metadata != [e.band, u8::from(e.sealed())] => {
                 Ok(Some(CustodyStatus::Refused))
             }
-            Ok(_) => Ok(Some(CustodyStatus::Stored)),
+            Ok(_) => {
+                sync_dir(&self.dir)?;
+                durable(&self.dir, &e.fp);
+                Ok(Some(CustodyStatus::Stored))
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err),
         }
