@@ -58,6 +58,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- `ocp` wire: a `Hello` listing more than 255 versions is encoded with its first 255 and a matching one-byte count, instead of a count that wrapped (256 became 0) and let the peer read the version bytes as the rest of the HELLO. `MAX_HELLO_VERSIONS` names the limit; `SUPPORTED_VERSIONS` is checked against it at compile time, so no HELLO this build sends is cut. Unreachable before, no wire change. (station #257)
 - `ocp` tests: the two small-buffer link tests (`link_delivers_bytes_in_small_pieces`, `frequent_progress_on_small_buffers_does_not_deadlock`) use test-only unsynced item stores. They wrote about 68,000 small pieces each with its own fsync, which took minutes on Windows; on Linux the run drops from about 7 s to under 1 s. The stores Stations use still fsync every write. (station #388)
 - `ocp` lab link keys: a Station's own key past `not_after` is now remade at start instead of being presented until every peer rejects it. The old pair is kept as `NAME.pub.expired-<date>` and `NAME.secret.expired-<date>`, and one line is logged. Lab mode only. (station #373)
 
