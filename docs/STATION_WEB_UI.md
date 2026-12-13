@@ -13,18 +13,35 @@ traceability matrix in `OceanMail/oceanmail-project`
 
 | View | Panels | Source routes |
 |---|---|---|
-| Overview (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
+| Dashboard (`/#dashboard`, the landing view) | Four tiles (Station, Radio, Outbound queue, Grid), each a link to the detail view behind it, and a "Needs attention" list | same as Overview, plus `/api/v1/status/summary` |
+| Details (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
 | Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
 | Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
+
+### Landing dashboard
+
+The page opens on the dashboard: only the key items, with drill-down into
+the detail views (owner feedback 2026-12-11 17:43Z). Each tile is one link:
+Station, Radio and Outbound queue open Details; Grid opens Status. Tiles
+carry the same REAL / EMPTY / NOT YET / UNAVAILABLE marks and the same
+wording as the detail views, so the Grid tile reads `last custody record
+HH:MMZ` with "Not proof of contact". **Needs attention** lists what the same
+reads flag: a route that did not answer, a failing queue observer, a radio
+poll error, OCP link warnings, storage that is not production-ready and any
+status indicator in the `failing` state, each linking to where to look.
+An empty list means only that these checks found nothing.
 
 ### Collapsible left navigation (SW-16)
 
 The views are listed in a left navigation. Expanded, each entry shows an
-icon and its label. **Collapse menu** (a button at the top of the
-navigation) narrows it to an icon rail; in that state each label shows as a
-tooltip on hover or keyboard focus and stays the link's accessible name.
-The toggle is a native button with `aria-expanded`, so Enter and Space work
-and screen readers hear its state. The choice lasts for the browser tab
+icon and its label. The **Menu** button at the top of the
+navigation narrows it to an icon rail (its arrow shows which way it will
+move); in that state each label shows as a tooltip on hover or keyboard
+focus, Esc dismisses the tooltip, and the label stays the link's accessible
+name. On touch screens (no hover) the rail keeps a small label under each
+icon instead. The toggle is a native button with a fixed name and
+`aria-expanded`, so Enter and Space work and screen readers hear its state
+once. The choice lasts for the browser tab
 (session storage, like the token). On narrow screens the navigation is a
 row of icon-and-label links above the content, and the toggle is hidden.
 Watch mode does not change the navigation; keeping the two independent and

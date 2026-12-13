@@ -65,7 +65,20 @@ body.nav-collapsed .side-nav a:hover .nav-label,
 body.nav-collapsed .side-nav a:focus-visible .nav-label,
 body.nav-collapsed .nav-toggle:hover .nav-label,
 body.nav-collapsed .nav-toggle:focus-visible .nav-label { clip-path: none; opacity: 1; }
-.side-nav a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Esc dismisses the tooltip until focus moves (WCAG 1.4.13). */
+body.nav-collapsed.nav-tips-off .side-nav .nav-label { clip-path: inset(50%) !important; opacity: 0 !important; }
+/* Touch screens have no hover: the collapsed rail keeps a small label
+   under each icon instead of a tooltip. */
+@media (hover: none) {
+  body.nav-collapsed .side-nav { width: 72px; }
+  body.nav-collapsed .side-nav a, body.nav-collapsed .nav-toggle { flex-direction: column; gap: 2px; padding: 6px 2px; }
+  body.nav-collapsed .side-nav .nav-label,
+  body.nav-collapsed.nav-tips-off .side-nav .nav-label {
+    position: static; transform: none; clip-path: none !important; opacity: 1 !important;
+    background: none; color: var(--muted); padding: 0; font-size: 11px;
+  }
+}
+.side-nav a:focus-visible, .tile:focus-visible, .attention a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Persistent status bar (station #322): one focusable control on every
    view that opens #status. Colour is never the only signal: each item
    also carries its text value. */
@@ -124,6 +137,24 @@ main { flex: 1; min-width: 0; padding: 16px 20px 40px; max-width: 1400px; margin
   font: 14px ui-monospace, monospace; min-width: 28em; padding: 5px 8px;
   color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
 }
+/* Landing dashboard: a few key tiles, each a link to its detail view. */
+.view.dashboard { display: flex; flex-direction: column; gap: 16px; }
+.tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); }
+.tile {
+  display: flex; flex-direction: column; gap: 4px; color: var(--text); text-decoration: none;
+  background: var(--panel); border: 1px solid var(--line); border-left: 6px solid var(--empty);
+  border-radius: 8px; padding: 14px 16px;
+}
+.tile:hover { border-color: var(--accent); }
+.tile-title { color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; display: flex; gap: 8px; align-items: center; }
+.tile-value { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tile-detail { color: var(--muted); font-size: 13px; }
+.tile-real { border-left-color: var(--real); }
+.tile-notyet { border-left-color: var(--notyet); }
+.tile-error { border-left-color: var(--error); }
+.tile-error .tile-value { color: var(--error); }
+.attention-list { margin: 0; padding-left: 20px; }
+.attention-list a { color: var(--text); }
 /* Compact watch: large, glanceable, minimal chrome. */
 body.watching .preview-note { display: none; }
 .watch-grid {
