@@ -55,7 +55,7 @@ reliable stream.
 | `OCEANMAIL_OCP_ACCEPT_BANDS` | the HELLO band | comma list |
 | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
 | `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store; a larger one not already held gets `CUSTODY 2`. Not the ADR-016 network size limits, which are set later from measurement |
-| `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` ([Peer authentication](#peer-authentication-adr-026)) |
+| `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` ([Peer authentication](#peer-authentication-adr-026)); with OCP on and lab mode off only `require` starts |
 | `OCEANMAIL_OCP_LAB` | `0` | `1` = lab mode; needed for `OCEANMAIL_OCP_LAB_KEYS` |
 | `OCEANMAIL_OCP_LAB_KEYS` | none | lab link-key directory; set without lab mode, startup fails |
 
@@ -80,6 +80,8 @@ Under `require` a negotiated version below 0.3 is answered with `ERROR 1` (`peer
 The lab subcommands run 0.3 (station #381): `--max-version` defaults to 0.3, and `send` passes `--peer` (optional with `--stdio`) as `CallerConfig::peer`. 0.3 is listed only with `--lab-keys`, `--peer-auth` not `off`, and for `send` a valid key for `--peer` in the directory, so without keys a session is the 0.2 of before. When a side with keys does not get 0.3, it logs one line saying so: under `prefer` the session ran unauthenticated at 0.2, unless that side holds a valid key for the peer (Q40 above), and under `require` it was refused with `ERROR 1` (`tests/ocp_cli_v03.rs`). `oceanmail-ocp station` refuses lab keys, so the mail path stays at 0.2 until the Server key directory exists.
 
 CLI: `--peer-auth off|prefer|require` on `send`, `recv`, `listen` and `station`. Daemon: `OCEANMAIL_OCP_PEER_AUTH`. A bad value fails startup. The default stays `prefer` until the S0 cost run (#312).
+
+The daemon's responder starts outside lab mode only with `require` (station #340, ADR-026 §4: `off` is lab and simulator only, `prefer` lab mail only). With `OCEANMAIL_OCP=responder` and `OCEANMAIL_OCP_LAB` unset or `0`, a policy of `off` or `prefer`, the default included, fails startup with an error naming the setting. In lab mode (`OCEANMAIL_OCP_LAB=1`) all three start. `oceanmail-ocp station` is not covered yet: it has no lab mode, and outside lab mode there is no link-key source, so `require` there would refuse every session. It still runs `--peer-auth` as given (default `prefer`), so packaged mail between Stations is unauthenticated until non-lab link keys exist.
 
 ### Lab link keys
 
@@ -115,6 +117,8 @@ not_after <unix seconds>
 - `<station>.pub` is our published half. Every other `*.pub` in the directory is a peer's published key.
 - `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key, in hex. A file whose `key_id` does not match its key, whose name does not match its `station`, or that does not parse fails startup (`bad_peer_files_are_errors`). Station names are letters, digits, `-` and `_` (`station_names_are_file_safe`).
 - `not_after` is one week after the key was made. An expired peer key counts as unknown: the session ends with `ERROR 6` (`peers_are_found_and_expiry_is_checked`, `v0_3_unknown_or_expired_peer_key`).
+- Key files are written to a temp file (`NAME.pub.tmp.<pid>.<n>`), synced and hard-linked into place, so a write that fails part way leaves no empty or truncated `.pub` or `.secret`, and a key file is never replaced, even by a second start at the same moment (`lab_key_writes_leave_no_partial_key_file`, `simultaneous_first_starts_keep_one_whole_key`). A temp file left by a crash is never read and can be deleted.
+- A `.pub` may hold several key records for its Station, for a rotation (below).
 
 ### Make a lab pair
 
@@ -184,7 +188,14 @@ A session that fails on keys says so in its end reason and in the custody record
 
 ### Rotation
 
-Today a Station's directory holds one key per peer, in `<peer>.pub`, so a new peer key replaces the old one at once. Rotation with overlapping key ids (more than one key per peer, the newest valid one used) is station #336; this section is updated when it merges.
+A `NAME.pub` may list several key records for its Station, one after the other, each starting with the magic line (station #336). During a rotation a Station publishes its old and new keys this way:
+
+- A responder looks the caller's key up by the `key_id` in its HELLO, so either key authenticates while it is valid.
+- A caller uses the peer's key that stays valid longest, which is the new one during an overlap. A Station still presenting its old key to such a caller gets `ERROR 6`. So switch to the new key before the peers do: between the Station switching its secret and the peers getting the new file, calls to it fail.
+- An expired key counts as unknown. Under `require` that ends the session with `ERROR 6` and the item stays queued. Under `prefer` it does the same when the peer sent 0.3, and a peer offering no 0.3 is refused with `ERROR 1` while another valid key for it is held (Q40), so an expired key is never a way round authentication (`rotation_expired_key_under_prefer_moves_nothing`).
+- Two records with the same `key_id`, text before the first record, or a record naming another Station are refused.
+
+There is no tool for a two-record file yet: the remake at expiry writes a single record, so a rotation file is put together by hand (append the new `.pub` record to the old one).
 
 ## Measurement (ADR-014 rule 6)
 
@@ -312,6 +323,13 @@ The policy acts on the envelope (the `from` and `rcpt` lines of the mail item), 
 **What counts as held.** Items in `SPOOL/in` that are not yet handed to Postfix: a complete item without a `delivered/<fp>` done marker (set-aside items are included because they stay), plus every partial item. A partial item counts at its **offered** size, not the bytes received so far, so resuming it cannot push the store past a limit, and the resume itself adds nothing. To know the offered size and peer of a partial item, the Station writes `delivered/<fp>.offered` (`PEER SIZE` per line) just before it wants an item. It is never written for a refused item. Items already handed to Postfix stay on disk until retention (#117) removes them. They don't count toward the item and byte limits, but they do use the free space that the floor checks.
 
 **Per peer.** An item counts for each peer that offered it (`.offered`) or gave custody of it (`.from`, above). As with the delivery policy, this is the link-level peer name and is not authenticated (project #89). Several items in one OFFER add up: each wanted item counts against the next. If the store or the free space cannot be read, every new item in that session is refused, and the reason says so.
+
+## Forward error correction crate (station #371)
+
+OCP 0.3 FEC will use Reed-Solomon erasure coding from the `reed-solomon-simd` crate (Leopard-RS algorithm, GF(2^16), O(n log n)), chosen in the squad-ops proposal `situation-room/proposals/fec-raptorq-replacement.md` (owner-approved) instead of RaptorQ, which the patent register bars. The crate is MIT AND BSD-3-Clause and is pinned exactly (`=3.1.0`, ADR-028 rule 2). Only the dependency and its checks are in place so far; the OCP encoder and decoder are a separate task.
+
+- **Checked on both architectures.** `rust-cross-arch.yml` runs the crate's own test suite on x86_64 and on native aarch64. Cargo cannot test a non-member dependency in place, so the job copies out the exact source the workspace resolved and tests it against the lockfile the crate ships. The same job runs `ocp/tests/fec_smoke.rs`: a round trip that repairs as many lost shards as there are recovery shards and fails with one more, plus recovery shards from the SIMD engine (Neon on aarch64, AVX2 or SSSE3 on x86_64) that must match the portable engine byte for byte.
+- **Fallback: `reed-solomon-novelpoly`.** `reed-solomon-simd` has a single maintainer. If it is abandoned or an advisory goes unfixed, the fallback is `reed-solomon-novelpoly` (Parity, Apache-2.0 AND MIT, 2.0.0), which implements the same Lin-Chung-Han novel-polynomial-basis construction over GF(2^16). `reed-solomon-simd` already benchmarks against it (a dev-dependency). Whether the two produce the same shards for the same input is not checked yet: the encoder task must check it before a swap can be called wire-compatible.
 
 ## Evidence
 
