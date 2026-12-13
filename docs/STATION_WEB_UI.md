@@ -31,6 +31,21 @@ poll error, OCP link warnings, storage that is not production-ready and any
 status indicator in the `failing` state, each linking to where to look.
 An empty list means only that these checks found nothing.
 
+### Offline and unreachable (SW-15)
+
+When the Station does not answer at all (the health read gets no
+response, including when the browser has no network), the page keeps the
+last values it read and marks them offline: a banner says since when the
+Station has not answered and that the values are **as of** the last
+successful read (`HH:MMZ`, UTC), the views dim, the status bar's border
+turns dashed and its accessible name starts "Offline. Last known status as
+of HH:MMZ". The views are redrawn once with the health read failed, so the
+Station tile and the watch view say "Not answering" / "DOWN"; relative ages
+stay relative to that last read. Nothing is shown as live while offline.
+A route that answers with an error is not "offline": its panel says
+UNAVAILABLE as before. When the Station answers again the mark clears and
+the views refresh in place.
+
 ### Background refresh keeps your place (SW-13)
 
 The views refresh every 10 s (and on **Refresh**) in place. Keyboard focus
