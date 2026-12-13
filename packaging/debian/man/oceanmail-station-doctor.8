@@ -48,9 +48,11 @@ lines starting with # are comments, and one pair of matching quotes is
 stripped.
 Unset, empty or 0 means no limit and is reported as OK, as is a valid
 limit, reported with its value.
-Any other value is a FAIL naming the line of the file, and so is a file
-that cannot be read: enqueue then defers every message for peers, which
-would otherwise show only as a growing deferred queue.
+Any other value is a FAIL naming the line of the file.
+So is a file that user oceanmail, which enqueue runs as, cannot read, and
+a file with any byte that is not UTF\-8, comments included: enqueue then
+defers every message for peers, which would otherwise show only as a
+growing deferred queue.
 .PP
 Words follow the Station's evidence rules: a message that left the
 Postfix queue for OCP is reported as queued for OCP, not as sent or
