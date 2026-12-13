@@ -247,11 +247,39 @@ pairing code) before the browser will open the page.
 Security: same CSP, `no-store`, `nosniff`, `no-referrer` and
 `X-Frame-Options` as the operator UI, plus `Strict-Transport-Security`. Text
 only (`textContent`), no links, fetches with `credentials: "omit"` and
-`redirect: "error"`. The script calls only health, pair, challenge, token and
-auth context, with GET and POST; it names no Station-management route
+`redirect: "error"`. The script calls only health, pair, challenge, token,
+auth context and the device's own account grants (below), with GET and POST,
+and DELETE for one of its own grants; it names no Station-management route
 (pairing-code creation, device list/permissions/revoke, departures, loopback
-diagnostics). The page grants nothing: a new device has no permissions until
-the code or an admin gives some. Account access is a later slice (SW-02).
+diagnostics) and not the account holder's list of every device on an account.
+The page grants no Station permission: a new device has none until the code
+or an admin gives some.
+
+### Mail accounts on the device (SW-02)
+
+Once signed in, the page shows **Mail accounts on this device**. Signed
+out, or with the device forgotten, the section is hidden and its list
+cleared: account screens stay locked.
+
+- With no grant, it says so: account screens stay locked until an account
+  is added.
+- To add one, the crew member enters the mail account and its password.
+  Before anything is sent, the request names this device (its paired name)
+  and the account, and what the grant allows: account details and
+  sent-message evidence (`context_read`, `sent_evidence_read`). The page
+  sends `POST /api/v1/devices/self/accounts` once. The password field is
+  cleared on submit, and the page keeps the password nowhere.
+- The result names the device and the account again, and the list shows
+  each grant the same way, with a **Remove** button that sends `DELETE` for
+  that account only.
+- Refusals get plain messages: wrong account or password (403), too many
+  failures (429, 10 minutes), account has left the Station (409), and a
+  Station that can't check passwords (503).
+
+There is no operator approval step. Since the owner decision of
+2026-12-08 the account's own credential is the authority
+(`docs/DEVICE_PAIRING.md`), so the Station has no approval to show.
+Lock and unlock detail waits on owner question Q9.
 
 ## Preview on a lab host (for example HAL 9000)
 
