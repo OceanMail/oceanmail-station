@@ -225,16 +225,22 @@ fn check_peer_auth(policy: PeerAuth, v: Version) -> Result<(), (u8, &'static str
     Ok(())
 }
 
+/// The ERROR 1 reason a key-pinned side sends (Q40). It goes to a peer that
+/// has not authenticated, so it says nothing about which keys are held
+/// (station #397): the key-file hint is only in the local report.
+pub const KEY_PINNED_WIRE_REASON: &str = "peer_auth prefer: peer must authenticate (0.3)";
+
 /// Key-pinned refusal (owner-confirmed Q40, ADR-026 §4): a side that lists
 /// 0.3 and holds a valid link key for the peer refuses a session negotiated
 /// below 0.3 under `prefer` too, on every band, as `require` would (ERROR 1,
 /// nothing moves). It closes the downgrade where 0.3 is stripped from both
-/// HELLOs. `None` when the session may go on.
+/// HELLOs. `None` when the session may go on; otherwise the local note,
+/// which names the key file. The wire gets [`KEY_PINNED_WIRE_REASON`].
 fn check_key_pinned(pinned: Option<&str>, v: Version) -> Option<String> {
     let station = pinned.filter(|_| v < AUTH_VERSION)?;
     Some(format!(
-        "peer_auth prefer: link key held for {station} ({station}.pub), peer does not \
-         authenticate; remove that key file if {station} no longer runs OCP 0.3"
+        "link key held for {station} ({station}.pub), peer does not authenticate; \
+         remove that key file if {station} no longer runs OCP 0.3"
     ))
 }
 
@@ -680,6 +686,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         Stop(SessionEnd::SentError {
             code,
             reason: reason.to_string(),
+        })
+    }
+
+    /// [`Self::fail`] with `wire` on the wire and a longer reason, `wire`
+    /// followed by `local`, kept only in this side's report (and so its
+    /// log). For detail the peer must not learn (station #397).
+    async fn fail_noting(&mut self, code: u8, wire: &str, local: &str) -> Stop {
+        let _ = self.w.write_all(&wire::encode_error(code, wire)).await;
+        let _ = self.w.flush().await;
+        Stop(SessionEnd::SentError {
+            code,
+            reason: format!("{wire}; {local}"),
         })
     }
 
@@ -1399,8 +1417,10 @@ where
     let pinned = keys
         .filter(|k| versions.contains(&AUTH_VERSION) && k.peer(caller, unix_now()).is_ok())
         .map(|_| caller);
-    if let Some(why) = check_key_pinned(pinned, v) {
-        return Err(link.fail(wire::ERR_NO_COMMON_VERSION, &why).await);
+    if let Some(note) = check_key_pinned(pinned, v) {
+        return Err(link
+            .fail_noting(wire::ERR_NO_COMMON_VERSION, KEY_PINNED_WIRE_REASON, &note)
+            .await);
     }
     rep.version = Some((v.major, v.minor));
     link.version = v;
@@ -1876,8 +1896,10 @@ where
         .as_ref()
         .filter(|_| hello.versions.contains(&AUTH_VERSION))
         .map(|(_, p, _)| p.as_str());
-    if let Some(why) = check_key_pinned(pinned, v) {
-        return Err(link.fail(wire::ERR_NO_COMMON_VERSION, &why).await);
+    if let Some(note) = check_key_pinned(pinned, v) {
+        return Err(link
+            .fail_noting(wire::ERR_NO_COMMON_VERSION, KEY_PINNED_WIRE_REASON, &note)
+            .await);
     }
     rep.version = Some((v.major, v.minor));
     link.version = v;
