@@ -729,13 +729,23 @@ const ctx = {
   sessionStorage: { getItem() { return "a".repeat(64); }, setItem() {}, removeItem() {} },
   location: { hash: "" }, setInterval() {},
   window: { addEventListener() {}, scrollX: 0, scrollY: 0, scrollTo() {} },
-  fetch(route) {
+  // "hang": reads never answer until the read timeout aborts them, which
+  // the stub fires at once. Otherwise the timeout never fires.
+  setTimeout(fn) { if (mode === "hang") setImmediate(fn); return 1; }, clearTimeout() {},
+  AbortController,
+  fetch(route, opts) {
     if (mode === "down") return Promise.reject(new TypeError("Failed to fetch"));
+    if (mode === "hang") return new Promise((_, reject) => opts.signal.addEventListener("abort", () => reject(new Error("aborted"))));
+    if (mode === "reads" && route !== "/api/v1/health") return Promise.reject(new TypeError("Failed to fetch"));
+    if (mode === "401" && route !== "/api/v1/health") return Promise.resolve({ ok: false, status: 401 });
     return Promise.resolve({ ok: true, status: 200, json: async () => DATA[route] });
   },
 };
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+// As in index.html: the banner and the sign-in form start hidden.
+doc.getElementById("offline-banner").hidden = true;
+doc.getElementById("signin").hidden = true;
 const view = () => doc.getElementById("view-dashboard");
 const bar = () => doc.getElementById("status-bar");
 const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementById("offline-banner").textContent,
@@ -758,6 +768,23 @@ const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementByI
   await ctx.load();
   out.back = snap();
   out.viewRefreshed = view().children[0] !== kept;
+  // #405 B1: back, but the token is refused: no offline mark over sign-in.
+  clock = t0 + 300; mode = "down";
+  await ctx.load();
+  clock = t0 + 360; mode = "401";
+  await ctx.load();
+  out.refused = snap();
+  out.signinShown = doc.getElementById("signin").hidden === false;
+  // N1: a hung Station counts as offline after the read timeout.
+  clock = t0 + 420; mode = "hang";
+  await ctx.load();
+  out.hung = snap();
+  // N2: health answers, every status read is lost.
+  clock = t0 + 480; mode = "ok";
+  await ctx.load();
+  clock = t0 + 540; mode = "reads";
+  await ctx.load();
+  out.reads = snap();
   process.stdout.write(JSON.stringify(out));
 })();
 "#;
@@ -796,6 +823,25 @@ const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementByI
         assert_eq!(back["bannerHidden"], true);
         assert!(back["bar"].as_str().unwrap().starts_with("Status. "));
         assert_eq!(out["viewRefreshed"], true);
+        let refused = &out["refused"];
+        assert_eq!(refused["offline"], false, "{refused}");
+        assert_eq!(refused["bannerHidden"], true, "{refused}");
+        assert_eq!(out["signinShown"], true);
+        assert_eq!(out["hung"]["offline"], true, "{}", out["hung"]);
+        assert!(
+            out["hung"]["banner"]
+                .as_str()
+                .unwrap()
+                .starts_with("Offline: the Station has not answered since 22:20Z."),
+            "{}",
+            out["hung"]
+        );
+        assert_eq!(
+            out["reads"]["banner"],
+            "Offline: the Station answers its health check, but no status read has arrived \
+             since 22:22Z. The values below are as of 22:21Z, the last successful read, and \
+             may be out of date."
+        );
     }
 
     #[test]

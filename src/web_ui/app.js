@@ -15,6 +15,9 @@ const TOKEN_KEY = "oceanmail-station-token";
 // for this tab only; longer persistence is SW-17's question.
 const NAV_KEY = "oceanmail-station-nav-collapsed";
 const REFRESH_MS = 10000;
+// A read that has not answered by then counts as no answer, so a hung
+// Station shows as offline instead of leaving the last poll pending.
+const READ_TIMEOUT_MS = 8000;
 const ROUTES = {
   health: "/api/v1/health",
   station: "/api/v1/station",
@@ -60,12 +63,16 @@ function token() {
 async function getJson(route, withToken) {
   const headers = { Accept: "application/json" };
   if (withToken && token()) headers.Authorization = "Bearer " + token();
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), READ_TIMEOUT_MS);
   try {
-    const r = await fetch(route, { method: "GET", headers, cache: "no-store", credentials: "omit" });
+    const r = await fetch(route, { method: "GET", headers, cache: "no-store", credentials: "omit", signal: abort.signal });
     if (!r.ok) return { route, status: r.status, data: null };
     return { route, status: r.status, data: await r.json() };
   } catch (e) {
     return { route, status: 0, data: null };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -555,7 +562,9 @@ function setText(id, text) {
 
 // Keep whatever the views show, mark it offline and say when it was read.
 // Nothing claims the link is up: the bar's name starts with "Offline".
-function showOffline(now) {
+// reason "health": the Station did not answer at all. "reads": it answered
+// the health check, but none of the authenticated status reads arrived.
+function showOffline(now, reason) {
   if (state.offlineSince === null) {
     state.offlineSince = now;
     if (state.last) {
@@ -567,17 +576,21 @@ function showOffline(now) {
       paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
       paint("overview", () => renderOverview(d, at));
       paint("watch", () => renderWatch(d, at));
+      paint("status", () => renderStatus(state.last.summary, at));
     }
   }
   document.body.classList.add("offline");
   const banner = document.getElementById("offline-banner");
   banner.hidden = false;
   const since = hhmmZ(state.offlineSince);
+  const what = reason === "reads"
+    ? "Offline: the Station answers its health check, but no status read has arrived since " + since + "."
+    : "Offline: the Station has not answered since " + since + ".";
   if (state.lastGoodAt === null) {
-    setText("offline-banner", "Offline: the Station has not answered since " + since + ". Nothing has been read from it yet.");
+    setText("offline-banner", what + " Nothing has been read from it yet.");
   } else {
-    setText("offline-banner", "Offline: the Station has not answered since " + since +
-      ". The values below are as of " + hhmmZ(state.lastGoodAt) + ", the last successful read, and may be out of date.");
+    setText("offline-banner", what + " The values below are as of " + hhmmZ(state.lastGoodAt) +
+      ", the last successful read, and may be out of date.");
   }
   setText("refreshed", state.lastGoodAt === null ? "Offline" : "Offline · as of " + hhmmZ(state.lastGoodAt));
   const bar = document.getElementById("status-bar");
@@ -587,12 +600,27 @@ function showOffline(now) {
   bar.setAttribute("title", "Offline: last known status");
 }
 
-function showReachable(now) {
+// The Station answered: drop the offline mark at once, before any sign-in
+// or token check, so it never sits over the sign-in form.
+function clearOffline() {
+  if (state.offlineSince === null) return;
   state.offlineSince = null;
-  state.lastGoodAt = now;
   document.body.classList.remove("offline");
   document.getElementById("offline-banner").hidden = true;
   setText("offline-banner", "");
+  const bar = document.getElementById("status-bar");
+  if (state.barSpoken) {
+    bar.setAttribute("aria-label", "Status. " + state.barSpoken + ". Open status detail.");
+    bar.removeAttribute("title");
+  } else {
+    bar.setAttribute("aria-label", "Status not available. Open status detail.");
+    bar.setAttribute("title", "Status not available");
+  }
+}
+
+function showReachable(now) {
+  clearOffline();
+  state.lastGoodAt = now;
 }
 
 // ------------------------------------------------------------------ main
@@ -631,11 +659,12 @@ async function load() {
     const health = await getJson(ROUTES.health, false);
     if (unreachable(health)) {
       // Leave the views as they are (the last values), marked offline.
-      showOffline(Date.now() / 1000);
+      showOffline(Date.now() / 1000, "health");
       return;
     }
     if (health.data) document.getElementById("station-name").textContent = health.data.station_id;
     if (!token()) {
+      clearOffline();
       showSignin("");
       return;
     }
@@ -644,6 +673,15 @@ async function load() {
       getJson(ROUTES.history, true), getJson(ROUTES.observer, true), getJson(ROUTES.storage, true),
       getJson(ROUTES.summary, true),
     ]);
+    if ([station, link, queue, history, observer, storage, summary].every((r) => r.status === 0)) {
+      // Health answered but every authenticated read was lost on the way:
+      // keep the last values rather than replace them with failures.
+      showOffline(Date.now() / 1000, "reads");
+      return;
+    }
+    // From here the Station has answered: no offline mark, even over the
+    // sign-in form after a refused token.
+    clearOffline();
     if (station.status === 401) {
       sessionStorage.removeItem(TOKEN_KEY);
       renderStatusBar(null, 0);
@@ -657,12 +695,6 @@ async function load() {
     }
     const d = { health, station, link, queue, history, observer, storage };
     const now = Date.now() / 1000;
-    if ([station, link, queue, history, observer, storage, summary].every((r) => r.status === 0)) {
-      // Health answered but every authenticated read was lost on the way:
-      // keep the last values rather than replace them with failures.
-      showOffline(now);
-      return;
-    }
     showReachable(now);
     state.last = { d, summary, now };
     paint("dashboard", () => renderDashboard(d, summary.data, now));
