@@ -802,6 +802,7 @@ fn config_responder() {
             ("OCEANMAIL_OCP_SEALING", "1"),
             ("OCEANMAIL_OCP_ACCEPT_BANDS", "0, 1,3"),
             ("OCEANMAIL_OCP_TNC_PORT", "9000"),
+            ("OCEANMAIL_OCP_PEER_AUTH", "require"),
         ]),
         Path::new("/state"),
     )
@@ -858,6 +859,7 @@ fn config_from_env_reads_only_ocp_variables() {
         ("OCEANMAIL_OCP_STORE", "/srv/ocp-store"),
         ("OCEANMAIL_OCP_GUARD_SECONDS", "120"),
         ("OCEANMAIL_OCP_MAX_ITEM_BYTES", "65536"),
+        ("OCEANMAIL_OCP_PEER_AUTH", "require"),
     ];
     // Look-alikes outside the prefix: each would change the result (or
     // fail it) if from_env read it.
@@ -879,6 +881,7 @@ fn config_from_env_reads_only_ocp_variables() {
     assert_eq!(from_env.store_dir, Path::new("/srv/ocp-store"));
     assert_eq!(from_env.guard, Duration::from_secs(120));
     assert_eq!(from_env.max_item_bytes, Some(65536));
+    assert_eq!(from_env.peer_auth, PeerAuth::Require);
 }
 
 #[test]
@@ -1135,6 +1138,7 @@ fn config_max_item_bytes() {
     v.insert("OCEANMAIL_OCP".to_string(), "responder".to_string());
     v.insert("OCEANMAIL_OCP_MYCALL".to_string(), "N1".to_string());
     v.insert("OCEANMAIL_OCP_SEALING".to_string(), "0".to_string());
+    v.insert("OCEANMAIL_OCP_LAB".to_string(), "1".to_string());
     let c = OcpConfig::from_vars(&v, Path::new("/x")).unwrap();
     assert_eq!(c.max_item_bytes, None);
     v.insert(
@@ -1814,12 +1818,14 @@ fn config_peer_auth_and_lab_keys() {
         v.extend_from_slice(extra);
         OcpConfig::from_vars(&vars(&v), p)
     };
-    let c = with(&[]).unwrap();
+    // The default is `prefer`, which starts only in lab mode (#340).
+    let c = with(&[("OCEANMAIL_OCP_LAB", "1")]).unwrap();
     assert_eq!(c.peer_auth, PeerAuth::Prefer);
-    assert!(!c.lab && c.lab_keys.is_none());
+    assert!(c.lab && c.lab_keys.is_none());
     assert!(c.load_lab_keys().unwrap().is_none());
     let c = with(&[("OCEANMAIL_OCP_PEER_AUTH", "require")]).unwrap();
     assert_eq!(c.peer_auth, PeerAuth::Require);
+    assert!(!c.lab);
     assert_eq!(c.responder_config().peer_auth, PeerAuth::Require);
     assert!(with(&[("OCEANMAIL_OCP_PEER_AUTH", "yes")]).is_err());
     assert!(with(&[("OCEANMAIL_OCP_LAB", "2")]).is_err());
@@ -1832,6 +1838,57 @@ fn config_peer_auth_and_lab_keys() {
     let k = c.load_lab_keys().unwrap().expect("keys");
     assert_eq!(k.station(), "N1");
     cleanup(&dir);
+}
+
+/// Station #340, ADR-026 §4: with OCP on and lab mode off only `require`
+/// is accepted (the default `prefer` included); in lab mode all three are.
+/// With OCP off the policy is not checked.
+#[test]
+fn config_outside_lab_mode_accepts_only_require() {
+    let p = Path::new("/x");
+    let on = [
+        ("OCEANMAIL_OCP", "responder"),
+        ("OCEANMAIL_OCP_MYCALL", "N1"),
+        ("OCEANMAIL_OCP_SEALING", "0"),
+    ];
+    let with = |extra: &[(&str, &str)]| {
+        let mut v: Vec<(&str, &str)> = on.to_vec();
+        v.extend_from_slice(extra);
+        OcpConfig::from_vars(&vars(&v), p)
+    };
+    for lab_off in [&[][..], &[("OCEANMAIL_OCP_LAB", "0")][..]] {
+        for policy in [None, Some("off"), Some("prefer")] {
+            let mut extra = lab_off.to_vec();
+            extra.extend(policy.map(|v| ("OCEANMAIL_OCP_PEER_AUTH", v)));
+            let e = with(&extra).unwrap_err();
+            let shown = policy.unwrap_or("prefer");
+            assert!(
+                e.starts_with(&format!(
+                    "OCEANMAIL_OCP_PEER_AUTH={shown}: outside lab mode"
+                )) && e.contains("require"),
+                "{policy:?}: {e}"
+            );
+        }
+        let mut extra = lab_off.to_vec();
+        extra.push(("OCEANMAIL_OCP_PEER_AUTH", "require"));
+        assert_eq!(with(&extra).unwrap().peer_auth, PeerAuth::Require);
+    }
+    for (policy, want) in [
+        ("off", PeerAuth::Off),
+        ("prefer", PeerAuth::Prefer),
+        ("require", PeerAuth::Require),
+    ] {
+        let c = with(&[
+            ("OCEANMAIL_OCP_LAB", "1"),
+            ("OCEANMAIL_OCP_PEER_AUTH", policy),
+        ])
+        .unwrap();
+        assert!(c.lab);
+        assert_eq!(c.peer_auth, want);
+    }
+    // OCP off: nothing else is checked, whatever the policy says.
+    let off = vars(&[("OCEANMAIL_OCP", "off"), ("OCEANMAIL_OCP_PEER_AUTH", "off")]);
+    assert_eq!(OcpConfig::from_vars(&off, p).unwrap().mode, OcpMode::Off);
 }
 
 // --- OCP 0.3: handshake and per-message tags in whole sessions (ADR-026, #310) -------

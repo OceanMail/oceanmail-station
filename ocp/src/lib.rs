@@ -74,6 +74,7 @@ pub struct OcpConfig {
     /// Largest item taken into the store; larger ones get CUSTODY 2.
     pub max_item_bytes: Option<u64>,
     /// ADR-026 §4 `peer_auth` policy; default `prefer` (station #311).
+    /// With OCP on, only `require` is accepted outside lab mode (#340).
     pub peer_auth: session::PeerAuth,
     /// Lab mode (`OCEANMAIL_OCP_LAB=1`): the only mode that loads lab link
     /// keys.
@@ -102,7 +103,7 @@ impl OcpConfig {
     /// | `OCEANMAIL_OCP_SEALING` | required when on | `0` or `1`; must match the deployment |
     /// | `OCEANMAIL_OCP_GUARD_SECONDS` | `900` | idle guard |
     /// | `OCEANMAIL_OCP_MAX_ITEM_BYTES` | none | largest item taken into the store |
-    /// | `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` (ADR-026 §4) |
+    /// | `OCEANMAIL_OCP_PEER_AUTH` | `prefer` | `off`, `prefer` or `require` (ADR-026 §4); outside lab mode only `require` starts |
     /// | `OCEANMAIL_OCP_LAB` | `0` | `1` = lab mode, needed for `OCEANMAIL_OCP_LAB_KEYS` |
     /// | `OCEANMAIL_OCP_LAB_KEYS` | none | lab link-key directory ([`keydir`]) |
     pub fn from_env(state_dir: &std::path::Path) -> Result<Self, String> {
@@ -201,6 +202,15 @@ impl OcpConfig {
             // Sealing is a fixed deployment setting: never defaulted.
             if sealing.is_none() {
                 return Err("OCEANMAIL_OCP_SEALING (0 or 1) is required when OCP is on".into());
+            }
+            // ADR-026 §4: `require` before any non-lab session; `off` is lab
+            // and simulator only, `prefer` lab mail only (station #340).
+            if !lab && peer_auth != session::PeerAuth::Require {
+                return Err(format!(
+                    "OCEANMAIL_OCP_PEER_AUTH={peer_auth}: outside lab mode the responder \
+                     needs require (ADR-026 §4); set OCEANMAIL_OCP_PEER_AUTH=require, or \
+                     OCEANMAIL_OCP_LAB=1 in a lab"
+                ));
             }
         }
         Ok(Self {
