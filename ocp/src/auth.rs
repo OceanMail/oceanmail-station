@@ -127,6 +127,45 @@ pub struct HandshakeMessage {
     pub tag: [u8; TAG_LEN],
 }
 
+// ------------------------------------------------------------ ephemerals
+
+#[derive(Clone, Copy)]
+enum Side {
+    Caller,
+    Responder,
+}
+
+/// Fixed ephemeral secrets for (caller, responder); `None` = random.
+#[cfg(test)]
+type FixedPair = (Option<[u8; KEY_LEN]>, Option<[u8; KEY_LEN]>);
+
+#[cfg(test)]
+thread_local! {
+    /// Test builds only: fixed ephemeral secrets (caller, responder) for
+    /// this thread, so a whole 0.3 session is byte-for-byte repeatable and
+    /// can be published as a test vector (station #338). Never compiled
+    /// into a release build.
+    pub(crate) static FIXED_EPHEMERALS: std::cell::Cell<FixedPair> =
+        const { std::cell::Cell::new((None, None)) };
+}
+
+/// A fresh ephemeral secret from OS randomness (or, in tests, the fixed one
+/// set in `FIXED_EPHEMERALS`).
+fn fresh_ephemeral(side: Side) -> StaticSecret {
+    #[cfg(test)]
+    {
+        let (c, r) = FIXED_EPHEMERALS.with(std::cell::Cell::get);
+        if let Some(b) = match side {
+            Side::Caller => c,
+            Side::Responder => r,
+        } {
+            return StaticSecret::from(b);
+        }
+    }
+    let _ = side;
+    StaticSecret::random()
+}
+
 // ---------------------------------------------------------------- caller
 
 /// Caller side after sending HELLO + OFFER, waiting for the responder.
@@ -150,7 +189,7 @@ impl CallerHandshake {
             responder_key,
             caller_hello,
             offer,
-            StaticSecret::random(),
+            fresh_ephemeral(Side::Caller),
         )
     }
 
@@ -217,7 +256,7 @@ impl ResponderHandshake {
             caller_hello,
             offer,
             msg1,
-            StaticSecret::random(),
+            fresh_ephemeral(Side::Responder),
         )
     }
 
