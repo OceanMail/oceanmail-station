@@ -827,6 +827,7 @@ const snap = () => ({ offline: classes.has("offline"), banner: doc.getElementByI
         assert_eq!(refused["offline"], false, "{refused}");
         assert_eq!(refused["bannerHidden"], true, "{refused}");
         assert_eq!(out["signinShown"], true);
+        assert_eq!(out["refused"]["refreshed"], "Not loaded");
         assert_eq!(out["hung"]["offline"], true, "{}", out["hung"]);
         assert!(
             out["hung"]["banner"]

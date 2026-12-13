@@ -611,6 +611,9 @@ function clearOffline() {
   document.body.classList.remove("offline");
   document.getElementById("offline-banner").hidden = true;
   setText("offline-banner", "");
+  // Nothing has been read since the Station came back; a successful read
+  // sets "Updated …" (Baltar's note on #405).
+  setText("refreshed", "Not loaded");
   const bar = document.getElementById("status-bar");
   if (state.barSpoken) {
     bar.setAttribute("aria-label", "Status. " + state.barSpoken + ". Open status detail.");
