@@ -53,6 +53,10 @@ pub type CompleteItems = (Vec<StoredItem>, Vec<PathBuf>);
 
 pub struct ItemStore {
     dir: PathBuf,
+    /// Test builds only: `false` skips the fsync after each partial write
+    /// (see [`ItemStore::open_unsynced`]). Always fsynced otherwise.
+    #[cfg(test)]
+    sync_writes: bool,
 }
 
 /// Names one durability step for the crash-point test (station #198). In a
@@ -65,6 +69,49 @@ fn crash_point(_step: &str) {
     tests::maybe_crash(_step);
 }
 
+/// Station #251: marks the point where an item is durable and the store
+/// is about to answer [`CustodyStatus::Stored`] (bytes and metadata synced,
+/// renamed into place, directory synced). Test builds log it with a
+/// process-wide sequence number, so a test can check that every CUSTODY
+/// Stored left the session after it; this compiles to nothing outside tests.
+#[inline]
+fn durable(_dir: &Path, _fp: &Fingerprint) {
+    #[cfg(test)]
+    durability::record(_dir, _fp);
+}
+
+/// Test-only log of [`durable`] points (station #251).
+#[cfg(test)]
+pub(crate) mod durability {
+    use super::{Fingerprint, Path, PathBuf};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    };
+
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    static LOG: Mutex<Vec<(PathBuf, Fingerprint, u64)>> = Mutex::new(Vec::new());
+
+    /// The next number in one sequence shared by every test in the process.
+    pub(crate) fn tick() -> u64 {
+        CLOCK.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub(super) fn record(dir: &Path, fp: &Fingerprint) {
+        let mut log = LOG.lock().unwrap_or_else(|p| p.into_inner());
+        log.push((dir.to_path_buf(), *fp, tick()));
+    }
+
+    /// When the store in `dir` made `fp` durable, in order.
+    pub(crate) fn times(dir: &Path, fp: &Fingerprint) -> Vec<u64> {
+        let log = LOG.lock().unwrap_or_else(|p| p.into_inner());
+        log.iter()
+            .filter(|(d, f, _)| d == dir && f == fp)
+            .map(|(_, _, t)| *t)
+            .collect()
+    }
+}
+
 fn hex(fp: &Fingerprint) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -73,7 +120,34 @@ impl ItemStore {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            #[cfg(test)]
+            sync_writes: true,
+        })
+    }
+
+    /// Test builds only (station #388): a store whose [`Self::write`] skips
+    /// its per-write fsync, for session tests that check framing over many
+    /// tiny reads, not durability. A byte-at-a-time session writes tens of
+    /// thousands of pieces, and each fsync costs milliseconds on Windows.
+    /// Verification, renames and directory syncs are unchanged, and the
+    /// durability tests use [`Self::open`].
+    #[cfg(test)]
+    pub(crate) fn open_unsynced(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let mut s = Self::open(dir)?;
+        s.sync_writes = false;
+        Ok(s)
+    }
+
+    #[cfg(test)]
+    fn sync_writes(&self) -> bool {
+        self.sync_writes
+    }
+
+    #[cfg(not(test))]
+    fn sync_writes(&self) -> bool {
+        true
     }
 
     pub fn dir(&self) -> &Path {
@@ -147,6 +221,7 @@ impl ItemStore {
             }
             Ok(_) => {
                 sync_dir(&self.dir)?;
+                durable(&self.dir, &e.fp);
                 return Ok(CustodyStatus::Stored);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -159,13 +234,17 @@ impl ItemStore {
             return Ok(CustodyStatus::Refused);
         }
         sync_dir(&self.dir)?;
+        durable(&self.dir, &e.fp);
         Ok(CustodyStatus::Stored)
     }
 
     /// [`confirm_offered`](Self::confirm_offered) without writing: the
     /// status it would give, or `None` when it would first have to record the
     /// item's metadata (a held item that has none). For a 0.3 responder
-    /// before the OFFER is authenticated (ADR-026 §2).
+    /// before the OFFER is authenticated (ADR-026 §2). Before answering
+    /// Stored it syncs the directory, as `confirm_offered` does: the item may
+    /// have been renamed in a session that crashed before its directory sync.
+    /// The sync writes nothing the peer chose.
     pub(crate) fn peek_offered(&self, e: &OfferEntry) -> io::Result<Option<CustodyStatus>> {
         if fs::metadata(self.complete_path(&e.fp))?.len() != e.size {
             return Ok(Some(CustodyStatus::Mismatch));
@@ -174,14 +253,31 @@ impl ItemStore {
             Ok(metadata) if metadata != [e.band, u8::from(e.sealed())] => {
                 Ok(Some(CustodyStatus::Refused))
             }
-            Ok(_) => Ok(Some(CustodyStatus::Stored)),
+            Ok(_) => {
+                sync_dir(&self.dir)?;
+                durable(&self.dir, &e.fp);
+                Ok(Some(CustodyStatus::Stored))
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_offered(&self, e: &OfferEntry) -> io::Result<CustodyStatus> {
-        self.finish_item(&e.fp, e.size, Some(e))
+        self.finish_item(&e.fp, e.size, Some(e), None)
+    }
+
+    /// As [`finish_offered`](Self::finish_offered), and once the bytes are
+    /// verified `check` reads them before anything is published: `false`
+    /// discards the bytes and gives [`CustodyStatus::Refused`], so no copy,
+    /// metadata or custody is kept (station #270). `None` is `finish_offered`.
+    pub(crate) fn finish_offered_checked(
+        &self,
+        e: &OfferEntry,
+        check: Option<crate::session::Check<'_>>,
+    ) -> io::Result<CustodyStatus> {
+        self.finish_item(&e.fp, e.size, Some(e), check)
     }
 
     /// A verified copy is held.
@@ -214,7 +310,9 @@ impl ItemStore {
         f.write_all(data)?;
         f.set_len(offset + data.len() as u64)?;
         crash_point("written");
-        f.sync_all()?;
+        if self.sync_writes() {
+            f.sync_all()?;
+        }
         crash_point("synced");
         Ok(())
     }
@@ -224,7 +322,7 @@ impl ItemStore {
     /// [`CustodyStatus::Stored`] returned. On mismatch the bytes are
     /// discarded.
     pub fn finish(&self, fp: &Fingerprint, size: u64) -> io::Result<CustodyStatus> {
-        self.finish_item(fp, size, None)
+        self.finish_item(fp, size, None, None)
     }
 
     fn finish_item(
@@ -232,6 +330,7 @@ impl ItemStore {
         fp: &Fingerprint,
         size: u64,
         offer: Option<&OfferEntry>,
+        check: Option<crate::session::Check<'_>>,
     ) -> io::Result<CustodyStatus> {
         let part = self.part_path(fp);
         let mut data = Vec::new();
@@ -249,6 +348,12 @@ impl ItemStore {
             return Ok(CustodyStatus::Mismatch);
         }
         crash_point("verified");
+        if let (Some(e), Some(check)) = (offer, check) {
+            if !check(e, &data) {
+                let _ = fs::remove_file(&part);
+                return Ok(CustodyStatus::Refused);
+            }
+        }
         if size == 0 {
             File::create(&part)?.sync_all()?;
         }
@@ -261,6 +366,7 @@ impl ItemStore {
         crash_point("renamed");
         sync_dir(&self.dir)?;
         crash_point("dir-synced");
+        durable(&self.dir, fp);
         Ok(CustodyStatus::Stored)
     }
 

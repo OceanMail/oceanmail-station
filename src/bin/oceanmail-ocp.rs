@@ -23,7 +23,9 @@
 //!     manifest is still pulled but nothing is wanted. With --inbox and an
 //!     empty queue the call still runs (pull only).
 //!
-//! Common options: [--max-version 0.1|0.2] (default 0.2: speak up to it)
+//! Common options: [--max-version 0.1|0.2|0.3] (default 0.3: speak up to it;
+//!                 0.3 is listed only with --lab-keys, --peer-auth not off,
+//!                 and for `send` a --peer whose key is in DIR)
 //!                 [--progress-s 300] (0.2: PROGRESS interval while receiving)
 //!                 [--peer-auth off|prefer|require] (ADR-026 §4, default prefer;
 //!                 also for `station`)
@@ -220,10 +222,18 @@ impl Args {
         Ok(b)
     }
     fn versions(&self) -> Result<Vec<wire::Version>, String> {
-        let max = match self.get("max-version").unwrap_or("0.2") {
+        // Station #381: 0.3 by default. The session lists 0.3 only when it
+        // can authenticate (link keys, `peer_auth` not off, and for a caller
+        // the peer's key), so without keys this is the 0.2 of before.
+        let max = match self.get("max-version").unwrap_or("0.3") {
             "0.1" => wire::V0_1,
             "0.2" => wire::V0_2,
-            v => return Err(format!("--max-version: expected 0.1 or 0.2, got {v:?}")),
+            "0.3" => wire::V0_3,
+            v => {
+                return Err(format!(
+                    "--max-version: expected 0.1, 0.2 or 0.3, got {v:?}"
+                ))
+            }
         };
         Ok(wire::SUPPORTED_VERSIONS
             .iter()
@@ -404,6 +414,9 @@ async fn do_send(a: &Args) -> Result<u8, String> {
     cfg.progress_every = a.progress()?;
     cfg.peer_auth = a.peer_auth()?;
     cfg.link_keys = a.lab_keys(&mycall, LabMode::Lab)?;
+    // The Station we call, whose link key the 0.3 handshake needs. With
+    // --stdio it is optional: without it the call lists at most 0.2.
+    cfg.peer = a.get("peer").map(str::to_string);
     let inbox_store = match a.get("inbox") {
         Some(d) => Some(ItemStore::open(d).map_err(|e| format!("{d}: {e}"))?),
         None => None,
@@ -524,6 +537,15 @@ async fn do_send(a: &Args) -> Result<u8, String> {
         }
     }
     let code = send_exit(&rep);
+    if let Some(note) = auth_note(
+        cfg.link_keys.is_some(),
+        cfg.peer_auth,
+        Side::Caller,
+        rep.version,
+        &rep.end,
+    ) {
+        log("send", &note);
+    }
     log(
         "send",
         &format!(
@@ -741,7 +763,69 @@ async fn do_recv(a: &Args) -> Result<u8, String> {
     )
     .await;
     record_given(&dir, &rep);
+    if let Some(note) = auth_note(
+        cfg.link_keys.is_some(),
+        cfg.peer_auth,
+        Side::Responder,
+        rep.version,
+        &rep.end,
+    ) {
+        log("recv", &note);
+    }
     Ok(recv_exit(&rep))
+}
+
+/// Which side of the session a note is for: a caller lists 0.3 only with
+/// a valid key for the peer, a responder whenever it has its own key.
+#[derive(Clone, Copy)]
+enum Side {
+    Caller,
+    Responder,
+}
+
+/// Station #381: one line saying why a side with link keys did not
+/// authenticate, so a fallback or refusal is never silent. `None` when the
+/// session ran at 0.3, when there are no keys, or under `off`.
+fn auth_note(
+    has_keys: bool,
+    policy: session::PeerAuth,
+    side: Side,
+    version: Option<(u8, u8)>,
+    end: &SessionEnd,
+) -> Option<String> {
+    if !has_keys || policy == session::PeerAuth::Off || version.is_some_and(|v| v >= (0, 3)) {
+        return None;
+    }
+    // ERROR 1 is both a peer_auth refusal (`require`, or Q40 under
+    // `prefer`) and a plain no-common-version; every peer_auth reason, ours
+    // or the peer's, starts with "peer_auth".
+    let error_1 = match end {
+        SessionEnd::SentError { code: 1, reason } | SessionEnd::PeerError { code: 1, reason } => {
+            Some(reason.starts_with("peer_auth"))
+        }
+        _ => None,
+    };
+    Some(match (error_1, version) {
+        (Some(true), _) => format!(
+            "peer_auth {}: no OCP 0.3 session with this peer, refused with ERROR 1; nothing moved",
+            policy
+        ),
+        (Some(false), _) => format!(
+            "peer_auth {}: no common OCP version with this peer (ERROR 1); nothing moved",
+            policy
+        ),
+        (None, Some((maj, min))) => {
+            let why = match side {
+                Side::Caller => "it did not offer 0.3, or we hold no valid key for it",
+                Side::Responder => "it did not offer 0.3",
+            };
+            format!(
+                "peer_auth {}: no OCP 0.3 with this peer ({why}); ran {maj}.{min} unauthenticated",
+                policy
+            )
+        }
+        (None, None) => "peer_auth: the session ended before a version was agreed".to_string(),
+    })
 }
 
 async fn do_listen(a: &Args) -> Result<u8, String> {
@@ -773,6 +857,15 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
                 rep
             };
             record_given(dir, &rep);
+            if let Some(note) = auth_note(
+                cfg.link_keys.is_some(),
+                cfg.peer_auth,
+                Side::Responder,
+                rep.version,
+                &rep.end,
+            ) {
+                log("listen", &note);
+            }
             data
         }
     })
@@ -786,11 +879,12 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 // Station #334: the mail-item format moved to the ocp crate so the fuzz
 // crate can reach the parser; behaviour unchanged.
 use oceanmail_station::ocp::mail_item::{
-    addr_ok, mail_item, mail_item_with, parse_mail_item, xz_compress, MAIL_MAGIC_XZ, MAX_MAIL_BYTES,
+    addr_ok, mail_item, mail_item_with, parse_mail_item, xz_compress, MailItemError, MAIL_MAGIC_XZ,
+    MAX_MAIL_BYTES,
 };
 #[cfg(test)]
 use oceanmail_station::ocp::mail_item::{
-    parse_mail_item_upto, xz_decompress, XzError, MAIL_MAGIC, MAIL_VERSION_NEWEST,
+    parse_mail_item_upto, xz_decompress, xz_error, XzError, MAIL_MAGIC, MAIL_VERSION_NEWEST,
 };
 
 const EX_USAGE: u8 = 64;
@@ -1386,7 +1480,8 @@ impl Spool {
     /// Station #187: remember that `peer` offered an item we are about to
     /// want, and its offered size, in `delivered/<fp>.offered` ("PEER SIZE"
     /// per line), so a partial item counts at its offered size and for its
-    /// peer until it completes. Written only for items that are wanted.
+    /// peer until it completes. Written only for items that are wanted, by
+    /// `Admission::finish` once the session may commit (station #377).
     fn note_offer(&self, fp: &str, peer: &str, size: u64) {
         let path = self.delivered().join(format!("{fp}.offered"));
         let line = format!("{peer} {size}");
@@ -1626,6 +1721,10 @@ impl Spool {
             };
             let (sender, all_rcpts, msg) = match parse_mail_item(&data) {
                 Ok(x) => x,
+                Err(MailItemError::Retry(e)) => {
+                    log("deliver", &format!("{fp}: {e}; will retry"));
+                    continue;
+                }
                 Err(e) => {
                     self.set_aside(&fp, &format!("not a mail item ({e})"));
                     continue;
@@ -1947,6 +2046,9 @@ struct AdmitState {
     /// `None` until the first check (a session offered nothing new reads
     /// nothing); `Err` when the store or free space could not be read.
     view: Option<Result<HeldView, String>>,
+    /// Admitted items (fingerprint, offered size), written by
+    /// [`Admission::finish`] as `delivered/<fp>.offered`.
+    offered: Vec<(String, u64)>,
     refused: Vec<(String, u64, String)>,
 }
 
@@ -1967,14 +2069,37 @@ impl<'a> Admission<'a> {
             peer: peer.to_string(),
             state: std::sync::Mutex::new(AdmitState {
                 view: None,
+                offered: Vec::new(),
                 refused: Vec::new(),
             }),
         }
     }
 
-    /// `true`: want it (and record the offer, so a partial counts at its
-    /// offered size). `false`: refuse it with CUSTODY 2; the reason is kept
-    /// for `record_refusals`.
+    /// Station #270: the content check for a received item, once it is
+    /// complete and verified and before its custody is chosen. An item this
+    /// Station could never deliver (`parse_mail_item` calls it bad: an
+    /// unknown `OCEANMAIL-MAIL` version, a bad header, corrupt or oversize
+    /// xz) is refused with CUSTODY 2 and its bytes are dropped, so the
+    /// sender keeps it; the refusal is recorded by [`Self::finish`] like an
+    /// admission refusal. An out-of-memory result may pass on a later try,
+    /// so that item is taken and delivery retries it (#226 N2).
+    fn check(&self, e: &wire::OfferEntry, data: &[u8]) -> bool {
+        let why = match parse_mail_item(data) {
+            Ok(_) | Err(MailItemError::Retry(_)) => return true,
+            Err(MailItemError::Bad(why)) => why,
+        };
+        let fp = hex(&e.fp);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.offered.retain(|(f, _)| f != &fp);
+        st.refused
+            .push((fp, e.size, format!("not a mail item ({why})")));
+        false
+    }
+
+    /// `true`: want it (the offer is kept, so [`Self::finish`] can record it
+    /// and a partial counts at its offered size). `false`: refuse it with
+    /// CUSTODY 2; the reason is kept for [`Self::finish`]. Nothing is
+    /// written here: at 0.3 this runs before the OFFER is authenticated.
     fn admit(&self, e: &wire::OfferEntry) -> bool {
         let lim = self.spool.limits;
         if lim.is_off() {
@@ -2043,7 +2168,7 @@ impl<'a> Admission<'a> {
         };
         match verdict {
             Ok(()) => {
-                self.spool.note_offer(&fp, &self.peer, e.size);
+                st.offered.push((fp, e.size));
                 true
             }
             Err(why) => {
@@ -2051,6 +2176,42 @@ impl<'a> Admission<'a> {
                 false
             }
         }
+    }
+
+    /// The line `finish` logs when it drops this session's admission
+    /// records, or `None` when there is nothing to drop: a 0.3 session that
+    /// ended before its OFFER admitted nothing (station #395).
+    fn dropped_note(&self) -> Option<String> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.offered.is_empty() && st.refused.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}: OFFER not authenticated; {} offers and {} refusals not recorded",
+            self.peer,
+            st.offered.len(),
+            st.refused.len()
+        ))
+    }
+
+    /// After the session: when `commit` (see [`admission_commits`]), record
+    /// each admitted offer in `delivered/<fp>.offered` and each refusal (see
+    /// [`Self::record_refusals`]). Otherwise write nothing: a 0.3 session
+    /// whose OFFER never authenticated may be a replay (station #377).
+    fn finish(&self, direction: &str, commit: bool) {
+        if !commit {
+            if let Some(line) = self.dropped_note() {
+                log("station", &line);
+            }
+            return;
+        }
+        {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            for (fp, size) in &st.offered {
+                self.spool.note_offer(fp, &self.peer, *size);
+            }
+        }
+        self.record_refusals(direction);
     }
 
     /// Log each refusal with its reason and append it to
@@ -2069,6 +2230,18 @@ impl<'a> Admission<'a> {
                     "status": 2, "reason": why, "direction": direction}),
             );
         }
+    }
+}
+
+/// Whether a session's admission records may be written (station #377): at
+/// 0.3 only once the peer authenticated, since the OFFER they answer may be
+/// a replay until then (ADR-026 §2). Below 0.3 there is nothing to wait for.
+fn admission_commits(version: Option<(u8, u8)>, peer_auth: &session::PeerAuthStatus) -> bool {
+    match version {
+        Some(v) if v >= (0, 3) => {
+            matches!(peer_auth, session::PeerAuthStatus::Authenticated { .. })
+        }
+        _ => true,
     }
 }
 
@@ -2450,7 +2623,8 @@ async fn answer(
         let (r, w) = data.split();
         let adm = Admission::new(spool, store, peer);
         let admit = |e: &wire::OfferEntry| adm.admit(e);
-        let inbox = Inbox::admitting(store, &admit);
+        let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
+        let inbox = Inbox::admitting(store, &admit).checking(&check);
         // At 0.3 the HELLO must name this callsign: authentication is bound
         // to the peer whose outbox and records this call uses.
         let rcfg = ResponderConfig {
@@ -2458,7 +2632,7 @@ async fn answer(
             ..rcfg.clone()
         };
         let rep = Outbox::respond(Some(&outbox), &rcfg, inbox, signals, r, w).await;
-        adm.record_refusals("answered");
+        adm.finish("answered", admission_commits(rep.version, &rep.peer_auth));
         record_answer(spool, &rep);
         spool.note_givers(peer, &rep.custody_given);
         last_call.insert(peer.to_string(), std::time::Instant::now());
@@ -2550,7 +2724,8 @@ async fn call_peer(
     let (r, w) = data.split();
     let adm = Admission::new(spool, store, peer);
     let admit = |e: &wire::OfferEntry| adm.admit(e);
-    let inbox = Inbox::admitting(store, &admit);
+    let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
+    let inbox = Inbox::admitting(store, &admit).checking(&check);
     let rep = match session::call_exchange(cfg, &items, Some(inbox), signals, r, w).await {
         Ok(rep) => rep,
         Err(e) => {
@@ -2558,7 +2733,7 @@ async fn call_peer(
             return 2;
         }
     };
-    adm.record_refusals("pulled");
+    adm.finish("pulled", admission_commits(rep.version, &rep.peer_auth));
     record_call(spool, peer, &names, &items, &rep);
     log(
         "station",
@@ -2612,7 +2787,7 @@ mod mail_item_tests {
     const NOT_ITEM: &str = "not an OCEANMAIL-MAIL 1 or 2 item";
 
     fn parse_err(item: &[u8]) -> String {
-        parse_mail_item(item).unwrap_err()
+        parse_mail_item(item).unwrap_err().to_string()
     }
 
     /// Station #129: each malformed version 1 item is refused with its own
@@ -2846,13 +3021,75 @@ mod mail_item_tests {
         assert!(bomb.len() < 64 * 1024);
         let item = mail_item_with(MAIL_MAGIC_XZ, "a@x.test", &["b@y.test".into()], &bomb);
         let e = parse_mail_item(&item).unwrap_err();
-        assert!(e.contains("over 33554432 bytes"), "{e}");
+        assert!(matches!(e, MailItemError::Bad(_)), "{e}");
+        assert!(e.to_string().contains("over 33554432 bytes"), "{e}");
         // Exactly at the bound is fine.
         let max = xz_fast(&vec![b'a'; MAX_MAIL_BYTES]);
         assert_eq!(
             xz_decompress(&max, MAX_MAIL_BYTES).unwrap().len(),
             MAX_MAIL_BYTES
         );
+    }
+
+    /// An xz stream of `data` whose LZMA2 dictionary is `dict_size` bytes.
+    fn xz_with_dict(data: &[u8], dict_size: u32) -> Vec<u8> {
+        use liblzma::stream::{Action, Check, Filters, LzmaOptions, Status, Stream};
+        let mut opts = LzmaOptions::new_preset(0).unwrap();
+        opts.dict_size(dict_size);
+        let mut filters = Filters::new();
+        filters.lzma2(&opts);
+        let mut s = Stream::new_stream_encoder(&filters, Check::Crc64).unwrap();
+        let mut out = Vec::with_capacity(data.len() + 4096);
+        loop {
+            let consumed = s.total_in() as usize;
+            match s
+                .process_vec(&data[consumed..], &mut out, Action::Finish)
+                .unwrap()
+            {
+                Status::StreamEnd => return out,
+                _ => out.reserve(out.capacity()),
+            }
+        }
+    }
+
+    /// Station #226 N5: a stream whose dictionary needs more than
+    /// `XZ_DECODER_MEMLIMIT` is refused as bad, not decoded; one that
+    /// fits (preset 9's 64 MiB) decodes.
+    #[test]
+    fn stream_over_decoder_memlimit_is_bad() {
+        let msg = text_message();
+        let over = xz_with_dict(&msg, 128 * 1024 * 1024);
+        match xz_decompress(&over, MAX_MAIL_BYTES) {
+            Err(XzError::Bad(e)) => assert!(e.to_lowercase().contains("memory"), "{e}"),
+            other => panic!("expected XzError::Bad, got {other:?}"),
+        }
+        let item = mail_item_with(MAIL_MAGIC_XZ, "a@x.test", &["b@y.test".into()], &over);
+        assert!(matches!(parse_mail_item(&item), Err(MailItemError::Bad(_))));
+        let fits = xz_with_dict(&msg, 64 * 1024 * 1024);
+        assert_eq!(xz_decompress(&fits, MAX_MAIL_BYTES).unwrap(), msg);
+    }
+
+    /// Station #226 N2: only an allocation failure is retryable. The memory
+    /// limit and corrupt data stay bad, so those items are still set aside.
+    #[test]
+    fn allocation_failure_is_retryable_other_errors_are_bad() {
+        use liblzma::stream::Error;
+        assert_eq!(xz_error(Error::Mem), XzError::NoMemory);
+        for e in [Error::MemLimit, Error::Data, Error::Format, Error::Options] {
+            assert!(matches!(xz_error(e), XzError::Bad(_)));
+        }
+        assert!(matches!(
+            MailItemError::from(XzError::NoMemory),
+            MailItemError::Retry(_)
+        ));
+        assert!(matches!(
+            MailItemError::from(XzError::TooLarge(1)),
+            MailItemError::Bad(_)
+        ));
+        assert!(matches!(
+            MailItemError::from(XzError::Bad("x".into())),
+            MailItemError::Bad(_)
+        ));
     }
 
     #[test]
@@ -3036,7 +3273,10 @@ mod mail_item_tests {
         assert!(v1.starts_with(b"OCEANMAIL-MAIL 1\n"));
         assert!(v2.starts_with(b"OCEANMAIL-MAIL 2\n"));
 
-        assert_eq!(parse_mail_item_upto(&v2, 1).unwrap_err(), V1_ONLY);
+        assert_eq!(
+            parse_mail_item_upto(&v2, 1).unwrap_err(),
+            MailItemError::Bad(V1_ONLY.into())
+        );
         let (s, r, m) = parse_mail_item_upto(&v1, 1).unwrap();
         assert_eq!(
             (s.as_str(), r.as_slice(), &*m),
@@ -3047,7 +3287,7 @@ mod mail_item_tests {
             let item = format!("{magic}\nfrom a@x.test\nrcpt b@y.test\n\nx");
             assert_eq!(
                 parse_mail_item_upto(item.as_bytes(), 1).unwrap_err(),
-                V1_ONLY,
+                MailItemError::Bad(V1_ONLY.into()),
                 "{magic:?}"
             );
         }
@@ -3063,10 +3303,11 @@ mod mail_item_tests {
     /// aside with the explicit error, never handed to Postfix. No change to
     /// `deliver_pending`; this only drives it.
     ///
-    /// Custody: the responder's store gives CUSTODY 0 (stored) for the
-    /// fingerprint-verified bytes before any item format is read, so these
-    /// items do get CUSTODY 0. That is asserted here as observed, not as a
-    /// requirement; see station #233.
+    /// Custody: this responder has no content check (as for an item held
+    /// from before station #270), so the store gives CUSTODY 0 for the
+    /// fingerprint-verified bytes and delivery must still set them aside.
+    /// In Station mode the check refuses them on the link with CUSTODY 2:
+    /// `unreadable_items_get_custody_2_in_station_mode`.
     #[tokio::test]
     async fn unknown_version_items_get_no_hand_off() {
         let nanos = SystemTime::now()
@@ -3120,7 +3361,7 @@ mod mail_item_tests {
         );
         let crep = crep.expect("session completes");
         record_answer(&b, &rrep);
-        // Observed, not required: custody is given at the store layer.
+        // No content check: custody is given at the store layer.
         assert_eq!(crep.custody, vec![Some(session_stored()); 2]);
 
         b.deliver_pending(&store_b).await;
@@ -3149,6 +3390,146 @@ mod mail_item_tests {
             !b.state().join("handed-to-postfix.jsonl").exists(),
             "nothing handed to Postfix"
         );
+        for s in [&a, &b] {
+            let _ = fs::remove_dir_all(&s.root);
+        }
+    }
+
+    /// Station #270: in Station mode an item the receiver could never
+    /// deliver is refused on the link with CUSTODY 2, on the answered path
+    /// and on the 0.2 pull path. No bytes, metadata or offer record are
+    /// kept, the refusal is logged with its reason, and a readable item in
+    /// the same session is stored as before.
+    #[tokio::test]
+    async fn unreadable_items_get_custody_2_in_station_mode() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let spool = |side: &str, peer: &str| {
+            let s = Spool {
+                root: std::env::temp_dir().join(format!(
+                    "oceanmail-ocp-270-{}-{nanos}-{side}",
+                    std::process::id()
+                )),
+                sendmail: "/bin/false".into(),
+                policy: DeliveryPolicy::accept_all(),
+                held_logged: Default::default(),
+                sendmail_timeout: Duration::from_secs(120),
+                // The production default: with limits off, `admit` keeps no
+                // offers, so the `.offered` check below could not fail.
+                limits: InboundLimits::DEFAULT,
+            };
+            for d in [s.out(peer), s.sent(peer), s.inbox(), s.state()] {
+                fs::create_dir_all(d).unwrap();
+            }
+            s
+        };
+        let a = spool("a", "B");
+        let b = spool("b", "A");
+        let v3 = b"OCEANMAIL-MAIL 3\nfrom a@a.test\nrcpt b@b.test\n\nhello\n".to_vec();
+        let bad_xz = mail_item_with(MAIL_MAGIC_XZ, "a@a.test", &["b@b.test".into()], b"not xz");
+        let good = mail_item("a@a.test", &["b@b.test".into()], b"hello\n");
+        // A to B (answered by B): two unreadable items and a readable one.
+        fs::write(a.out("B").join("1-v3"), &v3).unwrap();
+        fs::write(a.out("B").join("2-badxz"), &bad_xz).unwrap();
+        fs::write(a.out("B").join("3-good"), &good).unwrap();
+        // B to A (pulled by A at 0.2): one unreadable item.
+        let pulled = b"OCEANMAIL-MAIL 1\nfrom b@b.test\n\nno recipient\n".to_vec();
+        fs::write(b.out("A").join("1-norcpt"), &pulled).unwrap();
+
+        let (store_a, store_b) = (
+            ItemStore::open(a.inbox()).unwrap(),
+            ItemStore::open(b.inbox()).unwrap(),
+        );
+        let ccfg = CallerConfig::new("A", 1, false);
+        let rcfg = ResponderConfig::new("B", 1, false);
+        let (_, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        let (adm_a, adm_b) = (
+            Admission::new(&a, &store_a, "B"),
+            Admission::new(&b, &store_b, "A"),
+        );
+        let (admit_a, check_a) = (
+            |e: &wire::OfferEntry| adm_a.admit(e),
+            |e: &wire::OfferEntry, d: &[u8]| adm_a.check(e, d),
+        );
+        let (admit_b, check_b) = (
+            |e: &wire::OfferEntry| adm_b.admit(e),
+            |e: &wire::OfferEntry, d: &[u8]| adm_b.check(e, d),
+        );
+        let outbox_b = Outbox {
+            dir: b.out("A"),
+            sent: b.sent("A"),
+        };
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (xr, xw) = tokio::io::split(x);
+        let (yr, yw) = tokio::io::split(y);
+        let (crep, rrep) = tokio::join!(
+            session::call_exchange(
+                &ccfg,
+                &items,
+                Some(Inbox::admitting(&store_a, &admit_a).checking(&check_a)),
+                LinkSignals::default(),
+                xr,
+                xw
+            ),
+            Outbox::respond(
+                Some(&outbox_b),
+                &rcfg,
+                Inbox::admitting(&store_b, &admit_b).checking(&check_b),
+                LinkSignals::default(),
+                yr,
+                yw
+            )
+        );
+        let crep = crep.expect("session completes");
+        assert_eq!(crep.version, Some((0, 2)));
+        adm_a.finish("pulled", admission_commits(crep.version, &crep.peer_auth));
+        adm_b.finish("answered", admission_commits(rrep.version, &rrep.peer_auth));
+        let refused = Some(oceanmail_station::ocp::wire::CustodyStatus::Refused);
+        assert_eq!(crep.custody, vec![refused, refused, Some(session_stored())]);
+        assert_eq!(rrep.outbound_custody, vec![refused]);
+
+        let fp = |d: &[u8]| oceanmail_station::ocp::wire::fingerprint(d);
+        assert!(store_b.is_complete(&fp(&good)));
+        for (s, store, item) in [
+            (&b, &store_b, &v3),
+            (&b, &store_b, &bad_xz),
+            (&a, &store_a, &pulled),
+        ] {
+            assert!(!store.is_complete(&fp(item)));
+            assert_eq!(store.have(&fp(item)), 0, "no partial kept");
+            let name = hex(&fp(item));
+            let left: Vec<_> = fs::read_dir(s.inbox())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(&name))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            assert!(!s.delivered().join(format!("{name}.offered")).exists());
+        }
+        let log = |s: &Spool| -> Vec<serde_json::Value> {
+            fs::read_to_string(s.refused_log())
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let (ra, rb) = (log(&a), log(&b));
+        assert_eq!(rb.len(), 2, "{rb:?}");
+        assert_eq!(ra.len(), 1, "{ra:?}");
+        let v3_rec = rb
+            .iter()
+            .find(|r| r["fp"] == hex(&fp(&v3)).as_str())
+            .unwrap();
+        assert_eq!(v3_rec["status"], 2);
+        assert_eq!(v3_rec["direction"], "answered");
+        assert_eq!(
+            v3_rec["reason"],
+            "not a mail item (not an OCEANMAIL-MAIL 1 or 2 item)"
+        );
+        assert_eq!(ra[0]["direction"], "pulled");
+        assert_eq!(ra[0]["reason"], "not a mail item (no recipients)");
         for s in [&a, &b] {
             let _ = fs::remove_dir_all(&s.root);
         }
@@ -4741,8 +5122,12 @@ mod inbound_limits_tests {
         let d = data(200, 2);
         let adm = Admission::new(&sp, &store, "P");
         assert!(adm.admit(&entry(&d)));
+        assert!(
+            sp.offers(&hex(&fingerprint(&d))).is_empty(),
+            "not before finish"
+        );
+        adm.finish("answered", true);
         assert_eq!(sp.offers(&hex(&fingerprint(&d))), vec![("P".into(), 200)]);
-        adm.record_refusals("answered");
         assert!(refused(&sp).is_empty());
         let _ = fs::remove_dir_all(&sp.root);
     }
@@ -4838,7 +5223,9 @@ mod inbound_limits_tests {
     fn partial_item_counts_at_its_offered_size() {
         let (sp, store) = spool("partial", only(|l| l.total_bytes = 1500));
         let big = data(1000, 1);
-        assert!(Admission::new(&sp, &store, "P").admit(&entry(&big)));
+        let first = Admission::new(&sp, &store, "P");
+        assert!(first.admit(&entry(&big)));
+        first.finish("answered", true);
         store.write(&fingerprint(&big), 0, &big[..10]).unwrap(); // the link broke
         let adm = Admission::new(&sp, &store, "Q");
         assert!(!adm.admit(&entry(&data(600, 2))), "1000 + 600 > 1500");
@@ -4919,8 +5306,8 @@ mod inbound_limits_tests {
             )
         );
         let crep = crep.expect("items accepted");
-        adm_a.record_refusals("pulled");
-        adm_b.record_refusals("answered");
+        adm_a.finish("pulled", admission_commits(crep.version, &crep.peer_auth));
+        adm_b.finish("answered", admission_commits(rrep.version, &rrep.peer_auth));
         record_call(&a, "B", &names, &items, &crep);
         record_answer(&b, &rrep);
 
@@ -4963,5 +5350,280 @@ mod inbound_limits_tests {
         for sp in [&a, &b] {
             let _ = fs::remove_dir_all(&sp.root);
         }
+    }
+
+    /// Station #377: at 0.3 the admission records (`delivered/<fp>.offered`
+    /// and `state/inbound-refused.jsonl`) wait for authentication. A replayed
+    /// first flight is admitted and answered, but leaves neither behind; the
+    /// same OFFER in a real session that authenticates writes both.
+    #[tokio::test]
+    async fn admission_records_wait_for_0_3_authentication() {
+        use oceanmail_station::ocp::keydir::LabKeys;
+        use oceanmail_station::ocp::session::PeerAuthStatus;
+        // B admits one item from A and refuses the second (limit 1).
+        let lim = only(|l| l.peer_items = 1);
+        let (a, _store_a) = spool("auth-a", lim);
+        let (b, store_b) = spool("auth-b", lim);
+        let kd = b.root.join("keys");
+        let now = oceanmail_station::ocp::unix_now();
+        LabKeys::open(&kd, "A", LabMode::Lab, now).unwrap();
+        let kb = LabKeys::open(&kd, "B", LabMode::Lab, now).unwrap();
+        let ka = LabKeys::open(&kd, "A", LabMode::Lab, now).unwrap();
+        let mut ccfg = CallerConfig::new("A", 1, false);
+        ccfg.link_keys = Some(ka);
+        ccfg.peer = Some("B".into());
+        let mut rcfg = ResponderConfig::new("B", 1, false);
+        rcfg.link_keys = Some(kb);
+        rcfg.peer = Some("A".into());
+        fs::create_dir_all(a.out("B")).unwrap();
+        let one = mail_item("a@a.test", &["b@b.test".into()], b"Subject: 1\n\nhi\n");
+        let two = mail_item("a@a.test", &["b@b.test".into()], b"Subject: 2\n\nho\n");
+        fs::write(a.out("B").join("m1"), &one).unwrap();
+        fs::write(a.out("B").join("m2"), &two).unwrap();
+        let (_, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        let fps: Vec<String> = items.iter().map(|it| hex(&it.entry().fp)).collect();
+
+        // A's first flight (HELLO and OFFER), recorded off the link.
+        let mut flight = Vec::new();
+        let _ = session::call_exchange(
+            &ccfg,
+            &items,
+            None,
+            LinkSignals::default(),
+            &b""[..],
+            &mut flight,
+        )
+        .await;
+        assert!(!flight.is_empty());
+
+        // Replayed to B: admitted and answered, never authenticated.
+        let adm = Admission::new(&b, &store_b, "A");
+        let f = |e: &OfferEntry| adm.admit(e);
+        let mut sink = Vec::new();
+        let rep = Outbox::respond(
+            None,
+            &rcfg,
+            Inbox::admitting(&store_b, &f),
+            LinkSignals::default(),
+            &flight[..],
+            &mut sink,
+        )
+        .await;
+        assert_eq!(rep.version, Some((0, 3)));
+        assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert_eq!(rep.wanted, 1, "admit ran: one wanted, one refused");
+        assert!(!admission_commits(rep.version, &rep.peer_auth));
+        // Station #395: something was dropped, so finish logs it.
+        assert_eq!(
+            adm.dropped_note().as_deref(),
+            Some("A: OFFER not authenticated; 1 offers and 1 refusals not recorded")
+        );
+        adm.finish("answered", admission_commits(rep.version, &rep.peer_auth));
+        record_answer(&b, &rep);
+        for fp in &fps {
+            assert!(b.offers(fp).is_empty(), "no .offered for a replay");
+        }
+        assert!(refused(&b).is_empty(), "no refusal record for a replay");
+
+        // The real session authenticates, so both records are written.
+        let adm = Admission::new(&b, &store_b, "A");
+        let f = |e: &OfferEntry| adm.admit(e);
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (xr, xw) = tokio::io::split(x);
+        let (yr, yw) = tokio::io::split(y);
+        let (crep, rrep) = tokio::join!(
+            session::call_exchange(&ccfg, &items, None, LinkSignals::default(), xr, xw),
+            Outbox::respond(
+                None,
+                &rcfg,
+                Inbox::admitting(&store_b, &f),
+                LinkSignals::default(),
+                yr,
+                yw
+            )
+        );
+        let crep = crep.expect("items accepted");
+        assert!(matches!(
+            rrep.peer_auth,
+            PeerAuthStatus::Authenticated { .. }
+        ));
+        assert!(admission_commits(rrep.version, &rrep.peer_auth));
+        adm.finish("answered", admission_commits(rrep.version, &rrep.peer_auth));
+        let stored = crep
+            .custody
+            .iter()
+            .position(|c| *c == Some(CustodyStatus::Stored))
+            .expect("one item stored");
+        let refused_at = 1 - stored;
+        assert_eq!(
+            b.offers(&fps[stored]),
+            vec![("A".to_string(), items[stored].data.len() as u64)]
+        );
+        assert!(b.offers(&fps[refused_at]).is_empty());
+        let r = refused(&b);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["fp"], fps[refused_at]);
+        let _ = fs::remove_dir_all(&a.root);
+        let _ = fs::remove_dir_all(&b.root);
+    }
+
+    /// Station #395 (#390 review N3): a 0.3 session that ends before its
+    /// OFFER admitted nothing, so there is no drop line; nothing is written.
+    #[tokio::test]
+    async fn a_0_3_session_ended_before_its_offer_logs_no_drop_line() {
+        use oceanmail_station::ocp::keydir::LabKeys;
+        use oceanmail_station::ocp::session::PeerAuthStatus;
+        let (a, _store_a) = spool("noffer-a", InboundLimits::OFF);
+        let (b, store_b) = spool("noffer-b", InboundLimits::OFF);
+        let kd = b.root.join("keys");
+        let now = oceanmail_station::ocp::unix_now();
+        LabKeys::open(&kd, "A", LabMode::Lab, now).unwrap();
+        let kb = LabKeys::open(&kd, "B", LabMode::Lab, now).unwrap();
+        let ka = LabKeys::open(&kd, "A", LabMode::Lab, now).unwrap();
+        let mut ccfg = CallerConfig::new("A", 1, false);
+        ccfg.link_keys = Some(ka);
+        ccfg.peer = Some("B".into());
+        let mut rcfg = ResponderConfig::new("B", 1, false);
+        rcfg.link_keys = Some(kb);
+        rcfg.peer = Some("A".into());
+        fs::create_dir_all(a.out("B")).unwrap();
+        let one = mail_item("a@a.test", &["b@b.test".into()], b"Subject: 1\n\nhi\n");
+        fs::write(a.out("B").join("m1"), &one).unwrap();
+        let (_, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        let fp = hex(&items[0].entry().fp);
+        let mut flight = Vec::new();
+        let _ = session::call_exchange(
+            &ccfg,
+            &items,
+            None,
+            LinkSignals::default(),
+            &b""[..],
+            &mut flight,
+        )
+        .await;
+        // Only the caller's HELLO reaches B: the link drops before the OFFER.
+        let (t, hello) = wire::read_frame(&mut &flight[..])
+            .await
+            .unwrap()
+            .expect("a HELLO frame");
+        let hello_len = wire::frame(t, &hello).len();
+        let adm = Admission::new(&b, &store_b, "A");
+        let f = |e: &OfferEntry| adm.admit(e);
+        let mut sink = Vec::new();
+        let rep = Outbox::respond(
+            None,
+            &rcfg,
+            Inbox::admitting(&store_b, &f),
+            LinkSignals::default(),
+            &flight[..hello_len],
+            &mut sink,
+        )
+        .await;
+        assert_eq!(rep.version, Some((0, 3)));
+        assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert!(!admission_commits(rep.version, &rep.peer_auth));
+        assert_eq!(adm.dropped_note(), None);
+        adm.finish("answered", false);
+        assert!(b.offers(&fp).is_empty());
+        assert!(refused(&b).is_empty());
+        let _ = fs::remove_dir_all(&a.root);
+        let _ = fs::remove_dir_all(&b.root);
+    }
+}
+
+#[cfg(test)]
+mod auth_note_tests {
+    use super::*;
+    use session::PeerAuth::{Off, Prefer, Require};
+
+    fn err(code: u8, reason: &str, sent: bool) -> SessionEnd {
+        let reason = reason.to_string();
+        if sent {
+            SessionEnd::SentError { code, reason }
+        } else {
+            SessionEnd::PeerError { code, reason }
+        }
+    }
+
+    #[test]
+    fn silent_at_0_3_without_keys_and_under_off() {
+        let end = SessionEnd::Complete;
+        assert_eq!(
+            auth_note(true, Prefer, Side::Caller, Some((0, 3)), &end),
+            None
+        );
+        assert_eq!(
+            auth_note(false, Prefer, Side::Caller, Some((0, 2)), &end),
+            None
+        );
+        assert_eq!(
+            auth_note(true, Off, Side::Responder, Some((0, 2)), &end),
+            None
+        );
+    }
+
+    /// #408 review N3: a responder lists 0.3 without the caller's key, so
+    /// "we hold no valid key for it" is only the caller's reason.
+    #[test]
+    fn fallback_reason_depends_on_the_side() {
+        let end = SessionEnd::Complete;
+        let c = auth_note(true, Prefer, Side::Caller, Some((0, 2)), &end).unwrap();
+        assert!(c.contains("or we hold no valid key for it"), "{c}");
+        let r = auth_note(true, Prefer, Side::Responder, Some((0, 2)), &end).unwrap();
+        assert!(r.contains("(it did not offer 0.3)"), "{r}");
+        assert!(!r.contains("valid key"), "{r}");
+        assert!(r.ends_with("ran 0.2 unauthenticated"), "{r}");
+    }
+
+    /// #408 review N3: ERROR 1 is a peer_auth refusal only when its reason
+    /// says so; a plain no-common-version (a 0.1-only peer) says that.
+    #[test]
+    fn error_1_is_labelled_by_its_reason() {
+        for (end, version) in [
+            (err(1, session::KEY_PINNED_WIRE_REASON, false), Some((0, 2))),
+            (
+                err(1, "peer_auth require: peer does not authenticate", true),
+                Some((0, 2)),
+            ),
+            (
+                err(
+                    1,
+                    &format!(
+                        "{}; link key held for N1 (N1.pub)",
+                        session::KEY_PINNED_WIRE_REASON
+                    ),
+                    true,
+                ),
+                Some((0, 2)),
+            ),
+        ] {
+            let n = auth_note(true, Require, Side::Responder, version, &end).unwrap();
+            assert!(n.contains("refused with ERROR 1; nothing moved"), "{n}");
+        }
+        for sent in [true, false] {
+            let n = auth_note(
+                true,
+                Prefer,
+                Side::Caller,
+                None,
+                &err(1, "no common version", sent),
+            )
+            .unwrap();
+            assert!(
+                n.contains("no common OCP version with this peer (ERROR 1); nothing moved"),
+                "{n}"
+            );
+            assert!(!n.contains("0.3 session"), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_early_end_says_no_version_was_agreed() {
+        let end = SessionEnd::LinkClosed { phase: "hello" };
+        let n = auth_note(true, Prefer, Side::Caller, None, &end).unwrap();
+        assert_eq!(
+            n,
+            "peer_auth: the session ended before a version was agreed"
+        );
     }
 }

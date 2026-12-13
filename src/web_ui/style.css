@@ -1,5 +1,9 @@
 /* OceanMail Station web UI, preview M0. System fonts only; nothing loaded
-   from outside the Station. Dark by default for night watch. */
+   from outside the Station. Dark (night) by default for night watch.
+   SW-18: the theme follows prefers-color-scheme unless the operator picks
+   Dark or Light (data-theme on <html>). The light palette appears twice,
+   once per way in; a test keeps the two copies equal and checks text
+   contrast (WCAG AA, 4.5:1) in both palettes. Brand colours wait on Q20. */
 :root {
   --bg: #0d1117;
   --panel: #161b22;
@@ -13,8 +17,13 @@
   --accent: #58a6ff;
   color-scheme: dark;
 }
+:root[data-theme="light"] {
+  --bg: #f6f8fa; --panel: #ffffff; --line: #d0d7de; --text: #1f2328;
+  --muted: #59636e; --real: #1a7f37; --empty: #59636e; --notyet: #9a6700;
+  --error: #cf222e; --accent: #0969da; color-scheme: light;
+}
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-theme="dark"]) {
     --bg: #f6f8fa; --panel: #ffffff; --line: #d0d7de; --text: #1f2328;
     --muted: #59636e; --real: #1a7f37; --empty: #59636e; --notyet: #9a6700;
     --error: #cf222e; --accent: #0969da; color-scheme: light;
@@ -31,13 +40,54 @@ body {
   justify-content: space-between; padding: 10px 20px;
   border-bottom: 1px solid var(--line); background: var(--panel);
 }
-.brand .name { font-weight: 700; margin-right: 10px; }
+.brand .name { font-size: inherit; font-weight: 700; margin: 0 10px 0 0; display: inline; }
 .brand .station { color: var(--muted); font-family: ui-monospace, monospace; }
-nav a {
-  color: var(--text); text-decoration: none; padding: 6px 12px; border-radius: 6px;
+/* Collapsible left navigation (SW-16). Expanded: icon and label.
+   Collapsed (body.nav-collapsed): a narrow icon rail; each label leaves
+   the flow but stays in the page as the accessible name, and shows as a
+   tooltip on hover or keyboard focus. */
+.shell { display: flex; align-items: flex-start; }
+.side-nav {
+  position: sticky; top: 0; flex: none; width: 180px; min-height: calc(100vh - 56px);
+  display: flex; flex-direction: column; gap: 4px; padding: 12px 8px;
+  border-right: 1px solid var(--line); background: var(--panel);
 }
-nav a[aria-current="page"] { background: var(--line); }
-nav a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.side-nav a, .nav-toggle {
+  position: relative; display: flex; align-items: center; gap: 10px;
+  color: var(--text); text-decoration: none; padding: 8px 10px; border-radius: 6px;
+  font: inherit; text-align: left; white-space: nowrap;
+}
+.nav-toggle { background: none; border: 0; color: var(--muted); margin-bottom: 6px; }
+.side-nav a:hover, .nav-toggle:hover { background: var(--bg); }
+.side-nav a[aria-current="page"] { background: var(--line); }
+.nav-icon { width: 1.4em; text-align: center; font-size: 18px; line-height: 1; flex: none; }
+body.nav-collapsed .side-nav { width: 56px; }
+body.nav-collapsed .side-nav .nav-label {
+  position: absolute; left: calc(100% + 8px); top: 50%; transform: translateY(-50%);
+  z-index: 10; padding: 4px 8px; border-radius: 4px; font-size: 13px;
+  background: var(--text); color: var(--bg); pointer-events: none;
+  /* Hidden visually until hover or focus, but never display:none, so
+     screen readers keep the name. */
+  clip-path: inset(50%); opacity: 0;
+}
+body.nav-collapsed .side-nav a:hover .nav-label,
+body.nav-collapsed .side-nav a:focus-visible .nav-label,
+body.nav-collapsed .nav-toggle:hover .nav-label,
+body.nav-collapsed .nav-toggle:focus-visible .nav-label { clip-path: none; opacity: 1; }
+/* Esc dismisses the tooltip until focus moves (WCAG 1.4.13). */
+body.nav-collapsed.nav-tips-off .side-nav .nav-label { clip-path: inset(50%) !important; opacity: 0 !important; }
+/* Touch screens have no hover: the collapsed rail keeps a small label
+   under each icon instead of a tooltip. */
+@media (hover: none) {
+  body.nav-collapsed .side-nav { width: 72px; }
+  body.nav-collapsed .side-nav a, body.nav-collapsed .nav-toggle { flex-direction: column; gap: 2px; padding: 6px 2px; }
+  body.nav-collapsed .side-nav .nav-label,
+  body.nav-collapsed.nav-tips-off .side-nav .nav-label {
+    position: static; transform: none; clip-path: none !important; opacity: 1 !important;
+    background: none; color: var(--muted); padding: 0; font-size: 11px;
+  }
+}
+.side-nav a:focus-visible, .tile:focus-visible, .attention a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Persistent status bar (station #322): one focusable control on every
    view that opens #status. Colour is never the only signal: each item
    also carries its text value. */
@@ -59,11 +109,17 @@ nav a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px so
 .si-error .dot { background: var(--error); }
 .si-error .si-value { color: var(--error); }
 .session { display: flex; gap: 8px; align-items: center; color: var(--muted); }
+.theme-pick { display: inline-flex; gap: 6px; align-items: center; }
+.theme-pick select {
+  font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px;
+}
+.theme-pick select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button {
   font: inherit; color: var(--text); background: var(--bg);
   border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer;
 }
-main { padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; }
+main { flex: 1; min-width: 0; padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; }
 .preview-note { color: var(--muted); margin: 0 0 16px; }
 .view:not(.watch) {
   display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
@@ -96,6 +152,35 @@ main { padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; }
   font: 14px ui-monospace, monospace; min-width: 28em; padding: 5px 8px;
   color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
 }
+/* Offline (SW-15): the last values stay, dimmed under a banner that says
+   when they were read. The banner text, not the colour, carries the state. */
+.offline-banner {
+  margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--error);
+  border-left: 6px solid var(--error); border-radius: 8px; background: var(--panel);
+  color: var(--text); font-weight: 600;
+}
+/* Stale values stay at full contrast (SW-19); dashed borders and the banner mark them. */
+body.offline main .view :is(.panel, .tile, .cell) { border-style: dashed; }
+body.offline .status-bar { border-style: dashed; border-color: var(--error); }
+body.offline .status-bar .si-value { color: var(--muted); }
+/* Landing dashboard: a few key tiles, each a link to its detail view. */
+.view.dashboard { display: flex; flex-direction: column; gap: 16px; }
+.tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); }
+.tile {
+  display: flex; flex-direction: column; gap: 4px; color: var(--text); text-decoration: none;
+  background: var(--panel); border: 1px solid var(--line); border-left: 6px solid var(--empty);
+  border-radius: 8px; padding: 14px 16px;
+}
+.tile:hover { border-color: var(--accent); }
+.tile-title { color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; display: flex; gap: 8px; align-items: center; }
+.tile-value { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tile-detail { color: var(--muted); font-size: 13px; }
+.tile-real { border-left-color: var(--real); }
+.tile-notyet { border-left-color: var(--notyet); }
+.tile-error { border-left-color: var(--error); }
+.tile-error .tile-value { color: var(--error); }
+.attention-list { margin: 0; padding-left: 20px; }
+.attention-list a { color: var(--text); }
 /* Compact watch: large, glanceable, minimal chrome. */
 body.watching .preview-note { display: none; }
 .watch-grid {
@@ -112,6 +197,14 @@ body.watching .preview-note { display: none; }
 .cell-error .value { color: var(--error); }
 .cell-notyet { border-left-color: var(--notyet); }
 @media (max-width: 600px) {
+  /* Narrow screens: the navigation becomes a row above the content. */
+  .shell { flex-direction: column; align-items: stretch; }
+  .side-nav, body.nav-collapsed .side-nav {
+    position: static; width: auto; min-height: 0; flex-direction: row; flex-wrap: wrap;
+    border-right: 0; border-bottom: 1px solid var(--line);
+  }
+  .nav-toggle { display: none; }
+  body.nav-collapsed .side-nav .nav-label { position: static; transform: none; clip-path: none; opacity: 1; background: none; color: inherit; padding: 0; font-size: inherit; }
   #signin input { min-width: 0; width: 100%; }
   .cell .value { font-size: 22px; }
 }

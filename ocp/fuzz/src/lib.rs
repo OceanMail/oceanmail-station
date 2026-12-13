@@ -87,3 +87,123 @@ fn parse_fp(hex: &str) -> Option<oceanmail_ocp::wire::Fingerprint> {
     }
     Some(fp)
 }
+
+/// Fixed lab link keys for the 0.3 targets: (station, secret, public,
+/// key id). Throwaway, published here on purpose, and lab-only (`LabKeys`
+/// refuses them outside lab mode); each secret is SHA-256 of
+/// `oceanmail-ocp fuzz lab key <station>`. Fixed so that a recorded 0.3
+/// seed carries the key ids and handshake this process expects, whichever
+/// process recorded it (#417 review N2). Never copy these keys to a lab Station:
+/// anyone can read the secrets here.
+const FIXED_KEYS: [(&str, &str, &str, &str); 2] = [
+    (
+        "N0",
+        "458e16292bfff2779cdb07e1abb54322b9ec6f66eb65fa149b1c1affa43f9de4",
+        "5ec1cd33b0a4912ba68eeb712fa40af0c23414854190803283a5359113997506",
+        "lab-3dc1bcd856bb54c2",
+    ),
+    (
+        "N1",
+        "8b7515dd352a268210dd3182bb545bbca6128c6c0a84d84fa2098a4c97255ac8",
+        "56d1a0f09e4b4c581f49aac4d3742e2768bfbd26123f9640c27b973bd048db11",
+        "lab-1348f425c049f912",
+    ),
+];
+
+/// Write [`FIXED_KEYS`] into `dir` in the lab key file format, valid until
+/// 2100, secrets mode 0600.
+fn write_fixed_keys(dir: &std::path::Path) {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).expect("lab key dir");
+    for (station, secret, public, key_id) in FIXED_KEYS {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        o.open(dir.join(format!("{station}.secret")))
+            .and_then(|mut f| {
+                write!(
+                    f,
+                    "oceanmail-ocp lab link secret 1\nstation {station}\nsecret {secret}\n"
+                )
+            })
+            .expect("lab secret");
+        std::fs::write(
+            dir.join(format!("{station}.pub")),
+            format!(
+                "oceanmail-ocp lab link key 1\nstation {station}\nkey_id {key_id}\n\
+                 public {public}\nnot_after 4102444800\n"
+            ),
+        )
+        .expect("lab pub");
+    }
+}
+
+/// Lab link keys for N0 (caller) and N1 (responder), each knowing the
+/// other's published key (station #335). The keys are [`FIXED_KEYS`],
+/// written once per fuzz process to `<temp dir>/ocp-fuzz-keys-<pid>`, so
+/// seeds recorded by the `seeds` example (another process) still authenticate.
+pub fn lab_keys() -> &'static (
+    std::sync::Arc<oceanmail_ocp::keydir::LabKeys>,
+    std::sync::Arc<oceanmail_ocp::keydir::LabKeys>,
+) {
+    use oceanmail_ocp::keydir::{LabKeys, LabMode};
+    static KEYS: OnceLock<(std::sync::Arc<LabKeys>, std::sync::Arc<LabKeys>)> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("ocp-fuzz-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_fixed_keys(&dir);
+        let now = unix_now();
+        let n0 = LabKeys::open(&dir, "N0", LabMode::Lab, now).expect("N0 lab key");
+        let n1 = LabKeys::open(&dir, "N1", LabMode::Lab, now).expect("N1 lab key");
+        assert_eq!(n0.key_id(), FIXED_KEYS[0].3, "fixed N0 key");
+        assert_eq!(n1.key_id(), FIXED_KEYS[1].3, "fixed N1 key");
+        (n0, n1)
+    })
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 0.3 caller (N0) and responder (N1) configurations over [`lab_keys`].
+pub fn auth_configs() -> (
+    oceanmail_ocp::session::CallerConfig,
+    oceanmail_ocp::session::ResponderConfig,
+) {
+    let (n0, n1) = lab_keys();
+    let mut c = oceanmail_ocp::session::CallerConfig::new("N0", 1, false);
+    c.link_keys = Some(n0.clone());
+    c.peer = Some("N1".into());
+    let mut r = oceanmail_ocp::session::ResponderConfig::new("N1", 1, false);
+    r.link_keys = Some(n1.clone());
+    (c, r)
+}
+
+/// A real 0.3 caller's first flight (HELLO with key id, ephemeral and
+/// handshake tag, then OFFER of [`outbound`]) under this process's keys,
+/// recorded once. A responder accepts it, so what follows it reaches the
+/// tagged-message path.
+pub fn first_flight() -> &'static [u8] {
+    static FLIGHT: OnceLock<Vec<u8>> = OnceLock::new();
+    FLIGHT.get_or_init(|| {
+        let (ccfg, _) = auth_configs();
+        let mut out = Vec::new();
+        let none: &[u8] = &[];
+        let _ = runtime().block_on(oceanmail_ocp::session::call_exchange(
+            &ccfg,
+            &outbound(),
+            None,
+            oceanmail_ocp::session::LinkSignals::default(),
+            none,
+            &mut out,
+        ));
+        out
+    })
+}

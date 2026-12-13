@@ -178,5 +178,36 @@ class Calls(unittest.TestCase):
         self.assertIn("Discarded runs: 1 run(s) fell behind real time", md)
         self.assertIn("| contention-late | 5 | 900.0 |", md)
 
+
+class Progress(unittest.TestCase):
+    """Station #329: the PROGRESS cost per run, in the CSV and its own table."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    def test_progress_columns_and_table(self):
+        r = result("c4-poor-attach-rs", 0)
+        r.update(profile="poor", workload="attach", drop_at=0.5)
+        r["progress"] = {"caller_sent": 0, "caller_received": 3, "caller_sessions": 2,
+                         "responder_sent": 4, "responder_received": 0, "responder_sessions": 2,
+                         "frames_on_link": 3, "bytes_on_link": 21, "parse_errors": 0,
+                         "extra_reverse_turns_max": 4}
+        old = result("c4-old", 0, seed=2)
+        md, rows = self.run_summarize([r, old])
+        by = {x["run_id"]: x for x in rows}
+        self.assertEqual(by["c4-poor-attach-rs"]["progress_responder_sent"], "4")
+        self.assertEqual(by["c4-poor-attach-rs"]["progress_bytes_on_link"], "21")
+        self.assertEqual(by["c4-poor-attach-rs"]["progress_extra_reverse_turns_max"], "4")
+        self.assertEqual(by["c4-old"]["progress_caller_sent"], "")
+        self.assertIn("PROGRESS cost per run", md)
+        self.assertIn("| c4-poor-attach-rs | poor | attach | 1 | 50% | 0 | 4 | 3 | 21 | 4 |", md)
+        self.assertNotIn("| c4-old |", md.split("PROGRESS cost per run")[1])
+
+    def test_no_progress_table_without_progress_counts(self):
+        md, rows = self.run_summarize([result("x", 0)])
+        self.assertNotIn("PROGRESS", md)
+        self.assertIn("progress_caller_sent", rows[0])
+
+
 if __name__ == "__main__":
     unittest.main()
