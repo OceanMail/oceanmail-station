@@ -1490,8 +1490,13 @@ async fn return_direction_drop_resumes_from_streamed_bytes() {
 async fn frequent_progress_on_small_buffers_does_not_deadlock() {
     // Review finding: PROGRESS written while the peer is still writing
     // ITEMs must not fill the reverse buffer and stall both sides.
+    // Unsynced stores: the test is about buffering, and one fsync per small
+    // write made it slow on Windows (#388).
     let (cd, rd) = (temp_dir("dl-c"), temp_dir("dl-r"));
-    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let (cstore, rstore) = (
+        ItemStore::open_unsynced(&cd).unwrap(),
+        ItemStore::open_unsynced(&rd).unwrap(),
+    );
     let up = vec![item(200_000, 1, 1)];
     let down = vec![item(200_000, 2, 1)];
     let mut ccfg = CallerConfig::new("BOAT", 1, false);
@@ -1614,7 +1619,7 @@ async fn zero_length_item_with_wrong_fingerprint_is_a_mismatch() {
 
 // --- peer_auth policy (ADR-026 §4-§6, station #311) ------------------------------------
 
-use super::session::{PeerAuth, PeerAuthStatus, AUTH_VERSION};
+use super::session::{PeerAuth, PeerAuthStatus, AUTH_VERSION, KEY_PINNED_WIRE_REASON};
 
 #[tokio::test]
 async fn peer_auth_off_and_prefer_run_unauthenticated_0_2() {
@@ -1891,7 +1896,17 @@ async fn read_raw_frame<R: AsyncRead + Unpin>(r: &mut R, tagged: bool) -> Option
             break;
         }
         shift += 7;
+        // A relay told the wrong tag layout reads a tag as a frame header;
+        // fail on that here, not with a multi-terabyte allocation.
+        assert!(
+            shift <= 63,
+            "relay misframed: varint too long, head {f:02x?}"
+        );
     }
+    assert!(
+        len <= wire::MAX_BODY as u64,
+        "relay misframed (tags expected: {tagged}): length {len}, head {f:02x?}"
+    );
     let mut body = vec![
         0u8;
         len as usize
@@ -2084,8 +2099,13 @@ async fn v0_3_session_authenticates_both_ways() {
 async fn v0_3_side_meets_0_2_side() {
     let (kd, n0, n1) = lab_pair("v03-02", now_secs());
     let items = vec![item(100, 1, 1)];
+    // Keys of their own but none for the peer: N0 and N1 in separate
+    // directories. Such a side still falls back to 0.2 under `prefer`.
+    let lone = temp_dir("v03-02-lone");
+    let n0_lone = LabKeys::open(&lone.join("a"), "N0", LabMode::Lab, now_secs()).unwrap();
+    let n1_lone = LabKeys::open(&lone.join("b"), "N1", LabMode::Lab, now_secs()).unwrap();
     for (caller_keys, responder_keys) in [(true, false), (false, true)] {
-        let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+        let (mut ccfg, mut rcfg) = auth_cfgs(&n0_lone, &n1_lone);
         if !caller_keys {
             ccfg.link_keys = None;
         }
@@ -2110,16 +2130,20 @@ async fn v0_3_side_meets_0_2_side() {
         assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
         assert!(c.all_stored());
     }
-    // `off` on either side: no ephemeral, no check, a 0.2 session.
-    for off_caller in [true, false] {
+    cleanup(&lone);
+    // `off` on one side: it sends no ephemeral and runs no check. The other
+    // side holds its key, so it refuses the 0.2 session (Q40, ERROR 1);
+    // with `off` on both sides the session runs at 0.2.
+    for (off_caller, off_responder) in [(true, false), (false, true), (true, true)] {
         let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
         if off_caller {
             ccfg.peer_auth = PeerAuth::Off;
-        } else {
+        }
+        if off_responder {
             rcfg.peer_auth = PeerAuth::Off;
         }
         let st = stores("v03-off");
-        let (c, _) = relayed_at(
+        let (c, r) = relayed_at(
             &ccfg,
             &items,
             &st.caller,
@@ -2130,8 +2154,17 @@ async fn v0_3_side_meets_0_2_side() {
             false,
         )
         .await;
-        assert_eq!(c.version, Some((0, 2)));
-        assert_eq!(c.end, SessionEnd::Complete);
+        if off_caller && off_responder {
+            assert_eq!(c.version, Some((0, 2)));
+            assert_eq!(c.end, SessionEnd::Complete);
+        } else {
+            let refuser = if off_caller { &r.end } else { &c.end };
+            assert!(
+                matches!(refuser, SessionEnd::SentError { code: 1, .. }),
+                "{refuser}"
+            );
+            assert_eq!(c.custody, vec![None]);
+        }
     }
     cleanup(&kd);
 }
@@ -2675,5 +2708,406 @@ async fn v0_3_responder_bound_to_the_peer_it_serves() {
     assert_eq!(c.end, SessionEnd::Complete);
     assert_eq!(r.peer_auth, authed(&n0));
     assert!(held(&st.responder, &items[0]));
+    cleanup(&kd);
+}
+
+/// Station #373: our own lab key is used as is until `not_after`; after
+/// that `open` keeps the old pair aside and makes a fresh one.
+#[test]
+fn own_lab_key_past_not_after_is_remade() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("own-key-expiry");
+    // 2026-12-01 00:00 UTC
+    let made = 1_796_083_200;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let first = k.own().public_bytes();
+    let secret_text = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    // Fresh, and on the last valid second: the same key, nothing moved.
+    for now in [made + 1, made + DEFAULT_VALID_SECS] {
+        let k = LabKeys::open(&d, "N0", LabMode::Lab, now).unwrap();
+        assert_eq!(k.own().public_bytes(), first);
+    }
+    let names = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&d), ["N0.pub", "N0.secret"]);
+    // One second later it is expired: remade, the old pair kept by date.
+    let late = made + DEFAULT_VALID_SECS + 1;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    assert_ne!(k.own().public_bytes(), first);
+    assert_eq!(
+        names(&d),
+        [
+            "N0.pub",
+            "N0.pub.expired-2026-12-08",
+            "N0.secret",
+            "N0.secret.expired-2026-12-08"
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("N0.secret.expired-2026-12-08")).unwrap(),
+        secret_text
+    );
+    // The new key is valid a week from `late`, and is what a peer sees.
+    let peer_dir = temp_dir("own-key-expiry-peer");
+    LabKeys::open(&peer_dir, "N1", LabMode::Lab, late).unwrap();
+    std::fs::copy(pub_path(&d, "N0"), pub_path(&peer_dir, "N0")).unwrap();
+    let n1 = LabKeys::open(&peer_dir, "N1", LabMode::Lab, late).unwrap();
+    let seen = n1.peer("N0", late).unwrap();
+    assert_eq!(seen.public, k.own().public_bytes());
+    assert_eq!(seen.key_id, k.key_id());
+    assert_eq!(seen.not_after, late + DEFAULT_VALID_SECS);
+    // The kept pair is not taken for a peer key, and a second expiry on the
+    // same day takes the next free name.
+    let again = late + DEFAULT_VALID_SECS + 1;
+    LabKeys::open(&d, "N0", LabMode::Lab, again).unwrap();
+    let k3 = LabKeys::open(&d, "N0", LabMode::Lab, again + DEFAULT_VALID_SECS + 1).unwrap();
+    assert!(k3.peer("N0", again).is_err());
+    let kept: Vec<String> = names(&d)
+        .into_iter()
+        .filter(|n| n.starts_with("N0.secret.expired-"))
+        .collect();
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    cleanup(&d);
+    cleanup(&peer_dir);
+}
+
+/// Station #373: two expiries on one UTC day keep both old pairs, and no
+/// secret bytes appear in the error a broken expired directory gives.
+#[test]
+fn own_lab_key_expiry_same_day_and_no_secret_in_errors() {
+    use super::keydir::DEFAULT_VALID_SECS;
+    let d = temp_dir("own-key-expiry-day");
+    let made = 1_796_083_200;
+    LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let late = made + DEFAULT_VALID_SECS + 1;
+    LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    // Make the new key expire on the same day by rewriting its not_after
+    // (the .pub only; the secret is unchanged and still matches).
+    let p = d.join("N0.pub");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let na = text
+        .lines()
+        .find_map(|l| l.strip_prefix("not_after "))
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        &p,
+        text.replace(&format!("not_after {na}"), &format!("not_after {late}")),
+    )
+    .unwrap();
+    let secret = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    let secret = secret
+        .lines()
+        .find_map(|l| l.strip_prefix("secret "))
+        .unwrap()
+        .to_string();
+    LabKeys::open(&d, "N0", LabMode::Lab, late + 60).unwrap();
+    assert!(d.join("N0.secret.expired-2026-12-08").is_file());
+    assert!(d.join("N0.secret.expired-2026-12-08.2").is_file());
+    assert!(d.join("N0.pub.expired-2026-12-08.2").is_file());
+    // A .pub that no longer matches the secret is refused, naming the file
+    // and never the secret.
+    let other = temp_dir("own-key-expiry-other");
+    LabKeys::open(&other, "N0", LabMode::Lab, late).unwrap();
+    std::fs::copy(other.join("N0.pub"), d.join("N0.pub")).unwrap();
+    let e = LabKeys::open(&d, "N0", LabMode::Lab, late + 120).unwrap_err();
+    assert!(e.contains("N0.pub") && e.contains("does not match"), "{e}");
+    assert!(!e.contains(&secret), "{e}");
+    cleanup(&d);
+    cleanup(&other);
+}
+
+/// Station #373 (review F1): a crash between the two renames of an expired
+/// pair leaves `N0.secret` with only `N0.pub.expired-<date>`. The next
+/// start finishes moving the secret aside and makes a fresh pair.
+#[test]
+fn own_lab_key_retire_interrupted_between_renames_is_finished() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("own-key-retire-crash");
+    let made = 1_796_083_200;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let secret = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    // The state after the .pub rename only.
+    std::fs::rename(pub_path(&d, "N0"), d.join("N0.pub.expired-2026-12-08")).unwrap();
+    let late = made + DEFAULT_VALID_SECS + 1;
+    let fresh = LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    assert_ne!(fresh.own().public_bytes(), k.own().public_bytes());
+    assert_eq!(
+        std::fs::read_to_string(d.join("N0.secret.expired-2026-12-08")).unwrap(),
+        secret
+    );
+    assert!(pub_path(&d, "N0").is_file());
+    // A secret whose .pub is simply missing (no retired copy of its key)
+    // is not touched by this: it stays an error naming the file.
+    let lone = temp_dir("own-key-retire-lone");
+    LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap();
+    std::fs::remove_file(pub_path(&lone, "N0")).unwrap();
+    std::fs::copy(
+        d.join("N0.pub.expired-2026-12-08"),
+        lone.join("N0.pub.expired-2026-12-08"),
+    )
+    .unwrap();
+    let e = LabKeys::open(&lone, "N0", LabMode::Lab, made).unwrap_err();
+    assert!(e.contains("N0.pub"), "{e}");
+    assert!(lone.join("N0.secret").is_file());
+    cleanup(&d);
+    cleanup(&lone);
+}
+
+// --- Key-pinned refusal under `prefer` (owner-confirmed Q40, ADR-026 §4) -------------
+
+/// A side that lists 0.3 and holds a valid link key for the peer refuses a
+/// session negotiated below 0.3 under `prefer` (ERROR 1, nothing moves),
+/// whichever side is pinned and on every band. The refusing side's report
+/// names the key file; the wire reason does not.
+#[tokio::test]
+async fn q40_key_pinned_side_refuses_a_session_below_0_3() {
+    let (kd, n0, n1) = lab_pair("q40", now_secs());
+    for band in [0u8, 1, 2, 3] {
+        let items = vec![item(30, band, band)];
+        // The pinned side meets a peer that lists 0.2 only (as after 0.3
+        // was stripped from its HELLO): caller pinned, then responder.
+        for pinned_caller in [true, false] {
+            let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+            ccfg.band = band;
+            rcfg.band = band;
+            rcfg.accepted_bands = [true; 4];
+            assert_eq!(ccfg.peer_auth, PeerAuth::Prefer);
+            if pinned_caller {
+                rcfg.versions = vec![wire::V0_1, wire::V0_2];
+            } else {
+                ccfg.versions = vec![wire::V0_1, wire::V0_2];
+            }
+            let st = stores("q40");
+            let (c, r) = relayed_at(
+                &ccfg,
+                &items,
+                &st.caller,
+                &rcfg,
+                &st.responder,
+                &[],
+                pass(),
+                false,
+            )
+            .await;
+            let (refuser, other) = if pinned_caller {
+                (&c.end, &r.end)
+            } else {
+                (&r.end, &c.end)
+            };
+            // The local report names the key file; the wire reason does
+            // not say which keys are held (station #397).
+            match refuser {
+                SessionEnd::SentError { code: 1, reason } => {
+                    let named = if pinned_caller { "N1.pub" } else { "N0.pub" };
+                    assert!(reason.starts_with(KEY_PINNED_WIRE_REASON), "{reason}");
+                    assert!(reason.contains(named), "{reason}");
+                }
+                e => panic!("band {band} pinned_caller {pinned_caller}: {e}"),
+            }
+            assert_wire_reason_is_generic(other);
+            assert_eq!(c.custody, vec![None], "the item stays queued");
+            assert!(!held(&st.responder, &items[0]));
+        }
+    }
+    cleanup(&kd);
+}
+
+/// The peer of a key-pinned refusal got exactly the generic ERROR 1
+/// reason: no key file, no station, nothing about which keys are held.
+fn assert_wire_reason_is_generic(end: &SessionEnd) {
+    match end {
+        SessionEnd::PeerError { code: 1, reason } => {
+            assert_eq!(reason, KEY_PINNED_WIRE_REASON);
+            for leak in [".pub", "N0", "N1", "key held"] {
+                assert!(!reason.contains(leak), "{reason}");
+            }
+        }
+        e => panic!("expected the peer to get ERROR 1, got {e}"),
+    }
+}
+
+/// A HELLO frame rewritten as a relay that strips 0.3 would: the same
+/// station, band and sealing, versions 0.1 and 0.2 only, and no 0.3
+/// handshake fields (key id, ephemeral, tag).
+fn strip_to_0_2(frame: &[u8]) -> Vec<u8> {
+    let mut r = wire::Reader::new(&frame[1..]);
+    let len = r.varint().unwrap() as usize;
+    let body = &frame[frame.len() - len..];
+    let mut h = Hello::decode(body).unwrap();
+    assert!(h.versions.contains(&wire::V0_3), "not a 0.3 HELLO");
+    h.versions = vec![wire::V0_1, wire::V0_2];
+    h.encode()
+}
+
+/// The real attack path (Gaeta's #393 note N2): an on-path relay rewrites
+/// a genuine 0.3 HELLO, with its key id, ephemeral and tag, into a plain
+/// 0.2 HELLO. Whichever direction it rewrites, the side that holds the
+/// other's key refuses with ERROR 1 and nothing moves.
+#[tokio::test]
+async fn q40_relay_that_rewrites_a_0_3_hello_to_0_2_is_refused() {
+    let (kd, n0, n1) = lab_pair("q40-relay", now_secs());
+    let items = vec![item(30, 7, 1)];
+    for toward in [Dir::ToResponder, Dir::ToCaller] {
+        let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+        assert_eq!(ccfg.peer_auth, PeerAuth::Prefer);
+        assert_eq!(rcfg.peer_auth, PeerAuth::Prefer);
+        let st = stores("q40-relay");
+        let rewrite = hook(move |d, n, f| {
+            if f.is_empty() {
+                vec![]
+            } else if d == toward && n == 0 {
+                vec![strip_to_0_2(&f)]
+            } else {
+                vec![f]
+            }
+        });
+        let (c, r) = relayed_at(
+            &ccfg,
+            &items,
+            &st.caller,
+            &rcfg,
+            &st.responder,
+            &[],
+            rewrite,
+            // Both sides start at 0.3, so every frame after the HELLOs
+            // except ERROR carries a tag: the relay must expect them.
+            true,
+        )
+        .await;
+        // The side that received the rewritten HELLO refuses.
+        let (refuser, other, named) = match toward {
+            Dir::ToResponder => (&r.end, &c.end, "N0.pub"),
+            Dir::ToCaller => (&c.end, &r.end, "N1.pub"),
+        };
+        match refuser {
+            SessionEnd::SentError { code: 1, reason } => {
+                assert!(reason.starts_with(KEY_PINNED_WIRE_REASON), "{reason}");
+                assert!(reason.contains(named), "{reason}");
+            }
+            e => panic!("{toward:?}: {e}"),
+        }
+        assert_wire_reason_is_generic(other);
+        assert_ne!(c.version, Some((0, 2)), "{toward:?}");
+        assert_eq!(c.custody, vec![None], "the item stays queued");
+        assert!(!held(&st.responder, &items[0]));
+    }
+    cleanup(&kd);
+}
+
+/// Caller side of an expired key (ADR-026 Q40): a caller whose copy of the
+/// peer's key has expired does not list 0.3 and is not pinned. If the
+/// responder's copy of the caller's key has expired too, they run an
+/// unauthenticated 0.2 session under `prefer`. If the responder still holds
+/// a valid key for the caller, the responder is pinned and refuses.
+#[tokio::test]
+async fn q40_caller_with_an_expired_key() {
+    // Both copies expired: keys made at t=1000, the session runs now.
+    let d = temp_dir("q40-cexp");
+    LabKeys::open(&d, "N0", LabMode::Lab, 1_000).unwrap();
+    let n1 = LabKeys::open(&d, "N1", LabMode::Lab, 1_000).unwrap();
+    let n0 = LabKeys::open(&d, "N0", LabMode::Lab, 1_000).unwrap();
+    let items = vec![item(30, 8, 1)];
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let st = stores("q40-cexp");
+    let (c, r) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(c.version, Some((0, 2)));
+    assert_eq!(c.peer_auth, PeerAuthStatus::Unauthenticated);
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    assert!(c.all_stored());
+    cleanup(&d);
+
+    // Only the caller's copy expired: N1 made at t=1000 and loaded by N0,
+    // then N1 remade (its own key was past not_after) and holding N0's
+    // valid key. The responder is pinned to N0 and refuses.
+    let d = temp_dir("q40-cexp2");
+    LabKeys::open(&d, "N1", LabMode::Lab, 1_000).unwrap();
+    let n0 = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    let n1 = LabKeys::open(&d, "N1", LabMode::Lab, now_secs()).unwrap();
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let st = stores("q40-cexp2");
+    let (c, r) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    match &r.end {
+        SessionEnd::SentError { code: 1, reason } => assert!(reason.contains("N0.pub"), "{reason}"),
+        e => panic!("responder: {e}"),
+    }
+    assert_wire_reason_is_generic(&c.end);
+    assert_eq!(c.custody, vec![None], "the item stays queued");
+    assert!(!held(&st.responder, &items[0]));
+    cleanup(&d);
+}
+
+/// The pin needs a valid key: with the peer's key expired, a `prefer`
+/// side still falls back to an unauthenticated 0.2 session, and `off`
+/// never pins.
+#[tokio::test]
+async fn q40_no_pin_without_a_valid_key_or_under_off() {
+    // N0's key expired: N1 (responder) is not pinned to N0.
+    let (kd, n0, n1) = lab_pair("q40-exp", 1_000);
+    let items = vec![item(30, 5, 1)];
+    let (mut ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    ccfg.versions = vec![wire::V0_1, wire::V0_2];
+    let st = stores("q40-exp");
+    let (c, r) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(r.version, Some((0, 2)));
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    cleanup(&kd);
+    // Valid keys both ways, but the pinned side runs `off`: 0.2 session.
+    let (kd, n0, n1) = lab_pair("q40-off", now_secs());
+    let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+    rcfg.peer_auth = PeerAuth::Off;
+    ccfg.versions = vec![wire::V0_1, wire::V0_2];
+    let st = stores("q40-off");
+    let (c, _) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(c.version, Some((0, 2)));
     cleanup(&kd);
 }

@@ -1,0 +1,9 @@
+OCEANMAIL-MAIL 2
+from <>
+rcpt b@y.test
+rcpt c@y
+rcpt b@ytes&
+rcpt c@y.t b.te c@y.test
+
+From:OCEAr<>
+ro.

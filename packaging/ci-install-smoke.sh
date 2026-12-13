@@ -39,9 +39,20 @@ fi
 # Read from the .debs: some images exclude /usr/share/man at install time.
 # List to a file first: grep -q closing the pipe early kills dpkg-deb's tar.
 for deb in "$DEBS"/*.deb; do dpkg-deb -c "$deb"; done >"$EV/deb-contents.txt"
-for page in oceanmail-station-setup oceanmail-peer oceanmail-station-doctor oceanmail-radio-setup; do
+for page in oceanmail-station-setup oceanmail-peer oceanmail-station-doctor oceanmail-radio-setup \
+    oceanmail-ocp oceanmail-device-pairing; do
     grep -q "usr/share/man/man8/$page.8.gz" "$EV/deb-contents.txt" \
         || fail "manual page $page(8) not packaged"
+done
+# Every packaged page renders without groff warnings (station #148).
+apt-get install -y -qq --no-install-recommends man-db >/dev/null
+for deb in "$DEBS"/*.deb; do
+    for page in $(dpkg-deb -c "$deb" | grep -o 'usr/share/man/man8/[^ ]*\.8\.gz'); do
+        warn="$(dpkg-deb --fsys-tarfile "$deb" | tar -xOf - "./$page" | gzip -dc \
+            | MANWIDTH=80 man --warnings -E UTF-8 -l - 2>&1 >/dev/null)"
+        [ -z "$warn" ] || fail "manual page $page renders with warnings: $warn"
+        printf 'man page OK: %s\n' "$page" >>"$EV/man-render.txt"
+    done
 done
 if grep -Eq 'uucp|uucpd|uuport|rmail' "$EV/deb-contents.txt"; then
     fail "a package still ships UUCP files"

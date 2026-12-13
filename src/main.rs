@@ -11,6 +11,9 @@ use oceanmail_station::radio_observer::{
     parse_rigctld_addr, radio_observer_loop, RadioObservation, SharedRadioObservation,
 };
 use oceanmail_station::status_api::{build_status_router, StatusApiState};
+use oceanmail_station::status_summary::{
+    build_status_summary_router, QueueObserverStatus, StatusSummaryState,
+};
 use oceanmail_station::{
     build_health_router, build_router, default_state_db_path, default_station_name,
     initialize_station, now_unix, parse_loopback_bind, parse_postqueue_json_lines,
@@ -33,31 +36,6 @@ struct StorageSecurityStatus {
     per_user_key_separation: bool,
     host_volume_encryption_verified: bool,
     note: &'static str,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct QueueObserverStatus {
-    mode: &'static str,
-    poll_interval_seconds: u64,
-    last_attempt_at_unix: Option<i64>,
-    last_success_at_unix: Option<i64>,
-    last_observed_entry_count: Option<usize>,
-    consecutive_failures: u64,
-    last_error: Option<String>,
-}
-
-impl QueueObserverStatus {
-    fn new(poll_interval_seconds: u64) -> Self {
-        Self {
-            mode: "autonomous_postfix_polling",
-            poll_interval_seconds,
-            last_attempt_at_unix: None,
-            last_success_at_unix: None,
-            last_observed_entry_count: None,
-            consecutive_failures: 0,
-            last_error: None,
-        }
-    }
 }
 
 #[tokio::main]
@@ -222,7 +200,12 @@ async fn main() -> Result<(), AnyError> {
             axum::serve::Listener::local_addr(&listener)?,
             material.ca_sha256
         );
-        let lan_app = build_health_router(state.clone()).merge(authenticated_router(lan_auth));
+        // SW-01: the crew-device pairing screen is served here only, so it is
+        // reached over TLS and never over plain HTTP. It names no
+        // Station-management route; the M0 operator UI stays loopback only.
+        let lan_app = build_health_router(state.clone())
+            .merge(authenticated_router(lan_auth))
+            .merge(oceanmail_station::pairing_ui::build_pairing_ui_router());
         let mut stop = lan_stop.clone();
         lan_task = Some(tokio::spawn(async move {
             let service = lan_app
@@ -243,6 +226,12 @@ async fn main() -> Result<(), AnyError> {
             "/api/v1/queues/outbound/observer",
             get(queue_observer_status),
         )
+        // Station #322: status-bar summary (Internet, Radio, Grid, queued).
+        .merge(build_status_summary_router(StatusSummaryState {
+            radio: radio.clone(),
+            ocp_state_dir: ocp_state_dir.clone(),
+            queue: observer_status.clone(),
+        }))
         .route_layer(axum::middleware::from_fn_with_state(
             loopback_auth.clone(),
             require_station_status_read,
