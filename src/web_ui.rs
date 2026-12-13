@@ -236,38 +236,9 @@ ctx.renderStatusBar(null, 0);
 out.failed = bar.getAttribute("aria-label"); out.failedTitle = bar.getAttribute("title");
 process.stdout.write(JSON.stringify(out));
 "#;
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let child = Command::new("node")
-            .args(["-e", HARNESS])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        let mut child = match child {
-            Ok(child) => child,
-            Err(err) => {
-                assert!(
-                    std::env::var_os("CI").is_none(),
-                    "node is required in CI: {err}"
-                );
-                eprintln!("skipping: node not available ({err})");
-                return;
-            }
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
         };
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(APP_JS.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let out: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let first = out["first"].as_str().unwrap();
         let second = out["second"].as_str().unwrap();
         assert_eq!(
@@ -285,6 +256,145 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(out["firstTitle"], serde_json::Value::Null);
         assert_eq!(out["failed"], "Status not available. Open status detail.");
         assert_eq!(out["failedTitle"], "Status not available");
+    }
+
+    /// Runs `harness` in Node with app.js on its stdin and returns the JSON
+    /// it prints. `None` when `node` is missing locally; in CI (`CI` set) a
+    /// missing `node` fails the test instead.
+    fn run_app_js_in_node(harness: &str) -> Option<serde_json::Value> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let child = Command::new("node")
+            .args(["-e", harness])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(err) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "node is required in CI: {err}"
+                );
+                eprintln!("skipping: node not available ({err})");
+                return None;
+            }
+        };
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(APP_JS.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(serde_json::from_slice(&output.stdout).unwrap())
+    }
+
+    #[test]
+    fn left_nav_is_collapsible_and_keyboard_operable() {
+        // SW-16: a left navigation with a native toggle button (Enter and
+        // Space work without script), its state in aria-expanded, and each
+        // link an icon plus a text label. The label stays in the markup when
+        // collapsed, so every link keeps its accessible name.
+        let start = INDEX_HTML.find(r#"<nav id="side-nav""#).expect("side nav");
+        let nav = &INDEX_HTML[start..start + INDEX_HTML[start..].find("</nav>").unwrap()];
+        assert!(nav.contains(r#"aria-label="Views""#));
+        assert!(nav.contains(
+            r#"<button type="button" id="nav-toggle" class="nav-toggle" aria-controls="side-nav" aria-expanded="true">"#
+        ));
+        for (id, label) in [
+            ("nav-overview", "Overview"),
+            ("nav-watch", "Watch"),
+            ("nav-status", "Status"),
+        ] {
+            let at = nav
+                .find(&format!(r#"id="{id}""#))
+                .unwrap_or_else(|| panic!("{id}"));
+            let link = &nav[at..at + nav[at..].find("</a>").unwrap()];
+            assert!(
+                link.contains(r#"<span class="nav-icon" aria-hidden="true">"#),
+                "{id}"
+            );
+            assert!(
+                link.contains(&format!(r#"<span class="nav-label">{label}</span>"#)),
+                "{id}"
+            );
+        }
+        assert!(!nav.contains("tabindex"), "nav changes tab order: {nav}");
+        // Collapsed labels are hidden visually only, never removed from the
+        // accessibility tree.
+        let collapsed = &STYLE_CSS[STYLE_CSS
+            .find("body.nav-collapsed .side-nav .nav-label")
+            .unwrap()..];
+        let rule = &collapsed[..collapsed.find('}').unwrap()];
+        assert!(!rule.contains("display: none"), "{rule}");
+        assert!(!rule.contains("visibility: hidden"), "{rule}");
+        assert!(STYLE_CSS.contains("body.nav-collapsed .side-nav a:focus-visible .nav-label"));
+    }
+
+    /// Runs app.js in Node and checks that the toggle collapses and expands
+    /// the navigation, updates aria-expanded and its own name, and that the
+    /// state survives a reload of the tab (session storage).
+    #[test]
+    fn left_nav_toggle_updates_state_and_name() {
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+const nodes = {};
+function node(id) {
+  if (!nodes[id]) {
+    const attrs = {};
+    nodes[id] = {
+      id, textContent: "", attrs,
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    };
+  }
+  return nodes[id];
+}
+const classes = new Set();
+const store = {};
+const ctx = {
+  document: { getElementById: node, addEventListener() {},
+    body: { classList: { toggle(c, on) { if (on) classes.add(c); else classes.delete(c); } } } },
+  sessionStorage: { getItem(k) { return k in store ? store[k] : null; },
+    setItem(k, v) { store[k] = String(v); }, removeItem(k) { delete store[k]; } },
+  location: { hash: "" }, window: { addEventListener() {} }, Node: function () {},
+  setInterval() {}, fetch() { return new Promise(() => {}); }, console,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const toggle = node("nav-toggle");
+const label = node("nav-toggle-label");
+const snap = () => ({ expanded: toggle.getAttribute("aria-expanded"), label: label.textContent,
+  collapsed: classes.has("nav-collapsed"), restored: ctx.navCollapsedAtStart() });
+const out = {};
+ctx.setNavCollapsed(ctx.navCollapsedAtStart());
+out.start = snap();
+ctx.toggleNav();
+out.collapsed = snap();
+ctx.toggleNav();
+out.expanded = snap();
+process.stdout.write(JSON.stringify(out));
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        let expect = |expanded: &str, label: &str, collapsed: bool| {
+            serde_json::json!({
+                "expanded": expanded, "label": label,
+                "collapsed": collapsed, "restored": collapsed,
+            })
+        };
+        assert_eq!(out["start"], expect("true", "Collapse menu", false));
+        assert_eq!(out["collapsed"], expect("false", "Expand menu", true));
+        assert_eq!(out["expanded"], expect("true", "Collapse menu", false));
     }
 
     #[test]

@@ -17,6 +17,19 @@ traceability matrix in `OceanMail/oceanmail-project`
 | Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
 | Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
 
+### Collapsible left navigation (SW-16)
+
+The views are listed in a left navigation. Expanded, each entry shows an
+icon and its label. **Collapse menu** (a button at the top of the
+navigation) narrows it to an icon rail; in that state each label shows as a
+tooltip on hover or keyboard focus and stays the link's accessible name.
+The toggle is a native button with `aria-expanded`, so Enter and Space work
+and screen readers hear its state. The choice lasts for the browser tab
+(session storage, like the token). On narrow screens the navigation is a
+row of icon-and-label links above the content, and the toggle is hidden.
+Watch mode does not change the navigation; keeping the two independent and
+persisting them longer is SW-17.
+
 ### Persistent status bar (station #322)
 
 Every view shows the status bar in the header: **Internet**, **Radio**,

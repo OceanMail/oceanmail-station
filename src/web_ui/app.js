@@ -1,10 +1,14 @@
-// OceanMail Station web UI, preview: operator overview, compact watch, and
-// the persistent status bar with its #status detail view (station #322).
+// OceanMail Station web UI, preview: operator overview, compact watch, the
+// persistent status bar with its #status detail view (station #322), and
+// the collapsible left navigation (SW-16).
 // Read-only. Every value is written with textContent (never as HTML), so
 // addresses and other strings from Postfix cannot inject markup.
 "use strict";
 
 const TOKEN_KEY = "oceanmail-station-token";
+// Navigation collapse state. Session storage like the token, so it lasts
+// for this tab only; longer persistence is SW-17's question.
+const NAV_KEY = "oceanmail-station-nav-collapsed";
 const REFRESH_MS = 10000;
 const ROUTES = {
   health: "/api/v1/health",
@@ -343,6 +347,37 @@ function renderStatus(res, now) {
   return out;
 }
 
+// ------------------------------------------------- left navigation (SW-16)
+
+// Expanded: icons and labels. Collapsed: icons only; each label stays in
+// the page as the link's accessible name and shows as a tooltip on hover
+// or keyboard focus (style.css). The toggle is a native button, so Enter
+// and Space work, and aria-expanded tells assistive technology its state.
+function setNavCollapsed(collapsed) {
+  document.body.classList.toggle("nav-collapsed", collapsed);
+  const toggle = document.getElementById("nav-toggle");
+  toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  document.getElementById("nav-toggle-label").textContent = collapsed ? "Expand menu" : "Collapse menu";
+  try {
+    if (collapsed) sessionStorage.setItem(NAV_KEY, "1");
+    else sessionStorage.removeItem(NAV_KEY);
+  } catch (e) {
+    // Storage refused (private mode): the state lasts until reload.
+  }
+}
+
+function navCollapsedAtStart() {
+  try {
+    return sessionStorage.getItem(NAV_KEY) === "1";
+  } catch (e) {
+    return false;
+  }
+}
+
+function toggleNav() {
+  setNavCollapsed(document.getElementById("nav-toggle").getAttribute("aria-expanded") === "true");
+}
+
 // ------------------------------------------------------------------ main
 
 const state = { loading: false };
@@ -427,6 +462,8 @@ document.addEventListener("DOMContentLoaded", () => {
     renderStatusBar(null, 0);
     showSignin("");
   });
+  document.getElementById("nav-toggle").addEventListener("click", toggleNav);
+  setNavCollapsed(navCollapsedAtStart());
   document.getElementById("refresh").addEventListener("click", load);
   window.addEventListener("hashchange", showView);
   showView();
