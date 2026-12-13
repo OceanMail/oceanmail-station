@@ -196,6 +196,7 @@ printf 'PASS: packaged oceanmail-ocp services connected to the lab modem\n'
 link_idle() {
     local c
     for c in "$A" "$B"; do
+        # shellcheck disable=SC2016 # expanded by the container's sh, not here
         wait_for 120 "oceanmail-ocp in $c finished the previous link" docker exec "$c" sh -c \
             '[ "$(journalctl -b -u oceanmail-ocp --no-pager -o cat | grep -c "CONNECTED ")" -le "$(journalctl -b -u oceanmail-ocp --no-pager -o cat | grep -c "teardown:")" ]'
     done
@@ -269,6 +270,7 @@ link_idle
 # its reply can only reach A by being pulled during A's call.
 inb sh -ec "sed -i 's/^OCP_OPTS=.*/OCP_OPTS=\"--poll-s 100000 --pull-s 0\"/' /etc/default/oceanmail-ocp
             systemctl restart oceanmail-ocp.service"
+# shellcheck disable=SC2016 # expanded by the container's sh, not here
 wait_for 60 "oceanmail-ocp in B listening again" inb sh -c \
     '[ "$(journalctl -u oceanmail-ocp --no-pager -o cat | grep -c ": listening")" -ge 2 ]'
 ina systemctl stop oceanmail-ocp.service

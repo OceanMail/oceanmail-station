@@ -151,8 +151,7 @@ if [ -n "$DOMAIN" ]; then
     fi
 fi
 if command -v postqueue >/dev/null 2>&1; then
-    Q="$(postqueue -j 2>/dev/null)"
-    if [ $? -ne 0 ]; then
+    if ! Q="$(postqueue -j 2>/dev/null)"; then
         bad "cannot read the Postfix queue"
     else
         TOTAL="$(printf '%s' "$Q" | grep -c '"queue_id"' || true)"

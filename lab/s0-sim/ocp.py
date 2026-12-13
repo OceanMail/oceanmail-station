@@ -367,9 +367,16 @@ def _responder(inp, send, store, station, band, sealing, accept_bands, clog):
         # or of a band this station does not accept, refuses the session
         if iband != peer["band"] or iband not in accept_bands:
             raise Refused(E_BAND, "item band %d refused in a band %d session" % (iband, peer["band"]))
-    already, want = [], []
+    already, want, refused = [], [], []
     dups = {}  # index wanted -> later offer indices with the same fingerprint
+    first_of = {}  # fingerprint -> first offer index that carries it
     for i, (fp, size, iband, flags) in enumerate(offer):
+        if fp in first_of and offer[i] != offer[first_of[fp]]:
+            # rule 4: same fingerprint with a different size, band or flags:
+            # the later entry is refused (CUSTODY 2), never wanted
+            refused.append(i)
+            continue
+        first_of.setdefault(fp, i)
         if not store.complete(fp) and store.have(fp) >= size:
             # every byte arrived but the session broke before verification
             st = store.finish(fp, size)
@@ -385,10 +392,13 @@ def _responder(inp, send, store, station, band, sealing, accept_bands, clog):
         else:
             want.append((i, store.have(fp)))
     resp = hello(station, band, sealing)
-    if already:
-        resp += msg(CUSTODY, uvarint(len(already)) + b"".join(uvarint(i) + bytes([0]) for i in already))
+    if already or refused:
+        early = sorted([(i, 0) for i in already] + [(i, 2) for i in refused])
+        resp += msg(CUSTODY, uvarint(len(early)) + b"".join(uvarint(i) + bytes([st]) for i, st in early))
         for i in already:
             jlog(clog, {"peer": peer["station"], "fp": offer[i][0].hex(), "status": 0, "repeat": True})
+        for i in refused:
+            jlog(clog, {"peer": peer["station"], "fp": offer[i][0].hex(), "status": 2, "conflicting_duplicate": True})
     resp += msg(WANT, uvarint(len(want)) + b"".join(uvarint(i) + uvarint(1) + uvarint(off) + uvarint(0)
                                                       for i, off in want))
     send(resp)

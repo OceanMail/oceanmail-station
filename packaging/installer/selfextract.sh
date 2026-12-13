@@ -25,4 +25,5 @@ tail -n +"$SKIP" "$0" | tar -xzf - -C "$T"
 rc=0
 sh "$T/install.sh" "$@" || rc=$?
 exit "$rc"
+# shellcheck disable=SC2317 # payload marker: never run, found by the awk above
 __OCEANMAIL_PAYLOAD_BELOW__

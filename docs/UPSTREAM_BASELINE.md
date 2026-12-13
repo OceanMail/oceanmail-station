@@ -1,10 +1,13 @@
 # OceanMail Station — Upstream Baseline
 
-Reconciliation merged on 2026-09-26 in [Station PR #3](https://github.com/OceanMail/oceanmail-station/pull/3).
-Exact-head public CI remains the acceptance gate for future changes.
-See [reconciliation findings and implementation](UPSTREAM_RECONCILIATION.md).
-
 This document records the external components selected for OceanMail 0.2 Station proofs. It is a reproducibility and boundary record, not a vendoring list.
+Exact-head public CI remains the acceptance gate for future changes.
+
+## Current state
+
+The Station runs on OCP only. **Mercury v1.9.27** (unmodified, `2433fa0d`) is the only upstream runtime component; see [Mercury](#mercury) for the exact pin.
+HERMES, UUCP and libcmime are no longer inputs; see [Removed inputs](#removed-inputs).
+The components under [Deferred upstream components](#deferred-upstream-components) are references for later work, not current dependencies.
 
 ## Policy
 
@@ -59,13 +62,17 @@ Why:
 
 License note: the repository is identified by GitHub as GPL-3.0. Preserve upstream license/notices and re-check the exact applicable terms before distribution.
 
-### Removed inputs (2026-12-08)
+## Removed inputs
 
-The Station runs on OCP only. HERMES `hermes-net` (`uucpd`, `uuport`,
-`uuxcomp`, `crmail`), OceanMail's temporary HERMES session-retirement patch and
-the Rhizomatica Taylor UUCP fork are no longer built, packaged or tested here.
-Their pins, patch and evidence remain in Git history and in
+None of these is built, packaged or tested here any more. Their pins, patches and evidence remain in Git history and in
 [UPSTREAM_RECONCILIATION.md](UPSTREAM_RECONCILIATION.md) (historical).
+
+| Input | Removed | Notes |
+| --- | --- | --- |
+| HERMES `hermes-net` (`uucpd`, `uuport`, `uuxcomp`, `crmail`) | 2026-12-08 | The Station moved to OCP only (Station PR #94). |
+| OceanMail's temporary HERMES session-retirement patch | 2026-12-08 | Removed with `hermes-net`. |
+| Rhizomatica Taylor UUCP fork | 2026-12-08 | Removed with the UUCP mail path. |
+| libcmime (build, compatibility patch, notices) | 2026-09-26 | HERMES dropped the dependency upstream (`7ac4fbc`); removed in the reconciliation, [Station PR #3](https://github.com/OceanMail/oceanmail-station/pull/3). |
 
 ## Deferred upstream components
 
