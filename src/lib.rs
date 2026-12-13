@@ -740,6 +740,27 @@ fn create_station_tables(connection: &Connection) -> Result<(), AnyError> {
     Ok(())
 }
 
+/// The recipients a job has had, in the order first seen: `known` (what the
+/// history already holds) plus any new address in `seen` (this snapshot),
+/// with each address's delay reason taken from this snapshot when it is
+/// listed. Postfix lists only the recipients it has still to deliver: once
+/// one is handed on (to the OCP pipe, for one) it leaves the listing, and
+/// an active job whose last recipient is done but whose queue file is not
+/// yet removed lists none. Replacing the list would drop exactly the
+/// recipients whose mail left Postfix, so the history never shrinks it.
+fn merge_recipients(
+    mut known: Vec<QueueRecipient>,
+    seen: &[QueueRecipient],
+) -> Vec<QueueRecipient> {
+    for recipient in seen {
+        match known.iter_mut().find(|k| k.address == recipient.address) {
+            Some(k) => k.delay_reason.clone_from(&recipient.delay_reason),
+            None => known.push(recipient.clone()),
+        }
+    }
+    known
+}
+
 pub fn reconcile_outbound_snapshot(
     db_path: &Path,
     entries: &[OutboundQueueEntry],
@@ -760,18 +781,18 @@ pub fn reconcile_outbound_snapshot(
         .collect();
 
     for entry in entries {
-        let recipients_json = serde_json::to_string(&entry.recipients)?;
-        let existing: Option<(String, String, i64)> = transaction
+        let existing: Option<(String, String, i64, String)> = transaction
             .query_row(
-                "SELECT last_queue_name, last_delivery_state, present_in_postfix\n\
+                "SELECT last_queue_name, last_delivery_state, present_in_postfix, recipients_json\n\
                  FROM observed_outbound_jobs WHERE observation_id = ?1",
                 params![entry.observation_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
         match existing {
             None => {
+                let recipients_json = serde_json::to_string(&entry.recipients)?;
                 transaction.execute(
                     "INSERT INTO observed_outbound_jobs(\n\
                          observation_id, queue_id, arrival_time_unix, first_seen_at_unix,\n\
@@ -799,7 +820,10 @@ pub fn reconcile_outbound_snapshot(
                     Some(&entry.delivery_state),
                 )?;
             }
-            Some((last_queue_name, last_delivery_state, present_in_postfix)) => {
+            Some((last_queue_name, last_delivery_state, present_in_postfix, known_json)) => {
+                let known: Vec<QueueRecipient> = serde_json::from_str(&known_json)?;
+                let recipients_json =
+                    serde_json::to_string(&merge_recipients(known, &entry.recipients))?;
                 transaction.execute(
                     "UPDATE observed_outbound_jobs SET\n\
                          last_seen_at_unix = ?2, last_queue_name = ?3,\n\
@@ -1318,6 +1342,58 @@ mod tests {
         let reopened = load_outbound_history(&db).unwrap();
         assert_eq!(reopened.jobs.len(), 1);
         assert_eq!(reopened.events.len(), 4);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Postfix lists only the recipients still to deliver. The packaged
+    /// two-Station test failed with "no job for recipient" when the
+    /// observer polled between the OCP pipe taking the mail and Postfix
+    /// removing the queue file: the active job then lists no recipients
+    /// (the line below is real `postqueue -j` output from Postfix 3.8 in
+    /// that window), and the history used to replace bob with nothing.
+    #[test]
+    fn history_keeps_recipients_postfix_no_longer_lists() {
+        let root = env::temp_dir().join(format!("oceanmail-history-test-{}", Uuid::new_v4()));
+        let db = root.join("station.db");
+        let station = initialize_station(&db, "history-test").expect("initialize station");
+        let snapshot = |line: &str, at: i64| {
+            let entries = parse_postqueue_json_lines(line, &station.station_id).unwrap();
+            reconcile_outbound_snapshot(&db, &entries, at).unwrap();
+        };
+        fn addresses(job: &OutboundQueueHistoryJob) -> Vec<(&str, Option<&str>)> {
+            job.recipients
+                .iter()
+                .map(|r| (r.address.as_str(), r.delay_reason.as_deref()))
+                .collect()
+        }
+
+        // One recipient: held, then active with its recipient done, then gone.
+        snapshot("{\"queue_name\": \"deferred\", \"queue_id\": \"66C8B9236C\", \"arrival_time\": 1797182892, \"message_size\": 247, \"forced_expire\": false, \"sender\": \"alice@stationa.test\", \"recipients\": [{\"address\": \"bob@stationb.test\", \"delay_reason\": \"deferred transport\"}]}", 100);
+        snapshot("{\"queue_name\": \"active\", \"queue_id\": \"66C8B9236C\", \"arrival_time\": 1797182892, \"message_size\": 247, \"forced_expire\": false, \"sender\": \"alice@stationa.test\", \"recipients\": []}", 110);
+        snapshot("", 120);
+        let history = load_outbound_history(&db).unwrap();
+        assert_eq!(history.jobs.len(), 1);
+        assert_eq!(history.jobs[0].evidence_state, "left_postfix_queue");
+        assert_eq!(
+            addresses(&history.jobs[0]),
+            vec![("bob@stationb.test", Some("deferred transport"))]
+        );
+
+        // Two recipients: bob is handed on and leaves the listing while
+        // carol waits; carol's delay reason follows the latest snapshot.
+        snapshot("{\"queue_name\": \"active\", \"queue_id\": \"B2\", \"arrival_time\": 1797182900, \"message_size\": 300, \"sender\": \"alice@stationa.test\", \"recipients\": [{\"address\": \"bob@stationb.test\"}, {\"address\": \"carol@stationc.test\"}]}", 130);
+        snapshot("{\"queue_name\": \"deferred\", \"queue_id\": \"B2\", \"arrival_time\": 1797182900, \"message_size\": 300, \"sender\": \"alice@stationa.test\", \"recipients\": [{\"address\": \"carol@stationc.test\", \"delay_reason\": \"deferred transport\"}]}", 140);
+        let history = load_outbound_history(&db).unwrap();
+        let job = history.jobs.iter().find(|j| j.queue_id == "B2").unwrap();
+        assert!(job.present_in_postfix);
+        assert_eq!(
+            addresses(job),
+            vec![
+                ("bob@stationb.test", None),
+                ("carol@stationc.test", Some("deferred transport"))
+            ]
+        );
 
         let _ = fs::remove_dir_all(root);
     }
