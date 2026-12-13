@@ -234,6 +234,13 @@ The policy acts on the envelope (the `from` and `rcpt` lines of the mail item), 
 
 **Per peer.** An item counts for each peer that offered it (`.offered`) or gave custody of it (`.from`, above). As with the delivery policy, this is the link-level peer name and is not authenticated (project #89). Several items in one OFFER add up: each wanted item counts against the next. If the store or the free space cannot be read, every new item in that session is refused, and the reason says so.
 
+## Forward error correction crate (station #371)
+
+OCP 0.3 FEC will use Reed-Solomon erasure coding from the `reed-solomon-simd` crate (Leopard-RS algorithm, GF(2^16), O(n log n)), chosen in the squad-ops proposal `situation-room/proposals/fec-raptorq-replacement.md` (owner-approved) instead of RaptorQ, which the patent register bars. The crate is MIT AND BSD-3-Clause and is pinned exactly (`=3.1.0`, ADR-028 rule 2). Only the dependency and its checks are in place so far; the OCP encoder and decoder are a separate task.
+
+- **Checked on both architectures.** `rust-cross-arch.yml` runs the crate's own test suite on x86_64 and on native aarch64. Cargo cannot test a non-member dependency in place, so the job copies out the exact source the workspace resolved and tests it against the lockfile the crate ships. The same job runs `ocp/tests/fec_smoke.rs`: a round trip that repairs as many lost shards as there are recovery shards and fails with one more, plus recovery shards from the SIMD engine (Neon on aarch64, AVX2 or SSSE3 on x86_64) that must match the portable engine byte for byte.
+- **Fallback: `reed-solomon-novelpoly`.** `reed-solomon-simd` has a single maintainer. If it is abandoned or an advisory goes unfixed, the fallback is `reed-solomon-novelpoly` (Parity, Apache-2.0 AND MIT, 2.0.0), which implements the same Lin-Chung-Han novel-polynomial-basis construction over GF(2^16). `reed-solomon-simd` already benchmarks against it (a dev-dependency). Whether the two produce the same shards for the same input is not checked yet: the encoder task must check it before a swap can be called wire-compatible.
+
 ## Evidence
 
 - Custody = "the next hop holds a fingerprint-verified durable copy" (ADR-005). Never delivered, never read.
