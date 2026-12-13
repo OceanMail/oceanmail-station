@@ -554,6 +554,124 @@ process.stdout.write(JSON.stringify(out));
         }
     }
 
+    /// SW-13: runs replaceView and paint in Node against a small DOM stub.
+    /// A refresh puts focus back on the element with the same data-key
+    /// (the new node, with preventScroll), keeps open <details>, panel
+    /// scroll offsets and the window scroll; a vanished element hands focus
+    /// to the view, never to the page top; a renderer that throws marks its
+    /// own view and leaves the others to refresh. Also covers the #396 N3
+    /// "Oldest" NaN fix.
+    #[test]
+    fn refresh_keeps_focus_scroll_and_open_sections() {
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+function DomNode() {}
+const doc = { activeElement: null };
+function make(tag) {
+  return Object.assign(Object.create(DomNode.prototype), {
+    tagName: tag.toUpperCase(), attrs: {}, children: [], parent: null, className: "",
+    open: false, scrollLeft: 0, scrollTop: 0, focusedWith: null,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    append(...c) { for (const n of c) { if (n instanceof DomNode) n.parent = this; this.children.push(n); } },
+    replaceChildren(...c) { this.children = []; this.append(...c); },
+    contains(n) { for (; n; n = n.parent) if (n === this) return true; return false; },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => { for (const c of n.children) if (c instanceof DomNode) { if ("data-key" in c.attrs) out.push(c); walk(c); } };
+      walk(this); return out;
+    },
+    focus(opts) { doc.activeElement = this; this.focusedWith = opts; },
+  });
+}
+const views = {};
+for (const v of ["dashboard", "overview", "watch", "status"]) views["view-" + v] = make("section");
+const scrolls = [];
+Object.assign(doc, { getElementById(id) { return views[id] || make("x"); }, addEventListener() {},
+  createElement: make, createTextNode(t) { return { t }; }, body: { classList: { toggle() {}, add() {}, remove() {} } } });
+const ctx = {
+  document: doc, Node: DomNode,
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, setInterval() {}, fetch() { return new Promise(() => {}); }, console,
+  window: { addEventListener() {}, scrollX: 0, scrollY: 300, scrollTo(x, y) { scrolls.push([x, y]); } },
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const keyed = (tag, key) => { const n = make(tag); n.setAttribute("data-key", key); return n; };
+function render(observerText) {
+  const panel = keyed("article", "panel-Outbound mail");
+  const details = keyed("details", "ocp-not-available");
+  const link = keyed("a", "attention-observer");
+  link.append(observerText);
+  panel.append(details, link);
+  return [keyed("a", "tile-Station"), panel];
+}
+const view = views["view-dashboard"];
+const out = {};
+ctx.replaceView(view, render("failing (2 in a row)"));
+const [, oldPanel] = view.children;
+oldPanel.scrollLeft = 40;
+oldPanel.children[0].open = true;
+oldPanel.children[1].focus();
+ctx.replaceView(view, render("failing (3 in a row)"));
+const [, newPanel] = view.children;
+out.newNode = newPanel !== oldPanel;
+out.focusKey = doc.activeElement.getAttribute("data-key");
+out.focusIsNew = doc.activeElement === newPanel.children[1];
+out.preventScroll = doc.activeElement.focusedWith && doc.activeElement.focusedWith.preventScroll === true;
+out.detailsOpen = newPanel.children[0].open;
+out.scrollLeft = newPanel.scrollLeft;
+out.windowScroll = scrolls[scrolls.length - 1];
+ctx.replaceView(view, [keyed("a", "tile-Station")]);
+out.vanishedFocus = doc.activeElement === view;
+out.viewTabindex = view.getAttribute("tabindex");
+doc.activeElement = null;
+ctx.paint("overview", () => { throw new Error("boom"); });
+ctx.paint("watch", () => [keyed("div", "watch-ok")]);
+const txt = (n) => n.t !== undefined ? n.t : (n.children || []).map(txt).join("");
+out.failedView = txt(views["view-overview"]);
+out.otherView = views["view-watch"].children.length;
+out.oldest = [ctx.oldestArrival([{}, { arrival_time_unix: 5 }, { arrival_time_unix: 9 }]), ctx.oldestArrival([{}])];
+process.stdout.write(JSON.stringify(out));
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        assert_eq!(out["newNode"], true);
+        assert_eq!(out["focusKey"], "attention-observer");
+        assert_eq!(out["focusIsNew"], true);
+        assert_eq!(out["preventScroll"], true);
+        assert_eq!(out["detailsOpen"], true);
+        assert_eq!(out["scrollLeft"], 40);
+        assert_eq!(out["windowScroll"], serde_json::json!([0, 300]));
+        assert_eq!(out["vanishedFocus"], true);
+        assert_eq!(out["viewTabindex"], "-1");
+        let failed = out["failedView"].as_str().unwrap();
+        assert!(
+            failed.contains("Could not draw this view (boom)"),
+            "{failed}"
+        );
+        assert_eq!(out["otherView"], 1);
+        assert_eq!(out["oldest"], serde_json::json!([5, null]));
+    }
+
+    #[test]
+    fn refresh_redraws_views_through_replace_view() {
+        // SW-13: no view is redrawn with a bare replaceChildren in load(),
+        // which would drop focus to the top of the page.
+        let load = &APP_JS[APP_JS.find("async function load()").unwrap()..];
+        let load = &load[..load.find("\n}\n").unwrap()];
+        assert!(!load.contains("replaceChildren"), "{load}");
+        for view in ["dashboard", "overview", "watch", "status"] {
+            assert!(load.contains(&format!(r#"paint("{view}""#)), "{view}");
+        }
+        // Every link and open/close control a view draws carries a key.
+        assert!(APP_JS.contains(r#""data-key": "tile-" + title"#));
+        assert!(APP_JS.contains(r#""data-key": "attention-" + key"#));
+        assert!(APP_JS.contains(r#"el("details", { "data-key": "#));
+    }
+
     #[test]
     fn token_stays_in_session_storage_only() {
         assert!(APP_JS.contains("sessionStorage"));
