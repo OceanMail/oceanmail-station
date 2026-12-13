@@ -110,7 +110,8 @@ crew device, default no permissions, grant then access, console revocation
 without restart, no token in SQLite/WAL, tokens lost on restart while the
 device stays paired.
 
-LIVE / PRODUCT: none. No LAN, TLS, Desktop or mobile client yet.
+LIVE / PRODUCT: none. No LAN, Desktop or mobile client yet (the SW-01 web
+pairing screen is tested in CI and a local browser only).
 
 ## TLS LAN listener (ADR-013 §1, slice 2)
 
@@ -153,6 +154,8 @@ plain-HTTP fallback.
 - An existing `OCEANMAIL_TLS_DIR` that is group- or world-accessible is
   refused, never chmodded.
 - The loopback plain-HTTP listener (`OCEANMAIL_BIND`) stays loopback only.
+- The crew-device pairing screen (`/`, `/pair`, SW-01) is mounted on the TLS
+  listener only. See `STATION_WEB_UI.md`.
 
 ### Packaged Station (systemd)
 
