@@ -137,6 +137,16 @@ main { flex: 1; min-width: 0; padding: 16px 20px 40px; max-width: 1400px; margin
   font: 14px ui-monospace, monospace; min-width: 28em; padding: 5px 8px;
   color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
 }
+/* Offline (SW-15): the last values stay, dimmed under a banner that says
+   when they were read. The banner text, not the colour, carries the state. */
+.offline-banner {
+  margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--error);
+  border-left: 6px solid var(--error); border-radius: 8px; background: var(--panel);
+  color: var(--text); font-weight: 600;
+}
+body.offline main .view { opacity: 0.6; }
+body.offline .status-bar { border-style: dashed; border-color: var(--error); }
+body.offline .status-bar .si-value { color: var(--muted); }
 /* Landing dashboard: a few key tiles, each a link to its detail view. */
 .view.dashboard { display: flex; flex-direction: column; gap: 16px; }
 .tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); }
