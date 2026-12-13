@@ -13,9 +13,51 @@ traceability matrix in `OceanMail/oceanmail-project`
 
 | View | Panels | Source routes |
 |---|---|---|
-| Overview (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
+| Dashboard (`/#dashboard`, the landing view) | Four tiles (Station, Radio, Outbound queue, Grid), each a link to the detail view behind it, and a "Needs attention" list | same as Overview, plus `/api/v1/status/summary` |
+| Details (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
 | Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
 | Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
+
+### Landing dashboard
+
+The page opens on the dashboard: only the key items, with drill-down into
+the detail views (owner feedback 2026-12-11 17:43Z). Each tile is one link:
+Station, Radio and Outbound queue open Details; Grid opens Status. Tiles
+carry the same REAL / EMPTY / NOT YET / UNAVAILABLE marks and the same
+wording as the detail views, so the Grid tile reads `last custody record
+HH:MMZ` with "Not proof of contact". **Needs attention** lists what the same
+reads flag: a route that did not answer, a failing queue observer, a radio
+poll error, OCP link warnings, storage that is not production-ready and any
+status indicator in the `failing` state, each linking to where to look.
+An empty list means only that these checks found nothing.
+
+### Background refresh keeps your place (SW-13)
+
+The views refresh every 10 s (and on **Refresh**) in place. Keyboard focus
+returns to the same tile, link or section after each refresh, even when its
+text changes (a failure count going up); open sections such as "Not
+available yet" stay open; scrolled panels keep their offset; and the page
+does not scroll. If the focused item is gone after a refresh (an attention
+item that cleared), focus moves to the view itself, never to the top of the
+page. A view whose drawing fails says so in that view; the other views and
+the status bar still refresh. Esc hides a collapsed-navigation tooltip
+whether it came from keyboard focus or from hovering.
+
+### Collapsible left navigation (SW-16)
+
+The views are listed in a left navigation. Expanded, each entry shows an
+icon and its label. The **Menu** button at the top of the
+navigation narrows it to an icon rail (its arrow shows which way it will
+move); in that state each label shows as a tooltip on hover or keyboard
+focus, Esc dismisses the tooltip, and the label stays the link's accessible
+name. On touch screens (no hover) the rail keeps a small label under each
+icon instead. The toggle is a native button with a fixed name and
+`aria-expanded`, so Enter and Space work and screen readers hear its state
+once. The choice lasts for the browser tab
+(session storage, like the token). On narrow screens the navigation is a
+row of icon-and-label links above the content, and the toggle is hidden.
+Watch mode does not change the navigation; keeping the two independent and
+persisting them longer is SW-17.
 
 ### Persistent status bar (station #322)
 
@@ -48,8 +90,9 @@ evidence that a message was sent, delivered or read (see `AGENTS.md`,
 Evidence truthfulness).
 
 Not in this preview: gateway and relay policy, queue actions, traffic by
-band and lease split, diagnostics detail, identity/users/devices screens,
-and crew-device access over the ADR-013 TLS listener.
+band and lease split, diagnostics detail and identity/users/devices screens.
+Crew devices pair over the ADR-013 TLS listener with a separate page (see
+"Crew-device pairing screen" below); the operator UI is not served there.
 
 ## Security
 
@@ -69,6 +112,43 @@ and crew-device access over the ADR-013 TLS listener.
   cannot inject markup.
 - The station #11 Host/Origin guard applies: a cross-site `Origin` or a
   non-loopback `Host` gets 403.
+
+## Crew-device pairing screen (SW-01)
+
+A separate page for crew phones, served on the ADR-013 TLS LAN listener only
+(`OCEANMAIL_LAN_TLS_BIND`): `https://STATION:PORT/` redirects to `/pair`,
+with assets at `/pair/app.js` and `/pair/style.css`. The loopback listener
+does not serve it (404), so the page and the device key are only reached over
+TLS. The phone must trust the Station CA (`ca_sha256` comes with every
+pairing code) before the browser will open the page.
+
+1. The operator creates a code (`oceanmail-device-pairing start` or the admin
+   API) and gives it to the crew member.
+2. The page checks for a secure context, IndexedDB and WebCrypto Ed25519. If
+   the browser can't make a non-extractable Ed25519 key, it says so and stops;
+   there is no fallback to an exportable key.
+3. The crew member enters the code (`XXXXX-XXXXX`, case and dash optional) and
+   a device name. The page makes the key with `extractable: false`, sends only
+   the raw public key to `POST /api/v1/devices/pair`, and keeps the key pair,
+   device id and Station id in IndexedDB (`oceanmail-station-pairing`). A
+   record for another Station id is never used here.
+4. Sign-in follows `docs/DEVICE_PAIRING.md`: challenge, Ed25519 signature
+   over the token message, token. The token is kept in the tab's
+   `sessionStorage` only. **Sign out** drops it; **Forget this device** also
+   deletes the key from the browser (the operator should then revoke the
+   device on the Station).
+5. The page shows the key fingerprint in the format of
+   `oceanmail-device-pairing list`, so the operator can confirm the right
+   device paired.
+
+Security: same CSP, `no-store`, `nosniff`, `no-referrer` and
+`X-Frame-Options` as the operator UI, plus `Strict-Transport-Security`. Text
+only (`textContent`), no links, fetches with `credentials: "omit"` and
+`redirect: "error"`. The script calls only health, pair, challenge, token and
+auth context, with GET and POST; it names no Station-management route
+(pairing-code creation, device list/permissions/revoke, departures, loopback
+diagnostics). The page grants nothing: a new device has no permissions until
+the code or an admin gives some. Account access is a later slice (SW-02).
 
 ## Preview on a lab host (for example HAL 9000)
 
@@ -128,5 +208,9 @@ null values and `not_yet`/`not_configured`, never connected; Grid proxy uses
 custody only; failures stay visible). INTEGRATION: `tests/station_lifecycle.rs`
 (served on loopback without data, guard refuses cross-site and rebound
 Host; `/api/v1/status/summary` needs `station_status_read` and reports
-sources truthfully), `tests/lan_tls.rs` (not served on the LAN listener). No LIVE/PRODUCT or
-RF evidence.
+sources truthfully; pairing screen 404 on loopback), `tests/lan_tls.rs`
+(operator UI not served on the LAN listener; pairing screen served there with
+CSP and HSTS, `/` redirects to it). `src/pairing_ui.rs` tests: non-extractable
+Ed25519 key generation, public key only exported, IndexedDB, signed-message
+domain matches `devices.rs`, only pairing/sign-in routes, no management routes
+or links. No LIVE/PRODUCT or RF evidence.
