@@ -679,3 +679,218 @@ fn account_holder_lists_and_removes_any_device_granted_to_their_account() {
     .unwrap();
     assert_eq!(status, 401);
 }
+
+// Station #142: the console tool's own refusals and output, without a running
+// Station. Each case gets its own directory and a clean environment.
+
+struct ConsoleDir(PathBuf);
+
+impl Drop for ConsoleDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A directory holding an empty SQLite file (a valid, empty database) that
+/// this process owns.
+fn console_dir() -> ConsoleDir {
+    let root = std::env::temp_dir().join(format!(
+        "oceanmail-pairing-console-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(db(&root), b"").unwrap();
+    ConsoleDir(root)
+}
+
+fn run_console(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
+        .args(args)
+        .env_remove("OCEANMAIL_STATE_DB")
+        .env_remove("OCEANMAIL_TLS_DIR")
+        .output()
+        .unwrap()
+}
+
+fn assert_refused(output: &std::process::Output, expected: &str) {
+    assert!(!output.status.success(), "unexpectedly succeeded");
+    assert!(output.stdout.is_empty(), "printed {:?}", output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(expected), "stderr: {stderr}");
+}
+
+fn pairing_code_rows(db_path: &Path) -> i64 {
+    // The tool creates its tables on first open; a refusal before that
+    // leaves none, which counts as zero codes.
+    rusqlite::Connection::open(db_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM device_pairing_codes", [], |row| {
+            row.get(0)
+        })
+        .unwrap_or(0)
+}
+
+fn hexs(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn console_refuses_a_missing_database_and_does_not_create_one() {
+    let dir = console_dir();
+    let missing = dir.0.join("absent.db");
+    let missing_str = missing.to_str().unwrap();
+    for args in [
+        vec!["start", "--state-db", missing_str],
+        vec!["list", "--state-db", missing_str],
+        vec!["revoke", "--device-id", "d", "--state-db", missing_str],
+    ] {
+        assert_refused(&run_console(&args), "no Station state database at");
+        assert!(!missing.exists(), "{args:?} created the database");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn console_refuses_a_database_owned_by_another_user() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = console_dir();
+    // SAFETY: geteuid has no arguments or preconditions.
+    let euid = unsafe { libc::geteuid() };
+    // As root, hand the database to `nobody`; otherwise use a root-owned file,
+    // which the tool must refuse before opening it.
+    let foreign = if euid == 0 {
+        let path = db(&dir.0);
+        std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+        path
+    } else {
+        PathBuf::from("/etc/passwd")
+    };
+    let owner = std::fs::metadata(&foreign).unwrap().uid();
+    assert_ne!(owner, euid);
+    let before = std::fs::read(&foreign).unwrap();
+    let output = run_console(&["start", "--state-db", foreign.to_str().unwrap()]);
+    assert_refused(&output, &format!("is owned by uid {owner}"));
+    assert_eq!(std::fs::read(&foreign).unwrap(), before, "file was changed");
+    assert!(!dir.0.join("station.db-wal").exists());
+}
+
+#[test]
+fn console_refuses_an_unknown_permission_without_minting_a_code() {
+    let dir = console_dir();
+    let state_db = db(&dir.0);
+    let state_db = state_db.to_str().unwrap();
+    for permission in ["captain", "StationAdmin", "station-admin", ""] {
+        let output = run_console(&["start", "--permission", permission, "--state-db", state_db]);
+        assert_refused(&output, "usage: oceanmail-device-pairing");
+    }
+    // A known permission next to an unknown one is still refused.
+    let output = run_console(&[
+        "start",
+        "--permission",
+        "station_admin",
+        "--permission",
+        "root",
+        "--state-db",
+        state_db,
+    ]);
+    assert_refused(&output, "usage: oceanmail-device-pairing");
+    // A flag without a value is refused too.
+    assert_refused(
+        &run_console(&["start", "--state-db", state_db, "--permission"]),
+        "usage: oceanmail-device-pairing",
+    );
+    assert_eq!(pairing_code_rows(&db(&dir.0)), 0);
+}
+
+#[test]
+fn console_refuses_revoke_without_a_device_id() {
+    let dir = console_dir();
+    let state_db = db(&dir.0);
+    let state_db = state_db.to_str().unwrap();
+    for args in [
+        vec!["revoke", "--state-db", state_db],
+        vec!["revoke", "--state-db", state_db, "--device-id"],
+        vec![
+            "revoke",
+            "--permission",
+            "station_admin",
+            "--device-id",
+            "d",
+            "--state-db",
+            state_db,
+        ],
+    ] {
+        assert_refused(&run_console(&args), "usage: oceanmail-device-pairing");
+    }
+}
+
+#[test]
+fn console_start_prints_a_code_and_the_ca_fingerprint() {
+    use sha2::Digest;
+    let dir = console_dir();
+    let state_db = db(&dir.0);
+    // Any PEM works: the tool fingerprints the DER bytes it holds.
+    let ca_der = b"station #142 test CA".to_vec();
+    std::fs::create_dir_all(dir.0.join("tls")).unwrap();
+    std::fs::write(
+        dir.0.join("tls/ca.pem"),
+        pem::encode(&pem::Pem::new("CERTIFICATE", ca_der.clone())),
+    )
+    .unwrap();
+
+    let output = run_console(&[
+        "start",
+        "--permission",
+        "station_status_read",
+        "--permission",
+        "station_status_read",
+        "--state-db",
+        state_db.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let code: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let shown = code["code"].as_str().unwrap();
+    let normalized = oceanmail_station::devices::normalize_code(shown).expect("valid code");
+    assert_eq!(shown.len(), normalized.len() + 1, "shown as XXXXX-XXXXX");
+    assert_eq!(code["permissions"], json!(["station_status_read"]));
+    assert!(code["expires_at_unix"].as_i64().unwrap() > 0);
+    assert_eq!(code["ca_sha256"], hexs(&sha2::Sha256::digest(&ca_der)));
+
+    // Only the code's SHA-256 is stored, by this console.
+    let (stored_hash, created_by): (String, String) = rusqlite::Connection::open(&state_db)
+        .unwrap()
+        .query_row(
+            "SELECT code_sha256, created_by FROM device_pairing_codes WHERE pairing_id = ?1",
+            [code["pairing_id"].as_str().unwrap()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored_hash,
+        hexs(&sha2::Sha256::digest(normalized.as_bytes()))
+    );
+    assert_eq!(created_by, "station-console");
+    assert!(!std::fs::read(&state_db)
+        .unwrap()
+        .windows(normalized.len())
+        .any(|w| w == normalized.as_bytes()));
+
+    // --tls-dir overrides the default; no CA there means no fingerprint.
+    let empty_tls = dir.0.join("no-tls");
+    std::fs::create_dir_all(&empty_tls).unwrap();
+    let output = run_console(&[
+        "start",
+        "--state-db",
+        state_db.to_str().unwrap(),
+        "--tls-dir",
+        empty_tls.to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+    let code: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(code["ca_sha256"], Value::Null);
+    assert_eq!(code["permissions"], json!([]));
+}
