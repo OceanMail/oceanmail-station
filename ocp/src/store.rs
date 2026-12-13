@@ -53,6 +53,10 @@ pub type CompleteItems = (Vec<StoredItem>, Vec<PathBuf>);
 
 pub struct ItemStore {
     dir: PathBuf,
+    /// Test builds only: `false` skips the fsync after each partial write
+    /// (see [`ItemStore::open_unsynced`]). Always fsynced otherwise.
+    #[cfg(test)]
+    sync_writes: bool,
 }
 
 /// Names one durability step for the crash-point test (station #198). In a
@@ -73,7 +77,34 @@ impl ItemStore {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            #[cfg(test)]
+            sync_writes: true,
+        })
+    }
+
+    /// Test builds only (station #388): a store whose [`Self::write`] skips
+    /// its per-write fsync, for session tests that check framing over many
+    /// tiny reads, not durability. A byte-at-a-time session writes tens of
+    /// thousands of pieces, and each fsync costs milliseconds on Windows.
+    /// Verification, renames and directory syncs are unchanged, and the
+    /// durability tests use [`Self::open`].
+    #[cfg(test)]
+    pub(crate) fn open_unsynced(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let mut s = Self::open(dir)?;
+        s.sync_writes = false;
+        Ok(s)
+    }
+
+    #[cfg(test)]
+    fn sync_writes(&self) -> bool {
+        self.sync_writes
+    }
+
+    #[cfg(not(test))]
+    fn sync_writes(&self) -> bool {
+        true
     }
 
     pub fn dir(&self) -> &Path {
@@ -214,7 +245,9 @@ impl ItemStore {
         f.write_all(data)?;
         f.set_len(offset + data.len() as u64)?;
         crash_point("written");
-        f.sync_all()?;
+        if self.sync_writes() {
+            f.sync_all()?;
+        }
         crash_point("synced");
         Ok(())
     }
