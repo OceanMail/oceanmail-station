@@ -43,6 +43,13 @@
 //! as expired. Peers need the new `NAME.pub` copied to them, as for any new
 //! lab key.
 //!
+//! A `NAME.secret` without its `NAME.pub` (writing the `.pub` failed after
+//! the secret was written, or the file was removed) is repaired at
+//! [`LabKeys::open`] (station #374): the `.pub` is rebuilt from the secret,
+//! with `not_after` one week after the secret file's modification time,
+//! when it was made, and one line on stderr says so. An existing `.pub`
+//! that does not match its secret is still refused, naming the file.
+//!
 //! Analogy: before the harbour office prints call sign cards, each boat in
 //! a practice run writes its own card for the day and hands copies round.
 //! The cards are thrown away after the run and never accepted for real mail.
@@ -138,6 +145,8 @@ impl LabKeys {
         finish_retire(dir, station)?;
         if !secret_path.exists() {
             generate(dir, station, now + DEFAULT_VALID_SECS)?;
+        } else if !pub_path(dir, station).exists() {
+            rebuild_pub(dir, station)?;
         }
         let (mut own, mut own_pub) = read_own(dir, station)?;
         if now > own_pub.not_after {
@@ -199,6 +208,37 @@ impl LabKeys {
     }
 }
 
+/// Write the missing `NAME.pub` for an existing `NAME.secret`: the same
+/// key, `not_after` one week after the secret file was last modified (its
+/// creation, for a file `generate` wrote), so a rebuild never extends a
+/// key's life. Logs one line; never the secret.
+fn rebuild_pub(dir: &Path, station: &str) -> Result<(), String> {
+    let secret_path = dir.join(format!("{station}.secret"));
+    let key = read_secret(&secret_path, station)?;
+    let made = fs::metadata(&secret_path)
+        .and_then(|m| m.modified())
+        .map_err(|e| format!("{}: {e}", secret_path.display()))?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let not_after = made.saturating_add(DEFAULT_VALID_SECS);
+    let public = key.public_bytes();
+    let id = key_id(&public);
+    let text = format!(
+        "{PUB_MAGIC}\nstation {station}\nkey_id {id}\npublic {}\nnot_after {not_after}\n",
+        hex(&public)
+    );
+    let path = pub_path(dir, station);
+    write_new(&path, text.as_bytes(), false)?;
+    eprintln!(
+        "OCP lab link key for {station}: {} was missing, rebuilt from {} (key {id}, valid until {})",
+        path.display(),
+        secret_path.display(),
+        utc_date(not_after)
+    );
+    Ok(())
+}
+
 /// Our own secret and published key, checked against each other.
 fn read_own(dir: &Path, station: &str) -> Result<(LinkKey, PeerKey), String> {
     let own = read_secret(&dir.join(format!("{station}.secret")), station)?;
@@ -244,8 +284,8 @@ fn retire(dir: &Path, station: &str, now: u64) -> Result<(u64, PathBuf), String>
 /// is there, `NAME.pub` is not, and a `NAME.pub.expired-<tag>` holds the
 /// secret's own key. The secret then follows it to `NAME.secret.expired-<tag>`,
 /// and `open` goes on to make a fresh pair. In any other state this does
-/// nothing (a missing `.pub` with no matching retired one is left as an
-/// error naming the file).
+/// nothing (a missing `.pub` with no matching retired one is rebuilt from
+/// the secret instead, [`rebuild_pub`]).
 fn finish_retire(dir: &Path, station: &str) -> Result<(), String> {
     let secret_path = dir.join(format!("{station}.secret"));
     if !secret_path.exists() || pub_path(dir, station).exists() {
@@ -306,7 +346,19 @@ pub fn key_id(public: &[u8; KEY_LEN]) -> String {
 /// Write a fresh throwaway key pair for `station` into `dir`:
 /// `station.secret` (mode 0600, written first) and `station.pub`.
 fn generate(dir: &Path, station: &str, not_after: u64) -> Result<(), String> {
-    let mut secret = x25519_dalek::StaticSecret::random().to_bytes();
+    let secret = x25519_dalek::StaticSecret::random().to_bytes();
+    write_pair(dir, station, secret, not_after)
+}
+
+/// Write the key pair for `secret` as `station.secret` (mode 0600, written
+/// first) and `station.pub`. [`generate`] passes a fresh secret; the 0.3
+/// test vectors (station #338) pass fixed ones.
+pub(crate) fn write_pair(
+    dir: &Path,
+    station: &str,
+    mut secret: [u8; KEY_LEN],
+    not_after: u64,
+) -> Result<(), String> {
     let key = LinkKey::from_secret_bytes(secret);
     let mut text = format!(
         "{SECRET_MAGIC}\nstation {station}\nsecret {}\n",
