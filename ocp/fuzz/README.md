@@ -13,8 +13,9 @@ cargo-fuzz targets for the OCP wire and session parsers (station #119):
 | `auth_session` | 0.3 responder and caller sessions with lab link keys, including a responder past a real first flight reading tagged messages (station #335) |
 
 The 0.3 targets use fixed, published, lab-only link keys for N0 and N1
-(`FIXED_KEYS` in `src/lib.rs`), so seeds recorded by `examples/seeds` carry
-the key ids and handshake every fuzz process expects.
+(`FIXED_KEYS` in `src/lib.rs`), so seeds recorded by the `seeds` example carry
+the key ids and handshake every fuzz process expects. Anyone can read these
+secrets: never copy the fuzz keys to a lab Station.
 
 STATIC / UNIT evidence only: no radio, no network peer.
 

@@ -93,7 +93,8 @@ fn parse_fp(hex: &str) -> Option<oceanmail_ocp::wire::Fingerprint> {
 /// refuses them outside lab mode); each secret is SHA-256 of
 /// `oceanmail-ocp fuzz lab key <station>`. Fixed so that a recorded 0.3
 /// seed carries the key ids and handshake this process expects, whichever
-/// process recorded it (#417 review N2).
+/// process recorded it (#417 review N2). Never copy these keys to a lab Station:
+/// anyone can read the secrets here.
 const FIXED_KEYS: [(&str, &str, &str, &str); 2] = [
     (
         "N0",
@@ -144,7 +145,7 @@ fn write_fixed_keys(dir: &std::path::Path) {
 /// Lab link keys for N0 (caller) and N1 (responder), each knowing the
 /// other's published key (station #335). The keys are [`FIXED_KEYS`],
 /// written once per fuzz process to `<temp dir>/ocp-fuzz-keys-<pid>`, so
-/// seeds recorded by `examples/seeds` (another process) still authenticate.
+/// seeds recorded by the `seeds` example (another process) still authenticate.
 pub fn lab_keys() -> &'static (
     std::sync::Arc<oceanmail_ocp::keydir::LabKeys>,
     std::sync::Arc<oceanmail_ocp::keydir::LabKeys>,
