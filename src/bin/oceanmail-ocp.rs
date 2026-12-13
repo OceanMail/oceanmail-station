@@ -23,7 +23,9 @@
 //!     manifest is still pulled but nothing is wanted. With --inbox and an
 //!     empty queue the call still runs (pull only).
 //!
-//! Common options: [--max-version 0.1|0.2] (default 0.2: speak up to it)
+//! Common options: [--max-version 0.1|0.2|0.3] (default 0.3: speak up to it;
+//!                 0.3 is listed only with --lab-keys, --peer-auth not off,
+//!                 and for `send` a --peer whose key is in DIR)
 //!                 [--progress-s 300] (0.2: PROGRESS interval while receiving)
 //!                 [--peer-auth off|prefer|require] (ADR-026 §4, default prefer;
 //!                 also for `station`)
@@ -220,10 +222,18 @@ impl Args {
         Ok(b)
     }
     fn versions(&self) -> Result<Vec<wire::Version>, String> {
-        let max = match self.get("max-version").unwrap_or("0.2") {
+        // Station #381: 0.3 by default. The session lists 0.3 only when it
+        // can authenticate (link keys, `peer_auth` not off, and for a caller
+        // the peer's key), so without keys this is the 0.2 of before.
+        let max = match self.get("max-version").unwrap_or("0.3") {
             "0.1" => wire::V0_1,
             "0.2" => wire::V0_2,
-            v => return Err(format!("--max-version: expected 0.1 or 0.2, got {v:?}")),
+            "0.3" => wire::V0_3,
+            v => {
+                return Err(format!(
+                    "--max-version: expected 0.1, 0.2 or 0.3, got {v:?}"
+                ))
+            }
         };
         Ok(wire::SUPPORTED_VERSIONS
             .iter()
@@ -404,6 +414,9 @@ async fn do_send(a: &Args) -> Result<u8, String> {
     cfg.progress_every = a.progress()?;
     cfg.peer_auth = a.peer_auth()?;
     cfg.link_keys = a.lab_keys(&mycall, LabMode::Lab)?;
+    // The Station we call, whose link key the 0.3 handshake needs. With
+    // --stdio it is optional: without it the call lists at most 0.2.
+    cfg.peer = a.get("peer").map(str::to_string);
     let inbox_store = match a.get("inbox") {
         Some(d) => Some(ItemStore::open(d).map_err(|e| format!("{d}: {e}"))?),
         None => None,
@@ -524,6 +537,14 @@ async fn do_send(a: &Args) -> Result<u8, String> {
         }
     }
     let code = send_exit(&rep);
+    if let Some(note) = auth_note(
+        cfg.link_keys.is_some(),
+        cfg.peer_auth,
+        rep.version,
+        &rep.end,
+    ) {
+        log("send", &note);
+    }
     log(
         "send",
         &format!(
@@ -741,7 +762,45 @@ async fn do_recv(a: &Args) -> Result<u8, String> {
     )
     .await;
     record_given(&dir, &rep);
+    if let Some(note) = auth_note(
+        cfg.link_keys.is_some(),
+        cfg.peer_auth,
+        rep.version,
+        &rep.end,
+    ) {
+        log("recv", &note);
+    }
     Ok(recv_exit(&rep))
+}
+
+/// Station #381: one line saying why a side with link keys did not
+/// authenticate, so a fallback or refusal is never silent. `None` when the
+/// session ran at 0.3, when there are no keys, or under `off`.
+fn auth_note(
+    has_keys: bool,
+    policy: session::PeerAuth,
+    version: Option<(u8, u8)>,
+    end: &SessionEnd,
+) -> Option<String> {
+    if !has_keys || policy == session::PeerAuth::Off || version.is_some_and(|v| v >= (0, 3)) {
+        return None;
+    }
+    let refused = matches!(
+        end,
+        SessionEnd::SentError { code: 1, .. } | SessionEnd::PeerError { code: 1, .. }
+    );
+    Some(match version {
+        _ if refused => format!(
+            "peer_auth {}: no OCP 0.3 session with this peer, refused with ERROR 1; nothing moved",
+            policy
+        ),
+        Some((maj, min)) => format!(
+            "peer_auth {}: no OCP 0.3 with this peer (it did not offer 0.3, or we hold no \
+             valid key for it); ran {maj}.{min} unauthenticated",
+            policy
+        ),
+        None => "peer_auth: the session ended before a version was agreed".to_string(),
+    })
 }
 
 async fn do_listen(a: &Args) -> Result<u8, String> {
