@@ -6,6 +6,8 @@
 # Temp dirs: each fuzz process keeps one item store at
 # <temp dir>/ocp-fuzz-store-<pid>, emptied before every input but not removed
 # when the process exits. Delete leftover ocp-fuzz-store-* dirs after a run.
+# The 0.3 targets (station #335) also keep throwaway lab link keys in
+# <temp dir>/ocp-fuzz-keys-<pid>; delete those too.
 # The seeds example removes its own ocp-seeds-* dirs.
 [package]
 name = "oceanmail-ocp-fuzz"
@@ -80,6 +82,20 @@ bench = false
 [[bin]]
 name = "caller"
 path = "fuzz_targets/caller.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_hello"
+path = "fuzz_targets/auth_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_session"
+path = "fuzz_targets/auth_session.rs"
 test = false
 doc = false
 bench = false
