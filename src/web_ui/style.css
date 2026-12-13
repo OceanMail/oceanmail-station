@@ -1,5 +1,9 @@
 /* OceanMail Station web UI, preview M0. System fonts only; nothing loaded
-   from outside the Station. Dark by default for night watch. */
+   from outside the Station. Dark (night) by default for night watch.
+   SW-18: the theme follows prefers-color-scheme unless the operator picks
+   Dark or Light (data-theme on <html>). The light palette appears twice,
+   once per way in; a test keeps the two copies equal and checks text
+   contrast (WCAG AA, 4.5:1) in both palettes. Brand colours wait on Q20. */
 :root {
   --bg: #0d1117;
   --panel: #161b22;
@@ -13,8 +17,13 @@
   --accent: #58a6ff;
   color-scheme: dark;
 }
+:root[data-theme="light"] {
+  --bg: #f6f8fa; --panel: #ffffff; --line: #d0d7de; --text: #1f2328;
+  --muted: #59636e; --real: #1a7f37; --empty: #59636e; --notyet: #9a6700;
+  --error: #cf222e; --accent: #0969da; color-scheme: light;
+}
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-theme="dark"]) {
     --bg: #f6f8fa; --panel: #ffffff; --line: #d0d7de; --text: #1f2328;
     --muted: #59636e; --real: #1a7f37; --empty: #59636e; --notyet: #9a6700;
     --error: #cf222e; --accent: #0969da; color-scheme: light;
@@ -100,6 +109,12 @@ body.nav-collapsed.nav-tips-off .side-nav .nav-label { clip-path: inset(50%) !im
 .si-error .dot { background: var(--error); }
 .si-error .si-value { color: var(--error); }
 .session { display: flex; gap: 8px; align-items: center; color: var(--muted); }
+.theme-pick { display: inline-flex; gap: 6px; align-items: center; }
+.theme-pick select {
+  font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px;
+}
+.theme-pick select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button {
   font: inherit; color: var(--text); background: var(--bg);
   border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer;

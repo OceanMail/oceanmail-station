@@ -12,6 +12,9 @@ const TOKEN_KEY = "oceanmail-station-token";
 // Navigation collapse state. Session storage like the token, so it lasts
 // for this tab only; longer persistence is SW-17's question.
 const NAV_KEY = "oceanmail-station-nav-collapsed";
+// Theme choice (SW-18), also for this tab only.
+const THEME_KEY = "oceanmail-station-theme";
+const THEMES = ["auto", "dark", "light"];
 const REFRESH_MS = 10000;
 const ROUTES = {
   health: "/api/v1/health",
@@ -527,6 +530,32 @@ function paint(name, render) {
   replaceView(document.getElementById("view-" + name), nodes);
 }
 
+// ------------------------------------------------- dark / night mode (SW-18)
+
+// "auto" follows the system (prefers-color-scheme); "dark" and "light" set
+// data-theme on <html>, which style.css reads. Unknown values mean "auto".
+function applyTheme(choice) {
+  const theme = THEMES.includes(choice) ? choice : "auto";
+  if (theme === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", theme);
+  document.getElementById("theme").value = theme;
+  try {
+    if (theme === "auto") sessionStorage.removeItem(THEME_KEY);
+    else sessionStorage.setItem(THEME_KEY, theme);
+  } catch (e) {
+    // Storage refused: the choice lasts until reload.
+  }
+  return theme;
+}
+
+function themeAtStart() {
+  try {
+    return sessionStorage.getItem(THEME_KEY) || "auto";
+  } catch (e) {
+    return "auto";
+  }
+}
+
 // ------------------------------------------------------------------ main
 
 const state = { loading: false };
@@ -622,6 +651,8 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("side-nav").addEventListener("focusin", navFocusMoved);
   document.getElementById("side-nav").addEventListener("pointerleave", navFocusMoved);
   setNavCollapsed(navCollapsedAtStart());
+  applyTheme(themeAtStart());
+  document.getElementById("theme").addEventListener("change", (ev) => applyTheme(ev.target.value));
   document.getElementById("refresh").addEventListener("click", load);
   window.addEventListener("hashchange", showView);
   showView();

@@ -672,6 +672,127 @@ process.stdout.write(JSON.stringify(out));
         assert!(APP_JS.contains(r#"el("details", { "data-key": "#));
     }
 
+    /// The custom properties declared in the CSS block that starts at
+    /// `selector`, as (name, value) pairs.
+    fn css_vars(selector: &str) -> Vec<(String, String)> {
+        let start = STYLE_CSS
+            .find(selector)
+            .unwrap_or_else(|| panic!("{selector}"));
+        let body = &STYLE_CSS[start..];
+        let body = &body[body.find('{').unwrap() + 1..body.find('}').unwrap()];
+        body.split(';')
+            .filter_map(|decl| {
+                let (k, v) = decl.split_once(':')?;
+                let k = k.trim();
+                k.starts_with("--")
+                    .then(|| (k.to_string(), v.trim().to_string()))
+            })
+            .collect()
+    }
+
+    fn relative_luminance(hex: &str) -> f64 {
+        let hex = hex.trim_start_matches('#');
+        let channel = |i: usize| {
+            let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+    }
+
+    fn contrast(a: &str, b: &str) -> f64 {
+        let (x, y) = (relative_luminance(a), relative_luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn both_themes_keep_text_contrast() {
+        // SW-18: dark (default) and light, each checked to WCAG AA 4.5:1 for
+        // every colour used as text, on both the page and panel backgrounds.
+        let dark = css_vars(":root {");
+        let light = css_vars(r#":root[data-theme="light"] {"#);
+        // The system-light copy must match the chosen-light copy.
+        assert_eq!(css_vars(r#":root:not([data-theme="dark"]) {"#), light);
+        for (name, vars) in [("dark", &dark), ("light", &light)] {
+            let get = |k: &str| {
+                vars.iter()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or_else(|| panic!("{name} lacks {k}"))
+            };
+            for fg in [
+                "--text", "--muted", "--real", "--empty", "--notyet", "--error", "--accent",
+            ] {
+                for bg in ["--bg", "--panel"] {
+                    let ratio = contrast(get(fg), get(bg));
+                    assert!(ratio >= 4.5, "{name}: {fg} on {bg} is {ratio:.2}:1");
+                }
+            }
+            // The current-page nav item puts text on --line.
+            assert!(contrast(get("--text"), get("--line")) >= 4.5, "{name}");
+        }
+        assert!(STYLE_CSS.contains("@media (prefers-color-scheme: light)"));
+    }
+
+    #[test]
+    fn theme_picker_is_a_labelled_native_select() {
+        let header =
+            &INDEX_HTML[INDEX_HTML.find("<header").unwrap()..INDEX_HTML.find("</header>").unwrap()];
+        assert!(header.contains(r#"<label class="theme-pick" for="theme">Theme"#));
+        for opt in [
+            r#"<option value="auto">Match system</option>"#,
+            r#"<option value="dark">Dark</option>"#,
+            r#"<option value="light">Light</option>"#,
+        ] {
+            assert!(header.contains(opt), "{opt}");
+        }
+    }
+
+    /// Runs applyTheme in Node: "dark" and "light" set data-theme and are
+    /// kept for the tab; "auto" (or anything unknown) removes both, so the
+    /// system preference applies.
+    #[test]
+    fn theme_choice_sets_data_theme_and_follows_system_on_auto() {
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+const attrs = {};
+const store = {};
+const select = { value: "" };
+const ctx = {
+  document: { getElementById(id) { return id === "theme" ? select : {}; }, addEventListener() {},
+    documentElement: { setAttribute(k, v) { attrs[k] = v; }, removeAttribute(k) { delete attrs[k]; } },
+    body: { classList: { toggle() {} } } },
+  sessionStorage: { getItem(k) { return k in store ? store[k] : null; },
+    setItem(k, v) { store[k] = String(v); }, removeItem(k) { delete store[k]; } },
+  location: { hash: "" }, window: { addEventListener() {} }, Node: function () {},
+  setInterval() {}, fetch() { return new Promise(() => {}); }, console,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const snap = () => ({ attr: attrs["data-theme"] || null, select: select.value, start: ctx.themeAtStart() });
+const out = {};
+ctx.applyTheme(ctx.themeAtStart()); out.start = snap();
+ctx.applyTheme("light"); out.light = snap();
+ctx.applyTheme("dark"); out.dark = snap();
+ctx.applyTheme("auto"); out.auto = snap();
+ctx.applyTheme("neon"); out.unknown = snap();
+process.stdout.write(JSON.stringify(out));
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        let expect = |attr: Option<&str>, select: &str| serde_json::json!({ "attr": attr, "select": select, "start": select });
+        assert_eq!(out["start"], expect(None, "auto"));
+        assert_eq!(out["light"], expect(Some("light"), "light"));
+        assert_eq!(out["dark"], expect(Some("dark"), "dark"));
+        assert_eq!(out["auto"], expect(None, "auto"));
+        assert_eq!(out["unknown"], expect(None, "auto"));
+    }
+
     #[test]
     fn token_stays_in_session_storage_only() {
         assert!(APP_JS.contains("sessionStorage"));

@@ -31,6 +31,15 @@ poll error, OCP link warnings, storage that is not production-ready and any
 status indicator in the `failing` state, each linking to where to look.
 An empty list means only that these checks found nothing.
 
+### Dark and light themes (SW-18)
+
+The page follows the device's light or dark setting (`prefers-color-scheme`)
+and is dark when the device states no preference, for night watch. The
+**Theme** menu in the header (Match system, Dark, Light) overrides it for
+the browser tab (session storage). Both palettes keep every text colour at
+WCAG AA contrast (4.5:1) on the page and panel backgrounds; a test checks
+this. Brand colours wait on Q20.
+
 ### Background refresh keeps your place (SW-13)
 
 The views refresh every 10 s (and on **Refresh**) in place. Keyboard focus
