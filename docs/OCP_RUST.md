@@ -13,7 +13,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 | `ocp/src/session.rs` | Caller and responder state machines over any ordered reliable byte stream |
 | `ocp/src/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
 | `ocp/src/lib.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
-| `ocp/src/auth.rs` | OCP 0.3 peer-auth handshake (ADR-026), not wired into the session yet |
+| `ocp/src/auth.rs` | OCP 0.3 peer-auth handshake (ADR-026); the session runs it when both HELLOs list 0.3 (#310) |
 | `ocp/src/keydir.rs` | Lab link keys for the handshake: made locally, lab mode only ([Peer authentication](#peer-authentication-adr-026)) |
 | `src/bin/oceanmail-ocp.rs` | CLI with `ocp.py`-compatible arguments: `send` (`--from-store` for a relay), `recv` (stdio), `listen` (TNC) |
 | `ocp/src/conformance.rs` | Every band, bounds and framing case of `lab/s0-sim/test_ocp.py`, run against the Rust responder and caller |
@@ -63,15 +63,21 @@ A bad value fails startup. With `responder`, items that get custody are **held i
 
 ## Peer authentication (ADR-026)
 
-Station #311 (slice 3 of #208) adds the `peer_auth` setting, lab link keys and the `peer_auth` field in custody records. The 0.3 HELLO that carries the handshake is slice 2 (#310), and its layout lands in the project `ocp-draft` first. Until then no session can authenticate, so:
+Station #311 (slice 3 of #208) adds the `peer_auth` setting, lab link keys and the `peer_auth` field in custody records. Station #310 (slice 2) puts OCP 0.3 in the session, with the byte layout from the project `ocp-draft` §9: the HELLO carries `key_id`, an ephemeral key and the KK handshake tag, and every later message except ERROR carries a 16-byte tag.
 
-| `peer_auth` | Today (0.1/0.2 only) | With 0.3 (after #310) |
-|---|---|---|
-| `off` | 0.1/0.2 session, `unauthenticated` | no ephemeral sent, no check (lab and simulator only) |
-| `prefer` (default) | 0.1/0.2 session, `unauthenticated` | authenticate when both HELLOs list 0.3, else 0.2 marked `unauthenticated`; lab mail only |
-| `require` | every session refused | a session that does not authenticate is refused |
+| `peer_auth` | Session |
+|---|---|
+| `off` | 0.3 not listed: no ephemeral sent, no check, 0.1/0.2 marked `unauthenticated` (lab and simulator only) |
+| `prefer` (default) | authenticate when both HELLOs list 0.3, else 0.2 marked `unauthenticated`; lab mail only |
+| `require` | a session that does not authenticate is refused |
 
-Under `require` a negotiated version below 0.3 is answered with `ERROR 1` (`peer_auth require: peer does not authenticate`) and the session closes, right after the version check and before the sealing and band checks. Nothing moves: the caller's items stay queued with no custody. No new ERROR code is used for this. The "unknown peer key" error and the downgrade rule (both HELLOs list 0.3, one side omits `e` or fails the check: the session ends under `prefer` and `require`) come with the 0.3 HELLO.
+A side lists 0.3 only with link keys and `peer_auth` not `off`; a caller also needs `CallerConfig::peer` (the Station it calls) and a valid key for it.
+
+**Key-pinned refusal under `prefer` (owner-confirmed Q40, ADR-026 §4).** A side that lists 0.3 and holds a valid link key for the peer also refuses a session negotiated below 0.3, on every band. It answers with `ERROR 1`, nothing moves, and items stay queued. The caller pins to the Station it calls. The responder pins to `ResponderConfig::peer` when set (the Station sets it to the caller's callsign), otherwise to the HELLO's station. This closes the downgrade where an on-path relay strips 0.3 from both HELLOs. The error names the `<station>.pub` file, so a key left for a peer that no longer runs 0.3 can be removed. A peer with no key held, or only an expired one, still gets an unauthenticated 0.2 session under `prefer`. So does a side that does not list 0.3 itself (`off`, no keys, or a version cap below 0.3).
+
+Under `require` a negotiated version below 0.3 is answered with `ERROR 1` (`peer_auth require: peer does not authenticate`) and the session closes, right after the version check and before the sealing and band checks. Nothing moves: the caller's items stay queued with no custody. At 0.3, both HELLOs listing 0.3 with one lacking the handshake fields, or any handshake or message tag that does not verify, is `ERROR 5`; an unknown or expired peer key (or a responder HELLO that names another Station or key id than the caller looked up) is `ERROR 6`. Nothing is retried in that session. The responder records `authenticated` only once the caller's first tagged message verifies, and makes no durable change for the OFFER before then. A replayed HELLO and OFFER stores nothing and records no metadata. It is still answered: `CUSTODY` for items already held, read-only, plus refusals and `WANT`. Those records reach the report's `custody_given` only once the OFFER is authenticated, so the Station appends nothing to `custody-given.jsonl` for a replay. An `Admit` callback is asked before authentication (the `WANT` depends on it), so whatever it persists must wait until the report says `authenticated`. `ResponderConfig::peer` binds authentication to the station being served: at 0.3 a HELLO naming another station gets `ERROR 6`. `oceanmail-ocp station` sets it to the caller's TNC callsign, which picks the outbox and the records. The Station's admission records (`delivered/<fp>.offered` and `inbound-refused.jsonl`) are held until the session ends and written only if it ran below 0.3 or authenticated; a 0.3 session that never authenticated writes neither, and logs one line saying how many it dropped (station #377, `admission_records_wait_for_0_3_authentication`).
+
+The CLI does not run 0.3 yet: `--max-version` stops at 0.2 and the subcommands do not set `CallerConfig::peer`. Turning it on is a change to `src/bin/oceanmail-ocp.rs` (Station ship).
 
 CLI: `--peer-auth off|prefer|require` on `send`, `recv`, `listen` and `station`. Daemon: `OCEANMAIL_OCP_PEER_AUTH`. A bad value fails startup. The default stays `prefer` until the S0 cost run (#312).
 
@@ -93,6 +99,7 @@ not_after <unix seconds>
 - `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key, in hex; a file whose `key_id` does not match its key is refused.
 - The file name must match `station` (letters, digits, `-`, `_`).
 - `not_after` is one week after the key was made. An expired peer key counts as unknown (ADR-026 §5).
+- Our own key is checked at start too (station #373). Once it is past `not_after`, the pair is renamed to `NAME.pub.expired-<date>` and `NAME.secret.expired-<date>` (the UTC date, with `.2`, `.3` and so on if that name is taken), and a fresh pair is made. One stderr line names the kept secret file and the new `key_id`. Copy the new `NAME.pub` to the peers. **Why remake instead of refusing to start:** lab keys are throwaway, load only in lab mode, and are made on first start anyway. Refusing would only add a manual delete-and-restart step. Without either, a lab Station running for more than a week would present a key that every peer rejects as `unknown peer key (expired)`. The old pair is kept so a run can still be checked against it. If a crash interrupts the two renames (the `.pub` moves first), the next start finds the secret without its `.pub` next to a `NAME.pub.expired-<date>` holding the same key. It finishes moving the secret aside and makes a fresh pair.
 - The secret half is read only from a file that group and others cannot read. It never appears in logs, errors or `Debug` output.
 - Keep lab key directories outside the repository. The Server-signed key directory (server #21) replaces these files later with no wire change.
 

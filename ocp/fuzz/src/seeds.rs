@@ -5,6 +5,7 @@
 //! in-memory pipe, and the bytes each side sent become the other side's
 //! seed. Run from `ocp/fuzz`: `cargo run --example seeds`.
 
+use oceanmail_ocp::mail_item;
 use oceanmail_ocp::session::{
     call_exchange, respond_exchange, CallerConfig, Inbox, LinkSignals, OutItem, ResponderConfig,
 };
@@ -164,6 +165,14 @@ fn main() {
         sealing: true,
     };
     put(&corpus.join("hello"), "v01-v02", body_of(&hello.encode()));
+    // 0.3 (station #310): key id, ephemeral and handshake tag after `sealing`.
+    let hashed = wire::HelloAuth::hashed(&hello, "lab-0123456789abcdef");
+    let v03 = wire::HelloAuth::encode(
+        &hashed,
+        &[0x42; wire::EPHEMERAL_LEN],
+        &[0x17; wire::TAG_LEN],
+    );
+    put(&corpus.join("hello"), "v03-auth", body_of(&v03));
     let offer = [
         OfferEntry {
             fp: wire::fingerprint(b"a"),
@@ -221,6 +230,28 @@ fn main() {
         &corpus.join("custody"),
         "three",
         body_of(&wire::encode_custody(&custody)),
+    );
+    // Mail items (station #334): version 1, version 2 (xz), a null sender,
+    // a truncated xz body, and a small version 2 item whose message is over
+    // MAX_MAIL_BYTES (a decompression bomb the parser must refuse).
+    let rcpts = vec!["b@y.test".to_string(), "c@y.test".to_string()];
+    let msg = b"From: a@x.test\r\nTo: b@y.test\r\nSubject: seed\r\n\r\nHello, hello, hello.\r\n";
+    let dir = corpus.join("mail_item");
+    put(&dir, "v1", &mail_item::mail_item("a@x.test", &rcpts, msg));
+    put(
+        &dir,
+        "v1-null-sender",
+        &mail_item::mail_item("", &rcpts, msg),
+    );
+    let xz = mail_item::xz_compress(msg).unwrap();
+    let v2 = mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &rcpts, &xz);
+    put(&dir, "v2", &v2);
+    put(&dir, "v2-truncated-xz", &v2[..v2.len() - xz.len() / 2]);
+    let bomb = mail_item::xz_compress(&vec![b'a'; mail_item::MAX_MAIL_BYTES + 1]).unwrap();
+    put(
+        &dir,
+        "v2-bomb",
+        &mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &rcpts, &bomb),
     );
     println!("seed corpus written to {}", corpus.display());
 }
