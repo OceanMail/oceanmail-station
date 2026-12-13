@@ -29,6 +29,7 @@ pub mod delivery_repair;
 pub mod devices;
 pub mod lan_tls;
 pub mod lease;
+pub mod pairing_ui;
 pub mod radio_borrow;
 pub use oceanmail_ocp as ocp;
 pub mod radio_observer;
@@ -40,7 +41,9 @@ pub mod scheduling_harness;
 pub mod scheduling_state;
 pub mod station_policy;
 pub mod status_api;
+pub mod status_summary;
 pub mod submission;
+pub mod web_ui;
 
 #[cfg(test)]
 mod loopback_guard_tests {
