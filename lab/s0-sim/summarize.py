@@ -3,9 +3,27 @@
 """Summarize S0 per-run JSON results into a CSV and Markdown tables.
 
   summarize.py RESULTS_DIR [--csv out.csv] [--md out.md]
+  summarize.py --items [--ocp-bin PATH] [--seeds 1-5] [--json out.json] [--md out.md]
+
+--items reports mean OCP mail-item bytes, v1 (raw) against v2 (xz), over
+s0-corpus-1 (pre-RF gate CMP-7, with the CMP-1 round trip and CMP-2 size
+checks). Item bytes depend on the corpus and the encoder only, not on the
+channel profile.
 
 All numbers are SIMULATOR results (evidence_level=SIMULATOR). The Markdown
 says so in its first line.
+
+A run whose simulator fell behind real time (`sim_final.late_blocks > 0`) is
+discarded: it is left out of the CSV and every table, and the Markdown lists it
+under "Discarded runs" (pre-RF gate SIM-5).
+
+Arm results (schema oceanmail-s0-result-1) fill the CSV and the arm tables.
+Runs whose Rust sides logged PROGRESS counts also get a per-run PROGRESS
+cost table (station #329).
+
+Calling and contention results (oceanmail-s0-calls-1, arm_calls.py) get
+their own tables after those, under the same SIM-5 rule. A file with any
+other schema is skipped, with one line on stderr naming it.
 """
 import argparse
 import csv
@@ -13,7 +31,11 @@ import glob
 import json
 import os
 import statistics
+import sys
 from collections import defaultdict
+
+RESULT_SCHEMA = "oceanmail-s0-result-1"
+CALLS_SCHEMA = "oceanmail-s0-calls-1"
 
 
 def pct(vals, q):
@@ -29,19 +51,248 @@ def fmt(x, d=1):
     return "–" if x is None else ("%.*f" % (d, x))
 
 
+CMP7_WORKLOADS = ("small", "medium")
+CMP7_BAR = 0.30   # gate CMP-7: mean item bytes drop >= 30%
+CMP2_BAR = 1.05   # gate CMP-2: v2 item within 105% of uuxcomp_like()
+
+
+def _seeds(spec):
+    lo, _, hi = spec.partition("-")
+    return list(range(int(lo), int(hi or lo) + 1))
+
+
+def ocp_enqueue_item(ocp_bin, msg, sender, rcpts):
+    """The item the Station binary itself queues for `msg`
+    (`oceanmail-ocp enqueue SPOOL PEER SENDER RCPT...`)."""
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as spool:
+        out = os.path.join(spool, "out", "s0peer")
+        os.makedirs(out)
+        subprocess.run([ocp_bin, "enqueue", spool, "s0peer", sender] + list(rcpts),
+                       input=msg, check=True, capture_output=True)
+        names = [n for n in os.listdir(out) if not n.startswith(".") and "." not in n]
+        if len(names) != 1:
+            raise RuntimeError("expected one queued item, found %r" % sorted(os.listdir(out)))
+        with open(os.path.join(out, names[0]), "rb") as fh:
+            return fh.read()
+
+
+def item_sizes(seeds, ocp_bin=None):
+    """One row per mail of s0-corpus-1: v1, v2 and queued item bytes, the
+    uuxcomp_like() size and the CMP-1/CMP-2 checks."""
+    import corpus
+    rows = []
+    for w, seed, i, m in corpus.all_messages(seeds):
+        v1 = corpus.mail_item(m, 1)
+        v2 = corpus.mail_item(m, 2)
+        if ocp_bin:
+            queued = ocp_enqueue_item(ocp_bin, m, corpus.ITEM_SENDER, corpus.ITEM_RCPTS)
+            if queued.startswith(b"OCEANMAIL-MAIL 2\n"):
+                v2 = queued    # the Station's own v2 bytes
+        else:
+            queued = corpus.station_item(m)
+        ux = len(corpus.uuxcomp_like(m))
+        rows.append({
+            "workload": w, "seed": seed, "index": i, "message_bytes": len(m),
+            "v1_item_bytes": len(v1), "v2_item_bytes": len(v2), "queued_item_bytes": len(queued),
+            "queued_version": corpus.parse_item(queued)[0], "uuxcomp_like_bytes": ux,
+            "v2_over_uuxcomp": len(v2) / ux,
+            "round_trip_ok": all(corpus.parse_item(x) == (v, corpus.ITEM_SENDER, corpus.ITEM_RCPTS, m)
+                                 for v, x in ((1, v1), (2, v2))),
+        })
+    return rows
+
+
+def items_report(seeds, ocp_bin=None):
+    import corpus
+    rows = item_sizes(seeds, ocp_bin)
+    src = ("Station binary `%s enqueue`" % os.path.basename(ocp_bin) if ocp_bin
+           else "Python model of `oceanmail-ocp enqueue` (host liblzma %s)" % _lzma_version())
+    out = ["**SIMULATOR RESULTS (S0, no radio). Not on-air evidence.**", "",
+           "OCP mail-item bytes over `%s`, seeds %s. v2 items from: %s. "
+           "Queued = what `enqueue` writes (v2 only when smaller than v1)." % (
+               corpus.CORPUS_VERSION, ",".join(map(str, seeds)), src), "",
+           "| Workload | items | mean v1 bytes | mean v2 bytes | mean queued bytes | drop v1 to queued | "
+           "CMP-7 (>= 30%) | v2 / uuxcomp_like max | CMP-2 (<= 105%) | CMP-1 round trip |",
+           "|---|---|---|---|---|---|---|---|---|---|"]
+    summary = {}
+
+    def line(label, rs, gate):
+        v1 = statistics.mean(r["v1_item_bytes"] for r in rs)
+        v2 = statistics.mean(r["v2_item_bytes"] for r in rs)
+        q = statistics.mean(r["queued_item_bytes"] for r in rs)
+        drop = 1 - q / v1
+        worst = max(r["v2_over_uuxcomp"] for r in rs)
+        rt = all(r["round_trip_ok"] for r in rs)
+        summary[label] = {"items": len(rs), "mean_v1": v1, "mean_v2": v2, "mean_queued": q,
+                          "drop": drop, "max_v2_over_uuxcomp": worst, "round_trip_ok": rt}
+        out.append("| %s | %d | %.1f | %.1f | %.1f | %.1f%% | %s | %.3f | %s | %s |" % (
+            label, len(rs), v1, v2, q, 100 * drop,
+            ("pass" if drop >= CMP7_BAR else "**MISS**") if gate else "–",
+            worst, "pass" if worst <= CMP2_BAR else "**MISS**", "pass" if rt else "**FAIL**"))
+
+    by = defaultdict(list)
+    for r in rows:
+        by[r["workload"]].append(r)
+    for w in CMP7_WORKLOADS:
+        line(w, by[w], True)
+    line("small + medium", by["small"] + by["medium"], True)
+    for w in sorted(by):
+        if w not in CMP7_WORKLOADS:
+            line(w + " (not in CMP-7)", by[w], False)
+    out += ["", "Drop = 1 - mean queued item bytes / mean v1 item bytes. CMP-7 is judged on "
+            "small and medium only. CMP-2 compares each v2 item with `corpus.uuxcomp_like()` "
+            "of the same mail."]
+    return rows, summary, "\n".join(out) + "\n"
+
+
+def _lzma_version():
+    """The host liblzma version Python's lzma most likely links, or "unknown"."""
+    try:
+        import ctypes
+        import ctypes.util
+        lib = ctypes.CDLL(ctypes.util.find_library("lzma"))
+        lib.lzma_version_string.restype = ctypes.c_char_p
+        return lib.lzma_version_string().decode()
+    except Exception:
+        return "unknown"
+
+
+def late_blocks(r):
+    """The run's `sim_final.late_blocks`, or None if the result has none."""
+    return (r.get("sim_final") or {}).get("late_blocks")
+
+
+def split_late(runs):
+    """(kept, discarded): a run with late_blocks > 0 fell behind real time and
+    is discarded (gate SIM-5). A result without late_blocks is kept."""
+    kept, late = [], []
+    for r in runs:
+        (late if (late_blocks(r) or 0) > 0 else kept).append(r)
+    return kept, late
+
+
+def discarded_md(late):
+    """Markdown lines naming the discarded runs, or [] when there are none."""
+    if not late:
+        return []
+    out = ["", "Discarded runs: %d run(s) fell behind real time (late_blocks > 0) and are left out "
+           "of every table and the CSV (gate SIM-5):" % len(late), "",
+           "| Run | late_blocks | max_late_ms |", "|---|---|---|"]
+    for r in sorted(late, key=lambda x: x["run_id"]):
+        out.append("| %s | %d | %s |" % (r["run_id"], late_blocks(r),
+                                         fmt((r.get("sim_final") or {}).get("max_late_ms"))))
+    return out
+
+
+PROGRESS_FIELDS = ("caller_sent", "responder_sent", "frames_on_link", "bytes_on_link",
+                   "extra_reverse_turns_max")
+
+
+def progress_table(rows):
+    """Markdown lines for the OCP 0.2 PROGRESS cost per run (station #329,
+    spec §7.3), for runs where a side logged PROGRESS counts (Rust OCP); none
+    when there are none."""
+    rs = [r for r in rows if r.get("progress_caller_sent") is not None
+          or r.get("progress_responder_sent") is not None]
+    if not rs:
+        return []
+
+    def v(x):
+        return "–" if x is None else str(x)
+    out = ["", "PROGRESS cost per run (OCP 0.2, Rust sides only; extra reverse turns is an upper bound, "
+           "one per PROGRESS sent):", "",
+           "| Run | Profile | Workload | Seed | Drop at | PROGRESS sent by caller | by responder | "
+           "PROGRESS frames on link | PROGRESS bytes on link | Extra reverse turns (max) |",
+           "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in sorted(rs, key=lambda x: x["run_id"]):
+        out.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            r["run_id"], r["profile"], r["workload"], r["seed"],
+            "–" if not r["drop_at"] else "%d%%" % int(r["drop_at"] * 100),
+            v(r["progress_caller_sent"]), v(r["progress_responder_sent"]), v(r["progress_frames_on_link"]),
+            v(r["progress_bytes_on_link"]), v(r["progress_extra_reverse_turns_max"])))
+    return out
+
+
+def calls_tables(calls):
+    """Markdown lines for call-cost and contention results (arm_calls.py,
+    schema oceanmail-s0-calls-1); none when there are none."""
+    out = []
+    cost = sorted((r for r in calls if r.get("scenario") == "call-cost"),
+                  key=lambda r: (r["profile"], -(r["profile_def"]["target_inburst_snr3k_db"]), r["seed"]))
+    if cost:
+        out += ["", "Connect-call cost (Mercury CONNECT, no mail; connect time in virtual seconds):", "",
+                "| Profile | In-burst SNR3k dB | Seed | Calls | Connected | Miss rate | Connect s median | p90 | "
+                "Caller airtime s / connected call | Shore airtime s / connected call | "
+                "Caller airtime s / missed call | Half-open | Late blocks |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in cost:
+            snr = r["profile_def"]["target_inburst_snr3k_db"]
+            out.append("| %s | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                r["profile"], fmt(snr), " (set)" if r["profile_def"].get("snr_overridden") else "", r["seed"],
+                r.get("calls_made", "–"), r.get("calls_connected", "–"),
+                "–" if r.get("miss_rate") is None else "%.0f%%" % (100 * r["miss_rate"]),
+                fmt(r.get("connect_s_median")), fmt(r.get("connect_s_p90")),
+                fmt(r.get("caller_airtime_s_per_connected_call_median")),
+                fmt(r.get("shore_airtime_s_per_connected_call_median")),
+                fmt(r.get("caller_airtime_s_per_missed_call_median")),
+                r.get("half_open_calls", "–"), r.get("late_blocks", "–")))
+    cont = sorted((r for r in calls if r.get("scenario") == "contention"),
+                  key=lambda r: (r["profile"], r["boats"], r["hidden_boats"], r["backoff_s"], r["seed"]))
+    if cont:
+        out += ["", "Window contention (N boats, one small mail each, one shore Station, one window):", "",
+                "| Profile | Boats | Boats hear each other | Backoff s | Window s | Seed | Completed in window | "
+                "After window | First connect s | All completed s | Call attempts | Airtime s | "
+                "Wasted airtime s | Late blocks |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in cont:
+            out.append("| %s | %s | %s | %s | %s | %s | %s of %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                r["profile"], r["boats"], "no" if r["hidden_boats"] else "yes", fmt(r["backoff_s"], 0),
+                fmt(r["window_s"], 0), r["seed"], r.get("completed_sessions_in_window", "–"), r["boats"],
+                r.get("sessions_completed_after_window", "–"), fmt(r.get("time_to_first_connect_s")),
+                fmt(r.get("time_to_all_completed_s")), r.get("call_attempts_total", "–"),
+                fmt(r.get("airtime_total_s")), fmt(r.get("wasted_airtime_s")), r.get("late_blocks", "–")))
+    return out
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("dir")
+    p.add_argument("dir", nargs="?")
     p.add_argument("--csv")
     p.add_argument("--md")
+    p.add_argument("--items", action="store_true", help="item-size report (CMP-7, CMP-1, CMP-2)")
+    p.add_argument("--ocp-bin", help="with --items: measure this oceanmail-ocp binary's enqueue")
+    p.add_argument("--seeds", default="1-5", help="with --items: seed range, default 1-5")
+    p.add_argument("--json", help="with --items: write every per-item row and the summary here")
     a = p.parse_args()
-    runs = []
+    if a.items:
+        rows, summary, md = items_report(_seeds(a.seeds), a.ocp_bin)
+        if a.json:
+            with open(a.json, "w") as f:
+                json.dump({"evidence_level": "SIMULATOR", "not_on_air": True,
+                           "ocp_bin": a.ocp_bin, "summary": summary, "items": rows}, f, indent=1)
+        if a.md:
+            with open(a.md, "w") as fh:
+                fh.write(md)
+        print(md)
+        return
+    if not a.dir:
+        p.error("RESULTS_DIR is required unless --items is given")
+    runs, calls = [], []
     for f in sorted(glob.glob(os.path.join(a.dir, "*.json"))):
-        r = json.load(open(f))
-        if r.get("schema") != "oceanmail-s0-result-1":
+        with open(f) as fh:
+            r = json.load(fh)
+        schema = r.get("schema") if isinstance(r, dict) else None
+        if schema not in (RESULT_SCHEMA, CALLS_SCHEMA):
+            print("summarize.py: skipped %s (schema %r)" % (f, schema), file=sys.stderr)
             continue
         assert r.get("evidence_level") == "SIMULATOR"
-        runs.append(r)
+        (runs if schema == RESULT_SCHEMA else calls).append(r)
+    runs, late = split_late(runs)
+    # arm_calls.py records sim_final.late_blocks too: same SIM-5 rule
+    calls, late_calls = split_late(calls)
+    late += late_calls
     rows = []
     for r in runs:
         rows.append({
@@ -55,10 +306,14 @@ def main():
             "occupancy_s_per_kb": r.get("occupancy_s_per_delivered_kb"),
             "tnc_up_per_object": r.get("tnc_up_per_object"),
             "tnc_up_total": r.get("tnc_bytes_up_total"),
+            # absent in results written before station #114: shown as "–"
+            "resent_item_bytes_received": r.get("resent_item_bytes_received"),
             "attempts": len((r.get("hop_results") or [{}])[0].get("attempts", [])) if r.get("hop_results") else None,
-            "late_blocks": (r.get("sim_final") or {}).get("late_blocks"),
+            "late_blocks": late_blocks(r),
+            # station #329; absent in results written before it: shown as "–"
+            **{"progress_" + k: (r.get("progress") or {}).get(k) for k in PROGRESS_FIELDS},
         })
-    if a.csv:
+    if a.csv and rows:
         with open(a.csv, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
@@ -105,19 +360,27 @@ def main():
         base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and x["arm"] == r["arm"]
                 and x["profile"] == r["profile"] and x["workload"] == r["workload"] and x["completion"] == 1.0
                 and x["tnc_up_total"]]
-        r["resume_waste_bytes"] = (r["tnc_up_total"] - statistics.median(base)) if base and r["tnc_up_total"] else None
+        # TNC writes, not air: includes bytes Mercury discarded on link loss
+        r["tnc_write_excess_bytes"] = (r["tnc_up_total"] - statistics.median(base)) if base and r["tnc_up_total"] else None
         r["baseline_n"] = len(base)
     if drops:
         out += ["", "Forced drop during the 100 KB attachment (channel blacked out until the session dropped):", "",
-                "| Arm | Profile | Drop at | Seed | Completion | Extra bytes vs no-drop median (resume waste) | Attempts | Duplicates |",
-                "|---|---|---|---|---|---|---|---|"]
+                "| Arm | Profile | Drop at | Seed | Completion | Extra TNC bytes written vs no-drop median | "
+                "Item bytes the receiver got twice | Attempts | Duplicates |",
+                "|---|---|---|---|---|---|---|---|---|"]
         for r in sorted(drops, key=lambda x: (x["arm"], x["drop_at"], x["seed"])):
-            out.append("| %s | %s | %d%% | %d | %.0f%% | %s | %s | %s |" % (
+            out.append("| %s | %s | %d%% | %d | %.0f%% | %s | %s | %s | %s |" % (
                 r["arm"], r["profile"], int(r["drop_at"] * 100), r["seed"], 100 * (r["completion"] or 0),
-                r["resume_waste_bytes"], r["attempts"], r["duplicates"]))
+                r["tnc_write_excess_bytes"],
+                "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
+                r["attempts"], r["duplicates"]))
+    out += progress_table(rows)
+    out += calls_tables(calls)
+    out += discarded_md(late)
     md = "\n".join(out) + "\n"
     if a.md:
-        open(a.md, "w").write(md)
+        with open(a.md, "w") as f:
+            f.write(md)
     print(md)
 
 

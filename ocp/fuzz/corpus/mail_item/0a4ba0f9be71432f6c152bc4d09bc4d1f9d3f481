@@ -1,0 +1,6 @@
+OCEANMAIL-MAIL 1
+from a@x.test
+rcpt b@y.test
+rcpt c@y.test
+
+Frello.

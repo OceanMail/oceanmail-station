@@ -1,0 +1,69 @@
+name: Shell scripts (shellcheck)
+
+# Lints the packaging and lab shell scripts with a pinned ShellCheck
+# (station #144). Informational: this job is not a required check; whether it
+# becomes one is the owner's branch-protection decision. Fix a finding, or
+# suppress it on the line with a reason:
+#   # shellcheck disable=SCnnnn # why
+#
+# packaging/debian/mail/oceanmail-station-setup is left out until #113 merges.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "packaging/**/*.sh"
+      - "packaging/debian/mail/*"
+      - "packaging/debian/radio/*"
+      - "scripts/*.sh"
+      - ".github/workflows/shellcheck.yml"
+  push:
+    branches: [main]
+    paths:
+      - "packaging/**/*.sh"
+      - "packaging/debian/mail/*"
+      - "packaging/debian/radio/*"
+      - "scripts/*.sh"
+      - ".github/workflows/shellcheck.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shellcheck-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned ShellCheck
+        env:
+          # Same version as .quality/adapter_runner.py expects.
+          SHELLCHECK_VERSION: v0.10.0
+          SHELLCHECK_SHA256: 6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -fsSLo shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          printf '%s  shellcheck.tar.xz\n' "$SHELLCHECK_SHA256" | sha256sum -c -
+          tar -xJf shellcheck.tar.xz
+          printf '%s\n' "$RUNNER_TEMP/shellcheck-${SHELLCHECK_VERSION}" >> "$GITHUB_PATH"
+      - name: ShellCheck packaging and lab scripts
+        run: |
+          shellcheck --version
+          shopt -s globstar nullglob
+          files=()
+          for f in packaging/**/*.sh packaging/debian/mail/* packaging/debian/radio/* scripts/*.sh; do
+            # Owned by #113 until it merges.
+            [ "$f" = packaging/debian/mail/oceanmail-station-setup ] && continue
+            files+=("$f")
+          done
+          printf 'Checking %s files\n' "${#files[@]}"
+          shellcheck --format=gcc "${files[@]}"
