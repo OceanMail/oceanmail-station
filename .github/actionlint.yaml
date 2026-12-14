@@ -1,0 +1,33 @@
+# actionlint configuration (station #151). Read by .github/workflows/actionlint.yml.
+#
+# The ignores below are the embedded-ShellCheck findings that were already in
+# these workflows when actionlint was added. Each is intentional; rewriting
+# those scripts is out of #151's scope. A new finding in any workflow still
+# fails the check. Each entry is a regex matched against actionlint's message.
+paths:
+  .github/workflows/ocp-rust.yml:
+    ignore:
+      # `. <(sed ... "$RUNNER_TEMP/s0.env")` loads the env file written by an
+      # earlier step; its path is only known at run time.
+      - 'SC1090:'
+      # `sudo -E python3 ... > "$out.log"`: the log goes to the runner's own
+      # $RUNNER_TEMP, so the redirect is meant to run as the runner user.
+      - 'SC2024:'
+  .github/workflows/s0-sim.yml:
+    ignore:
+      # Same env-file load as in ocp-rust.yml.
+      - 'SC1090:'
+      # `sudo ... > "$RUNNER_TEMP/..."` and `sudo grep ... > "$RUNNER_TEMP/..."`:
+      # sudo is for running the sim and reading its root-owned logs; the output
+      # is written to the runner's own temp directory on purpose.
+      - 'SC2024:'
+      # `[ -f "$f" ] && sudo grep ... > ... || true`: best-effort log copy,
+      # where running `true` after a failed grep is the intent.
+      - 'SC2015:'
+      # `$ARGS` comes from the job matrix and must split into separate
+      # arguments; the run-name parts in `/tmp/s0runs/...$PROFILE...` are
+      # matrix values with no spaces and are meant to glob.
+      - 'SC2086:'
+      - 'SC2231:'
+      # `cat file | tail -n 3`: style only.
+      - 'SC2002:'
