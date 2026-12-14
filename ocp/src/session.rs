@@ -1468,13 +1468,10 @@ where
                 )
                 .await);
         }
-        let key = match keys.peer(&peer.station, unix_now()) {
-            Ok(k) if k.key_id == ext.key_id => k.public,
-            Ok(_) => {
-                return Err(link
-                    .fail(wire::ERR_UNKNOWN_PEER_KEY, "unknown peer key")
-                    .await)
-            }
+        // By the key id the HELLO names: during a rotation either of the
+        // peer's keys authenticates while it is valid (station #336).
+        let key = match keys.peer_key(&peer.station, &ext.key_id, unix_now()) {
+            Ok(k) => k.public,
             Err(why) => {
                 return Err(link
                     .fail(wire::ERR_UNKNOWN_PEER_KEY, &why.to_string())
