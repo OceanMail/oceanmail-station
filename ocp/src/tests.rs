@@ -4280,6 +4280,46 @@ async fn run_responder_returns_when_the_store_cannot_open() {
 }
 
 #[tokio::test]
+async fn run_responder_returns_when_lab_link_keys_cannot_load() {
+    // The second early return: the store opens, but the lab link keys do
+    // not, so the responder stops before it touches the TNC.
+    let dir = temp_dir("resp-nokeys");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    let (ctl_l, _data_l) = tnc_ports().await;
+    let port = ctl_l.local_addr().unwrap().port();
+
+    // Keys named outside lab mode are refused, and in lab mode a key
+    // directory under a regular file cannot be created.
+    let mut outside_lab = daemon_config(&dir.join("store-a"), port);
+    outside_lab.lab_keys = Some(dir.join("keys"));
+    let mut bad_dir = daemon_config(&dir.join("store-b"), port);
+    bad_dir.lab = true;
+    bad_dir.lab_keys = Some(file.join("keys"));
+    for cfg in [outside_lab, bad_dir] {
+        assert!(cfg.load_lab_keys().is_err());
+        let store_dir = cfg.store_dir.clone();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::spawn(super::run_responder(cfg)),
+        )
+        .await
+        .expect("run_responder returned")
+        .expect("and did not panic");
+        assert!(store_dir.is_dir(), "the store opened first");
+    }
+    assert!(!dir.join("keys").exists(), "no keys made outside lab mode");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), ctl_l.accept())
+            .await
+            .is_err(),
+        "no TNC connection without link keys"
+    );
+    cleanup(&dir);
+}
+
+#[tokio::test]
 async fn run_responder_takes_one_item_from_an_inbound_session() {
     // AC2: one inbound call over the fake TNC delivers one item. It ends
     // complete in the store with one custody-given line, then the test
