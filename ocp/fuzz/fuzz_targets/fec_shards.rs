@@ -63,10 +63,12 @@ unsafe impl GlobalAlloc for Counting {
         LIVE.fetch_sub(l.size(), Relaxed);
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        // A realloc that moves the block holds old and new at once, so the
+        // peak counts both before the old size is given back.
         let q = System.realloc(p, l, new);
         if !q.is_null() {
-            LIVE.fetch_sub(l.size(), Relaxed);
             grew(new);
+            LIVE.fetch_sub(l.size(), Relaxed);
         }
         q
     }
