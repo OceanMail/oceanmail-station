@@ -85,6 +85,8 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- `ocp::fec_store` review follow-ups (station #378, Gaeta on #471): `ShardStore::open` reads each key's log only when it replays that key, after ordering keys by header, so at most one key's log is in memory at start-up instead of all of them. A one-shard item (K = 1) whose delivery and first write both fail is now held in memory for `deliver_pending` instead of being lost. The `ingest` doc says that a shard whose append failed stays in the receiver's memory until a restart.
+
 - Packaging: `oceanmail-station` and `oceanmail-station-mail` no longer list `init-system-helpers` in `Depends`. It is Essential (always installed, Debian policy 3.5), and an unversioned dependency on it was lintian's `depends-on-essential-package-without-using-version` error. The maintainer scripts still use its `deb-systemd-helper`. (station #466)
 - Packaging: the `mercury` deb ships a stripped binary and gzipped man pages. Upstream's `make install` left both as built, which gave lintian's `unstripped-binary-or-object` and `uncompressed-manual-page` errors. After the install, `build-debs.sh` strips every ELF file under `usr/` (`--strip-unneeded`, without `.comment`/`.note`, as `dh_strip` does) and compresses the man pages with `gzip -9n`. (station #467)
 
