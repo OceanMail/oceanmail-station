@@ -93,7 +93,7 @@ Every custody record in `custody-received.jsonl` and `custody-given.jsonl` (Stat
 
 ## Link keys (lab)
 
-The operator page for OCP 0.3 link keys until the Server-signed key directory exists (server #21, no wire change when it does). Each statement names the test that shows it: `cargo test -p oceanmail-ocp <name>` for the `ocp` crate, `cargo test --bin oceanmail-ocp <name>` for the CLI.
+The operator page for OCP 0.3 link keys until the Server-signed key directory exists (server #21, no wire change when it does). Each statement names the test that shows it: `cargo test -p oceanmail-ocp <name>` for the `ocp` crate, `cargo test --bin oceanmail-ocp <name>` for the CLI's own tests, and `cargo test --test ocp_cli_v03 <name>` for the two-CLI session test.
 
 Analogy: before the harbour office prints call sign cards, each boat in a practice run writes its own card, hands copies round, and throws them away after the run.
 
@@ -175,7 +175,8 @@ Our own key is checked every time the directory is opened:
 | `NAME.secret` alone, next to a `NAME.pub.expired-<date>` with the same key (a crash between the two renames) | Finishes moving the secret aside, makes a fresh pair, logs line 3. | `own_lab_key_retire_interrupted_between_renames_is_finished` |
 | `NAME.secret` alone otherwise (the `.pub` write failed or the file was removed) | Rebuilds `NAME.pub` from the secret, with `not_after` one week after the secret file's modification time (when the secret was made, unless the directory was copied without keeping modification times), and logs line 2. | `missing_own_pub_is_rebuilt_from_the_secret` |
 | `NAME.pub` that does not match `NAME.secret` | Refuses to start, naming the file. | `mismatched_own_pub_is_still_refused` |
-| No `NAME.secret` | Makes a fresh pair, no log line. | `generates_once_and_reloads_the_same_key` |
+| No `NAME.secret` and no `NAME.pub` | Makes a fresh pair, no log line. | `generates_once_and_reloads_the_same_key` |
+| `NAME.pub` without `NAME.secret` | Refuses to start before writing anything (`NAME.pub: exists without NAME.secret; a lab key is never replaced`). Move the `.pub` aside first. | `keygen_is_lab_only_never_replaces_and_returns_only_the_public_entry` |
 
 **Why remake an expired key instead of refusing to start:** lab keys are throwaway and load only in lab mode, so refusing would only add a delete-and-restart step. Without either, a lab Station running for more than a week would present a key every peer rejects as `unknown peer key (expired)`. The old pair is kept so a run can still be checked against it.
 
