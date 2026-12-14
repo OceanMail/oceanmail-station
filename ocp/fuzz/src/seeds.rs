@@ -343,14 +343,22 @@ fn main() {
         "v2-forged-then-repairs",
         &shard_records(3, 0, &forged),
     );
-    // A one-shard item rebuilt from its highest repair index (rule 5's
-    // limit), which sizes the decoder's work area by that index.
+    // A one-shard item's highest repair index (rule 5's limit): it sized
+    // the decoder's work area (4.2 MB) until station #459, and is now past
+    // the receiver's repair window and dropped. Then the last index inside
+    // the window, the largest rebuild the receiver still does.
     let one = fec::Encoder::new(b"x", 36, fec::BROADCAST_ITEM_MAX_BAND0).unwrap();
     let hi = fec::repair_limit(1);
     put(
         &dir,
         "k1-highest-repair",
         &shard_records(0, 0, &one.repair_frames(hi - 1, hi).unwrap()),
+    );
+    let w = fec::repair_window(1, 36, fec::BROADCAST_ITEM_MAX_BAND0);
+    put(
+        &dir,
+        "k1-last-in-window",
+        &shard_records(0, 0, &one.repair_frames(w - 1, w).unwrap()),
     );
     // Truncated frames: V2 originals cut short, the last record too.
     let cut: Vec<Vec<u8>> = v2[..4]

@@ -19,13 +19,13 @@
 //! - the receiver keeps at most its partial-item limit;
 //! - memory: a counting allocator bounds the heap the receiver holds after
 //!   each frame, and the peak while it handles one (see `held_bound` and
-//!   `peak_bound`).
+//!   `PER_FRAME`). Both are fixed multiples of the cap (station #459).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use oceanmail_ocp::fec::{
-    crc32c, parse_frame, Encoder, Ingest, Receiver, BROADCAST_ITEM_MAX_BAND0 as CAP, MAX_DONE,
-    SHARD_FMT,
+    crc32c, parse_frame, Encoder, Ingest, Receiver, BROADCAST_ITEM_MAX_BAND0 as CAP,
+    DECODE_WORK_PER_CAP, MAX_DONE, SHARD_FMT,
 };
 use oceanmail_ocp::wire::fingerprint;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -84,21 +84,16 @@ fn reset_peak() -> usize {
 }
 
 const KIB: usize = 1024;
-const MIB: usize = 1024 * KIB;
 
 /// Most frames one input feeds, so one input stays fast.
 const MAX_FRAMES: usize = 512;
 
-/// Heap one partial item may hold. Today the worst case is the smallest
-/// shard (T = 2, rule 1): a 16 KiB item is K = 8192 shards of 2 bytes, each
-/// its own allocation and a 32-byte `(u16, Vec<u8>)` entry (up to 2× for
-/// `Vec` growth, 512 KiB), and the `held` index set reaches every index a
-/// key can have (65 536 `u16`s, about 400 KiB). Measured at T = 2: about
-/// 330 KiB for one set of K, so 20× the cap. That this is not "the cap plus
-/// a fixed overhead" is a receiver finding, station #459; this
-/// bound is what the receiver keeps today, so the target catches growth past
-/// it (a leak, a lost expiry), and it tightens when the receiver changes.
-const PER_PARTIAL: usize = MIB;
+/// Heap one partial item may hold (station #459): its shards in one
+/// buffer of K × T bytes (under the cap plus T), their indices (2 × K, at
+/// most the cap plus 2 at T = 2) and one bit per index the key can take,
+/// plus room for the map entry. Measured at T = 2, K = 8192: 34 KB after
+/// 8191 shards (`tests/fec_memory.rs`), where it was 328 KB before #459.
+const PER_PARTIAL: usize = 2 * CAP + 4 * KIB;
 
 /// Heap the rule 9 memory may hold: [`MAX_DONE`] item keys (24 bytes) in a
 /// set and in an order queue, with growth room.
@@ -112,18 +107,14 @@ fn held_bound(max_partials: usize) -> usize {
     max_partials * PER_PARTIAL + DONE + FIXED
 }
 
-/// Extra heap allowed while the receiver handles one frame of shard size
-/// `t`, on top of [`held_bound`]. A rebuild that uses a repair shard sizes the
-/// decoder by the highest repair index j it holds (recovery count j + 1), and
-/// reed-solomon-simd works on shards rounded up to 64 bytes, so the work area
-/// is about (j + 1) × round64(T) and j can be up to 65 535 − K (rule 5):
-/// 4 MiB at T = 2 or 36, 8 MiB at T = 108, 32 MiB at T = 492, from one frame.
-/// Measured: 4.2 MiB for a one-shard item (K = 1) and its repair j = 65 534.
-/// Also station #459. The item itself (at most the cap) and a
-/// copy of the set are inside the 1 MiB margin.
-fn peak_extra(t: usize) -> usize {
-    65_536 * t.div_ceil(64) * 64 * 5 / 4 + MIB
-}
+/// Extra heap allowed while the receiver handles one frame, on top of
+/// [`held_bound`] (station #459): a rebuild's decoder work area, at most
+/// [`DECODE_WORK_PER_CAP`] × cap because repair indices past
+/// `repair_window` are dropped, the rebuilt item (under the cap plus T),
+/// the parsed frame and the decoder's bookkeeping. Measured: 166 KB for the
+/// worst rebuild inside the window, where one repair frame took 4.2 MB
+/// before #459.
+const PER_FRAME: usize = DECODE_WORK_PER_CAP * CAP + 2 * CAP + 16 * KIB;
 
 /// Rebuild one item from a repair shard, once per process, before anything
 /// is measured. reed-solomon-simd builds its lookup tables (several MiB) on
@@ -185,9 +176,9 @@ fuzz_target!(|data: &[u8]| {
         let got = rx.ingest(&frame);
         let peak = PEAK.load(Relaxed).saturating_sub(base);
         assert!(
-            peak <= held + peak_extra(t),
+            peak <= held + PER_FRAME,
             "one frame (T = {t}) took the heap to {peak} B, bound {} B",
-            held + peak_extra(t)
+            held + PER_FRAME
         );
         assert!(rx.partials() <= max_partials);
 

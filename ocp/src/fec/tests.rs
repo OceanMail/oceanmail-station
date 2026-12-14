@@ -483,13 +483,16 @@ fn random_items_rebuild_from_any_k_shards() {
     }
 }
 
-/// Repair shards from far apart passes (high indices) mix with originals.
+/// Repair shards from far apart passes (high indices, up to the last one
+/// inside the receiver's window) mix with originals.
 #[test]
 fn high_repair_indices_from_later_passes_decode() {
     let data = item(CAP, 7);
     let enc = Encoder::new(&data, 36, CAP).unwrap();
     let k = enc.k();
-    let late = enc.repair_frames(5 * k, 6 * k).unwrap();
+    let window = repair_window(k, 36, CAP);
+    assert!(window > 3 * k, "window {window}, K {k}");
+    let late = enc.repair_frames(window - (k - k / 2), window).unwrap();
     let mut rx = Receiver::new(CAP, DEFAULT_MAX_PARTIALS);
     let mut frames: Vec<_> = enc.original_frames()[..k / 2].to_vec();
     frames.extend_from_slice(&late[..k - k / 2]);
@@ -497,6 +500,94 @@ fn high_repair_indices_from_later_passes_decode() {
         panic!("not complete");
     };
     assert_eq!(r.data, data);
+}
+
+// ------------------------------------------------------------------ memory
+
+/// Station #459: the repair window is the most repair indices whose
+/// rebuild fits [`DECODE_WORK_PER_CAP`] × cap, and one more does not fit.
+#[test]
+fn repair_window_is_the_decoder_budget() {
+    let budget = DECODE_WORK_PER_CAP * CAP;
+    // (T, K, window) at the Band 0 cap: the near-cap items of DATAC4,
+    // DATAC3 and DATAC1 frames, T = 2 at the cap, and a one-shard item.
+    for (t, k, window) in [
+        (36, 456, 1536),
+        (108, 152, 768),
+        (492, 34, 192),
+        (2, 8192, 0),
+        (2, 1, 2047),
+        (36, 1, 2047),
+    ] {
+        assert_eq!(repair_window(k, t, CAP), window, "T {t}, K {k}");
+        assert!(decode_work_bytes(k, window, t) <= budget, "T {t}, K {k}");
+        assert!(decode_work_bytes(k, window + 1, t) > budget, "T {t}, K {k}");
+    }
+    assert_eq!(decode_work_bytes(456, 0, 36), 0);
+    assert_eq!(decode_work_bytes(1, 65535, 36), 65536 * 64);
+    // Never past rule 5, and nothing for a cap of 0.
+    assert_eq!(repair_window(1, 2, usize::MAX), repair_limit(1));
+    assert_eq!(repair_window(1, 36, 0), 0);
+}
+
+/// Station #459: one repair frame with a high index (4.2 MB of decoder
+/// work for a one-byte item before) is dropped before it is stored, and
+/// the last index inside the window still rebuilds.
+#[test]
+fn repairs_past_the_window_are_dropped_not_stored() {
+    let enc = Encoder::new(b"x", 36, CAP).unwrap();
+    let window = repair_window(1, 36, CAP);
+    let hi = repair_limit(1) - 1;
+    let mut rx = Receiver::new(CAP, DEFAULT_MAX_PARTIALS);
+    for j in [hi, window] {
+        assert_eq!(
+            rx.ingest(&enc.repair_frames(j, j + 1).unwrap()[0]),
+            Ingest::Dropped(FrameError::RepairOverWindow { j, window })
+        );
+    }
+    assert_eq!(rx.partials(), 0);
+    let Ingest::Complete(r) = rx.ingest(&enc.repair_frames(window - 1, window).unwrap()[0]) else {
+        panic!("the last repair in the window does not rebuild");
+    };
+    assert_eq!(r.data, b"x");
+}
+
+/// Station #459: a 16 KiB item at T = 2 (K = 8192, the smallest shard)
+/// still rebuilds from its originals, and its repairs, whose rebuild
+/// would need a 1 MiB work area, are dropped. Its heap is measured in
+/// `tests/fec_memory.rs`.
+#[test]
+fn a_t2_item_at_the_cap_rebuilds_from_originals_only() {
+    let data = item(CAP, 9);
+    let enc = Encoder::new(&data, 2, CAP).unwrap();
+    assert_eq!(enc.k(), 8192);
+    let mut rx = Receiver::new(CAP, 1);
+    assert_eq!(
+        rx.ingest(&enc.repair_frames(0, 1).unwrap()[0]),
+        Ingest::Dropped(FrameError::RepairOverWindow { j: 0, window: 0 })
+    );
+    let Ingest::Complete(r) = feed(&mut rx, &enc.original_frames(), 8192) else {
+        panic!("not complete");
+    };
+    assert_eq!(r.data, data);
+}
+
+/// Station #459: a shard larger than the cap is dropped, since one shard
+/// would hold more than a whole item.
+#[test]
+fn a_shard_above_the_cap_is_dropped() {
+    let enc = Encoder::new(&item(10, 3), 102, CAP).unwrap();
+    let mut rx = Receiver::new(100, DEFAULT_MAX_PARTIALS);
+    assert_eq!(
+        rx.ingest(&enc.original_frame(0)),
+        Ingest::Dropped(FrameError::ShardOverCap { t: 102, cap: 100 })
+    );
+    assert_eq!(rx.partials(), 0);
+    let mut rx = Receiver::new(102, DEFAULT_MAX_PARTIALS);
+    assert!(matches!(
+        rx.ingest(&enc.original_frame(0)),
+        Ingest::Complete(_)
+    ));
 }
 
 // ------------------------------------------------------------------ vectors
