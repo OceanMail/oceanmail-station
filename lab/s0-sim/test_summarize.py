@@ -178,5 +178,75 @@ class Calls(unittest.TestCase):
         self.assertIn("Discarded runs: 1 run(s) fell behind real time", md)
         self.assertIn("| contention-late | 5 | 900.0 |", md)
 
+
+class Progress(unittest.TestCase):
+    """Station #329: the PROGRESS cost per run, in the CSV and its own table."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    def test_progress_columns_and_table(self):
+        r = result("c4-poor-attach-rs", 0)
+        r.update(profile="poor", workload="attach", drop_at=0.5)
+        r["progress"] = {"caller_sent": 0, "caller_received": 3, "caller_sessions": 2,
+                         "responder_sent": 4, "responder_received": 0, "responder_sessions": 2,
+                         "frames_on_link": 3, "bytes_on_link": 21, "parse_errors": 0,
+                         "extra_reverse_turns_max": 4}
+        old = result("c4-old", 0, seed=2)
+        md, rows = self.run_summarize([r, old])
+        by = {x["run_id"]: x for x in rows}
+        self.assertEqual(by["c4-poor-attach-rs"]["progress_responder_sent"], "4")
+        self.assertEqual(by["c4-poor-attach-rs"]["progress_bytes_on_link"], "21")
+        self.assertEqual(by["c4-poor-attach-rs"]["progress_extra_reverse_turns_max"], "4")
+        self.assertEqual(by["c4-old"]["progress_caller_sent"], "")
+        self.assertIn("PROGRESS cost per run", md)
+        self.assertIn("| c4-poor-attach-rs | poor | attach | 1 | 50% | 0 | 4 | 3 | 21 | 4 |", md)
+        self.assertNotIn("| c4-old |", md.split("PROGRESS cost per run")[1])
+
+    def test_no_progress_table_without_progress_counts(self):
+        md, rows = self.run_summarize([result("x", 0)])
+        self.assertNotIn("PROGRESS", md)
+        self.assertIn("progress_caller_sent", rows[0])
+
+
+class PeerAuth(unittest.TestCase):
+    """Station #312: peer-auth cost per run and off vs require, in the CSV and the report."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    def pa(self, run_id, policy, airtime, tags):
+        r = result(run_id, 0, airtime=airtime)
+        r.update(arm="C4-OCP-0.3-auth-" + policy, hops=1, peer_auth_policy=policy,
+                 return_workload="small", return_completion=1.0,
+                 resume_points={"mid_item_resumes": [{"fp": "x"}]})
+        side = {"sessions_03": 1 if tags else 0, "handshake_bytes_per_session": 71.0 if tags else None,
+                "tags": tags, "tag_bytes": 16 * tags, "item_tag_overhead_pct": 0.39 if tags else None,
+                "auth_pct_of_link": 1.47 if tags else 0.0}
+        r["peer_auth"] = {"policy": policy, "sides": {"caller": side, "responder": dict(side, tags=tags - 2 if tags else 0,
+                                                                     tag_bytes=16 * (tags - 2) if tags else 0)},
+                          "parse_errors": 0}
+        return r
+
+    def test_cost_table_and_pairing(self):
+        off, req = self.pa("c4-x-pa-off", "off", 10.0, 0), self.pa("c4-x-pa-require", "require", 10.5, 7)
+        md, rows = self.run_summarize([off, req, result("c4-old", 0, seed=2)])
+        by = {x["run_id"]: x for x in rows}
+        self.assertEqual(by["c4-x-pa-require"]["pa_caller_tag_bytes"], "112")
+        self.assertEqual(by["c4-x-pa-require"]["peer_auth"], "require")
+        self.assertEqual(by["c4-old"]["pa_caller_tags"], "")
+        self.assertIn("Peer authentication cost per run", md)
+        self.assertIn("| c4-x-pa-require | require | good/small+ret-small h1 | 1 | 1 / 1 | 71.0 / 71.0 | 7 / 5 | "
+                      "112 / 80 | 0.39 / 0.39 | 1.47 / 1.47 | 0 |", md)
+        self.assertIn("| good/small+ret-small h1 | 1 | 100% / 100% | 100% / 100% | 10.0 / 10.5 | +5.0% | "
+                      "1 / 1 |", md)
+        self.assertNotIn("c4-old", md.split("Peer authentication cost per run")[1])
+
+    def test_no_peer_auth_tables_without_policy(self):
+        md, rows = self.run_summarize([result("x", 0)])
+        self.assertNotIn("Peer authentication", md)
+        self.assertIn("pa_caller_tags", rows[0])
+
+
 if __name__ == "__main__":
     unittest.main()

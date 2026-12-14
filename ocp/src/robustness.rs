@@ -15,6 +15,16 @@
 //! every frame boundary of either direction in turn. Each cut must leave no
 //! false custody, keep every ITEM byte that reached the receiver, and let a
 //! second session on the same stores finish from those partials.
+//!
+//! Cuts inside a frame (issue #325): the same checks with a cut after every
+//! byte of both directions of a small two-way session. In 0.2 a cut inside
+//! an ITEM body keeps the body bytes that got through, and the second
+//! session resumes from exactly there.
+//!
+//! Small reads (issue #185): a link may hand over bytes in arbitrary small
+//! pieces, splitting frame headers and bodies anywhere. A two-way 0.2
+//! session is run with each side's reader returning 1..=N bytes per read
+//! (seeded), and must end exactly as the unsplit session does.
 
 use super::session::{
     call, call_exchange, respond, respond_exchange, CallerConfig, CallerReport, Inbox, LinkSignals,
@@ -22,9 +32,18 @@ use super::session::{
 };
 use super::store::{parse_hex_fp, temp_dir, ItemStore};
 use super::wire::{self, CustodyStatus, Hello, Range, WantEntry};
-use std::{sync::Arc, time::Duration};
+use std::{
+    io,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{duplex, split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{duplex, split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::watch,
 };
 
@@ -392,16 +411,23 @@ fn boundaries(stream: &[u8]) -> Vec<usize> {
     at
 }
 
-/// Highest ITEM byte delivered per offered index in `stream`.
+/// Highest ITEM byte delivered per offered index in `stream`. In 0.2 the
+/// receiver writes an ITEM body to the store as it arrives, so a frame cut
+/// short counts with the body bytes that got through, once its header,
+/// index and offset have.
 async fn delivered(stream: &[u8], n: usize) -> Vec<u64> {
     let mut got = vec![0u64; n];
-    for (t, body) in frames(stream).await {
-        if t == wire::ITEM {
-            let c = wire::decode_item(&body).unwrap();
-            let end = c.offset + c.data.len() as u64;
-            let g = &mut got[c.index as usize];
-            *g = (*g).max(end);
+    for f in split_frames(stream) {
+        if f[0] != wire::ITEM {
+            continue;
         }
+        let mut r = wire::Reader::new(&f[1..]);
+        let (Ok(_len), Ok(index), Ok(offset)) = (r.varint(), r.varint(), r.varint()) else {
+            continue;
+        };
+        let end = offset + r.rest().len() as u64;
+        let g = &mut got[index as usize];
+        *g = (*g).max(end);
     }
     got
 }
@@ -435,6 +461,139 @@ fn complete(store: &ItemStore, it: &OutItem) -> bool {
     store.is_complete(&wire::fingerprint(&it.data))
 }
 
+/// A clean reference session for `up` and `down`: both streams.
+async fn clean_streams(up: &[OutItem], down: &[OutItem]) -> (Vec<u8>, Vec<u8>) {
+    let (cd, rd) = (temp_dir("cut0-c"), temp_dir("cut0-r"));
+    let (cs, rs) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let clean = cut_session(up, down, &cs, &rs, None).await;
+    assert_eq!(clean.c.version, Some((0, 2)));
+    assert_eq!(clean.c.end, SessionEnd::Complete);
+    assert_eq!(clean.r.end, SessionEnd::Complete);
+    assert!(clean.c.all_stored());
+    let _ = std::fs::remove_dir_all(&cd);
+    let _ = std::fs::remove_dir_all(&rd);
+    (clean.up, clean.down)
+}
+
+/// Cut a fresh two-way session at `cut`, check what the cut left, then run
+/// a second session on the same stores and check that it completes from
+/// the partials. Returns how many items the cut left partial.
+async fn check_cut(
+    up: &[OutItem],
+    down: &[OutItem],
+    clean: &(Vec<u8>, Vec<u8>),
+    cut: (Dir, usize),
+) -> usize {
+    let total = |its: &[OutItem]| its.iter().map(|i| i.data.len() as u64).sum::<u64>();
+    let mut partials = 0;
+    let (cd, rd) = (temp_dir("cut-c"), temp_dir("cut-r"));
+    let (cs, rs) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let run = cut_session(up, down, &cs, &rs, Some(cut)).await;
+    let (stream, sent) = match cut.0 {
+        Dir::Up => (&clean.0, &run.up),
+        Dir::Down => (&clean.1, &run.down),
+    };
+    assert_eq!(
+        sent,
+        &stream[..cut.1],
+        "cut {cut:?}: relay forwarded other bytes than the clean prefix"
+    );
+
+    // No false custody: every Stored claim, on the wire or in a report,
+    // is for an item the claimant's store holds complete.
+    for i in stored_claims(&run.down).await {
+        assert!(
+            complete(&rs, &up[i as usize]),
+            "cut {cut:?}: CUSTODY up {i}"
+        );
+    }
+    for i in stored_claims(&run.up).await {
+        assert!(
+            complete(&cs, &down[i as usize]),
+            "cut {cut:?}: CUSTODY down {i}"
+        );
+    }
+    for (ev, store) in run
+        .r
+        .custody_given
+        .iter()
+        .map(|e| (e, &rs))
+        .chain(run.c.custody_given.iter().map(|e| (e, &cs)))
+    {
+        if ev.status == CustodyStatus::Stored {
+            let fp = parse_hex_fp(&ev.fp).unwrap();
+            assert!(store.is_complete(&fp), "cut {cut:?}: custody given {ev:?}");
+        }
+    }
+    for (i, s) in run.c.custody.iter().enumerate() {
+        if *s == Some(CustodyStatus::Stored) {
+            assert!(complete(&rs, &up[i]), "cut {cut:?}: caller custody {i}");
+        }
+    }
+    for (i, s) in run.r.outbound_custody.iter().enumerate() {
+        if *s == Some(CustodyStatus::Stored) {
+            assert!(
+                complete(&cs, &down[i]),
+                "cut {cut:?}: responder custody {i}"
+            );
+        }
+    }
+
+    // Partial bytes kept: exactly the ITEM bytes that got through, including
+    // the body bytes of a frame cut short (the receiver stores each piece as
+    // it arrives).
+    let got_up = delivered(&run.up, up.len()).await;
+    let got_down = delivered(&run.down, down.len()).await;
+    for (its, got, store) in [(up, &got_up, &rs), (down, &got_down, &cs)] {
+        for (it, g) in its.iter().zip(got.iter()) {
+            let k = kept(store, it);
+            assert_eq!(k, *g, "cut {cut:?}: kept {k} of {g} delivered");
+            if k > 0 && k < it.data.len() as u64 {
+                partials += 1;
+            }
+        }
+    }
+    let kept_up: u64 = up.iter().map(|i| kept(&rs, i)).sum();
+    let kept_down: u64 = down.iter().map(|i| kept(&cs, i)).sum();
+
+    // A second session on the same stores completes, resuming from the
+    // partials: only the missing bytes move, so no kept byte is re-sent.
+    let again = cut_session(up, down, &cs, &rs, None).await;
+    assert_eq!(again.c.end, SessionEnd::Complete, "cut {cut:?}");
+    assert_eq!(again.r.end, SessionEnd::Complete, "cut {cut:?}");
+    assert!(again.c.all_stored(), "cut {cut:?}: {:?}", again.c.custody);
+    assert!(
+        again
+            .r
+            .outbound_custody
+            .iter()
+            .all(|s| *s == Some(CustodyStatus::Stored)),
+        "cut {cut:?}: {:?}",
+        again.r.outbound_custody
+    );
+    assert_eq!(again.c.item_bytes_sent, total(up) - kept_up, "cut {cut:?}");
+    assert_eq!(
+        again.r.item_bytes_sent,
+        total(down) - kept_down,
+        "cut {cut:?}"
+    );
+    for it in up {
+        assert_eq!(
+            rs.read_complete(&wire::fingerprint(&it.data)).unwrap(),
+            it.data
+        );
+    }
+    for it in down {
+        assert_eq!(
+            cs.read_complete(&wire::fingerprint(&it.data)).unwrap(),
+            it.data
+        );
+    }
+    let _ = std::fs::remove_dir_all(&cd);
+    let _ = std::fs::remove_dir_all(&rd);
+    partials
+}
+
 #[tokio::test]
 async fn link_cut_at_every_frame_boundary() {
     let mut rng = Rng(0x0CEA_11A1_5EED_0157);
@@ -447,136 +606,339 @@ async fn link_cut_at_every_frame_boundary() {
     // between chunks of one item and between items.
     let up = vec![mk(&mut rng, 20_000), mk(&mut rng, 9_000)];
     let down = vec![mk(&mut rng, 17_000), mk(&mut rng, 5_000)];
-    let total = |its: &[OutItem]| its.iter().map(|i| i.data.len() as u64).sum::<u64>();
 
     // Clean reference session: learn the frame boundaries of each direction.
-    let (cd, rd) = (temp_dir("cut0-c"), temp_dir("cut0-r"));
-    let (cs, rs) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
-    let clean = cut_session(&up, &down, &cs, &rs, None).await;
-    assert_eq!(clean.c.version, Some((0, 2)));
-    assert_eq!(clean.c.end, SessionEnd::Complete);
-    assert_eq!(clean.r.end, SessionEnd::Complete);
-    assert!(clean.c.all_stored());
-    let _ = std::fs::remove_dir_all(&cd);
-    let _ = std::fs::remove_dir_all(&rd);
-
+    let clean = clean_streams(&up, &down).await;
     let mut cuts = Vec::new();
-    for at in boundaries(&clean.up) {
+    for at in boundaries(&clean.0) {
         cuts.push((Dir::Up, at));
     }
-    for at in boundaries(&clean.down) {
+    for at in boundaries(&clean.1) {
         cuts.push((Dir::Down, at));
     }
     assert!(cuts.len() >= 20, "{} cut points", cuts.len());
 
     let mut partials = 0;
     for cut in cuts {
-        let (cd, rd) = (temp_dir("cut-c"), temp_dir("cut-r"));
-        let (cs, rs) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
-        let run = cut_session(&up, &down, &cs, &rs, Some(cut)).await;
-        let stream = match cut.0 {
-            Dir::Up => &clean.up,
-            Dir::Down => &clean.down,
-        };
-        assert_eq!(
-            match cut.0 {
-                Dir::Up => &run.up,
-                Dir::Down => &run.down,
-            },
-            &stream[..cut.1],
-            "cut {cut:?}: relay forwarded other bytes than the clean prefix"
-        );
+        partials += check_cut(&up, &down, &clean, cut).await;
+    }
+    assert!(partials > 0, "no cut left a partial item");
+}
 
-        // No false custody: every Stored claim, on the wire or in a report,
-        // is for an item the claimant's store holds complete.
-        for i in stored_claims(&run.down).await {
-            assert!(
-                complete(&rs, &up[i as usize]),
-                "cut {cut:?}: CUSTODY up {i}"
-            );
+// --- Link cut at every byte inside a frame (issue #325) ----------------------
+
+#[tokio::test]
+async fn link_cut_at_every_byte() {
+    let mut rng = Rng(0x0CEA_11A1_5EED_0325);
+    let mk = |rng: &mut Rng, n| OutItem {
+        data: rng.bytes(n),
+        band: 1,
+        sealed: false,
+    };
+    // Small items keep the cut count low. Each way: a multi-byte item, so
+    // cuts inside its body leave a partial at every offset, and a 1-byte
+    // one; down also an empty one.
+    let up = vec![mk(&mut rng, 300), mk(&mut rng, 1)];
+    let down = vec![mk(&mut rng, 0), mk(&mut rng, 1), mk(&mut rng, 200)];
+
+    // Cut after every byte of both directions of a clean session: every
+    // header, varint and body byte of HELLO, OFFER, WANT, ITEM, PROGRESS,
+    // CUSTODY and END. With these items that is 709 cut points, each a cut
+    // session and a resumed one.
+    let clean = clean_streams(&up, &down).await;
+    let mut cuts: Vec<(Dir, usize)> = (0..=clean.0.len()).map(|at| (Dir::Up, at)).collect();
+    cuts.extend((0..=clean.1.len()).map(|at| (Dir::Down, at)));
+    assert_eq!(cuts.len(), 709, "cut points");
+
+    let mut partials = 0;
+    for cut in cuts {
+        partials += check_cut(&up, &down, &clean, cut).await;
+    }
+    // Every cut inside a multi-byte body but after its last byte leaves a
+    // partial: 299 in the 300 B item up, 199 in the 200 B item down.
+    assert!(partials >= 299 + 199, "{partials} partial items");
+}
+
+// --- Link delivers bytes in arbitrary small pieces (issue #185) -------------
+
+/// Reads and bytes that came through one [`Chunky`] reader.
+#[derive(Default)]
+struct ReadCount {
+    reads: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// A reader that hands over at most 1..=`max` bytes per read, the limit
+/// drawn from a seeded generator. The limit is kept until a read completes,
+/// so a pending read does not consume extra draws.
+struct Chunky<R> {
+    inner: R,
+    rng: Rng,
+    max: usize,
+    limit: usize,
+    count: Arc<ReadCount>,
+}
+
+impl<R> Chunky<R> {
+    fn new(inner: R, seed: u64, max: usize, count: Arc<ReadCount>) -> Self {
+        Self {
+            inner,
+            rng: Rng(seed),
+            max: max.max(1),
+            limit: 0,
+            count,
         }
-        for i in stored_claims(&run.up).await {
-            assert!(
-                complete(&cs, &down[i as usize]),
-                "cut {cut:?}: CUSTODY down {i}"
-            );
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Chunky<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.limit == 0 {
+            this.limit = 1 + this.rng.below(this.max);
         }
-        for (ev, store) in run
-            .r
-            .custody_given
-            .iter()
-            .map(|e| (e, &rs))
-            .chain(run.c.custody_given.iter().map(|e| (e, &cs)))
-        {
-            if ev.status == CustodyStatus::Stored {
-                let fp = parse_hex_fp(&ev.fp).unwrap();
-                assert!(store.is_complete(&fp), "cut {cut:?}: custody given {ev:?}");
+        let n = this.limit.min(buf.remaining());
+        let mut part = ReadBuf::new(buf.initialize_unfilled_to(n));
+        let res = Pin::new(&mut this.inner).poll_read(cx, &mut part);
+        if let Poll::Ready(r) = res {
+            let got = part.filled().len();
+            buf.advance(got);
+            this.limit = 0;
+            if got > 0 {
+                this.count.reads.fetch_add(1, Ordering::Relaxed);
+                this.count.bytes.fetch_add(got as u64, Ordering::Relaxed);
             }
+            return Poll::Ready(r);
         }
-        for (i, s) in run.c.custody.iter().enumerate() {
-            if *s == Some(CustodyStatus::Stored) {
-                assert!(complete(&rs, &up[i]), "cut {cut:?}: caller custody {i}");
-            }
-        }
-        for (i, s) in run.r.outbound_custody.iter().enumerate() {
-            if *s == Some(CustodyStatus::Stored) {
+        Poll::Pending
+    }
+}
+
+/// How each side's reader splits what the link delivers: `None` reads
+/// whole buffers, `Some((seed, max))` reads 1..=`max` bytes at a time.
+type Split = Option<(u64, usize)>;
+
+/// Everything a session leaves behind that must not depend on how the
+/// link split the bytes.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    c_version: Option<(u8, u8)>,
+    c_end: SessionEnd,
+    c_custody: Vec<Option<CustodyStatus>>,
+    c_custody_given: Vec<super::session::CustodyEvent>,
+    c_item_bytes_sent: u64,
+    c_peer_offered: usize,
+    c_wanted: usize,
+    r_version: Option<(u8, u8)>,
+    r_end: SessionEnd,
+    r_custody_given: Vec<super::session::CustodyEvent>,
+    r_outbound_custody: Vec<Option<CustodyStatus>>,
+    r_item_bytes_sent: u64,
+    r_offered: usize,
+    r_wanted: usize,
+    /// Complete items in each store: (fingerprint, bytes), sorted.
+    c_store: Vec<(wire::Fingerprint, Vec<u8>)>,
+    r_store: Vec<(wire::Fingerprint, Vec<u8>)>,
+}
+
+fn stored(store: &ItemStore) -> Vec<(wire::Fingerprint, Vec<u8>)> {
+    let (ok, bad) = store.complete_items().unwrap();
+    assert!(bad.is_empty(), "unverified complete file {bad:?}");
+    let mut v: Vec<_> = ok.into_iter().map(|i| (i.fp, i.data)).collect();
+    v.sort();
+    v
+}
+
+/// One two-way 0.2 session over an in-memory link, each side's reader
+/// split as given. Returns the outcome, the PROGRESS frames each side sent
+/// (caller, responder) and the per-side read counts. How many PROGRESS
+/// frames go out depends on how often a receiver gets to look at its link,
+/// so they are not part of the outcome.
+async fn split_session(
+    up_items: &[OutItem],
+    down_items: &[OutItem],
+    caller_split: Split,
+    responder_split: Split,
+    progress: Duration,
+) -> (Outcome, (u64, u64), Arc<ReadCount>, Arc<ReadCount>) {
+    let (cd, rd) = (temp_dir("split-c"), temp_dir("split-r"));
+    // Framing over tiny reads is under test here, not durability, so the
+    // stores skip their per-write fsync (station #388; the cost on Windows).
+    let (cs, rs) = (
+        ItemStore::open_unsynced(&cd).unwrap(),
+        ItemStore::open_unsynced(&rd).unwrap(),
+    );
+    let mut ccfg = CallerConfig::new("BOAT", 1, false);
+    ccfg.progress_every = progress;
+    let mut rcfg = ResponderConfig::new("SHORE", 1, false);
+    rcfg.progress_every = progress;
+    let (a, b) = duplex(1 << 16);
+    let (ar, aw) = split(a);
+    let (br, bw) = split(b);
+    let (cc, rc) = (
+        Arc::new(ReadCount::default()),
+        Arc::new(ReadCount::default()),
+    );
+    // Whole reads still go through the wrapper, with a limit above any
+    // buffer, so both sides count the same way.
+    let wrap = |r, s: Split, count| match s {
+        Some((seed, max)) => Chunky::new(r, seed, max, count),
+        None => Chunky::new(r, 1, usize::MAX / 2, count),
+    };
+    let ar = wrap(ar, caller_split, cc.clone());
+    let br = wrap(br, responder_split, rc.clone());
+    let run = async {
+        tokio::join!(
+            call_exchange(
+                &ccfg,
+                up_items,
+                Some(Inbox::all(&cs)),
+                LinkSignals::default(),
+                ar,
+                aw
+            ),
+            respond_exchange(
+                &rcfg,
+                Inbox::all(&rs),
+                down_items,
+                LinkSignals::default(),
+                br,
+                bw
+            ),
+        )
+    };
+    // A hang shows as a link that stops moving bytes, so the watchdog is
+    // on progress, not on total time: byte-at-a-time reads in a debug
+    // build on a loaded CI runner can take many times the local run, and a
+    // fixed deadline turned that into a false "did not end". The overall
+    // cap only stops a session that keeps moving bytes without ending.
+    const STALL: Duration = Duration::from_secs(10);
+    const CAP: Duration = Duration::from_secs(300);
+    let moved = || cc.bytes.load(Ordering::Relaxed) + rc.bytes.load(Ordering::Relaxed);
+    let started = tokio::time::Instant::now();
+    let mut run = std::pin::pin!(run);
+    let mut last = moved();
+    let (c, r) = loop {
+        tokio::select! {
+            done = &mut run => break done,
+            _ = tokio::time::sleep(STALL) => {
+                let now = moved();
                 assert!(
-                    complete(&cs, &down[i]),
-                    "cut {cut:?}: responder custody {i}"
+                    now != last && started.elapsed() < CAP,
+                    "split {caller_split:?}/{responder_split:?}: session did not end \
+                     ({now} bytes read, none in the last {STALL:?} or over {CAP:?} in all)"
                 );
+                last = now;
             }
         }
+    };
+    let c = c.expect("items accepted");
+    let progress = (c.progress_sent, r.progress_sent);
+    let out = Outcome {
+        c_version: c.version,
+        c_end: c.end,
+        c_custody: c.custody,
+        c_custody_given: c.custody_given,
+        c_item_bytes_sent: c.item_bytes_sent,
+        c_peer_offered: c.peer_offered,
+        c_wanted: c.wanted_from_peer,
+        r_version: r.version,
+        r_end: r.end,
+        r_custody_given: r.custody_given,
+        r_outbound_custody: r.outbound_custody,
+        r_item_bytes_sent: r.item_bytes_sent,
+        r_offered: r.offered,
+        r_wanted: r.wanted,
+        c_store: stored(&cs),
+        r_store: stored(&rs),
+    };
+    let _ = std::fs::remove_dir_all(&cd);
+    let _ = std::fs::remove_dir_all(&rd);
+    (out, progress, cc, rc)
+}
 
-        // Partial bytes kept: exactly the ITEM bytes that got through.
-        let got_up = delivered(&run.up, up.len()).await;
-        let got_down = delivered(&run.down, down.len()).await;
-        for (its, got, store) in [(&up, &got_up, &rs), (&down, &got_down, &cs)] {
-            for (it, g) in its.iter().zip(got.iter()) {
-                let k = kept(store, it);
-                assert_eq!(k, *g, "cut {cut:?}: kept {k} of {g} delivered");
-                if k > 0 && k < it.data.len() as u64 {
-                    partials += 1;
+#[tokio::test]
+async fn link_delivers_bytes_in_small_pieces() {
+    let mut rng = Rng(0x0CEA_11A1_5EED_0185);
+    let mk = |rng: &mut Rng, n| OutItem {
+        data: rng.bytes(n),
+        band: 1,
+        sealed: false,
+    };
+    // Items each way: more than one ITEM chunk, a short one and a 1-byte
+    // one, so splits fall inside headers, varints and bodies of every kind.
+    let up = vec![mk(&mut rng, 8_500), mk(&mut rng, 300), mk(&mut rng, 1)];
+    let down = vec![mk(&mut rng, 8_300), mk(&mut rng, 9), mk(&mut rng, 1_000)];
+    let fps = |its: &[OutItem]| {
+        let mut v: Vec<_> = its
+            .iter()
+            .map(|i| (wire::fingerprint(&i.data), i.data.clone()))
+            .collect();
+        v.sort();
+        v
+    };
+
+    // PROGRESS off (the default interval) and on every ITEM, so small
+    // PROGRESS frames are split too while ITEMs flow the other way.
+    for progress in [super::session::DEFAULT_PROGRESS_EVERY, Duration::ZERO] {
+        let (clean, _, _, _) = split_session(&up, &down, None, None, progress).await;
+        assert_eq!(clean.c_version, Some((0, 2)));
+        assert_eq!(clean.r_version, Some((0, 2)));
+        assert_eq!(clean.c_end, SessionEnd::Complete);
+        assert_eq!(clean.r_end, SessionEnd::Complete);
+        assert!(clean
+            .c_custody
+            .iter()
+            .all(|s| *s == Some(CustodyStatus::Stored)));
+        assert!(clean
+            .r_outbound_custody
+            .iter()
+            .all(|s| *s == Some(CustodyStatus::Stored)));
+        assert_eq!(clean.r_store, fps(&up));
+        assert_eq!(clean.c_store, fps(&down));
+
+        let mut seed = 0x185_0000_u64;
+        for max in [1usize, 3, 7, 64, 1000] {
+            // One side split (each role on its own), then both at once.
+            // Byte-at-a-time reads are slow in debug builds, so max 1 and
+            // the PROGRESS-on pass run with both sides split only.
+            let one_side = max > 1 && progress != Duration::ZERO;
+            let sides: &[(bool, bool)] = if one_side {
+                &[(true, false), (false, true), (true, true)]
+            } else {
+                &[(true, true)]
+            };
+            for &(cs, rs) in sides {
+                seed += 1;
+                let c_split = cs.then_some((seed, max));
+                let r_split = rs.then_some((seed ^ 0xFFFF, max));
+                let (got, sent, cc, rc) =
+                    split_session(&up, &down, c_split, r_split, progress).await;
+                let what = format!("max {max}, caller {c_split:?}, responder {r_split:?}");
+                assert_eq!(got, clean, "{what}");
+                if progress == Duration::ZERO {
+                    assert!(sent.0 > 0 && sent.1 > 0, "{what}: PROGRESS sent {sent:?}");
+                } else {
+                    assert_eq!(sent, (0, 0), "{what}");
+                }
+                // The wrapper really split the stream: at least bytes/max
+                // reads, and with max 1 every byte was its own read.
+                for (on, count) in [(cs, &cc), (rs, &rc)] {
+                    let reads = count.reads.load(Ordering::Relaxed);
+                    let bytes = count.bytes.load(Ordering::Relaxed);
+                    assert!(bytes > 8_500, "{what}: {bytes} bytes read");
+                    if on {
+                        assert!(reads * max as u64 >= bytes, "{what}");
+                        if max == 1 {
+                            assert_eq!(reads, bytes, "{what}");
+                        }
+                    }
                 }
             }
         }
-        let kept_up: u64 = up.iter().map(|i| kept(&rs, i)).sum();
-        let kept_down: u64 = down.iter().map(|i| kept(&cs, i)).sum();
-
-        // A second session on the same stores completes, resuming from the
-        // partials: only the missing bytes move.
-        let again = cut_session(&up, &down, &cs, &rs, None).await;
-        assert_eq!(again.c.end, SessionEnd::Complete, "cut {cut:?}");
-        assert_eq!(again.r.end, SessionEnd::Complete, "cut {cut:?}");
-        assert!(again.c.all_stored(), "cut {cut:?}: {:?}", again.c.custody);
-        assert!(
-            again
-                .r
-                .outbound_custody
-                .iter()
-                .all(|s| *s == Some(CustodyStatus::Stored)),
-            "cut {cut:?}: {:?}",
-            again.r.outbound_custody
-        );
-        assert_eq!(again.c.item_bytes_sent, total(&up) - kept_up, "cut {cut:?}");
-        assert_eq!(
-            again.r.item_bytes_sent,
-            total(&down) - kept_down,
-            "cut {cut:?}"
-        );
-        for it in &up {
-            assert_eq!(
-                rs.read_complete(&wire::fingerprint(&it.data)).unwrap(),
-                it.data
-            );
-        }
-        for it in &down {
-            assert_eq!(
-                cs.read_complete(&wire::fingerprint(&it.data)).unwrap(),
-                it.data
-            );
-        }
-        let _ = std::fs::remove_dir_all(&cd);
-        let _ = std::fs::remove_dir_all(&rd);
     }
-    assert!(partials > 0, "no cut left a partial item");
 }

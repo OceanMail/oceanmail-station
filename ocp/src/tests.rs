@@ -802,6 +802,7 @@ fn config_responder() {
             ("OCEANMAIL_OCP_SEALING", "1"),
             ("OCEANMAIL_OCP_ACCEPT_BANDS", "0, 1,3"),
             ("OCEANMAIL_OCP_TNC_PORT", "9000"),
+            ("OCEANMAIL_OCP_PEER_AUTH", "require"),
         ]),
         Path::new("/state"),
     )
@@ -858,6 +859,7 @@ fn config_from_env_reads_only_ocp_variables() {
         ("OCEANMAIL_OCP_STORE", "/srv/ocp-store"),
         ("OCEANMAIL_OCP_GUARD_SECONDS", "120"),
         ("OCEANMAIL_OCP_MAX_ITEM_BYTES", "65536"),
+        ("OCEANMAIL_OCP_PEER_AUTH", "require"),
     ];
     // Look-alikes outside the prefix: each would change the result (or
     // fail it) if from_env read it.
@@ -879,6 +881,7 @@ fn config_from_env_reads_only_ocp_variables() {
     assert_eq!(from_env.store_dir, Path::new("/srv/ocp-store"));
     assert_eq!(from_env.guard, Duration::from_secs(120));
     assert_eq!(from_env.max_item_bytes, Some(65536));
+    assert_eq!(from_env.peer_auth, PeerAuth::Require);
 }
 
 #[test]
@@ -1135,6 +1138,7 @@ fn config_max_item_bytes() {
     v.insert("OCEANMAIL_OCP".to_string(), "responder".to_string());
     v.insert("OCEANMAIL_OCP_MYCALL".to_string(), "N1".to_string());
     v.insert("OCEANMAIL_OCP_SEALING".to_string(), "0".to_string());
+    v.insert("OCEANMAIL_OCP_LAB".to_string(), "1".to_string());
     let c = OcpConfig::from_vars(&v, Path::new("/x")).unwrap();
     assert_eq!(c.max_item_bytes, None);
     v.insert(
@@ -1255,11 +1259,13 @@ async fn selection_leaves_items_offered_for_later() {
         store: &cstore,
         select: &small,
         admit: None,
+        check: None,
     };
     let ri = Inbox {
         store: &rstore,
         select: &small,
         admit: None,
+        check: None,
     };
     let (c, r) = exchange(&ccfg, &up, Some(ci), &rcfg, ri, &down).await;
     assert_eq!(c.end, SessionEnd::Complete);
@@ -1387,7 +1393,11 @@ async fn slow_uplink(
     (c.expect("items accepted"), r)
 }
 
-#[tokio::test]
+// On tokio's paused clock: the guard, the PROGRESS interval and the
+// throttle all use tokio time, and time moves only when every task waits,
+// so a slow or loaded runner cannot stretch a 100 ms PROGRESS gap past the
+// 400 ms guard (it flaked on aarch64 and windows-2025 on wall-clock time).
+#[tokio::test(start_paused = true)]
 async fn progress_keeps_a_slow_transfer_alive() {
     // ~16 KB at 256 B / 20 ms ≈ 1.3 s; the caller's guard is 400 ms and the
     // caller hears nothing from the peer while the items stream.
@@ -1490,8 +1500,13 @@ async fn return_direction_drop_resumes_from_streamed_bytes() {
 async fn frequent_progress_on_small_buffers_does_not_deadlock() {
     // Review finding: PROGRESS written while the peer is still writing
     // ITEMs must not fill the reverse buffer and stall both sides.
+    // Unsynced stores: the test is about buffering, and one fsync per small
+    // write made it slow on Windows (#388).
     let (cd, rd) = (temp_dir("dl-c"), temp_dir("dl-r"));
-    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let (cstore, rstore) = (
+        ItemStore::open_unsynced(&cd).unwrap(),
+        ItemStore::open_unsynced(&rd).unwrap(),
+    );
     let up = vec![item(200_000, 1, 1)];
     let down = vec![item(200_000, 2, 1)];
     let mut ccfg = CallerConfig::new("BOAT", 1, false);
@@ -1614,7 +1629,7 @@ async fn zero_length_item_with_wrong_fingerprint_is_a_mismatch() {
 
 // --- peer_auth policy (ADR-026 §4-§6, station #311) ------------------------------------
 
-use super::session::{PeerAuth, PeerAuthStatus, AUTH_VERSION};
+use super::session::{PeerAuth, PeerAuthStatus, AUTH_VERSION, KEY_PINNED_WIRE_REASON};
 
 #[tokio::test]
 async fn peer_auth_off_and_prefer_run_unauthenticated_0_2() {
@@ -1803,12 +1818,14 @@ fn config_peer_auth_and_lab_keys() {
         v.extend_from_slice(extra);
         OcpConfig::from_vars(&vars(&v), p)
     };
-    let c = with(&[]).unwrap();
+    // The default is `prefer`, which starts only in lab mode (#340).
+    let c = with(&[("OCEANMAIL_OCP_LAB", "1")]).unwrap();
     assert_eq!(c.peer_auth, PeerAuth::Prefer);
-    assert!(!c.lab && c.lab_keys.is_none());
+    assert!(c.lab && c.lab_keys.is_none());
     assert!(c.load_lab_keys().unwrap().is_none());
     let c = with(&[("OCEANMAIL_OCP_PEER_AUTH", "require")]).unwrap();
     assert_eq!(c.peer_auth, PeerAuth::Require);
+    assert!(!c.lab);
     assert_eq!(c.responder_config().peer_auth, PeerAuth::Require);
     assert!(with(&[("OCEANMAIL_OCP_PEER_AUTH", "yes")]).is_err());
     assert!(with(&[("OCEANMAIL_OCP_LAB", "2")]).is_err());
@@ -1821,6 +1838,57 @@ fn config_peer_auth_and_lab_keys() {
     let k = c.load_lab_keys().unwrap().expect("keys");
     assert_eq!(k.station(), "N1");
     cleanup(&dir);
+}
+
+/// Station #340, ADR-026 §4: with OCP on and lab mode off only `require`
+/// is accepted (the default `prefer` included); in lab mode all three are.
+/// With OCP off the policy is not checked.
+#[test]
+fn config_outside_lab_mode_accepts_only_require() {
+    let p = Path::new("/x");
+    let on = [
+        ("OCEANMAIL_OCP", "responder"),
+        ("OCEANMAIL_OCP_MYCALL", "N1"),
+        ("OCEANMAIL_OCP_SEALING", "0"),
+    ];
+    let with = |extra: &[(&str, &str)]| {
+        let mut v: Vec<(&str, &str)> = on.to_vec();
+        v.extend_from_slice(extra);
+        OcpConfig::from_vars(&vars(&v), p)
+    };
+    for lab_off in [&[][..], &[("OCEANMAIL_OCP_LAB", "0")][..]] {
+        for policy in [None, Some("off"), Some("prefer")] {
+            let mut extra = lab_off.to_vec();
+            extra.extend(policy.map(|v| ("OCEANMAIL_OCP_PEER_AUTH", v)));
+            let e = with(&extra).unwrap_err();
+            let shown = policy.unwrap_or("prefer");
+            assert!(
+                e.starts_with(&format!(
+                    "OCEANMAIL_OCP_PEER_AUTH={shown}: outside lab mode"
+                )) && e.contains("require"),
+                "{policy:?}: {e}"
+            );
+        }
+        let mut extra = lab_off.to_vec();
+        extra.push(("OCEANMAIL_OCP_PEER_AUTH", "require"));
+        assert_eq!(with(&extra).unwrap().peer_auth, PeerAuth::Require);
+    }
+    for (policy, want) in [
+        ("off", PeerAuth::Off),
+        ("prefer", PeerAuth::Prefer),
+        ("require", PeerAuth::Require),
+    ] {
+        let c = with(&[
+            ("OCEANMAIL_OCP_LAB", "1"),
+            ("OCEANMAIL_OCP_PEER_AUTH", policy),
+        ])
+        .unwrap();
+        assert!(c.lab);
+        assert_eq!(c.peer_auth, want);
+    }
+    // OCP off: nothing else is checked, whatever the policy says.
+    let off = vars(&[("OCEANMAIL_OCP", "off"), ("OCEANMAIL_OCP_PEER_AUTH", "off")]);
+    assert_eq!(OcpConfig::from_vars(&off, p).unwrap().mode, OcpMode::Off);
 }
 
 // --- OCP 0.3: handshake and per-message tags in whole sessions (ADR-026, #310) -------
@@ -1891,7 +1959,17 @@ async fn read_raw_frame<R: AsyncRead + Unpin>(r: &mut R, tagged: bool) -> Option
             break;
         }
         shift += 7;
+        // A relay told the wrong tag layout reads a tag as a frame header;
+        // fail on that here, not with a multi-terabyte allocation.
+        assert!(
+            shift <= 63,
+            "relay misframed: varint too long, head {f:02x?}"
+        );
     }
+    assert!(
+        len <= wire::MAX_BODY as u64,
+        "relay misframed (tags expected: {tagged}): length {len}, head {f:02x?}"
+    );
     let mut body = vec![
         0u8;
         len as usize
@@ -2084,8 +2162,13 @@ async fn v0_3_session_authenticates_both_ways() {
 async fn v0_3_side_meets_0_2_side() {
     let (kd, n0, n1) = lab_pair("v03-02", now_secs());
     let items = vec![item(100, 1, 1)];
+    // Keys of their own but none for the peer: N0 and N1 in separate
+    // directories. Such a side still falls back to 0.2 under `prefer`.
+    let lone = temp_dir("v03-02-lone");
+    let n0_lone = LabKeys::open(&lone.join("a"), "N0", LabMode::Lab, now_secs()).unwrap();
+    let n1_lone = LabKeys::open(&lone.join("b"), "N1", LabMode::Lab, now_secs()).unwrap();
     for (caller_keys, responder_keys) in [(true, false), (false, true)] {
-        let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+        let (mut ccfg, mut rcfg) = auth_cfgs(&n0_lone, &n1_lone);
         if !caller_keys {
             ccfg.link_keys = None;
         }
@@ -2110,16 +2193,20 @@ async fn v0_3_side_meets_0_2_side() {
         assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
         assert!(c.all_stored());
     }
-    // `off` on either side: no ephemeral, no check, a 0.2 session.
-    for off_caller in [true, false] {
+    cleanup(&lone);
+    // `off` on one side: it sends no ephemeral and runs no check. The other
+    // side holds its key, so it refuses the 0.2 session (Q40, ERROR 1);
+    // with `off` on both sides the session runs at 0.2.
+    for (off_caller, off_responder) in [(true, false), (false, true), (true, true)] {
         let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
         if off_caller {
             ccfg.peer_auth = PeerAuth::Off;
-        } else {
+        }
+        if off_responder {
             rcfg.peer_auth = PeerAuth::Off;
         }
         let st = stores("v03-off");
-        let (c, _) = relayed_at(
+        let (c, r) = relayed_at(
             &ccfg,
             &items,
             &st.caller,
@@ -2130,8 +2217,17 @@ async fn v0_3_side_meets_0_2_side() {
             false,
         )
         .await;
-        assert_eq!(c.version, Some((0, 2)));
-        assert_eq!(c.end, SessionEnd::Complete);
+        if off_caller && off_responder {
+            assert_eq!(c.version, Some((0, 2)));
+            assert_eq!(c.end, SessionEnd::Complete);
+        } else {
+            let refuser = if off_caller { &r.end } else { &c.end };
+            assert!(
+                matches!(refuser, SessionEnd::SentError { code: 1, .. }),
+                "{refuser}"
+            );
+            assert_eq!(c.custody, vec![None]);
+        }
     }
     cleanup(&kd);
 }
@@ -2676,4 +2772,1636 @@ async fn v0_3_responder_bound_to_the_peer_it_serves() {
     assert_eq!(r.peer_auth, authed(&n0));
     assert!(held(&st.responder, &items[0]));
     cleanup(&kd);
+}
+
+/// Station #373: our own lab key is used as is until `not_after`; after
+/// that `open` keeps the old pair aside and makes a fresh one.
+#[test]
+fn own_lab_key_past_not_after_is_remade() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("own-key-expiry");
+    // 2026-12-01 00:00 UTC
+    let made = 1_796_083_200;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let first = k.own().public_bytes();
+    let secret_text = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    // Fresh, and on the last valid second: the same key, nothing moved.
+    for now in [made + 1, made + DEFAULT_VALID_SECS] {
+        let k = LabKeys::open(&d, "N0", LabMode::Lab, now).unwrap();
+        assert_eq!(k.own().public_bytes(), first);
+    }
+    let names = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&d), ["N0.pub", "N0.secret"]);
+    // One second later it is expired: remade, the old pair kept by date.
+    let late = made + DEFAULT_VALID_SECS + 1;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    assert_ne!(k.own().public_bytes(), first);
+    assert_eq!(
+        names(&d),
+        [
+            "N0.pub",
+            "N0.pub.expired-2026-12-08",
+            "N0.secret",
+            "N0.secret.expired-2026-12-08"
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("N0.secret.expired-2026-12-08")).unwrap(),
+        secret_text
+    );
+    // The new key is valid a week from `late`, and is what a peer sees.
+    let peer_dir = temp_dir("own-key-expiry-peer");
+    LabKeys::open(&peer_dir, "N1", LabMode::Lab, late).unwrap();
+    std::fs::copy(pub_path(&d, "N0"), pub_path(&peer_dir, "N0")).unwrap();
+    let n1 = LabKeys::open(&peer_dir, "N1", LabMode::Lab, late).unwrap();
+    let seen = n1.peer("N0", late).unwrap();
+    assert_eq!(seen.public, k.own().public_bytes());
+    assert_eq!(seen.key_id, k.key_id());
+    assert_eq!(seen.not_after, late + DEFAULT_VALID_SECS);
+    // The kept pair is not taken for a peer key, and a second expiry on the
+    // same day takes the next free name.
+    let again = late + DEFAULT_VALID_SECS + 1;
+    LabKeys::open(&d, "N0", LabMode::Lab, again).unwrap();
+    let k3 = LabKeys::open(&d, "N0", LabMode::Lab, again + DEFAULT_VALID_SECS + 1).unwrap();
+    assert!(k3.peer("N0", again).is_err());
+    let kept: Vec<String> = names(&d)
+        .into_iter()
+        .filter(|n| n.starts_with("N0.secret.expired-"))
+        .collect();
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    cleanup(&d);
+    cleanup(&peer_dir);
+}
+
+/// Station #373: two expiries on one UTC day keep both old pairs, and no
+/// secret bytes appear in the error a broken expired directory gives.
+#[test]
+fn own_lab_key_expiry_same_day_and_no_secret_in_errors() {
+    use super::keydir::DEFAULT_VALID_SECS;
+    let d = temp_dir("own-key-expiry-day");
+    let made = 1_796_083_200;
+    LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let late = made + DEFAULT_VALID_SECS + 1;
+    LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    // Make the new key expire on the same day by rewriting its not_after
+    // (the .pub only; the secret is unchanged and still matches).
+    let p = d.join("N0.pub");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let na = text
+        .lines()
+        .find_map(|l| l.strip_prefix("not_after "))
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        &p,
+        text.replace(&format!("not_after {na}"), &format!("not_after {late}")),
+    )
+    .unwrap();
+    let secret = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    let secret = secret
+        .lines()
+        .find_map(|l| l.strip_prefix("secret "))
+        .unwrap()
+        .to_string();
+    LabKeys::open(&d, "N0", LabMode::Lab, late + 60).unwrap();
+    assert!(d.join("N0.secret.expired-2026-12-08").is_file());
+    assert!(d.join("N0.secret.expired-2026-12-08.2").is_file());
+    assert!(d.join("N0.pub.expired-2026-12-08.2").is_file());
+    // A .pub that no longer matches the secret is refused, naming the file
+    // and never the secret.
+    let other = temp_dir("own-key-expiry-other");
+    LabKeys::open(&other, "N0", LabMode::Lab, late).unwrap();
+    std::fs::copy(other.join("N0.pub"), d.join("N0.pub")).unwrap();
+    let e = LabKeys::open(&d, "N0", LabMode::Lab, late + 120).unwrap_err();
+    assert!(e.contains("N0.pub") && e.contains("does not match"), "{e}");
+    assert!(!e.contains(&secret), "{e}");
+    cleanup(&d);
+    cleanup(&other);
+}
+
+/// Station #373 (review F1): a crash between the two renames of an expired
+/// pair leaves `N0.secret` with only `N0.pub.expired-<date>`. The next
+/// start finishes moving the secret aside and makes a fresh pair.
+#[test]
+fn own_lab_key_retire_interrupted_between_renames_is_finished() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("own-key-retire-crash");
+    let made = 1_796_083_200;
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, made).unwrap();
+    let secret = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    // The state after the .pub rename only.
+    std::fs::rename(pub_path(&d, "N0"), d.join("N0.pub.expired-2026-12-08")).unwrap();
+    let late = made + DEFAULT_VALID_SECS + 1;
+    let fresh = LabKeys::open(&d, "N0", LabMode::Lab, late).unwrap();
+    assert_ne!(fresh.own().public_bytes(), k.own().public_bytes());
+    assert_eq!(
+        std::fs::read_to_string(d.join("N0.secret.expired-2026-12-08")).unwrap(),
+        secret
+    );
+    assert!(pub_path(&d, "N0").is_file());
+    // A secret whose .pub is simply missing (the retired copy next to it
+    // holds another key) is not moved aside: its .pub is rebuilt instead
+    // (#374) and the same key stays in use.
+    let lone = temp_dir("own-key-retire-lone");
+    let kl = LabKeys::open(&lone, "N0", LabMode::Lab, now_secs()).unwrap();
+    std::fs::remove_file(pub_path(&lone, "N0")).unwrap();
+    std::fs::copy(
+        d.join("N0.pub.expired-2026-12-08"),
+        lone.join("N0.pub.expired-2026-12-08"),
+    )
+    .unwrap();
+    let again = LabKeys::open(&lone, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), kl.own().public_bytes());
+    assert!(lone.join("N0.secret").is_file());
+    assert!(!lone.join("N0.secret.expired-2026-12-08").exists());
+    cleanup(&d);
+    cleanup(&lone);
+}
+
+/// Station #374: a `NAME.secret` whose `NAME.pub` is missing gets the
+/// `.pub` rebuilt from it, with `not_after` a week after the secret was
+/// made; a `.pub` that does not match its secret is still refused.
+#[test]
+fn missing_own_pub_is_rebuilt_from_the_secret() {
+    use super::keydir::{pub_path, DEFAULT_VALID_SECS};
+    let d = temp_dir("rebuild-pub");
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    let original = std::fs::read_to_string(pub_path(&d, "N0")).unwrap();
+    // Pretend the secret was made at a known time (one day ago, whole
+    // seconds), then lose the .pub.
+    let made = now_secs() - 24 * 3600;
+    std::fs::File::options()
+        .write(true)
+        .open(d.join("N0.secret"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(made))
+        .unwrap();
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let again = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), k.own().public_bytes());
+    assert_eq!(again.key_id(), k.key_id());
+    let rebuilt = std::fs::read_to_string(pub_path(&d, "N0")).unwrap();
+    let field = |t: &str, f: &str| {
+        t.lines()
+            .find_map(|l| l.strip_prefix(f))
+            .unwrap()
+            .to_string()
+    };
+    for f in ["station ", "key_id ", "public "] {
+        assert_eq!(field(&rebuilt, f), field(&original, f), "{f}");
+    }
+    assert_eq!(
+        field(&rebuilt, "not_after "),
+        (made + DEFAULT_VALID_SECS).to_string()
+    );
+    // A peer reading the rebuilt file sees the same key.
+    let peer = temp_dir("rebuild-pub-peer");
+    LabKeys::open(&peer, "N1", LabMode::Lab, now_secs()).unwrap();
+    std::fs::copy(pub_path(&d, "N0"), pub_path(&peer, "N0")).unwrap();
+    let n1 = LabKeys::open(&peer, "N1", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(
+        n1.peer("N0", now_secs()).unwrap().public,
+        k.own().public_bytes()
+    );
+    // A rebuilt .pub does not extend a key's life: a secret made more than
+    // a week ago gets an expired .pub, which the next step remakes (#373).
+    std::fs::File::options()
+        .write(true)
+        .open(d.join("N0.secret"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(made - DEFAULT_VALID_SECS))
+        .unwrap();
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let remade = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_ne!(remade.own().public_bytes(), k.own().public_bytes());
+    cleanup(&d);
+    cleanup(&peer);
+}
+
+/// Station #374: an own `.pub` that does not match the secret is refused,
+/// with its path in the error, and is not rebuilt.
+#[test]
+fn mismatched_own_pub_is_still_refused() {
+    use super::keydir::pub_path;
+    let d = temp_dir("mismatch-pub");
+    let other = temp_dir("mismatch-pub-other");
+    LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    LabKeys::open(&other, "N0", LabMode::Lab, now_secs()).unwrap();
+    std::fs::copy(pub_path(&other, "N0"), pub_path(&d, "N0")).unwrap();
+    let before = std::fs::read(pub_path(&d, "N0")).unwrap();
+    let e = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap_err();
+    let p = pub_path(&d, "N0").display().to_string();
+    assert!(e.starts_with(&p) && e.contains("does not match"), "{e}");
+    assert_eq!(std::fs::read(pub_path(&d, "N0")).unwrap(), before);
+    cleanup(&d);
+    cleanup(&other);
+}
+
+// --- Link-key rotation (station #336, ADR-026 §1 and §5) ------------------------------
+
+/// N0 with key `a`, then rotated to key `b`; N1 holds one `N0.pub` listing
+/// both. `a_not_after` overrides `a`'s validity in N1's copy. Returns (N0
+/// keys on `a`, N0 keys on `b`, N1 keys, dirs to clean).
+fn rotation(
+    name: &str,
+    a_not_after: Option<u64>,
+) -> (
+    Arc<LabKeys>,
+    Arc<LabKeys>,
+    Arc<LabKeys>,
+    Vec<std::path::PathBuf>,
+) {
+    use super::keydir::pub_path;
+    let (da, db, d1) = (
+        temp_dir(&format!("{name}-a")),
+        temp_dir(&format!("{name}-b")),
+        temp_dir(&format!("{name}-n1")),
+    );
+    let now = now_secs();
+    LabKeys::open(&da, "N0", LabMode::Lab, now).unwrap();
+    LabKeys::open(&db, "N0", LabMode::Lab, now).unwrap();
+    LabKeys::open(&d1, "N1", LabMode::Lab, now).unwrap();
+    for d in [&da, &db] {
+        std::fs::copy(pub_path(&d1, "N1"), pub_path(d, "N1")).unwrap();
+    }
+    let mut rec_a = std::fs::read_to_string(pub_path(&da, "N0")).unwrap();
+    if let Some(t) = a_not_after {
+        let old = rec_a
+            .lines()
+            .find(|l| l.starts_with("not_after "))
+            .unwrap()
+            .to_string();
+        rec_a = rec_a.replace(&old, &format!("not_after {t}"));
+    }
+    let rec_b = std::fs::read_to_string(pub_path(&db, "N0")).unwrap();
+    std::fs::write(pub_path(&d1, "N0"), format!("{rec_a}\n{rec_b}")).unwrap();
+    let a = LabKeys::open(&da, "N0", LabMode::Lab, now).unwrap();
+    let b = LabKeys::open(&db, "N0", LabMode::Lab, now).unwrap();
+    let n1 = LabKeys::open(&d1, "N1", LabMode::Lab, now).unwrap();
+    (a, b, n1, vec![da, db, d1])
+}
+
+#[tokio::test]
+async fn rotation_either_key_id_authenticates_while_valid() {
+    let (a, b, n1, dirs) = rotation("rot-both", None);
+    assert_ne!(a.key_id(), b.key_id());
+    // N1 knows both of N0's keys by id; calling N0 it would use the one
+    // valid longest (here the later one, b).
+    let now = now_secs();
+    assert_eq!(
+        n1.peer_key("N0", a.key_id(), now).unwrap().key_id,
+        a.key_id()
+    );
+    assert_eq!(
+        n1.peer_key("N0", b.key_id(), now).unwrap().key_id,
+        b.key_id()
+    );
+    assert_eq!(
+        n1.peer_key("N0", "lab-0000000000000000", now).unwrap_err(),
+        super::keydir::KeyLookup::Unknown
+    );
+    assert_eq!(n1.peer("N0", now).unwrap().key_id, b.key_id());
+    let items = vec![item(40, 1, 1)];
+    for n0 in [&a, &b] {
+        let (ccfg, mut rcfg) = auth_cfgs(n0, &n1);
+        rcfg.peer_auth = PeerAuth::Require;
+        let st = stores("rot-both");
+        let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+        assert_eq!(c.end, SessionEnd::Complete, "{}", n0.key_id());
+        assert_eq!(r.peer_auth, authed(n0));
+        assert!(held(&st.responder, &items[0]));
+    }
+    dirs.iter().for_each(|d| cleanup(d));
+}
+
+#[tokio::test]
+async fn rotation_expired_key_under_require_is_unknown_and_the_item_stays_queued() {
+    // N0's old key `a` expired long ago; `b` is still valid.
+    let (a, b, n1, dirs) = rotation("rot-req", Some(1_000));
+    let now = now_secs();
+    assert_eq!(
+        n1.peer_key("N0", a.key_id(), now).unwrap_err(),
+        super::keydir::KeyLookup::Expired
+    );
+    let items = vec![item(40, 2, 1)];
+    let (ccfg, mut rcfg) = auth_cfgs(&a, &n1);
+    rcfg.peer_auth = PeerAuth::Require;
+    let st = stores("rot-req");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert!(
+        matches!(&r.end, SessionEnd::SentError { code: 6, .. }),
+        "{}",
+        r.end
+    );
+    assert!(
+        matches!(&c.end, SessionEnd::PeerError { code: 6, .. }),
+        "{}",
+        c.end
+    );
+    assert_eq!(c.custody, vec![None], "the item stays queued");
+    assert!(!held(&st.responder, &items[0]));
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    // The same call on the new key authenticates.
+    let (ccfg, _) = auth_cfgs(&b, &n1);
+    let st = stores("rot-req-b");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.peer_auth, authed(&b));
+    dirs.iter().for_each(|d| cleanup(d));
+}
+
+#[tokio::test]
+async fn rotation_expired_key_under_prefer_moves_nothing() {
+    let (a, _b, n1, dirs) = rotation("rot-prefer", Some(1_000));
+    let items = vec![item(40, 3, 1)];
+    // N0 on its expired key offers 0.3 with its ephemeral: the session
+    // ends (ERROR 6), nothing moves (ADR-026 §4).
+    let (ccfg, rcfg) = auth_cfgs(&a, &n1);
+    assert_eq!(rcfg.peer_auth, PeerAuth::Prefer);
+    let st = stores("rot-prefer-e");
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert!(
+        matches!(&r.end, SessionEnd::SentError { code: 6, .. }),
+        "{}",
+        r.end
+    );
+    assert_eq!(c.custody, vec![None]);
+    assert!(!held(&st.responder, &items[0]));
+    // The same peer offering no 0.3 (no ephemeral): N1 still holds a valid
+    // key for N0 (the new one), so the key-pinned refusal (Q40, ADR-026 §4)
+    // answers the 0.2 session with ERROR 1 and nothing moves either. An
+    // expired key is no way round authentication while a valid one is held.
+    let mut ccfg = ccfg;
+    ccfg.versions = vec![wire::V0_1, wire::V0_2];
+    let st = stores("rot-prefer-02");
+    let (c, r) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert!(
+        matches!(&c.end, SessionEnd::PeerError { code: 1, .. }),
+        "{}",
+        c.end
+    );
+    assert!(
+        matches!(&r.end, SessionEnd::SentError { code: 1, .. }),
+        "{}",
+        r.end
+    );
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    assert_eq!(c.custody, vec![None], "the item stays queued");
+    assert!(!held(&st.responder, &items[0]));
+    dirs.iter().for_each(|d| cleanup(d));
+}
+
+/// Station #336: a `.pub` with two records for one Station loads both; a
+/// record for another Station, or a key id listed twice, is refused.
+#[test]
+fn rotation_pub_file_records_are_checked() {
+    use super::keydir::pub_path;
+    let (_a, _b, _n1, dirs) = rotation("rot-file", None);
+    let d1 = &dirs[2];
+    let two = std::fs::read_to_string(pub_path(d1, "N0")).unwrap();
+    let first = two.split("\n\n").next().unwrap().to_string();
+    // Same key twice.
+    std::fs::write(pub_path(d1, "N0"), format!("{first}\n{first}")).unwrap();
+    let e = LabKeys::open(d1, "N1", LabMode::Lab, now_secs()).unwrap_err();
+    assert!(e.contains("key_id listed twice"), "{e}");
+    // A second record naming another station.
+    let other = first.replace("station N0", "station N9");
+    std::fs::write(pub_path(d1, "N0"), format!("{first}\n{other}")).unwrap();
+    let e = LabKeys::open(d1, "N1", LabMode::Lab, now_secs()).unwrap_err();
+    assert!(e.contains("file name"), "{e}");
+    // Text before the first record.
+    std::fs::write(pub_path(d1, "N0"), format!("junk\n{two}")).unwrap();
+    assert!(LabKeys::open(d1, "N1", LabMode::Lab, now_secs()).is_err());
+    std::fs::write(pub_path(d1, "N0"), &two).unwrap();
+    LabKeys::open(d1, "N1", LabMode::Lab, now_secs()).unwrap();
+    dirs.iter().for_each(|d| cleanup(d));
+}
+
+/// #374 review N1: key files are written to a temp file and hard-linked
+/// into place, so no empty or truncated `NAME.pub` (which failed every
+/// later start) is ever published. A temp file left by a crash is never
+/// read as a peer key, and an existing key file is never written over.
+#[test]
+fn lab_key_writes_leave_no_partial_key_file() {
+    use super::keydir::{pub_path, write_new};
+    let d = temp_dir("keys-atomic");
+    // Leftovers of a crash before a key file was published: they are never
+    // read as keys and do not stop a start.
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("N0.secret.tmp.1.0"), b"half a secr").unwrap();
+    std::fs::write(d.join("N0.pub.tmp.1.1"), b"").unwrap();
+    std::fs::write(d.join("N9.pub.tmp.1.2"), b"not a key").unwrap();
+    let k = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert!(
+        k.peer("N9", now_secs()).is_err(),
+        "a temp file is not a peer key"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("N0.secret"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // Only the three leftovers and the two key files: no temp file of ours.
+    let mut names: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "N0.pub",
+            "N0.pub.tmp.1.1",
+            "N0.secret",
+            "N0.secret.tmp.1.0",
+            "N9.pub.tmp.1.2"
+        ]
+    );
+
+    // A key file is never written over: the write fails, the file keeps
+    // every byte, and no temp file is left (#436 review B1).
+    let secret = d.join("N0.secret");
+    let before = std::fs::read(&secret).unwrap();
+    let e = write_new(&secret, b"another secret", true).unwrap_err();
+    assert!(e.contains("N0.secret"), "{e}");
+    assert_eq!(std::fs::read(&secret).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 5);
+
+    // Once the .pub is gone the next start rebuilds the same key.
+    std::fs::remove_file(pub_path(&d, "N0")).unwrap();
+    let again = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    assert_eq!(again.own().public_bytes(), k.own().public_bytes());
+    cleanup(&d);
+}
+
+/// Two starts of one Station on a fresh key directory at the same moment
+/// leave a directory that opens: one start's key is kept whole, never one
+/// start's secret beside the other's `.pub` (#436 review B1).
+#[test]
+fn simultaneous_first_starts_keep_one_whole_key() {
+    for round in 0..400 {
+        let d = temp_dir(&format!("keys-race-{round}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let starts: Vec<_> = (0..2)
+            .map(|_| {
+                let (d, barrier) = (d.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    // One may fail on the other's half-made pair; that is fine.
+                    let _ = LabKeys::open(&d, "N0", LabMode::Lab, now_secs());
+                })
+            })
+            .collect();
+        for s in starts {
+            s.join().unwrap();
+        }
+        if let Err(e) = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()) {
+            panic!("round {round}: the key directory no longer opens: {e}");
+        }
+        cleanup(&d);
+    }
+}
+
+// --- Key-pinned refusal under `prefer` (owner-confirmed Q40, ADR-026 §4) -------------
+
+/// A side that lists 0.3 and holds a valid link key for the peer refuses a
+/// session negotiated below 0.3 under `prefer` (ERROR 1, nothing moves),
+/// whichever side is pinned and on every band. The refusing side's report
+/// names the key file; the wire reason does not.
+#[tokio::test]
+async fn q40_key_pinned_side_refuses_a_session_below_0_3() {
+    let (kd, n0, n1) = lab_pair("q40", now_secs());
+    for band in [0u8, 1, 2, 3] {
+        let items = vec![item(30, band, band)];
+        // The pinned side meets a peer that lists 0.2 only (as after 0.3
+        // was stripped from its HELLO): caller pinned, then responder.
+        for pinned_caller in [true, false] {
+            let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+            ccfg.band = band;
+            rcfg.band = band;
+            rcfg.accepted_bands = [true; 4];
+            assert_eq!(ccfg.peer_auth, PeerAuth::Prefer);
+            if pinned_caller {
+                rcfg.versions = vec![wire::V0_1, wire::V0_2];
+            } else {
+                ccfg.versions = vec![wire::V0_1, wire::V0_2];
+            }
+            let st = stores("q40");
+            let (c, r) = relayed_at(
+                &ccfg,
+                &items,
+                &st.caller,
+                &rcfg,
+                &st.responder,
+                &[],
+                pass(),
+                false,
+            )
+            .await;
+            let (refuser, other) = if pinned_caller {
+                (&c.end, &r.end)
+            } else {
+                (&r.end, &c.end)
+            };
+            // The local report names the key file; the wire reason does
+            // not say which keys are held (station #397).
+            match refuser {
+                SessionEnd::SentError { code: 1, reason } => {
+                    let named = if pinned_caller { "N1.pub" } else { "N0.pub" };
+                    assert!(reason.starts_with(KEY_PINNED_WIRE_REASON), "{reason}");
+                    assert!(reason.contains(named), "{reason}");
+                }
+                e => panic!("band {band} pinned_caller {pinned_caller}: {e}"),
+            }
+            assert_wire_reason_is_generic(other);
+            assert_eq!(c.custody, vec![None], "the item stays queued");
+            assert!(!held(&st.responder, &items[0]));
+        }
+    }
+    cleanup(&kd);
+}
+
+/// The peer of a key-pinned refusal got exactly the generic ERROR 1
+/// reason: no key file, no station, nothing about which keys are held.
+fn assert_wire_reason_is_generic(end: &SessionEnd) {
+    match end {
+        SessionEnd::PeerError { code: 1, reason } => {
+            assert_eq!(reason, KEY_PINNED_WIRE_REASON);
+            for leak in [".pub", "N0", "N1", "key held"] {
+                assert!(!reason.contains(leak), "{reason}");
+            }
+        }
+        e => panic!("expected the peer to get ERROR 1, got {e}"),
+    }
+}
+
+/// A HELLO frame rewritten as a relay that strips 0.3 would: the same
+/// station, band and sealing, versions 0.1 and 0.2 only, and no 0.3
+/// handshake fields (key id, ephemeral, tag).
+fn strip_to_0_2(frame: &[u8]) -> Vec<u8> {
+    let mut r = wire::Reader::new(&frame[1..]);
+    let len = r.varint().unwrap() as usize;
+    let body = &frame[frame.len() - len..];
+    let mut h = Hello::decode(body).unwrap();
+    assert!(h.versions.contains(&wire::V0_3), "not a 0.3 HELLO");
+    h.versions = vec![wire::V0_1, wire::V0_2];
+    h.encode()
+}
+
+/// The real attack path (Gaeta's #393 note N2): an on-path relay rewrites
+/// a genuine 0.3 HELLO, with its key id, ephemeral and tag, into a plain
+/// 0.2 HELLO. Whichever direction it rewrites, the side that holds the
+/// other's key refuses with ERROR 1 and nothing moves.
+#[tokio::test]
+async fn q40_relay_that_rewrites_a_0_3_hello_to_0_2_is_refused() {
+    let (kd, n0, n1) = lab_pair("q40-relay", now_secs());
+    let items = vec![item(30, 7, 1)];
+    for toward in [Dir::ToResponder, Dir::ToCaller] {
+        let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+        assert_eq!(ccfg.peer_auth, PeerAuth::Prefer);
+        assert_eq!(rcfg.peer_auth, PeerAuth::Prefer);
+        let st = stores("q40-relay");
+        let rewrite = hook(move |d, n, f| {
+            if f.is_empty() {
+                vec![]
+            } else if d == toward && n == 0 {
+                vec![strip_to_0_2(&f)]
+            } else {
+                vec![f]
+            }
+        });
+        let (c, r) = relayed_at(
+            &ccfg,
+            &items,
+            &st.caller,
+            &rcfg,
+            &st.responder,
+            &[],
+            rewrite,
+            // Both sides start at 0.3, so every frame after the HELLOs
+            // except ERROR carries a tag: the relay must expect them.
+            true,
+        )
+        .await;
+        // The side that received the rewritten HELLO refuses.
+        let (refuser, other, named) = match toward {
+            Dir::ToResponder => (&r.end, &c.end, "N0.pub"),
+            Dir::ToCaller => (&c.end, &r.end, "N1.pub"),
+        };
+        match refuser {
+            SessionEnd::SentError { code: 1, reason } => {
+                assert!(reason.starts_with(KEY_PINNED_WIRE_REASON), "{reason}");
+                assert!(reason.contains(named), "{reason}");
+            }
+            e => panic!("{toward:?}: {e}"),
+        }
+        assert_wire_reason_is_generic(other);
+        assert_ne!(c.version, Some((0, 2)), "{toward:?}");
+        assert_eq!(c.custody, vec![None], "the item stays queued");
+        assert!(!held(&st.responder, &items[0]));
+    }
+    cleanup(&kd);
+}
+
+/// Caller side of an expired key (ADR-026 Q40): a caller whose copy of the
+/// peer's key has expired does not list 0.3 and is not pinned. If the
+/// responder's copy of the caller's key has expired too, they run an
+/// unauthenticated 0.2 session under `prefer`. If the responder still holds
+/// a valid key for the caller, the responder is pinned and refuses.
+#[tokio::test]
+async fn q40_caller_with_an_expired_key() {
+    // Both copies expired: keys made at t=1000, the session runs now.
+    let d = temp_dir("q40-cexp");
+    LabKeys::open(&d, "N0", LabMode::Lab, 1_000).unwrap();
+    let n1 = LabKeys::open(&d, "N1", LabMode::Lab, 1_000).unwrap();
+    let n0 = LabKeys::open(&d, "N0", LabMode::Lab, 1_000).unwrap();
+    let items = vec![item(30, 8, 1)];
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let st = stores("q40-cexp");
+    let (c, r) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(c.version, Some((0, 2)));
+    assert_eq!(c.peer_auth, PeerAuthStatus::Unauthenticated);
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    assert!(c.all_stored());
+    cleanup(&d);
+
+    // Only the caller's copy expired: N1 made at t=1000 and loaded by N0,
+    // then N1 remade (its own key was past not_after) and holding N0's
+    // valid key. The responder is pinned to N0 and refuses.
+    let d = temp_dir("q40-cexp2");
+    LabKeys::open(&d, "N1", LabMode::Lab, 1_000).unwrap();
+    let n0 = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    let n1 = LabKeys::open(&d, "N1", LabMode::Lab, now_secs()).unwrap();
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let st = stores("q40-cexp2");
+    let (c, r) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    match &r.end {
+        SessionEnd::SentError { code: 1, reason } => assert!(reason.contains("N0.pub"), "{reason}"),
+        e => panic!("responder: {e}"),
+    }
+    assert_wire_reason_is_generic(&c.end);
+    assert_eq!(c.custody, vec![None], "the item stays queued");
+    assert!(!held(&st.responder, &items[0]));
+    cleanup(&d);
+}
+
+/// The pin needs a valid key: with the peer's key expired, a `prefer`
+/// side still falls back to an unauthenticated 0.2 session, and `off`
+/// never pins.
+#[tokio::test]
+async fn q40_no_pin_without_a_valid_key_or_under_off() {
+    // N0's key expired: N1 (responder) is not pinned to N0.
+    let (kd, n0, n1) = lab_pair("q40-exp", 1_000);
+    let items = vec![item(30, 5, 1)];
+    let (mut ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    ccfg.versions = vec![wire::V0_1, wire::V0_2];
+    let st = stores("q40-exp");
+    let (c, r) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(r.version, Some((0, 2)));
+    assert_eq!(r.peer_auth, PeerAuthStatus::Unauthenticated);
+    cleanup(&kd);
+    // Valid keys both ways, but the pinned side runs `off`: 0.2 session.
+    let (kd, n0, n1) = lab_pair("q40-off", now_secs());
+    let (mut ccfg, mut rcfg) = auth_cfgs(&n0, &n1);
+    rcfg.peer_auth = PeerAuth::Off;
+    ccfg.versions = vec![wire::V0_1, wire::V0_2];
+    let st = stores("q40-off");
+    let (c, _) = relayed_at(
+        &ccfg,
+        &items,
+        &st.caller,
+        &rcfg,
+        &st.responder,
+        &[],
+        pass(),
+        false,
+    )
+    .await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(c.version, Some((0, 2)));
+    cleanup(&kd);
+}
+
+// --- Receiver content check (station #270) -----------------------------------
+
+/// Station #270: a receiver content check refuses an item it could never
+/// deliver with CUSTODY 2 and keeps none of its bytes.
+mod content_check {
+    use super::*;
+
+    /// Refuses an item whose first byte is 0xBB (`item(_, 0xBB, _)`).
+    fn readable(_: &OfferEntry, d: &[u8]) -> bool {
+        d.first() != Some(&0xBB)
+    }
+
+    fn fp(it: &OutItem) -> wire::Fingerprint {
+        wire::fingerprint(&it.data)
+    }
+
+    /// Names in `dir` that start with the item's fingerprint: its copy, its
+    /// partial and its metadata.
+    fn files_for(dir: &Path, it: &OutItem) -> Vec<String> {
+        let hex: String = fp(it).iter().map(|b| format!("{b:02x}")).collect();
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&hex))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn unreadable_items_get_custody_2_on_both_paths_and_nothing_is_kept() {
+        let (cd, rd) = (temp_dir("chk-c"), temp_dir("chk-r"));
+        let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+        // Up: answered by the responder. Down: pulled by the caller at 0.2.
+        let up = vec![item(5_000, 1, 1), item(4_000, 0xBB, 1), item(0, 0, 1)];
+        let down = vec![item(3_000, 2, 1), item(6_000, 0xBB, 1)];
+        let ccfg = CallerConfig::new("BOAT", 1, false);
+        let rcfg = ResponderConfig::new("SHORE", 1, false);
+        let (c, r) = exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore).checking(&readable)),
+            &rcfg,
+            Inbox::all(&rstore).checking(&readable),
+            &down,
+        )
+        .await;
+        assert_eq!(c.end, SessionEnd::Complete);
+        assert_eq!(r.end, SessionEnd::Complete);
+        assert_eq!(c.version, Some((0, 2)));
+        let (st, rf) = (Some(CustodyStatus::Stored), Some(CustodyStatus::Refused));
+        assert_eq!(c.custody, vec![st, rf, st]);
+        assert_eq!(r.outbound_custody, vec![st, rf]);
+        // The refused items moved in full (the check reads whole items) and
+        // left nothing behind: no copy, no partial, no metadata.
+        assert_eq!(c.item_bytes_sent, 9_000);
+        assert_eq!(r.item_bytes_sent, 9_000);
+        for (store, dir, good, bad) in [
+            (&rstore, &rd, &up[0], &up[1]),
+            (&cstore, &cd, &down[0], &down[1]),
+        ] {
+            assert!(store.is_complete(&fp(good)));
+            assert!(!store.is_complete(&fp(bad)));
+            assert_eq!(store.have(&fp(bad)), 0);
+            assert_eq!(files_for(dir, bad), Vec::<String>::new());
+        }
+        let refused = |events: &[super::super::session::CustodyEvent]| -> Vec<u64> {
+            events
+                .iter()
+                .filter(|e| e.status == CustodyStatus::Refused)
+                .map(|e| e.index)
+                .collect()
+        };
+        assert_eq!(refused(&r.custody_given), vec![1]);
+        assert_eq!(refused(&c.custody_given), vec![1]);
+
+        // The sender kept them, so a later session can try again: with no
+        // check (the default) the same items are stored as before #270.
+        let (c, r) = exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore)),
+            &rcfg,
+            Inbox::all(&rstore),
+            &down,
+        )
+        .await;
+        assert!(c.all_stored(), "{:?}", c.custody);
+        assert_eq!(r.outbound_custody, vec![st, st]);
+        assert!(rstore.is_complete(&fp(&up[1])));
+        assert!(cstore.is_complete(&fp(&down[1])));
+        cleanup(&cd);
+        cleanup(&rd);
+    }
+
+    #[tokio::test]
+    async fn partials_resume_unchanged_and_an_unreadable_one_is_dropped() {
+        let (cd, rd) = (temp_dir("chk-pc"), temp_dir("chk-pr"));
+        let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+        let good = item(8_000, 3, 1);
+        let bad = item(8_000, 0xBB, 1);
+        let held_bad = item(2_000, 0xBB, 1);
+        // Half of each item arrived in an earlier session; every byte of
+        // `held_bad` arrived but was never verified (settled without a
+        // transfer).
+        rstore.write(&fp(&good), 0, &good.data[..4_000]).unwrap();
+        rstore.write(&fp(&bad), 0, &bad.data[..4_000]).unwrap();
+        rstore.write(&fp(&held_bad), 0, &held_bad.data).unwrap();
+        let up = vec![good.clone(), bad.clone(), held_bad.clone()];
+        let ccfg = CallerConfig::new("BOAT", 1, false);
+        let rcfg = ResponderConfig::new("SHORE", 1, false);
+        let (c, r) = exchange(
+            &ccfg,
+            &up,
+            Some(Inbox::all(&cstore)),
+            &rcfg,
+            Inbox::all(&rstore).checking(&readable),
+            &[],
+        )
+        .await;
+        assert_eq!(c.end, SessionEnd::Complete);
+        assert_eq!(r.end, SessionEnd::Complete);
+        let (st, rf) = (Some(CustodyStatus::Stored), Some(CustodyStatus::Refused));
+        assert_eq!(c.custody, vec![st, rf, rf]);
+        // Resume moved only the missing halves; `held_bad` moved nothing.
+        assert_eq!(c.item_bytes_sent, 8_000);
+        assert!(rstore.is_complete(&fp(&good)));
+        for it in [&bad, &held_bad] {
+            assert!(!rstore.is_complete(&fp(it)));
+            assert_eq!(files_for(&rd, it), Vec::<String>::new());
+        }
+        cleanup(&cd);
+        cleanup(&rd);
+    }
+
+    #[tokio::test]
+    async fn v0_3_responder_checks_transferred_and_deferred_items() {
+        let (kd, n0, n1) = lab_pair("v03-chk", now_secs());
+        let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+        let st = stores("v03-chk");
+        let good = item(3_000, 4, 1);
+        let bad = item(3_000, 0xBB, 1);
+        let held_bad = item(1_000, 0xBB, 1);
+        // Every byte of `held_bad` is held but unverified: a 0.3 responder
+        // settles it only once the OFFER is authenticated.
+        st.responder
+            .write(&fp(&held_bad), 0, &held_bad.data)
+            .unwrap();
+        let items = vec![good.clone(), bad.clone(), held_bad.clone()];
+        let (a, b) = duplex(1 << 16);
+        let (ar, aw) = split(a);
+        let (br, bw) = split(b);
+        let (c, r) = tokio::join!(
+            call_exchange(&ccfg, &items, None, LinkSignals::default(), ar, aw),
+            respond_exchange(
+                &rcfg,
+                Inbox::all(&st.responder).checking(&readable),
+                &[],
+                LinkSignals::default(),
+                br,
+                bw
+            ),
+        );
+        let c = c.expect("items accepted");
+        assert_eq!(c.version, Some((0, 3)));
+        assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+        assert_eq!(r.end, SessionEnd::Complete, "{}", r.end);
+        let (s, rf) = (Some(CustodyStatus::Stored), Some(CustodyStatus::Refused));
+        assert_eq!(c.custody, vec![s, rf, rf]);
+        assert!(st.responder.is_complete(&fp(&good)));
+        for it in [&bad, &held_bad] {
+            assert!(!st.responder.is_complete(&fp(it)));
+            assert_eq!(st.responder.have(&fp(it)), 0);
+        }
+        for d in &st.dirs {
+            cleanup(d);
+        }
+        cleanup(&kd);
+    }
+}
+
+// Station #223: the small store and wire helpers the first coverage report
+// (#120) showed at 0%: `ItemStore::complete_fingerprints`, `ItemStore::dir`
+// and `wire::type_name`.
+mod store_and_wire_helpers {
+    use super::super::store::{temp_dir, ItemStore};
+    use super::super::wire::{
+        self, fingerprint, type_name, BYE, CUSTODY, END, ERROR, HELLO, ITEM, OFFER, PROGRESS, WANT,
+    };
+    use std::fs;
+
+    /// Store `data` as a complete item the way a session does: write the
+    /// partial file, then finish it against its fingerprint.
+    fn store_complete(store: &ItemStore, data: &[u8]) -> wire::Fingerprint {
+        let fp = fingerprint(data);
+        store.write(&fp, 0, data).unwrap();
+        assert_eq!(
+            store.finish(&fp, data.len() as u64).unwrap(),
+            wire::CustodyStatus::Stored
+        );
+        fp
+    }
+
+    fn name_of(store: &ItemStore, fp: &wire::Fingerprint) -> String {
+        store
+            .complete_path(fp)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn dir_is_the_directory_the_store_was_opened_on() {
+        let d = temp_dir("helpers-dir");
+        let store = ItemStore::open(&d).unwrap();
+        assert_eq!(store.dir(), d.as_path());
+        // Every item path lives directly under it.
+        let fp = fingerprint(b"x");
+        assert_eq!(store.complete_path(&fp).parent(), Some(store.dir()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn complete_fingerprints_lists_only_complete_items_sorted() {
+        let d = temp_dir("helpers-fps");
+        let store = ItemStore::open(&d).unwrap();
+        assert!(store.complete_fingerprints().unwrap().is_empty());
+
+        let mut complete: Vec<wire::Fingerprint> = [&b"charlie"[..], b"alpha", b"bravo", b""]
+            .into_iter()
+            .map(|data| store_complete(&store, data))
+            .collect();
+
+        // A partial item (written, never finished) is not complete.
+        let partial = fingerprint(b"still arriving");
+        store.write(&partial, 0, b"still").unwrap();
+        assert!(d
+            .join(format!("{}.part", name_of(&store, &partial)))
+            .exists());
+
+        // Unrelated entries: metadata and temp files, names that are not
+        // exactly 32 lowercase hex digits, and a directory with an item name.
+        let some = name_of(&store, &complete[0]);
+        fs::write(d.join(format!("{some}.meta")), b"{}").unwrap();
+        fs::write(d.join(".0123.meta.tmp"), b"").unwrap();
+        fs::write(d.join("notes.txt"), b"").unwrap();
+        // Upper case of a name the store does not hold, so a case-insensitive
+        // file system (macOS, Windows) cannot fold it onto a real item.
+        let upper = name_of(&store, &fingerprint(b"not stored")).to_uppercase();
+        assert_ne!(upper, upper.to_lowercase(), "the name has hex letters");
+        fs::write(d.join(upper), b"").unwrap();
+        fs::write(d.join(&some[..31]), b"").unwrap();
+        fs::write(d.join(format!("{some}0")), b"").unwrap();
+        fs::write(d.join(format!("{}g", &some[..31])), b"").unwrap();
+        let dir_fp = fingerprint(b"a directory, not an item");
+        fs::create_dir(d.join(name_of(&store, &dir_fp))).unwrap();
+
+        complete.sort();
+        let listed = store.complete_fingerprints().unwrap();
+        assert_eq!(
+            listed, complete,
+            "only the four finished items, in byte order"
+        );
+        assert!(listed.windows(2).all(|w| w[0] < w[1]));
+        assert!(!listed.contains(&partial));
+        assert!(!listed.contains(&dir_fp));
+
+        // Finishing the partial item makes it complete.
+        store.write(&partial, 5, b" arriving").unwrap();
+        assert_eq!(
+            store.finish(&partial, 14).unwrap(),
+            wire::CustodyStatus::Stored
+        );
+        complete.push(partial);
+        complete.sort();
+        assert_eq!(store.complete_fingerprints().unwrap(), complete);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn complete_fingerprints_of_a_missing_directory_is_an_error() {
+        let d = temp_dir("helpers-gone");
+        let store = ItemStore::open(&d).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        assert!(store.complete_fingerprints().is_err());
+    }
+
+    #[test]
+    fn type_name_names_every_message_type_and_falls_back_to_unknown() {
+        let named = [
+            (HELLO, "HELLO"),
+            (OFFER, "OFFER"),
+            (WANT, "WANT"),
+            (ITEM, "ITEM"),
+            (END, "END"),
+            (CUSTODY, "CUSTODY"),
+            (BYE, "BYE"),
+            (PROGRESS, "PROGRESS"),
+            (ERROR, "ERROR"),
+        ];
+        for (t, name) in named {
+            assert_eq!(type_name(t), name, "type {t:#04x}");
+        }
+        // Every other byte is unknown, including the gaps between the
+        // defined types and the top of the range.
+        for t in 0..=u8::MAX {
+            if !named.iter().any(|(n, _)| *n == t) {
+                assert_eq!(type_name(t), "unknown", "type {t:#04x}");
+            }
+        }
+    }
+}
+
+// --- CUSTODY Stored only after the item is durable (station #251) ------------
+
+/// Station #251: every CUSTODY Stored a side writes must come after the
+/// store made that item durable. The store logs its durable points
+/// (`store::durability`, test builds only) and a writer wrapper stamps each
+/// CUSTODY frame as it leaves, on one shared sequence.
+mod custody_after_durable {
+    use super::super::store::durability;
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    /// CUSTODY frames as they left one side: records, and when.
+    type Sent = Arc<Mutex<Vec<(Vec<(u64, CustodyStatus)>, u64)>>>;
+
+    /// Passes bytes through and stamps each CUSTODY frame once its last
+    /// byte is written. A frame is type, varint length, body; from frame
+    /// `tagged_from` on (0.3: after the HELLO) every frame but ERROR also
+    /// carries a [`wire::TAG_LEN`]-byte tag after its body.
+    struct Stamp<W> {
+        inner: W,
+        buf: Vec<u8>,
+        sent: Sent,
+        frames: usize,
+        tagged_from: usize,
+    }
+
+    impl<W> Stamp<W> {
+        /// Frames below 0.3: never tagged.
+        fn untagged(inner: W, sent: Sent) -> Self {
+            Self::tagged_from(inner, sent, usize::MAX)
+        }
+
+        fn tagged_from(inner: W, sent: Sent, tagged_from: usize) -> Self {
+            Stamp {
+                inner,
+                buf: Vec::new(),
+                sent,
+                frames: 0,
+                tagged_from,
+            }
+        }
+    }
+
+    fn varint(b: &[u8]) -> Option<(u64, usize)> {
+        let mut n = 0u64;
+        for (k, &x) in b.iter().enumerate().take(10) {
+            n |= u64::from(x & 0x7f) << (7 * k);
+            if x & 0x80 == 0 {
+                return Some((n, k + 1));
+            }
+        }
+        None
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for Stamp<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = &mut *self;
+            let r = Pin::new(&mut this.inner).poll_write(cx, data);
+            if let Poll::Ready(Ok(n)) = r {
+                this.buf.extend_from_slice(&data[..n]);
+                while let Some((len, k)) = this.buf.get(1..).and_then(varint) {
+                    let body_end = 1 + k + len as usize;
+                    let tag = this.frames >= this.tagged_from && this.buf[0] != wire::ERROR;
+                    let end = body_end + if tag { wire::TAG_LEN } else { 0 };
+                    if this.buf.len() < end {
+                        break;
+                    }
+                    if this.buf[0] == wire::CUSTODY {
+                        let recs = wire::decode_custody(&this.buf[1 + k..body_end]).unwrap();
+                        let at = durability::tick();
+                        this.sent.lock().unwrap().push((recs, at));
+                    }
+                    this.buf.drain(..end);
+                    this.frames += 1;
+                }
+            }
+            r
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Every Stored record in `sent` names an item of `offered` that
+    /// `store` made durable in this session (after `start`) and before the
+    /// frame left. An item held from before is confirmed again in the
+    /// session (`confirm_offered` syncs the directory), so it counts only
+    /// for that later point. Returns how many.
+    fn check_stored_after_durable(
+        sent: &Sent,
+        offered: &[OutItem],
+        store: &ItemStore,
+        start: u64,
+    ) -> usize {
+        let mut n = 0;
+        for (recs, at) in sent.lock().unwrap().iter() {
+            for (i, st) in recs {
+                if *st != CustodyStatus::Stored {
+                    continue;
+                }
+                let fp = wire::fingerprint(&offered[*i as usize].data);
+                let times = durability::times(store.dir(), &fp);
+                assert!(
+                    times.iter().any(|t| start < *t && t < at),
+                    "CUSTODY Stored for index {i} left at {at}, durable at {times:?} (session from {start})"
+                );
+                n += 1;
+            }
+        }
+        n
+    }
+
+    async fn run(
+        ccfg: &CallerConfig,
+        up: &[OutItem],
+        cstore: &ItemStore,
+        rcfg: &ResponderConfig,
+        rstore: &ItemStore,
+        down: &[OutItem],
+    ) -> (CallerReport, ResponderReport, Sent, Sent) {
+        let (c_sent, r_sent) = (Sent::default(), Sent::default());
+        let (a, b) = duplex(1 << 20);
+        let (ar, aw) = split(a);
+        let (br, bw) = split(b);
+        let aw = Stamp::untagged(aw, c_sent.clone());
+        let bw = Stamp::untagged(bw, r_sent.clone());
+        let (c, r) = tokio::join!(
+            call_exchange(
+                ccfg,
+                up,
+                Some(Inbox::all(cstore)),
+                LinkSignals::default(),
+                ar,
+                aw
+            ),
+            respond_exchange(
+                rcfg,
+                Inbox::all(rstore),
+                down,
+                LinkSignals::default(),
+                br,
+                bw
+            )
+        );
+        (c.expect("items accepted"), r, c_sent, r_sent)
+    }
+
+    #[tokio::test]
+    async fn custody_stored_leaves_only_after_the_item_is_durable() {
+        for (name, version) in [("cad-02", wire::V0_2), ("cad-01", wire::V0_1)] {
+            let st = stores(name);
+            let dup = item(500, 4, 1);
+            let held = item(300, 2, 1);
+            let partial = item(9_000, 3, 1);
+            // Several ITEM messages, a zero-length item, an item already
+            // held (a repeat claim), a resumed partial and a duplicate.
+            let up = vec![
+                item(20_000, 1, 1),
+                item(0, 0, 1),
+                held.clone(),
+                partial.clone(),
+                dup.clone(),
+                dup.clone(),
+            ];
+            let down = vec![item(15_000, 5, 1), item(10, 6, 1), item(0, 0, 1)];
+            let fp = |it: &OutItem| wire::fingerprint(&it.data);
+            st.responder.write(&fp(&held), 0, &held.data).unwrap();
+            st.responder.finish_offered(&held.entry()).unwrap();
+            st.responder
+                .write(&fp(&partial), 0, &partial.data[..4_000])
+                .unwrap();
+            let mut ccfg = CallerConfig::new("BOAT", 1, false);
+            let mut rcfg = ResponderConfig::new("SHORE", 1, false);
+            ccfg.versions = vec![version];
+            rcfg.versions = vec![version];
+            let start = durability::tick();
+            let (c, r, c_sent, r_sent) =
+                run(&ccfg, &up, &st.caller, &rcfg, &st.responder, &down).await;
+            // Ordering first, so a CUSTODY sent too early fails here even
+            // if the session then breaks.
+            let r_claims = check_stored_after_durable(&r_sent, &up, &st.responder, start);
+            let c_claims = check_stored_after_durable(&c_sent, &down, &st.caller, start);
+            assert_eq!(c.end, SessionEnd::Complete, "{name}");
+            assert_eq!(r.end, SessionEnd::Complete, "{name}");
+            assert_eq!(c.version, Some((0, version.minor)));
+            assert!(c.all_stored(), "{name}: {:?}", c.custody);
+            assert_eq!(r_claims, up.len(), "{name}: every up item claimed Stored");
+            if version == wire::V0_2 {
+                assert!(r
+                    .outbound_custody
+                    .iter()
+                    .all(|s| *s == Some(CustodyStatus::Stored)));
+                assert_eq!(
+                    c_claims,
+                    down.len(),
+                    "{name}: every down item claimed Stored"
+                );
+            } else {
+                assert_eq!(c_claims, 0, "{name}: 0.1 is one-way");
+            }
+            for d in &st.dirs {
+                cleanup(d);
+            }
+        }
+    }
+
+    /// A 0.3 responder answers a held item from `peek_offered` while the
+    /// OFFER is not yet authenticated (a replayed first flight here). That
+    /// CUSTODY Stored must also come after the directory sync, as
+    /// `confirm_offered` does: an item renamed in a session that crashed
+    /// before `dir-synced` may not be on disk yet.
+    #[tokio::test]
+    async fn unauthenticated_0_3_answer_for_a_held_item_comes_after_the_sync() {
+        let (kd, n0, n1) = lab_pair("cad-03", now_secs());
+        let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+        let held = item(200, 8, 1);
+        let up = vec![held.clone()];
+        // The caller's first flight (HELLO and OFFER), recorded off the link.
+        let mut flight = Vec::new();
+        let _ = call_exchange(
+            &ccfg,
+            &up,
+            None,
+            LinkSignals::default(),
+            &b""[..],
+            &mut flight,
+        )
+        .await;
+        let dir = temp_dir("cad-03");
+        let store = ItemStore::open(&dir).unwrap();
+        let fp = wire::fingerprint(&held.data);
+        store.write(&fp, 0, &held.data).unwrap();
+        assert_eq!(
+            store.finish_offered(&held.entry()).unwrap(),
+            CustodyStatus::Stored
+        );
+        let sent = Sent::default();
+        let start = durability::tick();
+        let rep = respond_exchange(
+            &rcfg,
+            Inbox::all(&store),
+            &[],
+            LinkSignals::default(),
+            &flight[..],
+            Stamp::tagged_from(Vec::new(), sent.clone(), 1),
+        )
+        .await;
+        assert_eq!(rep.version, Some((0, 3)));
+        assert_eq!(rep.peer_auth, PeerAuthStatus::Unauthenticated);
+        assert_eq!(check_stored_after_durable(&sent, &up, &store, start), 1);
+        cleanup(&dir);
+        cleanup(&kd);
+    }
+}
+
+// --- station #339: lab-keygen ------------------------------------------------------------
+
+#[test]
+fn keygen_is_lab_only_never_replaces_and_returns_only_the_public_entry() {
+    let d = temp_dir("keygen");
+    let e = super::keydir::keygen(&d, "N0", LabMode::NotLab, 1000).unwrap_err();
+    assert!(e.contains("outside lab mode"), "{e}");
+    assert!(!d.join("N0.secret").exists());
+    let public = super::keydir::keygen(&d, "N0", LabMode::Lab, 1000).unwrap();
+    assert_eq!(public, std::fs::read_to_string(d.join("N0.pub")).unwrap());
+    let secret = std::fs::read_to_string(d.join("N0.secret")).unwrap();
+    let hex = secret
+        .lines()
+        .find_map(|l| l.strip_prefix("secret "))
+        .unwrap();
+    assert!(!public.contains(hex), "the secret is never returned");
+    assert!(public.contains("not_after 605800"), "{public}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(d.join("N0.secret"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let e = super::keydir::keygen(&d, "N0", LabMode::Lab, 2000).unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    assert_eq!(public, std::fs::read_to_string(d.join("N0.pub")).unwrap());
+    // #443 review B1: a lone N1.pub (a copy, or its secret deleted) is
+    // refused before anything is written, so no unmatched pair is left.
+    std::fs::write(d.join("N1.pub"), public.replace("station N0", "station N1")).unwrap();
+    let e = super::keydir::keygen(&d, "N1", LabMode::Lab, 2000).unwrap_err();
+    assert!(e.contains("N1.pub: exists without N1.secret"), "{e}");
+    assert!(e.contains("move it aside first"), "{e}");
+    assert!(
+        !d.join("N1.secret").exists(),
+        "no secret beside the lone .pub"
+    );
+    cleanup(&d);
+}
+
+/// #443 review B1, the `LabKeys::open` path: a Station whose own `.pub` is
+/// there without its secret refuses to start and writes no secret, so the
+/// operator can move the `.pub` aside and start again cleanly.
+#[test]
+fn lone_own_pub_is_refused_and_no_secret_is_written() {
+    let d = temp_dir("lone-pub");
+    let public = super::keydir::keygen(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    std::fs::remove_file(d.join("N0.secret")).unwrap();
+    let e = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap_err();
+    assert!(e.contains("N0.pub: exists without N0.secret"), "{e}");
+    assert!(!d.join("N0.secret").exists());
+    assert_eq!(public, std::fs::read_to_string(d.join("N0.pub")).unwrap());
+    // Moved aside, the next start makes a fresh pair that opens.
+    std::fs::rename(d.join("N0.pub"), d.join("N0.pub.old")).unwrap();
+    LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    cleanup(&d);
+}
+
+/// Two Stations each make a key with `keygen` on their own machine, swap
+/// only the printed public entries, and authenticate at 0.3.
+#[tokio::test]
+async fn two_stations_set_up_with_keygen_authenticate() {
+    let (d0, d1) = (temp_dir("keygen-n0"), temp_dir("keygen-n1"));
+    let now = now_secs();
+    let p0 = super::keydir::keygen(&d0, "N0", LabMode::Lab, now).unwrap();
+    let p1 = super::keydir::keygen(&d1, "N1", LabMode::Lab, now).unwrap();
+    std::fs::write(d0.join("N1.pub"), p1).unwrap();
+    std::fs::write(d1.join("N0.pub"), p0).unwrap();
+    let n0 = LabKeys::open(&d0, "N0", LabMode::Lab, now).unwrap();
+    let n1 = LabKeys::open(&d1, "N1", LabMode::Lab, now).unwrap();
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    let st = stores("keygen");
+    let items = vec![item(500, 1, 1)];
+    let (c, r) = relayed(&ccfg, &items, &st.caller, &rcfg, &st.responder, &[], pass()).await;
+    assert_eq!(c.end, SessionEnd::Complete, "{}", c.end);
+    assert_eq!(c.version, Some((0, 3)));
+    assert_eq!(c.peer_auth, authed(&n1));
+    assert_eq!(r.peer_auth, authed(&n0));
+    assert!(c.all_stored());
+    cleanup(&d0);
+    cleanup(&d1);
+}
+
+// --- daemon responder: run_responder against a fake TNC (#224) -----------------------
+
+/// A Mercury-like TNC on two loopback ports: control on P, data on P+1.
+async fn tnc_ports() -> (tokio::net::TcpListener, tokio::net::TcpListener) {
+    loop {
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = control.local_addr().unwrap().port();
+        if let Some(next) = port.checked_add(1) {
+            if let Ok(data) = tokio::net::TcpListener::bind(("127.0.0.1", next)).await {
+                return (control, data);
+            }
+        }
+    }
+}
+
+/// One `\r`-terminated TNC command, without the `\r`.
+async fn tnc_cmd<R: tokio::io::AsyncBufRead + Unpin>(control: &mut R) -> String {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        control.read_until(b'\r', &mut line),
+    )
+    .await
+    .expect("a TNC command in time")
+    .unwrap();
+    String::from_utf8(line)
+        .unwrap()
+        .trim_end_matches('\r')
+        .to_string()
+}
+
+/// The daemon's settings for a responder named N1 on `tnc_port`.
+fn daemon_config(store_dir: &Path, tnc_port: u16) -> OcpConfig {
+    let mut c = OcpConfig::from_vars(&HashMap::new(), store_dir).unwrap();
+    c.mode = OcpMode::Responder;
+    c.tnc_port = tnc_port;
+    c.mycall = "N1".into();
+    c.store_dir = store_dir.to_path_buf();
+    c.band = 1;
+    c.accepted_bands = [true; 4];
+    c
+}
+
+#[tokio::test]
+async fn run_responder_returns_when_the_store_cannot_open() {
+    // AC1: the store directory sits under a regular file, so it cannot be
+    // created. The responder gives up before it touches the TNC.
+    let dir = temp_dir("resp-nostore");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    let (ctl_l, _data_l) = tnc_ports().await;
+    let port = ctl_l.local_addr().unwrap().port();
+
+    let task = tokio::spawn(super::run_responder(daemon_config(
+        &file.join("store"),
+        port,
+    )));
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("run_responder returned")
+        .expect("and did not panic");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), ctl_l.accept())
+            .await
+            .is_err(),
+        "no TNC connection without a store"
+    );
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn run_responder_returns_when_lab_link_keys_cannot_load() {
+    // The second early return: the store opens, but the lab link keys do
+    // not, so the responder stops before it touches the TNC.
+    let dir = temp_dir("resp-nokeys");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    let (ctl_l, _data_l) = tnc_ports().await;
+    let port = ctl_l.local_addr().unwrap().port();
+
+    // Keys named outside lab mode are refused, and in lab mode a key
+    // directory under a regular file cannot be created.
+    let mut outside_lab = daemon_config(&dir.join("store-a"), port);
+    outside_lab.lab_keys = Some(dir.join("keys"));
+    let mut bad_dir = daemon_config(&dir.join("store-b"), port);
+    bad_dir.lab = true;
+    bad_dir.lab_keys = Some(file.join("keys"));
+    for cfg in [outside_lab, bad_dir] {
+        assert!(cfg.load_lab_keys().is_err());
+        let store_dir = cfg.store_dir.clone();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::spawn(super::run_responder(cfg)),
+        )
+        .await
+        .expect("run_responder returned")
+        .expect("and did not panic");
+        assert!(store_dir.is_dir(), "the store opened first");
+    }
+    assert!(!dir.join("keys").exists(), "no keys made outside lab mode");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), ctl_l.accept())
+            .await
+            .is_err(),
+        "no TNC connection without link keys"
+    );
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn run_responder_takes_one_item_from_an_inbound_session() {
+    // AC2: one inbound call over the fake TNC delivers one item. It ends
+    // complete in the store with one custody-given line, then the test
+    // aborts the daemon task.
+    let dir = temp_dir("resp-daemon");
+    let store_dir = dir.join("ocp-store");
+    let log = dir.join("ocp-custody-given.jsonl");
+    let (ctl_l, data_l) = tnc_ports().await;
+    let port = ctl_l.local_addr().unwrap().port();
+    let it = item(3_000, 7, 1);
+    let fp = wire::fingerprint(&it.data);
+
+    let daemon = tokio::spawn(super::run_responder(daemon_config(&store_dir, port)));
+
+    let (c, _) = tokio::time::timeout(Duration::from_secs(20), ctl_l.accept())
+        .await
+        .expect("the responder dialled the TNC")
+        .unwrap();
+    let mut control = tokio::io::BufReader::new(c);
+    assert_eq!(tnc_cmd(&mut control).await, "MYCALL N1");
+    assert_eq!(tnc_cmd(&mut control).await, "LISTEN ON");
+    let (data, _) = tokio::time::timeout(Duration::from_secs(20), data_l.accept())
+        .await
+        .expect("the responder opened the data port")
+        .unwrap();
+
+    // A Station calls in: the TNC reports it, and the caller speaks OCP on
+    // the data connection.
+    control
+        .get_mut()
+        .write_all(b"CONNECTED N0 N1 2300\r")
+        .await
+        .unwrap();
+    let (r, w) = data.into_split();
+    let ccfg = CallerConfig::new("N0", 1, false);
+    let rep = tokio::time::timeout(
+        Duration::from_secs(20),
+        call(
+            &ccfg,
+            std::slice::from_ref(&it),
+            LinkSignals::default(),
+            r,
+            w,
+        ),
+    )
+    .await
+    .expect("the session ended")
+    .expect("the item was accepted");
+    assert_eq!(rep.end, SessionEnd::Complete);
+    assert!(rep.all_stored(), "{:?}", rep.custody);
+    assert_eq!(rep.peer_station.as_deref(), Some("N1"));
+
+    // The session handler has returned (and written the log) when the
+    // daemon asks the TNC to hang up.
+    assert_eq!(tnc_cmd(&mut control).await, "DISCONNECT");
+    control
+        .get_mut()
+        .write_all(b"DISCONNECTED\r")
+        .await
+        .unwrap();
+    // It then opens a fresh data connection for the next call.
+    let _next = tokio::time::timeout(Duration::from_secs(20), data_l.accept())
+        .await
+        .expect("the responder reopened the data port")
+        .unwrap();
+    daemon.abort();
+    assert!(daemon.await.unwrap_err().is_cancelled());
+
+    let store = ItemStore::open(&store_dir).unwrap();
+    assert!(store.is_complete(&fp));
+    assert_eq!(store.read_complete(&fp).unwrap(), it.data);
+    assert_eq!(store.complete_fingerprints().unwrap(), [fp]);
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let rec: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(rec["fp"], hex);
+    assert_eq!(rec["peer"], "N0");
+    assert_eq!(rec["direction"], "answered");
+    assert_eq!(rec["repeat"], false);
+    assert_eq!(rec["status"], CustodyStatus::Stored as u8);
+    cleanup(&dir);
 }

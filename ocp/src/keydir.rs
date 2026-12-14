@@ -23,6 +23,13 @@
 //!   secret <64 hex>
 //! ```
 //!
+//! During a rotation (station #336, ADR-026 §1) a Station publishes its old
+//! and new key in one `NAME.pub`, one record after the other, each starting
+//! with the magic line. A peer then accepts either key id in a HELLO while
+//! that key is valid ([`LabKeys::peer_key`]), and calls the Station with
+//! the key valid longest ([`LabKeys::peer`]). An expired key counts as
+//! unknown.
+//!
 //! `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key,
 //! in hex. The secret is never printed: not in logs, errors or `Debug`.
 //!
@@ -32,6 +39,28 @@
 //! fixes it (station #337). On other targets the check is skipped: Windows
 //! ACLs are not inspected, so there the directory's own access rights are
 //! the only protection. Keep lab key directories in a per-user location.
+//!
+//! Our own key is checked at [`LabKeys::open`] too (station #373): once
+//! `now` is past its `not_after` (one week after it was made), the pair is
+//! moved aside as `NAME.pub.expired-<date>` and `NAME.secret.expired-<date>`
+//! (UTC date of `now`; `.2`, `.3`, ... if that name is taken) and a fresh
+//! pair is made, with one line on stderr saying so. Lab keys are throwaway
+//! and only ever load in lab mode, so remaking is safe, and it keeps a lab
+//! Station that runs past a week from presenting a key every peer rejects
+//! as expired. Peers need the new `NAME.pub` copied to them, as for any new
+//! lab key.
+//!
+//! A `NAME.secret` without its `NAME.pub` (writing the `.pub` failed after
+//! the secret was written, or the file was removed) is repaired at
+//! [`LabKeys::open`] (station #374): the `.pub` is rebuilt from the secret,
+//! with `not_after` one week after the secret file's modification time,
+//! and one line on stderr says so. That is when the secret was made unless
+//! the directory was copied without keeping modification times, which
+//! restarts the week. An existing `.pub` that does not match its secret is
+//! still refused, naming the file. Each file is written to a temp file,
+//! synced and hard-linked into place, so a failed write leaves no empty or
+//! truncated key file (#374 review N1) and a key file is never replaced,
+//! even by a second start at the same moment (#436 review B1).
 //!
 //! Analogy: before the harbour office prints call sign cards, each boat in
 //! a practice run writes its own card for the day and hands copies round.
@@ -96,7 +125,8 @@ pub struct LabKeys {
     station: String,
     key_id: String,
     own: LinkKey,
-    peers: HashMap<String, PeerKey>,
+    /// Every published key of each peer (more than one during a rotation).
+    peers: HashMap<String, Vec<PeerKey>>,
 }
 
 impl fmt::Debug for LabKeys {
@@ -113,9 +143,11 @@ impl fmt::Debug for LabKeys {
 
 impl LabKeys {
     /// Load the lab key directory `dir` for `station`, making a throwaway
-    /// key pair first if `station` has none there yet. Refused outside lab
-    /// mode. Every `*.pub` file other than our own is a peer key; a file
-    /// that does not parse is an error, never skipped.
+    /// key pair first if `station` has none there yet, or if its own key
+    /// is past `not_after` at `now` (the old pair is kept, see the module
+    /// docs). Refused outside lab mode. Every `*.pub` file other than our
+    /// own is a peer key; a file that does not parse is an error, never
+    /// skipped.
     pub fn open(dir: &Path, station: &str, mode: LabMode, now: u64) -> Result<Arc<Self>, String> {
         if mode != LabMode::Lab {
             return Err("lab link keys are refused outside lab mode".into());
@@ -123,16 +155,25 @@ impl LabKeys {
         check_station_name(station)?;
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let secret_path = dir.join(format!("{station}.secret"));
+        finish_retire(dir, station)?;
         if !secret_path.exists() {
             generate(dir, station, now + DEFAULT_VALID_SECS)?;
+        } else if !pub_path(dir, station).exists() {
+            rebuild_pub(dir, station)?;
         }
-        let own = read_secret(&secret_path, station)?;
-        let own_pub = read_pub(&dir.join(format!("{station}.pub")))?;
-        if own_pub.station != station || own_pub.public != own.public_bytes() {
-            return Err(format!(
-                "{}: does not match {station}.secret",
-                dir.join(format!("{station}.pub")).display()
-            ));
+        let (mut own, mut own_pub) = read_own(dir, station)?;
+        if now > own_pub.not_after {
+            let moved = retire(dir, station, now)?;
+            generate(dir, station, now + DEFAULT_VALID_SECS)?;
+            (own, own_pub) = read_own(dir, station)?;
+            eprintln!(
+                "OCP lab link key for {station} expired {}: kept as {}; new key {} valid until {} \
+                 (copy {station}.pub to the peers)",
+                utc_date(moved.0),
+                moved.1.display(),
+                own_pub.key_id,
+                utc_date(own_pub.not_after)
+            );
         }
         let mut peers = HashMap::new();
         let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -141,11 +182,12 @@ impl LabKeys {
             if path.extension().and_then(|x| x.to_str()) != Some("pub") {
                 continue;
             }
-            let k = read_pub(&path)?;
-            if k.station == station {
+            let keys = read_pubs(&path)?;
+            let name = keys[0].station.clone();
+            if name == station {
                 continue;
             }
-            if peers.insert(k.station.clone(), k).is_some() {
+            if peers.insert(name, keys).is_some() {
                 return Err(format!("{}: station listed twice", path.display()));
             }
         }
@@ -170,14 +212,184 @@ impl LabKeys {
         &self.own
     }
 
-    /// The published key of `station`, if present and not expired at `now`.
+    /// The key to call `station` with: of its published keys not expired
+    /// at `now`, the one valid longest (during a rotation, the new one).
+    /// `Expired` when it has keys but all are expired.
     pub fn peer(&self, station: &str, now: u64) -> Result<&PeerKey, KeyLookup> {
-        let k = self.peers.get(station).ok_or(KeyLookup::Unknown)?;
+        let keys = self.peers.get(station).ok_or(KeyLookup::Unknown)?;
+        keys.iter()
+            .filter(|k| now <= k.not_after)
+            .max_by_key(|k| k.not_after)
+            .ok_or(KeyLookup::Expired)
+    }
+
+    /// The published key `key_id` of `station`, as named in its HELLO
+    /// (station #336): during a rotation either key authenticates while it
+    /// is valid. An expired key counts as unknown (ADR-026 §5), reported as
+    /// `Expired`.
+    pub fn peer_key(&self, station: &str, key_id: &str, now: u64) -> Result<&PeerKey, KeyLookup> {
+        let k = self
+            .peers
+            .get(station)
+            .and_then(|keys| keys.iter().find(|k| k.key_id == key_id))
+            .ok_or(KeyLookup::Unknown)?;
         if now > k.not_after {
             return Err(KeyLookup::Expired);
         }
         Ok(k)
     }
+}
+
+/// Write the missing `NAME.pub` for an existing `NAME.secret`: the same
+/// key, `not_after` one week after the secret file was last modified. For a
+/// file `generate` wrote that is its creation, so a rebuild does not extend
+/// the key's life, unless the directory was copied without keeping
+/// modification times (#374 review N2). Logs one line; never the secret.
+fn rebuild_pub(dir: &Path, station: &str) -> Result<(), String> {
+    let secret_path = dir.join(format!("{station}.secret"));
+    let key = read_secret(&secret_path, station)?;
+    let made = fs::metadata(&secret_path)
+        .and_then(|m| m.modified())
+        .map_err(|e| format!("{}: {e}", secret_path.display()))?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let not_after = made.saturating_add(DEFAULT_VALID_SECS);
+    let public = key.public_bytes();
+    let id = key_id(&public);
+    let text = format!(
+        "{PUB_MAGIC}\nstation {station}\nkey_id {id}\npublic {}\nnot_after {not_after}\n",
+        hex(&public)
+    );
+    let path = pub_path(dir, station);
+    write_new(&path, text.as_bytes(), false)?;
+    eprintln!(
+        "OCP lab link key for {station}: {} was missing, rebuilt from {} (key {id}, valid until {})",
+        path.display(),
+        secret_path.display(),
+        utc_date(not_after)
+    );
+    Ok(())
+}
+
+/// Our own secret and its record in our published key file, which may
+/// also list another key of ours during a rotation (station #336).
+fn read_own(dir: &Path, station: &str) -> Result<(LinkKey, PeerKey), String> {
+    let own = read_secret(&dir.join(format!("{station}.secret")), station)?;
+    let pub_path = pub_path(dir, station);
+    let own_pub = read_pubs(&pub_path)?
+        .into_iter()
+        .find(|k| k.station == station && k.public == own.public_bytes())
+        .ok_or_else(|| format!("{}: does not match {station}.secret", pub_path.display()))?;
+    Ok((own, own_pub))
+}
+
+/// Move an expired own key pair aside as `NAME.pub.expired-<date>` and
+/// `NAME.secret.expired-<date>` (`now`'s UTC date, then `.2`, `.3`, ...
+/// while the name is taken). The `.pub` goes first; a crash in between
+/// leaves the secret without its `.pub`, which [`finish_retire`] completes
+/// at the next start. Returns the old `not_after` and where the secret went.
+fn retire(dir: &Path, station: &str, now: u64) -> Result<(u64, PathBuf), String> {
+    let old = read_own(dir, station)?.1.not_after;
+    let date = utc_date(now);
+    let free = |n: u32| {
+        let tag = if n == 1 {
+            format!("expired-{date}")
+        } else {
+            format!("expired-{date}.{n}")
+        };
+        let p = dir.join(format!("{station}.pub.{tag}"));
+        let s = dir.join(format!("{station}.secret.{tag}"));
+        (!p.exists() && !s.exists()).then_some((p, s))
+    };
+    let (p, s) = (1..).find_map(free).expect("some suffix is free");
+    let mv = |from: PathBuf, to: &Path| {
+        fs::rename(&from, to).map_err(|e| format!("{}: {e}", from.display()))
+    };
+    mv(pub_path(dir, station), &p)?;
+    mv(dir.join(format!("{station}.secret")), &s)?;
+    Ok((old, s))
+}
+
+/// Finish a [`retire`] that stopped between its two renames: `NAME.secret`
+/// is there, `NAME.pub` is not, and a `NAME.pub.expired-<tag>` holds the
+/// secret's own key. The secret then follows it to `NAME.secret.expired-<tag>`,
+/// and `open` goes on to make a fresh pair. In any other state this does
+/// nothing (a missing `.pub` with no matching retired one is rebuilt from
+/// the secret instead, [`rebuild_pub`]).
+fn finish_retire(dir: &Path, station: &str) -> Result<(), String> {
+    let secret_path = dir.join(format!("{station}.secret"));
+    if !secret_path.exists() || pub_path(dir, station).exists() {
+        return Ok(());
+    }
+    let public = read_secret(&secret_path, station)?.public_bytes();
+    let prefix = format!("{station}.pub.expired-");
+    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        let Some(tag) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let retired = dir.join(&name);
+        // Its name ends in the tag, so only its key is compared.
+        let holds_ours = fs::read_to_string(&retired).ok().is_some_and(|t| {
+            fields(&t, PUB_MAGIC).and_then(|f| f.get("public").and_then(|v| parse_key(v)))
+                == Some(public)
+        });
+        if !holds_ours {
+            continue;
+        }
+        let to = dir.join(format!("{station}.secret.expired-{tag}"));
+        if to.exists() {
+            return Err(format!(
+                "{}: cannot finish retiring the expired key, {} exists",
+                secret_path.display(),
+                to.display()
+            ));
+        }
+        fs::rename(&secret_path, &to).map_err(|e| format!("{}: {e}", secret_path.display()))?;
+        eprintln!(
+            "OCP lab link key for {station}: finished retiring the expired key interrupted \
+             after {}: secret kept as {}",
+            retired.display(),
+            to.display()
+        );
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// `YYYY-MM-DD` (UTC) of unix seconds; the plain number if out of range.
+fn utc_date(secs: u64) -> String {
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok())
+        .map(|t| t.date().to_string())
+        .unwrap_or_else(|| secs.to_string())
+}
+
+/// Make a fresh lab key pair for `station` in `dir` (station #339): the
+/// `lab-keygen` example's work. Refused outside lab mode, and refused if
+/// `station.secret` already exists (it never replaces a key). Writes
+/// `station.secret` (mode 0600) and `station.pub`, valid for one week from
+/// `now`, and returns the text of `station.pub` to hand to the peers. The
+/// secret is never returned or printed.
+pub fn keygen(dir: &Path, station: &str, mode: LabMode, now: u64) -> Result<String, String> {
+    if mode != LabMode::Lab {
+        return Err("lab link keys are refused outside lab mode".into());
+    }
+    check_station_name(station)?;
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let secret_path = dir.join(format!("{station}.secret"));
+    if secret_path.exists() {
+        return Err(format!(
+            "{}: already exists; a lab key is never replaced (move it aside first)",
+            secret_path.display()
+        ));
+    }
+    generate(dir, station, now + DEFAULT_VALID_SECS)?;
+    let path = pub_path(dir, station);
+    fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// `lab-` and the first 8 bytes of SHA-256 over the public key, in hex.
@@ -188,8 +400,34 @@ pub fn key_id(public: &[u8; KEY_LEN]) -> String {
 
 /// Write a fresh throwaway key pair for `station` into `dir`:
 /// `station.secret` (mode 0600, written first) and `station.pub`.
+///
+/// Refused before anything is written if `station.pub` is already there
+/// without its secret (station #443 review B1): writing a new secret beside
+/// it would leave a pair that never matches, so every later start or
+/// `keygen` would fail. Retiring moves the `.pub` first, so a lone `.pub`
+/// is never left by a crash; it is an operator's copy or a deleted secret.
 fn generate(dir: &Path, station: &str, not_after: u64) -> Result<(), String> {
-    let mut secret = x25519_dalek::StaticSecret::random().to_bytes();
+    let pub_file = pub_path(dir, station);
+    if pub_file.exists() {
+        return Err(format!(
+            "{}: exists without {station}.secret; a lab key is never replaced \
+             (move it aside first)",
+            pub_file.display()
+        ));
+    }
+    let secret = x25519_dalek::StaticSecret::random().to_bytes();
+    write_pair(dir, station, secret, not_after)
+}
+
+/// Write the key pair for `secret` as `station.secret` (mode 0600, written
+/// first) and `station.pub`. [`generate`] passes a fresh secret; the 0.3
+/// test vectors (station #338) pass fixed ones.
+pub(crate) fn write_pair(
+    dir: &Path,
+    station: &str,
+    mut secret: [u8; KEY_LEN],
+    not_after: u64,
+) -> Result<(), String> {
     let key = LinkKey::from_secret_bytes(secret);
     let mut text = format!(
         "{SECRET_MAGIC}\nstation {station}\nsecret {}\n",
@@ -212,7 +450,22 @@ fn generate(dir: &Path, station: &str, not_after: u64) -> Result<(), String> {
     write_new(&dir.join(format!("{station}.pub")), text.as_bytes(), false)
 }
 
-fn write_new(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+/// Write `bytes` as a new file at `path`, never over an existing one, so
+/// that `path` either does not exist or holds all of `bytes`. The bytes go
+/// to a temp file with a name no other writer uses ([`tmp_path`]), are
+/// synced, and the temp file is then published with a hard link to `path`,
+/// which fails if `path` already exists, even when another start of the
+/// same Station creates it at the same moment (#436 review B1). The temp
+/// name is removed whatever happens, and the directory is synced. A write
+/// that fails part way (a full disk, a crash) leaves no empty or truncated
+/// `NAME.pub` or `NAME.secret` behind to fail every later start (#374
+/// review N1). `private` makes it mode 0600, else 0644.
+pub(crate) fn write_new(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    if path.exists() {
+        return Err(err(std::io::ErrorKind::AlreadyExists.into()));
+    }
+    let tmp = tmp_path(path);
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -222,18 +475,85 @@ fn write_new(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     let _ = private;
-    let mut f = o
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(bytes)
-        .and_then(|_| f.sync_all())
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let written = o.open(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    linked.map_err(err)?;
+    sync_parent(path).map_err(err)
 }
 
-fn read_pub(path: &Path) -> Result<PeerKey, String> {
+/// `<path>.tmp.<pid>.<n>`: where [`write_new`] writes before publishing.
+/// The process id and a per-process counter keep two writers (two starts
+/// on one key directory, or two threads) off each other's temp file. Its
+/// extension is never `pub`, so one left by a crash is never read as a
+/// peer key; it is harmless and is not removed.
+fn tmp_path(path: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp.{}.{n}", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// Sync the directory holding `path`, so a rename into it is durable.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+        fs::File::open(dir.unwrap_or(Path::new(".")))?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Every key record in a `.pub` file (station #336: during a rotation a
+/// Station publishes its old and new key in one file, each record starting
+/// with the magic line). All records must name the file's station, and no
+/// key id may repeat.
+fn read_pubs(path: &Path) -> Result<Vec<PeerKey>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bad = |why: &str| format!("{}: {why}", path.display());
-    let f = fields(&text, PUB_MAGIC).ok_or_else(|| bad("not a lab link key file"))?;
+    let mut records: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.trim_end() == PUB_MAGIC {
+            records.push(String::new());
+        } else if records.is_empty() && !line.trim().is_empty() {
+            return Err(bad("not a lab link key file"));
+        }
+        if let Some(r) = records.last_mut() {
+            r.push_str(line);
+            r.push('\n');
+        }
+    }
+    if records.is_empty() {
+        return Err(bad("not a lab link key file"));
+    }
+    let mut keys: Vec<PeerKey> = Vec::new();
+    for r in &records {
+        let k = parse_pub(path, r)?;
+        if keys.iter().any(|x| x.key_id == k.key_id) {
+            return Err(bad("key_id listed twice"));
+        }
+        keys.push(k);
+    }
+    Ok(keys)
+}
+
+/// One key record of a `.pub` file.
+fn parse_pub(path: &Path, text: &str) -> Result<PeerKey, String> {
+    let bad = |why: &str| format!("{}: {why}", path.display());
+    let f = fields(text, PUB_MAGIC).ok_or_else(|| bad("not a lab link key file"))?;
     let station = f
         .get("station")
         .ok_or_else(|| bad("no station"))?

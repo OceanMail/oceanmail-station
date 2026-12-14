@@ -46,6 +46,37 @@ install_man8() { # $1 = root, $2 = page name: compressed the Debian way
     chmod 0644 "$1/usr/share/man/man8/$2.8.gz"
 }
 
+# Debian changelog date: SOURCE_DATE_EPOCH, else the commit time, so a rebuild
+# of the same commit gives the same changelog.Debian.gz.
+CHANGELOG_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$REPO_ROOT" log -1 --format=%ct 2>/dev/null || date +%s)}"
+CHANGELOG_DATE="$(LC_ALL=C date -u -R -d "@$CHANGELOG_EPOCH")"
+
+install_changelog() { # $1 = root, $2 = package, $3 = version, $4 = entry text
+    printf '%s (%s) trixie; urgency=medium\n\n  * %s\n\n -- %s  %s\n' \
+        "$2" "$3" "$4" "$MAINTAINER" "$CHANGELOG_DATE" \
+        | gzip -9n > "$1/usr/share/doc/$2/changelog.Debian.gz"
+    chmod 0644 "$1/usr/share/doc/$2/changelog.Debian.gz"
+}
+
+deb_license_text() { # $1 = license file: copyright-format continuation lines
+    sed -e 's/[[:space:]]*$//' -e 's/^$/./' -e 's/^/ /' "$1"
+}
+
+install_oceanmail_copyright() { # $1 = root, $2 = package, $3 = optional Comment
+    {
+        printf '%s\n' \
+            'Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/' \
+            'Upstream-Name: OceanMail Station' \
+            'Source: https://github.com/OceanMail/oceanmail-station'
+        if [ -n "${3:-}" ]; then printf 'Comment: %s\n' "$3"; fi
+        printf '\n%s\n' 'Files: *'
+        printf '%s\n' 'Copyright: OceanMail contributors' 'License: AGPL-3.0-only' ''
+        printf '%s\n' 'License: AGPL-3.0-only'
+        deb_license_text "$REPO_ROOT/LICENSE"
+    } > "$1/usr/share/doc/$2/copyright"
+    chmod 0644 "$1/usr/share/doc/$2/copyright"
+}
+
 shlib_depends() { # absolute paths of ELF binaries -> Depends value
     local d
     d="$(mktemp -d)"
@@ -65,6 +96,9 @@ build_deb() { # $1 = root dir
 # Enable-by-default units, the way dh_installsystemd does it: enabled on first
 # install, the admin's enable/disable choice kept across upgrades and across
 # remove + reinstall (deb-systemd-helper keeps that state until purge).
+# deb-systemd-helper comes from init-system-helpers, which is Essential, so no
+# package lists it in Depends (Debian policy 3.5; lintian E
+# depends-on-essential-package-without-using-version, station #466).
 dsh_postinst() { # units...
     local u
     for u in "$@"; do cat <<SNIPPET
@@ -112,6 +146,9 @@ install_common "$R" oceanmail-station
 for bin in oceanmail-station oceanmail-ocp oceanmail-device-pairing; do
     install -D -m 0755 "$REPO_ROOT/target/release/$bin" "$R/usr/bin/$bin"
 done
+for page in oceanmail-ocp oceanmail-device-pairing; do
+    install_man8 "$R" "$page"
+done
 install -D -m 0644 "$PKG_DIR/units/oceanmail-station.service" "$R/usr/lib/systemd/system/oceanmail-station.service"
 install -D -m 0644 "$PKG_DIR/etc/oceanmail-station.default" "$R/etc/default/oceanmail-station"
 install -D -m 0644 /dev/stdin "$R/usr/lib/sysusers.d/oceanmail-station.conf" <<'SYSUSERS'
@@ -127,7 +164,7 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: $(shlib_depends "$R/usr/bin/oceanmail-station"), postfix, systemd, init-system-helpers
+Depends: $(shlib_depends "$R/usr/bin/oceanmail-station"), postfix, systemd
 Description: OceanMail Station service (laboratory build)
  Station queue observer, loopback-only API and delivery-evidence tools.
  Laboratory build: production storage encryption and per-user key
@@ -168,6 +205,9 @@ fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
 dsh_postrm "$R" oceanmail-station.service
+install_changelog "$R" oceanmail-station "$STATION_VERSION-$DEB_REVISION" "Lab build of OceanMail Station from git $GIT_REV."
+install_oceanmail_copyright "$R" oceanmail-station \
+    "The binaries statically link third-party Rust crates under their own licenses, listed in Cargo.lock at the git revision in SOURCE. See LICENSING.md: this file does not clear third-party binary redistribution."
 build_deb "$R"
 
 # ---------------------------------------------------------------- radio units
@@ -223,6 +263,8 @@ if [ "$1" = remove ]; then
 fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
+install_changelog "$R" oceanmail-station-radio "$RADIO_VERSION" "Lab build of OceanMail Station radio units from git $GIT_REV."
+install_oceanmail_copyright "$R" oceanmail-station-radio
 build_deb "$R"
 
 # ---------------------------------------------------------------- mail path
@@ -248,7 +290,7 @@ Architecture: all
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, systemd, init-system-helpers
+Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, systemd
 Description: OceanMail Station mail path (Postfix to OCP over Mercury)
  Wires Postfix to OCP (OceanMail Custody Protocol) over the Mercury TNC,
  the mail path between Stations. oceanmail-station-setup sets the
@@ -286,6 +328,8 @@ fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
 dsh_postrm "$R" oceanmail-ocp.service
+install_changelog "$R" oceanmail-station-mail "$MAIL_VERSION" "Lab build of OceanMail Station mail tools from git $GIT_REV."
+install_oceanmail_copyright "$R" oceanmail-station-mail
 build_deb "$R"
 
 # ---------------------------------------------------------------- mercury
@@ -302,6 +346,16 @@ if [ "${BUILD_MERCURY:-0}" = 1 ]; then
     install_common "$R" mercury
     make -C "$WORK/mercury" install DESTDIR="$R" prefix=/usr PREFIX=/usr
     test -x "$R/usr/bin/mercury"
+    # Upstream's make install leaves the binary unstripped and man pages
+    # uncompressed; do what dh_strip and dh_compress would (station #467).
+    find "$R/usr" -type f -print0 | while IFS= read -r -d '' f; do
+        if [ "$(head -c 4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ]; then
+            strip --strip-unneeded --remove-section=.comment --remove-section=.note "$f"
+        fi
+    done
+    if [ -d "$R/usr/share/man" ]; then
+        find "$R/usr/share/man" -type f ! -name '*.gz' -exec gzip -9n {} +
+    fi
     install -m 0644 "$WORK/mercury/LICENSE" "$R/usr/share/doc/mercury/LICENSE"
     printf '%s %s\n' "$MERCURY_TAG" "$MERCURY_SHA" > "$R/usr/share/doc/mercury/SOURCE"
     cat > "$R/DEBIAN/control" <<CONTROL
@@ -317,6 +371,50 @@ Description: HF modem for store-and-forward communication (OceanMail build)
  Unmodified Rhizomatica Mercury $MERCURY_TAG ($MERCURY_SHA), command-line
  daemon only, built with upstream make install for OceanMail Stations.
 CONTROL
+    install_changelog "$R" mercury "$MERCURY_VERSION" \
+        "Unmodified upstream $MERCURY_TAG, built for OceanMail Stations."
+    # GPL-3+ overall (upstream README), with bundled parts under their own
+    # licences; the GPL and LGPL texts are referenced from common-licenses
+    # (Debian policy 12.5), the MIT and Unlicense texts are copied.
+    {
+        cat <<COPYRIGHT
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Mercury
+Source: https://github.com/Rhizomatica/mercury
+Comment: Rhizomatica Mercury $MERCURY_TAG ($MERCURY_SHA), built unmodified for
+ OceanMail Stations. Per-file notices are in the upstream source at that commit.
+
+Files: *
+Copyright: Rhizomatica and the Mercury contributors
+License: GPL-3+
+
+Files: modem/freedv/*
+Copyright: the FreeDV and codec2 contributors
+License: LGPL-2.1
+
+Files: common/iniparser/*
+Copyright: 2000-2024 Nicolas Devillard and many contributors
+License: MIT
+
+Files: audioio/ffaudio/* ffbase/*
+Copyright: none (public domain)
+License: Unlicense
+
+License: GPL-3+
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in "/usr/share/common-licenses/GPL-3".
+
+License: LGPL-2.1
+ On Debian systems, the complete text of the GNU Lesser General Public
+ License version 2.1 can be found in "/usr/share/common-licenses/LGPL-2.1".
+
+License: MIT
+COPYRIGHT
+        deb_license_text "$WORK/mercury/common/iniparser/LICENSE"
+        printf '\n%s\n' 'License: Unlicense'
+        deb_license_text "$WORK/mercury/audioio/ffaudio/UNLICENSE"
+    } > "$R/usr/share/doc/mercury/copyright"
+    chmod 0644 "$R/usr/share/doc/mercury/copyright"
     build_deb "$R"
 fi
 

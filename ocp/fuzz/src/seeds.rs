@@ -10,6 +10,7 @@ use oceanmail_ocp::session::{
 };
 use oceanmail_ocp::store::ItemStore;
 use oceanmail_ocp::wire::{self, CustodyStatus, Hello, OfferEntry, Range, WantEntry};
+use oceanmail_ocp::{fec, mail_item};
 use oceanmail_ocp_fuzz::body_of;
 use std::{
     fs, io,
@@ -230,5 +231,200 @@ fn main() {
         "three",
         body_of(&wire::encode_custody(&custody)),
     );
+    // 0.3 (station #335): a two-way session with lab link keys. The caller's
+    // bytes seed responder case 0 whole and case 1 after its first flight
+    // (HELLO and OFFER, both untagged); the responder's bytes seed caller
+    // case 2. Both HELLO bodies seed `auth_hello`.
+    let (ccfg, rcfg) = oceanmail_ocp_fuzz::auth_configs();
+    let (c, r) = rt.block_on(session(&ccfg, &items, &rcfg, &back, "v03"));
+    let auth = corpus.join("auth_session");
+    put(&auth, "v03-responder", &[&[0u8][..], &c].concat());
+    let (first, _) = rt.block_on(oceanmail_ocp_fuzz::frames(&c));
+    let flight: usize = first
+        .iter()
+        .take(2)
+        .map(|(_, body)| wire::frame(0, body).len())
+        .sum();
+    put(&auth, "v03-tagged", &[&[1u8][..], &c[flight..]].concat());
+    put(&auth, "v03-caller", &[&[2u8][..], &r].concat());
+    put(&corpus.join("frame"), "v03-caller", &c);
+    let (rf, _) = rt.block_on(oceanmail_ocp_fuzz::frames(&r));
+    put(&corpus.join("auth_hello"), "v03-caller-hello", &first[0].1);
+    put(&corpus.join("auth_hello"), "v03-responder-hello", &rf[0].1);
+    put(&corpus.join("auth_hello"), "v03-fixed", body_of(&v03));
+    // Mail items (station #334): version 1, version 2 (xz), a null sender,
+    // a truncated xz body, and a small version 2 item whose message is over
+    // MAX_MAIL_BYTES (a decompression bomb the parser must refuse).
+    let rcpts = vec!["b@y.test".to_string(), "c@y.test".to_string()];
+    let msg = b"From: a@x.test\r\nTo: b@y.test\r\nSubject: seed\r\n\r\nHello, hello, hello.\r\n";
+    let dir = corpus.join("mail_item");
+    put(&dir, "v1", &mail_item::mail_item("a@x.test", &rcpts, msg));
+    put(
+        &dir,
+        "v1-null-sender",
+        &mail_item::mail_item("", &rcpts, msg),
+    );
+    let xz = mail_item::xz_compress(msg).unwrap();
+    let v2 = mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &rcpts, &xz);
+    put(&dir, "v2", &v2);
+    put(&dir, "v2-truncated-xz", &v2[..v2.len() - xz.len() / 2]);
+    let bomb = mail_item::xz_compress(&vec![b'a'; mail_item::MAX_MAIL_BYTES + 1]).unwrap();
+    put(
+        &dir,
+        "v2-bomb",
+        &mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &rcpts, &bomb),
+    );
+    // Broadcast FEC shard frames (station #372): an original and a repair
+    // frame at T = 36 (DATAC4), a one-shard item, the last (padded)
+    // original, a DATAC3 frame, and a frame whose check is wrong.
+    let dir = corpus.join("fec_frame");
+    let data: Vec<u8> = (0..700)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(2))
+        .collect();
+    let enc = fec::Encoder::new(&data, 36, fec::BROADCAST_ITEM_MAX_BAND0).unwrap();
+    put(&dir, "datac4-original-0", &enc.original_frame(0));
+    put(
+        &dir,
+        "datac4-original-last",
+        &enc.original_frame(enc.k() - 1),
+    );
+    put(
+        &dir,
+        "datac4-repair-3",
+        &enc.repair_frames(3, 4).unwrap()[0],
+    );
+    let one = fec::Encoder::new(b"x", 36, fec::BROADCAST_ITEM_MAX_BAND0).unwrap();
+    put(&dir, "k1-original", &one.original_frame(0));
+    let c3 = fec::Encoder::new(&data, 108, fec::BROADCAST_ITEM_MAX_BAND0).unwrap();
+    put(&dir, "datac3-repair-0", &c3.repair_frames(0, 1).unwrap()[0]);
+    let mut bad = enc.original_frame(1);
+    bad[20] ^= 1;
+    put(&dir, "bad-check", &bad);
+    // Shard sequences for the broadcast FEC receiver (station #383). Each
+    // record is [ctl][len][frame]; see fuzz_targets/fec_shards.rs. The first
+    // byte sets the receiver's partial-item limit.
+    let dir = corpus.join("fec_shards");
+    let vectors = fec_vectors();
+    let v2 = &vectors["V2"];
+    // A valid set from the #372 vectors: V2's 20 originals, in order.
+    put(&dir, "v2-originals", &shard_records(3, 0, &v2[..20]));
+    // V2's original 0 twice (a duplicate), a frame with a bad check (V4),
+    // then the V3 repairs: rebuilt from one original and 19 repairs, and
+    // the last repair finds the item done (rule 9).
+    let mut mixed: Vec<Vec<u8>> = vec![v2[0].clone(), v2[0].clone()];
+    mixed.push(vectors["V4-bad"][0].clone());
+    mixed.extend(vectors["V3"].iter().cloned());
+    put(
+        &dir,
+        "v2-repairs-dup-badcheck",
+        &shard_records(3, 0, &mixed),
+    );
+    // V2 with V1 (one shard) in the middle, partial limit 1: V1 expires
+    // V2's partial and completes, and V2 starts over.
+    let mut two = Vec::new();
+    for (i, f) in v2[..20].iter().enumerate() {
+        two.push(f.clone());
+        if i == 3 {
+            two.push(vectors["V1"][0].clone());
+        }
+    }
+    put(
+        &dir,
+        "v1-v2-interleaved-limit-1",
+        &shard_records(0, 0, &two),
+    );
+    // V2's originals with frame 5 forged (V5, rule 8), then the V3
+    // repairs, a second set of K that rebuilds it.
+    let mut forged = v2[..20].to_vec();
+    forged[5] = vectors["V5-forged"][0].clone();
+    forged.extend(vectors["V3"].iter().cloned());
+    put(
+        &dir,
+        "v2-forged-then-repairs",
+        &shard_records(3, 0, &forged),
+    );
+    // A one-shard item's highest repair index (rule 5's limit): it sized
+    // the decoder's work area (4.2 MB) until station #459, and is now past
+    // the receiver's repair window and dropped. Then the last index inside
+    // the window, the largest rebuild the receiver still does.
+    let one = fec::Encoder::new(b"x", 36, fec::BROADCAST_ITEM_MAX_BAND0).unwrap();
+    let hi = fec::repair_limit(1);
+    put(
+        &dir,
+        "k1-highest-repair",
+        &shard_records(0, 0, &one.repair_frames(hi - 1, hi).unwrap()),
+    );
+    let w = fec::repair_window(1, 36, fec::BROADCAST_ITEM_MAX_BAND0);
+    put(
+        &dir,
+        "k1-last-in-window",
+        &shard_records(0, 0, &one.repair_frames(w - 1, w).unwrap()),
+    );
+    // Truncated frames: V2 originals cut short, the last record too.
+    let cut: Vec<Vec<u8>> = v2[..4]
+        .iter()
+        .map(|f| f[..41.min(f.len())].to_vec())
+        .collect();
+    let mut rec = shard_records(1, 0, &cut);
+    rec.extend_from_slice(&[0, 54, 0xB1, 0x88]);
+    put(&dir, "truncated", &rec);
+    // T = 2 frames (rule 1's smallest shard), resealed by the target.
+    let tiny: Vec<Vec<u8>> = (0..8u16)
+        .map(|i| {
+            let mut f = vec![0xB1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0x40, 0];
+            f.extend_from_slice(&i.to_be_bytes());
+            f.extend_from_slice(&[i as u8, 0, 0, 0, 0, 0]);
+            f
+        })
+        .collect();
+    put(&dir, "t2-resealed", &shard_records(7, 1, &tiny));
+    // Two partial items with a limit of 1: V2's first four originals, then
+    // a T = 2 item, which must expire V2's partial.
+    let mut two_partials = shard_records(0, 0, &v2[..4]);
+    two_partials.extend_from_slice(&shard_records(0, 1, &tiny[..2])[1..]);
+    put(&dir, "two-partials-limit-1", &two_partials);
     println!("seed corpus written to {}", corpus.display());
+}
+
+/// Records for the `fec_shards` target: a first byte for the partial-item
+/// limit, then `[ctl][len][frame]` for each frame (`len` over 255 sets
+/// `ctl` bit 2).
+fn shard_records(limit: u8, ctl: u8, frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![limit];
+    for f in frames {
+        assert!(f.len() < 512, "a record carries at most 511 bytes");
+        out.push(ctl | if f.len() > 255 { 4 } else { 0 });
+        out.push((f.len() % 256) as u8);
+        out.extend_from_slice(f);
+    }
+    out
+}
+
+/// The #372 test vectors' frames, by vector, from the committed file:
+/// `frame` lines under "V2" and so on, `forged` and `bad` lines under
+/// "V5-forged" and "V4-bad".
+fn fec_vectors() -> std::collections::HashMap<String, Vec<Vec<u8>>> {
+    let text = include_str!("../../tests/vectors/ocp-0.3-broadcast-fec.hex");
+    let mut out: std::collections::HashMap<String, Vec<Vec<u8>>> = Default::default();
+    let mut vector = "";
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("vector ") {
+            vector = v.trim();
+            continue;
+        }
+        let Some((kind, hex)) = line.split_once(' ') else {
+            continue;
+        };
+        let group = match kind {
+            "frame" => vector.to_string(),
+            "forged" | "bad" => format!("{vector}-{kind}"),
+            _ => continue,
+        };
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        out.entry(group).or_default().push(bytes);
+    }
+    out
 }

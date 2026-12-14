@@ -7,6 +7,16 @@ publish = false
 description = "OCP (OceanMail Custody Protocol) 0.1/0.2 prototype: wire format, sessions, custody store and Mercury TNC client (ADR-014, ADR-020); OCP 0.3 peer-auth handshake (ADR-026)"
 
 [dependencies]
+# Station #334: xz for OCEANMAIL-MAIL 2 items (mail_item.rs), moved here
+# from the station binary. Same pin and bundled, static liblzma as the
+# station crate, so compressed bytes don't depend on the host library.
+liblzma = { version = "=0.4.9", default-features = false, features = ["static"] }
+# Station #371: Reed-Solomon erasure coding for OCP 0.3 FEC (squad-ops
+# fec-raptorq-replacement proposal, owner-approved; ADR-028 rules 2 and 3).
+# Exact pin: one maintainer, so upgrades are deliberate. CI runs the
+# crate's own tests on x86_64 and aarch64 (Neon) in rust-cross-arch.yml.
+# Fallback if it is abandoned: reed-solomon-novelpoly (docs/OCP_RUST.md).
+reed-solomon-simd = "=3.1.0"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -16,3 +26,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-uti
 uuid = { version = "1", features = ["v4"] }
 x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets", "zeroize"] }
 zeroize = "1"
+
+[dev-dependencies]
+# Paused tokio clock for timing tests (`#[tokio::test(start_paused = true)]`),
+# so guard and PROGRESS timing never depends on runner load.
+tokio = { version = "1", features = ["test-util"] }

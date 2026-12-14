@@ -1,0 +1,498 @@
+//! Crew-device pairing screen (SW-01, ADR-013).
+//!
+//! Static assets compiled into the binary and served on the **TLS LAN
+//! listener only**: never on the plain-HTTP loopback listener, so the page
+//! (and the device key it makes) is only ever reached over TLS. This is the
+//! first web page on the LAN listener, so it is kept narrow:
+//!
+//! - It offers pairing, device sign-in and the device's own mail-account
+//!   grants (SW-02). It names no Station management route (device admin,
+//!   pairing-code creation, account departure, loopback diagnostics) and
+//!   links nowhere else.
+//! - The page carries no Station data; every API route it calls keeps its own
+//!   checks. Serving the page is not authorization.
+//! - The Ed25519 device key is made with WebCrypto as non-extractable and
+//!   kept in IndexedDB. Its private half never leaves the browser.
+//! - Same Content Security Policy and headers as the M0 operator UI
+//!   ([`crate::web_ui`]).
+
+use axum::{
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+
+use crate::web_ui::CONTENT_SECURITY_POLICY;
+
+const INDEX_HTML: &str = include_str!("pairing_ui/index.html");
+const APP_JS: &str = include_str!("pairing_ui/app.js");
+const STYLE_CSS: &str = include_str!("pairing_ui/style.css");
+
+/// Path of the pairing page on the TLS listener.
+pub const PAIRING_PAGE: &str = "/pair";
+
+/// Routes for the pairing screen. Mount on the TLS LAN app only.
+pub fn build_pairing_ui_router() -> Router {
+    Router::new()
+        .route("/", get(root))
+        .route(PAIRING_PAGE, get(index))
+        .route("/pair/app.js", get(app_js))
+        .route("/pair/style.css", get(style_css))
+}
+
+/// A phone opening the Station's address lands on the pairing page.
+async fn root() -> Response {
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::LOCATION, HeaderValue::from_static(PAIRING_PAGE));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn index() -> Response {
+    asset("text/html; charset=utf-8", INDEX_HTML)
+}
+
+async fn app_js() -> Response {
+    asset("text/javascript; charset=utf-8", APP_JS)
+}
+
+async fn style_css() -> Response {
+    asset("text/css; charset=utf-8", STYLE_CSS)
+}
+
+fn asset(content_type: &'static str, body: &'static str) -> Response {
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Served over TLS only: tell the browser never to try plain HTTP here.
+    headers.insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ASSETS: [(&str, &str); 3] = [
+        ("index.html", INDEX_HTML),
+        ("app.js", APP_JS),
+        ("style.css", STYLE_CSS),
+    ];
+
+    #[tokio::test]
+    async fn serves_each_asset_with_type_and_security_headers() {
+        for (name, r, ty) in [
+            ("index", index().await, "text/html; charset=utf-8"),
+            ("app.js", app_js().await, "text/javascript; charset=utf-8"),
+            ("style.css", style_css().await, "text/css; charset=utf-8"),
+        ] {
+            assert_eq!(r.status(), StatusCode::OK, "{name}");
+            let h = r.headers();
+            assert_eq!(h[header::CONTENT_TYPE], ty, "{name}");
+            assert_eq!(h[header::CONTENT_SECURITY_POLICY], CONTENT_SECURITY_POLICY);
+            assert_eq!(h[header::CACHE_CONTROL], "no-store");
+            assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+            assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+            assert_eq!(h[header::STRICT_TRANSPORT_SECURITY], "max-age=31536000");
+        }
+    }
+
+    #[tokio::test]
+    async fn root_redirects_to_the_pairing_page_only() {
+        let r = root().await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()[header::LOCATION], PAIRING_PAGE);
+    }
+
+    #[test]
+    fn uses_the_operator_ui_csp() {
+        assert!(CONTENT_SECURITY_POLICY.starts_with("default-src 'none'"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("unsafe-"));
+    }
+
+    #[test]
+    fn assets_load_nothing_from_outside_the_station() {
+        for (name, text) in ASSETS {
+            for bad in ["http://", "https://", "//cdn", "@import", "url("] {
+                assert!(!text.contains(bad), "{name} contains {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn page_has_no_inline_script_style_or_handlers() {
+        assert!(!INDEX_HTML.contains("<script>"));
+        assert!(!INDEX_HTML.contains("<style"));
+        assert!(!INDEX_HTML.contains(" style="));
+        let lower = INDEX_HTML.to_ascii_lowercase();
+        for (i, _) in lower.match_indices(" on") {
+            let name: String = lower[i + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            assert!(
+                !lower[i + 3 + name.len()..].starts_with('='),
+                "inline handler on{name}= in index.html"
+            );
+        }
+        assert!(INDEX_HTML.contains(r#"<script src="/pair/app.js" defer></script>"#));
+        assert!(INDEX_HTML.contains(r#"<link rel="stylesheet" href="/pair/style.css">"#));
+    }
+
+    #[test]
+    fn script_never_writes_html_from_data() {
+        for bad in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+        ] {
+            assert!(!APP_JS.contains(bad), "app.js uses {bad}");
+        }
+        assert!(APP_JS.contains("textContent"));
+    }
+
+    #[test]
+    fn device_key_is_non_extractable_ed25519_in_indexeddb() {
+        // Every key generation passes extractable = false.
+        let gens: Vec<_> = APP_JS.match_indices("generateKey(").collect();
+        assert!(!gens.is_empty());
+        for (i, _) in gens {
+            let call = &APP_JS[i..i + 80];
+            assert!(
+                call.contains(r#"{ name: "Ed25519" }, false, ["sign", "verify"]"#),
+                "generateKey not non-extractable Ed25519: {call}"
+            );
+        }
+        // Only the public key is ever exported.
+        for (i, _) in APP_JS.match_indices("exportKey(") {
+            let call = &APP_JS[i..i + 40];
+            assert!(
+                call.contains("publicKey"),
+                "exportKey on non-public key: {call}"
+            );
+            assert!(call.starts_with(r#"exportKey("raw""#), "{call}");
+        }
+        assert!(!APP_JS.contains("wrapKey"));
+        assert!(!APP_JS.contains("\"jwk\"") && !APP_JS.contains("\"pkcs8\""));
+        assert!(APP_JS.contains("indexedDB.open"));
+        // The token stays in the tab; the key never goes to web storage.
+        assert!(!APP_JS.contains("localStorage"));
+        assert!(!APP_JS.contains("document.cookie"));
+    }
+
+    #[test]
+    fn signed_message_domain_matches_the_station() {
+        // devices.rs: TOKEN_DOMAIN = b"oceanmail-station-device-token-v1\0".
+        assert!(APP_JS.contains(r#"const TOKEN_DOMAIN = "oceanmail-station-device-token-v1\0";"#));
+        let msg = crate::devices::token_message("S", "D", &[7; 32]);
+        assert!(msg.starts_with(b"oceanmail-station-device-token-v1\0S\0D\0"));
+    }
+
+    #[test]
+    fn fetches_omit_credentials_and_follow_no_redirect() {
+        assert!(APP_JS.contains(r#"credentials: "omit""#));
+        assert!(APP_JS.contains(r#"redirect: "error""#));
+        assert_eq!(APP_JS.matches("fetch(").count(), 1, "one fetch helper only");
+    }
+
+    #[test]
+    fn script_calls_only_pairing_sign_in_and_own_account_routes() {
+        for route in [
+            "\"/api/v1/health\"",
+            "\"/api/v1/devices/pair\"",
+            "\"/api/v1/auth/context\"",
+            "\"/api/v1/devices/self/accounts\"",
+            "\"/challenge\"",
+            "\"/token\"",
+        ] {
+            assert!(APP_JS.contains(route), "missing {route}");
+        }
+        // Every API path in the script is one of the above.
+        for (i, _) in APP_JS.match_indices("\"/api/") {
+            let path: String = APP_JS[i + 1..].chars().take_while(|c| *c != '"').collect();
+            assert!(
+                [
+                    "/api/v1/health",
+                    "/api/v1/devices/pair",
+                    "/api/v1/auth/context",
+                    "/api/v1/devices/self/accounts",
+                    "/api/v1/devices/"
+                ]
+                .contains(&path.as_str()),
+                "unexpected route {path}"
+            );
+        }
+        // GET and POST, and DELETE only for this device's own grant of one
+        // account (SW-02).
+        for method in ["\"PUT\"", "\"PATCH\""] {
+            assert!(!APP_JS.contains(method), "app.js sends {method}");
+        }
+        assert_eq!(APP_JS.matches("\"DELETE\"").count(), 1);
+        assert!(APP_JS.contains(r#"call("DELETE", accountRoute(account), undefined, token)"#));
+    }
+
+    #[test]
+    fn no_station_management_routes_or_links() {
+        for (name, text) in ASSETS {
+            for bad in [
+                "/pairings",
+                "/permissions",
+                "/revoke",
+                "/departure",
+                "/api/v1/station",
+                "/api/v1/queues",
+                "/api/v1/security",
+                "/api/v1/link",
+                // The account holder's view of every device on an account
+                // (password-checked) is not offered here.
+                "/grants",
+                "/ui/",
+                "station_admin",
+            ] {
+                assert!(!text.contains(bad), "{name} names {bad}");
+            }
+        }
+        // The page has no links at all.
+        assert!(!INDEX_HTML.contains("<a "));
+        assert!(!INDEX_HTML.contains("<form id=\"pair-form\" action"));
+    }
+
+    /// SW-02: runs the account flow in Node with fetch and the DOM stubbed.
+    /// Signed out, the account section is hidden and empty (locked).
+    /// Signed in with no grant, it says account screens stay locked. The
+    /// request names this device and the account before anything is sent;
+    /// a 201 result names both again, the password is cleared and never
+    /// kept, and the list shows each grant with a remove button that sends
+    /// DELETE to that account only. Station refusals get plain messages.
+    #[test]
+    fn account_grant_names_device_and_account_and_stays_locked() {
+        const HARNESS: &str = r##"
+const vm = require("vm");
+const fs = require("fs");
+const nodes = {};
+function make(tag) {
+  const n = { tag, hidden: false, value: "", textContent: "", children: [], listeners: {}, disabled: false,
+    addEventListener(t, f) { this.listeners[t] = f; }, append(...c) { this.children.push(...c); },
+    replaceChildren(...c) { this.children = c; }, reset() { for (const id of ["account", "account-password"]) nodes[id].value = ""; } };
+  return n;
+}
+const $ = (id) => nodes[id] || (nodes[id] = make(id));
+for (const id of ["accounts", "pair", "paired", "unsupported"]) $(id).hidden = true;
+const calls = [];
+let answers = [];
+const store = {};
+const ctx = {
+  document: { getElementById: $, createElement: make, addEventListener() {} },
+  sessionStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; }, removeItem: (k) => { delete store[k]; } },
+  fetch: async (route, opts) => {
+    calls.push({ route, method: opts.method, body: opts.body ? JSON.parse(opts.body) : null });
+    const [status, data] = answers.shift() || [200, {}];
+    return { status, json: async () => data };
+  },
+  window: {}, console, Date, encodeURIComponent,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const text = (n) => (n.children.length ? n.children.map((c) => c.textContent).join(" ") : n.textContent);
+(async () => {
+  const out = {};
+  ctx.showPaired({ label: "Bridge tablet", deviceId: "dev-1" }, "ab");
+  await ctx.showSession();
+  out.signedOut = { hidden: $("accounts").hidden, items: $("accounts-list").children.length, calls: calls.length };
+  store["oceanmail-station-device-token"] = "tok";
+  answers = [[200, {}], [200, { account_grants: [] }]];
+  await ctx.showSession();
+  out.empty = { hidden: $("accounts").hidden, emptyShown: !$("accounts-empty").hidden, empty: $("accounts-empty").textContent };
+  out.requestBlank = ctx.requestText("Bridge tablet", "");
+  out.request = ctx.requestText("Bridge tablet", "alice");
+  $("account").value = "alice"; $("account-password").value = "s3cret";
+  answers = [[201, { account_id: "alice", permissions: ["context_read", "sent_evidence_read"] }],
+    [200, { account_grants: [{ account_id: "alice", permissions: ["context_read", "sent_evidence_read"] }] }]];
+  calls.length = 0;
+  await ctx.addAccount({ preventDefault() {} });
+  out.post = calls[0];
+  out.password = $("account-password").value;
+  out.result = $("account-result").textContent;
+  out.items = $("accounts-list").children.map((li) => li.children.map((c) => c.textContent));
+  out.emptyHidden = $("accounts-empty").hidden;
+  calls.length = 0;
+  answers = [[200, { account_id: "alice", removed: true }], [200, { account_grants: [] }]];
+  await $("accounts-list").children[0].children[1].listeners.click();
+  out.del = calls[0];
+  out.removed = $("account-result").textContent;
+  // #438 review N2, N3: already gone (removed: false), and a 503.
+  answers = [[200, { account_id: "alice", removed: false }], [200, { account_grants: [] }]];
+  await ctx.removeAccount("alice");
+  out.notRemoved = $("account-result").textContent;
+  answers = [[503, { error: "service_unavailable" }], [200, { account_grants: [] }]];
+  await ctx.removeAccount("alice");
+  out.removeBusy = $("account-error").textContent;
+  const errors = {};
+  for (const [status, data] of [[403, { error: "account_credential_rejected" }], [429, {}], [409, {}],
+    [503, { error: "account_verification_not_configured" }], [503, { error: "service_unavailable" }]]) {
+    $("account").value = "alice"; $("account-password").value = "x";
+    answers = [[status, data]];
+    await ctx.addAccount({ preventDefault() {} });
+    errors[status + (data.error || "")] = $("account-error").textContent;
+  }
+  out.errors = errors;
+  calls.length = 0;
+  $("account").value = "bad name"; $("account-password").value = "x";
+  await ctx.addAccount({ preventDefault() {} });
+  out.invalid = { error: $("account-error").textContent, calls: calls.length, password: $("account-password").value };
+  delete store["oceanmail-station-device-token"];
+  await ctx.showSession();
+  out.locked = { hidden: $("accounts").hidden, items: $("accounts-list").children.length };
+  // #438 review N1: Forget while signed in with a grant shown locks the
+  // section; the pair screen does not hide it on its own.
+  store["oceanmail-station-device-token"] = "tok";
+  answers = [[200, {}], [200, { account_grants: [{ account_id: "alice", permissions: ["context_read"] }] }]];
+  await ctx.showSession();
+  out.beforeForget = { hidden: $("accounts").hidden, items: $("accounts-list").children.length };
+  let forgotten = false;
+  await ctx.forget(async () => { forgotten = true; });
+  out.forgot = { hidden: $("accounts").hidden, items: $("accounts-list").children.length,
+    token: "oceanmail-station-device-token" in store, forgotten, pairShown: !$("pair").hidden };
+  process.stdout.write(JSON.stringify(out));
+})();
+"##;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let child = Command::new("node")
+            .args(["-e", HARNESS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(err) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "node is required in CI: {err}"
+                );
+                eprintln!("skipping: node not available ({err})");
+                return;
+            }
+        };
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(APP_JS.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            out["signedOut"],
+            serde_json::json!({ "hidden": true, "items": 0, "calls": 0 })
+        );
+        assert_eq!(out["empty"]["hidden"], false);
+        assert_eq!(out["empty"]["emptyShown"], true);
+        assert!(out["empty"]["empty"]
+            .as_str()
+            .unwrap()
+            .contains("Account screens stay locked until you add one."));
+        let request = out["request"].as_str().unwrap();
+        assert!(
+            request.contains("\u{201c}Bridge tablet\u{201d}")
+                && request.contains("\u{201c}alice\u{201d}"),
+            "{request}"
+        );
+        assert!(!out["requestBlank"].as_str().unwrap().contains("Bridge"));
+        assert_eq!(
+            out["post"],
+            serde_json::json!({ "route": "/api/v1/devices/self/accounts", "method": "POST",
+                "body": { "account": "alice", "password": "s3cret" } })
+        );
+        assert_eq!(out["password"], "");
+        assert_eq!(
+            out["result"],
+            "Added: the device \u{201c}Bridge tablet\u{201d} can now read \u{201c}alice\u{201d}."
+        );
+        assert_eq!(
+            out["items"],
+            serde_json::json!([[
+                "\u{201c}Bridge tablet\u{201d} can read \u{201c}alice\u{201d}: account details, sent-message evidence.",
+                "Remove alice"
+            ]])
+        );
+        assert_eq!(out["emptyHidden"], true);
+        assert_eq!(
+            out["del"],
+            serde_json::json!({ "route": "/api/v1/devices/self/accounts/alice", "method": "DELETE", "body": null })
+        );
+        assert!(out["removed"]
+            .as_str()
+            .unwrap()
+            .contains("no longer reads \u{201c}alice\u{201d}"));
+        let errors = &out["errors"];
+        assert_eq!(
+            errors["403account_credential_rejected"],
+            "The Station did not accept that account and password."
+        );
+        assert!(errors["429"]
+            .as_str()
+            .unwrap()
+            .starts_with("Too many wrong passwords"));
+        assert_eq!(errors["409"], "That account has left this Station.");
+        assert!(errors["503account_verification_not_configured"]
+            .as_str()
+            .unwrap()
+            .contains("can't check mail passwords"));
+        assert_eq!(
+            errors["503service_unavailable"],
+            "The Station can't check passwords right now. Try again in a few minutes."
+        );
+        assert_eq!(
+            out["notRemoved"],
+            "Nothing to remove: the device \u{201c}Bridge tablet\u{201d} had no grant for \u{201c}alice\u{201d}."
+        );
+        assert_eq!(
+            out["removeBusy"],
+            "The Station could not remove alice right now. Try again in a few minutes."
+        );
+        assert_eq!(out["invalid"]["calls"], 0);
+        assert_eq!(out["invalid"]["password"], "");
+        assert_eq!(
+            out["locked"],
+            serde_json::json!({ "hidden": true, "items": 0 })
+        );
+        assert_eq!(
+            out["beforeForget"],
+            serde_json::json!({ "hidden": false, "items": 1 })
+        );
+        assert_eq!(
+            out["forgot"],
+            serde_json::json!({ "hidden": true, "items": 0, "token": false, "forgotten": true, "pairShown": true })
+        );
+    }
+}

@@ -9,6 +9,10 @@
 //! directory fsynced before custody is reported. Verified Rust receipts also
 //! have a `<fp hex>.meta` sidecar containing the accepted band and sealing flag.
 //!
+//! Metadata is written to a `.<uuid>.meta.tmp` file and hard-linked into
+//! place. A process that dies between the two leaves that temp file behind;
+//! [`ItemStore::open`] removes such orphans once they are old (station #249).
+//!
 //! Blocking `std::fs` calls are used on purpose: at HF data rates one fsync
 //! per 8 KiB chunk is negligible, and it keeps the durability order obvious.
 
@@ -17,7 +21,50 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
+
+/// How old a `.<uuid>.meta.tmp` must be before [`ItemStore::open`] treats it
+/// as an orphan (station #249). A live one exists only between its write and
+/// its hard link, milliseconds, but several station commands can open the
+/// same inbox at once, so a sweep must never take a temp file another process
+/// is still using. Anything this old was left by a process that died.
+pub const ORPHAN_TMP_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Whether `name` is a metadata temp file: `.<uuid>.meta.tmp`.
+fn is_meta_tmp(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".meta.tmp"))
+        .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// Remove metadata temp files in `dir` at least [`ORPHAN_TMP_AGE`] old
+/// (station #249). Best effort throughout: a directory that cannot be
+/// listed, or a file that cannot be read or removed, is left for the next
+/// open. The sweep never fails [`ItemStore::open`], so a store opens exactly
+/// where it did before the sweep existed (Anders's #456 review, N1).
+fn sweep_orphan_tmp(dir: &Path) {
+    let now = SystemTime::now();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_name().to_str().is_some_and(is_meta_tmp) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age >= ORPHAN_TMP_AGE);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// Make a rename or a new entry in `dir` durable (station #294).
 ///
@@ -28,7 +75,7 @@ use std::{
 /// not make it durable when the call returns; `MoveFileExW` with
 /// `MOVEFILE_WRITE_THROUGH` would, if Windows custody ever carries real mail.
 /// Item bytes are still fsynced on every platform before custody is reported.
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()
@@ -53,6 +100,10 @@ pub type CompleteItems = (Vec<StoredItem>, Vec<PathBuf>);
 
 pub struct ItemStore {
     dir: PathBuf,
+    /// Test builds only: `false` skips the fsync after each partial write
+    /// (see [`ItemStore::open_unsynced`]). Always fsynced otherwise.
+    #[cfg(test)]
+    sync_writes: bool,
 }
 
 /// Names one durability step for the crash-point test (station #198). In a
@@ -65,15 +116,88 @@ fn crash_point(_step: &str) {
     tests::maybe_crash(_step);
 }
 
+/// Station #251: marks the point where an item is durable and the store
+/// is about to answer [`CustodyStatus::Stored`] (bytes and metadata synced,
+/// renamed into place, directory synced). Test builds log it with a
+/// process-wide sequence number, so a test can check that every CUSTODY
+/// Stored left the session after it; this compiles to nothing outside tests.
+#[inline]
+fn durable(_dir: &Path, _fp: &Fingerprint) {
+    #[cfg(test)]
+    durability::record(_dir, _fp);
+}
+
+/// Test-only log of [`durable`] points (station #251).
+#[cfg(test)]
+pub(crate) mod durability {
+    use super::{Fingerprint, Path, PathBuf};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    };
+
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    static LOG: Mutex<Vec<(PathBuf, Fingerprint, u64)>> = Mutex::new(Vec::new());
+
+    /// The next number in one sequence shared by every test in the process.
+    pub(crate) fn tick() -> u64 {
+        CLOCK.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub(super) fn record(dir: &Path, fp: &Fingerprint) {
+        let mut log = LOG.lock().unwrap_or_else(|p| p.into_inner());
+        log.push((dir.to_path_buf(), *fp, tick()));
+    }
+
+    /// When the store in `dir` made `fp` durable, in order.
+    pub(crate) fn times(dir: &Path, fp: &Fingerprint) -> Vec<u64> {
+        let log = LOG.lock().unwrap_or_else(|p| p.into_inner());
+        log.iter()
+            .filter(|(d, f, _)| d == dir && f == fp)
+            .map(|(_, _, t)| *t)
+            .collect()
+    }
+}
+
 fn hex(fp: &Fingerprint) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl ItemStore {
+    /// Open (creating if needed) the store in `dir`, and remove orphan
+    /// metadata temp files older than [`ORPHAN_TMP_AGE`].
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        sweep_orphan_tmp(&dir);
+        Ok(Self {
+            dir,
+            #[cfg(test)]
+            sync_writes: true,
+        })
+    }
+
+    /// Test builds only (station #388): a store whose [`Self::write`] skips
+    /// its per-write fsync, for session tests that check framing over many
+    /// tiny reads, not durability. A byte-at-a-time session writes tens of
+    /// thousands of pieces, and each fsync costs milliseconds on Windows.
+    /// Verification, renames and directory syncs are unchanged, and the
+    /// durability tests use [`Self::open`].
+    #[cfg(test)]
+    pub(crate) fn open_unsynced(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        let mut s = Self::open(dir)?;
+        s.sync_writes = false;
+        Ok(s)
+    }
+
+    #[cfg(test)]
+    fn sync_writes(&self) -> bool {
+        self.sync_writes
+    }
+
+    #[cfg(not(test))]
+    fn sync_writes(&self) -> bool {
+        true
     }
 
     pub fn dir(&self) -> &Path {
@@ -147,6 +271,7 @@ impl ItemStore {
             }
             Ok(_) => {
                 sync_dir(&self.dir)?;
+                durable(&self.dir, &e.fp);
                 return Ok(CustodyStatus::Stored);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -159,13 +284,17 @@ impl ItemStore {
             return Ok(CustodyStatus::Refused);
         }
         sync_dir(&self.dir)?;
+        durable(&self.dir, &e.fp);
         Ok(CustodyStatus::Stored)
     }
 
     /// [`confirm_offered`](Self::confirm_offered) without writing: the
     /// status it would give, or `None` when it would first have to record the
     /// item's metadata (a held item that has none). For a 0.3 responder
-    /// before the OFFER is authenticated (ADR-026 §2).
+    /// before the OFFER is authenticated (ADR-026 §2). Before answering
+    /// Stored it syncs the directory, as `confirm_offered` does: the item may
+    /// have been renamed in a session that crashed before its directory sync.
+    /// The sync writes nothing the peer chose.
     pub(crate) fn peek_offered(&self, e: &OfferEntry) -> io::Result<Option<CustodyStatus>> {
         if fs::metadata(self.complete_path(&e.fp))?.len() != e.size {
             return Ok(Some(CustodyStatus::Mismatch));
@@ -174,14 +303,31 @@ impl ItemStore {
             Ok(metadata) if metadata != [e.band, u8::from(e.sealed())] => {
                 Ok(Some(CustodyStatus::Refused))
             }
-            Ok(_) => Ok(Some(CustodyStatus::Stored)),
+            Ok(_) => {
+                sync_dir(&self.dir)?;
+                durable(&self.dir, &e.fp);
+                Ok(Some(CustodyStatus::Stored))
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_offered(&self, e: &OfferEntry) -> io::Result<CustodyStatus> {
-        self.finish_item(&e.fp, e.size, Some(e))
+        self.finish_item(&e.fp, e.size, Some(e), None)
+    }
+
+    /// As [`finish_offered`](Self::finish_offered), and once the bytes are
+    /// verified `check` reads them before anything is published: `false`
+    /// discards the bytes and gives [`CustodyStatus::Refused`], so no copy,
+    /// metadata or custody is kept (station #270). `None` is `finish_offered`.
+    pub(crate) fn finish_offered_checked(
+        &self,
+        e: &OfferEntry,
+        check: Option<crate::session::Check<'_>>,
+    ) -> io::Result<CustodyStatus> {
+        self.finish_item(&e.fp, e.size, Some(e), check)
     }
 
     /// A verified copy is held.
@@ -214,7 +360,9 @@ impl ItemStore {
         f.write_all(data)?;
         f.set_len(offset + data.len() as u64)?;
         crash_point("written");
-        f.sync_all()?;
+        if self.sync_writes() {
+            f.sync_all()?;
+        }
         crash_point("synced");
         Ok(())
     }
@@ -224,7 +372,7 @@ impl ItemStore {
     /// [`CustodyStatus::Stored`] returned. On mismatch the bytes are
     /// discarded.
     pub fn finish(&self, fp: &Fingerprint, size: u64) -> io::Result<CustodyStatus> {
-        self.finish_item(fp, size, None)
+        self.finish_item(fp, size, None, None)
     }
 
     fn finish_item(
@@ -232,6 +380,7 @@ impl ItemStore {
         fp: &Fingerprint,
         size: u64,
         offer: Option<&OfferEntry>,
+        check: Option<crate::session::Check<'_>>,
     ) -> io::Result<CustodyStatus> {
         let part = self.part_path(fp);
         let mut data = Vec::new();
@@ -249,6 +398,12 @@ impl ItemStore {
             return Ok(CustodyStatus::Mismatch);
         }
         crash_point("verified");
+        if let (Some(e), Some(check)) = (offer, check) {
+            if !check(e, &data) {
+                let _ = fs::remove_file(&part);
+                return Ok(CustodyStatus::Refused);
+            }
+        }
         if size == 0 {
             File::create(&part)?.sync_all()?;
         }
@@ -261,6 +416,7 @@ impl ItemStore {
         crash_point("renamed");
         sync_dir(&self.dir)?;
         crash_point("dir-synced");
+        durable(&self.dir, fp);
         Ok(CustodyStatus::Stored)
     }
 
@@ -362,7 +518,9 @@ mod tests {
     #[cfg(unix)]
     const CHILD: &str = "store::tests::crash_point_child";
     /// Printed by the child only after the store returned `Stored`, the one
-    /// result a responder turns into CUSTODY 0.
+    /// result a responder turns into CUSTODY 0. Every crash point is inside
+    /// `finish_offered`, so checking for it cannot fail by construction; the
+    /// evidence is the restart checks.
     const CUSTODY_MARK: &str = "OCP-STORE-CUSTODY-STORED";
     const ITEM: &[u8] = b"crash-point item, written in two chunks";
 
@@ -372,11 +530,15 @@ mod tests {
         let Ok(want) = std::env::var(CRASH_AT) else {
             return;
         };
+        let want_full = want.clone();
         let (name, nth) = match want.split_once('@') {
             Some((name, n)) => (name.to_owned(), n.parse().unwrap()),
             None => (want, 1),
         };
         if name == step && HITS.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+            // Ties the signal to the step, and makes a stray exported
+            // OCP_STORE_CRASH_AT easy to spot.
+            eprintln!("crash-point:{want_full}");
             std::process::abort();
         }
     }
@@ -388,6 +550,26 @@ mod tests {
             band: 2,
             flags: super::super::wire::FLAG_SEALED,
         }
+    }
+
+    /// The store directory's names, sorted.
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Set `path`'s modification time to `age` ago.
+    fn backdate(path: &Path, age: Duration) {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
     }
 
     /// The responder side of one item, as `session` drives the store: two
@@ -420,21 +602,25 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         use std::process::Command;
 
+        let half = (ITEM.len() / 2) as u64;
+        let full = ITEM.len() as u64;
         // (crash point, whether the item is complete under its final name
-        // when the process dies there)
+        // when the process dies there, the partial bytes held if not, and
+        // whether a metadata temp file is left behind)
         let points = [
-            ("written", false),
-            ("synced", false),
-            ("written@2", false),
-            ("synced@2", false),
-            ("verified", false),
-            ("meta-synced", false),
-            ("meta-linked", false),
-            ("renamed", true),
-            ("dir-synced", true),
+            ("written", false, half, false),
+            ("synced", false, half, false),
+            ("written@2", false, full, false),
+            ("synced@2", false, full, false),
+            ("verified", false, full, false),
+            ("meta-synced", false, full, true),
+            ("meta-linked", false, full, true),
+            ("renamed", true, 0, false),
+            ("dir-synced", true, 0, false),
         ];
         let e = crash_offer();
-        for (point, complete) in points {
+        let final_listing = vec![hex(&e.fp), format!("{}.meta", hex(&e.fp))];
+        for (point, complete, held, orphan) in points {
             let dir = temp_dir("crash");
             let out = Command::new(std::env::current_exe().unwrap())
                 .args([CHILD, "--exact", "--ignored", "--nocapture"])
@@ -451,24 +637,43 @@ mod tests {
                 out.status
             );
             assert!(
+                String::from_utf8_lossy(&out.stderr).contains(&format!("crash-point:{point}\n")),
+                "{point}: the child died somewhere else"
+            );
+            assert!(
                 !stdout.contains(CUSTODY_MARK),
                 "{point}: custody reported before the crash"
             );
 
+            // Station #249: a death between writing the metadata temp file
+            // and removing it leaves an orphan. Age it past ORPHAN_TMP_AGE,
+            // as a restart some time later would find it.
+            let tmps: Vec<String> = listing(&dir)
+                .into_iter()
+                .filter(|n| is_meta_tmp(n))
+                .collect();
+            assert_eq!(!tmps.is_empty(), orphan, "{point}: {tmps:?}");
+            for t in &tmps {
+                backdate(&dir.join(t), ORPHAN_TMP_AGE + Duration::from_secs(1));
+            }
+
             // Restart: a fresh store over the same directory.
             let store = ItemStore::open(&dir).unwrap();
+            assert!(
+                listing(&dir).iter().all(|n| !is_meta_tmp(n)),
+                "{point}: orphan temp file survived open: {:?}",
+                listing(&dir)
+            );
             assert_eq!(store.is_complete(&e.fp), complete, "{point}");
             if complete {
                 // Anything under the final name is the whole, verified item.
                 assert_eq!(store.read_complete(&e.fp).unwrap(), ITEM, "{point}");
             } else {
-                // A partial item is a clean prefix to resume from.
-                let have = store.have(&e.fp) as usize;
-                assert!(have <= ITEM.len(), "{point}");
-                if have > 0 {
-                    let part = fs::read(store.part_path(&e.fp)).unwrap();
-                    assert_eq!(part, &ITEM[..have], "{point}");
-                }
+                // A partial item is a clean prefix to resume from, holding
+                // exactly what was written before the crash.
+                assert_eq!(store.have(&e.fp), held, "{point}");
+                let part = fs::read(store.part_path(&e.fp)).unwrap();
+                assert_eq!(part, &ITEM[..held as usize], "{point}");
             }
 
             // Resume as `session` does: confirm a complete item, finish a
@@ -496,6 +701,8 @@ mod tests {
                 "{point}"
             );
             assert_eq!(store.have(&e.fp), 0, "{point}: partial left behind");
+            // Exactly the item and its metadata: no partial, no temp file.
+            assert_eq!(listing(&dir), final_listing, "{point}");
             fs::remove_dir_all(dir).unwrap();
         }
 
@@ -509,6 +716,46 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stdout).contains(CUSTODY_MARK));
+        let store = ItemStore::open(&dir).unwrap();
+        let (items, bad) = store.complete_items().unwrap();
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].data, ITEM);
+        assert_eq!(listing(&dir), final_listing);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Station #249: `open` removes orphan metadata temp files once they are
+    /// `ORPHAN_TMP_AGE` old, and leaves a fresh one (another process may be
+    /// about to link it) and every other name alone.
+    #[test]
+    fn open_sweeps_only_old_metadata_temp_files() {
+        let dir = temp_dir("sweep");
+        let old = format!(".{}.meta.tmp", uuid::Uuid::new_v4());
+        let fresh = format!(".{}.meta.tmp", uuid::Uuid::new_v4());
+        let others = [
+            "0011.meta".to_owned(),
+            "x.meta.tmp".to_owned(),
+            ".not-a-uuid-at-all-not-a-uuid-at-all.meta.tmp".to_owned(),
+            format!("{}.meta.tmp", uuid::Uuid::new_v4()),
+            format!(".{}.part", uuid::Uuid::new_v4()),
+        ];
+        for name in [&old, &fresh].into_iter().chain(&others) {
+            fs::write(dir.join(name), b"\x02\x01").unwrap();
+            backdate(&dir.join(name), ORPHAN_TMP_AGE + Duration::from_secs(60));
+        }
+        backdate(&dir.join(&fresh), ORPHAN_TMP_AGE - Duration::from_secs(60));
+        // An old temp *directory* is not a file and is left alone too.
+        let subdir = format!(".{}.meta.tmp", uuid::Uuid::new_v4());
+        fs::create_dir(dir.join(&subdir)).unwrap();
+
+        ItemStore::open(&dir).unwrap();
+        let mut want: Vec<String> = others.to_vec();
+        want.push(fresh.clone());
+        want.push(subdir);
+        want.sort();
+        assert_eq!(listing(&dir), want);
+        assert!(is_meta_tmp(&old) && is_meta_tmp(&fresh));
         fs::remove_dir_all(dir).unwrap();
     }
 

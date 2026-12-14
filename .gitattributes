@@ -1,1 +1,12 @@
 *.sh text eol=lf
+# CHANGELOG.md: branches add lines under the same Unreleased headings, and a
+# normal merge stops on each pair as a conflict. merge=union keeps both
+# sides' lines (ours first, then theirs) with no markers. Review a merge's
+# CHANGELOG diff: union also keeps both versions of a line that both sides
+# edited, and it can't drop a line that one side deleted while the other kept it.
+CHANGELOG.md merge=union
+# Test vectors and fuzz seeds are compared byte for byte. A Windows checkout
+# (core.autocrlf, as on the hosted runners) would turn \n into \r\n and fail
+# ocp::fec's exact vectors check, so they are never converted.
+ocp/tests/vectors/*.hex text eol=lf
+ocp/fuzz/corpus/** binary

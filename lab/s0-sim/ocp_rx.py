@@ -15,13 +15,27 @@ not count. Framing is the same in OCP 0.1 and 0.2 (type, varint length,
 body), and ITEM indices refer to the OFFER the same peer sent earlier in the
 session, so the parser needs no version.
 
+OCP 0.3 (peer authentication, ADR-026) adds a 16-byte tag after every
+message but HELLO and ERROR, once the handshake is done: a caller's HELLO and
+the OFFER it sends with it go out untagged, a responder tags everything after
+its HELLO. Both HELLOs carry the handshake fields after `sealing`. `split`
+finds this from the stream itself (a HELLO with those fields, and whether the
+next frame is the caller's OFFER), checks the result parses, and drops the
+tags, so `frames` and everything built on it read 0.3 captures as before.
+`auth_cost` counts what authentication added (station #312).
+
 A frame cut off by the end of a capture (link lost mid-frame) is not
 delivered to the protocol, so its bytes are reported apart as
 `partial_frame_bytes` and are not counted as received item bytes.
 evidence_level=SIMULATOR.
 """
+HELLO = 0x01
 OFFER = 0x02
 ITEM = 0x04
+ERROR = 0x0F
+KNOWN_TYPES = frozenset(range(0x01, 0x09)) | {ERROR}
+TAG_LEN = 16       # 0.3: tag after each message, and in the HELLO
+EPHEMERAL_LEN = 32  # 0.3: X25519 ephemeral key in the HELLO
 
 
 def _varint(b, i):
@@ -39,22 +53,154 @@ def _varint(b, i):
             raise ValueError("varint too long")
 
 
-def frames(data):
-    """Split one captured stream into (type, body) frames.
+def hello_fields(body):
+    """{"versions": [(major, minor)], "ext_bytes": n} for a HELLO body, where
+    `ext_bytes` is what follows `sealing` (the 0.3 handshake fields, ocp
+    wire.rs HelloAuth); None if the body is not a HELLO."""
+    if body[:3] != b"OCP" or len(body) < 4:
+        return None
+    n = body[3]
+    i = 4 + 2 * n
+    if i > len(body):
+        return None
+    versions = [(body[4 + 2 * k], body[5 + 2 * k]) for k in range(n)]
+    caps, i = _varint(body, i)
+    for _ in range(caps or 0):
+        _, i = _varint(body, i)
+    if caps is None:
+        return None
+    ln, i = _varint(body, i)  # station
+    if ln is None or i + ln + 2 > len(body):
+        return None
+    i += ln + 2  # station, band, sealing
+    return {"versions": versions, "ext_bytes": len(body) - i}
 
-    Returns (frames, partial_tail_bytes): the bytes of a final frame that the
-    capture cut off are counted, not parsed."""
-    out = []
-    i = 0
+
+def _split(data, untagged):
+    """Frames of `data` with a tag after each frame from index `untagged` on
+    (ERROR excepted); None as `untagged` means no tags. Returns (frames, tail,
+    tags, ok): ok is False when a frame type is not an OCP type, which is how
+    a wrong guess about the tags shows."""
+    out, tags, i = [], 0, 0
     while i < len(data):
         start = i
         t = data[i]
+        if t not in KNOWN_TYPES:
+            return out, len(data) - start, tags, False
         n, j = _varint(data, i + 1)
         if n is None or j + n > len(data):
-            return out, len(data) - start
-        out.append((t, data[j:j + n]))
-        i = j + n
-    return out, 0
+            return out, len(data) - start, tags, True
+        end = j + n
+        tagged = untagged is not None and len(out) >= untagged and t != ERROR
+        if tagged:
+            if end + TAG_LEN > len(data):
+                # The tag was cut off: the frame was never verified, so it was
+                # not delivered either.
+                return out, len(data) - start, tags, True
+            tags += 1
+        out.append((t, data[j:end]))
+        i = end + (TAG_LEN if tagged else 0)
+    return out, 0, tags, True
+
+
+def split(data):
+    """Split one captured stream into frames, OCP 0.1 to 0.3.
+
+    Returns (frames, partial_tail_bytes, info). `info`: "version_03" (the
+    stream's HELLO carries the 0.3 handshake fields and the frames after it
+    parse with tags), "role" ("caller" or "responder", from whether the frame
+    after HELLO is the untagged OFFER, for a 0.3 stream; else None), "tags",
+    "hello_bytes" (the framed HELLO), "hello_ext_bytes" (its handshake fields)
+    and "ok" (False: the stream did not parse either way)."""
+    plain = _split(data, None)
+    info = {"version_03": False, "role": None, "tags": 0, "hello_bytes": None,
+            "hello_ext_bytes": 0, "ok": plain[3]}
+    fs = plain[0]
+    if not fs or fs[0][0] != HELLO:
+        return plain[0], plain[1], info
+    hello = hello_fields(fs[0][1])
+    _, hj = _varint(data, 1)
+    info["hello_bytes"] = hj + len(fs[0][1])
+    if not hello or not hello["ext_bytes"] or (0, 3) not in hello["versions"]:
+        return plain[0], plain[1], info
+    # This side offered 0.3. Try the caller's layout (OFFER untagged), then
+    # the responder's; fall back to no tags (the peer did not take 0.3).
+    tries = []
+    if len(fs) > 1 and fs[1][0] == OFFER:
+        tries.append(("caller", 2))
+    tries.append(("responder", 1))
+    for role, untagged in tries:
+        got = _split(data, untagged)
+        if got[3]:
+            # A lone HELLO fits either layout: a caller whose capture was cut
+            # before its OFFER looks like a responder, so give it no role.
+            info.update(version_03=got[2] > 0 or len(got[0]) <= untagged,
+                        role=role if len(got[0]) > 1 else None, tags=got[2],
+                        hello_ext_bytes=hello["ext_bytes"], ok=True)
+            return got[0], got[1], info
+    # A 0.3 HELLO whose stream fits neither tagged layout: a parse error,
+    # not a plain session.
+    info["ok"] = False
+    return plain[0], plain[1], info
+
+
+def frames(data):
+    """Split one captured stream into (type, body) frames, 0.3 tags dropped.
+
+    Returns (frames, partial_tail_bytes): the bytes of a final frame that the
+    capture cut off are counted, not parsed."""
+    fs, tail, _ = split(data)
+    return fs, tail
+
+
+def _frame_len(body):
+    """Bytes of a frame on the link without its tag: type, length, body."""
+    n, out = len(body), 1
+    while True:
+        out += 1
+        n >>= 7
+        if not n:
+            return out + len(body)
+
+
+def auth_cost(paths):
+    """What OCP 0.3 peer authentication added in these captured streams, by
+    the role of the side that sent them (station #312). Per role: sessions,
+    sessions_03, handshake_bytes (the HELLO's handshake fields plus the 2-byte
+    0.3 entry in its version list), tags and tag_bytes (16 each), item_frames,
+    item_frame_bytes and item_tag_bytes, and link_bytes (every byte of those
+    sessions). A stream that does not parse counts in parse_errors only."""
+    zero = {"sessions": 0, "sessions_03": 0, "handshake_bytes": 0, "tags": 0, "tag_bytes": 0,
+            "item_frames": 0, "item_frame_bytes": 0, "item_tag_bytes": 0, "link_bytes": 0}
+    out = {"caller": dict(zero), "responder": dict(zero), "unknown": dict(zero), "parse_errors": 0}
+    for p in paths:
+        with open(p, "rb") as f:
+            data = f.read()
+        if not data:
+            continue
+        fs, tail, info = split(data)
+        if not info["ok"]:
+            out["parse_errors"] += 1
+            continue
+        # A 0.3 stream without a role is a lone HELLO (split): either side.
+        role = info["role"] or ("unknown" if info["version_03"] else
+                                "caller" if len(fs) > 1 and fs[1][0] == OFFER else
+                                "responder" if fs and fs[0][0] == HELLO else "unknown")
+        r = out[role]
+        r["sessions"] += 1
+        r["link_bytes"] += len(data) - tail
+        if not info["version_03"]:
+            continue
+        r["sessions_03"] += 1
+        r["handshake_bytes"] += info["hello_ext_bytes"] + 2
+        r["tags"] += info["tags"]
+        r["tag_bytes"] += TAG_LEN * info["tags"]
+        for t, body in fs:
+            if t == ITEM:
+                r["item_frames"] += 1
+                r["item_frame_bytes"] += _frame_len(body)
+                r["item_tag_bytes"] += TAG_LEN
+    return out
 
 
 def _parse_offer(body):

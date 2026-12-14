@@ -225,6 +225,25 @@ fn check_peer_auth(policy: PeerAuth, v: Version) -> Result<(), (u8, &'static str
     Ok(())
 }
 
+/// The ERROR 1 reason a key-pinned side sends (Q40). It goes to a peer that
+/// has not authenticated, so it says nothing about which keys are held
+/// (station #397): the key-file hint is only in the local report.
+pub const KEY_PINNED_WIRE_REASON: &str = "peer_auth prefer: peer must authenticate (0.3)";
+
+/// Key-pinned refusal (owner-confirmed Q40, ADR-026 §4): a side that lists
+/// 0.3 and holds a valid link key for the peer refuses a session negotiated
+/// below 0.3 under `prefer` too, on every band, as `require` would (ERROR 1,
+/// nothing moves). It closes the downgrade where 0.3 is stripped from both
+/// HELLOs. `None` when the session may go on; otherwise the local note,
+/// which names the key file. The wire gets [`KEY_PINNED_WIRE_REASON`].
+fn check_key_pinned(pinned: Option<&str>, v: Version) -> Option<String> {
+    let station = pinned.filter(|_| v < AUTH_VERSION)?;
+    Some(format!(
+        "link key held for {station} ({station}.pub), peer does not authenticate; \
+         remove that key file if {station} no longer runs OCP 0.3"
+    ))
+}
+
 // --- link progress -------------------------------------------------------------
 
 /// Last time the link itself showed progress (for Mercury: the peer's ARQ
@@ -670,6 +689,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         })
     }
 
+    /// [`Self::fail`] with `wire` on the wire and a longer reason, `wire`
+    /// followed by `local`, kept only in this side's report (and so its
+    /// log). For detail the peer must not learn (station #397).
+    async fn fail_noting(&mut self, code: u8, wire: &str, local: &str) -> Stop {
+        let _ = self.w.write_all(&wire::encode_error(code, wire)).await;
+        let _ = self.w.flush().await;
+        Stop(SessionEnd::SentError {
+            code,
+            reason: format!("{wire}; {local}"),
+        })
+    }
+
     async fn close(&mut self) {
         let _ = self.w.flush().await;
     }
@@ -726,6 +757,16 @@ pub fn want_all(_: &OfferEntry) -> bool {
 /// report says [`PeerAuthStatus::Authenticated`], or be dropped.
 pub type Admit<'a> = &'a (dyn Fn(&OfferEntry) -> bool + Send + Sync);
 
+/// Receiver content check (station #270): called with the bytes of an item
+/// that has just arrived complete and fingerprint-verified, before its
+/// custody record is chosen. `false` refuses it: CUSTODY 2, and the bytes
+/// are discarded, so the sender keeps its copy and can retry or bounce. A
+/// Station uses it to refuse an item it could never deliver (for example an
+/// unknown mail-item version) instead of giving CUSTODY 0 and setting it
+/// aside later. Items already held complete are not checked again, and a
+/// relay that forwards items it does not read sets none.
+pub type Check<'a> = &'a (dyn Fn(&OfferEntry, &[u8]) -> bool + Send + Sync);
+
 /// Where received items go, and which offered items to take.
 #[derive(Clone, Copy)]
 pub struct Inbox<'a> {
@@ -733,6 +774,8 @@ pub struct Inbox<'a> {
     pub select: Select<'a>,
     /// `None` admits every selected item (no limits).
     pub admit: Option<Admit<'a>>,
+    /// `None` keeps every verified item (no content check).
+    pub check: Option<Check<'a>>,
 }
 
 impl<'a> Inbox<'a> {
@@ -741,6 +784,7 @@ impl<'a> Inbox<'a> {
             store,
             select: &want_all,
             admit: None,
+            check: None,
         }
     }
 
@@ -749,6 +793,14 @@ impl<'a> Inbox<'a> {
         Self {
             admit: Some(admit),
             ..Self::all(store)
+        }
+    }
+
+    /// This inbox with a content check (station #270).
+    pub fn checking(self, check: Check<'a>) -> Self {
+        Self {
+            check: Some(check),
+            ..self
         }
     }
 }
@@ -790,6 +842,7 @@ fn plan_wants(
         store,
         select,
         admit,
+        check,
     } = inbox;
     let mut p = Plan::default();
     let mut first_of: HashMap<Fingerprint, u64> = HashMap::new();
@@ -817,7 +870,7 @@ fn plan_wants(
         if !store.is_complete(&e.fp) && store.have(&e.fp) >= e.size {
             // Every byte arrived but the session broke before verification,
             // or a zero-length item. A mismatch discards and re-wants.
-            let st = store.finish_offered(e)?;
+            let st = store.finish_offered_checked(e, check)?;
             // A zero-length item is settled here either way: CUSTODY 0 only
             // when its fingerprint is that of the empty string, else 1.
             if st == CustodyStatus::Refused || e.size == 0 {
@@ -875,6 +928,7 @@ fn plan_wants(
 /// (index, status, repeat); duplicates share the record.
 fn settle_deferred(
     store: &ItemStore,
+    check: Option<Check<'_>>,
     offer: &[OfferEntry],
     plan: &Plan,
 ) -> std::io::Result<Vec<(u64, CustodyStatus, bool)>> {
@@ -885,7 +939,7 @@ fn settle_deferred(
             let st = store.confirm_offered(e)?;
             (st, st == CustodyStatus::Stored)
         } else {
-            (store.finish_offered(e)?, false)
+            (store.finish_offered_checked(e, check)?, false)
         };
         out.push((i, st, repeat));
         for &d in plan.followers.get(&i).into_iter().flatten() {
@@ -919,6 +973,7 @@ const STREAM_PIECE: usize = 4096;
 async fn receive_items<R, W>(
     link: &mut Link<R, W>,
     store: Option<&ItemStore>,
+    check: Option<Check<'_>>,
     offer: &[OfferEntry],
     plan: &mut Plan,
     progress_every: Duration,
@@ -964,7 +1019,7 @@ where
                         *progress_sent += 1;
                     }
                     if end == e.size {
-                        let st = store.finish_offered(e).map_err(io_stop)?;
+                        let st = store.finish_offered_checked(e, check).map_err(io_stop)?;
                         plan.expect.remove(&c.index);
                         done.push((c.index, st));
                         for &d in plan.followers.get(&c.index).into_iter().flatten() {
@@ -1027,7 +1082,7 @@ where
                     }
                 }
                 if end == e.size {
-                    let st = store.finish_offered(e).map_err(io_stop)?;
+                    let st = store.finish_offered_checked(e, check).map_err(io_stop)?;
                     plan.expect.remove(&index);
                     done.push((index, st));
                     for &d in plan.followers.get(&index).into_iter().flatten() {
@@ -1379,6 +1434,18 @@ where
         Ok(v) => v,
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
+    // Q40: pinned when we list 0.3 and hold a valid key for the peer: the
+    // station we serve if the integrator named it, else the one the HELLO
+    // names.
+    let caller = cfg.peer.as_deref().unwrap_or(&peer.station);
+    let pinned = keys
+        .filter(|k| versions.contains(&AUTH_VERSION) && k.peer(caller, unix_now()).is_ok())
+        .map(|_| caller);
+    if let Some(note) = check_key_pinned(pinned, v) {
+        return Err(link
+            .fail_noting(wire::ERR_NO_COMMON_VERSION, KEY_PINNED_WIRE_REASON, &note)
+            .await);
+    }
     rep.version = Some((v.major, v.minor));
     link.version = v;
     // 0.3: the caller's handshake fields and its link key (ADR-026 §2, §5).
@@ -1401,13 +1468,10 @@ where
                 )
                 .await);
         }
-        let key = match keys.peer(&peer.station, unix_now()) {
-            Ok(k) if k.key_id == ext.key_id => k.public,
-            Ok(_) => {
-                return Err(link
-                    .fail(wire::ERR_UNKNOWN_PEER_KEY, "unknown peer key")
-                    .await)
-            }
+        // By the key id the HELLO names: during a rotation either of the
+        // peer's keys authenticates while it is valid (station #336).
+        let key = match keys.peer_key(&peer.station, &ext.key_id, unix_now()) {
+            Ok(k) => k.public,
             Err(why) => {
                 return Err(link
                     .fail(wire::ERR_UNKNOWN_PEER_KEY, &why.to_string())
@@ -1545,13 +1609,14 @@ where
         }
     }
     // 0.3: now that the OFFER is authenticated, settle what was deferred.
-    let settled = settle_deferred(inbox.store, &offer, &plan).map_err(io_stop)?;
+    let settled = settle_deferred(inbox.store, inbox.check, &offer, &plan).map_err(io_stop)?;
 
     // ITEM stream until END
     link.set_phase("items");
     let done = receive_items(
         link,
         Some(inbox.store),
+        inbox.check,
         &offer,
         &mut plan,
         cfg.progress_every,
@@ -1848,6 +1913,16 @@ where
         Ok(v) => v,
         Err((code, why)) => return Err(link.fail(code, why).await),
     };
+    // Q40: we listed 0.3 because we hold a valid key for the peer we call.
+    let pinned = auth
+        .as_ref()
+        .filter(|_| hello.versions.contains(&AUTH_VERSION))
+        .map(|(_, p, _)| p.as_str());
+    if let Some(note) = check_key_pinned(pinned, v) {
+        return Err(link
+            .fail_noting(wire::ERR_NO_COMMON_VERSION, KEY_PINNED_WIRE_REASON, &note)
+            .await);
+    }
     rep.version = Some((v.major, v.minor));
     link.version = v;
     // 0.3: KK message 2 proves the responder holds the key we looked up.
@@ -1957,6 +2032,7 @@ where
         let done = receive_items(
             link,
             inbox.map(|ib| ib.store),
+            inbox.and_then(|ib| ib.check),
             &offer,
             &mut plan,
             cfg.progress_every,

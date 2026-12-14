@@ -1,0 +1,7 @@
+OCEANMAIL-MAIL 1
+from <>
+rcpt b`y.test
+rcpt c@y.te
+rcpt <.t
+
+Fromllo.

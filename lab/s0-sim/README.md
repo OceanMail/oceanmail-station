@@ -19,6 +19,8 @@ transport B ─ TCP ─ [counting proxy] ─ Mercury B (-x sock) ┘  one Watter
 - **Byte counts:** a counting proxy sits between each transport and its Mercury TNC (control + data port), so every arm is measured at the same boundary.
 - **Dropouts:** `blackout <link|all> <seconds>` on the sim control socket feeds silence into the channel(s); the far end hears only noise. Used for the forced-drop resume test.
 - **Re-sent bytes (station #114):** arm C4 captures every byte Mercury hands each node on its data port, one file per data connection, and `ocp_rx.py` replays them. `resent_item_bytes_received` counts ITEM bytes a node got at offsets of an item it had already received; `receiver_items` gives it per node with `partial_frame_bytes` (a frame cut off by link loss, never delivered to OCP, not counted) and `parse_errors` (if any, the total is `null`). `tnc_write_excess_bytes` (named `resume_waste_bytes` in results written before station #114, which are not rewritten) is what the sender wrote to its TNC beyond the object bytes; it includes bytes Mercury discarded from its transmit buffer on link loss, which never went on air, so it is not a re-send count. Airtime spent on bytes the receiver already held is not measured: the simulator times keying per block, not per byte.
+- **PROGRESS cost (station #329, spec §7.3):** in OCP 0.2 the receiving side sends PROGRESS every `--progress-s` (300 s by default) while an item is coming in. Arm C4 records it per run in `progress`: `caller_sent`/`caller_received` and `responder_sent`/`responder_received`, summed from the Rust binary's per-session log lines (`progress_tx`, `progress_rx`; `null` for a Python side, which speaks 0.1 and has no PROGRESS); `frames_on_link` and `bytes_on_link`, the PROGRESS frames that reached a node and their bytes with type and length (from the same captures as the re-sent bytes, all nodes; `null` if a capture did not parse); and `extra_reverse_turns_max`, the PROGRESS messages sent. That last one is an upper bound on the link turnarounds PROGRESS cost: the interval is much longer than one Mercury turn, so each PROGRESS costs at most one turn, and one that goes out with other traffic from its side (CUSTODY, a returned ITEM) costs none, which the bound does not subtract. `summarize.py` adds these to the CSV and lists them per run in a PROGRESS table.
+- **Peer authentication cost (station #312, ADR-026):** `arm_c4.py --impl rust --peer-auth off|prefer|require` gives every node lab link keys (`keys-N<i>` in the run directory: its own pair, made by an empty-queue `oceanmail-ocp send`, and every other node's public key) and runs both Rust sides with that policy. `require` negotiates OCP 0.3 (`--max-version` defaults to 0.3 with `--peer-auth`); `off` is the same run without authentication (0.2), so the two pair up on scenario and seed. The result's `peer_auth` block has, per side (caller, responder): 0.3 sessions, `handshake_bytes` (the HELLO's handshake fields plus its 2-byte 0.3 version entry) and per session, `tags` and `tag_bytes` (16 per authenticated message), the ITEM tag overhead in % of ITEM frame bytes, and the auth bytes as % of all bytes that side sent; next to ADR-026's estimates (~50 B per side, 16 B per message). The bytes come from the same receive captures as the re-sent bytes (`ocp_rx.auth_cost` reads 0.3 streams: tags after each authenticated frame, the caller's HELLO and OFFER untagged, ERROR never tagged); the negotiated version and the responder's authenticated/unauthenticated count come from the Rust session lines. Airtime is the simulator's, as for every arm. `summarize.py` lists the cost per run and an off-vs-require table (completion, return completion, airtime, mid-item resumes, attempts). There is no Python 0.3: `--peer-auth` needs `--impl rust`.
 - **Multi-hop:** nodes are joined by a list of links; a node hears every neighbour that is keyed. Short chains run each hop as its own simulated HF link.
 
 ## ADR-007 Tier 0-1 profile (`tier01`)
@@ -77,6 +79,18 @@ and negotiates OCP 0.2 (`--max-version 0.1` forces 0.1). `--return-workload W`
 The Python prototype `ocp.py` stays at 0.1. CI: `s0-sim.yml` smoke runs a
 two-way good/small run on PRs; dispatch `job=c4-v02` for poor-channel,
 forced-drop and two-way runs. SIMULATOR evidence only.
+
+Peer authentication (OCP 0.3, station #312): dispatch `job=c4-rust` with
+`c4_impls=["rust"]`, `c4_peer_auth=["off", "require"]` and scenarios that
+carry an optional fifth field, the return workload, for two-way runs, e.g.
+
+```
+c4_scenarios=["good small 1 -", "good attach 1 -", "poor small 1 -", "poor attach 1 -",
+              "good small 1 - small", "poor attach 1 - small", "tier01 small 1 -", "poor attach 1 0.5"]
+c4_seeds=1 2 3
+```
+
+then `summarize.py` over the results of both policies together.
 
 ## Calling and contention (S0 backlog)
 

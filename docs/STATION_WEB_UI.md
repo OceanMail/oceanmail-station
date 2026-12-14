@@ -13,8 +13,178 @@ traceability matrix in `OceanMail/oceanmail-project`
 
 | View | Panels | Source routes |
 |---|---|---|
-| Overview (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
+| Dashboard (`/#dashboard`, the landing view) | Four tiles (Station, Radio, Outbound queue, Grid), each a link to the detail view behind it, and a "Needs attention" list | same as Overview, plus `/api/v1/status/summary` |
+| Details (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
 | Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
+| Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
+
+### Landing dashboard
+
+The page opens on the dashboard: only the key items, with drill-down into
+the detail views (owner feedback 2026-12-11 17:43Z). Each tile is one link:
+Station, Radio and Outbound queue open Details; Grid opens Status. Tiles
+carry the same REAL / EMPTY / NOT YET / UNAVAILABLE marks and the same
+wording as the detail views, so the Grid tile reads `last custody record
+HH:MMZ` with "Not proof of contact". **Needs attention** lists what the same
+reads flag: a route that did not answer, a failing queue observer, a radio
+poll error, OCP link warnings, storage that is not production-ready and any
+status indicator in the `failing` state, each linking to where to look.
+An empty list means only that these checks found nothing.
+
+### Watch mode and navigation collapse (SW-17)
+
+Watch (`/#watch`) and the collapsed navigation are separate settings.
+Entering or leaving Watch never collapses or expands the navigation, and
+collapsing or expanding the navigation never leaves Watch. Both are kept
+for the browser tab: reopening the page without a `#view` in this tab
+returns to Watch if that is where it was left, with the navigation as it
+was; any other view opens the dashboard as usual, and a `#view` in the URL
+always wins. Like the token, the theme and the collapse, they use session
+storage, so they do not survive closing the tab; whether UI preferences may
+persist longer (local storage, never the token) is an open question.
+
+### Languages and right-to-left layout (SW-20)
+
+Every string the page shows is in one message catalogue,
+`src/web_ui/messages.js`: `MESSAGES` lists them in English, and `LOCALES`
+holds each language's name, direction and translations, keyed by the
+English text (`{0}`, `{1}` mark the values a translation may move). A
+message a language lacks shows in English. Station data (notes, warnings,
+evidence states, routes) is never translated. Tests keep the catalogue
+equal to the strings `app.js` and `index.html` use, and check that each
+translation keeps its placeholders.
+
+The language is the first of the browser's languages the catalogue has
+(`navigator.languages`), else English. The **Language** menu in the header
+changes it for this page only: nothing is stored, and a reload goes back to
+the browser's choice (whether preferences may use local storage is still
+open, Q15).
+
+English is the only language so far. The menu also offers **Right-to-left
+test**, a pseudo-locale that sets `dir="rtl"` and shows each string
+reversed for display, so a string that skips the catalogue stands out. It
+is never picked automatically. The style sheet uses logical properties only
+(inline start and end, never left or right), so the whole layout mirrors:
+the navigation moves to the right and its arrows turn round. In a
+right-to-left language each value inside a message (a time, a route, a
+number) is isolated so it keeps its own direction. All assets are served
+as UTF-8.
+
+### Dark and light themes (SW-18)
+
+The page follows the device's light or dark setting (`prefers-color-scheme`)
+and is dark when the device states no preference, for night watch. The
+**Theme** menu in the header (Match system, Dark, Light) overrides it for
+the browser tab (session storage). Both palettes keep every text colour at
+WCAG AA contrast (4.5:1) on the page and panel backgrounds; a test checks
+this. Brand colours wait on Q20.
+
+### Accessibility baseline (SW-19)
+
+One test, `page_and_views_meet_the_accessibility_baseline` in
+`src/web_ui.rs`, checks the page and every view on each test run, so CI
+fails on a regression. It needs no new dependency: the rules run in the
+Node harness the other web UI tests use, over `index.html` and over each
+view as `app.js` draws it for a good, an empty, a failing and an
+unreachable Station.
+
+- **Structure and names.** The page has a language, a title, one `h1`
+  (the "OceanMail Station" name in the header), one `main` and a named
+  `nav`. Ids are unique and every id reference resolves. Every link,
+  button and summary has a name, every form control a label, every table a
+  caption and header cells. Headings never skip a level. No positive
+  `tabindex`, and only known `role` values.
+- **No colour-only state.** Every element coloured by its state (dashboard
+  tile, Watch cell, REAL/EMPTY/NOT YET/UNAVAILABLE tag, status bar
+  indicator) carries text, and the same text never appears in two states.
+  The test found one case: a failing Grid read showed the same words as a
+  healthy one in red. It now adds "(read failing)", as Queued adds
+  "(observer failing)".
+- **Progress exposes numbers.** Any progress bar or meter must carry a
+  numeric value and show digits. There are none yet; the rule guards the
+  transfer screens to come.
+- **Contrast** in both themes is `both_themes_keep_text_contrast` (SW-18).
+  The SW-19 test also refuses any `opacity` other than 0 or 1 in the style
+  sheet: the offline view dimmed the last values to 60 %, below AA. Those
+  values now keep full contrast, with dashed borders and the banner marking
+  them as stale.
+
+The rule set covers the WCAG 2.2 A/AA checks that apply to this page; it
+is not a full audit. axe-core 4 run in Chromium against a mock Station
+(every view, both themes, nav open and collapsed, signed in and out)
+reported no WCAG A/AA violations on this version.
+
+### Offline and unreachable (SW-15)
+
+When the Station does not answer at all (the health read gets no
+response within 8 s, including when the browser has no network or the
+Station hangs), or it answers its health check but none of the status
+reads arrive (the banner says which), the page keeps the
+last values it read and marks them offline: a banner says since when the
+Station has not answered and that the values are **as of** the last
+successful read (`HH:MMZ`, UTC), the views' panels, tiles and cells get
+dashed borders (at full contrast, SW-19), the status bar's border turns
+dashed and its accessible name starts "Offline. Last known status as
+of HH:MMZ". The views are redrawn once with the health read failed, so the
+Station tile and the watch view say "Not answering" / "DOWN"; relative ages
+stay relative to that last read. Nothing is shown as live while offline.
+A route that answers with an error is not "offline": its panel says
+UNAVAILABLE as before. As soon as the Station answers again the mark
+clears, even if it then refuses the token and shows the sign-in form, and
+the views refresh in place.
+
+### Background refresh keeps your place (SW-13)
+
+The views refresh every 10 s (and on **Refresh**) in place. Keyboard focus
+returns to the same tile, link or section after each refresh, even when its
+text changes (a failure count going up); open sections such as "Not
+available yet" stay open; scrolled panels keep their offset; and the page
+does not scroll. If the focused item is gone after a refresh (an attention
+item that cleared), focus moves to the view itself, never to the top of the
+page. A view whose drawing fails says so in that view; the other views and
+the status bar still refresh. Esc hides a collapsed-navigation tooltip
+whether it came from keyboard focus or from hovering.
+
+### Collapsible left navigation (SW-16)
+
+The views are listed in a left navigation. Expanded, each entry shows an
+icon and its label. The **Menu** button at the top of the
+navigation narrows it to an icon rail (its arrow shows which way it will
+move); in that state each label shows as a tooltip on hover or keyboard
+focus, Esc dismisses the tooltip, and the label stays the link's accessible
+name. On touch screens (no hover) the rail keeps a small label under each
+icon instead. The toggle is a native button with a fixed name and
+`aria-expanded`, so Enter and Space work and screen readers hear its state
+once. The choice lasts for the browser tab
+(session storage, like the token). On narrow screens the navigation is a
+row of icon-and-label links above the content, and the toggle is hidden.
+Watch mode does not change the navigation; see the SW-17 section for how
+the two are kept.
+
+### Persistent status bar (station #322)
+
+Every view shows the status bar in the header: **Internet**, **Radio**,
+**Grid** (`last custody record HH:MMZ`, or `not reported` with no record,
+plus `(read failing)` when that indicator fails; never "last contact": a
+custody record is not proof of contact) and
+**Queued**. Its accessible name carries the same live values, and it reads
+"Status not available" when the summary read fails. The bar is one
+link, so it is keyboard-focusable, and it opens `#status`. It reads
+`GET /api/v1/status/summary` (`station_status_read`, loopback only). Each
+indicator has a `state`: `observed`, `no_record`, `not_configured`,
+`failing` or `not_yet`. There is no "connected" state.
+
+| Indicator | Source | Notes |
+|---|---|---|
+| Internet | none | No reachability observer exists. The Station contacts no outside host; the bar shows NOT YET. |
+| Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. |
+| Grid | newest record in the OCP spool's `custody-received.jsonl` / `custody-given.jsonl` | A named **proxy** (`ocp_spool_latest_custody_proxy`), any custody status; shown as `last custody record HH:MMZ`, or `not reported`. Not proof of contact. Hand-off to Postfix is local and does not count. GRID/CONTROL peer observation is not implemented. |
+| Queued | background Postfix queue observer | Count at the last successful poll; the route never runs `postqueue` itself. |
+
+Source: `0.1-prototype@5761fdf:docs/USER-INTERFACE-DESIGN.md`, "Persistent
+network/status bar" and "Background communications UX". Out of scope here:
+Grid budgets and credits, transfer progress, trusted time, location and
+registry versions (later slices).
 
 Each panel is marked **REAL** (live Station data), **EMPTY** (real source,
 nothing recorded yet), **NOT YET** (no Station source yet) or **UNAVAILABLE**
@@ -23,12 +193,13 @@ evidence that a message was sent, delivered or read (see `AGENTS.md`,
 Evidence truthfulness).
 
 Not in this preview: gateway and relay policy, queue actions, traffic by
-band and lease split, diagnostics detail, identity/users/devices screens,
-and crew-device access over the ADR-013 TLS listener.
+band and lease split, diagnostics detail and identity/users/devices screens.
+Crew devices pair over the ADR-013 TLS listener with a separate page (see
+"Crew-device pairing screen" below); the operator UI is not served there.
 
 ## Security
 
-- The page and its assets (`/`, `/ui/app.js`, `/ui/style.css`) are compiled
+- The page and its assets (`/`, `/ui/app.js`, `/ui/messages.js`, `/ui/style.css`) are compiled
   into the binary and served on the loopback listener only. They are not
   mounted on the TLS LAN listener.
 - The page carries no Station data. It reads the JSON routes above with the
@@ -44,6 +215,71 @@ and crew-device access over the ADR-013 TLS listener.
   cannot inject markup.
 - The station #11 Host/Origin guard applies: a cross-site `Origin` or a
   non-loopback `Host` gets 403.
+
+## Crew-device pairing screen (SW-01)
+
+A separate page for crew phones, served on the ADR-013 TLS LAN listener only
+(`OCEANMAIL_LAN_TLS_BIND`): `https://STATION:PORT/` redirects to `/pair`,
+with assets at `/pair/app.js` and `/pair/style.css`. The loopback listener
+does not serve it (404), so the page and the device key are only reached over
+TLS. The phone must trust the Station CA (`ca_sha256` comes with every
+pairing code) before the browser will open the page.
+
+1. The operator creates a code (`oceanmail-device-pairing start` or the admin
+   API) and gives it to the crew member.
+2. The page checks for a secure context, IndexedDB and WebCrypto Ed25519. If
+   the browser can't make a non-extractable Ed25519 key, it says so and stops;
+   there is no fallback to an exportable key.
+3. The crew member enters the code (`XXXXX-XXXXX`, case and dash optional) and
+   a device name. The page makes the key with `extractable: false`, sends only
+   the raw public key to `POST /api/v1/devices/pair`, and keeps the key pair,
+   device id and Station id in IndexedDB (`oceanmail-station-pairing`). A
+   record for another Station id is never used here.
+4. Sign-in follows `docs/DEVICE_PAIRING.md`: challenge, Ed25519 signature
+   over the token message, token. The token is kept in the tab's
+   `sessionStorage` only. **Sign out** drops it; **Forget this device** also
+   deletes the key from the browser (the operator should then revoke the
+   device on the Station).
+5. The page shows the key fingerprint in the format of
+   `oceanmail-device-pairing list`, so the operator can confirm the right
+   device paired.
+
+Security: same CSP, `no-store`, `nosniff`, `no-referrer` and
+`X-Frame-Options` as the operator UI, plus `Strict-Transport-Security`. Text
+only (`textContent`), no links, fetches with `credentials: "omit"` and
+`redirect: "error"`. The script calls only health, pair, challenge, token,
+auth context and the device's own account grants (below), with GET and POST,
+and DELETE for one of its own grants; it names no Station-management route
+(pairing-code creation, device list/permissions/revoke, departures, loopback
+diagnostics) and not the account holder's list of every device on an account.
+The page grants no Station permission: a new device has none until the code
+or an admin gives some.
+
+### Mail accounts on the device (SW-02)
+
+Once signed in, the page shows **Mail accounts on this device**. Signed
+out, or with the device forgotten, the section is hidden and its list
+cleared: account screens stay locked.
+
+- With no grant, it says so: account screens stay locked until an account
+  is added.
+- To add one, the crew member enters the mail account and its password.
+  Before anything is sent, the request names this device (its paired name)
+  and the account, and what the grant allows: account details and
+  sent-message evidence (`context_read`, `sent_evidence_read`). The page
+  sends `POST /api/v1/devices/self/accounts` once. The password field is
+  cleared on submit, and the page keeps the password nowhere.
+- The result names the device and the account again, and the list shows
+  each grant the same way, with a **Remove** button that sends `DELETE` for
+  that account only.
+- Refusals get plain messages: wrong account or password (403), too many
+  failures (429, 10 minutes), account has left the Station (409), and a
+  Station that can't check passwords (503).
+
+There is no operator approval step. Since the owner decision of
+2026-12-08 the account's own credential is the authority
+(`docs/DEVICE_PAIRING.md`), so the Station has no approval to show.
+Lock and unlock detail waits on owner question Q9.
 
 ## Preview on a lab host (for example HAL 9000)
 
@@ -97,7 +333,15 @@ keys a radio: radio units stay idle without `/etc/oceanmail/radio.configured`.
 ## Evidence
 
 STATIC / UNIT: `src/web_ui.rs` tests (headers, CSP, no external resources,
-no HTML writes, read-only routes). INTEGRATION: `tests/station_lifecycle.rs`
+no HTML writes, read-only routes, status bar in the header as one focusable
+link, no "connected" wording); `src/status_summary.rs` tests (no source gives
+null values and `not_yet`/`not_configured`, never connected; Grid proxy uses
+custody only; failures stay visible). INTEGRATION: `tests/station_lifecycle.rs`
 (served on loopback without data, guard refuses cross-site and rebound
-Host), `tests/lan_tls.rs` (not served on the LAN listener). No LIVE/PRODUCT or
-RF evidence.
+Host; `/api/v1/status/summary` needs `station_status_read` and reports
+sources truthfully; pairing screen 404 on loopback), `tests/lan_tls.rs`
+(operator UI not served on the LAN listener; pairing screen served there with
+CSP and HSTS, `/` redirects to it). `src/pairing_ui.rs` tests: non-extractable
+Ed25519 key generation, public key only exported, IndexedDB, signed-message
+domain matches `devices.rs`, only pairing/sign-in routes, no management routes
+or links. No LIVE/PRODUCT or RF evidence.
