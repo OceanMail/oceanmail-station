@@ -78,7 +78,7 @@ jobs:
         with:
           persist-credentials: false
       - name: OCP prototype and Mercury TNC adapter unit tests (no Mercury)
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_annotate.py
 
   smoke:
     # Also the scheduled regression run (#121), which adds the resume step below.
@@ -127,6 +127,9 @@ jobs:
       - name: Summarize
         if: always()
         run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" || true
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "smoke" || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -193,6 +196,12 @@ jobs:
           seed0=$(( 1 + SHARD * half ))
           timeout 20400 sudo -E python3 lab/s0-sim/run_matrix.py --arms "$ARMS" --workloads "$WORKLOADS" \
             --profiles "$PROFILE" --reps "$half" --seed0 "$seed0" --parallel 3 --out-dir "$RUNNER_TEMP/s0res" || true
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          PROFILE: ${{ matrix.profile }}
+          SHARD: ${{ matrix.shard }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "matrix-$PROFILE-$SHARD" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -238,6 +247,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s0res/logs"
           sudo sh -c 'cp "$1"/ocp-N0/*.log "$1"/ocp-N1/*.log "$2"' _ "$run" "$RUNNER_TEMP/s0res/logs/" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "c4-poor-attach" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -419,6 +431,11 @@ jobs:
           # every log of the run (sender, adapters, listener, TNC control, Mercury, sim), not the stores
           sudo sh -c 'cd /tmp/s0runs && find . -name "*.log" -o -name sim.out | tar czf "$1" -T -' _ "$RUNNER_TEMP/s0res/runlogs.tgz" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          NAME: ${{ matrix.name }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "c4-drops-$NAME" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -580,6 +597,11 @@ jobs:
             f="$RUNNER_TEMP/s0res/callcost-$PROFILE-snr$SNR-s$SEED.json"
             python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['calls_made']==r['calls_planned'] and r['miss_rate'] is not None, r" "$f"
           done
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          POINT: ${{ matrix.point }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "call-cost $POINT" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -642,6 +664,11 @@ jobs:
             f="$RUNNER_TEMP/s0res/contention-b$BOATS-$HEAR-bo$BACKOFF-s$SEED.json"
             python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['shore_listener_alive_at_end'] and r['completed_sessions_in_window'] is not None and r['wasted_airtime_s'] is not None, r" "$f"
           done
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          POINT: ${{ matrix.point }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "contention $POINT" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
