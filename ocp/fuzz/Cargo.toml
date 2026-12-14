@@ -113,3 +113,10 @@ path = "fuzz_targets/fec_frame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fec_shards"
+path = "fuzz_targets/fec_shards.rs"
+test = false
+doc = false
+bench = false
