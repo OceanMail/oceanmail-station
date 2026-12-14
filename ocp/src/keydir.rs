@@ -368,6 +368,30 @@ fn utc_date(secs: u64) -> String {
         .unwrap_or_else(|| secs.to_string())
 }
 
+/// Make a fresh lab key pair for `station` in `dir` (station #339): the
+/// `lab-keygen` example's work. Refused outside lab mode, and refused if
+/// `station.secret` already exists (it never replaces a key). Writes
+/// `station.secret` (mode 0600) and `station.pub`, valid for one week from
+/// `now`, and returns the text of `station.pub` to hand to the peers. The
+/// secret is never returned or printed.
+pub fn keygen(dir: &Path, station: &str, mode: LabMode, now: u64) -> Result<String, String> {
+    if mode != LabMode::Lab {
+        return Err("lab link keys are refused outside lab mode".into());
+    }
+    check_station_name(station)?;
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let secret_path = dir.join(format!("{station}.secret"));
+    if secret_path.exists() {
+        return Err(format!(
+            "{}: already exists; a lab key is never replaced (move it aside first)",
+            secret_path.display()
+        ));
+    }
+    generate(dir, station, now + DEFAULT_VALID_SECS)?;
+    let path = pub_path(dir, station);
+    fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// `lab-` and the first 8 bytes of SHA-256 over the public key, in hex.
 pub fn key_id(public: &[u8; KEY_LEN]) -> String {
     let d = Sha256::digest(public);
@@ -376,7 +400,21 @@ pub fn key_id(public: &[u8; KEY_LEN]) -> String {
 
 /// Write a fresh throwaway key pair for `station` into `dir`:
 /// `station.secret` (mode 0600, written first) and `station.pub`.
+///
+/// Refused before anything is written if `station.pub` is already there
+/// without its secret (station #443 review B1): writing a new secret beside
+/// it would leave a pair that never matches, so every later start or
+/// `keygen` would fail. Retiring moves the `.pub` first, so a lone `.pub`
+/// is never left by a crash; it is an operator's copy or a deleted secret.
 fn generate(dir: &Path, station: &str, not_after: u64) -> Result<(), String> {
+    let pub_file = pub_path(dir, station);
+    if pub_file.exists() {
+        return Err(format!(
+            "{}: exists without {station}.secret; a lab key is never replaced \
+             (move it aside first)",
+            pub_file.display()
+        ));
+    }
     let secret = x25519_dalek::StaticSecret::random().to_bytes();
     write_pair(dir, station, secret, not_after)
 }
