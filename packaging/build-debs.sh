@@ -360,13 +360,46 @@ Description: HF modem for store-and-forward communication (OceanMail build)
 CONTROL
     install_changelog "$R" mercury "$MERCURY_VERSION" \
         "Unmodified upstream $MERCURY_TAG, built for OceanMail Stations."
+    # GPL-3+ overall (upstream README), with bundled parts under their own
+    # licences; the GPL and LGPL texts are referenced from common-licenses
+    # (Debian policy 12.5), the MIT and Unlicense texts are copied.
     {
-        printf '%s\n' \
-            "This is Rhizomatica Mercury $MERCURY_TAG ($MERCURY_SHA), built unmodified" \
-            'from https://github.com/Rhizomatica/mercury for OceanMail Stations.' '' \
-            'Copyright holders and per-file notices are in the upstream source at that' \
-            'commit. The upstream LICENSE follows verbatim.' ''
-        cat "$WORK/mercury/LICENSE"
+        cat <<COPYRIGHT
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Mercury
+Source: https://github.com/Rhizomatica/mercury
+Comment: Rhizomatica Mercury $MERCURY_TAG ($MERCURY_SHA), built unmodified for
+ OceanMail Stations. Per-file notices are in the upstream source at that commit.
+
+Files: *
+Copyright: Rhizomatica and the Mercury contributors
+License: GPL-3+
+
+Files: modem/freedv/*
+Copyright: the FreeDV and codec2 contributors
+License: LGPL-2.1
+
+Files: common/iniparser/*
+Copyright: 2000-2024 Nicolas Devillard and many contributors
+License: MIT
+
+Files: audioio/ffaudio/* ffbase/*
+Copyright: none (public domain)
+License: Unlicense
+
+License: GPL-3+
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in "/usr/share/common-licenses/GPL-3".
+
+License: LGPL-2.1
+ On Debian systems, the complete text of the GNU Lesser General Public
+ License version 2.1 can be found in "/usr/share/common-licenses/LGPL-2.1".
+
+License: MIT
+COPYRIGHT
+        deb_license_text "$WORK/mercury/common/iniparser/LICENSE"
+        printf '\n%s\n' 'License: Unlicense'
+        deb_license_text "$WORK/mercury/audioio/ffaudio/UNLICENSE"
     } > "$R/usr/share/doc/mercury/copyright"
     chmod 0644 "$R/usr/share/doc/mercury/copyright"
     build_deb "$R"
