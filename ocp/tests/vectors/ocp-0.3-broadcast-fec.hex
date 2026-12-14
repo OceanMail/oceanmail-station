@@ -1,5 +1,5 @@
 # OCP 0.3 broadcast FEC test vectors (oceanmail-station #372).
-# ocp-draft section "OCP 0.3 broadcast FEC" (station #370), 9.6.
+# ocp-draft section "OCP 0.3 broadcast FEC" (station #370), 10.6.
 # Byte i of an item with seed s is (i*31 + s) mod 256. T = 36
 # (DATAC4). Each frame line is one whole shard frame in hex: fmt,
 # tag, size, index, shard, check. Repair shards come from

@@ -11,7 +11,7 @@ cargo-fuzz targets for the OCP wire and session parsers (station #119):
 | `mail_item` | the OCEANMAIL-MAIL item parser, v1 and xz-compressed v2 (station #334) |
 | `auth_hello` | the OCP 0.3 HELLO extension decoder (station #335) |
 | `auth_session` | 0.3 responder and caller sessions with lab link keys, including a responder past a real first flight reading tagged messages (station #335) |
-| `fec_frame` | one OCP 0.3 broadcast FEC shard frame: the parser (ocp-draft §9.4 rules 1 to 5) with a re-encode round trip, then a receiver (station #372; the decoder is #383) |
+| `fec_frame` | one OCP 0.3 broadcast FEC shard frame: the parser (ocp-draft §10.4 rules 1 to 5) with a re-encode round trip, then a receiver (station #372; the decoder is #383) |
 
 The 0.3 targets use fixed, published, lab-only link keys for N0 and N1
 (`FIXED_KEYS` in `src/lib.rs`), so seeds recorded by the `seeds` example carry
