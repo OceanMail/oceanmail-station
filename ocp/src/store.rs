@@ -75,7 +75,7 @@ fn sweep_orphan_tmp(dir: &Path) {
 /// not make it durable when the call returns; `MoveFileExW` with
 /// `MOVEFILE_WRITE_THROUGH` would, if Windows custody ever carries real mail.
 /// Item bytes are still fsynced on every platform before custody is reported.
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()
