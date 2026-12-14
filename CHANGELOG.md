@@ -83,6 +83,8 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- Packaging: `oceanmail-station` and `oceanmail-station-mail` no longer list `init-system-helpers` in `Depends`. It is Essential (always installed, Debian policy 3.5), and an unversioned dependency on it was lintian's `depends-on-essential-package-without-using-version` error. The maintainer scripts still use its `deb-systemd-helper`. (station #466)
+
 - Packaging: all four Station debs (`oceanmail-station`, `-radio`, `-mail`, `mercury`) ship `/usr/share/doc/<package>/changelog.Debian.gz` and `copyright`, which clears lintian's `no-changelog` and `no-copyright-file` errors. The changelog is dated from `SOURCE_DATE_EPOCH` or the commit time, so rebuilds are reproducible. The OceanMail packages have a machine-readable copyright (AGPL-3.0-only, with a note on the statically linked Rust crates in `oceanmail-station`). `mercury`'s copyright names its pinned upstream tag and SHA, is GPL-3+ by reference to `/usr/share/common-licenses` (Debian policy 12.5), and lists the bundled codec2 subset (LGPL-2.1), iniparser (MIT, notice included) and ffaudio/ffbase (Unlicense). (station #465)
 
 - `ocp` item store: a process that died between writing an item's `.<uuid>.meta.tmp` and linking it left that temp file behind for good. `ItemStore::open` now removes such orphans once they are 10 minutes old (`ORPHAN_TMP_AGE`), never a fresh one another process may still be linking. The crash-point test asserts the exact directory listing after every resume, the exact partial length at each point, and the step each child died at (station #249).
