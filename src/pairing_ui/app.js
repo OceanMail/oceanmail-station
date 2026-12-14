@@ -308,6 +308,7 @@ async function addAccount(event) {
       : r.status === 429 ? "Too many wrong passwords from this device. Wait 10 minutes and try again."
       : r.status === 409 ? "That account has left this Station."
       : code === "account_verification_not_configured" ? "This Station can't check mail passwords yet. Ask the operator."
+      : r.status === 503 ? "The Station can't check passwords right now. Try again in a few minutes."
       : r.status === 400 ? "The Station did not accept that account name."
       : "Could not add the account (" + (r.status || "no answer") + ").");
   } finally {
@@ -321,12 +322,27 @@ async function removeAccount(account) {
   const token = sessionStorage.getItem(TOKEN_KEY);
   if (!token) return showSession();
   const r = await call("DELETE", accountRoute(account), undefined, token);
-  if (r.status === 200) {
+  if (r.status === 200 && r.data && r.data.removed === false) {
+    // Already gone (removed in another tab, for example): nothing changed.
+    say("account-result", "Nothing to remove: the device \u201c" + deviceLabel + "\u201d had no grant for \u201c" + account + "\u201d.");
+  } else if (r.status === 200) {
     say("account-result", "Removed: the device \u201c" + deviceLabel + "\u201d no longer reads \u201c" + account + "\u201d.");
+  } else if (r.status === 503) {
+    say("account-error", "The Station could not remove " + account + " right now. Try again in a few minutes.");
   } else {
     say("account-error", "Could not remove " + account + " (" + (r.status || "no answer") + ").");
   }
   await showAccounts();
+}
+
+// Forget: drop the session and the key, and lock the account section, which
+// the pair screen does not hide on its own (#438 review N1).
+async function forget(remove = forgetDevice) {
+  sessionStorage.removeItem(TOKEN_KEY);
+  lockAccounts();
+  await remove();
+  say("pair-error", "This browser forgot its key. Ask the operator to revoke the device on the Station.");
+  show("pair");
 }
 
 function showPaired(record, print) {
@@ -446,12 +462,6 @@ document.addEventListener("DOMContentLoaded", () => {
     sessionStorage.removeItem(TOKEN_KEY);
     showSession();
   });
-  $("forget").addEventListener("click", async () => {
-    sessionStorage.removeItem(TOKEN_KEY);
-    lockAccounts();
-    await forgetDevice();
-    say("pair-error", "This browser forgot its key. Ask the operator to revoke the device on the Station.");
-    show("pair");
-  });
+  $("forget").addEventListener("click", () => forget());
   start();
 });

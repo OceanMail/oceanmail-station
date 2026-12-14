@@ -343,6 +343,13 @@ const text = (n) => (n.children.length ? n.children.map((c) => c.textContent).jo
   await $("accounts-list").children[0].children[1].listeners.click();
   out.del = calls[0];
   out.removed = $("account-result").textContent;
+  // #438 review N2, N3: already gone (removed: false), and a 503.
+  answers = [[200, { account_id: "alice", removed: false }], [200, { account_grants: [] }]];
+  await ctx.removeAccount("alice");
+  out.notRemoved = $("account-result").textContent;
+  answers = [[503, { error: "service_unavailable" }], [200, { account_grants: [] }]];
+  await ctx.removeAccount("alice");
+  out.removeBusy = $("account-error").textContent;
   const errors = {};
   for (const [status, data] of [[403, { error: "account_credential_rejected" }], [429, {}], [409, {}],
     [503, { error: "account_verification_not_configured" }], [503, { error: "service_unavailable" }]]) {
@@ -359,6 +366,16 @@ const text = (n) => (n.children.length ? n.children.map((c) => c.textContent).jo
   delete store["oceanmail-station-device-token"];
   await ctx.showSession();
   out.locked = { hidden: $("accounts").hidden, items: $("accounts-list").children.length };
+  // #438 review N1: Forget while signed in with a grant shown locks the
+  // section; the pair screen does not hide it on its own.
+  store["oceanmail-station-device-token"] = "tok";
+  answers = [[200, {}], [200, { account_grants: [{ account_id: "alice", permissions: ["context_read"] }] }]];
+  await ctx.showSession();
+  out.beforeForget = { hidden: $("accounts").hidden, items: $("accounts-list").children.length };
+  let forgotten = false;
+  await ctx.forget(async () => { forgotten = true; });
+  out.forgot = { hidden: $("accounts").hidden, items: $("accounts-list").children.length,
+    token: "oceanmail-station-device-token" in store, forgotten, pairShown: !$("pair").hidden };
   process.stdout.write(JSON.stringify(out));
 })();
 "##;
@@ -453,13 +470,29 @@ const text = (n) => (n.children.length ? n.children.map((c) => c.textContent).jo
             .contains("can't check mail passwords"));
         assert_eq!(
             errors["503service_unavailable"],
-            "Could not add the account (503)."
+            "The Station can't check passwords right now. Try again in a few minutes."
+        );
+        assert_eq!(
+            out["notRemoved"],
+            "Nothing to remove: the device \u{201c}Bridge tablet\u{201d} had no grant for \u{201c}alice\u{201d}."
+        );
+        assert_eq!(
+            out["removeBusy"],
+            "The Station could not remove alice right now. Try again in a few minutes."
         );
         assert_eq!(out["invalid"]["calls"], 0);
         assert_eq!(out["invalid"]["password"], "");
         assert_eq!(
             out["locked"],
             serde_json::json!({ "hidden": true, "items": 0 })
+        );
+        assert_eq!(
+            out["beforeForget"],
+            serde_json::json!({ "hidden": false, "items": 1 })
+        );
+        assert_eq!(
+            out["forgot"],
+            serde_json::json!({ "hidden": true, "items": 0, "token": false, "forgotten": true, "pairShown": true })
         );
     }
 }
