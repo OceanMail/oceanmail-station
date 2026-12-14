@@ -52,7 +52,7 @@ use crate::fec::{
 use crate::store::sync_dir;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -106,7 +106,7 @@ struct KeyState {
     born: u64,
     /// Its place in arrival order among keys.
     seq: u64,
-    /// Bytes of its log file that hold whole records.
+    /// Bytes of its log file that hold whole records; 0 if it has no file.
     len: u64,
     /// Rebuilt, but `deliver` failed: held until it succeeds.
     held: Option<Rebuilt>,
@@ -178,20 +178,28 @@ impl ShardStore {
                 logs.push((key, entry.path()));
             }
         }
-        let mut replay = Vec::new();
+        // Headers first, to order the keys; each key's records are read
+        // only when it is replayed, so at most one key's log is in memory
+        // at a time (review N1 on #471).
+        let mut order = Vec::new();
         for (key, path) in logs {
-            match read_log(&key, &path)? {
-                Some(log) if !log.frames.is_empty() => replay.push((key, log)),
-                // A bad header, or no whole record: nothing to keep.
-                _ => {
-                    fs::remove_file(&path)?;
-                    sync_dir(&store.dir)?;
-                }
+            match read_header(&path)? {
+                Some(age) => order.push((age, key, path)),
+                // Not a whole header: nothing to keep.
+                None => store.remove_log(&path)?,
             }
         }
         // Replay oldest key first, so eviction order survives a restart.
-        replay.sort_by_key(|(_, log)| (log.born, log.seq));
-        for (key, log) in replay {
+        order.sort_by_key(|(age, _, _)| *age);
+        for (_, key, path) in order {
+            let log = match read_log(&key, &path)? {
+                Some(log) if !log.frames.is_empty() => log,
+                // No whole record: nothing to keep.
+                _ => {
+                    store.remove_log(&path)?;
+                    continue;
+                }
+            };
             store.next_seq = store.next_seq.max(log.seq + 1);
             store.keys.insert(
                 key,
@@ -230,6 +238,11 @@ impl ShardStore {
         Ok(store)
     }
 
+    fn remove_log(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)?;
+        sync_dir(&self.dir)
+    }
+
     /// Partial items held now (held rebuilt items not counted).
     pub fn partials(&self) -> usize {
         self.keys.values().filter(|st| st.held.is_none()).count()
@@ -253,11 +266,14 @@ impl ShardStore {
     /// [`Ingest::Complete`] item was delivered before its shards were
     /// removed.
     ///
-    /// Errors: if writing the frame fails, it is not kept (a key's first
-    /// shard is forgotten by the [`Receiver`] too, so nothing the store
-    /// does not track stays in memory), and the error is returned. If
+    /// Errors: if writing the frame fails, the error is returned and the
+    /// frame is not on disk. A key's first shard is then forgotten by the
+    /// [`Receiver`] too, so nothing the store does not track stays in
+    /// memory; a later shard stays in the [`Receiver`]'s memory, so it
+    /// still counts toward K until a restart, when it is gone. If
     /// `deliver` fails, its error is returned and the item is held with its
-    /// shards, this one included, as the module doc says.
+    /// shards, this one included, as the module doc says. If writing those
+    /// fails too, the item is held in memory only.
     pub fn ingest(&mut self, frame: &[u8], now: u64, deliver: Deliver<'_>) -> io::Result<Ingest> {
         self.expire(now)?;
         let key = parse_frame(frame).ok().map(|s| ItemKey {
@@ -276,8 +292,25 @@ impl ShardStore {
                 if let Err(e) = deliver(item) {
                     // Keep the shards, this one included, and hold the item.
                     let kept = self.persist(&key, frame, now);
-                    if let Some(st) = self.keys.get_mut(&key) {
-                        st.held = Some(item.clone());
+                    match self.keys.get_mut(&key) {
+                        Some(st) => st.held = Some(item.clone()),
+                        // A first shard (K = 1) that could not be written:
+                        // hold the item with no file, or it is lost while
+                        // the Receiver answers AlreadyDone (review N2 on
+                        // #471).
+                        None => {
+                            let seq = self.next_seq;
+                            self.next_seq += 1;
+                            self.keys.insert(
+                                key,
+                                KeyState {
+                                    born: now,
+                                    seq,
+                                    len: 0,
+                                    held: Some(item.clone()),
+                                },
+                            );
+                        }
                     }
                     self.evict_past_limit(Some(&key))?;
                     kept?;
@@ -417,7 +450,10 @@ impl ShardStore {
     /// Forget `key` in memory and remove its file.
     fn drop_key(&mut self, key: &ItemKey) -> io::Result<()> {
         self.rx.forget(key);
-        self.keys.remove(key);
+        // A key held with no file (len 0) has nothing on disk to remove.
+        if self.keys.remove(key).is_some_and(|st| st.len == 0) {
+            return Ok(());
+        }
         match fs::remove_file(self.key_path(key)) {
             Ok(()) => sync_dir(&self.dir),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -437,6 +473,22 @@ impl ShardStore {
 /// still never holds more than this (review F1 on #471).
 fn receiver_limit(cfg: &ShardStoreConfig) -> usize {
     cfg.max_partials.max(1).saturating_add(1)
+}
+
+/// A key's log header: (born, arrival order). `None` if it is not whole
+/// or not ours.
+fn read_header(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    let mut head = [0u8; HEADER_LEN];
+    match File::open(path)?.read_exact(&mut head) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    if &head[..MAGIC.len()] != MAGIC {
+        return Ok(None);
+    }
+    let u64_at = |at: usize| u64::from_be_bytes(head[at..at + 8].try_into().expect("8 bytes"));
+    Ok(Some((u64_at(8), u64_at(16))))
 }
 
 /// Read a key's log. `None` if the header is not ours. The file is cut
