@@ -161,11 +161,54 @@ setpriv --reuid oceanmail-radio --regid oceanmail-radio --init-groups --no-new-p
 for _ in $(seq 1 100); do ss -ltn | grep -q ':8300 ' && break; sleep 0.3; done
 ss -ltnp | tee "$EV/listeners.txt"
 grep -q ':8300 ' "$EV/listeners.txt" || fail "Mercury TNC not listening on 8300"
-# As its unit runs it: User=oceanmail, SupplementaryGroups=postdrop.
+
+section "OCP link runs peer_auth = require outside lab mode (#278)"
+# ADR-026 §4: off is lab and simulator only, prefer lab mail only. Read the
+# shipped unit, its drop-ins and the defaults the way systemd layers them,
+# and fail if a packaged Station outside lab mode would run below require.
+OCP_UNIT=/usr/lib/systemd/system/oceanmail-ocp.service
+OCP_DEFAULTS=/etc/default/oceanmail-ocp
+for f in "$OCP_UNIT" "$OCP_DEFAULTS"; do [ -f "$f" ] || fail "$f missing"; done
+grep -q '^ExecStart=.* --peer-auth \${OCP_PEER_AUTH} \$OCP_OPTS$' "$OCP_UNIT" \
+    || fail "oceanmail-ocp.service does not pass --peer-auth \${OCP_PEER_AUTH} before \$OCP_OPTS"
+OCP_ENV=("$OCP_UNIT")
+for d in /usr/lib/systemd/system/oceanmail-ocp.service.d /etc/systemd/system/oceanmail-ocp.service.d; do
+    [ -d "$d" ] && OCP_ENV+=("$d")
+done
+if grep -rEq '^[[:space:]]*(Environment=)?"?OCEANMAIL_LAB_MODE=' "${OCP_ENV[@]}" "$OCP_DEFAULTS"; then
+    fail "the shipped OCP unit or defaults set OCEANMAIL_LAB_MODE"
+fi
+# The values the unit would start with: its Environment= lines, then the
+# defaults file (EnvironmentFile= comes after them). --peer-auth in
+# OCP_OPTS comes last on the command line, so it wins.
+OCP_EFFECTIVE="$(env -i bash -c '
+    set -a
+    eval "$(sed -n "s/^Environment=//p" "$1")"
+    . "$2"
+    printf "%s %s\n" "--peer-auth $OCP_PEER_AUTH" "$OCP_OPTS"' _ "$OCP_UNIT" "$OCP_DEFAULTS")"
+printf 'effective: %s\n' "$OCP_EFFECTIVE" | tee "$EV/ocp-peer-auth.txt"
+OCP_POLICY="$(printf '%s\n' "$OCP_EFFECTIVE" | grep -o -- '--peer-auth [a-z]*' | tail -n 1 | cut -d' ' -f2)"
+[ "$OCP_POLICY" = require ] || fail "a packaged Station would run OCP with peer_auth '$OCP_POLICY', not require"
+# And the binary enforces it: below require without lab mode, it refuses.
 test -d /var/spool/oceanmail/ocp/out || fail "OCP spool not created by the package"
+for p in off prefer; do
+    if setpriv --reuid oceanmail --regid oceanmail --groups postdrop --no-new-privs \
+        env -u OCEANMAIL_LAB_MODE timeout 10 /usr/bin/oceanmail-ocp station --spool /var/spool/oceanmail/ocp \
+        --mycall testa --tnc-port 8300 --peer-auth "$p" >"$EV/ocp-nolab-$p.log" 2>&1; then
+        fail "oceanmail-ocp station ran with --peer-auth $p outside lab mode"
+    fi
+    grep -q -- "--peer-auth $p: outside lab mode the Station needs require" "$EV/ocp-nolab-$p.log" \
+        || fail "no clear refusal logged for --peer-auth $p outside lab mode"
+done
+printf 'PASS: shipped OCP unit/defaults run peer_auth require; off/prefer refused outside lab mode\n'
+
+section "OCP link connects to the Mercury TNC"
+# As its unit runs it: User=oceanmail, SupplementaryGroups=postdrop, the
+# shipped peer_auth (require).
+# shellcheck disable=SC2086 # OCP_EFFECTIVE is the unit's word-split $OCP_OPTS.
 setpriv --reuid oceanmail --regid oceanmail --groups postdrop --no-new-privs \
-    /usr/bin/oceanmail-ocp station --spool /var/spool/oceanmail/ocp --mycall testa --tnc-port 8300 \
-    >"$EV/ocp.log" 2>&1 &
+    env -u OCEANMAIL_LAB_MODE /usr/bin/oceanmail-ocp station --spool /var/spool/oceanmail/ocp \
+    --mycall testa --tnc-port 8300 $OCP_EFFECTIVE >"$EV/ocp.log" 2>&1 &
 OCP_PID=$!
 sleep 8
 kill -0 "$OCP_PID" 2>/dev/null || fail "oceanmail-ocp station exited"

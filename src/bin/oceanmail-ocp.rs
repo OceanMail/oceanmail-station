@@ -28,7 +28,8 @@
 //!                 and for `send` a --peer whose key is in DIR)
 //!                 [--progress-s 300] (0.2: PROGRESS interval while receiving)
 //!                 [--peer-auth off|prefer|require] (ADR-026 §4, default prefer;
-//!                 also for `station`)
+//!                 also for `station`, which outside lab mode
+//!                 (OCEANMAIL_LAB_MODE=1) starts only with require)
 //!                 [--lab-keys DIR] (send/recv/listen only: lab link keys,
 //!                 made in DIR on first use; refused by `station`)
 //!
@@ -2245,6 +2246,32 @@ fn admission_commits(version: Option<(u8, u8)>, peer_auth: &session::PeerAuthSta
     }
 }
 
+/// `OCEANMAIL_LAB_MODE` for `station`, read the way the Station daemon reads
+/// it (station #188): exactly `1` is lab mode, unset is a normal (packaged)
+/// Station, and any other value is a start-up error rather than a guess.
+fn station_lab_mode(value: Option<std::ffi::OsString>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(v) => Err(format!("OCEANMAIL_LAB_MODE must be 1 or unset, got {v:?}")),
+    }
+}
+
+/// ADR-026 §4 for the Station mail path (station #278, #340): `off` is lab
+/// and simulator only and `prefer` lab mail only, so outside lab mode
+/// `station` refuses to start unless `--peer-auth` is `require`. Refusing,
+/// not forcing `require`, matches the daemon's responder (#435): a policy
+/// the operator did not choose never runs silently.
+fn station_peer_auth_allowed(policy: session::PeerAuth, lab: bool) -> Result<(), String> {
+    if lab || policy == session::PeerAuth::Require {
+        return Ok(());
+    }
+    Err(format!(
+        "--peer-auth {policy}: outside lab mode the Station needs require (ADR-026 §4); \
+         set OCP_PEER_AUTH=require in /etc/default/oceanmail-ocp, or OCEANMAIL_LAB_MODE=1 in a lab"
+    ))
+}
+
 /// Station mode: the responder and caller configuration from the command
 /// line. `--max-item-bytes` bounds inbound items in both directions.
 fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerConfig), String> {
@@ -2272,6 +2299,18 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     // Before any work, so a stop during start-up is not the default kill.
     let grace = Duration::from_secs(a.num("stop-grace-s", 30u64)?);
     let mut stop = Stop::install(grace).map_err(|e| format!("signal handler: {e}"))?;
+    // Before any spool or TNC work: no session below `require` outside lab
+    // mode (ADR-026 §4, station #278 / #340).
+    let lab = station_lab_mode(std::env::var_os("OCEANMAIL_LAB_MODE"))?;
+    let policy = a.peer_auth()?;
+    station_peer_auth_allowed(policy, lab)?;
+    log(
+        "station",
+        &format!(
+            "peer_auth {policy} ({})",
+            if lab { "lab mode" } else { "not lab mode" }
+        ),
+    );
     let spool = Spool {
         root: PathBuf::from(a.req("spool")?),
         sendmail: a
@@ -3798,6 +3837,31 @@ mod station_custody_given_tests {
                 "no custody-given log at the spool root"
             );
             let _ = fs::remove_dir_all(&spool.root);
+        }
+    }
+
+    /// Station #278 / #340: outside lab mode only `require` starts; in lab
+    /// mode all three do. `OCEANMAIL_LAB_MODE` is exactly `1` or unset.
+    #[test]
+    fn station_peer_auth_needs_require_outside_lab_mode() {
+        use session::PeerAuth::{Off, Prefer, Require};
+        assert_eq!(station_lab_mode(None), Ok(false));
+        assert_eq!(station_lab_mode(Some("1".into())), Ok(true));
+        for v in ["0", "", "yes", "true"] {
+            let e = station_lab_mode(Some(v.into())).unwrap_err();
+            assert!(e.contains("OCEANMAIL_LAB_MODE must be 1 or unset"), "{e}");
+        }
+        for p in [Off, Prefer] {
+            let e = station_peer_auth_allowed(p, false).unwrap_err();
+            assert!(
+                e.starts_with(&format!("--peer-auth {p}: outside lab mode"))
+                    && e.contains("require"),
+                "{e}"
+            );
+        }
+        assert!(station_peer_auth_allowed(Require, false).is_ok());
+        for p in [Off, Prefer, Require] {
+            assert!(station_peer_auth_allowed(p, true).is_ok(), "{p}");
         }
     }
 
