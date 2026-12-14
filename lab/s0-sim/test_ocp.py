@@ -590,5 +590,123 @@ class ProgressCost(unittest.TestCase):
         self.assertIsNone(none["extra_reverse_turns_max"])
 
 
+def hello03(station, key_id=b"lab-0123456789abcdef"):
+    """A HELLO listing 0.1 to 0.3 with the 0.3 handshake fields (key_id,
+    32-byte ephemeral, 16-byte tag) after `sealing`."""
+    s = station.encode()
+    ext = uvarint(len(key_id)) + key_id + bytes(32) + bytes(16)
+    return msg(HELLO, b"OCP" + bytes([3, 0, 1, 0, 2, 0, 3]) + uvarint(0) + uvarint(len(s)) + s + bytes([1, 0]) + ext)
+
+
+TAG = b"\xa5" * 16
+
+
+class PeerAuthCost(unittest.TestCase):
+    """Station #312: ocp_rx splits OCP 0.3 streams (a 16-byte tag after each
+    authenticated frame) and arm_c4 reports the cost of peer authentication."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def put(self, name, data):
+        p = os.path.join(self.tmp, name)
+        with open(p, "wb" if isinstance(data, bytes) else "w") as f:
+            f.write(data)
+        return p
+
+    def caller_stream(self, d):
+        # HELLO and its OFFER untagged; everything after tagged, BYE too
+        return (hello03("N0") + offer([d]) + item(0, 0, d) + TAG + msg(END) + TAG + msg(BYE) + TAG)
+
+    def responder_stream(self):
+        # everything after the responder's HELLO is tagged; ERROR never is
+        return hello03("N1") + want([(0, [(0, 100)])]) + TAG + msg(CUSTODY, b"\x00\x00") + TAG + msg(ERROR, b"\x00")
+
+    def test_split_caller_and_responder(self):
+        d = os.urandom(3000)
+        fs, tail, info = ocp_rx.split(self.caller_stream(d))
+        self.assertEqual([t for t, _ in fs], [HELLO, OFFER, ITEM, END, BYE])
+        self.assertEqual((tail, info["role"], info["tags"], info["version_03"]), (0, "caller", 3, True))
+        self.assertEqual(info["hello_ext_bytes"], 1 + 20 + 32 + 16)
+        fs, tail, info = ocp_rx.split(self.responder_stream())
+        self.assertEqual([t for t, _ in fs], [HELLO, WANT, CUSTODY, ERROR])
+        self.assertEqual((info["role"], info["tags"]), ("responder", 2))
+
+    def test_cut_tag_leaves_frame_in_tail(self):
+        d = os.urandom(500)
+        raw = self.caller_stream(d)
+        cut = raw.index(item(0, 0, d)) + len(item(0, 0, d)) + 5
+        fs, tail, info = ocp_rx.split(raw[:cut])
+        self.assertEqual([t for t, _ in fs], [HELLO, OFFER])
+        self.assertEqual(tail, len(item(0, 0, d)) + 5)
+        self.assertTrue(info["ok"])
+
+    def test_lone_hello_has_no_role(self):
+        # a caller capture cut before its OFFER is whole (#446 review N1)
+        d = os.urandom(500)
+        raw = self.caller_stream(d)
+        cut = self.put("cut.down", raw[:len(hello03("N0")) + 3])
+        fs, tail, info = ocp_rx.split(raw[:len(hello03("N0")) + 3])
+        self.assertEqual(([t for t, _ in fs], tail, info["role"]), ([HELLO], 3, None))
+        c = ocp_rx.auth_cost([cut])
+        self.assertEqual((c["caller"]["sessions"], c["responder"]["sessions"]), (0, 0))
+        self.assertEqual((c["unknown"]["sessions"], c["unknown"]["sessions_03"]), (1, 1))
+
+    def test_03_hello_that_fits_no_layout_is_a_parse_error(self):
+        # #446 review N2: frames after the 0.3 HELLO parse untagged only
+        raw = hello03("N0") + want([(0, [(0, 100)])]) + msg(ITEM, b"\xee" * 40)
+        self.assertFalse(ocp_rx.split(raw)[2]["ok"])
+        self.assertEqual(ocp_rx.auth_cost([self.put("bad.down", raw)])["parse_errors"], 1)
+
+    def test_plain_stream_has_no_auth_cost(self):
+        d = os.urandom(1000)
+        plain = self.put("a.down", hello("N0", 1, 0) + offer([d]) + item(0, 0, d) + msg(END))
+        c = ocp_rx.auth_cost([plain])
+        self.assertEqual(c["caller"]["sessions"], 1)
+        self.assertEqual(c["caller"]["sessions_03"], 0)
+        self.assertEqual(c["caller"]["tag_bytes"], 0)
+        self.assertEqual(c["parse_errors"], 0)
+        # frames() still drops nothing from a 0.1/0.2 stream
+        with open(plain, "rb") as f:
+            self.assertEqual([t for t, _ in ocp_rx.frames(f.read())[0]], [HELLO, OFFER, ITEM, END])
+
+    def test_peer_auth_cost_per_side(self):
+        d = os.urandom(8192)
+        c2r = self.put("N1-c000.down", self.caller_stream(d))
+        r2c = self.put("N0-c000.down", self.responder_stream())
+        send = self.put("sender-0-0.log", "[ocp-rs send 01:00:00] complete: version Some((0, 3)) custody 1/1 rc=0\n")
+        recv = self.put("listener.log", "[ocp-rs listen 01:00:00] listening\n"
+                        "[ocp-rs recv 01:00:01] peer Some(\"N0\") (authenticated(lab-0123)) version Some((0, 3)) "
+                        "offer=1 want=1\n")
+        r = arm_c4.peer_auth_cost("require", [send], [recv], [[r2c], [c2r]])
+        caller, resp = r["sides"]["caller"], r["sides"]["responder"]
+        self.assertEqual(caller["handshake_bytes_per_session"], 69 + 2)
+        self.assertEqual((caller["tags"], caller["tag_bytes"]), (3, 48))
+        self.assertEqual(caller["item_frames"], 1)
+        self.assertEqual(caller["item_tag_bytes"], 16)
+        self.assertAlmostEqual(caller["item_tag_overhead_pct"],
+                               round(100.0 * 16 / len(item(0, 0, d)), 3))
+        self.assertEqual(caller["auth_bytes"], 71 + 48)
+        self.assertEqual(caller["link_bytes"], os.path.getsize(c2r))
+        self.assertEqual((resp["tags"], resp["tag_bytes"], resp["auth_bytes"]), (2, 32, 71 + 32))
+        self.assertEqual(r["sessions"]["caller"]["versions"], {"0.3": 1})
+        self.assertEqual(r["sessions"]["responder"], {"versions": {"0.3": 1}, "authenticated": 1,
+                                                      "unauthenticated": 0})
+        self.assertEqual(r["adr026_estimate"], {"handshake_bytes_per_side": 50, "tag_bytes_per_message": 16})
+        self.assertEqual(r["parse_errors"], 0)
+
+    def test_session_versions_off(self):
+        recv = self.put("listener.log", "[ocp-rs recv 01:00:01] peer Some(\"N0\") (unauthenticated) "
+                        "version Some((0, 2)) offer=1\n[ocp-rs recv 01:00:09] peer None (unauthenticated) "
+                        "version None offer=0\n")
+        v = arm_c4.session_versions([recv, os.path.join(self.tmp, "missing.log")])
+        self.assertEqual(v["responder"], {"versions": {"0.2": 1, "none": 1}, "authenticated": 0,
+                                          "unauthenticated": 2})
+        self.assertEqual(v["caller"]["versions"], {})
+
+
 if __name__ == "__main__":
     unittest.main()

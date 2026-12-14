@@ -29,7 +29,7 @@ on:
         description: "seeds per cell"
         default: "10"
       c4_scenarios:
-        description: 'c4-rust only: JSON list of "profile workload hops drop" (drop "-" for none); empty = the default set'
+        description: 'c4-rust only: JSON list of "profile workload hops drop [return]" (drop "-" for none; return = a workload N1 sends back in the same calls, one hop, Rust only); empty = the default set'
         default: ""
       c4_seeds:
         description: "c4-rust only: seeds, space separated"
@@ -45,6 +45,9 @@ on:
         default: "false"
       c4_impls:
         description: 'c4-rust only: JSON list of implementations (rust, python, rust-caller, rust-responder); empty = ["rust", "python"]'
+        default: ""
+      c4_peer_auth:
+        description: 'c4-rust only: JSON list of OCP 0.3 peer-auth policies (off, prefer, require) to run each scenario with; Rust only, other impls skip those cells; empty = ["-"] (no lab keys, as before)'
         default: ""
       calls_size:
         description: "call-cost and contention only: smoke (one short run) or full (the whole sweep)"
@@ -262,13 +265,21 @@ jobs:
       matrix:
         impl: ${{ fromJSON(inputs.c4_impls != '' && inputs.c4_impls || '["rust", "python"]') }}
         scenario: ${{ fromJSON(inputs.c4_scenarios != '' && inputs.c4_scenarios || '["good medium 1 0.25", "good medium 1 0.5", "good attach 1 0.9", "good small 2 -", "good small 4 -"]') }}
+        # station #312: "-" = no peer authentication (no lab keys)
+        peer_auth: ${{ fromJSON(inputs.c4_peer_auth != '' && inputs.c4_peer_auth || '["-"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Skip peer-auth cells for non-Rust implementations
+        if: matrix.peer_auth != '-' && matrix.impl != 'rust'
+        env:
+          IMPL: ${{ matrix.impl }}
+          PEER_AUTH: ${{ matrix.peer_auth }}
+        run: echo "::notice title=s0 peer-auth skip::$IMPL has no OCP 0.3; peer_auth $PEER_AUTH runs Rust to Rust only"
       - name: Install pinned ephemeral Rust toolchain
-        if: startsWith(matrix.impl, 'rust') || inputs.c4_build == 'true'
+        if: (startsWith(matrix.impl, 'rust') || inputs.c4_build == 'true') && (matrix.peer_auth == '-' || matrix.impl == 'rust')
         env:
           RUST_TOOLCHAIN: 1.98.1
         run: |
@@ -280,27 +291,32 @@ jobs:
           printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       - name: Build oceanmail-ocp
-        if: startsWith(matrix.impl, 'rust') || inputs.c4_build == 'true'
+        if: (startsWith(matrix.impl, 'rust') || inputs.c4_build == 'true') && (matrix.peer_auth == '-' || matrix.impl == 'rust')
         run: |
           cargo build --locked --release --bin oceanmail-ocp
           install -m 0755 target/release/oceanmail-ocp "$RUNNER_TEMP/oceanmail-ocp"
       - name: Build pinned toolchain
+        if: matrix.peer_auth == '-' || matrix.impl == 'rust'
         run: |
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: C4 runs (simulator, real-time paced)
+        if: matrix.peer_auth == '-' || matrix.impl == 'rust'
         env:
           IMPL: ${{ matrix.impl }}
           SCENARIO: ${{ matrix.scenario }}
+          PEER_AUTH: ${{ matrix.peer_auth }}
           SEEDS: ${{ inputs.c4_seeds || '1 2 3' }}
           OCEANMAIL_OCP_LAB_WRITE_DELAY_MS: ${{ inputs.c4_write_delay_ms }}
           C4_ARGS: ${{ inputs.c4_args }}
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
-          read -r PROFILE WORKLOAD HOPS DROP <<< "$SCENARIO"
+          read -r PROFILE WORKLOAD HOPS DROP RET <<< "$SCENARIO"
           mkdir -p "$RUNNER_TEMP/s0res"
           extra=()
           [ "$DROP" != "-" ] && extra+=(--drop-at "$DROP")
+          [ -n "$RET" ] && [ "$RET" != "-" ] && extra+=(--return-workload "$RET")
+          [ "$PEER_AUTH" != "-" ] && extra+=(--peer-auth "$PEER_AUTH")
           [ "$IMPL" != python ] && extra+=(--ocp-bin "$RUNNER_TEMP/oceanmail-ocp")
           # shellcheck disable=SC2206
           [ -n "$C4_ARGS" ] && extra+=($C4_ARGS)
@@ -309,7 +325,7 @@ jobs:
             [[ $SEED =~ ^[0-9]+$ ]] || { echo "::error::seeds must be whole numbers, space separated"; exit 1; }
           done
           for SEED in $SEEDS; do
-            tag="c4-$IMPL-$PROFILE-$WORKLOAD-h$HOPS-d$DROP-s$SEED"
+            tag="c4-$IMPL-$PROFILE-$WORKLOAD-h$HOPS-d$DROP-r${RET:--}-pa$PEER_AUTH-s$SEED"
             timeout 6600 sudo -E python3 lab/s0-sim/arm_c4.py --impl "$IMPL" --profile "$PROFILE" \
               --workload "$WORKLOAD" --hops "$HOPS" --seed "$SEED" "${extra[@]}" \
               --out "$RUNNER_TEMP/s0res/$tag.json" > "$RUNNER_TEMP/s0res/$tag.log" 2>&1 || true
@@ -344,6 +360,17 @@ jobs:
                     "completion %s; late_blocks %s" % (
                         name, h["hop"], h["from"], h["to"], down, h.get("virtual_s") or 0,
                         "%.1f" % bps if bps is not None else "n/a", r.get("completion"), late))
+          # station #312: peer-auth cost per side, also as an annotation
+          pa = r.get("peer_auth")
+          if pa:
+              s = pa.get("sides") or {}
+              print("::notice title=s0 peer_auth %s::policy %s versions %s; caller handshake %s B/session, "
+                    "%s tags = %s B, auth %s%% of link; responder handshake %s B/session, %s tags = %s B, "
+                    "auth %s%% of link; completion %s return %s; parse_errors %s" % (
+                        name, pa.get("policy"), json.dumps(pa.get("sessions"), sort_keys=True),
+                        *[(s.get(side) or {}).get(k) for side in ("caller", "responder")
+                          for k in ("handshake_bytes_per_session", "tags", "tag_bytes", "auth_pct_of_link")],
+                        r.get("completion"), r.get("return_completion"), pa.get("parse_errors")))
           PY
           done
       - name: Results into the job log (base64 tar.gz between markers)

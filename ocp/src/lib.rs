@@ -26,6 +26,8 @@
 // follow-up, so missing_docs is allowed there until then.
 #[allow(missing_docs)]
 pub mod auth;
+pub mod fec;
+pub mod fec_store;
 #[allow(missing_docs)]
 pub mod keydir;
 #[allow(missing_docs)]

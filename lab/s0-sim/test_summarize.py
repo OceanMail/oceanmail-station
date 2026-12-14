@@ -209,5 +209,44 @@ class Progress(unittest.TestCase):
         self.assertIn("progress_caller_sent", rows[0])
 
 
+class PeerAuth(unittest.TestCase):
+    """Station #312: peer-auth cost per run and off vs require, in the CSV and the report."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    def pa(self, run_id, policy, airtime, tags):
+        r = result(run_id, 0, airtime=airtime)
+        r.update(arm="C4-OCP-0.3-auth-" + policy, hops=1, peer_auth_policy=policy,
+                 return_workload="small", return_completion=1.0,
+                 resume_points={"mid_item_resumes": [{"fp": "x"}]})
+        side = {"sessions_03": 1 if tags else 0, "handshake_bytes_per_session": 71.0 if tags else None,
+                "tags": tags, "tag_bytes": 16 * tags, "item_tag_overhead_pct": 0.39 if tags else None,
+                "auth_pct_of_link": 1.47 if tags else 0.0}
+        r["peer_auth"] = {"policy": policy, "sides": {"caller": side, "responder": dict(side, tags=tags - 2 if tags else 0,
+                                                                     tag_bytes=16 * (tags - 2) if tags else 0)},
+                          "parse_errors": 0}
+        return r
+
+    def test_cost_table_and_pairing(self):
+        off, req = self.pa("c4-x-pa-off", "off", 10.0, 0), self.pa("c4-x-pa-require", "require", 10.5, 7)
+        md, rows = self.run_summarize([off, req, result("c4-old", 0, seed=2)])
+        by = {x["run_id"]: x for x in rows}
+        self.assertEqual(by["c4-x-pa-require"]["pa_caller_tag_bytes"], "112")
+        self.assertEqual(by["c4-x-pa-require"]["peer_auth"], "require")
+        self.assertEqual(by["c4-old"]["pa_caller_tags"], "")
+        self.assertIn("Peer authentication cost per run", md)
+        self.assertIn("| c4-x-pa-require | require | good/small+ret-small h1 | 1 | 1 / 1 | 71.0 / 71.0 | 7 / 5 | "
+                      "112 / 80 | 0.39 / 0.39 | 1.47 / 1.47 | 0 |", md)
+        self.assertIn("| good/small+ret-small h1 | 1 | 100% / 100% | 100% / 100% | 10.0 / 10.5 | +5.0% | "
+                      "1 / 1 |", md)
+        self.assertNotIn("c4-old", md.split("Peer authentication cost per run")[1])
+
+    def test_no_peer_auth_tables_without_policy(self):
+        md, rows = self.run_summarize([result("x", 0)])
+        self.assertNotIn("Peer authentication", md)
+        self.assertIn("pa_caller_tags", rows[0])
+
+
 if __name__ == "__main__":
     unittest.main()
