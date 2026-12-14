@@ -169,18 +169,22 @@ section "OCP link runs peer_auth = require outside lab mode (#278)"
 OCP_UNIT=/usr/lib/systemd/system/oceanmail-ocp.service
 OCP_DEFAULTS=/etc/default/oceanmail-ocp
 for f in "$OCP_UNIT" "$OCP_DEFAULTS"; do [ -f "$f" ] || fail "$f missing"; done
+# shellcheck disable=SC2016 # the unit's literal ${OCP_PEER_AUTH} and $OCP_OPTS.
 grep -q '^ExecStart=.* --peer-auth \${OCP_PEER_AUTH} \$OCP_OPTS$' "$OCP_UNIT" \
     || fail "oceanmail-ocp.service does not pass --peer-auth \${OCP_PEER_AUTH} before \$OCP_OPTS"
 OCP_ENV=("$OCP_UNIT")
 for d in /usr/lib/systemd/system/oceanmail-ocp.service.d /etc/systemd/system/oceanmail-ocp.service.d; do
     [ -d "$d" ] && OCP_ENV+=("$d")
 done
+# The unit's first EnvironmentFile= is station.conf, when setup has made it.
+[ -f /etc/oceanmail/station.conf ] && OCP_ENV+=(/etc/oceanmail/station.conf)
 if grep -rEq '^[[:space:]]*(Environment=)?"?OCEANMAIL_LAB_MODE=' "${OCP_ENV[@]}" "$OCP_DEFAULTS"; then
-    fail "the shipped OCP unit or defaults set OCEANMAIL_LAB_MODE"
+    fail "the shipped OCP unit, station.conf or defaults set OCEANMAIL_LAB_MODE"
 fi
 # The values the unit would start with: its Environment= lines, then the
-# defaults file (EnvironmentFile= comes after them). --peer-auth in
-# OCP_OPTS comes last on the command line, so it wins.
+# defaults file (systemd lets any EnvironmentFile= override Environment=).
+# --peer-auth in OCP_OPTS comes last on the command line, so it wins.
+# shellcheck disable=SC2016 # expanded by the inner bash, not here.
 OCP_EFFECTIVE="$(env -i bash -c '
     set -a
     eval "$(sed -n "s/^Environment=//p" "$1")"
