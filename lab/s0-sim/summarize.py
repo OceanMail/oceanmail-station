@@ -215,6 +215,86 @@ def progress_table(rows):
     return out
 
 
+PEER_AUTH_FIELDS = ("caller_sessions_03", "responder_sessions_03", "caller_handshake_bytes_per_session",
+                    "responder_handshake_bytes_per_session", "caller_tags", "responder_tags",
+                    "caller_tag_bytes", "responder_tag_bytes", "caller_item_tag_overhead_pct",
+                    "responder_item_tag_overhead_pct", "caller_auth_pct_of_link", "responder_auth_pct_of_link",
+                    "parse_errors")
+
+
+def peer_auth_fields(r):
+    """Flat per-run peer-auth columns (station #312) from a result's
+    peer_auth block; all None for runs without one."""
+    pa = r.get("peer_auth") or {}
+    sides = pa.get("sides") or {}
+    out = {}
+    for k in PEER_AUTH_FIELDS:
+        if k == "parse_errors":
+            out[k] = pa.get("parse_errors")
+            continue
+        side, field = k.split("_", 1)
+        out[k] = (sides.get(side) or {}).get(field)
+    return out
+
+
+def peer_auth_tables(rows):
+    """Markdown lines for OCP 0.3 peer authentication (station #312): the
+    cost per run, then off against require on the same scenario and seed.
+    None when no run set a peer-auth policy."""
+    rs = [r for r in rows if r.get("peer_auth")]
+    if not rs:
+        return []
+
+    def v(x, d=None):
+        return "–" if x is None else (fmt(x, d) if d is not None else str(x))
+
+    def scen(r):
+        return "%s/%s%s h%s%s" % (r["profile"], r["workload"],
+                                  "+ret-" + r["return_workload"] if r.get("return_workload") else "",
+                                  r.get("hops", "–"),
+                                  " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "")
+    out = ["", "Peer authentication cost per run (OCP 0.3, ADR-026; Rust to Rust; handshake = HELLO "
+           "handshake fields + the 0.3 version entry; ADR-026 estimated ~50 B per side and 16 B per message):", "",
+           "| Run | Policy | Scenario | Seed | 0.3 sessions caller / responder | Handshake B per session caller / "
+           "responder | Tags caller / responder | Tag bytes caller / responder | ITEM tag overhead % caller / "
+           "responder | Auth % of link caller / responder | Parse errors |",
+           "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in sorted(rs, key=lambda x: x["run_id"]):
+        out.append("| %s | %s | %s | %s | %s / %s | %s / %s | %s / %s | %s / %s | %s / %s | %s / %s | %s |" % (
+            r["run_id"], r["peer_auth"], scen(r), r["seed"],
+            v(r["pa_caller_sessions_03"]), v(r["pa_responder_sessions_03"]),
+            v(r["pa_caller_handshake_bytes_per_session"]), v(r["pa_responder_handshake_bytes_per_session"]),
+            v(r["pa_caller_tags"]), v(r["pa_responder_tags"]),
+            v(r["pa_caller_tag_bytes"]), v(r["pa_responder_tag_bytes"]),
+            v(r["pa_caller_item_tag_overhead_pct"], 2), v(r["pa_responder_item_tag_overhead_pct"], 2),
+            v(r["pa_caller_auth_pct_of_link"], 2), v(r["pa_responder_auth_pct_of_link"], 2),
+            v(r["pa_parse_errors"])))
+    pairs = defaultdict(dict)
+    for r in rs:
+        pairs[(scen(r), r["seed"])][r["peer_auth"]] = r
+    both = [(k, p) for k, p in sorted(pairs.items()) if "off" in p and "require" in p]
+    if both:
+        out += ["", "Peer authentication off vs require, same scenario and seed (completion and resumes should "
+                "match; airtime is the cost):", "",
+                "| Scenario | Seed | Completion off / require | Return completion off / require | "
+                "Airtime s off / require | Airtime change | Mid-item resumes off / require | Attempts off / require |",
+                "|---|---|---|---|---|---|---|---|"]
+        for (sc, seed), p in both:
+            o, q = p["off"], p["require"]
+
+            def c(x):
+                return "–" if x is None else "%.0f%%" % (100 * x)
+            ch = ("%+.1f%%" % (100.0 * (q["airtime_total_s"] - o["airtime_total_s"]) / o["airtime_total_s"])
+                  if o["airtime_total_s"] and q["airtime_total_s"] is not None else "–")
+            out.append("| %s | %s | %s / %s | %s / %s | %s / %s | %s | %s / %s | %s / %s |" % (
+                sc, seed, c(o["completion"]), c(q["completion"]),
+                c(o.get("return_completion")), c(q.get("return_completion")),
+                v(o["airtime_total_s"], 1), v(q["airtime_total_s"], 1), ch,
+                v(o.get("mid_item_resumes")), v(q.get("mid_item_resumes")),
+                v(o["attempts"]), v(q["attempts"])))
+    return out
+
+
 def calls_tables(calls):
     """Markdown lines for call-cost and contention results (arm_calls.py,
     schema oceanmail-s0-calls-1); none when there are none."""
@@ -312,6 +392,13 @@ def main():
             "late_blocks": late_blocks(r),
             # station #329; absent in results written before it: shown as "–"
             **{"progress_" + k: (r.get("progress") or {}).get(k) for k in PROGRESS_FIELDS},
+            # station #312; absent in results written before it
+            "hops": r.get("hops"), "return_workload": r.get("return_workload"),
+            "return_completion": r.get("return_completion"),
+            "mid_item_resumes": (len((r.get("resume_points") or {}).get("mid_item_resumes") or [])
+                                 if r.get("resume_points") else None),
+            "peer_auth": r.get("peer_auth_policy"),
+            **{"pa_" + k: x for k, x in peer_auth_fields(r).items()},
         })
     if a.csv and rows:
         with open(a.csv, "w", newline="") as f:
@@ -375,6 +462,7 @@ def main():
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
     out += progress_table(rows)
+    out += peer_auth_tables(rows)
     out += calls_tables(calls)
     out += discarded_md(late)
     md = "\n".join(out) + "\n"
