@@ -151,22 +151,37 @@ jobs:
 
       - name: lintian report (station #146, informational)
         # lintian on every built .deb, in a fresh Debian 13. Informational:
-        # this step never fails the job (continue-on-error, and every command
-        # below tolerates lintian's own exit status). The full output per
+        # this step never fails the job (continue-on-error, a 15-minute
+        # timeout, and every command below tolerates lintian's own exit
+        # status). The full output per
         # package is in the uploaded evidence (evidence/lintian/), and a
         # count of tags per package and severity is in the job summary.
         # Fixing tags is follow-up work, not this step.
+        # A hung apt mirror or lintian run must not use up the job's budget.
+        timeout-minutes: 15
         continue-on-error: true
         run: |
           mkdir -p evidence/lintian
+          # The install is strict (set -e, pipefail): if lintian cannot be
+          # installed, the container fails, the warning below fires, and no
+          # package files are written, so the summary says lintian did not run
+          # instead of showing zero counts. lintian runs with --fail-on none,
+          # so it exits 0 whatever tags it finds and nonzero only when lintian
+          # itself failed. Each package's exit status goes to <package>.rc,
+          # and the summary shows a nonzero one as a failure, not as counts.
           docker run --rm -v "$PWD:/src" debian:trixie bash -c '
+            set -eo pipefail
             export DEBIAN_FRONTEND=noninteractive
-            apt-get update -qq && apt-get install -y -qq --no-install-recommends lintian >/dev/null
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends lintian >/dev/null
             lintian --version | tee /src/evidence/lintian/lintian-version.txt
+            set +e
             shopt -s nullglob
             for d in /src/out/*.deb; do
-              lintian --allow-root --display-info --show-overrides --tag-display-limit 0 "$d" \
-                > "/src/evidence/lintian/$(basename "$d" .deb).txt" 2>&1 || true
+              out="/src/evidence/lintian/$(basename "$d" .deb)"
+              lintian --allow-root --fail-on none --display-info --show-overrides --tag-display-limit 0 "$d" \
+                > "$out.txt" 2>&1
+              echo "$?" > "$out.rc"
             done
             chmod -R a+rwX /src/evidence/lintian
           ' || echo "::warning::lintian did not run; see the log above"
@@ -176,17 +191,28 @@ jobs:
             if ls evidence/lintian/*_*.txt >/dev/null 2>&1; then
               cat evidence/lintian/lintian-version.txt 2>/dev/null || true
               echo
-              echo "| package | E | W | I | O |"
-              echo "|---|---|---|---|---|"
+              echo "| package | lintian exit | E | W | I | O |"
+              echo "|---|---|---|---|---|---|"
               for f in evidence/lintian/*_*.txt; do
-                row="| $(basename "$f" .txt)"
-                for sev in E W I O; do
-                  row="$row | $(grep -c "^$sev: " "$f" || true)"
-                done
-                echo "$row |"
+                pkg=$(basename "$f" .txt)
+                rc=$(cat "evidence/lintian/$pkg.rc" 2>/dev/null || echo missing)
+                case "$rc" in
+                  0)
+                    row="| $pkg | $rc"
+                    for sev in E W I O; do
+                      row="$row | $(grep -c "^$sev: " "$f" || true)"
+                    done
+                    echo "$row |"
+                    ;;
+                  *)
+                    echo "| $pkg | $rc: lintian failed, no counts | - | - | - | - |"
+                    echo "::warning::lintian failed on $pkg (exit $rc); see evidence/lintian/$pkg.txt" >&2
+                    ;;
+                esac
               done
               echo
               echo "E error, W warning, I info, O overridden (pedantic and experimental tags are not shown)."
+              echo "Lintian exit 0 means it ran (tags do not change it). Any other exit is a lintian failure, shown without counts."
               echo "Full output: evidence/lintian/ in this job's artifact."
             else
               echo "No lintian output: the step did not run lintian."
