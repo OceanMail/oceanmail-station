@@ -509,6 +509,39 @@ fn a_first_shard_that_cannot_be_written_is_not_kept_in_memory() {
 }
 
 #[test]
+fn a_one_shard_item_is_held_when_delivery_and_the_write_both_fail() {
+    // Review N2 on #471: K = 1, nothing on disk, still not lost.
+    let dir = temp_dir("fecstore-k1");
+    let data = item(60, 18);
+    let frames = Encoder::new(&data, T, CAP).unwrap().original_frames();
+    assert_eq!(frames.len(), 1);
+    let name = format!(
+        "{}-60-100.shards",
+        fingerprint(&data)[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    fs::create_dir_all(dir.join(&name).join("x")).unwrap();
+    let mut sink = Sink::default();
+    let mut store = open(&dir, ShardStoreConfig::default(), NOW, &mut sink);
+    assert!(store.ingest(&frames[0], NOW, &mut refuse).is_err());
+    assert_eq!((store.partials(), store.held()), (0, 1));
+    assert_eq!(
+        take(&mut store, &frames[0], NOW, &mut sink),
+        Ingest::AlreadyDone
+    );
+    assert_eq!(store.deliver_pending(&mut sink.deliver()).unwrap(), 1);
+    assert_eq!(sink.0[0].data, data);
+    assert_eq!(store.held(), 0);
+    assert!(
+        dir.join(&name).is_dir(),
+        "the blocker is not ours to remove"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_receiver_limit_is_a_backstop_one_past_the_store_limit() {
     let cfg = ShardStoreConfig {
         max_partials: 3,
