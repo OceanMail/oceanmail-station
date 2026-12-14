@@ -44,33 +44,67 @@ fn start_env(extra: &[(&str, String)]) -> Station {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&postqueue, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let child = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
-        .env("OCEANMAIL_BIND", format!("127.0.0.1:{port}"))
-        .env("OCEANMAIL_STATE_DB", db(&root))
-        .env("OCEANMAIL_POSTQUEUE", &postqueue)
-        .env_remove("OCEANMAIL_LAB_AUTH_FILE")
-        .env_remove("OCEANMAIL_LAB_MODE")
-        .env_remove("OCEANMAIL_RIGCTLD_ADDR")
-        .env_remove("OCEANMAIL_IMAP_VERIFY_ADDR")
-        .envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let station = Station { child, port, root };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if request(&station, "GET", "/api/v1/health", None, None).map(|r| r.0) == Some(200) {
-            return station;
+    // The port is picked by binding :0 and letting go, so under a full
+    // parallel run another process (or an outgoing connection) can take it
+    // before this Station binds. This Station then exits, and the health check
+    // could reach some other test's Station on that port. Accept only a Station
+    // that answers with this state database's station_id; otherwise retry on a
+    // new port (station #434).
+    for _ in 0..5 {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
+            .env("OCEANMAIL_BIND", format!("127.0.0.1:{port}"))
+            .env("OCEANMAIL_STATE_DB", db(&root))
+            .env("OCEANMAIL_POSTQUEUE", &postqueue)
+            .env_remove("OCEANMAIL_LAB_AUTH_FILE")
+            .env_remove("OCEANMAIL_LAB_MODE")
+            .env_remove("OCEANMAIL_RIGCTLD_ADDR")
+            .env_remove("OCEANMAIL_IMAP_VERIFY_ADDR")
+            .envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut station = Station {
+            child,
+            port,
+            root: root.clone(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = station.child.try_wait() {
+                break; // It exited, most likely because the port was taken.
+            }
+            if let Some((200, health)) = request(&station, "GET", "/api/v1/health", None, None) {
+                if health["station_id"].as_str() == own_station_id(&root).as_deref() {
+                    return station;
+                }
+            }
+            sleep(Duration::from_millis(25));
         }
-        sleep(Duration::from_millis(25));
+        // Retry with a new port; keep the state root for the next attempt.
+        let _ = station.child.kill();
+        let _ = station.child.wait();
+        station.root = PathBuf::new();
     }
+    let _ = std::fs::remove_dir_all(&root);
     panic!("Station did not start");
+}
+
+/// The station_id this state database holds, once the Station has made it.
+fn own_station_id(root: &Path) -> Option<String> {
+    rusqlite::Connection::open_with_flags(db(root), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()?
+        .query_row(
+            "SELECT value FROM station_metadata WHERE key = 'station_id'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()
 }
 
 fn request(
@@ -341,7 +375,8 @@ fn tokens_do_not_survive_restart() {
         .to_string();
     let code = console(&s, &["start", "--permission", "station_status_read"]);
     let key = SigningKey::from_bytes(&[5; 32]);
-    let (_, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Nav tablet");
+    let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Nav tablet");
+    assert_eq!(status, 201, "{dev}");
     let id = dev["device_id"].as_str().unwrap().to_string();
     let token = login(&s, &id, &key, &station_id).unwrap();
     assert_eq!(
@@ -474,7 +509,8 @@ fn admin_device_list_keeps_devices_paired_before_141_and_with_bad_permissions() 
         .to_string();
     let code = console(&s, &["start", "--permission", "station_admin"]);
     let admin_key = SigningKey::from_bytes(&[13; 32]);
-    let (_, admin) = pair(&s, code["code"].as_str().unwrap(), &admin_key, "Admin");
+    let (status, admin) = pair(&s, code["code"].as_str().unwrap(), &admin_key, "Admin");
+    assert_eq!(status, 201, "{admin}");
     let admin_id = admin["device_id"].as_str().unwrap().to_string();
     let admin_token = login(&s, &admin_id, &admin_key, &station_id).unwrap();
 
@@ -688,7 +724,8 @@ fn account_grants_are_unavailable_without_a_mail_store() {
         .to_string();
     let code = console(&s, &["start"]);
     let key = SigningKey::from_bytes(&[4; 32]);
-    let (_, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "phone");
+    let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "phone");
+    assert_eq!(status, 201, "{dev}");
     let device_id = dev["device_id"].as_str().unwrap().to_string();
     let token = login(&s, &device_id, &key, &station_id).unwrap();
     let (status, body) = request(
