@@ -118,6 +118,37 @@ jobs:
           test "$(dpkg-deb -f out/oceanmail-station_*.deb Architecture)" = "${{ matrix.arch }}"
           for d in out/*.deb; do printf '\n--- %s\n' "$d"; dpkg-deb -I "$d" | sed -n '/Package:/,$p'; dpkg-deb -c "$d"; done | tee evidence/package-contents.txt
 
+      - name: Verify the systemd units (station #145)
+        # systemd-analyze verify on the four packaged units, as installed
+        # from the debs just built (binaries at their ExecStart paths), in a
+        # fresh Debian 13. It exits 0 on many problems (an unknown key, a
+        # value it cannot parse), so any line it prints fails the step too.
+        # A message that is expected goes in ALLOWED, one regex per line,
+        # with a comment saying why. None is expected today.
+        run: |
+          docker run --rm -v "$PWD:/src:ro" debian:trixie bash -ec '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends systemd >/dev/null
+            for d in /src/out/*.deb; do dpkg-deb -x "$d" /; done
+            cd /usr/lib/systemd/system
+            ALLOWED=$(printf "%s\n" \
+              "^\$")
+            systemd-analyze --version | head -n 1
+            set +e
+            out=$(systemd-analyze verify oceanmail-station.service oceanmail-ocp.service \
+              oceanmail-mercury.service oceanmail-rigctld.service 2>&1)
+            rc=$?
+            set -e
+            printf "%s\n" "$out"
+            unexpected=$(printf "%s\n" "$out" | grep -v -E -f <(printf "%s\n" "$ALLOWED") || true)
+            if [ "$rc" -ne 0 ] || [ -n "$unexpected" ]; then
+              echo "::error::systemd-analyze verify: exit $rc, unexpected output above"
+              exit 1
+            fi
+            echo "All four units verify cleanly."
+          '
+
       - name: Install and start smoke test in fresh Debian 13
         run: |
           docker run --rm -v "$PWD:/src" -w /src debian:trixie \
