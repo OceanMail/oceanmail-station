@@ -5,12 +5,12 @@
 //! in-memory pipe, and the bytes each side sent become the other side's
 //! seed. Run from `ocp/fuzz`: `cargo run --example seeds`.
 
-use oceanmail_ocp::mail_item;
 use oceanmail_ocp::session::{
     call_exchange, respond_exchange, CallerConfig, Inbox, LinkSignals, OutItem, ResponderConfig,
 };
 use oceanmail_ocp::store::ItemStore;
 use oceanmail_ocp::wire::{self, CustodyStatus, Hello, OfferEntry, Range, WantEntry};
+use oceanmail_ocp::{fec, mail_item};
 use oceanmail_ocp_fuzz::body_of;
 use std::{
     fs, io,
@@ -274,5 +274,31 @@ fn main() {
         "v2-bomb",
         &mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &rcpts, &bomb),
     );
+    // Broadcast FEC shard frames (station #372): an original and a repair
+    // frame at T = 36 (DATAC4), a one-shard item, the last (padded)
+    // original, a DATAC3 frame, and a frame whose check is wrong.
+    let dir = corpus.join("fec_frame");
+    let data: Vec<u8> = (0..700)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(2))
+        .collect();
+    let enc = fec::Encoder::new(&data, 36, fec::BROADCAST_ITEM_MAX_BAND0).unwrap();
+    put(&dir, "datac4-original-0", &enc.original_frame(0));
+    put(
+        &dir,
+        "datac4-original-last",
+        &enc.original_frame(enc.k() - 1),
+    );
+    put(
+        &dir,
+        "datac4-repair-3",
+        &enc.repair_frames(3, 4).unwrap()[0],
+    );
+    let one = fec::Encoder::new(b"x", 36, fec::BROADCAST_ITEM_MAX_BAND0).unwrap();
+    put(&dir, "k1-original", &one.original_frame(0));
+    let c3 = fec::Encoder::new(&data, 108, fec::BROADCAST_ITEM_MAX_BAND0).unwrap();
+    put(&dir, "datac3-repair-0", &c3.repair_frames(0, 1).unwrap()[0]);
+    let mut bad = enc.original_frame(1);
+    bad[20] ^= 1;
+    put(&dir, "bad-check", &bad);
     println!("seed corpus written to {}", corpus.display());
 }
