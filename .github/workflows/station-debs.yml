@@ -25,10 +25,14 @@ concurrency:
 jobs:
   changes:
     # Decides whether this is a docs-only pull request. The answer is "true"
-    # only when the event is a pull request, the file list is complete, and
-    # every changed path (old and new name of a rename) is under docs/ or is a
-    # top-level *.md. Anything else, including an error here, means full run:
-    # the gate below fails closed if this job does not succeed.
+    # only when the event is a pull request, the pull request's head is still
+    # the commit this run was started for (read before and after the file
+    # list), the file list is complete, and every changed path (old and new
+    # name of a rename) is under docs/ or is a top-level *.md. The files API
+    # lists the PR's current head, so a newer push would otherwise be
+    # classified for this run (station #127). Anything else, including a
+    # failed read, means full run; the gate below fails closed if this job
+    # does not succeed.
     name: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -45,18 +49,32 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           docs_only=false
+          # The PR's head now, or nothing if the read fails.
+          current_head() {
+            gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha' 2>/dev/null || true
+          }
           if [ "$EVENT_NAME" = pull_request ]; then
-            gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
-              --jq '.[] | {filename, previous_filename}' > files.jsonl
-            listed="$(jq -s 'length' files.jsonl)"
-            printf 'pull request reports %s changed files; listed %s\n' "$PR_CHANGED_FILES" "$listed"
-            jq -r '.filename, (.previous_filename // empty) | @json' files.jsonl
-            if [ "$listed" -gt 0 ] && [ "$listed" = "$PR_CHANGED_FILES" ]; then
-              docs_only="$(jq -s '[.[] | .filename, (.previous_filename // empty)]
-                | all(test("^docs/.|^[^/]+\\.md$"))' files.jsonl)"
+            head_before="$(current_head)"
+            printf 'event head %s; pull request head %s\n' "$EVENT_HEAD_SHA" "${head_before:-(read failed)}"
+            if [ -n "$EVENT_HEAD_SHA" ] && [ "$head_before" = "$EVENT_HEAD_SHA" ]; then
+              gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
+                --jq '.[] | {filename, previous_filename}' > files.jsonl
+              listed="$(jq -s 'length' files.jsonl)"
+              printf 'pull request reports %s changed files; listed %s\n' "$PR_CHANGED_FILES" "$listed"
+              jq -r '.filename, (.previous_filename // empty) | @json' files.jsonl
+              head_after="$(current_head)"
+              if [ "$head_after" != "$EVENT_HEAD_SHA" ]; then
+                printf 'pull request head moved to %s while listing files: full run\n' "${head_after:-(read failed)}"
+              elif [ "$listed" -gt 0 ] && [ "$listed" = "$PR_CHANGED_FILES" ]; then
+                docs_only="$(jq -s '[.[] | .filename, (.previous_filename // empty)]
+                  | all(test("^docs/.|^[^/]+\\.md$"))' files.jsonl)"
+              fi
+            else
+              echo "pull request head is not this run's commit, or the read failed: full run"
             fi
           fi
           test "$docs_only" = true || docs_only=false
