@@ -132,9 +132,15 @@ def split(data):
     for role, untagged in tries:
         got = _split(data, untagged)
         if got[3]:
-            info.update(version_03=got[2] > 0 or len(got[0]) <= untagged, role=role, tags=got[2],
+            # A lone HELLO fits either layout: a caller whose capture was cut
+            # before its OFFER looks like a responder, so give it no role.
+            info.update(version_03=got[2] > 0 or len(got[0]) <= untagged,
+                        role=role if len(got[0]) > 1 else None, tags=got[2],
                         hello_ext_bytes=hello["ext_bytes"], ok=True)
             return got[0], got[1], info
+    # A 0.3 HELLO whose stream fits neither tagged layout: a parse error,
+    # not a plain session.
+    info["ok"] = False
     return plain[0], plain[1], info
 
 
@@ -176,7 +182,9 @@ def auth_cost(paths):
         if not info["ok"]:
             out["parse_errors"] += 1
             continue
-        role = info["role"] or ("caller" if len(fs) > 1 and fs[1][0] == OFFER else
+        # A 0.3 stream without a role is a lone HELLO (split): either side.
+        role = info["role"] or ("unknown" if info["version_03"] else
+                                "caller" if len(fs) > 1 and fs[1][0] == OFFER else
                                 "responder" if fs and fs[0][0] == HELLO else "unknown")
         r = out[role]
         r["sessions"] += 1
