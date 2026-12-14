@@ -96,6 +96,9 @@ build_deb() { # $1 = root dir
 # Enable-by-default units, the way dh_installsystemd does it: enabled on first
 # install, the admin's enable/disable choice kept across upgrades and across
 # remove + reinstall (deb-systemd-helper keeps that state until purge).
+# deb-systemd-helper comes from init-system-helpers, which is Essential, so no
+# package lists it in Depends (Debian policy 3.5; lintian E
+# depends-on-essential-package-without-using-version, station #466).
 dsh_postinst() { # units...
     local u
     for u in "$@"; do cat <<SNIPPET
@@ -161,7 +164,7 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: $(shlib_depends "$R/usr/bin/oceanmail-station"), postfix, systemd, init-system-helpers
+Depends: $(shlib_depends "$R/usr/bin/oceanmail-station"), postfix, systemd
 Description: OceanMail Station service (laboratory build)
  Station queue observer, loopback-only API and delivery-evidence tools.
  Laboratory build: production storage encryption and per-user key
@@ -287,7 +290,7 @@ Architecture: all
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, systemd, init-system-helpers
+Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, systemd
 Description: OceanMail Station mail path (Postfix to OCP over Mercury)
  Wires Postfix to OCP (OceanMail Custody Protocol) over the Mercury TNC,
  the mail path between Stations. oceanmail-station-setup sets the
