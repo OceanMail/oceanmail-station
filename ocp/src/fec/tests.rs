@@ -307,8 +307,8 @@ fn the_oldest_partial_is_expired_past_the_limit() {
 }
 
 /// §9.4 rules 7 and 8: a forged shard with a good check spoils a rebuild;
-/// the fingerprint check catches it, the bytes are never handed on, and a
-/// later shard gives a different set of K that rebuilds the item.
+/// the fingerprint check catches it, the bytes are never handed on, and
+/// the next K shards, none of them used before, rebuild the item.
 #[test]
 fn a_forged_shard_is_caught_by_the_fingerprint_and_retried() {
     let data = item(700, 2);
@@ -319,20 +319,11 @@ fn a_forged_shard_is_caught_by_the_fingerprint_and_retried() {
     frames[5] = reseal(forged);
     let mut rx = Receiver::new(CAP, DEFAULT_MAX_PARTIALS);
     assert_eq!(feed(&mut rx, &frames, 20), Ingest::Mismatch { have: 20 });
-    // The newest K after one more repair shard still hold index 5 (only
-    // index 0 leaves the window), so that rebuild fails too ...
-    let repairs = enc.repair_frames(0, 8).unwrap();
-    assert_eq!(rx.ingest(&repairs[0]), Ingest::Mismatch { have: 21 });
-    // ... until the window has moved past it.
-    let mut last = Ingest::Duplicate;
-    for r in &repairs[1..6] {
-        last = rx.ingest(r);
-        if matches!(last, Ingest::Complete(_)) {
-            break;
-        }
-    }
+    // A shard already taken stays out of the next set.
+    assert_eq!(rx.ingest(&enc.original_frame(5)), Ingest::Duplicate);
+    let repairs = enc.repair_frames(0, 20).unwrap();
     assert_eq!(
-        last,
+        feed(&mut rx, &repairs, 20),
         Ingest::Complete(Rebuilt {
             fp: fingerprint(&data),
             data
@@ -340,15 +331,54 @@ fn a_forged_shard_is_caught_by_the_fingerprint_and_retried() {
     );
 }
 
+/// Crashdown's #447 B1: wherever the one forged shard arrives in the
+/// first K, even past `MAX_REBUILDS` or last, it spoils that set only and
+/// the next K good shards rebuild the item. Originals first, and repairs
+/// alone. Then the key is done, not given up.
 #[test]
-fn rebuilds_are_bounded() {
+fn one_forged_shard_anywhere_costs_one_set_of_k() {
+    let data = item(700, 2);
+    let enc = Encoder::new(&data, 36, CAP).unwrap();
+    let k = enc.k();
+    let repairs = enc.repair_frames(0, 3 * k).unwrap();
+    let mut originals_first = enc.original_frames();
+    originals_first.extend_from_slice(&repairs[..k]);
+    for order in [originals_first, repairs] {
+        for pos in [0, 5, MAX_REBUILDS - 1, MAX_REBUILDS, 10, k - 1] {
+            let mut frames = order.clone();
+            let mut forged = frames[pos].clone();
+            forged[FRAME_OVERHEAD - 4] ^= 0x01;
+            frames[pos] = reseal(forged);
+            let mut rx = Receiver::new(CAP, DEFAULT_MAX_PARTIALS);
+            assert_eq!(
+                feed(&mut rx, &frames[..k], k),
+                Ingest::Mismatch { have: k },
+                "pos {pos}"
+            );
+            assert_eq!(
+                feed(&mut rx, &frames[k..2 * k], k),
+                Ingest::Complete(Rebuilt {
+                    fp: fingerprint(&data),
+                    data: data.clone()
+                }),
+                "pos {pos}"
+            );
+            assert_eq!(rx.ingest(&frames[pos]), Ingest::AlreadyDone);
+        }
+    }
+}
+
+#[test]
+fn rebuilds_are_bounded_and_a_later_pass_starts_over() {
     let data = item(100, 3);
     let enc = Encoder::new(&data, 36, CAP).unwrap();
-    // Every original forged: no set of K = 3 can match.
+    let k = enc.k();
+    assert_eq!(k, 3);
+    // Every frame forged: no set of K can match.
     let frames: Vec<_> = enc
         .original_frames()
         .into_iter()
-        .chain(enc.repair_frames(0, MAX_REBUILDS).unwrap())
+        .chain(enc.repair_frames(0, MAX_REBUILDS * k - k).unwrap())
         .map(|mut f| {
             f[14] ^= 1;
             reseal(f)
@@ -359,10 +389,42 @@ fn rebuilds_are_bounded() {
     for f in &frames {
         out.push(rx.ingest(f));
     }
-    assert_eq!(out[2], Ingest::Mismatch { have: 3 });
-    assert_eq!(out[2 + MAX_REBUILDS - 1], Ingest::GaveUp);
+    for try_ in 1..MAX_REBUILDS {
+        assert_eq!(out[try_ * k - 1], Ingest::Mismatch { have: try_ * k });
+    }
+    assert_eq!(out[MAX_REBUILDS * k - 1], Ingest::GaveUp);
+    assert_eq!(
+        out.iter()
+            .filter(|o| matches!(o, Ingest::Mismatch { .. } | Ingest::GaveUp))
+            .count(),
+        MAX_REBUILDS
+    );
     assert_eq!(rx.partials(), 0);
-    assert_eq!(rx.ingest(&frames[0]), Ingest::AlreadyDone);
+    // Not remembered: a later, good pass rebuilds the item.
+    assert_eq!(
+        feed(&mut rx, &enc.original_frames(), k),
+        Ingest::Complete(Rebuilt {
+            fp: fingerprint(&data),
+            data
+        })
+    );
+}
+
+/// N1: rule 9's memory is bounded; the oldest key is forgotten first.
+#[test]
+fn rebuilt_keys_are_remembered_up_to_the_limit() {
+    let mut rx = Receiver::new(CAP, DEFAULT_MAX_PARTIALS);
+    let firsts: Vec<_> = (0..=MAX_DONE)
+        .map(|n| {
+            let data = (n as u32).to_be_bytes();
+            let f = Encoder::new(&data, 36, CAP).unwrap().original_frame(0);
+            assert!(matches!(rx.ingest(&f), Ingest::Complete(_)), "item {n}");
+            f
+        })
+        .collect();
+    assert!(matches!(rx.ingest(&firsts[0]), Ingest::Complete(_)));
+    assert_eq!(rx.ingest(&firsts[2]), Ingest::AlreadyDone);
+    assert_eq!(rx.ingest(&firsts[MAX_DONE]), Ingest::AlreadyDone);
 }
 
 /// AC 2 and 3: random items up to the cap, random K-subsets of originals

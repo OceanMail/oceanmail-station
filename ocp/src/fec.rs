@@ -20,12 +20,14 @@
 //! - [`Receiver`] collects shards per item key (rule 6), rebuilds once it
 //!   holds K distinct indices, and hands the item on only if its
 //!   fingerprint matches the frame tag (rules 7 to 9). With fewer than K it
-//!   answers [`Ingest::NotYet`], which is not an error.
+//!   answers [`Ingest::NotYet`], which is not an error. After a mismatch
+//!   it starts a new set of K from shards it has not used yet, so one bad
+//!   shard spoils one set only.
 
 use crate::wire::{fingerprint, Fingerprint};
 use reed_solomon_simd::engine::DefaultEngine;
 use reed_solomon_simd::rate::{LowRateDecoder, LowRateEncoder, RateDecoder, RateEncoder};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 /// `fmt` byte of an OCP broadcast shard frame, format 1 (§9.3).
@@ -52,7 +54,14 @@ pub const DEFAULT_MAX_PARTIALS: usize = 100;
 
 /// Rebuilds a [`Receiver`] tries for one item key whose fingerprint did not
 /// match before it gives the key up (§9.4 rule 8: "bound its retries").
+/// Each try uses K shards the earlier tries did not, so a key is given up
+/// only after `MAX_REBUILDS` sets of K each held a bad shard.
 pub const MAX_REBUILDS: usize = 8;
+
+/// Rebuilt item keys a [`Receiver`] remembers for rule 9 before it forgets
+/// the oldest (§9.4, a local limit; about 40 bytes each). A forgotten key
+/// can be rebuilt and reported [`Ingest::Complete`] again.
+pub const MAX_DONE: usize = 4096;
 
 /// Shard size T for a modem frame of `frame_len` bytes, if a frame of that
 /// length can carry a shard (§9.4 rule 1: F ≥ 20 and F − 18 even).
@@ -410,26 +419,31 @@ pub enum Ingest {
     AlreadyDone,
     /// Stored. Fewer than K distinct shards so far: not an error.
     NotYet {
-        /// Distinct shards held for this key.
+        /// Distinct shards held for this key's current set of K.
         have: usize,
         /// K.
         need: usize,
     },
-    /// K or more shards, but the rebuilt bytes did not match the tag
-    /// (rule 8). The bytes were thrown away and the shards kept.
+    /// K shards, but the rebuilt bytes did not match the tag (rule 8). The
+    /// bytes and that set of K were thrown away. Their indices stay held,
+    /// so the next try uses K shards none of them were.
     Mismatch {
-        /// Distinct shards held for this key.
+        /// Distinct indices taken for this key so far.
         have: usize,
     },
-    /// Rule 8's retries ran out: the key is given up and its shards freed.
+    /// Rule 8's retries ran out: the key's shards are freed. It is not
+    /// remembered, so a later pass of the item starts over.
     GaveUp,
-    /// The item, rebuilt and checked.
+    /// The item, rebuilt and checked. Rule 9 is kept per item key (tag,
+    /// size, T), so the same item sent at another T is reported again:
+    /// callers dedupe by [`Rebuilt::fp`].
     Complete(Rebuilt),
 }
 
 struct Partial {
-    /// index → shard, in arrival order (newest last).
+    /// The current set: index → shard, at most K, in arrival order.
     shards: Vec<(u16, Vec<u8>)>,
+    /// Every index taken for this key, including spent sets.
     held: HashSet<u16>,
     rebuilds: usize,
     born: u64,
@@ -442,6 +456,8 @@ pub struct Receiver {
     max_partials: usize,
     partials: HashMap<ItemKey, Partial>,
     done: HashSet<ItemKey>,
+    /// `done` in insertion order, to forget the oldest past [`MAX_DONE`].
+    done_order: VecDeque<ItemKey>,
     clock: u64,
 }
 
@@ -455,6 +471,7 @@ impl Receiver {
             max_partials: max_partials.max(1),
             partials: HashMap::new(),
             done: HashSet::new(),
+            done_order: VecDeque::new(),
             clock: 0,
         }
     }
@@ -506,29 +523,40 @@ impl Receiver {
         }
         p.shards.push((s.index, s.shard));
         let k = original_count(key.size, key.t);
-        let have = p.shards.len();
-        if have < k {
-            return Ingest::NotYet { have, need: k };
+        if p.shards.len() < k {
+            return Ingest::NotYet {
+                have: p.shards.len(),
+                need: k,
+            };
         }
-        // Rule 8: a second try uses a different set of K. This one takes
-        // the K newest, so each new shard past K moves the window by one.
-        let set = &p.shards[have - k..];
-        let rebuilt = rebuild(key, set);
+        let rebuilt = rebuild(key, &p.shards);
         p.rebuilds += 1;
         if let Some(data) = rebuilt {
             let fp = fingerprint(&data);
             if fp[..8] == key.tag {
                 self.partials.remove(&key);
-                self.done.insert(key);
+                self.remember_done(key);
                 return Ingest::Complete(Rebuilt { fp, data });
             }
         }
         if p.rebuilds >= MAX_REBUILDS {
             self.partials.remove(&key);
-            self.done.insert(key);
             return Ingest::GaveUp;
         }
-        Ingest::Mismatch { have }
+        // Rule 8: a second try uses a different set of K. Sets never
+        // share a shard, so a bad shard spoils only the set it is in.
+        p.shards.clear();
+        Ingest::Mismatch { have: p.held.len() }
+    }
+
+    fn remember_done(&mut self, key: ItemKey) {
+        if self.done.insert(key) {
+            self.done_order.push_back(key);
+            if self.done_order.len() > MAX_DONE {
+                let old = self.done_order.pop_front().expect("non-empty");
+                self.done.remove(&old);
+            }
+        }
     }
 }
 
