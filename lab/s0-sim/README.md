@@ -80,6 +80,27 @@ The Python prototype `ocp.py` stays at 0.1. CI: `s0-sim.yml` smoke runs a
 two-way good/small run on PRs; dispatch `job=c4-v02` for poor-channel,
 forced-drop and two-way runs. SIMULATOR evidence only.
 
+Seeded blackouts (station #215, gate SIM-3): `arm_c4.py --blackouts N` replaces
+`--drop-at`'s one blackout at a fixed point with N blackouts on the first hop,
+at points drawn from the seed (`s0lib.blackout_schedule`): shares of the bytes
+the receiver has been handed, between 10% and 90% and at least 10% apart. The
+same seed gives the same schedule on every machine. Each blackout lasts
+`--blackout-s`, or a seeded whole number of seconds up to `--blackout-s-max`,
+and the next one waits until it has ended. A 900 s blackout ends the Mercury
+session (240 s does not: ARQ rides it out), so for resume across sessions, as
+gate OCP-3 asks (poor, attach, 2 blackouts, 10 seeds), dispatch
+
+```
+job=c4-rust  c4_impls=["rust"]  c4_scenarios=["poor attach 1 -"]
+c4_seeds=1 2 3 4 5 6 7 8 9 10  c4_args=--blackouts 2 --blackout-s 900
+```
+
+The result has `blackout_schedule` (planned) and `drop.blackouts` (fired, with
+the receiver's byte count and the sim's reply). A blackout planned past the
+point where the run finished does not fire. `summarize.py` lists these runs in
+their own table and leaves them out of the clean-run medians. SIMULATOR
+evidence only: no row is on-air, bench-RF or field evidence.
+
 Peer authentication (OCP 0.3, station #312): dispatch `job=c4-rust` with
 `c4_impls=["rust"]`, `c4_peer_auth=["off", "require"]` and scenarios that
 carry an optional fifth field, the return workload, for two-way runs, e.g.

@@ -346,7 +346,15 @@ def main():
     p.add_argument("--hops", type=int, default=1)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--drop-at", type=float, default=None)
-    p.add_argument("--blackout-s", type=int, default=240)
+    p.add_argument("--blackout-s", type=int, default=240,
+                   help="blackout length for --drop-at, and for --blackouts (the shortest, with --blackout-s-max)")
+    p.add_argument("--blackouts", type=int, default=0,
+                   help="station #215 (gate SIM-3): N blackouts on the first hop at seed-driven points between "
+                        "10%% and 90%% of the receiver's bytes, at least 10%% apart; the same seed gives the "
+                        "same schedule (s0lib.blackout_schedule). Not with --drop-at")
+    p.add_argument("--blackout-s-max", type=int, default=None,
+                   help="--blackouts: draw each blackout's length from --blackout-s..this (seeded); "
+                        "default every blackout is --blackout-s")
     p.add_argument("--attempts", type=int, default=3)
     p.add_argument("--retry-wait-s", type=int, default=30)
     p.add_argument("--guard-s", type=int, default=900)
@@ -386,6 +394,15 @@ def main():
         p.error("--impl %s needs --ocp-bin pointing at an executable oceanmail-ocp" % a.impl)
     if a.peer_auth and a.impl != "rust":
         p.error("--peer-auth needs --impl rust (there is no Python 0.3)")
+    if a.blackouts and a.drop_at is not None:
+        p.error("--blackouts and --drop-at are two blackout plans: pick one")
+    if a.blackout_s_max is not None and not a.blackouts:
+        p.error("--blackout-s-max needs --blackouts")
+    try:
+        schedule = (s0lib.blackout_schedule(a.seed, a.blackouts, a.blackout_s, a.blackout_s_max)
+                    if a.blackouts else [])
+    except ValueError as e:
+        p.error(str(e))
     if a.max_version is None:
         a.max_version = "0.3" if a.peer_auth else "0.2"
     if a.peer_auth and a.max_version != "0.3":
@@ -396,9 +413,10 @@ def main():
     if a.return_workload and (proto not in ("0.2", "0.3") or a.hops != 1):
         p.error("--return-workload needs --impl rust, --max-version 0.2 or 0.3 and --hops 1")
     vargs = ["--max-version", a.max_version]
-    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s" % (
+    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s" % (
         a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
         "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
+        "-rb%d" % a.blackouts if a.blackouts else "",
         {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
         "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
         "-ret-" + a.return_workload if a.return_workload else "",
@@ -426,6 +444,8 @@ def main():
               "workload": a.workload, "corpus": corpus.CORPUS_VERSION, "compression": a.item_format,
               "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at, "start_jitter_s": a.start_jitter_s,
               "blackout_s": a.blackout_s if a.drop_at else None,
+              # station #215: the planned schedule; what fired is in drop.blackouts
+              "blackout_schedule": [{"at": f, "blackout_s": b} for f, b in schedule] or None,
               "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
               "object_bytes": sum(len(o) for o in objs),
               "peer_auth_policy": a.peer_auth,
@@ -503,6 +523,9 @@ def main():
             if a.drop_at is not None and h == 0:
                 threading.Thread(target=s0lib.drop_watcher, args=(lab, dst, result["object_bytes"], a.drop_at,
                                                             a.blackout_s, drop_state), daemon=True).start()
+            if schedule and h == 0:
+                threading.Thread(target=s0lib.blackout_watcher, args=(lab, dst, result["object_bytes"], schedule,
+                                                                      drop_state), daemon=True).start()
             attempts = []
             for att in range(a.attempts):
                 if a.start_jitter_s > 0:
@@ -541,6 +564,11 @@ def main():
                     break
                 if drop_state.get("reply") and att == 0:
                     rem = drop_state["drop_wall"] + a.blackout_s + 5 - time.time()
+                    if rem > 0:
+                        time.sleep(rem)
+                elif any(b["wall"] >= t0 for b in drop_state.get("blackouts", [])):
+                    # a scheduled blackout hit this attempt: call again once it is over
+                    rem = drop_state["blackout_end"] + 5 - time.time()
                     if rem > 0:
                         time.sleep(rem)
                 else:
@@ -586,7 +614,7 @@ def main():
         result["tnc_bytes_up_total"] = up
         result["tnc_up_per_payload"] = round(up / result["payload_bytes"], 3)
         result["tnc_up_per_object"] = round(up / result["object_bytes"], 3)
-        if drop_state.get("reply"):
+        if drop_state.get("reply") or drop_state.get("blackouts"):
             # Bytes N0 wrote to its TNC beyond the object bytes. Includes bytes
             # Mercury dropped from its TX buffer on link loss, which never went
             # on air, so it is not a re-send count (was resume_waste_bytes).
