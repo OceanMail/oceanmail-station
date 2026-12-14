@@ -644,6 +644,23 @@ class PeerAuthCost(unittest.TestCase):
         self.assertEqual(tail, len(item(0, 0, d)) + 5)
         self.assertTrue(info["ok"])
 
+    def test_lone_hello_has_no_role(self):
+        # a caller capture cut before its OFFER is whole (#446 review N1)
+        d = os.urandom(500)
+        raw = self.caller_stream(d)
+        cut = self.put("cut.down", raw[:len(hello03("N0")) + 3])
+        fs, tail, info = ocp_rx.split(raw[:len(hello03("N0")) + 3])
+        self.assertEqual(([t for t, _ in fs], tail, info["role"]), ([HELLO], 3, None))
+        c = ocp_rx.auth_cost([cut])
+        self.assertEqual((c["caller"]["sessions"], c["responder"]["sessions"]), (0, 0))
+        self.assertEqual((c["unknown"]["sessions"], c["unknown"]["sessions_03"]), (1, 1))
+
+    def test_03_hello_that_fits_no_layout_is_a_parse_error(self):
+        # #446 review N2: frames after the 0.3 HELLO parse untagged only
+        raw = hello03("N0") + want([(0, [(0, 100)])]) + msg(ITEM, b"\xee" * 40)
+        self.assertFalse(ocp_rx.split(raw)[2]["ok"])
+        self.assertEqual(ocp_rx.auth_cost([self.put("bad.down", raw)])["parse_errors"], 1)
+
     def test_plain_stream_has_no_auth_cost(self):
         d = os.urandom(1000)
         plain = self.put("a.down", hello("N0", 1, 0) + offer([d]) + item(0, 0, d) + msg(END))
