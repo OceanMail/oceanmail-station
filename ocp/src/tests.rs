@@ -4206,3 +4206,162 @@ async fn two_stations_set_up_with_keygen_authenticate() {
     cleanup(&d0);
     cleanup(&d1);
 }
+
+// --- daemon responder: run_responder against a fake TNC (#224) -----------------------
+
+/// A Mercury-like TNC on two loopback ports: control on P, data on P+1.
+async fn tnc_ports() -> (tokio::net::TcpListener, tokio::net::TcpListener) {
+    loop {
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = control.local_addr().unwrap().port();
+        if let Some(next) = port.checked_add(1) {
+            if let Ok(data) = tokio::net::TcpListener::bind(("127.0.0.1", next)).await {
+                return (control, data);
+            }
+        }
+    }
+}
+
+/// One `\r`-terminated TNC command, without the `\r`.
+async fn tnc_cmd<R: tokio::io::AsyncBufRead + Unpin>(control: &mut R) -> String {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        control.read_until(b'\r', &mut line),
+    )
+    .await
+    .expect("a TNC command in time")
+    .unwrap();
+    String::from_utf8(line)
+        .unwrap()
+        .trim_end_matches('\r')
+        .to_string()
+}
+
+/// The daemon's settings for a responder named N1 on `tnc_port`.
+fn daemon_config(store_dir: &Path, tnc_port: u16) -> OcpConfig {
+    let mut c = OcpConfig::from_vars(&HashMap::new(), store_dir).unwrap();
+    c.mode = OcpMode::Responder;
+    c.tnc_port = tnc_port;
+    c.mycall = "N1".into();
+    c.store_dir = store_dir.to_path_buf();
+    c.band = 1;
+    c.accepted_bands = [true; 4];
+    c
+}
+
+#[tokio::test]
+async fn run_responder_returns_when_the_store_cannot_open() {
+    // AC1: the store directory sits under a regular file, so it cannot be
+    // created. The responder gives up before it touches the TNC.
+    let dir = temp_dir("resp-nostore");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    let (ctl_l, _data_l) = tnc_ports().await;
+    let port = ctl_l.local_addr().unwrap().port();
+
+    let task = tokio::spawn(super::run_responder(daemon_config(
+        &file.join("store"),
+        port,
+    )));
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("run_responder returned")
+        .expect("and did not panic");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), ctl_l.accept())
+            .await
+            .is_err(),
+        "no TNC connection without a store"
+    );
+    cleanup(&dir);
+}
+
+#[tokio::test]
+async fn run_responder_takes_one_item_from_an_inbound_session() {
+    // AC2: one inbound call over the fake TNC delivers one item. It ends
+    // complete in the store with one custody-given line, then the test
+    // aborts the daemon task.
+    let dir = temp_dir("resp-daemon");
+    let store_dir = dir.join("ocp-store");
+    let log = dir.join("ocp-custody-given.jsonl");
+    let (ctl_l, data_l) = tnc_ports().await;
+    let port = ctl_l.local_addr().unwrap().port();
+    let it = item(3_000, 7, 1);
+    let fp = wire::fingerprint(&it.data);
+
+    let daemon = tokio::spawn(super::run_responder(daemon_config(&store_dir, port)));
+
+    let (c, _) = tokio::time::timeout(Duration::from_secs(20), ctl_l.accept())
+        .await
+        .expect("the responder dialled the TNC")
+        .unwrap();
+    let mut control = tokio::io::BufReader::new(c);
+    assert_eq!(tnc_cmd(&mut control).await, "MYCALL N1");
+    assert_eq!(tnc_cmd(&mut control).await, "LISTEN ON");
+    let (data, _) = tokio::time::timeout(Duration::from_secs(20), data_l.accept())
+        .await
+        .expect("the responder opened the data port")
+        .unwrap();
+
+    // A Station calls in: the TNC reports it, and the caller speaks OCP on
+    // the data connection.
+    control
+        .get_mut()
+        .write_all(b"CONNECTED N0 N1 2300\r")
+        .await
+        .unwrap();
+    let (r, w) = data.into_split();
+    let ccfg = CallerConfig::new("N0", 1, false);
+    let rep = tokio::time::timeout(
+        Duration::from_secs(20),
+        call(
+            &ccfg,
+            std::slice::from_ref(&it),
+            LinkSignals::default(),
+            r,
+            w,
+        ),
+    )
+    .await
+    .expect("the session ended")
+    .expect("the item was accepted");
+    assert_eq!(rep.end, SessionEnd::Complete);
+    assert!(rep.all_stored(), "{:?}", rep.custody);
+    assert_eq!(rep.peer_station.as_deref(), Some("N1"));
+
+    // The session handler has returned (and written the log) when the
+    // daemon asks the TNC to hang up.
+    assert_eq!(tnc_cmd(&mut control).await, "DISCONNECT");
+    control
+        .get_mut()
+        .write_all(b"DISCONNECTED\r")
+        .await
+        .unwrap();
+    // It then opens a fresh data connection for the next call.
+    let _next = tokio::time::timeout(Duration::from_secs(20), data_l.accept())
+        .await
+        .expect("the responder reopened the data port")
+        .unwrap();
+    daemon.abort();
+    assert!(daemon.await.unwrap_err().is_cancelled());
+
+    let store = ItemStore::open(&store_dir).unwrap();
+    assert!(store.is_complete(&fp));
+    assert_eq!(store.read_complete(&fp).unwrap(), it.data);
+    assert_eq!(store.complete_fingerprints().unwrap(), [fp]);
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let rec: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(rec["fp"], hex);
+    assert_eq!(rec["peer"], "N0");
+    assert_eq!(rec["direction"], "answered");
+    assert_eq!(rec["repeat"], false);
+    assert_eq!(rec["status"], CustodyStatus::Stored as u8);
+    cleanup(&dir);
+}
