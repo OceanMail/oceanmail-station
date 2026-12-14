@@ -45,6 +45,20 @@ const MAX_PASSWORD: usize = 1024;
 
 /// ADR-015 §5 and owner answer 1: grace between departure and purge.
 pub const DEFAULT_GRACE_DAYS: i64 = 30;
+
+/// What `POST /api/v1/devices/self/accounts` grants when the request names
+/// no `permissions`. The account holder has just proved the account's own
+/// credential, so the default covers what the holder does with their own
+/// account from a device: its details, its sent-message evidence, and the
+/// approve-before-transit API (`docs/DELIVERY_APPROVAL_API.md`), which uses
+/// the retrieval-plan permissions (#316). A device that asks for less gets
+/// less.
+pub const DEFAULT_ACCOUNT_PERMISSIONS: [AccountPermission; 4] = [
+    AccountPermission::ContextRead,
+    AccountPermission::SentEvidenceRead,
+    AccountPermission::RetrievalPlanRead,
+    AccountPermission::RetrievalPlanWrite,
+];
 /// Grace below this needs the account holder's own confirmation.
 pub const MIN_UNCONFIRMED_GRACE_DAYS: i64 = 7;
 pub const MAX_GRACE_DAYS: i64 = 365;
@@ -753,12 +767,9 @@ async fn add_own(
     if state.locked_out(&device_id, now) {
         return error(StatusCode::TOO_MANY_REQUESTS, "too_many_failures");
     }
-    let permissions = body.permissions.unwrap_or_else(|| {
-        vec![
-            AccountPermission::ContextRead,
-            AccountPermission::SentEvidenceRead,
-        ]
-    });
+    let permissions = body
+        .permissions
+        .unwrap_or_else(|| DEFAULT_ACCOUNT_PERMISSIONS.to_vec());
     let mut permissions = permissions;
     permissions.sort_by_key(|p| format!("{p:?}"));
     permissions.dedup();
