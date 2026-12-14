@@ -3,7 +3,7 @@
 //! repair shards as the sender likes, and any K distinct shards back to the
 //! item (station #372).
 //!
-//! Wire format: `oceanmail-project` `docs/specifications/ocp-draft.md` §9
+//! Wire format: `oceanmail-project` `docs/specifications/ocp-draft.md` §10
 //! (station #370). Nothing here sends or receives over Mercury yet, and
 //! nothing makes a broadcast item authentic (AUTH-7): CRC-32C only catches
 //! accidents, and the item's fingerprint is the only check of the rebuilt
@@ -15,8 +15,8 @@
 //!
 //! - [`Encoder`] cuts an item for a shard size T and makes original frames
 //!   and repair frames. Repair frame j is the same bytes on every pass
-//!   (§9.2, the low-rate codec), so a later pass just sends new indices.
-//! - [`parse_frame`] applies §9.4 rules 1 to 5 to one frame.
+//!   (§10.2, the low-rate codec), so a later pass just sends new indices.
+//! - [`parse_frame`] applies §10.4 rules 1 to 5 to one frame.
 //! - [`Receiver`] collects shards per item key (rule 6), rebuilds once it
 //!   holds K distinct indices, and hands the item on only if its
 //!   fingerprint matches the frame tag (rules 7 to 9). With fewer than K it
@@ -30,41 +30,41 @@ use reed_solomon_simd::rate::{LowRateDecoder, LowRateEncoder, RateDecoder, RateE
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
-/// `fmt` byte of an OCP broadcast shard frame, format 1 (§9.3).
+/// `fmt` byte of an OCP broadcast shard frame, format 1 (§10.3).
 pub const SHARD_FMT: u8 = 0xB1;
 
 /// Bytes of a frame that are not shard: `fmt` 1, `tag` 8, `size` 3,
-/// `index` 2, `check` 4 (§9.3). T = F − 18.
+/// `index` 2, `check` 4 (§10.3). T = F − 18.
 pub const FRAME_OVERHEAD: usize = 18;
 
 /// The broadcast item cap on Band 0, in bytes of compressed item (owner,
-/// 2026-12-11 18:37Z; §9.5). A named, tunable configuration default, not a
+/// 2026-12-11 18:37Z; §10.5). A named, tunable configuration default, not a
 /// wire limit: [`Receiver::new`] and [`Encoder::new`] take the cap to use.
 pub const BROADCAST_ITEM_MAX_BAND0: usize = 16 * 1024;
 
-/// Largest `size` the 3-byte field can carry (§9.3).
+/// Largest `size` the 3-byte field can carry (§10.3).
 pub const MAX_ITEM_SIZE: usize = 0xFF_FFFF;
 
-/// Most original shards an item may have (§9.2, the codec's limit).
+/// Most original shards an item may have (§10.2, the codec's limit).
 pub const MAX_ORIGINAL: usize = 32768;
 
 /// Partial items a [`Receiver`] keeps by default before it expires the
-/// oldest (§9.4, a local limit). 100 partial 16 KiB items is under 2 MB.
+/// oldest (§10.4, a local limit). 100 partial 16 KiB items is under 2 MB.
 pub const DEFAULT_MAX_PARTIALS: usize = 100;
 
 /// Rebuilds a [`Receiver`] tries for one item key whose fingerprint did not
-/// match before it gives the key up (§9.4 rule 8: "bound its retries").
+/// match before it gives the key up (§10.4 rule 8: "bound its retries").
 /// Each try uses K shards the earlier tries did not, so a key is given up
 /// only after `MAX_REBUILDS` sets of K each held a bad shard.
 pub const MAX_REBUILDS: usize = 8;
 
 /// Rebuilt item keys a [`Receiver`] remembers for rule 9 before it forgets
-/// the oldest (§9.4, a local limit; about 40 bytes each). A forgotten key
+/// the oldest (§10.4, a local limit; about 40 bytes each). A forgotten key
 /// can be rebuilt and reported [`Ingest::Complete`] again.
 pub const MAX_DONE: usize = 4096;
 
 /// Shard size T for a modem frame of `frame_len` bytes, if a frame of that
-/// length can carry a shard (§9.4 rule 1: F ≥ 20 and F − 18 even).
+/// length can carry a shard (§10.4 rule 1: F ≥ 20 and F − 18 even).
 pub fn shard_size(frame_len: usize) -> Option<usize> {
     let t = frame_len.checked_sub(FRAME_OVERHEAD)?;
     (t >= 2 && t.is_multiple_of(2)).then_some(t)
@@ -76,7 +76,7 @@ pub fn original_count(size: usize, t: usize) -> usize {
 }
 
 /// Repair indices j an item of `k` original shards may use: j < this
-/// (§9.2: next_power_of_two(K) + R ≤ 65536).
+/// (§10.2: next_power_of_two(K) + R ≤ 65536).
 pub fn repair_limit(k: usize) -> usize {
     65536usize.saturating_sub(k.next_power_of_two())
 }
@@ -106,7 +106,7 @@ const fn crc32c_table() -> [u32; 256] {
 static CRC32C: [u32; 256] = crc32c_table();
 
 /// CRC-32C (Castagnoli, reflected polynomial 0x82F63B78, as in iSCSI), the
-/// frame `check` of §9.3. Kept here rather than as a dependency: it is a
+/// frame `check` of §10.3. Kept here rather than as a dependency: it is a
 /// 256-entry table, and the check value below pins it.
 pub fn crc32c(data: &[u8]) -> u32 {
     let mut c = !0u32;
@@ -118,7 +118,7 @@ pub fn crc32c(data: &[u8]) -> u32 {
 
 // ------------------------------------------------------------------ frames
 
-/// One parsed shard frame (§9.3). T is `shard.len()`.
+/// One parsed shard frame (§10.3). T is `shard.len()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardFrame {
     /// First 8 bytes of the item's fingerprint.
@@ -157,7 +157,7 @@ impl ShardFrame {
     }
 }
 
-/// Why a frame was not taken as a shard (§9.4 rules 1 to 5). Every case is
+/// Why a frame was not taken as a shard (§10.4 rules 1 to 5). Every case is
 /// "drop the frame and carry on"; none of them stops a receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
@@ -198,7 +198,7 @@ impl fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
-/// Parse one modem frame as a shard (§9.4 rules 1 to 5, in that order).
+/// Parse one modem frame as a shard (§10.4 rules 1 to 5, in that order).
 /// The receiver's cap (rule 4) is [`Receiver`]'s to check.
 pub fn parse_frame(frame: &[u8]) -> Result<ShardFrame, FrameError> {
     let t = shard_size(frame.len()).ok_or(FrameError::BadLength(frame.len()))?;
@@ -275,7 +275,7 @@ impl fmt::Display for FecError {
 
 impl std::error::Error for FecError {}
 
-/// An item cut for one shard size T (§9.2): its K original shards, and
+/// An item cut for one shard size T (§10.2): its K original shards, and
 /// repair shards on demand.
 pub struct Encoder {
     tag: [u8; 8],
@@ -344,7 +344,7 @@ impl Encoder {
     }
 
     /// Repair shards `from..to` (j values) as frames. Repair shard j is the
-    /// same bytes whatever `to` is (the low-rate codec, §9.2).
+    /// same bytes whatever `to` is (the low-rate codec, §10.2).
     pub fn repair_frames(&self, from: usize, to: usize) -> Result<Vec<Vec<u8>>, FecError> {
         Ok(self
             .repair_shards(to)?
@@ -388,7 +388,7 @@ impl Encoder {
 
 // ------------------------------------------------------------------ receiver
 
-/// An item key (§9.4 rule 6): shards of different keys never mix.
+/// An item key (§10.4 rule 6): shards of different keys never mix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ItemKey {
     /// First 8 bytes of the item's fingerprint.
@@ -399,7 +399,7 @@ pub struct ItemKey {
     pub t: usize,
 }
 
-/// A rebuilt item whose fingerprint matched its tag (§9.4 rule 7).
+/// A rebuilt item whose fingerprint matched its tag (§10.4 rule 7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rebuilt {
     /// The item's full fingerprint, as an addressed session would give it.
@@ -411,7 +411,7 @@ pub struct Rebuilt {
 /// What one frame did to a [`Receiver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ingest {
-    /// Dropped by §9.4 rules 1 to 5 (or the receiver's cap).
+    /// Dropped by §10.4 rules 1 to 5 (or the receiver's cap).
     Dropped(FrameError),
     /// A shard whose key and index the receiver already holds (rule 6).
     Duplicate,
@@ -449,7 +449,7 @@ struct Partial {
     born: u64,
 }
 
-/// Collects shards and rebuilds items (§9.4). Kept in memory only; a
+/// Collects shards and rebuilds items (§10.4). Kept in memory only; a
 /// durable shard store is station #378.
 pub struct Receiver {
     cap: usize,

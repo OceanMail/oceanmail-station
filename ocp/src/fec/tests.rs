@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Tests for the broadcast FEC layer (station #372, ocp-draft §9).
+//! Tests for the broadcast FEC layer (station #372, ocp-draft §10).
 
 use super::*;
 use std::fmt::Write as _;
@@ -56,26 +56,26 @@ fn reseal(mut f: Vec<u8>) -> Vec<u8> {
 
 #[test]
 fn crc32c_check_value() {
-    // §9.3: crc32c(b"123456789") = 0xE3069283.
+    // §10.3: crc32c(b"123456789") = 0xE3069283.
     assert_eq!(crc32c(b"123456789"), 0xE306_9283);
     assert_eq!(crc32c(b""), 0);
 }
 
 #[test]
 fn shard_size_from_frame_length() {
-    // §9.3 table: DATAC4, DATAC3, DATAC1, DATAC17.
+    // §10.3 table: DATAC4, DATAC3, DATAC1, DATAC17.
     for (f, t) in [(54, 36), (126, 108), (510, 492), (1184, 1166), (20, 2)] {
         assert_eq!(shard_size(f), Some(t), "F = {f}");
     }
-    // §9.4 rule 1: F < 20 or F − 18 odd.
+    // §10.4 rule 1: F < 20 or F − 18 odd.
     for f in [0, 14, 18, 19, 21, 55] {
         assert_eq!(shard_size(f), None, "F = {f}");
     }
-    // K for a 16 KiB item, §9.3 table.
+    // K for a 16 KiB item, §10.3 table.
     for (t, k) in [(36, 456), (108, 152), (492, 34), (1166, 15)] {
         assert_eq!(original_count(CAP, t), k, "T = {t}");
     }
-    // §9.2: 65 024 repair shards for K = 456.
+    // §10.2: 65 024 repair shards for K = 456.
     assert_eq!(repair_limit(456), 65024);
     assert_eq!(repair_limit(1), 65535);
     assert_eq!(repair_limit(32768), 32768);
@@ -182,7 +182,7 @@ fn encoder_refuses_what_the_wire_cannot_carry() {
     );
 }
 
-/// §9.2: repair shard j is the same bytes whatever recovery count encoded
+/// §10.2: repair shard j is the same bytes whatever recovery count encoded
 /// it, so passes can be mixed.
 #[test]
 fn repair_shards_do_not_depend_on_the_repair_count() {
@@ -306,7 +306,7 @@ fn the_oldest_partial_is_expired_past_the_limit() {
     );
 }
 
-/// §9.4 rules 7 and 8: a forged shard with a good check spoils a rebuild;
+/// §10.4 rules 7 and 8: a forged shard with a good check spoils a rebuild;
 /// the fingerprint check catches it, the bytes are never handed on, and
 /// the next K shards, none of them used before, rebuild the item.
 #[test]
@@ -503,12 +503,12 @@ fn high_repair_indices_from_later_passes_decode() {
 
 const VECTORS: &str = include_str!("../../tests/vectors/ocp-0.3-broadcast-fec.hex");
 
-/// The vectors file (§9.6, V1 to V5), as this encoder makes it.
+/// The vectors file (§10.6, V1 to V5), as this encoder makes it.
 fn vectors_text() -> String {
     let mut s = String::new();
     s.push_str(
         "# OCP 0.3 broadcast FEC test vectors (oceanmail-station #372).\n\
-         # ocp-draft section \"OCP 0.3 broadcast FEC\" (station #370), 9.6.\n\
+         # ocp-draft section \"OCP 0.3 broadcast FEC\" (station #370), 10.6.\n\
          # Byte i of an item with seed s is (i*31 + s) mod 256. T = 36\n\
          # (DATAC4). Each frame line is one whole shard frame in hex: fmt,\n\
          # tag, size, index, shard, check. Repair shards come from\n\
