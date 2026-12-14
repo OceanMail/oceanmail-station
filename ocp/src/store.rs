@@ -39,11 +39,16 @@ fn is_meta_tmp(name: &str) -> bool {
 }
 
 /// Remove metadata temp files in `dir` at least [`ORPHAN_TMP_AGE`] old
-/// (station #249). Best effort per file: one that cannot be read or removed
-/// is left for the next open, and never fails the store.
-fn sweep_orphan_tmp(dir: &Path) -> io::Result<()> {
+/// (station #249). Best effort throughout: a directory that cannot be
+/// listed, or a file that cannot be read or removed, is left for the next
+/// open. The sweep never fails [`ItemStore::open`], so a store opens exactly
+/// where it did before the sweep existed (Anders's #456 review, N1).
+fn sweep_orphan_tmp(dir: &Path) {
     let now = SystemTime::now();
-    for entry in fs::read_dir(dir)? {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
         let Ok(entry) = entry else { continue };
         if !entry.file_name().to_str().is_some_and(is_meta_tmp) {
             continue;
@@ -59,7 +64,6 @@ fn sweep_orphan_tmp(dir: &Path) -> io::Result<()> {
             let _ = fs::remove_file(entry.path());
         }
     }
-    Ok(())
 }
 
 /// Make a rename or a new entry in `dir` durable (station #294).
@@ -165,7 +169,7 @@ impl ItemStore {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        sweep_orphan_tmp(&dir)?;
+        sweep_orphan_tmp(&dir);
         Ok(Self {
             dir,
             #[cfg(test)]
