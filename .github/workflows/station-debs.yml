@@ -218,6 +218,34 @@ jobs:
               echo "No lintian output: the step did not run lintian."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          # The tag list also goes to the job log (Primary, #146 AC3): the
+          # evidence artifact is not reachable from every reviewer, the log
+          # is. Per package, a count of each tag by severity, then the full
+          # lintian output in a collapsed group.
+          # Counts only when lintian exited 0, as in the summary: a failed
+          # run's partial tags are not its result.
+          for f in evidence/lintian/*_*.txt; do
+            [ -e "$f" ] || continue
+            pkg=$(basename "$f" .txt)
+            rc=$(cat "evidence/lintian/$pkg.rc" 2>/dev/null || echo missing)
+            if [ "$rc" = 0 ]; then
+              echo "lintian tags for $pkg (count, severity, tag):"
+              counts=$(for sev in E W I O; do
+                grep "^$sev: " "$f" | awk '{print $1, $3}' | sort | uniq -c | sort -k1,1nr -k3,3 || true
+              done)
+              echo "$counts"
+              # The same list as one notice annotation per package: the
+              # check-run annotations API serves it where neither the log
+              # nor the artifact can be downloaded.
+              list=$(echo "$counts" | awk 'NF {printf "%s%s %s %s", sep, $1, $2, $3; sep = "; "}')
+              echo "::notice title=lintian $pkg::${list:-no tags}"
+            else
+              echo "lintian failed on $pkg (exit $rc): no counts, see its output below."
+            fi
+            echo "::group::lintian output for $pkg"
+            cat "$f"
+            echo "::endgroup::"
+          done
           exit 0
 
       - name: Install and start smoke test in fresh Debian 13
