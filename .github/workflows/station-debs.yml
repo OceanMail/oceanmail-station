@@ -53,6 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           docs_only=false
+          echo "station #127 evidence: changes job fails on purpose"; exit 1
           # The PR's head now, or nothing if the read fails.
           current_head() {
             gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha' 2>/dev/null || true
