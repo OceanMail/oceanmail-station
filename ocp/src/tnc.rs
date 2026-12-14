@@ -1251,4 +1251,225 @@ mod tests {
         assert!(open_data_tries(port, 2).await.is_err());
         assert_eq!(fake.await.unwrap(), 2);
     }
+
+    // --- Inbound path (station #221): `StationTnc::open`, `next_event`,
+    // `pending_inbound`, `data`, `Control::signals` and `listen`, against a
+    // fake TNC on two loopback ports. Mercury's control lines end in `\r`.
+
+    /// One `\r`-terminated command from the client, or `None` at EOF.
+    async fn read_cmd(control: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> Option<String> {
+        let mut line = Vec::new();
+        let n = tokio::io::AsyncBufReadExt::read_until(control, b'\r', &mut line)
+            .await
+            .unwrap_or(0);
+        (n > 0).then(|| {
+            String::from_utf8_lossy(&line)
+                .trim_end_matches('\r')
+                .to_string()
+        })
+    }
+
+    /// `open` sends MYCALL and LISTEN ON and holds a data connection;
+    /// `next_event` is `Idle` after `limit` with nothing on the control
+    /// port, `Inbound` with the peer on CONNECTED, and `Closed` once the TNC
+    /// hangs up. The session's signals see the DISCONNECTED.
+    #[tokio::test]
+    async fn station_tnc_waits_for_an_inbound_session() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (mut data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            let opened = [
+                read_cmd(&mut control).await.unwrap(),
+                read_cmd(&mut control).await.unwrap(),
+            ];
+            go_rx.await.unwrap();
+            control
+                .get_mut()
+                .write_all(b"BUFFER 0\rCONNECTED TESTB TESTA 2300\r")
+                .await
+                .unwrap();
+            let mut got = [0u8; 5];
+            data.read_exact(&mut got).await.unwrap();
+            control
+                .get_mut()
+                .write_all(b"DISCONNECTED\r")
+                .await
+                .unwrap();
+            end_rx.await.unwrap();
+            // Hang up the control port.
+            (opened, got)
+        });
+
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let signals = tnc.ctl.signals();
+        let mut lost = signals.lost.clone().expect("a lost signal");
+        assert!(signals.progress.is_some());
+        assert!(!*lost.borrow());
+
+        let t0 = Instant::now();
+        assert_eq!(
+            tnc.next_event(Duration::from_millis(200)).await,
+            TncEvent::Idle
+        );
+        assert!(t0.elapsed() >= Duration::from_millis(200));
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+
+        go_tx.send(()).unwrap();
+        assert_eq!(
+            tnc.next_event(Duration::from_secs(5)).await,
+            TncEvent::Inbound("testb".into())
+        );
+        tnc.data().unwrap().write_all(b"hello").await.unwrap();
+        timeout(Duration::from_secs(5), lost.wait_for(|v| *v))
+            .await
+            .expect("DISCONNECTED seen on the session's signals")
+            .unwrap();
+
+        end_tx.send(()).unwrap();
+        let (opened, got) = fake.await.unwrap();
+        assert_eq!(opened, ["MYCALL TESTA", "LISTEN ON"]);
+        assert_eq!(&got, b"hello");
+        assert_eq!(
+            tnc.next_event(Duration::from_secs(5)).await,
+            TncEvent::Closed
+        );
+    }
+
+    /// A CONNECTED that arrived while this side was busy is reported by
+    /// `pending_inbound` without waiting, once; other lines before it are
+    /// skipped, and with nothing queued it answers `None` at once.
+    #[tokio::test]
+    async fn pending_inbound_reports_a_queued_connected_without_waiting() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (_data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            read_cmd(&mut control).await.unwrap();
+            read_cmd(&mut control).await.unwrap();
+            go_rx.await.unwrap();
+            control
+                .get_mut()
+                .write_all(b"BUFFER 0\rCONNECTED testc TESTA 2300\r")
+                .await
+                .unwrap();
+            // Hold the connection until the client is done.
+            while read_cmd(&mut control).await.is_some() {}
+        });
+
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let t0 = Instant::now();
+        assert_eq!(tnc.pending_inbound(), None);
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "{:?}",
+            t0.elapsed()
+        );
+
+        go_tx.send(()).unwrap();
+        // The reader task queues both lines; poll without blocking.
+        let mut seen = None;
+        for _ in 0..500 {
+            seen = tnc.pending_inbound();
+            if seen.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(seen.as_deref(), Some("testc"));
+        assert_eq!(tnc.pending_inbound(), None, "reported once");
+        drop(tnc);
+        fake.await.unwrap();
+    }
+
+    /// `listen` runs the handler once per inbound session, with that
+    /// session's data stream and signals, sends DISCONNECT when the peer has
+    /// not, opens a fresh data connection for the next session, and
+    /// reconnects to the TNC after the control port closes. Stopped after
+    /// two sessions on two control connections.
+    #[tokio::test]
+    async fn listen_runs_each_session_and_reconnects_after_the_control_port_closes() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let mut log = Vec::new();
+            for round in 1..=2u8 {
+                let (c, _) = ctl_l.accept().await.unwrap();
+                let (mut data, _) = data_l.accept().await.unwrap();
+                let mut control = tokio::io::BufReader::new(c);
+                log.push(read_cmd(&mut control).await.unwrap());
+                log.push(read_cmd(&mut control).await.unwrap());
+                control
+                    .get_mut()
+                    .write_all(format!("CONNECTED PEER{round} TESTA 2300\r").as_bytes())
+                    .await
+                    .unwrap();
+                let mut got = [0u8; 2];
+                data.read_exact(&mut got).await.unwrap();
+                log.push(String::from_utf8_lossy(&got).into_owned());
+                // The peer stays: listen hangs up itself.
+                log.push(read_cmd(&mut control).await.unwrap());
+                control
+                    .get_mut()
+                    .write_all(b"DISCONNECTED\r")
+                    .await
+                    .unwrap();
+                // A fresh data connection for the next session.
+                let (_next, _) = data_l.accept().await.unwrap();
+                log.push(format!("data {round}"));
+                // Then the TNC goes away: listen must come back.
+                drop(control);
+                drop(data);
+                sleep(Duration::from_millis(600)).await;
+            }
+            log
+        });
+
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let listener = tokio::spawn(listen(port, "TESTA", move |mut data, signals| {
+            let seen_tx = seen_tx.clone();
+            async move {
+                assert!(signals.lost.is_some() && signals.progress.is_some());
+                assert!(!*signals.lost.as_ref().unwrap().borrow(), "a live session");
+                seen_tx.send(()).unwrap();
+                data.write_all(b"ok").await.unwrap();
+                data
+            }
+        }));
+
+        for _ in 0..2 {
+            timeout(Duration::from_secs(20), seen_rx.recv())
+                .await
+                .expect("a session reached the handler")
+                .unwrap();
+        }
+        let log = timeout(Duration::from_secs(20), fake)
+            .await
+            .expect("fake TNC finished")
+            .unwrap();
+        listener.abort();
+        assert_eq!(
+            log,
+            [
+                "MYCALL TESTA",
+                "LISTEN ON",
+                "ok",
+                "DISCONNECT",
+                "data 1",
+                "MYCALL TESTA",
+                "LISTEN ON",
+                "ok",
+                "DISCONNECT",
+                "data 2",
+            ]
+        );
+        assert!(seen_rx.try_recv().is_err(), "exactly two sessions");
+    }
 }
