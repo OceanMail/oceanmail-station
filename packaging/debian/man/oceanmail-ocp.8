@@ -220,6 +220,21 @@ On SIGTERM or SIGINT, give a running session up to
 seconds to finish (default 30); see
 .BR SIGNALS .
 .TP
+.BI \-\-stale-tmp-s " N"
+At start, delete
+.B enqueue
+temp files
+.RI ( .NAME.tmp )
+in each
+.IR SPOOL /out/ PEER
+older than
+.I N
+seconds (default 3600) and log a count per peer.
+A crash between the write and the rename leaves one behind.
+A younger file is kept, as
+.B enqueue
+may still be writing it.
+.TP
 .BI \-\-station-conf " FILE"
 Read this Station's mail domain from the
 .B mail_domain=
