@@ -346,6 +346,16 @@ if [ "${BUILD_MERCURY:-0}" = 1 ]; then
     install_common "$R" mercury
     make -C "$WORK/mercury" install DESTDIR="$R" prefix=/usr PREFIX=/usr
     test -x "$R/usr/bin/mercury"
+    # Upstream's make install leaves the binary unstripped and man pages
+    # uncompressed; do what dh_strip and dh_compress would (station #467).
+    find "$R/usr" -type f -print0 | while IFS= read -r -d '' f; do
+        if [ "$(head -c 4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ]; then
+            strip --strip-unneeded --remove-section=.comment --remove-section=.note "$f"
+        fi
+    done
+    if [ -d "$R/usr/share/man" ]; then
+        find "$R/usr/share/man" -type f ! -name '*.gz' -exec gzip -9n {} +
+    fi
     install -m 0644 "$WORK/mercury/LICENSE" "$R/usr/share/doc/mercury/LICENSE"
     printf '%s %s\n' "$MERCURY_TAG" "$MERCURY_SHA" > "$R/usr/share/doc/mercury/SOURCE"
     cat > "$R/DEBIAN/control" <<CONTROL
