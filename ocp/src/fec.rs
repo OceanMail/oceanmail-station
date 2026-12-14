@@ -552,8 +552,8 @@ impl Partial {
     }
 }
 
-/// Collects shards and rebuilds items (§10.4). Kept in memory only; a
-/// durable shard store is station #378.
+/// Collects shards and rebuilds items (§10.4). Kept in memory only; the
+/// durable shard store is [`crate::fec_store::ShardStore`] (station #378).
 pub struct Receiver {
     cap: usize,
     max_partials: usize,
@@ -582,6 +582,13 @@ impl Receiver {
     /// Partial items held now.
     pub fn partials(&self) -> usize {
         self.partials.len()
+    }
+
+    /// Drop the partial item for `key`, if any; true if one was held. The
+    /// durable shard store ([`crate::fec_store`]) uses this to expire and
+    /// evict on its own terms.
+    pub fn forget(&mut self, key: &ItemKey) -> bool {
+        self.partials.remove(key).is_some()
     }
 
     /// Take one modem frame.
