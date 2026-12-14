@@ -243,6 +243,102 @@ def progress_cost(caller_logs, responder_logs, captures):
             "extra_reverse_turns_max": sum(sent) if sent else None}
 
 
+_VERSION_LINE = re.compile(r"\[ocp-rs (send|recv|listen) [^]]*\] (.*)")
+_VERSION = re.compile(r"version Some\(\((\d+), (\d+)\)\)")
+
+
+def session_versions(paths):
+    """Station #312: the OCP version and peer authentication of each Rust
+    session, from the session-summary lines of these logs. Returns per role
+    ("caller" = send lines, "responder" = recv/listen lines) a count of
+    sessions by version ("0.3", "0.2", ... or "none") and, for responders,
+    how many logged the peer as authenticated or unauthenticated (the caller
+    line does not say; a 0.3 session is authenticated by construction)."""
+    out = {"caller": {"versions": {}}, "responder": {"versions": {}, "authenticated": 0, "unauthenticated": 0}}
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        with open(p, errors="replace") as f:
+            lines = f.readlines()
+        for line in lines:
+            m = _VERSION_LINE.search(line)
+            if not m:
+                continue
+            v = _VERSION.search(m.group(2))
+            if not v and "version None" not in m.group(2):
+                continue
+            r = out["caller" if m.group(1) == "send" else "responder"]
+            key = "%s.%s" % v.groups() if v else "none"
+            r["versions"][key] = r["versions"].get(key, 0) + 1
+            if m.group(1) != "send":
+                if "(authenticated(" in m.group(2):
+                    r["authenticated"] += 1
+                elif "(unauthenticated)" in m.group(2):
+                    r["unauthenticated"] += 1
+    return out
+
+
+# ADR-026's estimates of the 0.3 cost, for the S0 comparison (station #312)
+ADR026_HANDSHAKE_BYTES_PER_SIDE = 50
+ADR026_TAG_BYTES_PER_MESSAGE = 16
+
+
+def _pct(part, whole):
+    return round(100.0 * part / whole, 3) if whole else None
+
+
+def peer_auth_cost(policy, caller_logs, responder_logs, captures):
+    """Station #312: what peer authentication cost on the link in one run.
+    captures: every node's receive captures (ocp_rx.auth_cost tells the
+    sender's role from the stream layout). Per side: 0.3 sessions, handshake
+    bytes per 0.3 session, tags, tag bytes, ITEM tag overhead and auth bytes
+    as a share of that side's link bytes; next to ADR-026's estimates."""
+    cost = ocp_rx.auth_cost([c for caps in captures for c in caps])
+    sides = {}
+    for role in ("caller", "responder"):
+        r = cost[role]
+        auth = r["handshake_bytes"] + r["tag_bytes"]
+        sides[role] = dict(r, **{
+            "handshake_bytes_per_session": (round(r["handshake_bytes"] / r["sessions_03"], 1)
+                                            if r["sessions_03"] else None),
+            "tag_bytes_per_tagged_message": ocp_rx.TAG_LEN if r["tags"] else None,
+            "item_tag_overhead_pct": _pct(r["item_tag_bytes"], r["item_frame_bytes"]),
+            "auth_bytes": auth,
+            "auth_pct_of_link": _pct(auth, r["link_bytes"]),
+        })
+    return {"policy": policy,
+            "sessions": session_versions(caller_logs + responder_logs),
+            "sides": sides,
+            "unknown_role_sessions": cost["unknown"]["sessions"],
+            "parse_errors": cost["parse_errors"],
+            "adr026_estimate": {"handshake_bytes_per_side": ADR026_HANDSHAKE_BYTES_PER_SIDE,
+                                "tag_bytes_per_message": ADR026_TAG_BYTES_PER_MESSAGE}}
+
+
+def make_lab_keys(ocp_bin, run_dir, names):
+    """One lab-key directory per node, each holding its own pair and every
+    other node's public key (station #312). An empty-queue send makes a
+    station's pair on first use and sends nothing."""
+    tmp = os.path.join(run_dir, "keys-tmp")
+    for sub in ("queue", "sent", "state"):
+        os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+    kd = {}
+    for n in names:
+        kd[n] = os.path.join(run_dir, "keys-" + n)
+        os.makedirs(kd[n])
+        subprocess.run([ocp_bin, "send", "--stdio", "--mycall", n, "--lab-keys", kd[n],
+                        "--queue", os.path.join(tmp, "queue"), "--sent", os.path.join(tmp, "sent"),
+                        "--state", os.path.join(tmp, "state")],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        if not os.path.exists(os.path.join(kd[n], n + ".pub")):
+            raise RuntimeError("oceanmail-ocp made no lab key for %s in %s" % (n, kd[n]))
+    for n in names:
+        for m in names:
+            if m != n:
+                shutil.copy(os.path.join(kd[m], m + ".pub"), kd[n])
+    return kd
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--profile", default="good", choices=sorted(s0lib.PROFILES))
@@ -264,8 +360,13 @@ def main():
                         "oceanmail-ocp with its own Mercury TNC adapter (rust), or Rust on one side "
                         "only (rust-caller, rust-responder) to tell the two apart")
     p.add_argument("--ocp-bin", help="--impl rust: path to the oceanmail-ocp binary")
-    p.add_argument("--max-version", default="0.2", choices=["0.1", "0.2"],
-                   help="Rust sides speak up to this OCP version (the Python prototype is 0.1 only)")
+    p.add_argument("--max-version", default=None, choices=["0.1", "0.2", "0.3"],
+                   help="Rust sides speak up to this OCP version (the Python prototype is 0.1 only); "
+                        "default 0.3 with --peer-auth, else 0.2")
+    p.add_argument("--peer-auth", default=None, choices=["off", "prefer", "require"],
+                   help="OCP 0.3 peer authentication (ADR-026, station #312; --impl rust only): every node "
+                        "gets lab keys and both sides run with this policy. off is the same run without "
+                        "authentication (0.2), for the paired cost comparison. Default: no keys, as before")
     p.add_argument("--return-workload", default=None, choices=sorted(corpus.WORKLOADS),
                    help="OCP 0.2 two-way test (--impl rust, one hop): N1 also holds this workload "
                         "for N0 and offers it back in the same calls")
@@ -283,16 +384,25 @@ def main():
     rust_responder = a.impl in ("rust", "rust-responder")
     if a.impl != "python" and not (a.ocp_bin and os.access(a.ocp_bin, os.X_OK)):
         p.error("--impl %s needs --ocp-bin pointing at an executable oceanmail-ocp" % a.impl)
-    proto = "0.2" if a.impl == "rust" and a.max_version == "0.2" else "0.1"
-    if a.return_workload and (proto != "0.2" or a.hops != 1):
-        p.error("--return-workload needs --impl rust, --max-version 0.2 and --hops 1")
+    if a.peer_auth and a.impl != "rust":
+        p.error("--peer-auth needs --impl rust (there is no Python 0.3)")
+    if a.max_version is None:
+        a.max_version = "0.3" if a.peer_auth else "0.2"
+    if a.peer_auth and a.max_version != "0.3":
+        p.error("--peer-auth needs --max-version 0.3")
+    if a.max_version == "0.3" and not a.peer_auth:
+        p.error("--max-version 0.3 needs --peer-auth (0.3 is only spoken with lab keys)")
+    proto = a.max_version if a.impl == "rust" and a.max_version in ("0.2", "0.3") else "0.1"
+    if a.return_workload and (proto not in ("0.2", "0.3") or a.hops != 1):
+        p.error("--return-workload needs --impl rust, --max-version 0.2 or 0.3 and --hops 1")
     vargs = ["--max-version", a.max_version]
-    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s" % (
+    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s" % (
         a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
         "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
         {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
         "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
-        "-ret-" + a.return_workload if a.return_workload else "")
+        "-ret-" + a.return_workload if a.return_workload else "",
+        "-pa-" + a.peer_auth if a.peer_auth else "")
     run_dir = os.path.join("/tmp/s0runs", run_id)
     shutil.rmtree(run_dir, ignore_errors=True)
     os.makedirs(run_dir)
@@ -305,7 +415,7 @@ def main():
     obj_bytes_by_fp = {fp(o): len(o) for o in objs}
     expected = {fp(o): len(m) for o, m in zip(objs, msgs)}
     result = {"schema": "oceanmail-s0-result-1", "evidence_level": "SIMULATOR", "not_on_air": True,
-              "arm": "C4-OCP-" + proto, "candidate": True, "protocol": "OCP %s (prototype)" % proto,
+              "arm": "C4-OCP-" + proto + ("-auth-" + a.peer_auth if a.peer_auth else ""), "candidate": True, "protocol": "OCP %s (prototype)" % proto,
               "implementation": {"python": "python-prototype", "rust": "rust-station",
                                  "rust-caller": "rust-caller+python-responder",
                                  "rust-responder": "python-caller+rust-responder"}[a.impl],
@@ -318,6 +428,7 @@ def main():
               "blackout_s": a.blackout_s if a.drop_at else None,
               "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
               "object_bytes": sum(len(o) for o in objs),
+              "peer_auth_policy": a.peer_auth,
               "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     dirs = {}
     for n in names:
@@ -337,6 +448,10 @@ def main():
         result.update({"return_workload": a.return_workload, "return_mail_count": len(rmsgs),
                        "return_payload_bytes": sum(len(m) for m in rmsgs),
                        "return_object_bytes": sum(len(o) for o in robjs)})
+    keys = make_lab_keys(a.ocp_bin, run_dir, names) if a.peer_auth else {}
+
+    def auth_args(n):
+        return ["--lab-keys", keys[n], "--peer-auth", a.peer_auth] if a.peer_auth else []
     # capture_data: receiver-side ITEM accounting (resent_item_bytes_received)
     lab = s0lib.Lab(run_dir, names, links, a.profile, seed=1000 * a.seed + 7, slot=a.slot, capture_data=True)
     listeners = []
@@ -349,7 +464,7 @@ def main():
             lp = os.path.join(dirs[n], "listener.log")
             if rust_responder:
                 lcmd = [a.ocp_bin, "listen", "--tnc-port", str(lab.ports[n]["tnc"]), "--store",
-                        os.path.join(dirs[n], "store"), "--station", n] + vargs
+                        os.path.join(dirs[n], "store"), "--station", n] + vargs + auth_args(n)
                 if a.return_workload:
                     lcmd += ["--outbox", os.path.join(dirs[n], "outbox"),
                              "--outbox-sent", os.path.join(dirs[n], "outbox-sent")]
@@ -396,7 +511,7 @@ def main():
                 # own process group so a timeout also takes down the
                 # mercury_tnc.py caller that ocp.py send spawned
                 sender = [a.ocp_bin] if rust_caller else [sys.executable, os.path.join(HERE, "ocp.py")]
-                extra = vargs if rust_caller else []
+                extra = vargs + auth_args(src) if rust_caller else []
                 if a.return_workload:
                     extra = extra + ["--inbox", os.path.join(dirs[src], "inbox")]
                 sp = subprocess.Popen(
@@ -498,6 +613,13 @@ def main():
              if f.startswith("sender-") and f.endswith(".log")],
             [os.path.join(dirs[n], "listener.log") for n in names[1:]],
             [lab.proxies[n]["data"].captures() for n in names])
+        if a.peer_auth:
+            result["peer_auth"] = peer_auth_cost(
+                a.peer_auth,
+                [os.path.join(dirs[n], f) for n in names[:-1] for f in sorted(os.listdir(dirs[n]))
+                 if f.startswith("sender-") and f.endswith(".log")],
+                [os.path.join(dirs[n], "listener.log") for n in names[1:]],
+                [lab.proxies[n]["data"].captures() for n in names])
         check_items = []
         for f in sorted(expected):
             matches = None
@@ -546,7 +668,7 @@ def main():
     print(json.dumps({k: result.get(k) for k in ("run_id", "completion", "airtime_s_per_delivered_kb",
                                                  "occupancy_s_per_delivered_kb", "tnc_up_per_object",
                                                  "tnc_write_excess_bytes", "resent_item_bytes_received", "progress",
-                                                 "return_completion",
+                                                 "return_completion", "peer_auth",
                                                  "airtime_s_per_delivered_kb_both_ways")}))
 
 
