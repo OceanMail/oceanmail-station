@@ -46,6 +46,37 @@ install_man8() { # $1 = root, $2 = page name: compressed the Debian way
     chmod 0644 "$1/usr/share/man/man8/$2.8.gz"
 }
 
+# Debian changelog date: SOURCE_DATE_EPOCH, else the commit time, so a rebuild
+# of the same commit gives the same changelog.Debian.gz.
+CHANGELOG_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$REPO_ROOT" log -1 --format=%ct 2>/dev/null || date +%s)}"
+CHANGELOG_DATE="$(LC_ALL=C date -u -R -d "@$CHANGELOG_EPOCH")"
+
+install_changelog() { # $1 = root, $2 = package, $3 = version, $4 = entry text
+    printf '%s (%s) trixie; urgency=medium\n\n  * %s\n\n -- %s  %s\n' \
+        "$2" "$3" "$4" "$MAINTAINER" "$CHANGELOG_DATE" \
+        | gzip -9n > "$1/usr/share/doc/$2/changelog.Debian.gz"
+    chmod 0644 "$1/usr/share/doc/$2/changelog.Debian.gz"
+}
+
+deb_license_text() { # $1 = license file: copyright-format continuation lines
+    sed -e 's/[[:space:]]*$//' -e 's/^$/./' -e 's/^/ /' "$1"
+}
+
+install_oceanmail_copyright() { # $1 = root, $2 = package, $3 = optional Comment
+    {
+        printf '%s\n' \
+            'Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/' \
+            'Upstream-Name: OceanMail Station' \
+            'Source: https://github.com/OceanMail/oceanmail-station'
+        if [ -n "${3:-}" ]; then printf 'Comment: %s\n' "$3"; fi
+        printf '\n%s\n' 'Files: *'
+        printf '%s\n' 'Copyright: OceanMail contributors' 'License: AGPL-3.0-only' ''
+        printf '%s\n' 'License: AGPL-3.0-only'
+        deb_license_text "$REPO_ROOT/LICENSE"
+    } > "$1/usr/share/doc/$2/copyright"
+    chmod 0644 "$1/usr/share/doc/$2/copyright"
+}
+
 shlib_depends() { # absolute paths of ELF binaries -> Depends value
     local d
     d="$(mktemp -d)"
@@ -171,6 +202,9 @@ fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
 dsh_postrm "$R" oceanmail-station.service
+install_changelog "$R" oceanmail-station "$STATION_VERSION-$DEB_REVISION" "Lab build of OceanMail Station from git $GIT_REV."
+install_oceanmail_copyright "$R" oceanmail-station \
+    "The binaries statically link third-party Rust crates under their own licenses, listed in Cargo.lock at the git revision in SOURCE. See LICENSING.md: this file does not clear third-party binary redistribution."
 build_deb "$R"
 
 # ---------------------------------------------------------------- radio units
@@ -226,6 +260,8 @@ if [ "$1" = remove ]; then
 fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
+install_changelog "$R" oceanmail-station-radio "$RADIO_VERSION" "Lab build of OceanMail Station radio units from git $GIT_REV."
+install_oceanmail_copyright "$R" oceanmail-station-radio
 build_deb "$R"
 
 # ---------------------------------------------------------------- mail path
@@ -289,6 +325,8 @@ fi
 PRERM
 chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm"
 dsh_postrm "$R" oceanmail-ocp.service
+install_changelog "$R" oceanmail-station-mail "$MAIL_VERSION" "Lab build of OceanMail Station mail tools from git $GIT_REV."
+install_oceanmail_copyright "$R" oceanmail-station-mail
 build_deb "$R"
 
 # ---------------------------------------------------------------- mercury
@@ -320,6 +358,17 @@ Description: HF modem for store-and-forward communication (OceanMail build)
  Unmodified Rhizomatica Mercury $MERCURY_TAG ($MERCURY_SHA), command-line
  daemon only, built with upstream make install for OceanMail Stations.
 CONTROL
+    install_changelog "$R" mercury "$MERCURY_VERSION" \
+        "Unmodified upstream $MERCURY_TAG, built for OceanMail Stations."
+    {
+        printf '%s\n' \
+            "This is Rhizomatica Mercury $MERCURY_TAG ($MERCURY_SHA), built unmodified" \
+            'from https://github.com/Rhizomatica/mercury for OceanMail Stations.' '' \
+            'Copyright holders and per-file notices are in the upstream source at that' \
+            'commit. The upstream LICENSE follows verbatim.' ''
+        cat "$WORK/mercury/LICENSE"
+    } > "$R/usr/share/doc/mercury/copyright"
+    chmod 0644 "$R/usr/share/doc/mercury/copyright"
     build_deb "$R"
 fi
 
