@@ -149,6 +149,51 @@ jobs:
             echo "All four units verify cleanly."
           '
 
+      - name: lintian report (station #146, informational)
+        # lintian on every built .deb, in a fresh Debian 13. Informational:
+        # this step never fails the job (continue-on-error, and every command
+        # below tolerates lintian's own exit status). The full output per
+        # package is in the uploaded evidence (evidence/lintian/), and a
+        # count of tags per package and severity is in the job summary.
+        # Fixing tags is follow-up work, not this step.
+        continue-on-error: true
+        run: |
+          mkdir -p evidence/lintian
+          docker run --rm -v "$PWD:/src" debian:trixie bash -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends lintian >/dev/null
+            lintian --version | tee /src/evidence/lintian/lintian-version.txt
+            shopt -s nullglob
+            for d in /src/out/*.deb; do
+              lintian --allow-root --display-info --show-overrides --tag-display-limit 0 "$d" \
+                > "/src/evidence/lintian/$(basename "$d" .deb).txt" 2>&1 || true
+            done
+            chmod -R a+rwX /src/evidence/lintian
+          ' || echo "::warning::lintian did not run; see the log above"
+          {
+            echo "### lintian (informational, station #146)"
+            echo
+            if ls evidence/lintian/*_*.txt >/dev/null 2>&1; then
+              cat evidence/lintian/lintian-version.txt 2>/dev/null || true
+              echo
+              echo "| package | E | W | I | O |"
+              echo "|---|---|---|---|---|"
+              for f in evidence/lintian/*_*.txt; do
+                row="| $(basename "$f" .txt)"
+                for sev in E W I O; do
+                  row="$row | $(grep -c "^$sev: " "$f" || true)"
+                done
+                echo "$row |"
+              done
+              echo
+              echo "E error, W warning, I info, O overridden (pedantic and experimental tags are not shown)."
+              echo "Full output: evidence/lintian/ in this job's artifact."
+            else
+              echo "No lintian output: the step did not run lintian."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
       - name: Install and start smoke test in fresh Debian 13
         run: |
           docker run --rm -v "$PWD:/src" -w /src debian:trixie \
