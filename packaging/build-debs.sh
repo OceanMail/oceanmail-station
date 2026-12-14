@@ -96,6 +96,9 @@ build_deb() { # $1 = root dir
 # Enable-by-default units, the way dh_installsystemd does it: enabled on first
 # install, the admin's enable/disable choice kept across upgrades and across
 # remove + reinstall (deb-systemd-helper keeps that state until purge).
+# deb-systemd-helper comes from init-system-helpers, which is Essential, so no
+# package lists it in Depends (Debian policy 3.5; lintian E
+# depends-on-essential-package-without-using-version, station #466).
 dsh_postinst() { # units...
     local u
     for u in "$@"; do cat <<SNIPPET
@@ -161,7 +164,7 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: $(shlib_depends "$R/usr/bin/oceanmail-station"), postfix, systemd, init-system-helpers
+Depends: $(shlib_depends "$R/usr/bin/oceanmail-station"), postfix, systemd
 Description: OceanMail Station service (laboratory build)
  Station queue observer, loopback-only API and delivery-evidence tools.
  Laboratory build: production storage encryption and per-user key
@@ -287,7 +290,7 @@ Architecture: all
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, systemd, init-system-helpers
+Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, systemd
 Description: OceanMail Station mail path (Postfix to OCP over Mercury)
  Wires Postfix to OCP (OceanMail Custody Protocol) over the Mercury TNC,
  the mail path between Stations. oceanmail-station-setup sets the
@@ -343,6 +346,16 @@ if [ "${BUILD_MERCURY:-0}" = 1 ]; then
     install_common "$R" mercury
     make -C "$WORK/mercury" install DESTDIR="$R" prefix=/usr PREFIX=/usr
     test -x "$R/usr/bin/mercury"
+    # Upstream's make install leaves the binary unstripped and man pages
+    # uncompressed; do what dh_strip and dh_compress would (station #467).
+    find "$R/usr" -type f -print0 | while IFS= read -r -d '' f; do
+        if [ "$(head -c 4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ]; then
+            strip --strip-unneeded --remove-section=.comment --remove-section=.note "$f"
+        fi
+    done
+    if [ -d "$R/usr/share/man" ]; then
+        find "$R/usr/share/man" -type f ! -name '*.gz' -exec gzip -9n {} +
+    fi
     install -m 0644 "$WORK/mercury/LICENSE" "$R/usr/share/doc/mercury/LICENSE"
     printf '%s %s\n' "$MERCURY_TAG" "$MERCURY_SHA" > "$R/usr/share/doc/mercury/SOURCE"
     cat > "$R/DEBIAN/control" <<CONTROL
