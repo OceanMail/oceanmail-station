@@ -29,3 +29,5 @@ does the full run. Pushes to `main` and manual runs always do the full run.
 Exact-head hosted validation
 and an end-to-end external non-write fork test are separate evidence. The latter
 remains unverified; source publication does not imply it passed.
+
+<!-- station #127 evidence: mixed PR, do not merge -->
