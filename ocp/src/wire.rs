@@ -458,7 +458,7 @@ impl Hello {
 /// `key_id: str`, `e: bytes(32)`, `tag: bytes(16)`, and nothing after it.
 /// `e` is the sender's ephemeral X25519 key; `tag` is its Noise KK
 /// handshake payload tag (caller: message 1, over the OFFER sent with the
-/// HELLO; responder: message 2). The HELLO "without e" that the handshake
+/// HELLO; responder: message 2). The HELLO "without e and tag" that the handshake
 /// hashes is the body without its last 48 bytes ([`HelloAuth::hashed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloAuth {

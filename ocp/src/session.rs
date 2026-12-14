@@ -1490,7 +1490,7 @@ where
     if t != wire::OFFER {
         return Err(link.fail(wire::ERR_MALFORMED, "expected OFFER").await);
     }
-    // 0.3: KK message 1, over the caller's HELLO (without e) and this OFFER.
+    // 0.3: KK message 1, over the caller's HELLO (without e and tag) and this OFFER.
     // The OFFER is still unauthenticated after this (replayable).
     let mut handshake = None;
     if let Some((keys, ext, key)) = &caller_auth {
@@ -1538,7 +1538,7 @@ where
     let mut caller_key_id = None;
     let mut out = match (handshake, &caller_auth) {
         (Some((hs, key_id)), Some((keys, _, _))) => {
-            // KK message 2 over our HELLO (without e); Split() keys tag
+            // KK message 2 over our HELLO (without e and tag); Split() keys tag
             // everything after it.
             let hashed = HelloAuth::hashed(&hello, keys.key_id());
             let (transport, msg2) = match hs.reply(&hashed) {
@@ -1881,7 +1881,7 @@ where
     let mut handshake = None;
     let mut out = match &auth {
         Some((keys, _, peer_key)) if hello.versions.contains(&AUTH_VERSION) => {
-            // KK message 1: our HELLO (without e) as prologue, the OFFER
+            // KK message 1: our HELLO (without e and tag) as prologue, the OFFER
             // mixed in; e and the payload tag ride in the HELLO.
             let hashed = HelloAuth::hashed(&hello, keys.key_id());
             match CallerHandshake::start(keys.own(), &peer_key.public, &hashed, &offer_frame) {
