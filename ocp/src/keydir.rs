@@ -400,7 +400,21 @@ pub fn key_id(public: &[u8; KEY_LEN]) -> String {
 
 /// Write a fresh throwaway key pair for `station` into `dir`:
 /// `station.secret` (mode 0600, written first) and `station.pub`.
+///
+/// Refused before anything is written if `station.pub` is already there
+/// without its secret (station #443 review B1): writing a new secret beside
+/// it would leave a pair that never matches, so every later start or
+/// `keygen` would fail. Retiring moves the `.pub` first, so a lone `.pub`
+/// is never left by a crash; it is an operator's copy or a deleted secret.
 fn generate(dir: &Path, station: &str, not_after: u64) -> Result<(), String> {
+    let pub_file = pub_path(dir, station);
+    if pub_file.exists() {
+        return Err(format!(
+            "{}: exists without {station}.secret; a lab key is never replaced \
+             (move it aside first)",
+            pub_file.display()
+        ));
+    }
     let secret = x25519_dalek::StaticSecret::random().to_bytes();
     write_pair(dir, station, secret, not_after)
 }

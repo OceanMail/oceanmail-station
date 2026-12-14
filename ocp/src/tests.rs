@@ -4150,6 +4150,35 @@ fn keygen_is_lab_only_never_replaces_and_returns_only_the_public_entry() {
     let e = super::keydir::keygen(&d, "N0", LabMode::Lab, 2000).unwrap_err();
     assert!(e.contains("already exists"), "{e}");
     assert_eq!(public, std::fs::read_to_string(d.join("N0.pub")).unwrap());
+    // #443 review B1: a lone N1.pub (a copy, or its secret deleted) is
+    // refused before anything is written, so no unmatched pair is left.
+    std::fs::write(d.join("N1.pub"), public.replace("station N0", "station N1")).unwrap();
+    let e = super::keydir::keygen(&d, "N1", LabMode::Lab, 2000).unwrap_err();
+    assert!(e.contains("N1.pub: exists without N1.secret"), "{e}");
+    assert!(e.contains("move it aside first"), "{e}");
+    assert!(
+        !d.join("N1.secret").exists(),
+        "no secret beside the lone .pub"
+    );
+    cleanup(&d);
+}
+
+/// #443 review B1, the `LabKeys::open` path: a Station whose own `.pub` is
+/// there without its secret refuses to start and writes no secret, so the
+/// operator can move the `.pub` aside and start again cleanly.
+#[test]
+fn lone_own_pub_is_refused_and_no_secret_is_written() {
+    let d = temp_dir("lone-pub");
+    let public = super::keydir::keygen(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    std::fs::remove_file(d.join("N0.secret")).unwrap();
+    let e = LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap_err();
+    assert!(e.contains("N0.pub: exists without N0.secret"), "{e}");
+    assert!(!d.join("N0.secret").exists());
+    assert_eq!(public, std::fs::read_to_string(d.join("N0.pub")).unwrap());
+    // Moved aside, the next start makes a fresh pair that opens.
+    std::fs::rename(d.join("N0.pub"), d.join("N0.pub.old")).unwrap();
+    LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
+    LabKeys::open(&d, "N0", LabMode::Lab, now_secs()).unwrap();
     cleanup(&d);
 }
 
