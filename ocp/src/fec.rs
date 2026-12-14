@@ -23,6 +23,13 @@
 //!   answers [`Ingest::NotYet`], which is not an error. After a mismatch
 //!   it starts a new set of K from shards it has not used yet, so one bad
 //!   shard spoils one set only.
+//!
+//! Memory (station #459): what a [`Receiver`] holds and allocates for one
+//! item is bounded by its item cap, whatever a sender in radio range
+//! sends. A partial item keeps its shards in one buffer of K × T bytes,
+//! and a rebuild's decoder work area is at most [`DECODE_WORK_PER_CAP`] ×
+//! cap: repair indices past [`repair_window`] are dropped before they are
+//! stored, and shards larger than the cap are dropped.
 
 use crate::wire::{fingerprint, Fingerprint};
 use reed_solomon_simd::engine::DefaultEngine;
@@ -63,6 +70,12 @@ pub const MAX_REBUILDS: usize = 8;
 /// can be rebuilt and reported [`Ingest::Complete`] again.
 pub const MAX_DONE: usize = 4096;
 
+/// A [`Receiver`]'s decoder work area for one rebuild, as a multiple of its
+/// item cap (station #459; 128 KiB at the Band 0 cap). It sets
+/// [`repair_window`]: a receiver-side limit derived from the cap, not a
+/// wire rule.
+pub const DECODE_WORK_PER_CAP: usize = 8;
+
 /// Shard size T for a modem frame of `frame_len` bytes, if a frame of that
 /// length can carry a shard (§10.4 rule 1: F ≥ 20 and F − 18 even).
 pub fn shard_size(frame_len: usize) -> Option<usize> {
@@ -79,6 +92,38 @@ pub fn original_count(size: usize, t: usize) -> usize {
 /// (§10.2: next_power_of_two(K) + R ≤ 65536).
 pub fn repair_limit(k: usize) -> usize {
     65536usize.saturating_sub(k.next_power_of_two())
+}
+
+/// Bytes of the low-rate decoder's work area (reed-solomon-simd 3.1.0) for
+/// `k` original shards of `t` bytes and repair indices below `count`: a
+/// power of two of shards, at least next_power_of_two(K) + `count`, each T
+/// rounded up to 64 bytes. With `count` 0 nothing is decoded.
+pub fn decode_work_bytes(k: usize, count: usize, t: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (k.next_power_of_two() + count)
+        .next_power_of_two()
+        .saturating_mul(t.next_multiple_of(64))
+}
+
+/// Repair indices j a [`Receiver`] with item cap `cap` takes for an item of
+/// `k` original shards at shard size `t`: j < this (station #459). It is
+/// the most repair indices whose rebuild fits a work area of
+/// [`DECODE_WORK_PER_CAP`] × cap ([`decode_work_bytes`]), and never past
+/// [`repair_limit`]. 0 means originals only: at T = 2 a 16 KiB item has
+/// K = 8192, and one repair shard would need a 1 MiB work area. A sender
+/// that wants every listener with this cap to use its repairs keeps j below
+/// it. A function of `size`, T and the cap only, so a sender can compute it.
+pub fn repair_window(k: usize, t: usize, cap: usize) -> usize {
+    let shards = cap.saturating_mul(DECODE_WORK_PER_CAP) / t.next_multiple_of(64).max(64);
+    if shards == 0 {
+        return 0;
+    }
+    // The work area is a power of two of shards: the largest one that fits.
+    let fits = 1usize << (usize::BITS - 1 - shards.leading_zeros());
+    fits.saturating_sub(k.next_power_of_two())
+        .min(repair_limit(k))
 }
 
 // ------------------------------------------------------------------ CRC-32C
@@ -180,6 +225,24 @@ pub enum FrameError {
     },
     /// Rule 5: repair index j ≥ 65536 − next_power_of_two(K).
     RepairOutOfRange(usize),
+    /// The receiver's decoder limit: repair index j is at or past
+    /// [`repair_window`] for this item and the receiver's cap (station
+    /// #459). Its rebuild would need a work area above
+    /// [`DECODE_WORK_PER_CAP`] × cap.
+    RepairOverWindow {
+        /// The frame's repair index j.
+        j: usize,
+        /// The window: j must be below it.
+        window: usize,
+    },
+    /// The receiver's cap: T is above the cap, so one shard would hold more
+    /// than a whole item (station #459).
+    ShardOverCap {
+        /// The shard size T.
+        t: usize,
+        /// The receiver's cap.
+        cap: usize,
+    },
 }
 
 impl fmt::Display for FrameError {
@@ -192,6 +255,13 @@ impl fmt::Display for FrameError {
             Self::TooManyShards(k) => write!(f, "K = {k} is above {MAX_ORIGINAL}"),
             Self::OverCap { size, cap } => write!(f, "item of {size} bytes is above the cap {cap}"),
             Self::RepairOutOfRange(j) => write!(f, "repair index {j} is out of range"),
+            Self::RepairOverWindow { j, window } => {
+                write!(
+                    f,
+                    "repair index {j} is past this receiver's window {window}"
+                )
+            }
+            Self::ShardOverCap { t, cap } => write!(f, "shard of {t} bytes is above the cap {cap}"),
         }
     }
 }
@@ -440,13 +510,46 @@ pub enum Ingest {
     Complete(Rebuilt),
 }
 
+/// One partial item. Its memory is fixed when it is made (station #459):
+/// `data` K × T bytes (under the cap plus T), `index` 2 × K bytes and
+/// `held` one bit per index the key can take, so it never grows with what
+/// a sender sends.
 struct Partial {
-    /// The current set: index → shard, at most K, in arrival order.
-    shards: Vec<(u16, Vec<u8>)>,
-    /// Every index taken for this key, including spent sets.
-    held: HashSet<u16>,
+    /// The current set's shards, T bytes each, in arrival order.
+    data: Vec<u8>,
+    /// The index of each shard in `data`, in the same order: at most K.
+    index: Vec<u16>,
+    /// Every index taken for this key, including spent sets: one bit per
+    /// index below K + [`repair_window`].
+    held: Vec<u64>,
+    /// Bits set in `held`.
+    taken: usize,
     rebuilds: usize,
     born: u64,
+}
+
+impl Partial {
+    fn new(k: usize, t: usize, window: usize, born: u64) -> Self {
+        Self {
+            data: Vec::with_capacity(k * t),
+            index: Vec::with_capacity(k),
+            held: vec![0; (k + window).div_ceil(64)],
+            taken: 0,
+            rebuilds: 0,
+            born,
+        }
+    }
+
+    /// Mark `i` taken; false if it already was.
+    fn take(&mut self, i: u16) -> bool {
+        let (word, bit) = (usize::from(i) / 64, 1u64 << (i % 64));
+        if self.held[word] & bit != 0 {
+            return false;
+        }
+        self.held[word] |= bit;
+        self.taken += 1;
+        true
+    }
 }
 
 /// Collects shards and rebuilds items (§10.4). Kept in memory only; a
@@ -493,6 +596,19 @@ impl Receiver {
                 cap: self.cap,
             });
         }
+        if s.t() > self.cap {
+            return Ingest::Dropped(FrameError::ShardOverCap {
+                t: s.t(),
+                cap: self.cap,
+            });
+        }
+        let k = s.k();
+        let window = repair_window(k, s.t(), self.cap);
+        if let Some(j) = usize::from(s.index).checked_sub(k) {
+            if j >= window {
+                return Ingest::Dropped(FrameError::RepairOverWindow { j, window });
+            }
+        }
         let key = ItemKey {
             tag: s.tag,
             size: s.size,
@@ -512,24 +628,22 @@ impl Receiver {
             self.partials.remove(&oldest);
         }
         let born = self.clock;
-        let p = self.partials.entry(key).or_insert_with(|| Partial {
-            shards: Vec::new(),
-            held: HashSet::new(),
-            rebuilds: 0,
-            born,
-        });
-        if !p.held.insert(s.index) {
+        let p = self
+            .partials
+            .entry(key)
+            .or_insert_with(|| Partial::new(k, key.t, window, born));
+        if !p.take(s.index) {
             return Ingest::Duplicate;
         }
-        p.shards.push((s.index, s.shard));
-        let k = original_count(key.size, key.t);
-        if p.shards.len() < k {
+        p.data.extend_from_slice(&s.shard);
+        p.index.push(s.index);
+        if p.index.len() < k {
             return Ingest::NotYet {
-                have: p.shards.len(),
+                have: p.index.len(),
                 need: k,
             };
         }
-        let rebuilt = rebuild(key, &p.shards);
+        let rebuilt = rebuild(key, &p.data, &p.index);
         p.rebuilds += 1;
         if let Some(data) = rebuilt {
             let fp = fingerprint(&data);
@@ -545,8 +659,9 @@ impl Receiver {
         }
         // Rule 8: a second try uses a different set of K. Sets never
         // share a shard, so a bad shard spoils only the set it is in.
-        p.shards.clear();
-        Ingest::Mismatch { have: p.held.len() }
+        p.data.clear();
+        p.index.clear();
+        Ingest::Mismatch { have: p.taken }
     }
 
     fn remember_done(&mut self, key: ItemKey) {
@@ -560,42 +675,38 @@ impl Receiver {
     }
 }
 
-/// The item from exactly K distinct shards of `key`, cut to `size`, or
-/// `None` if the codec refused. Not checked against the tag here.
-fn rebuild(key: ItemKey, set: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
-    let k = original_count(key.size, key.t);
-    let mut originals: Vec<Option<&[u8]>> = vec![None; k];
-    let mut repairs = Vec::new();
-    for (index, shard) in set {
-        let i = usize::from(*index);
-        if i < k {
-            originals[i] = Some(shard);
-        } else {
-            repairs.push((i - k, shard.as_slice()));
+/// The item from exactly K distinct shards of `key` (`data` holds them in
+/// the order of `index`), cut to `size`, or `None` if the codec refused.
+/// Not checked against the tag here. With repairs in the set, the decoder
+/// is sized by the highest repair index, which [`Receiver::ingest`] keeps
+/// below [`repair_window`].
+fn rebuild(key: ItemKey, data: &[u8], index: &[u16]) -> Option<Vec<u8>> {
+    let (k, t) = (original_count(key.size, key.t), key.t);
+    let shards = || {
+        index
+            .iter()
+            .map(|&i| usize::from(i))
+            .zip(data.chunks_exact(t))
+    };
+    let mut item = vec![0; k * t];
+    let mut count = 0;
+    for (i, s) in shards() {
+        match i.checked_sub(k) {
+            None => item[i * t..][..t].copy_from_slice(s),
+            Some(j) => count = count.max(j + 1),
         }
     }
-    let mut item = Vec::with_capacity(k * key.t);
-    if repairs.is_empty() {
-        for s in originals {
-            item.extend_from_slice(s?);
-        }
-    } else {
-        let count = repairs.iter().map(|(j, _)| j + 1).max().expect("non-empty");
-        let mut dec = LowRateDecoder::new(k, count, key.t, DefaultEngine::new(), None).ok()?;
-        for (i, s) in originals.iter().enumerate() {
-            if let Some(s) = s {
-                dec.add_original_shard(i, s).ok()?;
+    if count > 0 {
+        let mut dec = LowRateDecoder::new(k, count, t, DefaultEngine::new(), None).ok()?;
+        for (i, s) in shards() {
+            match i.checked_sub(k) {
+                None => dec.add_original_shard(i, s).ok()?,
+                Some(j) => dec.add_recovery_shard(j, s).ok()?,
             }
-        }
-        for (j, s) in &repairs {
-            dec.add_recovery_shard(*j, s).ok()?;
         }
         let out = dec.decode().ok()?;
-        for (i, s) in originals.iter().enumerate() {
-            match s {
-                Some(s) => item.extend_from_slice(s),
-                None => item.extend_from_slice(out.restored_original(i)?),
-            }
+        for (i, s) in out.restored_original_iter() {
+            item[i * t..][..t].copy_from_slice(s);
         }
     }
     item.truncate(key.size);
