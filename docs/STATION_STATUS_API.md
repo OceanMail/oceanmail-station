@@ -154,6 +154,16 @@ never writes to the spool.
   record itself carries the Message-ID asked for, otherwise `fingerprint`.
   Without a recorded Message-ID for the observation, no OCP record is joined. `message_id` in spool records is optional
   (station #95 adds it); records without it join only by fingerprint.
+- **Peer authentication (ADR-026 §6, station #277).** Each record in the two
+  OCP custody steps carries `peer_auth`: `authenticated` with `peer_key_id`
+  (the link key id the session verified), or `unauthenticated`. A record
+  written before station #311 has no `peer_auth` field and reads as
+  `unauthenticated`, as does one whose field does not parse or whose key id is
+  over 256 bytes or holds a control character: the API never claims a check
+  the record cannot show. `custody_text` gives the ADR-026 wording,
+  "custody accepted by WKRP (authenticated)" or "custody accepted by a peer
+  claiming WKRP (not authenticated)"; a record without a peer name (lab
+  `send`) names none. `handed_to_postfix` records carry neither field.
 - **Message-ID conflict.** A record joined by fingerprint whose own
   `message_id` is present and differs from the Message-ID asked for names a
   different message. It is still listed, with `message_id_conflict: true`,

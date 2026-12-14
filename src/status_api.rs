@@ -22,6 +22,7 @@
 //!   A queue that cannot be read is `unknown` with null counts, never zero.
 
 use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, StationPermission};
+use crate::ocp::session::PeerAuthStatus;
 use crate::radio_observer::SharedRadioObservation;
 use axum::{
     extract::{Path as ApiPath, Query, State},
@@ -919,6 +920,9 @@ pub struct OcpRecord {
     message_id: Option<String>,
     peer: Option<String>,
     status: Option<u8>,
+    /// Custody records only (ADR-026 §6). A record written before station
+    /// #311, or with an unreadable field, is unauthenticated.
+    peer_auth: Option<PeerAuthStatus>,
     ts: f64,
 }
 
@@ -946,6 +950,18 @@ impl OcpRecord {
         }
         if let Some(status) = self.status {
             v["status"] = json!(status);
+        }
+        if let Some(auth) = &self.peer_auth {
+            // ADR-026 §6: say whether the peer proved its link key, never
+            // more than the record shows.
+            match auth {
+                PeerAuthStatus::Authenticated { key_id } => {
+                    v["peer_auth"] = json!("authenticated");
+                    v["peer_key_id"] = json!(key_id);
+                }
+                PeerAuthStatus::Unauthenticated => v["peer_auth"] = json!("unauthenticated"),
+            }
+            v["custody_text"] = json!(custody_text(auth, self.peer.as_deref()));
         }
         if self.conflicts_with(message_id) {
             v["message_id_conflict"] = json!(true);
@@ -1150,6 +1166,20 @@ fn short_text(value: &Value, max: usize) -> Option<String> {
     (!s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)).then(|| s.to_string())
 }
 
+/// ADR-026 §6 wording for one custody record. Lab `send` records carry no
+/// peer name; the text then names none rather than invent one.
+fn custody_text(auth: &PeerAuthStatus, peer: Option<&str>) -> String {
+    match (auth, peer) {
+        (_, Some(peer)) => auth.custody_accepted_by(peer),
+        (PeerAuthStatus::Authenticated { key_id }, None) => {
+            format!("custody accepted by the peer holding link key {key_id} (authenticated)")
+        }
+        (PeerAuthStatus::Unauthenticated, None) => {
+            "custody accepted by an unnamed peer (not authenticated)".to_string()
+        }
+    }
+}
+
 /// `None` for any line that is not a well-formed record of `kind`.
 fn parse_ocp_line(line: &[u8], kind: OcpKind) -> Option<OcpRecord> {
     let value: Value = serde_json::from_slice(line).ok()?;
@@ -1180,12 +1210,24 @@ fn parse_ocp_line(line: &[u8], kind: OcpKind) -> Option<OcpRecord> {
         .and_then(Value::as_str)
         .filter(|m| !m.is_empty() && m.len() <= MAX_OCP_MESSAGE_ID_BYTES)
         .map(str::to_string);
+    let peer_auth = kind.is_custody().then(|| {
+        // A key id this API would not echo safely is no proof either.
+        match PeerAuthStatus::from_record(&value) {
+            PeerAuthStatus::Authenticated { key_id }
+                if key_id.len() > MAX_OCP_FIELD_BYTES || key_id.chars().any(char::is_control) =>
+            {
+                PeerAuthStatus::Unauthenticated
+            }
+            auth => auth,
+        }
+    });
     Some(OcpRecord {
         kind,
         fp: fp.to_ascii_lowercase(),
         message_id,
         peer,
         status,
+        peer_auth,
         ts,
     })
 }
@@ -2092,6 +2134,74 @@ mod tests {
         assert!(!s.summary(OcpKind::CustodyReceived).truncated);
         assert_eq!(s.summary(OcpKind::CustodyReceived).records, 1000);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Station #277 (ADR-026 §6): each OCP custody record says whether the
+    /// peer proved its link key. A record from before #311, or one whose
+    /// field does not parse, never reads as authenticated.
+    #[test]
+    fn ocp_custody_records_show_peer_auth() {
+        let rec = |extra: Value| {
+            let mut v = json!({"peer": "WKRP", "fp": "aa11", "status": 0, "ts": 10.0});
+            if let Value::Object(m) = extra {
+                v.as_object_mut().unwrap().extend(m);
+            }
+            let line = v.to_string();
+            parse_ocp_line(line.as_bytes(), OcpKind::CustodyGiven)
+                .unwrap()
+                .trail_json(MID)
+        };
+
+        let authed = rec(json!({"peer_auth": "authenticated(wkrp-2026)"}));
+        assert_eq!(authed["peer_auth"], "authenticated");
+        assert_eq!(authed["peer_key_id"], "wkrp-2026");
+        assert_eq!(
+            authed["custody_text"],
+            "custody accepted by WKRP (authenticated)"
+        );
+
+        let plain = rec(json!({"peer_auth": "unauthenticated"}));
+        assert_eq!(plain["peer_auth"], "unauthenticated");
+        assert!(plain.get("peer_key_id").is_none());
+        assert_eq!(
+            plain["custody_text"],
+            "custody accepted by a peer claiming WKRP (not authenticated)"
+        );
+
+        // Legacy (no field), garbled, and an over-long key id.
+        let long = format!("authenticated({})", "k".repeat(MAX_OCP_FIELD_BYTES + 1));
+        for extra in [
+            json!({}),
+            json!({"peer_auth": "authenticated()"}),
+            json!({"peer_auth": 7}),
+            json!({"peer_auth": long}),
+        ] {
+            let r = rec(extra.clone());
+            assert_eq!(r["peer_auth"], "unauthenticated", "{extra}");
+            assert!(r.get("peer_key_id").is_none(), "{extra}");
+        }
+
+        // No peer name (lab `send` records): the text invents none.
+        let line = json!({"fp": "aa11", "status": 0, "ts": 1.0,
+                          "peer_auth": "authenticated(k1)"})
+        .to_string();
+        let r = parse_ocp_line(line.as_bytes(), OcpKind::CustodyReceived)
+            .unwrap()
+            .trail_json(MID);
+        assert_eq!(
+            r["custody_text"],
+            "custody accepted by the peer holding link key k1 (authenticated)"
+        );
+
+        // A hand-off record is not custody and carries no peer_auth.
+        let line = json!({"fp": "aa11", "evidence": "handed_to_postfix", "ts": 1.0,
+                          "peer_auth": "authenticated(k1)"})
+        .to_string();
+        let r = parse_ocp_line(line.as_bytes(), OcpKind::HandedToPostfix)
+            .unwrap()
+            .trail_json(MID);
+        assert!(r.get("peer_auth").is_none());
+        assert!(r.get("custody_text").is_none());
     }
 
     #[test]
