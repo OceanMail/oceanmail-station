@@ -2,8 +2,12 @@
 #
 # The ignores below are the embedded-ShellCheck findings that were already in
 # these workflows when actionlint was added. Each is intentional; rewriting
-# those scripts is out of #151's scope. A new finding in any workflow still
-# fails the check. Each entry is a regex matched against actionlint's message.
+# those scripts is out of #151's scope. Each entry is a regex matched against
+# actionlint's message, so it hides that ShellCheck code everywhere in that
+# file, including a new finding of the same code. A new code in these files,
+# any finding in another workflow, and every non-ShellCheck error still fail
+# the check. Review a change to these two files with that in mind, or run
+# actionlint on it with this file moved aside.
 paths:
   .github/workflows/ocp-rust.yml:
     ignore:
