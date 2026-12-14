@@ -426,6 +426,119 @@ async fn tls_pairing_is_recorded_as_lan_tls_even_from_a_loopback_peer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn crew_device_on_lan_reaches_no_management_route() {
+    // SW-03: a crew device that has been granted status read still gets no
+    // Station management over the LAN listener. Each route is answered 403
+    // (it exists here, as the admin control shows), and nothing changes.
+    let s = start("127.0.0.1");
+    let ca = std::fs::read_to_string(s.root.join("tls/ca.pem")).unwrap();
+    let (_, health) = https(&s, &ca, "GET", "/api/v1/health", None, None)
+        .await
+        .unwrap();
+    let station_id = health["station_id"].as_str().unwrap().to_string();
+    let admin_key = SigningKey::from_bytes(&[31; 32]);
+    let (admin_id, admin) =
+        tls_pair_and_login(&s, &ca, &station_id, "station_admin", &admin_key).await;
+    let crew_key = SigningKey::from_bytes(&[32; 32]);
+    let (crew_id, crew) =
+        tls_pair_and_login(&s, &ca, &station_id, "station_status_read", &crew_key).await;
+    let devices = || async {
+        let (status, list) = https(&s, &ca, "GET", "/api/v1/devices", Some(&admin), None)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "admin control: the device list is on LAN");
+        list
+    };
+    let before = devices().await;
+
+    // The grant it has works.
+    assert_eq!(
+        https(&s, &ca, "GET", "/api/v1/link", Some(&crew), None)
+            .await
+            .unwrap()
+            .0,
+        200
+    );
+    let escalate = json!({"permissions": ["station_admin"]});
+    let departure = json!({"departure_at_unix": 4_102_444_800_i64});
+    for (method, path, body) in [
+        ("GET", "/api/v1/devices".to_string(), None),
+        (
+            "POST",
+            "/api/v1/devices/pairings".to_string(),
+            Some(json!({})),
+        ),
+        (
+            "PUT",
+            format!("/api/v1/devices/{crew_id}/permissions"),
+            Some(escalate.clone()),
+        ),
+        (
+            "PUT",
+            format!("/api/v1/devices/{admin_id}/permissions"),
+            Some(json!({"permissions": []})),
+        ),
+        ("POST", format!("/api/v1/devices/{admin_id}/revoke"), None),
+        ("GET", "/api/v1/accounts/departure-policy".to_string(), None),
+        (
+            "PUT",
+            "/api/v1/accounts/departure-policy".to_string(),
+            Some(json!({"default_grace_days": 60})),
+        ),
+        ("GET", "/api/v1/accounts/alice/departure".to_string(), None),
+        (
+            "PUT",
+            "/api/v1/accounts/alice/departure".to_string(),
+            Some(departure.clone()),
+        ),
+        (
+            "DELETE",
+            "/api/v1/accounts/alice/departure".to_string(),
+            None,
+        ),
+    ] {
+        let (status, _) = https(&s, &ca, method, &path, Some(&crew), body)
+            .await
+            .unwrap();
+        assert_eq!(status, 403, "{method} {path} for a crew device on LAN");
+    }
+
+    // Nothing moved: same devices, same permissions, nobody revoked, and the
+    // crew device still cannot list devices after its escalation attempt.
+    assert_eq!(devices().await, before);
+    let row = |id: &str| {
+        before["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["device_id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row(&crew_id)["permissions"], json!(["station_status_read"]));
+    assert_eq!(row(&admin_id)["permissions"], json!(["station_admin"]));
+    assert_eq!(
+        https(&s, &ca, "GET", "/api/v1/devices", Some(&crew), None)
+            .await
+            .unwrap()
+            .0,
+        403
+    );
+    let (status, policy) = https(
+        &s,
+        &ca,
+        "GET",
+        "/api/v1/accounts/departure-policy",
+        Some(&admin),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "admin control: departure routes are on LAN");
+    assert_eq!(policy["default_grace_days"], 30);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn lab_runtime_tokens_work_on_loopback_only() {
     let token = "ab".repeat(32);
     let s = start_with("127.0.0.1", Some(&token));
