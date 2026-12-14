@@ -35,6 +35,21 @@ fn start() -> Station {
 }
 
 fn start_env(extra: &[(&str, String)]) -> Station {
+    // The port is picked by binding :0 and dropping the listener, so under a
+    // full parallel run another test's Station can take it first. Our child
+    // then fails to bind while the health check gets 200 from the other
+    // Station, and the test talks to the wrong database (station #434). Only
+    // a Station whose station_id matches our own database counts; otherwise
+    // try again on a new port.
+    for _ in 0..5 {
+        if let Some(station) = try_start(extra) {
+            return station;
+        }
+    }
+    panic!("Station did not start");
+}
+
+fn try_start(extra: &[(&str, String)]) -> Option<Station> {
     let root = std::env::temp_dir().join(format!("oceanmail-pairing-it-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let postqueue = root.join("postqueue");
@@ -62,15 +77,41 @@ fn start_env(extra: &[(&str, String)]) -> Station {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let station = Station { child, port, root };
+    let mut station = Station { child, port, root };
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if request(&station, "GET", "/api/v1/health", None, None).map(|r| r.0) == Some(200) {
-            return station;
+        if !matches!(station.child.try_wait(), Ok(None)) {
+            return None; // exited, most likely the port was taken
+        }
+        if let Some((200, health)) = request(&station, "GET", "/api/v1/health", None, None) {
+            let ours = own_station_id(&station.root);
+            if ours.is_some() && health["station_id"].as_str() == ours.as_deref() {
+                return Some(station);
+            }
+            if ours.is_some() {
+                return None; // another Station answers on this port
+            }
         }
         sleep(Duration::from_millis(25));
     }
     panic!("Station did not start");
+}
+
+/// The station_id our child wrote to its own database, once it has.
+fn own_station_id(root: &Path) -> Option<String> {
+    let path = db(root);
+    if !path.exists() {
+        return None;
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    conn.query_row(
+        "SELECT value FROM station_metadata WHERE key = 'station_id'",
+        [],
+        |row| row.get(0),
+    )
+    .ok()
 }
 
 fn request(
@@ -341,7 +382,8 @@ fn tokens_do_not_survive_restart() {
         .to_string();
     let code = console(&s, &["start", "--permission", "station_status_read"]);
     let key = SigningKey::from_bytes(&[5; 32]);
-    let (_, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Nav tablet");
+    let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Nav tablet");
+    assert_eq!(status, 201, "{dev}");
     let id = dev["device_id"].as_str().unwrap().to_string();
     let token = login(&s, &id, &key, &station_id).unwrap();
     assert_eq!(
@@ -474,7 +516,8 @@ fn admin_device_list_keeps_devices_paired_before_141_and_with_bad_permissions() 
         .to_string();
     let code = console(&s, &["start", "--permission", "station_admin"]);
     let admin_key = SigningKey::from_bytes(&[13; 32]);
-    let (_, admin) = pair(&s, code["code"].as_str().unwrap(), &admin_key, "Admin");
+    let (status, admin) = pair(&s, code["code"].as_str().unwrap(), &admin_key, "Admin");
+    assert_eq!(status, 201, "{admin}");
     let admin_id = admin["device_id"].as_str().unwrap().to_string();
     let admin_token = login(&s, &admin_id, &admin_key, &station_id).unwrap();
 
@@ -688,7 +731,8 @@ fn account_grants_are_unavailable_without_a_mail_store() {
         .to_string();
     let code = console(&s, &["start"]);
     let key = SigningKey::from_bytes(&[4; 32]);
-    let (_, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "phone");
+    let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "phone");
+    assert_eq!(status, 201, "{dev}");
     let device_id = dev["device_id"].as_str().unwrap().to_string();
     let token = login(&s, &device_id, &key, &station_id).unwrap();
     let (status, body) = request(
