@@ -776,7 +776,19 @@ function themeAtStart() {
 // offlineSince: Unix time it first failed after that; null while the Station answers.
 // last: the reads and time of the last successful refresh, redrawn as
 // "Station not answering" when it goes offline.
-const state = { loading: false, lastGoodAt: null, offlineSince: null, offlineReason: null, barSpoken: null, last: null };
+// session counts sign-ins and sign-outs. A refresh started under one session
+// draws nothing once the token is cleared or replaced, so a read that was in
+// flight at "Forget token" cannot refill the views. loading holds the session
+// of the refresh in flight (null: none).
+const state = { loading: null, session: 0, lastGoodAt: null, offlineSince: null, offlineReason: null, barSpoken: null, last: null };
+
+// Forget everything read under the old token: later refreshes start clean,
+// and the offline repaint has no old values to redraw.
+function endSession() {
+  state.session += 1;
+  state.last = null;
+  state.barSpoken = null;
+}
 
 function currentView() {
   const v = location.hash.slice(1);
@@ -820,10 +832,13 @@ function showSignin(message) {
 }
 
 async function load() {
-  if (state.loading) return;
-  state.loading = true;
+  if (state.loading === state.session) return;
+  const session = state.session;
+  const stale = () => session !== state.session;
+  state.loading = session;
   try {
     const health = await getJson(ROUTES.health, false);
+    if (stale()) return;
     if (unreachable(health)) {
       // Leave the views as they are (the last values), marked offline.
       showOffline(Date.now() / 1000, "health");
@@ -840,6 +855,7 @@ async function load() {
       getJson(ROUTES.history, true), getJson(ROUTES.observer, true), getJson(ROUTES.storage, true),
       getJson(ROUTES.summary, true),
     ]);
+    if (stale()) return;
     if ([station, link, queue, history, observer, storage, summary].every((r) => r.status === 0)) {
       // Health answered but every authenticated read was lost on the way:
       // keep the last values rather than replace them with failures.
@@ -875,7 +891,7 @@ async function load() {
     }
     setText("refreshed", t("Updated {0}", new Date().toLocaleTimeString()));
   } finally {
-    state.loading = false;
+    if (state.loading === session) state.loading = null;
   }
 }
 
@@ -889,11 +905,13 @@ document.addEventListener("DOMContentLoaded", () => {
       showSignin(t("A Station token is 64 lowercase hex characters."));
       return;
     }
+    endSession();
     sessionStorage.setItem(TOKEN_KEY, value);
     load();
   });
   document.getElementById("sign-out").addEventListener("click", () => {
     sessionStorage.removeItem(TOKEN_KEY);
+    endSession();
     document.getElementById("view-dashboard").replaceChildren();
     document.getElementById("view-overview").replaceChildren();
     document.getElementById("view-watch").replaceChildren();
