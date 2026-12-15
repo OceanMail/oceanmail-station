@@ -221,8 +221,10 @@ DELETE /api/v1/devices/self/accounts/{account}
   at `OCEANMAIL_IMAP_VERIFY_ADDR` (loopback only, e.g. `127.0.0.1:143`). It
   never stores or logs the credential. Unset, the route answers 503
   `account_verification_not_configured`.
-- Default grant: `context_read` and `sent_evidence_read`; the request may name
-  a subset (duplicates are ignored). An IMAP `NO` carrying `[UNAVAILABLE]`,
+- Default grant: `context_read`, `sent_evidence_read`, `retrieval_plan_read`
+  and `retrieval_plan_write` (the last two are the approve-before-transit
+  API's, [DELIVERY_APPROVAL_API.md](DELIVERY_APPROVAL_API.md); #316); the
+  request may name a subset (duplicates are ignored). An IMAP `NO` carrying `[UNAVAILABLE]`,
   `[PRIVACYREQUIRED]` or `[SERVERBUG]` answers 503, not 403. Adding and
   removing a grant are logged as device events. Wrong password and unknown account both answer 403
   `account_credential_rejected`. 5 failures in 10 minutes from one device

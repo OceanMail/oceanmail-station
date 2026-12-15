@@ -49,17 +49,18 @@ function validAccount(value) {
 
 /** What adding `account` grants, naming this device and the account. */
 function requestText(label, account) {
-  if (!account) return "Enter a mail account to see what this device will be allowed to read.";
-  return "This asks the Station to let the device \u201c" + label + "\u201d read the mail account \u201c" +
-    account + "\u201d (account details and sent-message evidence). The Station checks the password once and does not keep it.";
+  if (!account) return "Enter a mail account to see what this device will be allowed to do.";
+  return "This asks the Station to let the device \u201c" + label + "\u201d use the mail account \u201c" +
+    account + "\u201d: read its account details and sent-message evidence, and approve or reject its incoming mail " +
+    "before it crosses the radio. The Station checks the password once and does not keep it.";
 }
 
 const PERMISSION_TEXT = {
   context_read: "account details",
   sent_evidence_read: "sent-message evidence",
   available_read: "available mail",
-  retrieval_plan_read: "retrieval plan",
-  retrieval_plan_write: "retrieval plan changes",
+  retrieval_plan_read: "mail awaiting approval",
+  retrieval_plan_write: "approving or rejecting mail",
   accounting_read: "accounting",
 };
 
@@ -258,7 +259,7 @@ async function showAccounts() {
   list.replaceChildren(...grants.map((g) => {
     const item = document.createElement("li");
     const what = document.createElement("span");
-    what.textContent = "\u201c" + deviceLabel + "\u201d can read \u201c" + g.account_id + "\u201d: " +
+    what.textContent = "\u201c" + deviceLabel + "\u201d can use \u201c" + g.account_id + "\u201d: " +
       (g.permissions || []).map((p) => PERMISSION_TEXT[p] || p).join(", ") + ".";
     const remove = document.createElement("button");
     remove.type = "button";
