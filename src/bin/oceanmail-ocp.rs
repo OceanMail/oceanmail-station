@@ -67,6 +67,7 @@
 //!                       [--station-conf /etc/oceanmail/station.conf]
 //!                       [--local-domains D[,D...]] [--accept-rcpt-domains D[,D...]|*]
 //!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
+//!                       [--approval-db PATH]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
@@ -90,6 +91,10 @@
 //!     address outside the Station's own domains; --peer-senders sets the
 //!     domains per peer, `*` as peer is the fallback). Other items are set
 //!     aside and recorded; see docs/OCP_RUST.md.
+//!     With --approval-db PATH (the Station state database), only items
+//!     the approval store has approved are wanted; waiting, declined and
+//!     unknown items get no WANT and stay on offer (ADR-016, station #345).
+//!     Without it (the default) every admitted item is wanted.
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
@@ -108,6 +113,7 @@
 //! it is not smaller than version 1. Custody is not delivery: handing an
 //! item to Postfix is logged as `handed_to_postfix` only.
 
+use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::ocp::keydir::LabMode;
 use oceanmail_station::ocp::{
     session::{
@@ -1360,9 +1366,33 @@ struct Spool {
     held_logged: std::sync::atomic::AtomicBool,
     /// `sendmail` is killed after this long (120 s outside tests).
     sendmail_timeout: Duration,
+    /// Station #345 (ADR-016, gate OCP-10): with `--approval-db`, the inbox
+    /// wants only items the approval store has approved. `None`: approval
+    /// off, every admitted item is wanted.
+    approval: Option<ApprovalSelect>,
+}
+
+/// Open the approval store for `--approval-db` (station #345). The schema
+/// is made if missing, so the Station's own service and this one can start
+/// in either order; a database that cannot be opened stops start-up rather
+/// than silently wanting everything.
+fn approval_select(db: Option<&str>) -> Result<Option<ApprovalSelect>, String> {
+    let Some(db) = db else { return Ok(None) };
+    let connection =
+        rusqlite::Connection::open(db).map_err(|e| format!("--approval-db {db}: {e}"))?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("--approval-db {db}: {e}"))?;
+    approval_store::initialize(&connection).map_err(|e| format!("--approval-db {db}: {e}"))?;
+    Ok(Some(ApprovalSelect::new(connection)))
 }
 
 impl Spool {
+    /// The inbox selection: with approval on, only approved items (station
+    /// #345); a waiting, declined or unknown item is left on offer.
+    fn wants(&self, e: &wire::OfferEntry) -> bool {
+        self.approval.as_ref().is_none_or(|a| a.wants(e))
+    }
     fn out(&self, peer: &str) -> PathBuf {
         self.root.join("out").join(peer)
     }
@@ -2382,7 +2412,18 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         limits: InboundLimits::from_args(a)?,
         held_logged: Default::default(),
         sendmail_timeout: Duration::from_secs(120),
+        approval: approval_select(a.get("approval-db"))?,
     };
+    log(
+        "station",
+        &match a.get("approval-db") {
+            Some(db) => {
+                format!("approve before transit: on ({db}): only approved items are wanted")
+            }
+            None => "approve before transit: off (no --approval-db): every admitted item is wanted"
+                .to_string(),
+        },
+    );
     log(
         "station",
         &format!(
@@ -2726,7 +2767,11 @@ async fn answer(
         let adm = Admission::new(spool, store, peer);
         let admit = |e: &wire::OfferEntry| adm.admit(e);
         let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
-        let inbox = Inbox::admitting(store, &admit).checking(&check);
+        let wants = |e: &wire::OfferEntry| spool.wants(e);
+        let inbox = Inbox {
+            select: &wants,
+            ..Inbox::admitting(store, &admit).checking(&check)
+        };
         // At 0.3 the HELLO must name this callsign: authentication is bound
         // to the peer whose outbox and records this call uses.
         let rcfg = ResponderConfig {
@@ -2827,7 +2872,11 @@ async fn call_peer(
     let adm = Admission::new(spool, store, peer);
     let admit = |e: &wire::OfferEntry| adm.admit(e);
     let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
-    let inbox = Inbox::admitting(store, &admit).checking(&check);
+    let wants = |e: &wire::OfferEntry| spool.wants(e);
+    let inbox = Inbox {
+        select: &wants,
+        ..Inbox::admitting(store, &admit).checking(&check)
+    };
     let rep = match session::call_exchange(cfg, &items, Some(inbox), signals, r, w).await {
         Ok(rep) => rep,
         Err(e) => {
@@ -3428,6 +3477,7 @@ mod mail_item_tests {
                 policy: DeliveryPolicy::accept_all(),
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
+                approval: None,
                 limits: InboundLimits::OFF,
             };
             for d in [s.out(peer), s.inbox(), s.state()] {
@@ -3518,6 +3568,7 @@ mod mail_item_tests {
                 policy: DeliveryPolicy::accept_all(),
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
+                approval: None,
                 // The production default: with limits off, `admit` keeps no
                 // offers, so the `.offered` check below could not fail.
                 limits: InboundLimits::DEFAULT,
@@ -3794,6 +3845,7 @@ mod station_custody_given_tests {
             limits: InboundLimits::OFF,
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
+            approval: None,
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
             fs::create_dir_all(d).unwrap();
@@ -4114,6 +4166,7 @@ mod handoff_evidence_tests {
                 limits: InboundLimits::OFF,
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
+                approval: None,
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
                 fs::create_dir_all(d).unwrap();
@@ -5167,6 +5220,7 @@ mod inbound_limits_tests {
             limits,
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
+            approval: None,
         };
         for d in [spool.inbox(), spool.state(), spool.delivered()] {
             fs::create_dir_all(d).unwrap();
@@ -5774,6 +5828,7 @@ mod stale_enqueue_tmp_tests {
             limits: InboundLimits::OFF,
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
+            approval: None,
         }
     }
 
