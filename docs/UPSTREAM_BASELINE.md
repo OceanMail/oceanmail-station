@@ -28,6 +28,17 @@ Repository: https://github.com/Rhizomatica/mercury
 Role: HF modem and ARQ data link.
 
 Current reproducible input: unmodified release v1.9.27 `2433fa0d2141af4671b5b0d0391566667720c1c5` (2026-12-04 refresh).
+Mode table pin: [`packaging/mercury-pin.txt`](../packaging/mercury-pin.txt) (station #205, gate G-8 row TRN-2).
+It records the version and git hash that `mercury -V` prints, the ARQ protocol minor (3),
+the TNC session bandwidths (BW500, BW2300, BW2750) and every mode that `mercury -l` lists:
+index, name, mode id, modem frame bits and occupied bandwidth. `oceanmail-ocp mercury-check`
+compares a Mercury binary against it and names each difference. The packaged
+`oceanmail-ocp.service` runs it as `ExecStartPre`, so the link does not start with another
+build, and the packaged two-Station test checks the installed Mercury with it. A unit test
+keeps the file's tag and SHA equal to `MERCURY_TAG`/`MERCURY_SHA` in `packaging/build-debs.sh`.
+Moving the pin means updating this file in the same change, with the new build's `mercury -l`
+output, after reading the upstream diff for mode and protocol changes.
+
 Previous input: development commit `638193b9a9cc5ab15f272805af116e94b2fdf4c6` (v1.9.15-50); kept with v1.9.15 (`8a47831882c9751b1fee5bcbf5f9de11fb46ac4b`) in comparison CI.
 
 On-air compatibility: Mercury changed its wire protocol after the old pin (1.9.18
