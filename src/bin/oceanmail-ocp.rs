@@ -316,13 +316,6 @@ fn jlog(path: &Path, rec: serde_json::Value) {
 /// its end; the record then starts on a new line, so only the torn line is
 /// unreadable. An error does not prove that nothing was written: a caller
 /// that retries can write the record twice.
-/// Write an empty marker file and make it durable: the file, then the
-/// directory that holds its name (station #218 item 2).
-fn write_synced(path: &Path, dir: &Path) -> std::io::Result<()> {
-    fs::File::create(path)?.sync_all()?;
-    fs::File::open(dir)?.sync_all()
-}
-
 fn try_jlog(path: &Path, mut rec: serde_json::Value) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     rec["ts"] = serde_json::json!(now());
@@ -348,6 +341,13 @@ fn try_jlog(path: &Path, mut rec: serde_json::Value) -> std::io::Result<()> {
         log("log", &format!("cannot write {}: {e}", path.display()));
     }
     res
+}
+
+/// Write an empty marker file and make it durable: the file, then the
+/// directory that holds its name (station #218 item 2).
+fn write_synced(path: &Path, dir: &Path) -> std::io::Result<()> {
+    fs::File::create(path)?.sync_all()?;
+    fs::File::open(dir)?.sync_all()
 }
 
 fn hex(fp: &[u8]) -> String {
