@@ -81,8 +81,8 @@ two-way good/small run on PRs; dispatch `job=c4-v02` for poor-channel,
 forced-drop and two-way runs. SIMULATOR evidence only.
 
 Seeded blackouts (station #215, gate SIM-3): `arm_c4.py --blackouts N` replaces
-`--drop-at`'s one blackout at a fixed point with N blackouts on the first hop,
-at points drawn from the seed (`s0lib.blackout_schedule`): shares of the bytes
+`--drop-at`'s one blackout at a fixed point with N blackouts of every link
+(`blackout all`), timed on the first hop's receiver, at points drawn from the seed (`s0lib.blackout_schedule`): shares of the bytes
 the receiver has been handed, between 10% and 90% and at least 10% apart. The
 same seed gives the same schedule on every machine. Each blackout lasts
 `--blackout-s`, or a seeded whole number of seconds up to `--blackout-s-max`,
@@ -92,8 +92,12 @@ gate OCP-3 asks (poor, attach, 2 blackouts, 10 seeds), dispatch
 
 ```
 job=c4-rust  c4_impls=["rust"]  c4_scenarios=["poor attach 1 -"]
-c4_seeds=1 2 3 4 5 6 7 8 9 10  c4_args=--blackouts 2 --blackout-s 900
+c4_seeds=1 2 3 4 5 6 7 8 9 10  c4_args=--blackouts 2 --blackout-s 900 --attempts 4
 ```
+
+Each 900 s blackout ends a session, so two of them use two attempts; `--attempts 4`
+leaves room for one more link loss (the default 3 leaves exactly one call to finish).
+The caller never calls again while a scheduled blackout runs.
 
 The result has `blackout_schedule` (planned) and `drop.blackouts` (fired, with
 the receiver's byte count and the sim's reply). A blackout planned past the

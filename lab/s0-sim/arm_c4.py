@@ -349,8 +349,8 @@ def main():
     p.add_argument("--blackout-s", type=int, default=240,
                    help="blackout length for --drop-at, and for --blackouts (the shortest, with --blackout-s-max)")
     p.add_argument("--blackouts", type=int, default=0,
-                   help="station #215 (gate SIM-3): N blackouts on the first hop at seed-driven points between "
-                        "10%% and 90%% of the receiver's bytes, at least 10%% apart; the same seed gives the "
+                   help="station #215 (gate SIM-3): N blackouts of every link, timed on the first hop's receiver: "
+                        "seed-driven points between 10%% and 90%% of its bytes, at least 10%% apart; the same seed gives the "
                         "same schedule (s0lib.blackout_schedule). Not with --drop-at")
     p.add_argument("--blackout-s-max", type=int, default=None,
                    help="--blackouts: draw each blackout's length from --blackout-s..this (seeded); "
@@ -569,12 +569,15 @@ def main():
                     if rem > 0:
                         time.sleep(rem)
                 elif any(b["wall"] >= t0 for b in drop_state.get("blackouts", [])):
-                    # a scheduled blackout hit this attempt: call again once it is over
-                    rem = drop_state["blackout_end"] + 5 - time.time()
-                    if rem > 0:
-                        time.sleep(rem)
+                    pass  # a scheduled blackout hit this attempt: waited out just below
                 else:
                     time.sleep(a.retry_wait_s)
+                # Never call into a running scheduled blackout, also one that
+                # started during the wait or right after the last one ended
+                # (#485 review). One that starts after this check is a real
+                # blackout hitting the next attempt.
+                while schedule and time.time() < drop_state.get("blackout_end", 0) + 5:
+                    time.sleep(1)
                 lab.wait_quiet(6, 300)
             drop_state["done"] = True
             he = lab.snapshot()

@@ -149,7 +149,22 @@ class Summary(unittest.TestCase):
                          {"clean": ("0", "0"), "rb": ("2", "2")})
         clean = md.split("Seeded blackout schedule")[0]
         self.assertIn("| C4-OCP-0.2 | poor | attach | 1 | 100% |", clean)
-        self.assertIn("| rb | poor | attach | 2 | 25% 900, 61% 900 | 2 | 100% | 0 | 3 |", md)
+        self.assertIn("| rb | poor | attach | 2 | 25% 900s, 61% 900s | 2 | 100% | 0 | 3 |", md)
+        self.assertEqual({r["run_id"]: r["blackout_plan"] for r in rows}, {"clean": "", "rb": "25% 900s, 61% 900s"})
+
+    def test_peer_auth_pairs_only_runs_with_the_same_plan(self):
+        # #485 review: a clean require run must not be set against a blackout off run.
+        def pa(run_id, policy, schedule, airtime):
+            r = result(run_id, schedule=schedule, fired=len(schedule or []))
+            r.update(peer_auth_policy=policy, hops=1, total={"airtime_total_s": airtime})
+            return r
+        plan = [(0.25, 900), (0.61, 900)]
+        md, _ = self.run_summarize([pa("req-clean", "require", None, 900.0), pa("off-rb", "off", plan, 1800.0)])
+        self.assertIn("poor/attach h1 blackouts 25% 900s, 61% 900s", md)
+        self.assertNotIn("off vs require", md)
+        md, _ = self.run_summarize([pa("req-rb", "require", plan, 1890.0), pa("off-rb", "off", plan, 1800.0)])
+        self.assertIn("| poor/attach h1 blackouts 25% 900s, 61% 900s | 1 | 100% / 100% |", md)
+        self.assertIn("+5.0%", md)
 
     def test_no_blackout_table_without_such_runs(self):
         md, _ = self.run_summarize([result("clean")])

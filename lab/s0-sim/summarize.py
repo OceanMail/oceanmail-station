@@ -193,6 +193,12 @@ PROGRESS_FIELDS = ("caller_sent", "caller_received", "caller_sessions",
                    "frames_on_link", "bytes_on_link", "extra_reverse_turns_max")
 
 
+def blackout_plan(r):
+    """A run's planned seeded blackouts as text ("27% 900s, 81% 900s"), or
+    "" for a run without a schedule (station #215)."""
+    return ", ".join("%d%% %ds" % (round(100 * b["at"]), b["blackout_s"]) for b in r.get("blackout_schedule") or [])
+
+
 def blackout_table(runs):
     """Runs with a seeded blackout schedule (station #215, gate SIM-3), kept
     out of the clean-run tables above and shown here, one row per run."""
@@ -204,7 +210,7 @@ def blackout_table(runs):
            "Item bytes the receiver got twice | Attempts |",
            "|---|---|---|---|---|---|---|---|---|"]
     for r in sorted(rs, key=lambda x: (x["arm"], x["profile"], x["workload"], x["seed"])):
-        plan = ", ".join("%d%% %d" % (round(100 * b["at"]), b["blackout_s"]) for b in r["blackout_schedule"])
+        plan = blackout_plan(r)
         hops = r.get("hop_results") or []
         out.append("| %s | %s | %s | %d | %s | %d | %s | %s | %s |" % (
             r["run_id"], r["profile"], r["workload"], r["seed"], plan,
@@ -274,10 +280,11 @@ def peer_auth_tables(rows):
         return "–" if x is None else (fmt(x, d) if d is not None else str(x))
 
     def scen(r):
-        return "%s/%s%s h%s%s" % (r["profile"], r["workload"],
+        return "%s/%s%s h%s%s%s" % (r["profile"], r["workload"],
                                   "+ret-" + r["return_workload"] if r.get("return_workload") else "",
                                   r.get("hops", "–"),
-                                  " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "")
+                                  " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "",
+                                  " blackouts " + r["blackout_plan"] if r.get("blackout_plan") else "")
     out = ["", "Peer authentication cost per run (OCP 0.3, ADR-026; Rust to Rust; handshake = HELLO "
            "handshake fields + the 0.3 version entry; ADR-026 estimated ~50 B per side and 16 B per message):", "",
            "| Run | Policy | Scenario | Seed | 0.3 sessions caller / responder | Handshake B per session caller / "
@@ -406,6 +413,8 @@ def main():
             # station #215: blackouts planned by a seeded schedule (0 = none)
             "blackouts": len(r.get("blackout_schedule") or []),
             "blackouts_fired": len((r.get("drop") or {}).get("blackouts") or []),
+            # the whole plan, so runs with other plans are never paired (#485 review)
+            "blackout_plan": blackout_plan(r),
             "mails": r["mail_count"],
             "payload_bytes": r["payload_bytes"], "object_bytes": r["object_bytes"],
             "completion": r.get("completion"), "duplicates": r.get("duplicates"),
