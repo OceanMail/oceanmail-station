@@ -9,8 +9,10 @@
 //! Mercury; they are recorded in the pin and fixed by the version and hash.
 use std::{
     fmt,
+    io::Read,
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 /// The pin file, as reviewed.
@@ -230,17 +232,62 @@ pub fn differences(pin: &Pin, version: &(String, String), modes: &[Mode]) -> Vec
     out
 }
 
+/// How long `mercury -V` or `-l` may take (both answer at once).
+const RUN_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn run(mercury: &Path, flag: &str) -> Result<String, String> {
-    let out = Command::new(mercury)
+    let what = format!("{} {flag}", mercury.display());
+    let mut child = Command::new(mercury)
         .arg(flag)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("{} {flag}: {e}", mercury.display()))?;
-    if !out.status.success() {
-        return Err(format!("{} {flag}: {}", mercury.display(), out.status));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{what}: {e}"))?;
+    // Read both pipes on threads so a full pipe never stalls the child.
+    let mut out_pipe = child.stdout.take().expect("piped");
+    let mut err_pipe = child.stderr.take().expect("piped");
+    let out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out_pipe.read_to_end(&mut b);
+        b
+    });
+    let err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err_pipe.read_to_end(&mut b);
+        b
+    });
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("{what}: {e}"))? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{what}: no answer in {} s, stopped",
+                    RUN_TIMEOUT.as_secs()
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&err);
+        let last = err
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        return Err(if last.is_empty() {
+            format!("{what}: {status}")
+        } else {
+            format!("{what}: {status}: {}", strip_ansi(last.trim()))
+        });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Check the Mercury binary at `mercury` against the compiled-in pin.
@@ -264,7 +311,7 @@ pub fn check(mercury: &Path) -> Result<String, String> {
         ))
     } else {
         Err(format!(
-            "Mercury at {} is not the pinned build {} (git {}), see packaging/mercury-pin.txt: {}",
+            "Mercury at {} is not the pinned build {} (git {}), the pin compiled into oceanmail-ocp (packaging/mercury-pin.txt in the source): {}",
             mercury.display(),
             pin.version,
             pin.git,
@@ -369,6 +416,55 @@ mod tests {
             d.iter()
                 .any(|x| x.starts_with("mode 20 PSKC") && x.ends_with("missing")),
             "{d:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn script(body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("om-mercury-pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mercury");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_build_reports_its_last_stderr_line() {
+        let m = script(
+            "echo 'mercury: error while loading shared libraries: libhamlib.so.4' >&2; exit 127",
+        );
+        let e = check(&m).unwrap_err();
+        assert!(
+            e.contains("exit status: 127") && e.ends_with("libhamlib.so.4"),
+            "{e}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_build_is_stopped() {
+        let m = script("exec sleep 60");
+        let started = Instant::now();
+        let e = check(&m).unwrap_err();
+        assert!(e.contains("no answer in 10 s"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_build_names_the_compiled_in_pin() {
+        let m = script(&format!(
+            "case \"$1\" in -V) echo 'Rhizomatica Mercury Version 1.9.28 (git 0123abcd)';; -l) cat '{}';; esac",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/mercury_pin/mercury-l-v1.9.27.txt")
+        ));
+        let e = check(&m).unwrap_err();
+        assert!(e.contains("the pin compiled into oceanmail-ocp"), "{e}");
+        assert!(
+            e.ends_with("version 1.9.28 (pinned 1.9.27); git 0123abcd (pinned 2433fa0d)"),
+            "{e}"
         );
     }
 
