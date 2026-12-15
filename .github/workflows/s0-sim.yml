@@ -395,6 +395,17 @@ jobs:
                         *[(s.get(side) or {}).get(k) for side in ("caller", "responder")
                           for k in ("handshake_bytes_per_session", "tags", "tag_bytes", "auth_pct_of_link")],
                         r.get("completion"), r.get("return_completion"), pa.get("parse_errors")))
+          # station #392: PROGRESS cost (OCP 0.2, Rust sides), also as an annotation
+          pr = r.get("progress")
+          if pr:
+              print("::notice title=s0 progress %s::%s; PROGRESS sent caller %s responder %s; received caller %s "
+                    "responder %s; sessions caller %s responder %s; on link %s frames = %s B; extra reverse "
+                    "turns <= %s; parse_errors %s; virtual_s %s" % (
+                        name, r["evidence_level"], *[pr.get(k) for k in (
+                            "caller_sent", "responder_sent", "caller_received", "responder_received",
+                            "caller_sessions", "responder_sessions", "frames_on_link", "bytes_on_link",
+                            "extra_reverse_turns_max", "parse_errors")],
+                        "/".join("%.0f" % (h.get("virtual_s") or 0) for h in r.get("hop_results", [])) or None))
           PY
           done
       - name: Results into the job log (base64 tar.gz between markers)
