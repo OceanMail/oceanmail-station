@@ -381,6 +381,11 @@ class ReceiverAccounting(unittest.TestCase):
         self.assertEqual(r["parse_errors"], 1)
         self.assertEqual(r["unique_item_bytes_received"], 500)
         self.assertEqual(ocp_rx.auth_cost([good, bad])["parse_errors"], 1)
+        # and in arm_c4's readers of the same captures, so PROGRESS frames and
+        # bytes on the link become unknown (null) instead of looking valid
+        self.assertEqual(arm_c4.progress_frames([good, bad])["parse_errors"], 1)
+        self.assertIsNone(arm_c4.progress_cost([], [], [[good, bad]])["frames_on_link"])
+        self.assertEqual(arm_c4.resume_points([good, bad])["parse_errors"], 1)
 
     def test_corrupt_hello_does_not_abort_the_count(self):
         # a HELLO whose capabilities count varint runs past 63 bits: hello_fields
