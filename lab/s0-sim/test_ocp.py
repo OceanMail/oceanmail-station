@@ -370,6 +370,28 @@ class ReceiverAccounting(unittest.TestCase):
         r = ocp_rx.resent_item_bytes([self.cap(offer([b"x" * 10]) + item(3, 0, b"x"))])
         self.assertEqual(r["parse_errors"], 1)
 
+    def test_corrupt_capture_is_a_parse_error_not_an_abort(self):
+        # station #250: an ITEM whose length varint runs past 63 bits, after
+        # a good session; the good capture still counts
+        d = os.urandom(500)
+        good = self.cap(hello("N0", 1, 0) + offer([d]) + item(0, 0, d) + msg(END))
+        bad = self.cap(hello("N0", 1, 0) + offer([d]) + bytes([ITEM]) + b"\xff" * 10 + b"\x01")
+        r = ocp_rx.resent_item_bytes([good, bad])
+        self.assertEqual(r["sessions"], 2)
+        self.assertEqual(r["parse_errors"], 1)
+        self.assertEqual(r["unique_item_bytes_received"], 500)
+        self.assertEqual(ocp_rx.auth_cost([good, bad])["parse_errors"], 1)
+
+    def test_corrupt_hello_does_not_abort_the_count(self):
+        # a HELLO whose capabilities count varint runs past 63 bits: hello_fields
+        # says "not a HELLO" instead of raising out of split (station #250)
+        body = b"OCP" + bytes([1, 0, 2]) + b"\xff" * 10 + b"\x01"
+        raw = bytes([0x01, len(body)]) + body
+        self.assertIsNone(ocp_rx.hello_fields(body))
+        fs, tail, info = ocp_rx.split(raw)
+        self.assertEqual(len(fs), 1)
+        self.assertEqual(ocp_rx.resent_item_bytes([self.cap(raw)])["parse_errors"], 0)
+
     def test_proxy_captures_down_bytes_per_connection(self):
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))

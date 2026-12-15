@@ -95,7 +95,9 @@ class CountingProxy:
             threading.Thread(target=self._pump, args=(u, c, False, cap), daemon=True).start()
 
     def captures(self):
-        """Capture files of this proxy, in connection order."""
+        """Capture files of this proxy, in connection order. Read them after
+        the session ends (station #250): the pump threads append to the open
+        file of a live connection, so a read during a session can end mid-frame."""
         if not self.capture_dir:
             return []
         return [os.path.join(self.capture_dir, "%s-c%03d.down" % (self.name, k)) for k in range(self.n_conns)]
