@@ -4,9 +4,13 @@
 //! (`check_policy_service` in `smtpd_end_of_data_restrictions`). At
 //! END-OF-MESSAGE the request carries the queue id and, when the client
 //! authenticated with SMTP AUTH, the `sasl_username`. The Station records that
-//! pair and always answers `action=DUNNO`: this recorder never accepts,
-//! rejects or delays mail. Configure Postfix with `default_action=DUNNO` so
-//! mail still flows while the Station is down (docs/STATION_STATUS_API.md).
+//! pair and answers `action=DUNNO`. The one exception is ADR-015 §5: once an
+//! account's departure time has passed, a request authenticated as that
+//! account gets a permanent reject ([`DEPARTED_ACTION`]) and nothing is
+//! recorded. Mail already queued is never touched. Configure Postfix with
+//! `default_action=DUNNO` so mail still flows while the Station is down
+//! (docs/STATION_STATUS_API.md); a departure that cannot be read is also
+//! DUNNO.
 //!
 //! Only Postfix may write: the service listens on a Unix socket and accepts a
 //! connection only when the kernel-reported peer uid is the Postfix user. A
@@ -16,7 +20,7 @@
 //! A message with no row, with rows naming more than one account, or whose
 //! row could also belong to another observed queue file with the same queue
 //! id, has no binding and never shows in an account view.
-use crate::account_grants::valid_account_id;
+use crate::account_grants::{read_departure, valid_account_id};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::HashMap,
@@ -40,6 +44,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const WINDOW_BEFORE_ARRIVAL: i64 = 300;
 /// ...and no later than this after it (slow uploads over a thin link).
 const WINDOW_AFTER_ARRIVAL: i64 = 3600;
+/// ADR-015 §5 "At departure": the answer to new mail from an account whose
+/// departure time has passed. 5xx, so the client gives up instead of
+/// retrying, and the text says why.
+pub const DEPARTED_ACTION: &str =
+    "action=554 5.7.1 This account has left this Station and can no longer send mail from it";
 
 pub fn initialize_submission_schema(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
@@ -139,6 +148,44 @@ pub fn record_from_request(attributes: &HashMap<String, String>) -> Option<Submi
         account_id: account_id.to_string(),
         sasl_method,
     })
+}
+
+/// What the policy service answers for a request (ADR-015 §5). A request
+/// authenticated as an account whose departure time is at or before `now`
+/// is refused, at any protocol state, departed-in-grace or past grace alike.
+/// Everything else, including a departure that cannot be read, is `DUNNO`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Dunno,
+    RejectDeparted,
+}
+
+pub fn decide(db: &Path, attributes: &HashMap<String, String>, now: i64) -> PolicyDecision {
+    let account = attributes
+        .get("sasl_username")
+        .map(String::as_str)
+        .unwrap_or("");
+    if attributes.get("request").map(String::as_str) != Some("smtpd_access_policy")
+        || !valid_account_id(account)
+    {
+        return PolicyDecision::Dunno;
+    }
+    match read_departure_only(db, account) {
+        Ok(Some(departure)) if departure.departed(now) => PolicyDecision::RejectDeparted,
+        _ => PolicyDecision::Dunno,
+    }
+}
+
+/// Read an account's departure without creating anything: no write
+/// transaction per submitted message. A database without the departure
+/// table has no departures, and the error reads as `DUNNO`.
+fn read_departure_only(
+    db: &Path,
+    account: &str,
+) -> rusqlite::Result<Option<crate::account_grants::Departure>> {
+    let connection = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    read_departure(&connection, account)
 }
 
 pub fn store_record(db: &Path, record: &SubmissionRecord, now: i64) -> rusqlite::Result<()> {
@@ -339,6 +386,21 @@ async fn read_request<R: AsyncBufRead + Unpin>(
 async fn serve_connection(stream: UnixStream, db_path: PathBuf) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     while let Some(attributes) = read_request(&mut reader).await? {
+        let db = db_path.clone();
+        let decision = {
+            let attributes = attributes.clone();
+            tokio::task::spawn_blocking(move || decide(&db, &attributes, crate::now_unix()))
+                .await
+                .unwrap_or(PolicyDecision::Dunno)
+        };
+        if decision == PolicyDecision::RejectDeparted {
+            // Refused mail is never queued, so there is nothing to bind.
+            reader
+                .get_mut()
+                .write_all(format!("{DEPARTED_ACTION}\n\n").as_bytes())
+                .await?;
+            continue;
+        }
         if let Some(record) = record_from_request(&attributes) {
             let db = db_path.clone();
             let stored =
@@ -589,6 +651,128 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows, vec![("4XYZ".to_string(), "alice".to_string())]);
+    }
+
+    const DAY: i64 = 86_400;
+
+    /// A departure row for `account` at `at`, with `grace_days` of grace.
+    fn depart(db: &Path, account: &str, at: i64, grace_days: i64) {
+        let connection = Connection::open(db).unwrap();
+        crate::account_grants::initialize_account_grant_schema(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO account_departures(account_id, departure_at_unix, grace_days,\n\
+                   short_grace_confirmed_at_unix, set_by, set_at_unix) VALUES (?1, ?2, ?3, NULL, 'admin', 0)",
+                params![account, at, grace_days],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn departed_accounts_are_refused_in_grace_and_after_it() {
+        let db = temp_db();
+        let now = 1_800_000_000;
+        depart(&db, "leaving", now + DAY, 30); // not yet departed
+        depart(&db, "ingrace", now - DAY, 30); // departed, grace runs
+        depart(&db, "purged", now - 40 * DAY, 30); // past grace (purge due)
+        depart(&db, "justnow", now, 30); // departure time is now
+        let decide_for = |user: &str| decide(&db, &eom("4XYZ", user), now);
+        assert_eq!(decide_for("active"), PolicyDecision::Dunno);
+        assert_eq!(decide_for("leaving"), PolicyDecision::Dunno);
+        assert_eq!(decide_for("ingrace"), PolicyDecision::RejectDeparted);
+        assert_eq!(decide_for("purged"), PolicyDecision::RejectDeparted);
+        assert_eq!(decide_for("justnow"), PolicyDecision::RejectDeparted);
+        // Also refused if Postfix asks at another protocol state (e.g. RCPT).
+        let rcpt = attrs(&[
+            ("request", "smtpd_access_policy"),
+            ("protocol_state", "RCPT"),
+            ("sasl_username", "ingrace"),
+        ]);
+        assert_eq!(decide(&db, &rcpt, now), PolicyDecision::RejectDeparted);
+        // Unauthenticated or malformed requests are never refused here.
+        let anon = attrs(&[
+            ("request", "smtpd_access_policy"),
+            ("protocol_state", "END-OF-MESSAGE"),
+            ("queue_id", "4XYZ"),
+        ]);
+        assert_eq!(decide(&db, &anon, now), PolicyDecision::Dunno);
+        let mut other = eom("4XYZ", "ingrace");
+        other.insert("request".into(), "something_else".into());
+        assert_eq!(decide(&db, &other, now), PolicyDecision::Dunno);
+    }
+
+    #[test]
+    fn an_unreadable_departure_is_dunno() {
+        let dir = temp_db().parent().unwrap().join("not-a-db");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            decide(&dir, &eom("4XYZ", "ingrace"), 1_800_000_000),
+            PolicyDecision::Dunno
+        );
+    }
+
+    #[test]
+    fn departure_leaves_earlier_bindings_in_place() {
+        // AC 2: mail queued before departure keeps its binding and stays in
+        // the queue; departure only refuses new submissions.
+        let (db, connection) = job_db("5ABC", 1_000);
+        store_record(
+            &db,
+            &record_from_request(&eom("5ABC", "alice")).unwrap(),
+            1_010,
+        )
+        .unwrap();
+        depart(&db, "alice", 1_100, 30);
+        assert_eq!(
+            decide(&db, &eom("6DEF", "alice"), 1_200),
+            PolicyDecision::RejectDeparted
+        );
+        let binding = submission_binding(&connection, "st:postfix:5ABC:1000")
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding.account_id, "alice");
+        let jobs: i64 = connection
+            .query_row("SELECT COUNT(*) FROM observed_outbound_jobs", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(jobs, 1);
+    }
+
+    #[tokio::test]
+    async fn policy_server_refuses_a_departed_account_and_records_nothing() {
+        let db = temp_db();
+        depart(&db, "gone", crate::now_unix() - DAY, 30);
+        let sock = db.parent().unwrap().join("policy.sock");
+        let me = unsafe { libc::geteuid() };
+        tokio::spawn(serve_policy(
+            bind_policy_socket(&sock).unwrap(),
+            me,
+            db.clone(),
+        ));
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        let requests = "request=smtpd_access_policy\nprotocol_state=END-OF-MESSAGE\nqueue_id=4AAA\nsasl_method=PLAIN\nsasl_username=gone\n\n\
+                        request=smtpd_access_policy\nprotocol_state=END-OF-MESSAGE\nqueue_id=4BBB\nsasl_method=PLAIN\nsasl_username=alice\n\n";
+        client.write_all(requests.as_bytes()).await.unwrap();
+        let expected = format!("{DEPARTED_ACTION}\n\naction=DUNNO\n\n");
+        let mut buf = vec![0u8; 256];
+        let mut got = Vec::new();
+        while got.len() < expected.len() {
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(String::from_utf8(got).unwrap(), expected);
+        drop(client);
+        let connection = Connection::open(&db).unwrap();
+        let rows: Vec<(String, String)> = connection
+            .prepare("SELECT queue_id, account_id FROM observed_submission_accounts")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![("4BBB".to_string(), "alice".to_string())]);
     }
 
     #[tokio::test]
