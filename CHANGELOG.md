@@ -88,6 +88,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- `ocp::relay_retention`: a policy whose unconfirmed limit equals the retry interval is now refused. At that boundary `tick` deleted the copy at the first retry's time without retrying it; the limit must now be longer than one retry interval. The defaults (12 h, 3 d) are unchanged. (station #125)
 - A device that links a mail account the default way (`POST /api/v1/devices/self/accounts` with no `permissions`) can now use the approve-before-transit API: the default grant adds `retrieval_plan_read` and `retrieval_plan_write` to `context_read` and `sent_evidence_read`. A device that names its own `permissions` still gets only those. Grants stored earlier keep what they had; remove and add the account again to widen one. The crew pairing page says what the wider grant allows before it sends. (station #316)
 - `ocp::fec_store` review follow-ups (station #378, Gaeta on #471): `ShardStore::open` reads each key's log only when it replays that key, after ordering keys by header, so at most one key's log is in memory at start-up instead of all of them. A one-shard item (K = 1) whose delivery and first write both fail is now held in memory for `deliver_pending` instead of being lost. The `ingest` doc says that a shard whose append failed stays in the receiver's memory until a restart.
 
