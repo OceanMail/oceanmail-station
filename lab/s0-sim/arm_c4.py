@@ -416,7 +416,9 @@ def main():
     run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s" % (
         a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
         "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
-        "-rb%d" % a.blackouts if a.blackouts else "",
+        # every input of the schedule, so two plans never share a run_dir (#485 review)
+        "-rb%d-bo%d%s" % (a.blackouts, a.blackout_s, "-%d" % a.blackout_s_max if a.blackout_s_max else "")
+        if a.blackouts else "",
         {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
         "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
         "-ret-" + a.return_workload if a.return_workload else "",
