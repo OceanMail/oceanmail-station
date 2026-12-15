@@ -133,6 +133,9 @@ jobs:
           install -m 0755 target/release/oceanmail-ocp "$RUNNER_TEMP/oceanmail-ocp"
       - name: Build pinned S0 toolchain (Mercury, channel model)
         run: |
+          # packages.microsoft.com answers 403 on Ubuntu 24.04 runners and fails
+          # setup.sh's apt-get update; nothing comes from it (desktop #6).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: C4 with the Rust implementation, then the Python prototype (SIMULATOR)

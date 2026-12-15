@@ -34,11 +34,14 @@ permissions (`station_status_read`, `outbound_evidence_read`,
 without the grant the answer is `403`, whatever else the caller holds.
 
 These routes reuse the existing `retrieval_plan_read` / `retrieval_plan_write`
-account permissions rather than adding approval-specific ones (which would
-belong in `src/auth.rs`). **Known gap:** `POST /api/v1/devices/self/accounts`
-currently grants `context_read` and `sent_evidence_read` by default; a device
-must ask for the two retrieval-plan permissions explicitly in its
-`permissions` list until the default changes in `src/account_grants.rs` (#316).
+account permissions rather than adding approval-specific ones: deciding which
+waiting items may cross the radio is the account's retrieval plan, and a
+second pair of permissions would only have to be granted alongside the first.
+`POST /api/v1/devices/self/accounts` grants both by default, with
+`context_read` and `sent_evidence_read` (`DEFAULT_ACCOUNT_PERMISSIONS` in
+`src/account_grants.rs`, #316). A device that names its own `permissions`
+gets only those. Grants stored before #316 keep what they were given: such a
+device removes and adds the account again to use these routes.
 
 Responses carry `Cache-Control: no-store` and `Vary: Authorization`.
 

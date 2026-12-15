@@ -28,7 +28,8 @@
 //!                 and for `send` a --peer whose key is in DIR)
 //!                 [--progress-s 300] (0.2: PROGRESS interval while receiving)
 //!                 [--peer-auth off|prefer|require] (ADR-026 §4, default prefer;
-//!                 also for `station`)
+//!                 also for `station`, which outside lab mode
+//!                 (OCEANMAIL_LAB_MODE=1) starts only with require)
 //!                 [--lab-keys DIR] (send/recv/listen only: lab link keys,
 //!                 made in DIR on first use; refused by `station`)
 //!
@@ -59,13 +60,14 @@
 //! oceanmail-ocp station --spool SPOOL --mycall NAME --tnc-port P
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
 //!                       [--connect-attempts 3] [--sendmail /usr/sbin/sendmail]
-//!                       [--max-item-bytes N] [--stop-grace-s 30]
+//!                       [--max-item-bytes N] [--stop-grace-s 30] [--stale-tmp-s 3600]
 //!                       [--max-peer-items 500] [--max-peer-bytes 67108864]
 //!                       [--max-total-items 2000] [--max-total-bytes 268435456]
 //!                       [--min-free-bytes 268435456]
 //!                       [--station-conf /etc/oceanmail/station.conf]
 //!                       [--local-domains D[,D...]] [--accept-rcpt-domains D[,D...]|*]
 //!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
+//!                       [--approval-db PATH]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
@@ -89,10 +91,19 @@
 //!     address outside the Station's own domains; --peer-senders sets the
 //!     domains per peer, `*` as peer is the fallback). Other items are set
 //!     aside and recorded; see docs/OCP_RUST.md.
+//!     With --approval-db PATH (the Station state database), only items
+//!     the approval store has approved are wanted; waiting, declined and
+//!     unknown items get no WANT and stay on offer (ADR-016, station #345).
+//!     Without it (the default) every admitted item is wanted.
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
 //!     on the next session), disconnects, logs why and exits 0.
+//!     At start it deletes `enqueue` temp files (`.NAME.tmp`) in each
+//!     SPOOL/out/PEER older than --stale-tmp-s seconds (default 3600) and
+//!     logs a count per peer: a crash between the write and the rename
+//!     leaves one behind (station #131). A younger one is left alone, as
+//!     `enqueue` may still be writing it.
 //! ```
 //!
 //! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
@@ -102,6 +113,7 @@
 //! it is not smaller than version 1. Custody is not delivery: handing an
 //! item to Postfix is logged as `handed_to_postfix` only.
 
+use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::ocp::keydir::LabMode;
 use oceanmail_station::ocp::{
     session::{
@@ -1354,9 +1366,33 @@ struct Spool {
     held_logged: std::sync::atomic::AtomicBool,
     /// `sendmail` is killed after this long (120 s outside tests).
     sendmail_timeout: Duration,
+    /// Station #345 (ADR-016, gate OCP-10): with `--approval-db`, the inbox
+    /// wants only items the approval store has approved. `None`: approval
+    /// off, every admitted item is wanted.
+    approval: Option<ApprovalSelect>,
+}
+
+/// Open the approval store for `--approval-db` (station #345). The schema
+/// is made if missing, so the Station's own service and this one can start
+/// in either order; a database that cannot be opened stops start-up rather
+/// than silently wanting everything.
+fn approval_select(db: Option<&str>) -> Result<Option<ApprovalSelect>, String> {
+    let Some(db) = db else { return Ok(None) };
+    let connection =
+        rusqlite::Connection::open(db).map_err(|e| format!("--approval-db {db}: {e}"))?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("--approval-db {db}: {e}"))?;
+    approval_store::initialize(&connection).map_err(|e| format!("--approval-db {db}: {e}"))?;
+    Ok(Some(ApprovalSelect::new(connection)))
 }
 
 impl Spool {
+    /// The inbox selection: with approval on, only approved items (station
+    /// #345); a waiting, declined or unknown item is left on offer.
+    fn wants(&self, e: &wire::OfferEntry) -> bool {
+        self.approval.as_ref().is_none_or(|a| a.wants(e))
+    }
     fn out(&self, peer: &str) -> PathBuf {
         self.root.join("out").join(peer)
     }
@@ -2245,6 +2281,32 @@ fn admission_commits(version: Option<(u8, u8)>, peer_auth: &session::PeerAuthSta
     }
 }
 
+/// `OCEANMAIL_LAB_MODE` for `station`, read the way the Station daemon reads
+/// it (station #188): exactly `1` is lab mode, unset is a normal (packaged)
+/// Station, and any other value is a start-up error rather than a guess.
+fn station_lab_mode(value: Option<std::ffi::OsString>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(v) => Err(format!("OCEANMAIL_LAB_MODE must be 1 or unset, got {v:?}")),
+    }
+}
+
+/// ADR-026 §4 for the Station mail path (station #278, #340): `off` is lab
+/// and simulator only and `prefer` lab mail only, so outside lab mode
+/// `station` refuses to start unless `--peer-auth` is `require`. Refusing,
+/// not forcing `require`, matches the daemon's responder (#435): a policy
+/// the operator did not choose never runs silently.
+fn station_peer_auth_allowed(policy: session::PeerAuth, lab: bool) -> Result<(), String> {
+    if lab || policy == session::PeerAuth::Require {
+        return Ok(());
+    }
+    Err(format!(
+        "--peer-auth {policy}: outside lab mode the Station needs require (ADR-026 §4); \
+         set OCP_PEER_AUTH=require in /etc/default/oceanmail-ocp, or OCEANMAIL_LAB_MODE=1 in a lab"
+    ))
+}
+
 /// Station mode: the responder and caller configuration from the command
 /// line. `--max-item-bytes` bounds inbound items in both directions.
 fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerConfig), String> {
@@ -2268,10 +2330,78 @@ fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerCon
     Ok((rcfg, ccfg))
 }
 
+/// Station #131: delete `enqueue` temp files (`.NAME.tmp`, see
+/// `queue_item`) in each `out/PEER` whose mtime is at least `max_age` old.
+/// A crash between the write and the rename leaves one behind for good;
+/// a younger one may be an `enqueue` still running, so it stays, and so
+/// does one dated in the future. Returns (peer, removed) for each peer
+/// where anything was removed; each count and each failure is logged.
+fn sweep_stale_enqueue_tmp(spool: &Spool, max_age: Duration) -> Vec<(String, usize)> {
+    let now = SystemTime::now();
+    let mut swept = Vec::new();
+    for peer in spool.peers() {
+        let dir = spool.out(&peer);
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                log("station", &format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let mut removed = 0usize;
+        for e in entries.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with('.') && name.ends_with(".tmp")) {
+                continue;
+            }
+            // Not followed: only a regular file `enqueue` wrote is removed.
+            let Ok(md) = fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            let stale = md.is_file()
+                && md
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= max_age);
+            if !stale {
+                continue;
+            }
+            match fs::remove_file(e.path()) {
+                Ok(()) => removed += 1,
+                Err(err) => log(
+                    "station",
+                    &format!("stale enqueue temp {}: {err}", e.path().display()),
+                ),
+            }
+        }
+        if removed > 0 {
+            log(
+                "station",
+                &format!("{peer}: removed {removed} stale enqueue temp file(s)"),
+            );
+            swept.push((peer, removed));
+        }
+    }
+    swept
+}
+
 async fn do_station(a: &Args) -> Result<u8, String> {
     // Before any work, so a stop during start-up is not the default kill.
     let grace = Duration::from_secs(a.num("stop-grace-s", 30u64)?);
     let mut stop = Stop::install(grace).map_err(|e| format!("signal handler: {e}"))?;
+    // Before any spool or TNC work: no session below `require` outside lab
+    // mode (ADR-026 §4, station #278 / #340).
+    let lab = station_lab_mode(std::env::var_os("OCEANMAIL_LAB_MODE"))?;
+    let policy = a.peer_auth()?;
+    station_peer_auth_allowed(policy, lab)?;
+    log(
+        "station",
+        &format!(
+            "peer_auth {policy} ({})",
+            if lab { "lab mode" } else { "not lab mode" }
+        ),
+    );
     let spool = Spool {
         root: PathBuf::from(a.req("spool")?),
         sendmail: a
@@ -2282,7 +2412,18 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         limits: InboundLimits::from_args(a)?,
         held_logged: Default::default(),
         sendmail_timeout: Duration::from_secs(120),
+        approval: approval_select(a.get("approval-db"))?,
     };
+    log(
+        "station",
+        &match a.get("approval-db") {
+            Some(db) => {
+                format!("approve before transit: on ({db}): only approved items are wanted")
+            }
+            None => "approve before transit: off (no --approval-db): every admitted item is wanted"
+                .to_string(),
+        },
+    );
     log(
         "station",
         &format!(
@@ -2302,6 +2443,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let poll = Duration::from_secs(a.num("poll-s", 30u64)?.max(1));
     let pull_s: u64 = a.num("pull-s", 3600u64)?;
     let attempts: u32 = a.num("connect-attempts", 3u32)?;
+    let stale_tmp = Duration::from_secs(a.num("stale-tmp-s", 3600u64)?);
     let (rcfg, ccfg) = station_configs(a, &mycall)?;
     for d in [
         spool.root.join("out"),
@@ -2311,6 +2453,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     ] {
         fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    sweep_stale_enqueue_tmp(&spool, stale_tmp);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
     spool.deliver_pending(&store).await;
 
@@ -2624,7 +2767,11 @@ async fn answer(
         let adm = Admission::new(spool, store, peer);
         let admit = |e: &wire::OfferEntry| adm.admit(e);
         let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
-        let inbox = Inbox::admitting(store, &admit).checking(&check);
+        let wants = |e: &wire::OfferEntry| spool.wants(e);
+        let inbox = Inbox {
+            select: &wants,
+            ..Inbox::admitting(store, &admit).checking(&check)
+        };
         // At 0.3 the HELLO must name this callsign: authentication is bound
         // to the peer whose outbox and records this call uses.
         let rcfg = ResponderConfig {
@@ -2725,7 +2872,11 @@ async fn call_peer(
     let adm = Admission::new(spool, store, peer);
     let admit = |e: &wire::OfferEntry| adm.admit(e);
     let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
-    let inbox = Inbox::admitting(store, &admit).checking(&check);
+    let wants = |e: &wire::OfferEntry| spool.wants(e);
+    let inbox = Inbox {
+        select: &wants,
+        ..Inbox::admitting(store, &admit).checking(&check)
+    };
     let rep = match session::call_exchange(cfg, &items, Some(inbox), signals, r, w).await {
         Ok(rep) => rep,
         Err(e) => {
@@ -3326,6 +3477,7 @@ mod mail_item_tests {
                 policy: DeliveryPolicy::accept_all(),
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
+                approval: None,
                 limits: InboundLimits::OFF,
             };
             for d in [s.out(peer), s.inbox(), s.state()] {
@@ -3416,6 +3568,7 @@ mod mail_item_tests {
                 policy: DeliveryPolicy::accept_all(),
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
+                approval: None,
                 // The production default: with limits off, `admit` keeps no
                 // offers, so the `.offered` check below could not fail.
                 limits: InboundLimits::DEFAULT,
@@ -3692,6 +3845,7 @@ mod station_custody_given_tests {
             limits: InboundLimits::OFF,
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
+            approval: None,
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
             fs::create_dir_all(d).unwrap();
@@ -3798,6 +3952,31 @@ mod station_custody_given_tests {
                 "no custody-given log at the spool root"
             );
             let _ = fs::remove_dir_all(&spool.root);
+        }
+    }
+
+    /// Station #278 / #340: outside lab mode only `require` starts; in lab
+    /// mode all three do. `OCEANMAIL_LAB_MODE` is exactly `1` or unset.
+    #[test]
+    fn station_peer_auth_needs_require_outside_lab_mode() {
+        use session::PeerAuth::{Off, Prefer, Require};
+        assert_eq!(station_lab_mode(None), Ok(false));
+        assert_eq!(station_lab_mode(Some("1".into())), Ok(true));
+        for v in ["0", "", "yes", "true"] {
+            let e = station_lab_mode(Some(v.into())).unwrap_err();
+            assert!(e.contains("OCEANMAIL_LAB_MODE must be 1 or unset"), "{e}");
+        }
+        for p in [Off, Prefer] {
+            let e = station_peer_auth_allowed(p, false).unwrap_err();
+            assert!(
+                e.starts_with(&format!("--peer-auth {p}: outside lab mode"))
+                    && e.contains("require"),
+                "{e}"
+            );
+        }
+        assert!(station_peer_auth_allowed(Require, false).is_ok());
+        for p in [Off, Prefer, Require] {
+            assert!(station_peer_auth_allowed(p, true).is_ok(), "{p}");
         }
     }
 
@@ -3987,6 +4166,7 @@ mod handoff_evidence_tests {
                 limits: InboundLimits::OFF,
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
+                approval: None,
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
                 fs::create_dir_all(d).unwrap();
@@ -5040,6 +5220,7 @@ mod inbound_limits_tests {
             limits,
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
+            approval: None,
         };
         for d in [spool.inbox(), spool.state(), spool.delivered()] {
             fs::create_dir_all(d).unwrap();
@@ -5625,5 +5806,66 @@ mod auth_note_tests {
             n,
             "peer_auth: the session ended before a version was agreed"
         );
+    }
+}
+
+#[cfg(test)]
+mod stale_enqueue_tmp_tests {
+    use super::*;
+
+    fn test_spool() -> Spool {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Spool {
+            root: std::env::temp_dir().join(format!(
+                "oceanmail-ocp-staletmp-{}-{nanos}",
+                std::process::id()
+            )),
+            sendmail: "/bin/false".into(),
+            policy: DeliveryPolicy::accept_all(),
+            limits: InboundLimits::OFF,
+            held_logged: Default::default(),
+            sendmail_timeout: Duration::from_secs(120),
+            approval: None,
+        }
+    }
+
+    fn write_aged(path: &Path, age: Duration) {
+        let f = fs::File::create(path).unwrap();
+        f.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    /// Station #131: a stale temp file goes, a fresh one (an `enqueue` that
+    /// may still be writing) and a queued item stay, per peer.
+    #[test]
+    fn sweep_removes_only_stale_enqueue_tmp() {
+        let spool = test_spool();
+        let hour = Duration::from_secs(3600);
+        for p in ["alpha", "bravo"] {
+            fs::create_dir_all(spool.out(p)).unwrap();
+        }
+        let a = spool.out("alpha");
+        write_aged(&a.join(".0000000000001-aaaa.tmp"), hour * 2);
+        write_aged(&a.join(".0000000000002-bbbb.tmp"), hour * 3);
+        write_aged(&a.join(".0000000000003-cccc.tmp"), Duration::from_secs(5));
+        write_aged(&a.join("0000000000004-dddd"), hour * 5);
+        let b = spool.out("bravo");
+        write_aged(&b.join(".0000000000005-eeee.tmp"), Duration::ZERO);
+
+        let swept = sweep_stale_enqueue_tmp(&spool, hour);
+        assert_eq!(swept, vec![("alpha".to_string(), 2)]);
+        let mut left: Vec<String> = fs::read_dir(&a)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec![".0000000000003-cccc.tmp", "0000000000004-dddd"]);
+        assert!(b.join(".0000000000005-eeee.tmp").exists());
+
+        // A second start finds nothing more to do.
+        assert!(sweep_stale_enqueue_tmp(&spool, hour).is_empty());
+        fs::remove_dir_all(&spool.root).unwrap();
     }
 }

@@ -203,6 +203,26 @@ class Progress(unittest.TestCase):
         self.assertIn("| c4-poor-attach-rs | poor | attach | 1 | 50% | 0 | 4 | 3 | 21 | 4 |", md)
         self.assertNotIn("| c4-old |", md.split("PROGRESS cost per run")[1])
 
+    def test_csv_header_has_every_readme_progress_field(self):
+        """Station #392: the README promises these PROGRESS fields in the CSV."""
+        r = result("c4-poor-attach-rs", 0)
+        r["progress"] = {"caller_sent": 0, "caller_received": 3, "caller_sessions": 2,
+                         "responder_sent": 4, "responder_received": 0, "responder_sessions": 2,
+                         "frames_on_link": 3, "bytes_on_link": 21, "parse_errors": 0,
+                         "extra_reverse_turns_max": 4}
+        _, rows = self.run_summarize([r])
+        cols = [k for k in rows[0] if k.startswith("progress_")]
+        self.assertEqual(cols, ["progress_caller_sent", "progress_caller_received", "progress_caller_sessions",
+                                "progress_responder_sent", "progress_responder_received",
+                                "progress_responder_sessions", "progress_frames_on_link",
+                                "progress_bytes_on_link", "progress_extra_reverse_turns_max"])
+        self.assertEqual(rows[0]["progress_caller_received"], "3")
+        self.assertEqual(rows[0]["progress_responder_sessions"], "2")
+        with open(os.path.join(HERE, "README.md")) as f:
+            readme = f.read()
+        for c in cols:
+            self.assertIn("`" + c[len("progress_"):], readme, c)
+
     def test_no_progress_table_without_progress_counts(self):
         md, rows = self.run_summarize([result("x", 0)])
         self.assertNotIn("PROGRESS", md)
