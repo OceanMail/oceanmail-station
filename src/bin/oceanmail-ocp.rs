@@ -1369,14 +1369,21 @@ struct Spool {
     /// Station #345 (ADR-016, gate OCP-10): with `--approval-db`, the inbox
     /// wants only items the approval store has approved. `None`: approval
     /// off, every admitted item is wanted.
-    approval: Option<ApprovalSelect>,
+    approval: Option<Approval>,
+}
+
+/// Approve before transit (`--approval-db`): the selection, and the
+/// database the session's progress and custody are recorded in (#358).
+struct Approval {
+    select: ApprovalSelect,
+    db: PathBuf,
 }
 
 /// Open the approval store for `--approval-db` (station #345). The schema
 /// is made if missing, so the Station's own service and this one can start
 /// in either order; a database that cannot be opened stops start-up rather
 /// than silently wanting everything.
-fn approval_select(db: Option<&str>) -> Result<Option<ApprovalSelect>, String> {
+fn approval_select(db: Option<&str>) -> Result<Option<Approval>, String> {
     let Some(db) = db else { return Ok(None) };
     let connection =
         rusqlite::Connection::open(db).map_err(|e| format!("--approval-db {db}: {e}"))?;
@@ -1384,14 +1391,77 @@ fn approval_select(db: Option<&str>) -> Result<Option<ApprovalSelect>, String> {
         .busy_timeout(Duration::from_secs(5))
         .map_err(|e| format!("--approval-db {db}: {e}"))?;
     approval_store::initialize(&connection).map_err(|e| format!("--approval-db {db}: {e}"))?;
-    Ok(Some(ApprovalSelect::new(connection)))
+    Ok(Some(Approval {
+        select: ApprovalSelect::new(connection),
+        db: PathBuf::from(db),
+    }))
 }
 
 impl Spool {
+    /// As [`Self::wants`], noting each wanted item in `wanted` when approval
+    /// is on, so the session's progress can be recorded after it (#358).
+    fn wants_noting(
+        &self,
+        e: &wire::OfferEntry,
+        wanted: &std::sync::Mutex<Vec<wire::Fingerprint>>,
+    ) -> bool {
+        let w = self.wants(e);
+        if w && self.approval.is_some() {
+            wanted.lock().unwrap_or_else(|p| p.into_inner()).push(e.fp);
+        }
+        w
+    }
+
     /// The inbox selection: with approval on, only approved items (station
     /// #345); a waiting, declined or unknown item is left on offer.
     fn wants(&self, e: &wire::OfferEntry) -> bool {
-        self.approval.as_ref().is_none_or(|a| a.wants(e))
+        self.approval.as_ref().is_none_or(|a| a.select.wants(e))
+    }
+
+    /// Station #358: after a session, record in the approval store how far
+    /// each item this session wanted got: bytes durably held, and CUSTODY 0
+    /// (stored) given. A failure is logged and changes nothing else: the
+    /// custody already given stands, and the next session records again.
+    fn record_transit(
+        &self,
+        store: &ItemStore,
+        wanted: &[wire::Fingerprint],
+        given: &[session::CustodyEvent],
+    ) {
+        let Some(approval) = &self.approval else {
+            return;
+        };
+        if wanted.is_empty() {
+            return;
+        }
+        let now = i64::try_from(oceanmail_station::ocp::unix_now()).unwrap_or(i64::MAX);
+        let result = rusqlite::Connection::open(&approval.db)
+            .and_then(|c| c.busy_timeout(Duration::from_secs(5)).map(|()| c))
+            .map_err(|e| e.to_string())
+            .and_then(|mut c| {
+                let mut changed = 0;
+                for fp in wanted {
+                    let id = hex(fp);
+                    let stored = given
+                        .iter()
+                        .any(|e| e.fp == id && e.status == session_stored());
+                    changed +=
+                        approval_store::record_transit(&mut c, fp, store.have(fp), stored, now)
+                            .map_err(|e| format!("{id}: {e}"))?;
+                }
+                Ok(changed)
+            });
+        match result {
+            Ok(0) => {}
+            Ok(n) => log(
+                "station",
+                &format!("approval store: {n} transit record(s) updated"),
+            ),
+            Err(e) => log(
+                "station",
+                &format!("approval store: transit not recorded ({e})"),
+            ),
+        }
     }
     fn out(&self, peer: &str) -> PathBuf {
         self.root.join("out").join(peer)
@@ -2767,7 +2837,8 @@ async fn answer(
         let adm = Admission::new(spool, store, peer);
         let admit = |e: &wire::OfferEntry| adm.admit(e);
         let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
-        let wants = |e: &wire::OfferEntry| spool.wants(e);
+        let wanted = std::sync::Mutex::new(Vec::new());
+        let wants = |e: &wire::OfferEntry| spool.wants_noting(e, &wanted);
         let inbox = Inbox {
             select: &wants,
             ..Inbox::admitting(store, &admit).checking(&check)
@@ -2782,6 +2853,8 @@ async fn answer(
         adm.finish("answered", admission_commits(rep.version, &rep.peer_auth));
         record_answer(spool, &rep);
         spool.note_givers(peer, &rep.custody_given);
+        let wanted = wanted.into_inner().unwrap_or_else(|p| p.into_inner());
+        spool.record_transit(store, &wanted, &rep.custody_given);
         last_call.insert(peer.to_string(), std::time::Instant::now());
         Duration::from_secs(600)
     };
@@ -2872,7 +2945,8 @@ async fn call_peer(
     let adm = Admission::new(spool, store, peer);
     let admit = |e: &wire::OfferEntry| adm.admit(e);
     let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
-    let wants = |e: &wire::OfferEntry| spool.wants(e);
+    let wanted = std::sync::Mutex::new(Vec::new());
+    let wants = |e: &wire::OfferEntry| spool.wants_noting(e, &wanted);
     let inbox = Inbox {
         select: &wants,
         ..Inbox::admitting(store, &admit).checking(&check)
@@ -2886,6 +2960,8 @@ async fn call_peer(
     };
     adm.finish("pulled", admission_commits(rep.version, &rep.peer_auth));
     record_call(spool, peer, &names, &items, &rep);
+    let wanted = wanted.into_inner().unwrap_or_else(|p| p.into_inner());
+    spool.record_transit(store, &wanted, &rep.custody_given);
     log(
         "station",
         &format!(

@@ -426,6 +426,65 @@ pub fn record_downloaded(
     apply(connection, account, fp, None, now_unix, |r| r.downloaded())
 }
 
+/// Station #358: record what an OCP session did with an offered item, for
+/// every account whose record of `fp` is approved or downloading. `held`
+/// is the bytes durably stored so far; `custody_stored` means this Station
+/// gave CUSTODY 0 (stored) for it. Returns how many records changed.
+///
+/// - Bytes held and more than last recorded: `download_in_progress` with
+///   that count (the first stored byte starts it; a resume only moves it
+///   forward).
+/// - CUSTODY 0: progress at the full size if not yet recorded, then
+///   `downloaded`, once. A repeated custody slip for an item already
+///   downloaded changes nothing.
+///
+/// `downloaded` means held and verified here, as CUSTODY 0 does (ADR-005):
+/// it says nothing about delivery to the recipient's mailbox. Declined,
+/// pending and unknown records are left alone. Each change is one evidence
+/// row with its time, all in one transaction.
+pub fn record_transit(
+    connection: &mut Connection,
+    fp: &Fingerprint,
+    held: u64,
+    custody_stored: bool,
+    now_unix: i64,
+) -> Result<usize, ApprovalError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let key = fingerprint_hex(fp);
+    let accounts: Vec<String> = tx
+        .prepare(
+            "SELECT account_id FROM delivery_approval_items \
+             WHERE fingerprint = ?1 ORDER BY account_id",
+        )?
+        .query_map(params![key], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut changed = 0;
+    for account in accounts {
+        let mut record = read_record(&tx, &account, &key)?;
+        let total = record.notice.message_bytes;
+        let last = match record.state() {
+            ItemState::Approved { .. } => None,
+            ItemState::DownloadInProgress { bytes_received, .. } => Some(bytes_received),
+            _ => continue,
+        };
+        let known = record.history.len();
+        if custody_stored {
+            if last != Some(total) {
+                record.progress(total, total)?;
+            }
+            record.downloaded()?;
+        } else if held > 0 && held <= total && last.is_none_or(|l| held > l) {
+            record.progress(held, total)?;
+        } else {
+            continue;
+        }
+        write_record(&tx, &account, &key, &record, known, None, now_unix)?;
+        changed += 1;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
 /// Re-evaluate every item of `account` still in `notice_received` against
 /// the stored policy. Only approves; returns the newly approved items.
 fn reevaluate(
@@ -1202,6 +1261,112 @@ mod tests {
         assert_eq!(newly, vec![FP_A]);
         // Another account's book does not approve ann's items.
         assert_eq!(rules(&c, "bob").unwrap(), AutoApproveRules::default());
+    }
+
+    /// Station #358: progress from the first stored byte, a resume only
+    /// moves forward, completion once on CUSTODY 0, with times; declined,
+    /// pending and other accounts' records are untouched.
+    #[test]
+    fn transit_records_progress_and_one_completion() {
+        let mut c = db();
+        for (account, fp) in [("ann", FP_A), ("bob", FP_A), ("ann", FP_B)] {
+            register(
+                &mut c,
+                account,
+                &fp,
+                &notice("x@y.test", 10),
+                &LIMITS,
+                WaitReason::Queued,
+                1,
+            )
+            .unwrap();
+        }
+        user_approve(&mut c, "ann", &FP_A, WaitReason::Queued, "ann", 2).unwrap();
+        user_decline(&mut c, "bob", &FP_A, "bob", 2).unwrap();
+        // ann's FP_B stays pending.
+
+        // Nothing held yet: nothing changes.
+        assert_eq!(record_transit(&mut c, &FP_A, 0, false, 3).unwrap(), 0);
+        // First stored bytes: downloading, for the approved record only.
+        assert_eq!(record_transit(&mut c, &FP_A, 4, false, 10).unwrap(), 1);
+        assert_eq!(
+            item(&c, "ann", &FP_A).unwrap().state(),
+            ItemState::DownloadInProgress {
+                by: ApprovedBy::User,
+                bytes_received: 4,
+                total_bytes: 10
+            }
+        );
+        // The same count again (a session that moved nothing) or less adds
+        // nothing; a resume moves it forward.
+        assert_eq!(record_transit(&mut c, &FP_A, 4, false, 11).unwrap(), 0);
+        assert_eq!(record_transit(&mut c, &FP_A, 2, false, 12).unwrap(), 0);
+        assert_eq!(record_transit(&mut c, &FP_A, 7, false, 20).unwrap(), 1);
+        // CUSTODY 0: progress at the full size, then downloaded.
+        assert_eq!(record_transit(&mut c, &FP_A, 0, true, 30).unwrap(), 1);
+        assert_eq!(
+            item(&c, "ann", &FP_A).unwrap().state(),
+            ItemState::Downloaded {
+                by: ApprovedBy::User,
+                total_bytes: 10
+            }
+        );
+        // A repeated custody slip adds no second completion.
+        assert_eq!(record_transit(&mut c, &FP_A, 10, true, 40).unwrap(), 0);
+        let trail = evidence(&c, "ann", &FP_A).unwrap();
+        let steps: Vec<_> = trail
+            .iter()
+            .map(|e| (e.to_state.as_str(), e.at_unix))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("notice_received", 1),
+                ("approved", 2),
+                ("download_in_progress", 10),
+                ("download_in_progress", 20),
+                ("download_in_progress", 30),
+                ("downloaded", 30),
+            ]
+        );
+        assert!(trail[2..].iter().all(|e| e.actor.is_none()));
+        assert_trail_matches(&c, "ann", &FP_A);
+        assert_eq!(names(&c, "bob", &FP_A), ["notice_received", "declined"]);
+        assert_eq!(names(&c, "ann", &FP_B), ["notice_received"]);
+        // Custody for an item no account approved changes nothing either.
+        assert_eq!(record_transit(&mut c, &FP_B, 10, true, 50).unwrap(), 0);
+        assert_eq!(
+            record_transit(&mut c, &[0x99; 16], 10, true, 50).unwrap(),
+            0
+        );
+    }
+
+    /// An item stored whole in one session goes straight from approved to
+    /// downloaded through one progress entry at its size.
+    #[test]
+    fn transit_completion_without_earlier_progress() {
+        let mut c = db();
+        register(
+            &mut c,
+            "ann",
+            &FP_A,
+            &notice("x@y.test", 10),
+            &LIMITS,
+            WaitReason::Queued,
+            1,
+        )
+        .unwrap();
+        user_approve(&mut c, "ann", &FP_A, WaitReason::Queued, "ann", 2).unwrap();
+        assert_eq!(record_transit(&mut c, &FP_A, 0, true, 5).unwrap(), 1);
+        assert_eq!(
+            names(&c, "ann", &FP_A),
+            [
+                "notice_received",
+                "approved",
+                "download_in_progress",
+                "downloaded"
+            ]
+        );
     }
 
     #[test]

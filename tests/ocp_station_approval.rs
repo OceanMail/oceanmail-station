@@ -230,6 +230,11 @@ async fn station_wants_only_approved_items_and_pulls_a_later_approval() {
     assert_eq!(c.end, SessionEnd::Complete);
     assert_eq!(c.custody, vec![Some(CustodyStatus::Stored), None, None]);
     assert_eq!(c.item_bytes_sent, items[0].data.len() as u64);
+    // #358: the approved item's record shows it arrived (custody 0); the
+    // others are untouched.
+    wait_state(&conn, &fps[0], "downloaded");
+    assert_eq!(state(&conn, &fps[1]), "notice_received");
+    assert_eq!(state(&conn, &fps[2]), "declined");
 
     // The waiting item is approved; the next session pulls it. The
     // declined one stays on offer, still unwanted.
@@ -238,10 +243,42 @@ async fn station_wants_only_approved_items_and_pulls_a_later_approval() {
     assert_eq!(c.end, SessionEnd::Complete);
     assert_eq!(c.custody, vec![Some(CustodyStatus::Stored), None]);
     assert_eq!(c.item_bytes_sent, items[1].data.len() as u64);
-    assert_eq!(
-        store::item(&conn, "ann", &fps[2]).unwrap().state().name(),
-        "declined"
-    );
+    wait_state(&conn, &fps[1], "downloaded");
+    assert_eq!(state(&conn, &fps[2]), "declined");
+    // Each arrival is one progress entry at the full size, then one
+    // completion, at the time the session ended; nothing claims more.
+    for fp in &fps[..2] {
+        let trail = store::evidence(&conn, "ann", fp).unwrap();
+        let names: Vec<_> = trail.iter().map(|e| e.to_state.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "notice_received",
+                "approved",
+                "download_in_progress",
+                "downloaded"
+            ]
+        );
+        assert!(trail[3].at_unix >= trail[1].at_unix && trail[3].actor.is_none());
+    }
+}
+
+fn state(conn: &Connection, fp: &oceanmail_station::ocp::wire::Fingerprint) -> &'static str {
+    store::item(conn, "ann", fp).unwrap().state().name()
+}
+
+/// The station records transit just after the session, so allow it a
+/// moment.
+fn wait_state(conn: &Connection, fp: &oceanmail_station::ocp::wire::Fingerprint, want: &str) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while state(conn, fp) != want {
+        assert!(
+            std::time::Instant::now() < end,
+            "state {} (want {want})",
+            state(conn, fp)
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
