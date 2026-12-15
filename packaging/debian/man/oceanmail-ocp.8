@@ -379,6 +379,24 @@ and
 run an unauthenticated session, and
 .B require
 refuses every session with ERROR 1.
+Outside lab mode
+.B station
+starts only with
+.BR require :
+with
+.B off
+or
+.B prefer
+and
+.B OCEANMAIL_LAB_MODE
+not set to 1 it exits at start-up with a message naming the policy
+(ADR-026 \(sc4).
+The packaged service passes
+.B OCP_PEER_AUTH
+from
+.IR /etc/default/oceanmail-ocp ,
+shipped as
+.BR require .
 Every custody record carries
 .B peer_auth
 .RB ( authenticated(\fIkey-id\fB) " or " unauthenticated ).
@@ -409,13 +427,27 @@ A second signal exits 1 at once.
 .B OCEANMAIL_TNC_HOST
 Host of the Mercury TNC.
 Loopback unless set; set it only in a laboratory with a shared modem.
+.TP
+.B OCEANMAIL_LAB_MODE
+.B 1
+is lab mode, where
+.B station
+also starts with
+.BR "\-\-peer-auth off" " or " prefer .
+Unset on every packaged Station; any other value fails start-up.
 .SH FILES
 .TP
 .I /etc/default/oceanmail-ocp
 Settings for
 .BR oceanmail-ocp.service :
 .B OCP_TNC_PORT
-(default 8300) and
+(default 8300),
+.B OCP_PEER_AUTH
+(default
+.BR require ;
+see
+.BR \-\-peer-auth )
+and
 .B OCP_OPTS
 (extra
 .B station

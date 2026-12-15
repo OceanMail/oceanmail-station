@@ -164,6 +164,9 @@ fn spawn(tag: &str, port: u16) -> Station {
         // No call of our own during the test.
         .args(["--poll-s", "3600", "--pull-s", "0", "--stop-grace-s", "2"])
         .args(["--sendmail", "/bin/false"])
+        // The fake peer runs an unauthenticated 0.2 session: lab mode, so
+        // the default `prefer` starts (station #278 / #340).
+        .env("OCEANMAIL_LAB_MODE", "1")
         .env_remove("OCEANMAIL_TNC_HOST")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
