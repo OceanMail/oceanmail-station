@@ -312,7 +312,7 @@ impl From<rusqlite::Error> for DepartureError {
     }
 }
 
-fn read_departure(
+pub(crate) fn read_departure(
     connection: &Connection,
     account_id: &str,
 ) -> rusqlite::Result<Option<Departure>> {

@@ -7,11 +7,11 @@
 //! with the two documented ADR-026 extensions:
 //!
 //! ```text
-//! prologue = caller HELLO (all fields except e)
+//! prologue = caller HELLO (all fields except e and tag)
 //! -> s                       (pre-message: caller link key, from the directory)
 //! <- s                       (pre-message: responder link key)
 //! -> e, es, ss, MixHash(OFFER), payload tag     (caller HELLO + OFFER turn)
-//! <- MixHash(responder HELLO), e, ee, se, payload tag
+//! <- MixHash(responder HELLO without e and tag), e, ee, se, payload tag
 //! Split() -> caller sends with c1, responder sends with c2
 //! ```
 //!
@@ -176,8 +176,9 @@ pub struct CallerHandshake {
 impl CallerHandshake {
     /// Build message 1 for a call to the Station whose link key is
     /// `responder_key` (from the directory). `caller_hello` is our HELLO
-    /// without the ephemeral field; `offer` is the OFFER sent in the same
-    /// turnaround.
+    /// without its `e` and `tag` fields (see
+    /// [`crate::wire::HelloAuth::hashed`]); `offer` is the OFFER sent in the
+    /// same turnaround.
     pub fn start(
         local: &LinkKey,
         responder_key: &[u8; KEY_LEN],
@@ -216,7 +217,7 @@ impl CallerHandshake {
     }
 
     /// Verify message 2 against the responder's HELLO (without its
-    /// ephemeral field). On success the peer has proven it holds the link
+    /// `e` and `tag` fields). On success the peer has proven it holds the link
     /// key we looked up, and the returned transport tags every later
     /// message.
     pub fn finish(
@@ -242,7 +243,7 @@ pub struct ResponderHandshake {
 impl ResponderHandshake {
     /// Check message 1. `caller_key` is the link key the directory holds for
     /// the Station and key id named in the caller's HELLO; `caller_hello` is
-    /// that HELLO without its ephemeral field.
+    /// that HELLO without its `e` and `tag` fields.
     pub fn accept(
         local: &LinkKey,
         caller_key: &[u8; KEY_LEN],
@@ -280,7 +281,7 @@ impl ResponderHandshake {
         Ok(Self { resp })
     }
 
-    /// Build message 2 over our HELLO (without its ephemeral field).
+    /// Build message 2 over our HELLO (without its `e` and `tag` fields).
     pub fn reply(
         mut self,
         responder_hello: &[u8],
