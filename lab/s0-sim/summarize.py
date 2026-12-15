@@ -218,6 +218,67 @@ def progress_table(rows):
     return out
 
 
+# Station #331, gate OCP-5 (ocp-draft §7.2): a drop-free 0.2 two-way session
+# completes in five radio turnarounds.
+TURN_LIMIT = 5
+
+
+def session_turns(r):
+    """Turns per session of the first hop (arm_c4 `attempts[].turns`), or
+    None for results written before station #331."""
+    att = (r.get("hop_results") or [{}])[0].get("attempts") or []
+    if not att or any("turns" not in x for x in att):
+        return None
+    return [x["turns"] for x in att]
+
+
+def turn_check(r):
+    """PASS / PASS (PROGRESS) / FAIL against TURN_LIMIT for a drop-free,
+    one-hop, two-way run; None for every other run (not what OCP-5 states)
+    or when no turns were recorded. A PROGRESS that goes out on its own costs
+    two turns in the count: the reverse turn and the turn back. So a session
+    over the limit passes as "PASS (PROGRESS)" when turns - 2 x PROGRESS sent
+    is within it; that is lenient, since a PROGRESS riding with other traffic
+    costs no turn."""
+    turns = session_turns(r)
+    if not turns or not r.get("return_workload") or r.get("drop_at") or r.get("hops") not in (None, 1):
+        return None
+    if len(turns) > 1:
+        return "FAIL (%d sessions)" % len(turns)
+    if (r.get("completion") or 0) < 1 or (r.get("return_completion") or 0) < 1:
+        return "FAIL (incomplete)"
+    if turns[0] <= TURN_LIMIT:
+        return "PASS"
+    p = (r.get("progress") or {}).get("extra_reverse_turns_max") or 0
+    return "PASS (PROGRESS)" if turns[0] - 2 * p <= TURN_LIMIT else "FAIL"
+
+
+def turns_table(rows):
+    """Markdown lines for turnarounds per session (station #331), for runs
+    that recorded them; none when there are none."""
+    rs = [r for r in rows if r.get("turns_per_session")]
+    if not rs:
+        return []
+
+    def v(x):
+        return "–" if x is None else str(x)
+    out = ["", "Radio turnarounds per session (gate OCP-5: a drop-free two-way session completes in %d; "
+           "a PROGRESS sent on its own adds two, shown separately):" % TURN_LIMIT, "",
+           "| Run | Profile | Workload | Seed | Drop at | Turns per session | PROGRESS sent | "
+           "Turns less 2 x PROGRESS | OCP-5 check |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    for r in sorted(rs, key=lambda x: x["run_id"]):
+        p = r.get("progress_extra_reverse_turns_max")
+        first = int(r["turns_per_session"].split()[0])
+        out.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            r["run_id"], r["profile"], r["workload"] + ("+ret-" + r["return_workload"]
+                                                        if r.get("return_workload") else ""),
+            r["seed"], "–" if not r["drop_at"] else "%d%%" % int(r["drop_at"] * 100),
+            r["turns_per_session"], v(p), "–" if not p else first - 2 * p,
+            r["turn_check"] or "not checked"))
+    return out
+
+
 PEER_AUTH_FIELDS = ("caller_sessions_03", "responder_sessions_03", "caller_handshake_bytes_per_session",
                     "responder_handshake_bytes_per_session", "caller_tags", "responder_tags",
                     "caller_tag_bytes", "responder_tag_bytes", "caller_item_tag_overhead_pct",
@@ -395,6 +456,9 @@ def main():
             "late_blocks": late_blocks(r),
             # station #329; absent in results written before it: shown as "–"
             **{"progress_" + k: (r.get("progress") or {}).get(k) for k in PROGRESS_FIELDS},
+            # station #331; absent in results written before it
+            "turns_per_session": " ".join(str(t) for t in session_turns(r) or []) or None,
+            "turn_check": turn_check(r),
             # station #312; absent in results written before it
             "hops": r.get("hops"), "return_workload": r.get("return_workload"),
             "return_completion": r.get("return_completion"),
@@ -465,6 +529,7 @@ def main():
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
     out += progress_table(rows)
+    out += turns_table(rows)
     out += peer_auth_tables(rows)
     out += calls_tables(calls)
     out += discarded_md(late)

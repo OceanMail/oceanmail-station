@@ -229,6 +229,55 @@ class Progress(unittest.TestCase):
         self.assertIn("progress_caller_sent", rows[0])
 
 
+class Turns(unittest.TestCase):
+    """Station #331 (gate OCP-5): turnarounds per session and the five-turn check."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    def two_way(self, run_id, turns, progress=None, seed=1, drop_at=None):
+        r = result(run_id, 0, seed=seed)
+        r.update(profile="moderate", workload="small", return_workload="small", return_completion=1.0,
+                 hops=1, drop_at=drop_at,
+                 hop_results=[{"attempts": [{"rc": 0, "wall_s": 1.0, "items_left": 0, "turns": t,
+                                             "turn_log": []} for t in turns]}])
+        if progress is not None:
+            r["progress"] = {"caller_sent": 0, "responder_sent": progress, "extra_reverse_turns_max": progress}
+        return r
+
+    def test_check_with_and_without_progress(self):
+        md, rows = self.run_summarize([
+            self.two_way("five", [5]),
+            self.two_way("seven", [7], seed=2),
+            self.two_way("seven-progress", [7], progress=1, seed=3),
+            self.two_way("nine-progress", [9], progress=1, seed=4),
+            self.two_way("two-sessions", [5, 3], seed=5),
+            self.two_way("dropped", [4, 6], seed=6, drop_at=0.5),
+        ])
+        by = {x["run_id"]: x for x in rows}
+        self.assertEqual(by["five"]["turn_check"], "PASS")
+        self.assertEqual(by["seven"]["turn_check"], "FAIL")
+        # a PROGRESS on its own adds a reverse turn and the turn back
+        self.assertEqual(by["seven-progress"]["turn_check"], "PASS (PROGRESS)")
+        self.assertEqual(by["nine-progress"]["turn_check"], "FAIL")
+        self.assertEqual(by["two-sessions"]["turn_check"], "FAIL (2 sessions)")
+        self.assertEqual(by["dropped"]["turn_check"], "")
+        self.assertEqual(by["dropped"]["turns_per_session"], "4 6")
+        table = md.split("Radio turnarounds per session")[1]
+        self.assertIn("| seven-progress | moderate | small+ret-small | 3 | – | 7 | 1 | 5 | PASS (PROGRESS) |", table)
+        self.assertIn("| seven | moderate | small+ret-small | 2 | – | 7 | – | – | FAIL |", table)
+        self.assertIn("| dropped | moderate | small+ret-small | 6 | 50% | 4 6 | – | – | not checked |", table)
+
+    def test_one_way_runs_are_not_checked_and_old_results_have_no_table(self):
+        one = self.two_way("one-way", [5])
+        del one["return_workload"]
+        md, rows = self.run_summarize([one, result("old", 0, seed=2)])
+        by = {x["run_id"]: x for x in rows}
+        self.assertEqual(by["one-way"]["turn_check"], "")
+        self.assertEqual(by["old"]["turns_per_session"], "")
+        self.assertNotIn("| old |", md.split("Radio turnarounds per session")[1])
+
+
 class PeerAuth(unittest.TestCase):
     """Station #312: peer-auth cost per run and off vs require, in the CSV and the report."""
 

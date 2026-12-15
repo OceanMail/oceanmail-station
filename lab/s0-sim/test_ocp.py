@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ocp  # noqa: E402
@@ -599,6 +600,37 @@ def hello03(station, key_id=b"lab-0123456789abcdef"):
 
 
 TAG = b"\xa5" * 16
+
+
+class TurnWatcher(unittest.TestCase):
+    """Station #331: one turn per stretch in which only one node is handed
+    bytes; its sender is the other node."""
+
+    class FakeProxy:
+        def __init__(self, steps):
+            self.steps, self.i = steps, 0
+
+        def counters(self):
+            v = self.steps[min(self.i, len(self.steps) - 1)]
+            return {"up": 0, "down": v}
+
+    def test_alternating_stretches_are_turns(self):
+        # down-byte totals per sample: N1 gets HELLO+OFFER, N0 the reply, N1
+        # ITEMs over two samples, N0 a CUSTODY and its ITEMs, N1 CUSTODY+BYE
+        n0 = [0, 0, 0, 40, 40, 40, 500, 500]
+        n1 = [0, 30, 30, 30, 900, 1800, 1800, 1820]
+        lab = type("Lab", (), {})()
+        lab.proxies = {"N0": {"data": self.FakeProxy(n0)}, "N1": {"data": self.FakeProxy(n1)}}
+        state = {}
+
+        def step(_):  # one sample per sleep; stop after the last
+            for p in (lab.proxies["N0"]["data"], lab.proxies["N1"]["data"]):
+                p.i += 1
+            if lab.proxies["N0"]["data"].i >= len(n0) - 1:
+                state["stop"] = True
+        with mock.patch.object(arm_c4.time, "sleep", step):
+            arm_c4.turn_watcher(lab, "N0", "N1", state)
+        self.assertEqual(state["turns"], [["N0", 30], ["N1", 40], ["N0", 1770], ["N1", 460], ["N0", 20]])
 
 
 class PeerAuthCost(unittest.TestCase):

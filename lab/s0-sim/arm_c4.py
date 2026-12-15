@@ -219,6 +219,38 @@ def _varint_bytes(n):
             return bytes(b)
 
 
+# Station #331 (gate OCP-5): radio turnarounds per session. Mercury hands a
+# node's data port only the peer's OCP bytes (its ARQ frames and ACKs never
+# reach the port), and OCP is half duplex: a side sends only after the
+# peer's turn ended (PROGRESS is the one exception). So one turn is a
+# maximal stretch in which only one node is handed bytes, and its sender is
+# the other node. Sampled every TURN_POLL_S; a Mercury turnaround takes
+# seconds, far longer than one sample.
+TURN_POLL_S = 0.1
+
+
+def turn_watcher(lab, src, dst, state):
+    """Record the turns of one session between `src` and `dst` in
+    state["turns"] as [sender, bytes] until state["stop"] is set."""
+    peer = {src: dst, dst: src}
+    last = {n: lab.proxies[n]["data"].counters()["down"] for n in (src, dst)}
+    runs = state.setdefault("turns", [])
+    while True:
+        stop = state.get("stop")
+        for n in (src, dst):
+            now = lab.proxies[n]["data"].counters()["down"]
+            if now > last[n]:
+                sender = peer[n]
+                if runs and runs[-1][0] == sender:
+                    runs[-1][1] += now - last[n]
+                else:
+                    runs.append([sender, now - last[n]])
+                last[n] = now
+        if stop:
+            return
+        time.sleep(TURN_POLL_S)
+
+
 def progress_cost(caller_logs, responder_logs, captures):
     """The run's PROGRESS cost: what each side sent and received (Rust logs),
     the PROGRESS bytes that reached a node (captures, all nodes), and
@@ -508,6 +540,9 @@ def main():
                 if a.start_jitter_s > 0:
                     time.sleep(random.Random(a.seed * 1000 + h * 10 + att).uniform(0, a.start_jitter_s))
                 t0 = time.time()
+                turn_state = {}
+                tw = threading.Thread(target=turn_watcher, args=(lab, src, dst, turn_state), daemon=True)
+                tw.start()
                 # own process group so a timeout also takes down the
                 # mercury_tnc.py caller that ocp.py send spawned
                 sender = [a.ocp_bin] if rust_caller else [sys.executable, os.path.join(HERE, "ocp.py")]
@@ -533,10 +568,15 @@ def main():
                         pass
                     sp.wait()
                 lab.wait_quiet(6, 300)
+                turn_state["stop"] = True
+                tw.join(10)
                 left = [f for f in os.listdir(os.path.join(dirs[src], "queue")) if not f.startswith(".")]
                 if a.return_workload:
                     left += [f for f in os.listdir(os.path.join(dirs[dst], "outbox")) if not f.startswith(".")]
-                attempts.append({"rc": rc, "wall_s": round(time.time() - t0, 1), "items_left": len(left)})
+                turns = turn_state.get("turns", [])
+                # station #331: turns of this session, and who sent each and how many bytes
+                attempts.append({"rc": rc, "wall_s": round(time.time() - t0, 1), "items_left": len(left),
+                                 "turns": len(turns), "turn_log": turns})
                 if not left:
                     break
                 if drop_state.get("reply") and att == 0:
