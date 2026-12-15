@@ -65,8 +65,18 @@ Station runs a Postfix policy service for this on a Unix socket
 kernel-reported peer uid is the Postfix user (`postfix`, or
 `OCEANMAIL_POSTFIX_UID`); anything else is closed unanswered, so no other
 local process can forge a binding. It records
-`(queue_id, sasl_username, sasl_method, time)` and always answers
-`action=DUNNO`: it never accepts, rejects or delays mail.
+`(queue_id, sasl_username, sasl_method, time)` and answers
+`action=DUNNO`: it never accepts or delays mail.
+
+**Departed accounts (ADR-015 §5).** Once an account's departure time has
+passed, a request authenticated as that account is answered
+`action=554 5.7.1 This account has left this Station and can no longer send mail from it`
+and nothing is recorded. This holds through grace and after it. Mail queued before
+the departure is not touched and keeps draining. If the departure can't be
+read, the answer is `DUNNO`, as when the Station is down. The account is matched as
+`sasl_username` gives it, exactly as the binding is, so the SASL backend must
+hand the login over in the same form the departure was set for (for example,
+all lowercase).
 
 Socket directory (the Debian package creates it when Postfix is installed):
 `install -d -o oceanmail -g postfix -m 2750 /var/spool/postfix/oceanmail`.
