@@ -1,6 +1,12 @@
-# OCP 0.1 in the Station (Rust, prototype)
+# OCP in the Station (Rust, prototype): 0.1, 0.2 and 0.3
 
-Status: **prototype (0.x).** `oceanmail-ocp station` (unit `oceanmail-ocp.service`) is the Station's only mail path since #93; UUCP was removed. The in-daemon responder below stays a lab switch, off by default. Wire format: `oceanmail-project` `docs/specifications/ocp-draft.md`. Wire-compatible with the Python S0 prototype `lab/s0-sim/ocp.py`.
+Status: **prototype (0.x).** `oceanmail-ocp station` (unit `oceanmail-ocp.service`) is the Station's only mail path since #93; UUCP was removed. The in-daemon responder below stays a lab switch, off by default. Wire format: `oceanmail-project` `docs/specifications/ocp-draft.md`.
+
+**Versions.** Each side's HELLO lists every version it speaks, up to `--max-version` (default `0.3`), and the session runs at the highest one both list (ocp-draft §4). A peer that lists only 0.1, such as the Python S0 prototype `lab/s0-sim/ocp.py`, still gets a 0.1 session, one-way as before; `tests/ocp_python_interop.rs` checks that. What each later version adds is in the spec, not restated here:
+
+- **0.2**: two-way exchange in one session (the caller pulls the responder's items after its own) and PROGRESS while receiving. [ocp-draft §7](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#7-ocp-02-two-way-exchange-progress).
+- **0.3**: peer authentication (ADR-026). A side lists 0.3 only when it can authenticate: link keys, `--peer-auth` not `off`, and for a caller the peer's key. Without keys a session is 0.2 as before. [ocp-draft §9](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#9-ocp-03-peer-authentication); this page's part is [Peer authentication](#peer-authentication-adr-026) and [Link keys (lab)](#link-keys-lab).
+- **0.3 broadcast FEC**: a codec and a shard store only; nothing sends or receives broadcasts yet. [ocp-draft §10](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#10-ocp-03-broadcast-fec-draft); this page's part is [Broadcast FEC](#broadcast-fec-station-372).
 
 Analogy: Mercury is the courier van that signs for every box; OCP is the packing list, the "send me these" note and the receipt slip.
 
@@ -15,7 +21,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 | `ocp/src/lib.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
 | `ocp/src/auth.rs` | OCP 0.3 peer-auth handshake (ADR-026); the session runs it when both HELLOs list 0.3 (#310) |
 | `ocp/src/keydir.rs` | Lab link keys for the handshake: made locally, lab mode only ([Link keys (lab)](#link-keys-lab)) |
-| `src/bin/oceanmail-ocp.rs` | CLI with `ocp.py`-compatible arguments: `send` (`--from-store` for a relay), `recv` (stdio), `listen` (TNC) |
+| `src/bin/oceanmail-ocp.rs` | CLI: the Station mail path (`station`, `enqueue`) and the lab sessions with `ocp.py`-compatible arguments (`send`, `recv`, `listen`); see [Command line](#command-line-oceanmail-ocp) |
 | `ocp/src/conformance.rs` | Every band, bounds and framing case of `lab/s0-sim/test_ocp.py`, run against the Rust responder and caller |
 | `ocp/src/robustness.rs` | 1000 damaged sessions each for responder and caller (fixed seed): no panic, session ends, ERROR last, no unverified custody |
 | `tests/ocp_python_interop.rs` | Rust ⇄ Python prototype over pipes, both directions, plus a 2-hop chain with a Rust relay (ignored by default; CI runs it) |
@@ -41,6 +47,64 @@ records its metadata.
 The caller rejects duplicate WANT indices and overlapping ranges before sending
 ITEM bytes. Accepted ITEM bytes are sent in bounded batches over the same
 reliable stream.
+
+## Command line (`oceanmail-ocp`)
+
+The source header of `src/bin/oceanmail-ocp.rs` is the full usage text; the binary prints only `usage: oceanmail-ocp send|recv|listen [options]; see the source header`. Every option takes a value (`--name value`), except `--stdio`.
+
+| Subcommand | Role | Used by |
+|---|---|---|
+| `station` | The Station's one TNC client: answers known peers and calls them, two-way | `oceanmail-ocp.service` (the mail path) |
+| `enqueue SPOOL PEER SENDER RECIPIENT...` | Wrap one message from stdin as an OCP mail item in `SPOOL/out/PEER` | Postfix `ocp` transport (pipe) |
+| `send` | One caller session | lab, S0 harness |
+| `recv` | One responder session on stdin/stdout | lab, S0 harness (under `mercury_tnc.py listen`) |
+| `listen` | Responder sessions forever on the Mercury TNC | lab |
+
+**Options for every session subcommand** (`station`, `send`, `recv`, `listen`):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--max-version 0.1\|0.2\|0.3` | `0.3` | highest version listed in our HELLO ([Versions](#ocp-in-the-station-rust-prototype-01-02-and-03)) |
+| `--progress-s N` | `300` | 0.2 and later: PROGRESS interval while receiving |
+| `--peer-auth off\|prefer\|require` | `prefer` | ADR-026 §4; `station` outside lab mode starts only with `require` ([Peer authentication](#peer-authentication-adr-026)) |
+| `--lab-keys DIR` | none | `send`, `recv`, `listen` only: lab link keys, made in DIR on first use. `station` refuses it |
+| `--band 0..3` | `1` | band in our HELLO |
+| `--max-item-bytes N` | `0` (no limit) | `recv`, `listen`, `station` only: largest item taken in; a larger one gets `CUSTODY 2`. `station` applies it in both directions; `send --inbox` has no limit |
+
+**`station`**:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--spool SPOOL` | required | spool root ([Spool layout](#spool-layout)) |
+| `--mycall NAME` | required | this Station's call sign |
+| `--tnc-port P` | required | Mercury TNC control port (data = P + 1) |
+| `--poll-s N` | `30` | how often it looks for queued mail and due pulls (at least 1) |
+| `--pull-s N` | `3600` | call a peer with no queued mail this long after the last call, to pull; `0`: call only with mail |
+| `--connect-attempts N` | `3` | connect tries per call |
+| `--sendmail PATH` | `/usr/sbin/sendmail` | hand-off to Postfix ([Inbound delivery policy](#inbound-delivery-policy)) |
+| `--stop-grace-s N` | `30` | on SIGTERM or SIGINT, how long a running session may finish before it ends as a link loss |
+| `--stale-tmp-s N` | `3600` | at start, delete `enqueue` temp files (`.NAME.tmp`) in `SPOOL/out/PEER` older than this |
+| `--max-peer-items`, `--max-peer-bytes`, `--max-total-items`, `--max-total-bytes`, `--min-free-bytes` | see [Inbound spool limits](#inbound-spool-limits) | |
+| `--station-conf FILE`, `--local-domains D,...`, `--accept-rcpt-domains D,...\|*`, `--peer-senders PEER=D+D,...` | see [Inbound delivery policy](#inbound-delivery-policy) | |
+
+Every session it runs is two-way when the peer speaks 0.2 or later: queued items go out, and the peer's offered items are pulled into `SPOOL/in`.
+
+**`enqueue`** takes positional arguments only (Postfix expands `${recipient}` to one argument each). It queues the item atomically (a `.NAME.tmp` file, then a rename) and exits 75 (tempfail) on any I/O error. `OCP_ENQUEUE_MAX_ITEM_BYTES` in `/etc/default/oceanmail-ocp` sets a size limit (station #135); see the source header.
+
+**`send`** (one caller session): `--mycall A`, `--tnc-port P --peer B` or `--stdio`, `--state DIR` (custody in `DIR/custody-received.jsonl`), and either `--queue DIR --sent DIR` (offer every file in the queue, move those with custody to `--sent`) or `--from-store DIR` (a relay: offer every verified item in the store, which keeps them; ocp-draft §5). Also `--sealing 0|1` (default `0`), `--guard-s N` (default `900`), `--connect-attempts N` (default `3`). 0.2: `--inbox DIR` wants every item the responder offers back and stores it there (custody in `custody-given.jsonl`); without it the responder's offer is read but nothing is wanted. Exit codes: 0 every item got custody, 1 some did not, 2 link broke, guard or protocol error, 3 no session, 5 ERROR exchange (version, sealing, band).
+
+**`recv`** (one responder session on stdin/stdout) and **`listen`** (forever, `--tnc-port P`): `--store DIR`, `--station NAME`, `--sealing 0|1` (default `0`), `--accept-bands 1,...` (default: the HELLO band), `--guard-s N` (default `900`). Custody given goes to `DIR/../custody-given.jsonl`. 0.2: `--outbox DIR --outbox-sent DIR2` offers every file in DIR back to the caller and moves those with custody to DIR2.
+
+### Spool layout
+
+`station` creates these under `--spool` (the packaged spool is `/var/spool/oceanmail/ocp`):
+
+| Path | What |
+|---|---|
+| `out/PEER/` | items queued for PEER by `enqueue`; a directory here is what makes PEER a known peer. `.NAME.tmp` is an `enqueue` write in progress |
+| `in/` | items pulled or received, and partial items being resumed (the item store) |
+| `delivered/` | hand-off markers per fingerprint: `<fp>` (done), `<fp>.handed`, `<fp>.pending`, `<fp>.rejected` (set aside), `<fp>.from` (sending peer) and `<fp>.offered` (`PEER SIZE`); see [Inbound delivery policy](#inbound-delivery-policy) and [Inbound spool limits](#inbound-spool-limits) |
+| `state/` | the JSON-lines evidence logs in [Station spool evidence records](#station-spool-evidence-records) |
 
 ## Daemon switch
 
