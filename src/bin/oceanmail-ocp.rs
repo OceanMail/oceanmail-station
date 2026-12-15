@@ -104,6 +104,13 @@
 //!     logs a count per peer: a crash between the write and the rename
 //!     leaves one behind (station #131). A younger one is left alone, as
 //!     `enqueue` may still be writing it.
+//!
+//! oceanmail-ocp mercury-check [MERCURY]   (default /usr/bin/mercury)
+//!     Station #205: compare the Mercury binary with the Station's pin
+//!     (packaging/mercury-pin.txt: version, git hash and the `mercury -l`
+//!     mode table). Exit 0 and one line naming the build when it matches;
+//!     exit 1 naming every difference when it does not. The packaged
+//!     oceanmail-ocp.service runs it before the link starts.
 //! ```
 //!
 //! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
@@ -178,7 +185,9 @@ where
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: oceanmail-ocp send|recv|listen [options]; see the source header");
+    eprintln!(
+        "usage: oceanmail-ocp send|recv|listen|station|enqueue|mercury-check [options]; see the source header"
+    );
     ExitCode::from(64)
 }
 
@@ -371,6 +380,22 @@ async fn main() -> ExitCode {
     let Some(mode) = argv.first() else {
         return usage();
     };
+    if mode == "mercury-check" {
+        let mercury = argv.get(1).map_or("/usr/bin/mercury", String::as_str);
+        if argv.len() > 2 {
+            return usage();
+        }
+        return match oceanmail_station::mercury_pin::check(std::path::Path::new(mercury)) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("oceanmail-ocp mercury-check: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if mode == "enqueue" {
         // Positional: Postfix expands ${recipient} to one argument each.
         return ExitCode::from(do_enqueue(&argv[1..]));
