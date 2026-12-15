@@ -316,6 +316,13 @@ fn jlog(path: &Path, rec: serde_json::Value) {
 /// its end; the record then starts on a new line, so only the torn line is
 /// unreadable. An error does not prove that nothing was written: a caller
 /// that retries can write the record twice.
+/// Write an empty marker file and make it durable: the file, then the
+/// directory that holds its name (station #218 item 2).
+fn write_synced(path: &Path, dir: &Path) -> std::io::Result<()> {
+    fs::File::create(path)?.sync_all()?;
+    fs::File::open(dir)?.sync_all()
+}
+
 fn try_jlog(path: &Path, mut rec: serde_json::Value) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     rec["ts"] = serde_json::json!(now());
@@ -1714,6 +1721,40 @@ impl Spool {
                 }
                 continue;
             }
+            // A pending marker without a done marker: an earlier hand-off
+            // started and its outcome was never recorded (crash or lost
+            // marker). Postfix may already hold the message. That is
+            // recorded first, before any check below can set the item
+            // aside, so an item Postfix may hold never ends as `set_aside`
+            // only (station #218 item 1).
+            let pending = self.delivered().join(format!("{fp}.pending"));
+            if pending.exists() {
+                let recorded = try_jlog(
+                    &self.exceptions_log(),
+                    serde_json::json!({"fp": fp, "evidence": "handoff_in_doubt"}),
+                );
+                if recorded.is_err() {
+                    // The marker is the only trace of the earlier attempt.
+                    // Wait for the log before anything can consume it.
+                    log(
+                        "deliver",
+                        &format!("{fp}: in doubt but not recorded; item waits"),
+                    );
+                    continue;
+                }
+                log("deliver", &format!("{fp}: earlier hand-off in doubt"));
+                // The record is synced, so the marker has done its job.
+                // Taking it away keeps a pass that does not hand the item
+                // over from recording it again. If it cannot be removed,
+                // the next pass records the item once more, which claims
+                // no more than the truth.
+                if let Err(e) = fs::remove_file(&pending) {
+                    log(
+                        "deliver",
+                        &format!("{fp}: cannot remove progress marker ({e})"),
+                    );
+                }
+            }
             let data = match store.read_complete(&fp_bytes) {
                 Ok(d) if oceanmail_station::ocp::wire::fingerprint(&d) == fp_bytes => d,
                 Ok(_) => {
@@ -1780,39 +1821,17 @@ impl Spool {
                     &format!("{fp}: will not hand over for {}", dropped.join(",")),
                 );
             }
-            let pending = self.delivered().join(format!("{fp}.pending"));
-            let in_doubt = pending.exists();
-            // Record intent first: if progress cannot be recorded, hand
-            // nothing to Postfix (no repeated copies on every pass).
-            if let Err(e) = fs::write(&pending, b"") {
+            // Record intent first, durably (station #218 item 2): if
+            // progress cannot be recorded, hand nothing to Postfix (no
+            // repeated copies on every pass), and a power cut after the
+            // hand-off must not lose the marker that says it may have
+            // happened.
+            if let Err(e) = write_synced(&pending, &self.delivered()) {
                 log(
                     "deliver",
                     &format!("cannot record delivery progress ({e}); hand-offs paused"),
                 );
                 return;
-            }
-            // A pending marker without a done marker: an earlier hand-off
-            // started and its outcome was never recorded (crash or lost
-            // marker). Postfix may already hold the message. Say so, then
-            // hand it over again: at-least-once, the item is never dropped.
-            if in_doubt {
-                let recorded = try_jlog(
-                    &self.exceptions_log(),
-                    serde_json::json!({"fp": fp, "evidence": "handoff_in_doubt"}),
-                );
-                if recorded.is_err() {
-                    // The marker is the only trace of the earlier attempt
-                    // and the retry would consume it. Wait for the log.
-                    log(
-                        "deliver",
-                        &format!("{fp}: in doubt but not recorded; hand-off waits"),
-                    );
-                    continue;
-                }
-                log(
-                    "deliver",
-                    &format!("{fp}: earlier hand-off in doubt; handing over again"),
-                );
             }
             match self.sendmail(&sender, &rcpts, &msg).await {
                 Ok(()) => {
@@ -1887,27 +1906,33 @@ impl Spool {
             .ok_or_else(|| SendError::Refused("no stdin".into()))?;
         let msg = msg.to_vec();
         // Only an exit code says what `sendmail` did. Without one (a
-        // failed write or wait, or the timeout, after which the child is
-        // killed, or a signal) Postfix may have queued the message: outcome
-        // unknown.
+        // failed wait, or the timeout, after which the child is killed, or
+        // a signal) Postfix may have queued the message: outcome unknown.
+        // A failed write is not an outcome yet: `sendmail` may have closed
+        // stdin to refuse the message, so stdin is dropped and its exit
+        // status decides (station #218 item 3).
         let run = async move {
-            stdin
-                .write_all(&msg)
-                .await
-                .map_err(|e| SendError::InDoubt(format!("write: {e}")))?;
+            let written = stdin.write_all(&msg).await;
             drop(stdin);
-            child
+            let st = child
                 .wait()
                 .await
-                .map_err(|e| SendError::InDoubt(format!("wait: {e}")))
+                .map_err(|e| SendError::InDoubt(format!("wait: {e}")))?;
+            Ok::<_, SendError>((written, st))
         };
         match tokio::time::timeout(self.sendmail_timeout, run).await {
             Err(_) => Err(SendError::InDoubt("timed out".into())),
             Ok(Err(e)) => Err(e),
-            Ok(Ok(st)) if st.success() => Ok(()),
             // Killed by a signal: it may have queued the message first.
-            Ok(Ok(st)) if st.code().is_none() => Err(SendError::InDoubt(format!("{st}"))),
-            Ok(Ok(st)) => Err(SendError::Refused(format!("exit {st}"))),
+            Ok(Ok((_, st))) if st.code().is_none() => Err(SendError::InDoubt(format!("{st}"))),
+            Ok(Ok((Ok(()), st))) if st.success() => Ok(()),
+            // Success without taking the whole message: it may have queued
+            // part of it. Claim nothing.
+            Ok(Ok((Err(e), st))) if st.success() => {
+                Err(SendError::InDoubt(format!("write: {e}; then {st}")))
+            }
+            Ok(Ok((Ok(()), st))) => Err(SendError::Refused(format!("exit {st}"))),
+            Ok(Ok((Err(e), st))) => Err(SendError::Refused(format!("exit {st} (write: {e})"))),
         }
     }
 }
@@ -4079,6 +4104,8 @@ mod handoff_evidence_tests {
         /// The fake sendmail reads the message, appends its arguments to
         /// `calls`, and exits with the number in `exit` (0 when absent).
         /// With a `sleep` file it sleeps that many seconds instead.
+        /// With a `noread` file it reads nothing and exits at once with the
+        /// number in it (station #218 item 3).
         fn new(tag: &str) -> Self {
             Self::with_policy(tag, DeliveryPolicy::accept_all())
         }
@@ -4098,7 +4125,8 @@ mod handoff_evidence_tests {
             fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\ncat >{0}/last\necho \"$@\" >>{0}/calls\n\
+                    "#!/bin/sh\n[ -f {0}/noread ] && exit \"$(cat {0}/noread)\"\n\
+                     cat >{0}/last\necho \"$@\" >>{0}/calls\n\
                      [ -f {0}/kill ] && kill -KILL $$\n\
                      [ -f {0}/sleep ] && exec sleep \"$(cat {0}/sleep)\"\n\
                      [ -f {0}/exit ] && exit \"$(cat {0}/exit)\"\nexit 0\n",
@@ -4277,6 +4305,81 @@ mod handoff_evidence_tests {
         assert_eq!(recs[0]["evidence"], "set_aside");
         assert_eq!(recs[0]["reason"], "fingerprint mismatch");
         assert_eq!(f.calls(), 0);
+    }
+
+    /// Station #218 item 1: an item with a `.pending` marker that is then
+    /// set aside is recorded in doubt first, so the evidence never says
+    /// only "set aside" for an item Postfix may hold. One record of each,
+    /// however many passes.
+    #[tokio::test]
+    async fn in_doubt_item_that_is_set_aside_is_recorded_in_doubt_first() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("doubt-aside");
+        let fp = f.mail();
+        fs::write(f.marker(&format!("{fp}.pending")), b"").unwrap();
+        fs::write(f.spool.inbox().join(&fp), b"changed on disk").unwrap();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 2, "{recs:?}");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert_eq!(recs[1]["evidence"], "set_aside");
+        assert_eq!(recs[1]["reason"], "fingerprint mismatch");
+        assert_eq!(f.calls(), 0);
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+    }
+
+    /// Station #218 item 3: a `sendmail` that refuses without reading
+    /// stdin, with an item larger than a pipe holds, is `handoff_failed`
+    /// (it took nothing), not in doubt.
+    #[tokio::test]
+    async fn a_sendmail_that_never_reads_stdin_is_refused() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("noread");
+        let body = format!("Message-ID: <big@a.test>\n\n{}\n", "x".repeat(256 * 1024));
+        let fp = f.hold(&mail_item(
+            "a@a.test",
+            &["b@b.test".into()],
+            body.as_bytes(),
+        ));
+        fs::write(f.spool.root.join("noread"), "75").unwrap();
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_failed");
+        assert!(
+            recs[0]["error"].as_str().unwrap().contains("75"),
+            "{recs:?}"
+        );
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        fs::remove_file(f.spool.root.join("noread")).unwrap();
+        f.pass().await;
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert_eq!(f.exceptions().len(), 1, "no in-doubt record");
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// A `sendmail` that exits 0 without reading the whole message may
+    /// have queued part of it: in doubt, never counted as handed over.
+    #[tokio::test]
+    async fn a_sendmail_that_succeeds_without_reading_is_in_doubt() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("noread0");
+        let body = format!("Message-ID: <big@a.test>\n\n{}\n", "x".repeat(256 * 1024));
+        let fp = f.hold(&mail_item(
+            "a@a.test",
+            &["b@b.test".into()],
+            body.as_bytes(),
+        ));
+        fs::write(f.spool.root.join("noread"), "0").unwrap();
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        assert!(!f.marker(&fp).exists());
     }
 
     /// A set-aside marker that cannot be written: nothing is recorded (the
