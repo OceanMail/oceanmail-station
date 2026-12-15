@@ -186,8 +186,11 @@ def discarded_md(late):
     return out
 
 
-PROGRESS_FIELDS = ("caller_sent", "responder_sent", "frames_on_link", "bytes_on_link",
-                   "extra_reverse_turns_max")
+# Every per-run PROGRESS figure the README promises in the CSV (station #392).
+# `parse_errors` stays out: it only explains a null frames/bytes figure.
+PROGRESS_FIELDS = ("caller_sent", "caller_received", "caller_sessions",
+                   "responder_sent", "responder_received", "responder_sessions",
+                   "frames_on_link", "bytes_on_link", "extra_reverse_turns_max")
 
 
 def blackout_table(runs):
