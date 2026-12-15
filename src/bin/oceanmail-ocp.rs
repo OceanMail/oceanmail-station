@@ -349,6 +349,18 @@ fn try_jlog(path: &Path, mut rec: serde_json::Value) -> std::io::Result<()> {
     res
 }
 
+/// The fingerprint a custody record names in hex, or `None` if it is not one.
+fn unhex_fp(s: &str) -> Option<wire::Fingerprint> {
+    let mut fp = wire::Fingerprint::default();
+    if s.len() != fp.len() * 2 || !s.is_ascii() {
+        return None;
+    }
+    for (b, pair) in fp.iter_mut().zip(s.as_bytes().chunks(2)) {
+        *b = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(fp)
+}
+
 fn hex(fp: &[u8]) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1420,8 +1432,12 @@ impl Spool {
 
     /// Station #358: after a session, record in the approval store how far
     /// each item this session wanted got: bytes durably held, and CUSTODY 0
-    /// (stored) given. A failure is logged and changes nothing else: the
-    /// custody already given stands, and the next session records again.
+    /// (stored) given. Every item given CUSTODY 0 is recorded too, wanted or
+    /// not: an item whose bytes were all held before this session is
+    /// finished without passing the selection. The store skips records that
+    /// are not approved or downloading. A failure is logged and changes
+    /// nothing else: the custody already given stands, and the next session
+    /// records again.
     fn record_transit(
         &self,
         store: &ItemStore,
@@ -1431,7 +1447,15 @@ impl Spool {
         let Some(approval) = &self.approval else {
             return;
         };
-        if wanted.is_empty() {
+        let mut fps = wanted.to_vec();
+        for e in given.iter().filter(|e| e.status == session_stored()) {
+            if let Some(fp) = unhex_fp(&e.fp) {
+                if !fps.contains(&fp) {
+                    fps.push(fp);
+                }
+            }
+        }
+        if fps.is_empty() {
             return;
         }
         let now = i64::try_from(oceanmail_station::ocp::unix_now()).unwrap_or(i64::MAX);
@@ -1440,7 +1464,7 @@ impl Spool {
             .map_err(|e| e.to_string())
             .and_then(|mut c| {
                 let mut changed = 0;
-                for fp in wanted {
+                for fp in &fps {
                     let id = hex(fp);
                     let stored = given
                         .iter()

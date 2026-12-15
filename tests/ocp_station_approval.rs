@@ -22,6 +22,7 @@ use oceanmail_station::delivery_approval::{store, Notice, SizeLimits, WaitReason
 use oceanmail_station::ocp::session::{
     call_exchange, CallerConfig, CallerReport, LinkSignals, OutItem, SessionEnd,
 };
+use oceanmail_station::ocp::store::ItemStore;
 use oceanmail_station::ocp::wire::{fingerprint, CustodyStatus};
 use rusqlite::Connection;
 
@@ -261,6 +262,45 @@ async fn station_wants_only_approved_items_and_pulls_a_later_approval() {
         );
         assert!(trail[3].at_unix >= trail[1].at_unix && trail[3].actor.is_none());
     }
+}
+
+/// Apollo's case on #494: every byte of an approved item arrived, but the
+/// session broke before CUSTODY. The next offer finds it held, so the
+/// station gives CUSTODY 0 without asking the selection; the record must
+/// still end at downloaded, not stay in progress.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_held_before_the_session_is_recorded_when_custody_is_given() {
+    let root = temp_root("held");
+    let db = root.join("station.db");
+    let items = [mail(2)];
+    let fp = fingerprint(&items[0].data);
+    let mut conn = register(&db, &items);
+    store::user_approve(&mut conn, "ann", &fp, WaitReason::Queued, "ann", 101).unwrap();
+    let inbox = ItemStore::open(root.join("spool").join("in")).unwrap();
+    inbox.write(&fp, 0, &items[0].data).unwrap();
+    let len = items[0].data.len() as u64;
+    store::record_transit(&mut conn, &fp, len, false, 150).unwrap();
+    assert_eq!(state(&conn, &fp), "download_in_progress");
+
+    let tnc = fake_tnc();
+    let _station = spawn(&root, tnc.port, Some(&db));
+    let mut link = connect(tnc);
+    let c = session(&mut link, &items).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(c.custody, vec![Some(CustodyStatus::Stored)]);
+    assert_eq!(c.item_bytes_sent, 0, "nothing sent again");
+    wait_state(&conn, &fp, "downloaded");
+    let trail = store::evidence(&conn, "ann", &fp).unwrap();
+    let names: Vec<_> = trail.iter().map(|e| e.to_state.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "notice_received",
+            "approved",
+            "download_in_progress",
+            "downloaded"
+        ]
+    );
 }
 
 fn state(conn: &Connection, fp: &oceanmail_station::ocp::wire::Fingerprint) -> &'static str {
