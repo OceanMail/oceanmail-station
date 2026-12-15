@@ -73,7 +73,10 @@ passed, a request authenticated as that account is answered
 `action=554 5.7.1 This account has left this Station and can no longer send mail from it`
 and nothing is recorded. This holds through grace and after it. Mail queued before
 the departure is not touched and keeps draining. If the departure can't be
-read, the answer is `DUNNO`, as when the Station is down.
+read, the answer is `DUNNO`, as when the Station is down. The account is matched as
+`sasl_username` gives it, exactly as the binding is, so the SASL backend must
+hand the login over in the same form the departure was set for (for example,
+all lowercase).
 
 Socket directory (the Debian package creates it when Postfix is installed):
 `install -d -o oceanmail -g postfix -m 2750 /var/spool/postfix/oceanmail`.

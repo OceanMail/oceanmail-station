@@ -20,7 +20,7 @@
 //! A message with no row, with rows naming more than one account, or whose
 //! row could also belong to another observed queue file with the same queue
 //! id, has no binding and never shows in an account view.
-use crate::account_grants::{load_departure, valid_account_id};
+use crate::account_grants::{read_departure, valid_account_id};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::HashMap,
@@ -170,10 +170,22 @@ pub fn decide(db: &Path, attributes: &HashMap<String, String>, now: i64) -> Poli
     {
         return PolicyDecision::Dunno;
     }
-    match load_departure(db, account) {
+    match read_departure_only(db, account) {
         Ok(Some(departure)) if departure.departed(now) => PolicyDecision::RejectDeparted,
         _ => PolicyDecision::Dunno,
     }
+}
+
+/// Read an account's departure without creating anything: no write
+/// transaction per submitted message. A database without the departure
+/// table has no departures, and the error reads as `DUNNO`.
+fn read_departure_only(
+    db: &Path,
+    account: &str,
+) -> rusqlite::Result<Option<crate::account_grants::Departure>> {
+    let connection = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    read_departure(&connection, account)
 }
 
 pub fn store_record(db: &Path, record: &SubmissionRecord, now: i64) -> rusqlite::Result<()> {
