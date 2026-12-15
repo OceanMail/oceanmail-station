@@ -961,7 +961,12 @@ impl OcpRecord {
                 }
                 PeerAuthStatus::Unauthenticated => v["peer_auth"] = json!("unauthenticated"),
             }
-            v["custody_text"] = json!(custody_text(auth, self.peer.as_deref()));
+            v["custody_text"] = json!(custody_text(
+                self.kind,
+                self.status,
+                auth,
+                self.peer.as_deref()
+            ));
         }
         if self.conflicts_with(message_id) {
             v["message_id_conflict"] = json!(true);
@@ -1166,18 +1171,49 @@ fn short_text(value: &Value, max: usize) -> Option<String> {
     (!s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)).then(|| s.to_string())
 }
 
-/// ADR-026 §6 wording for one custody record. Lab `send` records carry no
-/// peer name; the text then names none rather than invent one.
-fn custody_text(auth: &PeerAuthStatus, peer: Option<&str>) -> String {
-    match (auth, peer) {
-        (_, Some(peer)) => auth.custody_accepted_by(peer),
-        (PeerAuthStatus::Authenticated { key_id }, None) => {
-            format!("custody accepted by the peer holding link key {key_id} (authenticated)")
+/// ADR-026 §6 wording for one custody record, by direction and status.
+/// `CustodyReceived`: the peer (the next hop) answered for our item.
+/// `CustodyGiven`: this Station answered for the peer's item. Only status 0
+/// (stored, fingerprint verified) is worded as accepted custody; 1 and 2
+/// say what happened instead. An unauthenticated peer is only "a peer
+/// claiming" its name. Lab `send` records carry no peer name; the text
+/// then names none rather than invent one.
+fn custody_text(
+    kind: OcpKind,
+    status: Option<u8>,
+    auth: &PeerAuthStatus,
+    peer: Option<&str>,
+) -> String {
+    let (who, proof) = match (auth, peer) {
+        (PeerAuthStatus::Authenticated { .. }, Some(p)) => (p.to_string(), "authenticated"),
+        (PeerAuthStatus::Authenticated { key_id }, None) => (
+            format!("the peer holding link key {key_id}"),
+            "authenticated",
+        ),
+        (PeerAuthStatus::Unauthenticated, Some(p)) => {
+            (format!("a peer claiming {p}"), "not authenticated")
         }
         (PeerAuthStatus::Unauthenticated, None) => {
-            "custody accepted by an unnamed peer (not authenticated)".to_string()
+            ("an unnamed peer".to_string(), "not authenticated")
         }
-    }
+    };
+    let what = match (kind, status) {
+        (OcpKind::CustodyReceived, Some(0)) => format!("custody accepted by {who}"),
+        (OcpKind::CustodyReceived, Some(1)) => {
+            format!("{who} reported a fingerprint mismatch: bytes discarded, no custody")
+        }
+        (OcpKind::CustodyReceived, Some(2)) => format!("{who} refused custody"),
+        (OcpKind::CustodyGiven, Some(0)) => format!("custody accepted from {who}"),
+        (OcpKind::CustodyGiven, Some(1)) => {
+            format!("fingerprint mismatch on the item from {who}: bytes discarded, no custody")
+        }
+        (OcpKind::CustodyGiven, Some(2)) => format!("this Station refused custody from {who}"),
+        (_, other) => format!(
+            "custody status {} with {who}: not custody",
+            other.map_or("unknown".to_string(), |s| s.to_string())
+        ),
+    };
+    format!("{what} ({proof})")
 }
 
 /// `None` for any line that is not a well-formed record of `kind`.
@@ -2138,35 +2174,88 @@ mod tests {
 
     /// Station #277 (ADR-026 §6): each OCP custody record says whether the
     /// peer proved its link key. A record from before #311, or one whose
-    /// field does not parse, never reads as authenticated.
+    /// field does not parse, never reads as authenticated. Only a stored
+    /// record (status 0) is worded as accepted custody, and the wording
+    /// follows the direction: the next hop took our item, or we took the
+    /// peer's.
     #[test]
     fn ocp_custody_records_show_peer_auth() {
-        let rec = |extra: Value| {
-            let mut v = json!({"peer": "WKRP", "fp": "aa11", "status": 0, "ts": 10.0});
+        let rec = |kind: OcpKind, status: u8, extra: Value| {
+            let mut v = json!({"peer": "WKRP", "fp": "aa11", "status": status, "ts": 10.0});
             if let Value::Object(m) = extra {
                 v.as_object_mut().unwrap().extend(m);
             }
             let line = v.to_string();
-            parse_ocp_line(line.as_bytes(), OcpKind::CustodyGiven)
+            parse_ocp_line(line.as_bytes(), kind)
                 .unwrap()
                 .trail_json(MID)
         };
+        let authed = || json!({"peer_auth": "authenticated(wkrp-2026)"});
+        let plain = || json!({"peer_auth": "unauthenticated"});
+        use OcpKind::{CustodyGiven as Given, CustodyReceived as Received};
 
-        let authed = rec(json!({"peer_auth": "authenticated(wkrp-2026)"}));
-        assert_eq!(authed["peer_auth"], "authenticated");
-        assert_eq!(authed["peer_key_id"], "wkrp-2026");
+        let r = rec(Received, 0, authed());
+        assert_eq!(r["peer_auth"], "authenticated");
+        assert_eq!(r["peer_key_id"], "wkrp-2026");
         assert_eq!(
-            authed["custody_text"],
+            r["custody_text"],
             "custody accepted by WKRP (authenticated)"
         );
 
-        let plain = rec(json!({"peer_auth": "unauthenticated"}));
-        assert_eq!(plain["peer_auth"], "unauthenticated");
-        assert!(plain.get("peer_key_id").is_none());
+        let r = rec(Received, 0, plain());
+        assert_eq!(r["peer_auth"], "unauthenticated");
+        assert!(r.get("peer_key_id").is_none());
         assert_eq!(
-            plain["custody_text"],
+            r["custody_text"],
             "custody accepted by a peer claiming WKRP (not authenticated)"
         );
+
+        // Direction: in custody-given, WKRP sent and this Station took it.
+        for (kind, status, extra, text) in [
+            (
+                Given,
+                0,
+                authed(),
+                "custody accepted from WKRP (authenticated)",
+            ),
+            (
+                Given,
+                0,
+                plain(),
+                "custody accepted from a peer claiming WKRP (not authenticated)",
+            ),
+            // Not stored: never worded as accepted custody, auth kept.
+            (
+                Received,
+                2,
+                authed(),
+                "WKRP refused custody (authenticated)",
+            ),
+            (
+                Received,
+                1,
+                plain(),
+                "a peer claiming WKRP reported a fingerprint mismatch: bytes discarded, \
+                 no custody (not authenticated)",
+            ),
+            (
+                Given,
+                2,
+                authed(),
+                "this Station refused custody from WKRP (authenticated)",
+            ),
+            (
+                Given,
+                1,
+                authed(),
+                "fingerprint mismatch on the item from WKRP: bytes discarded, no custody \
+                 (authenticated)",
+            ),
+        ] {
+            let r = rec(kind, status, extra);
+            assert_eq!(r["custody_text"], text, "{kind:?} {status}");
+            assert!(r["peer_auth"].is_string(), "{kind:?} {status}");
+        }
 
         // Legacy (no field), garbled, and an over-long key id.
         let long = format!("authenticated({})", "k".repeat(MAX_OCP_FIELD_BYTES + 1));
@@ -2176,7 +2265,7 @@ mod tests {
             json!({"peer_auth": 7}),
             json!({"peer_auth": long}),
         ] {
-            let r = rec(extra.clone());
+            let r = rec(Received, 0, extra.clone());
             assert_eq!(r["peer_auth"], "unauthenticated", "{extra}");
             assert!(r.get("peer_key_id").is_none(), "{extra}");
         }
@@ -2185,7 +2274,7 @@ mod tests {
         let line = json!({"fp": "aa11", "status": 0, "ts": 1.0,
                           "peer_auth": "authenticated(k1)"})
         .to_string();
-        let r = parse_ocp_line(line.as_bytes(), OcpKind::CustodyReceived)
+        let r = parse_ocp_line(line.as_bytes(), Received)
             .unwrap()
             .trail_json(MID);
         assert_eq!(

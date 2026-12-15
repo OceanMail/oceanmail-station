@@ -160,10 +160,16 @@ never writes to the spool.
   written before station #311 has no `peer_auth` field and reads as
   `unauthenticated`, as does one whose field does not parse or whose key id is
   over 256 bytes or holds a control character: the API never claims a check
-  the record cannot show. `custody_text` gives the ADR-026 wording,
-  "custody accepted by WKRP (authenticated)" or "custody accepted by a peer
-  claiming WKRP (not authenticated)"; a record without a peer name (lab
-  `send`) names none. `handed_to_postfix` records carry neither field.
+  the record cannot show. `custody_text` gives the ADR-026 §6 wording by
+  direction and status. Only a stored record (status 0) says custody was
+  accepted: in `custody-received.jsonl` "custody accepted by WKRP
+  (authenticated)" or "custody accepted by a peer claiming WKRP (not
+  authenticated)"; in `custody-given.jsonl`, where WKRP sent and this Station
+  took the item, "custody accepted from WKRP …". Status 1 says the
+  fingerprint did not match and the bytes were discarded, and status 2 says
+  who refused custody; neither is worded as accepted. A record without a
+  peer name (lab `send`) names none. `handed_to_postfix` records carry
+  neither field.
 - **Message-ID conflict.** A record joined by fingerprint whose own
   `message_id` is present and differs from the Message-ID asked for names a
   different message. It is still listed, with `message_id_conflict: true`,
