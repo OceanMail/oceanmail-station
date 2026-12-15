@@ -188,6 +188,14 @@ for c in "$A" "$B"; do
         'journalctl -u oceanmail-ocp --no-pager -o cat | grep -q ": listening"'
     docker exec "$c" ss -tnp | tee "$EV/tnc-${c#om-e2e-}.txt" | grep -q oceanmail-ocp || fail "oceanmail-ocp in $c not connected to its lab modem"
 done
+for c in "$A" "$B"; do
+    # Station #205: the installed Mercury is the pinned build (version, git,
+    # mode table); the unit's ExecStartPre ran the same check at start.
+    docker exec "$c" oceanmail-ocp mercury-check /usr/bin/mercury | tee "$EV/mercury-check-${c#om-e2e-}.txt" \
+        || fail "installed Mercury in $c does not match packaging/mercury-pin.txt"
+    docker exec "$c" sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep -q "matches the pin"' \
+        || fail "oceanmail-ocp.service in $c did not run the Mercury pin check at start"
+done
 printf 'PASS: packaged oceanmail-ocp services connected to the lab modem\n'
 
 # One TNC client per Station answers and places calls. Each session's end
