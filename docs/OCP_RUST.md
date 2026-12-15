@@ -330,6 +330,22 @@ The policy acts on the envelope (the `from` and `rcpt` lines of the mail item), 
 
 **Per peer.** An item counts for each peer that offered it (`.offered`) or gave custody of it (`.from`, above). As with the delivery policy, this is the link-level peer name and is not authenticated (project #89). Several items in one OFFER add up: each wanted item counts against the next. If the store or the free space cannot be read, every new item in that session is refused, and the reason says so.
 
+## Approve before transit (station #345)
+
+`oceanmail-ocp station --approval-db PATH` wants only the items the Station's approval store has approved (ADR-016 sections 4-5, gate OCP-10). `PATH` is the Station state database (the packaged `oceanmail-station` service's `OCEANMAIL_STATE_DB`, `/var/lib/oceanmail-station/station.db`), the one the [approve-before-transit API](DELIVERY_APPROVAL_API.md) writes. On every OFFER, in both directions (a peer calling this Station, and the items a peer offers back when this Station calls), each entry is looked up with `delivery_approval::select::ApprovalSelect`. It is wanted only when its fingerprint is registered for an account, the item is approved or downloading (so a broken transfer resumes), and the offered size is the notice's size.
+
+- A waiting or declined item, an unknown fingerprint or a size mismatch gets no WANT and no CUSTODY. It stays on offer, and the sender keeps it queued.
+- The store is read on every OFFER, so an approval applies from the next session: the peer's next offer of the item is wanted.
+- A store error or a lock that cannot be taken counts as not approved, so the Station fails closed and wants nothing it cannot check.
+- A database that cannot be opened, or whose approval tables cannot be made, stops start-up with an error naming `--approval-db`. It never silently wants everything.
+- Inbound spool limits and the content check still apply to an approved item.
+
+**Default: off.** Without `--approval-db`, every admitted item is wanted, as before. That is the behaviour for the S0 `c4-rust` runs and other lab runs. It is also the behaviour for the packaged Station for now, because nothing registers notices for incoming items yet. With approval on, a Station would want nothing at all. Turning it on in the package (`OCP_OPTS="--approval-db /var/lib/oceanmail-station/station.db"`) also needs the `oceanmail-ocp` service to have write access to that database.
+
+The start-up log says which mode is in use: `approve before transit: on (PATH): only approved items are wanted`, or `approve before transit: off (no --approval-db): every admitted item is wanted`.
+
+Tests: `tests/ocp_station_approval.rs` runs the real `station` process against a fake TNC, with the test as the calling peer. With approval on, one approved, one waiting and one declined item give custody for the approved item only. After the waiting item is approved, the next session pulls it, and the declined one is still not wanted. Without `--approval-db`, all three are pulled, and a database that cannot be opened stops start-up. `tests/approve_before_transit.rs` covers the same selection over an in-process session.
+
 ## Forward error correction crate (station #371)
 
 OCP 0.3 FEC uses Reed-Solomon erasure coding from the `reed-solomon-simd` crate (Leopard-RS algorithm, GF(2^16), O(n log n)), chosen in the squad-ops proposal `situation-room/proposals/fec-raptorq-replacement.md` (owner-approved) instead of RaptorQ, which the patent register bars. The crate is MIT AND BSD-3-Clause and is pinned exactly (`=3.1.0`, ADR-028 rule 2). The OCP encoder and decoder built on it are `ocp::fec` (below).
