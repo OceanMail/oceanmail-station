@@ -495,4 +495,139 @@ const text = (n) => (n.children.length ? n.children.map((c) => c.textContent).jo
             serde_json::json!({ "hidden": true, "items": 0, "token": false, "forgotten": true, "pairShown": true })
         );
     }
+
+    /// Station #129: "Signed in" only when the Station confirms the session
+    /// (200, or 403 with no Station permissions yet). No answer (status 0),
+    /// a 5xx or any other status shows an unconfirmed state, keeps the
+    /// token, keeps sign-out, and leaves the account screens locked without
+    /// asking for them. A 401 still drops the token. Runs `showSession` in
+    /// Node with fetch and the DOM stubbed, as the test above.
+    #[test]
+    fn session_shows_signed_in_only_when_the_station_confirms_it() {
+        const HARNESS: &str = r##"
+const vm = require("vm");
+const fs = require("fs");
+const nodes = {};
+function make(tag) {
+  return { tag, hidden: false, value: "", textContent: "", children: [], listeners: {},
+    addEventListener(t, f) { this.listeners[t] = f; }, append(...c) { this.children.push(...c); },
+    replaceChildren(...c) { this.children = c; } };
+}
+const $ = (id) => nodes[id] || (nodes[id] = make(id));
+const calls = [];
+let answers = [];
+const store = {};
+const ctx = {
+  document: { getElementById: $, createElement: make, addEventListener() {} },
+  sessionStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; }, removeItem: (k) => { delete store[k]; } },
+  fetch: async (route, opts) => {
+    calls.push(route);
+    const [status, data] = answers.shift() || [200, {}];
+    if (status === 0) throw new TypeError("Failed to fetch");
+    return { status, json: async () => data };
+  },
+  window: {}, console, Date, encodeURIComponent,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+(async () => {
+  const out = {};
+  ctx.showPaired({ label: "Bridge tablet", deviceId: "dev-1" }, "ab");
+  for (const status of [200, 403, 0, 500, 503, 404, 401]) {
+    store["oceanmail-station-device-token"] = "tok";
+    $("accounts").hidden = true;
+    calls.length = 0;
+    answers = [[status, {}], [200, { account_grants: [] }]];
+    await ctx.showSession(1700000000);
+    out[status] = {
+      text: $("session-state").textContent,
+      token: "oceanmail-station-device-token" in store,
+      signOut: !$("sign-out").hidden,
+      accountsShown: !$("accounts").hidden,
+      calls: calls.length,
+    };
+  }
+  process.stdout.write(JSON.stringify(out));
+})();
+"##;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let child = Command::new("node")
+            .args(["-e", HARNESS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(err) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "node is required in CI: {err}"
+                );
+                eprintln!("skipping: node not available ({err})");
+                return;
+            }
+        };
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(APP_JS.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        // Confirmed: signed in, and the accounts are read (a second call).
+        for status in ["200", "403"] {
+            let s = &out[status];
+            assert!(
+                s["text"].as_str().unwrap().starts_with("Signed in until "),
+                "{status}: {s}"
+            );
+            assert_eq!(
+                (&s["token"], &s["signOut"], &s["accountsShown"], &s["calls"]),
+                (
+                    &serde_json::json!(true),
+                    &serde_json::json!(true),
+                    &serde_json::json!(true),
+                    &serde_json::json!(2)
+                ),
+                "{status}: {s}"
+            );
+        }
+        assert!(out["403"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("No Station permissions yet."));
+        // Unconfirmed: never "Signed in", token and sign-out kept, accounts
+        // locked and not even asked for.
+        for (status, text) in [
+            ("0", "Station not reachable; session not confirmed."),
+            ("500", "Station answered 500; session not confirmed."),
+            ("503", "Station answered 503; session not confirmed."),
+            ("404", "Station answered 404; session not confirmed."),
+        ] {
+            assert_eq!(
+                out[status],
+                serde_json::json!({
+                    "text": text, "token": true, "signOut": true,
+                    "accountsShown": false, "calls": 1,
+                }),
+                "{status}"
+            );
+        }
+        // 401: the token is dropped and the page is signed out.
+        assert_eq!(
+            out["401"],
+            serde_json::json!({
+                "text": "Not signed in", "token": false, "signOut": false,
+                "accountsShown": false, "calls": 1,
+            })
+        );
+    }
 }
