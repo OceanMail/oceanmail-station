@@ -605,7 +605,10 @@ async fn link_cut_at_every_frame_boundary() {
     // Two items each way, each more than one ITEM chunk, so cuts land
     // between chunks of one item and between items.
     let up = vec![mk(&mut rng, 20_000), mk(&mut rng, 9_000)];
-    let down = vec![mk(&mut rng, 17_000), mk(&mut rng, 5_000)];
+    let down = vec![mk(&mut rng, 17_000), mk(&mut rng, 9_000)];
+    for it in up.iter().chain(&down) {
+        assert!(it.data.len() > wire::ITEM_CHUNK, "{} B item", it.data.len());
+    }
 
     // Clean reference session: learn the frame boundaries of each direction.
     let clean = clean_streams(&up, &down).await;

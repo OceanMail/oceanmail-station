@@ -195,6 +195,34 @@ PROGRESS_FIELDS = ("caller_sent", "caller_received", "caller_sessions",
                    "frames_on_link", "bytes_on_link", "extra_reverse_turns_max")
 
 
+def blackout_plan(r):
+    """A run's planned seeded blackouts as text ("27% 900s, 81% 900s"), or
+    "" for a run without a schedule (station #215)."""
+    return ", ".join("%d%% %ds" % (round(100 * b["at"]), b["blackout_s"]) for b in r.get("blackout_schedule") or [])
+
+
+def blackout_table(runs):
+    """Runs with a seeded blackout schedule (station #215, gate SIM-3), kept
+    out of the clean-run tables above and shown here, one row per run."""
+    rs = [r for r in runs if r.get("blackout_schedule")]
+    if not rs:
+        return []
+    out = ["", "Seeded blackout schedule (`arm_c4.py --blackouts`; at = share of the receiver's bytes):", "",
+           "| Run | Profile | Workload | Seed | Planned (at, s) | Fired | Completion | "
+           "Item bytes the receiver got twice | Attempts |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    for r in sorted(rs, key=lambda x: (x["arm"], x["profile"], x["workload"], x["seed"])):
+        plan = blackout_plan(r)
+        hops = r.get("hop_results") or []
+        out.append("| %s | %s | %s | %d | %s | %d | %s | %s | %s |" % (
+            r["run_id"], r["profile"], r["workload"], r["seed"], plan,
+            len((r.get("drop") or {}).get("blackouts") or []),
+            "–" if r.get("completion") is None else "%.0f%%" % (100 * r["completion"]),
+            "–" if r.get("resent_item_bytes_received") is None else r["resent_item_bytes_received"],
+            len(hops[0].get("attempts", [])) if hops else "–"))
+    return out
+
+
 def progress_table(rows):
     """Markdown lines for the OCP 0.2 PROGRESS cost per run (station #329,
     spec §7.3), for runs where a side logged PROGRESS counts (Rust OCP); none
@@ -313,10 +341,11 @@ def peer_auth_tables(rows):
         return "–" if x is None else (fmt(x, d) if d is not None else str(x))
 
     def scen(r):
-        return "%s/%s%s h%s%s" % (r["profile"], r["workload"],
+        return "%s/%s%s h%s%s%s" % (r["profile"], r["workload"],
                                   "+ret-" + r["return_workload"] if r.get("return_workload") else "",
                                   r.get("hops", "–"),
-                                  " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "")
+                                  " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "",
+                                  " blackouts " + r["blackout_plan"] if r.get("blackout_plan") else "")
     out = ["", "Peer authentication cost per run (OCP 0.3, ADR-026; Rust to Rust; handshake = HELLO "
            "handshake fields + the 0.3 version entry; ADR-026 estimated ~50 B per side and 16 B per message):", "",
            "| Run | Policy | Scenario | Seed | 0.3 sessions caller / responder | Handshake B per session caller / "
@@ -441,7 +470,13 @@ def main():
     for r in runs:
         rows.append({
             "run_id": r["run_id"], "arm": r["arm"], "profile": r["profile"], "workload": r["workload"],
-            "seed": r["seed"], "drop_at": r.get("drop_at"), "mails": r["mail_count"],
+            "seed": r["seed"], "drop_at": r.get("drop_at"),
+            # station #215: blackouts planned by a seeded schedule (0 = none)
+            "blackouts": len(r.get("blackout_schedule") or []),
+            "blackouts_fired": len((r.get("drop") or {}).get("blackouts") or []),
+            # the whole plan, so runs with other plans are never paired (#485 review)
+            "blackout_plan": blackout_plan(r),
+            "mails": r["mail_count"],
             "payload_bytes": r["payload_bytes"], "object_bytes": r["object_bytes"],
             "completion": r.get("completion"), "duplicates": r.get("duplicates"),
             "airtime_total_s": (r.get("total") or {}).get("airtime_total_s"),
@@ -473,7 +508,7 @@ def main():
             w.writerows(rows)
     groups = defaultdict(list)
     for r in rows:
-        if r["drop_at"]:
+        if r["drop_at"] or r["blackouts"]:
             continue
         groups[(r["arm"], r["profile"], r["workload"])].append(r)
     out = ["**SIMULATOR RESULTS (S0, no radio). Not on-air evidence.**", "",
@@ -491,7 +526,7 @@ def main():
     # mixed workload: per (arm, profile, seed) sum airtime / sum delivered KB over all four workloads
     mixed = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, 0]))
     for r in runs:
-        if r.get("drop_at") or r.get("completion") is None:
+        if r.get("drop_at") or r.get("blackout_schedule") or r.get("completion") is None:
             continue
         key = (r["arm"], r["profile"])
         m = mixed[key][r["seed"]]
@@ -510,7 +545,7 @@ def main():
                                                         fmt(max(vals), 2) if vals else "–"))
     drops = [r for r in rows if r["drop_at"]]
     for r in drops:
-        base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and x["arm"] == r["arm"]
+        base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and not x["blackouts"] and x["arm"] == r["arm"]
                 and x["profile"] == r["profile"] and x["workload"] == r["workload"] and x["completion"] == 1.0
                 and x["tnc_up_total"]]
         # TNC writes, not air: includes bytes Mercury discarded on link loss
@@ -527,6 +562,7 @@ def main():
                 r["tnc_write_excess_bytes"],
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
+    out += blackout_table(runs)
     out += progress_table(rows)
     out += turnaround_table(runs)
     out += peer_auth_tables(rows)
