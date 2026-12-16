@@ -153,7 +153,7 @@ Primary's ruling (squad-ops #24): each lab run makes throwaway link keys on the 
 
 ### `peer_auth` in custody records
 
-Every custody record in `custody-received.jsonl` and `custody-given.jsonl` (Station mode and the lab subcommands) carries `peer_auth`: `authenticated(<key id>)` or `unauthenticated` (ADR-026 §6). Records written before station #311 have no field and read as `unauthenticated`, as does a value that does not parse (`PeerAuthStatus::from_record`). Status text follows ADR-026 §6 (`PeerAuthStatus::custody_accepted_by`): "custody accepted by WKRP (authenticated)" or "custody accepted by a peer claiming WKRP (not authenticated)". The status API does not show this wording yet; that is a Station-ship change in `src/status_api.rs`.
+Every custody record in `custody-received.jsonl` and `custody-given.jsonl` (Station mode and the lab subcommands) carries `peer_auth`: `authenticated(<key id>)` or `unauthenticated` (ADR-026 §6). Records written before station #311 have no field and read as `unauthenticated`, as does a value that does not parse (`PeerAuthStatus::from_record`). Status text follows ADR-026 §6 (`PeerAuthStatus::custody_accepted_by`): "custody accepted by WKRP (authenticated)" or "custody accepted by a peer claiming WKRP (not authenticated)". The status API's evidence trail shows `peer_auth` and this wording on each custody record, by direction and status (station #277, [STATION_STATUS_API.md](STATION_STATUS_API.md)).
 
 ## Link keys (lab)
 

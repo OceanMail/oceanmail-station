@@ -351,6 +351,21 @@ class StatusApiAcceptance(unittest.TestCase):
         text = json.dumps(trail)
         for leak in ("a@a.invalid", "b@b.invalid", str(state)):
             self.assertNotIn(leak, text)
+        # A record from before station #311 has no peer_auth: unauthenticated.
+        given = next(s for s in trail["steps"] if s["step"] == "ocp_custody_given")
+        self.assertEqual((given["records"][0]["peer_auth"], given["records"][0]["custody_text"]),
+                         ("unauthenticated",
+                          "custody accepted from a peer claiming stationc (not authenticated)"))
+        # ADR-026 §6 (station #277): an authenticated record names its key id.
+        (state / "custody-given.jsonl").write_text(json.dumps(
+            {"peer": "stationc", "fp": "cd34", "status": 0, "ts": 1700000190.0,
+             "peer_auth": "authenticated(stationc-1)"}) + "\n")
+        status, trail, _ = self.request(path, "evidence")
+        given = next(s for s in trail["steps"] if s["step"] == "ocp_custody_given")
+        rec = given["records"][0]
+        self.assertEqual((rec["peer_auth"], rec["peer_key_id"], rec["custody_text"]),
+                         ("authenticated", "stationc-1",
+                          "custody accepted from stationc (authenticated)"))
 
         # Same fingerprint, but the custody record names another Message-ID:
         # listed with message_id_conflict, and the step is no longer recorded.
