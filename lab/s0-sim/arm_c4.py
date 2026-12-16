@@ -126,7 +126,10 @@ def resume_points(paths):
         if not data:
             continue
         out["sessions"] += 1
-        fs, tail = ocp_rx.frames(data)
+        fs, tail, info = ocp_rx.split(data)
+        if not info["ok"]:
+            out["parse_errors"] += 1  # a corrupt capture (station #250)
+            continue
         out["cut_tail_bytes"].append(tail)
         if tail:
             fs = fs + [_cut_item(data[len(data) - tail:])]
@@ -198,8 +201,12 @@ def progress_frames(paths):
     for path in paths:
         try:
             with open(path, "rb") as fh:
-                fr, _ = ocp_rx.frames(fh.read())
-        except (OSError, ValueError):
+                fr, _, info = ocp_rx.split(fh.read())
+        except OSError:
+            out["parse_errors"] += 1
+            continue
+        if not info["ok"]:
+            # a corrupt capture (station #250): frames and bytes become unknown
             out["parse_errors"] += 1
             continue
         for t, body in fr:
