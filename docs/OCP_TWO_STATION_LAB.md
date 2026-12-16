@@ -344,12 +344,14 @@ OCP spool, `/var/spool/oceanmail/ocp/`, owned by `oceanmail`
 | `sent/PEER/` | Items PEER gave custody for. |
 | `in/` | Items received from peers (the item store). |
 | `delivered/FP` | Marker: item FP was handed to Postfix. |
-| `delivered/FP.pending` | Hand-off started; if it survives, the hand-off is retried. |
+| `delivered/FP.pending` | Hand-off started (synced before `sendmail` runs). If it survives, the item is recorded `handoff_in_doubt` before anything else is done with it, then checked and handed over again (`src/bin/oceanmail-ocp.rs:1730-1759`). |
 | `delivered/FP.handed` | Handed to Postfix, `handed_to_postfix` record not written yet; never handed over again. |
 | `delivered/FP.rejected` | Item set aside: it failed verification or is not a mail item. |
+| `delivered/FP.failed` | The distinct hand-off errors already recorded for FP, one per line, so a Postfix outage adds one record, not one per pass (`src/bin/oceanmail-ocp.rs:1537-1545`). |
 | `state/custody-received.jsonl` | Custody the peer gave for items this Station sent (with `message_id` when known). |
 | `state/custody-given.jsonl` | Custody this Station gave, for calls it answered and items it pulled. |
 | `state/handed-to-postfix.jsonl` | Each received item handed to local Postfix. |
+| `state/handoff-exceptions.jsonl` | Each received item not (or maybe not) handed to Postfix, by `evidence`: `set_aside` (with `reason`), `handoff_failed` (Postfix refused; at most 8 distinct errors per item), `handoff_in_doubt` (Postfix may hold it: a surviving `.pending` marker, a timeout, a signal, or exit 0 before reading the whole message; always recorded) (`src/bin/oceanmail-ocp.rs:1420-1423`, `:1537-1545`). |
 
 Station service: SQLite state in `/var/lib/oceanmail-station/station.db`
 (`packaging/debian/units/oceanmail-station.service:15-17`). Postfix's own log
@@ -458,7 +460,8 @@ the mailbox for that. Message-ID is a correlation key, not proof of identity.
 | Mail stays in `out/PEER/`, no call in the journal | The link is stopped, or Mercury is still tearing down the last link (about 10 s in the lab) (`packaging/ci-packaged-mail-e2e.sh:196-203`). | `systemctl start oceanmail-ocp.service`; wait for the poll. |
 | Mail stays in Postfix (`postqueue -p`) | The domain has no `ocp:` transport, or `oceanmail-ocp enqueue` failed. `enqueue` exits 75 (temporary failure) on I/O errors and when the peer has no `out/PEER/` directory, so the mail waits in Postfix and is retried (`src/bin/oceanmail-ocp.rs:44-46`, `:858-866`). | `oceanmail-peer list`; `postconf -M ocp/unix`; the Postfix log. |
 | Doctor: `WARN N received item(s) were not mail and were set aside` | A received item failed verification or is not a mail item; it is kept as `delivered/FP.rejected` and not handed to Postfix (`src/bin/oceanmail-ocp.rs:970-996`). | `ls /var/spool/oceanmail/ocp/delivered/*.rejected`; `journalctl -u oceanmail-ocp`. |
-| `FP: sendmail: ...; will retry` | The receiving Station's Postfix refused the hand-off. The item stays in the store and is retried when the link is idle (`src/bin/oceanmail-ocp.rs:1039`, `:1148-1150`). | Fix Postfix (`systemctl status postfix`); no resend from the peer is needed. |
+| `FP: sendmail: exit ...; will retry` | The receiving Station's Postfix refused the hand-off: `sendmail` exited non-zero, also when it closed stdin without reading the message. Postfix did not take it; recorded `handoff_failed`. The item stays in the store and is retried when the link is idle (`src/bin/oceanmail-ocp.rs:1855-1866`, `:1933-1935`). | Fix Postfix (`systemctl status postfix`); no resend from the peer is needed. |
+| `FP: sendmail: ...; outcome unknown; will retry` | The hand-off timed out, `sendmail` was killed by a signal, or it exited 0 without reading the whole message. Postfix may hold the message; recorded `handoff_in_doubt`. The item is handed over again, so the recipient may get it twice (`src/bin/oceanmail-ocp.rs:1868-1883`, `:1922-1931`). | Check `postqueue -p` and the Postfix log for the Message-ID before reporting a loss; fix what slowed or killed `sendmail`. |
 | `hand-offs paused` | The link could not record hand-off progress (disk full or permissions), so it hands nothing to Postfix rather than risk duplicates (`src/bin/oceanmail-ocp.rs:998-1019`). | Free space or fix ownership of the spool, then restart the link. |
 | Doctor: `FAIL Station API does not answer on 127.0.0.1:8080` | `oceanmail-station.service` is down. | `journalctl -u oceanmail-station -n 50`. |
 | Station service fails to start after setting `OCEANMAIL_LAB_AUTH_FILE` | The credential file is unreadable, too open, owned by another user, or invalid; the error is redacted. | Owner `oceanmail`, mode 0600; check the fields against `PHASE4J_AUTH_FOUNDATION.md`. |

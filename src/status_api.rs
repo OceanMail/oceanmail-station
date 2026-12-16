@@ -1142,6 +1142,15 @@ fn scan_file(
             None => summary.malformed_lines += 1,
         }
     }
+    // An item handed over again after an in-doubt hand-off has two records
+    // (station #218 item 4): count items, not lines.
+    if kind == OcpKind::HandedToPostfix {
+        summary.records = records
+            .iter()
+            .map(|r| r.fp.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+    }
     (summary, records)
 }
 
@@ -2053,6 +2062,27 @@ mod tests {
         let given = scan.summary(OcpKind::CustodyGiven);
         assert_eq!((given.records, given.custody_stored), (2, Some(2)));
         assert!(!received.truncated && !handed.truncated && !given.truncated);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Station #218 item 4: an item handed to Postfix twice (an in-doubt
+    /// hand-off, then the retry) counts once.
+    #[test]
+    fn handed_to_postfix_counts_distinct_items() {
+        let (root, _db) = temp_db();
+        let dir = spool_dir(&root);
+        let lines: Vec<String> = [("ab", 1), ("AB", 2), ("cd", 3)]
+            .iter()
+            .map(|(fp, ts)| {
+                json!({"fp": fp, "evidence": "handed_to_postfix", "ts": ts}).to_string()
+            })
+            .collect();
+        write_lines(&dir, "handed-to-postfix.jsonl", &lines);
+        let handed = scan_ocp_spool(&dir)
+            .summary(OcpKind::HandedToPostfix)
+            .clone();
+        assert_eq!((handed.records, handed.malformed_lines), (2, 0));
+        assert_eq!(handed.latest_record_at_unix, Some(3));
         let _ = fs::remove_dir_all(root);
     }
 
