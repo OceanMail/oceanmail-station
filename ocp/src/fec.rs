@@ -485,7 +485,9 @@ pub enum Ingest {
     Dropped(FrameError),
     /// A shard whose key and index the receiver already holds (rule 6).
     Duplicate,
-    /// A shard of an item already rebuilt, or of a key given up (rule 9).
+    /// A shard of an item key already rebuilt and still remembered (rule 9,
+    /// up to [`MAX_DONE`] keys). A key given up ([`Ingest::GaveUp`]) is not
+    /// remembered: its later shards start it over.
     AlreadyDone,
     /// Stored. Fewer than K distinct shards so far: not an error.
     NotYet {
