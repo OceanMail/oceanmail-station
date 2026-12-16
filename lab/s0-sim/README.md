@@ -14,7 +14,7 @@ transport B ─ TCP ─ [counting proxy] ─ Mercury B (-x sock) ┘  one Watter
 
 - **Mercury `-x sock`** is Mercury's own framed, virtual-clock lockstep bench transport (`audioio/sock_wire.h` at the pin). The simulator owns time: each Mercury instance only advances when it is handed a 20 ms audio block. `s0sim.py` paces virtual time to wall clock (1×) because the transport above Mercury (OCP) runs on wall-clock timers. Every run records `late_blocks` / `max_late_ms`; a run that fell behind real time is visible, not hidden. `summarize.py` discards any run with `late_blocks > 0` from the CSV and tables and lists it under "Discarded runs" (pre-RF gate SIM-5).
 - **Channel model:** Mercury's `utils/watterson_test` (Watterson multipath + Gaussian Doppler + AWGN, CCIR 520 / ITU-R F.1487 presets), one process per direction with its own fading seed, so forward and reverse paths fade independently.
-- **Profiles** (`s0lib.PROFILES`): `good` = CCIR Good (0.5 ms, 0.1 Hz) at 15 dB in-burst SNR3k; `moderate` = CCIR Moderate (1 ms, 0.5 Hz) at 8 dB; `poor` = CCIR Poor (2 ms, 1 Hz) at 3 dB; `tier01` = CCIR Poor at 0 dB, for ADR-007 Tier 0-1 runs (below); `awgn-clean` for plumbing checks. SNR is set through `--No`: with Mercury's default drive level, in-burst SNR3k = −No − 10.6 dB (calibrated 2026-12-05 from the channel model's own SNR3k report, corrected for duty cycle as Mercury's `socksim_test.go` does).
+- **Profiles** (`s0lib.PROFILES`): `good` = CCIR Good (0.5 ms, 0.1 Hz) at 15 dB in-burst SNR3k; `moderate` = CCIR Moderate (1 ms, 0.5 Hz) at 8 dB; `poor` = CCIR Poor (2 ms, 1 Hz) at 3 dB; `tier01` = CCIR Poor at 0 dB, for ADR-007 Tier 0-1 runs (below); `tier1` = CCIR Moderate at 5 dB, for ADR-007 Tier 1 runs (below); `awgn-clean` for plumbing checks. SNR is set through `--No`: with Mercury's default drive level, in-burst SNR3k = −No − 10.6 dB (calibrated 2026-12-05 from the channel model's own SNR3k report, corrected for duty cycle as Mercury's `socksim_test.go` does).
 - **Airtime ground truth:** every block in which a Mercury instance reports PTT on is counted as that station's airtime, measured in the simulator, outside Mercury. Channel occupancy (first key-up to last key-down of a hop) comes from the same keying log.
 - **Byte counts:** a counting proxy sits between each transport and its Mercury TNC (control + data port), so every arm is measured at the same boundary.
 - **Dropouts:** `blackout <link|all> <seconds>` on the sim control socket feeds silence into the channel(s); the far end hears only noise. Used for the forced-drop resume test.
@@ -24,7 +24,7 @@ transport B ─ TCP ─ [counting proxy] ─ Mercury B (-x sock) ┘  one Watter
 - **Peer authentication cost (station #312, ADR-026):** `arm_c4.py --impl rust --peer-auth off|prefer|require` gives every node lab link keys (`keys-N<i>` in the run directory: its own pair, made by an empty-queue `oceanmail-ocp send`, and every other node's public key) and runs both Rust sides with that policy. `require` negotiates OCP 0.3 (`--max-version` defaults to 0.3 with `--peer-auth`); `off` is the same run without authentication (0.2), so the two pair up on scenario and seed. The result's `peer_auth` block has, per side (caller, responder): 0.3 sessions, `handshake_bytes` (the HELLO's handshake fields plus its 2-byte 0.3 version entry) and per session, `tags` and `tag_bytes` (16 per authenticated message), the ITEM tag overhead in % of ITEM frame bytes, and the auth bytes as % of all bytes that side sent; next to ADR-026's estimates (~50 B per side, 16 B per message). The bytes come from the same receive captures as the re-sent bytes (`ocp_rx.auth_cost` reads 0.3 streams: tags after each authenticated frame, the caller's HELLO and OFFER untagged, ERROR never tagged); the negotiated version and the responder's authenticated/unauthenticated count come from the Rust session lines. Airtime is the simulator's, as for every arm. `summarize.py` lists the cost per run and an off-vs-require table (completion, return completion, airtime, mid-item resumes, attempts). There is no Python 0.3: `--peer-auth` needs `--impl rust`.
 - **Multi-hop:** nodes are joined by a list of links; a node hears every neighbour that is keyed. Short chains run each hop as its own simulated HF link.
 
-## ADR-007 Tier 0-1 profile (`tier01`)
+## ADR-007 Tier 0-1 and Tier 1 profiles (`tier01`, `tier1`)
 
 `tier01` (station #213, gate SIM-1) is for runs that need the link in ADR-007 capacity Tier 0 or 1, a delivered rate below 0.3 kbps (`TierThresholds::adr007_initial()`: Tier 1 from 0.1 kbps, Tier 2 from 0.3 kbps). It keeps CCIR Poor fading and drops the in-burst SNR3k to 0 dB, so Mercury stays in its most robust modes. Use it like any other profile, for example for SCH-3 runs:
 
@@ -32,7 +32,20 @@ transport B ─ TCP ─ [counting proxy] ─ Mercury B (-x sock) ┘  one Watter
 sudo -E python3 lab/s0-sim/arm_c4.py --impl rust --profile tier01 --workload small --out /tmp/t01.json
 ```
 
-Delivered rate for a hop = the receiver's TNC data-port bytes (`tnc_bytes.<rx>.down`) x 8 / the hop's `virtual_s`. That is bytes Mercury handed up, so it includes OCP framing. Measured: see the PR that added the profile (S0 dispatch). SIMULATOR only, never on-air evidence. Re-measure after any Mercury pin change, because the rate comes from Mercury's mode choice at this SNR, not from the profile itself.
+`tier1` (station #356) is for runs that need the link in Tier 1 (0.1 to 0.3 kbps). It uses CCIR Moderate fading at 5 dB in-burst SNR3k, between `poor` and `moderate`.
+
+Delivered rate for a hop = the receiver's TNC data-port bytes (`hop_results[].tnc_bytes.<rx>.down`) x 8 / the hop's `virtual_s`. That is bytes Mercury handed up, so it includes OCP framing. The hop's time includes the call set-up and every turnaround, so the rate depends on the item size as well as on the profile: a small item (about 650 bytes on the link) is mostly set-up time and stays in Tier 0 on every profile, `good` included (78 bps, seed 1).
+
+Measured, c4-rust (`--impl rust`), one hop, seeds 1-3, Mercury v1.9.27 (`2433fa0d`), 2026-12-16. **SIMULATOR results only, never on-air evidence:**
+
+| Profile | Workload | Rate per seed (bps) | Range | ADR-007 tier |
+|---|---|---|---|---|
+| `tier01` | small | 37.8, 34.4, 33.9 | 34-38 | 0 |
+| `tier01` | medium | 93.0, 89.4, 80.8 | 81-93 | 0 |
+| `tier1` | small | 48.5, 56.0, 52.8 | 48-56 | 0 |
+| `tier1` | medium | 142.2, 166.2, 137.5 | 137-166 | 1 |
+
+A repeat of `tier1` medium seed 1 gave 142.4 bps (148.18 s against 148.46 s): runs repeat to about 1%. For a Tier 1 link use `tier1` with `medium` (or larger) items; for Tier 0 use `tier01`. Re-measure both after any Mercury pin change, because the rate comes from Mercury's mode choice at these SNRs, not from the profiles themselves.
 
 ## Arms
 
