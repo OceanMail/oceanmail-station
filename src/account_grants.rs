@@ -9,9 +9,8 @@
 //! ADR-015 §5: a `station_admin` principal sets, changes or cancels an
 //! account's departure date on this Station, and so can the account holder
 //! with the account's own grant and mail credential (station #137), who
-//! alone can agree to a
-//! grace under 7 days. At the departure time the account's grants stop
-//! authorizing requests; the rows stay until purge.
+//! alone can agree to a grace under 7 days. At the departure time the
+//! account's grants stop authorizing requests; the rows stay until purge.
 //! Setting a date reads nothing of the account's mail and creates no grant.
 use crate::auth::{
     private_response, AccountGrant, AccountPermission, AuthError, LabAuth, StationPermission,
