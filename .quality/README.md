@@ -86,12 +86,18 @@ scan, not clean Docker validation. No Dockerfile is rewritten to satisfy it.
 ## Draft guard limitations
 
 Rust/shell directive matching over-approximates candidates and may reject harmless
-text. Rust test-identity matching under-approximates: attribute-argument forms
-(such as `#[tokio::test(flavor = "multi_thread")]`), alternative test macros and
-same-named tests in different modules are not fully tracked. Unknown forms are
-not rejected, so deleting them can evade this guard. Before S3b, establish an
-authoritative per-target test inventory; this guard is not complete test-deletion
-protection. Keeping a test name also does not prove its assertions are unchanged.
+text. Rust test identities come from the compiler, not the source (station #6):
+`rust_tests.py` builds the base and the head with `cargo test --no-run` and
+lists each compiled libtest target, so a test is (package, target kind, target,
+module path). Parameterized attributes, other test macros, macro-generated tests
+and same-named tests in different modules are all counted, and comments or
+strings cannot fake one. Scope fails closed: a failed build or an unknown listing
+format is a setup failure; a member `.rs` file that rustc never reads (an
+orphaned module) fails; Cargo features fail until a reviewed feature matrix
+exists; and a `.rs` file outside the workspace (such as `ocp/fuzz`) fails if it
+has a test-like attribute. Doctests are not inventoried. Building runs build
+scripts and proc macros, and listing runs the test binaries with `--list`.
+Keeping a test name does not prove its assertions are unchanged.
 
 The ratchet requires a fresh advisory DB fetch and checks completion/index output
 within its execution time window. It records the DB commit date but does not
