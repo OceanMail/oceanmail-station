@@ -240,6 +240,12 @@ pairing code) before the browser will open the page.
    `sessionStorage` only. **Sign out** drops it; **Forget this device** also
    deletes the key from the browser (the operator should then revoke the
    device on the Station).
+   The session line says **Signed in** only when the Station confirms the
+   token (`GET /api/v1/auth/context` answers 200, or 403 with "No Station
+   permissions yet"). No answer, a 5xx or any other status shows "Station
+   not reachable; session not confirmed." or "Station answered N; session
+   not confirmed.": the token is kept, **Sign out** stays, and the mail
+   account section stays locked (station #129). A 401 drops the token.
 5. The page shows the key fingerprint in the format of
    `oceanmail-device-pairing list`, so the operator can confirm the right
    device paired.
