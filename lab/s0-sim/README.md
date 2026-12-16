@@ -93,8 +93,11 @@ listening while it calls (Mercury serves one TNC client) and listens again
 before it is called. `--drop-hop H` moves the `--drop-at` or `--blackouts`
 plan onto hop H's call, timed on that hop's receiver: `--drop-hop 1` on a
 3-hop chain blacks out the middle hop. The blackout is of the whole channel,
-and only that call is running. `tnc_write_excess_bytes` and `resume_points`
-then read that hop's sender and receiver.
+and only that call is running. `tnc_write_excess_bytes` is then counted on that
+call's sender during that call. `resume_points` reads that hop's receiver over
+the whole run: on a two-way chain that includes the return items it pulled
+on its own call onward, so `mid_item_resumes` can list return items too
+(`cmp4_check` looks at the outbound items only).
 
 The result adds `return_hop_results` (the return calls, in the same shape as
 `hop_results`), `custody_received`/`custody_given` per call (status-0 records

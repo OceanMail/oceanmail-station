@@ -920,9 +920,13 @@ def main():
             # Bytes N0 wrote to its TNC beyond the object bytes. Includes bytes
             # Mercury dropped from its TX buffer on link loss, which never went
             # on air, so it is not a re-send count (was resume_waste_bytes).
-            # (the sender of the hop the plan watched: N0 unless --drop-hop)
+            # Counted over the watched call only (Adama on #516): on a two-way
+            # chain its sender is also the callee of a return call, so its
+            # whole-run upload would include the return mail. For one hop the
+            # watched call is the run, as before.
+            watched = next(x for x in hops if x["hop"] == a.drop_hop)
             result["tnc_write_excess_bytes"] = max(
-                0, result["total"]["tnc_bytes"][names[a.drop_hop]]["up"] - result["object_bytes"])
+                0, watched["tnc_bytes"][watched["from"]]["up"] - result["object_bytes"])
         # Receiver side: ITEM bytes each node got more than once, from the
         # bytes Mercury handed it (see ocp_rx.py). None if a capture did not parse.
         rx = {n: ocp_rx.resent_item_bytes(lab.proxies[n]["data"].captures()) for n in names}
