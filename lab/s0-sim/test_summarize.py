@@ -15,9 +15,11 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import corpus  # noqa: E402
 import summarize  # noqa: E402
 
 
@@ -367,6 +369,47 @@ class PeerAuth(unittest.TestCase):
         md, rows = self.run_summarize([result("x", 0)])
         self.assertNotIn("Peer authentication", md)
         self.assertIn("pa_caller_tags", rows[0])
+
+
+class ItemsFromBinary(unittest.TestCase):
+    """station #128: with --ocp-bin, a row says where its v2 bytes came from,
+    the report labels modeled rows, and the round trip parses the queued item.
+    A stand-in for `oceanmail-ocp enqueue` keeps v1 for the first mail."""
+
+    def run_items(self, fake):
+        with mock.patch.object(summarize, "ocp_enqueue_item", fake):
+            return summarize.items_report([1], "/opt/bin/oceanmail-ocp")
+
+    def test_v1_kept_by_the_binary_is_a_modeled_row(self):
+        first = corpus.workload("small", 1)[0]
+
+        def enqueue(ocp_bin, m, sender, rcpts):
+            return corpus.mail_item(m, 1 if m == first else 2, sender, rcpts)
+
+        rows, summary, md = self.run_items(enqueue)
+        modeled = [r for r in rows if r["v2_source"] == "model"]
+        self.assertEqual(len(modeled), 1)
+        self.assertEqual((modeled[0]["workload"], modeled[0]["queued_version"]), ("small", 1))
+        self.assertTrue(all(r["v2_source"] == "binary" for r in rows if r is not modeled[0]))
+        self.assertEqual((summary["small"]["v2_modeled"], summary["medium"]["v2_modeled"]), (1, 0))
+        self.assertIn("except 1 of %d items, which the binary queued as v1" % len(rows), md)
+        self.assertTrue(summary["small"]["round_trip_ok"])
+
+    def test_round_trip_parses_the_queued_item(self):
+        def enqueue(ocp_bin, m, sender, rcpts):
+            return corpus.mail_item(m, 1, sender, rcpts) + b"x"   # not the corpus mail
+
+        rows, summary, md = self.run_items(enqueue)
+        self.assertFalse(any(r["round_trip_ok"] for r in rows))
+        self.assertIn("**FAIL**", md)
+
+    def test_all_binary_and_model_only_reports(self):
+        rows, _, md = self.run_items(lambda b, m, s, r: corpus.mail_item(m, 2, s, r))
+        self.assertTrue(all(r["v2_source"] == "binary" for r in rows))
+        self.assertIn("v2 items from: Station binary `oceanmail-ocp enqueue`. ", md)
+        rows, summary, md = summarize.items_report([1])
+        self.assertTrue(all(r["v2_source"] == "model" for r in rows))
+        self.assertEqual(summary["small"]["v2_modeled"], summary["small"]["items"])
 
 
 if __name__ == "__main__":
