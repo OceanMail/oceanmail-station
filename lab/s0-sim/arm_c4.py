@@ -776,7 +776,8 @@ def main():
                 # inbox keeps its own copy
                 ib = os.path.join(dirs[dst], "inbox")
                 for f in sorted(os.listdir(ib)):
-                    if not f.startswith(".") and not f.endswith(".part"):
+                    # .meta sidecars (Rust inbox) describe an item; they are not items
+                    if not f.startswith(".") and not f.endswith((".part", ".meta")):
                         shutil.copy(os.path.join(ib, f), os.path.join(dirs[dst], "outbox", f))
             hs = lab.snapshot()
             watch = direction == "fwd" and h == a.drop_hop
