@@ -181,6 +181,73 @@ class Calls(unittest.TestCase):
         self.assertIn("| contention-late | 5 | 900.0 |", md)
 
 
+def session(turns, version="0.2", end="complete", progress=0):
+    """One arm_c4.turnarounds() session record, checked the way it does."""
+    s = {"turnarounds": turns, "caller_disconnected": True, "end": end, "version": version,
+         "progress": progress, "progress_turns": None, "turnarounds_without_progress": None, "check": None}
+    if end == "complete" and version not in (None, "0.1"):
+        s["progress_turns"] = min(2 * progress, max(0, turns - 5))
+        s["turnarounds_without_progress"] = turns - s["progress_turns"]
+        s["check"] = "PASS" if s["turnarounds_without_progress"] <= 5 else "FAIL"
+    return s
+
+
+class Turnarounds(unittest.TestCase):
+    """Station #331 (gate OCP-5): turnarounds per session, PASS/FAIL against
+    five for whole OCP 0.2 sessions; PROGRESS turns listed apart."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    def test_drop_free_session_in_five_passes(self):
+        r = result("c4-good-small-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [session(5)]}}
+        md, rows = self.run_summarize([r, result("c4-old", 0, seed=2)])
+        by = {x["run_id"]: x for x in rows}
+        self.assertEqual(by["c4-good-small-rs"]["turnarounds_checked"], "1")
+        self.assertEqual(by["c4-good-small-rs"]["turnarounds_failed"], "0")
+        self.assertEqual(by["c4-good-small-rs"]["turnarounds_max"], "5")
+        self.assertEqual(by["c4-old"]["turnarounds_checked"], "")
+        self.assertIn("| c4-good-small-rs | N0-N1 | 1 | 0.2 | complete | 5 | 0 | 0 | 5 | PASS |", md)
+        self.assertIn("OCP-5 in S0: 1 checked session(s), 0 over 5 turnarounds: **PASS**.", md)
+
+    def test_progress_turns_are_listed_apart_and_do_not_fail(self):
+        r = result("c4-moderate-medium-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [session(9, progress=2), session(5, progress=7)]}}
+        md, rows = self.run_summarize([r])
+        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 1 | 0.2 | complete | 9 | 2 | 4 | 5 | PASS |", md)
+        # PROGRESS that cost no turn (as in S0 so far) takes nothing off
+        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 2 | 0.2 | complete | 5 | 7 | 0 | 5 | PASS |", md)
+        self.assertEqual(rows[0]["turnarounds_failed"], "0")
+        self.assertEqual(rows[0]["turnarounds_progress_turns_max"], "4")
+        self.assertIn("**PASS**", md)
+
+    def test_extra_turn_without_progress_fails(self):
+        r = result("c4-bad-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [session(7, progress=0), session(6, progress=1)]}}
+        md, rows = self.run_summarize([r])
+        self.assertIn("| c4-bad-rs | N0-N1 | 1 | 0.2 | complete | 7 | 0 | 0 | 7 | FAIL |", md)
+        self.assertIn("| c4-bad-rs | N0-N1 | 2 | 0.2 | complete | 6 | 1 | 1 | 5 | PASS |", md)
+        self.assertEqual(rows[0]["turnarounds_failed"], "1")
+        self.assertEqual(rows[0]["turnarounds_max"], "7")
+        self.assertIn("2 checked session(s), 1 over 5 turnarounds: **FAIL**.", md)
+
+    def test_dropped_and_0_1_sessions_are_not_checked(self):
+        r = result("c4-drop-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [session(3, end="link closed in phase items"),
+                                                    session(8, version="0.1"), session(5)]}}
+        md, rows = self.run_summarize([r])
+        self.assertIn("| c4-drop-rs | N0-N1 | 1 | 0.2 | link closed in phase items | 3 | 0 | – | – | not checked |", md)
+        self.assertIn("| c4-drop-rs | N0-N1 | 2 | 0.1 | complete | 8 | 0 | – | – | not checked |", md)
+        self.assertEqual(rows[0]["turnarounds_checked"], "1")
+        self.assertIn("**PASS**", md)
+
+    def test_no_table_without_turnarounds(self):
+        md, rows = self.run_summarize([result("x", 0)])
+        self.assertNotIn("Radio turnarounds", md)
+        self.assertIn("turnarounds_checked", rows[0])
+
+
 class Progress(unittest.TestCase):
     """Station #329: the PROGRESS cost per run, in the CSV and its own table."""
 
