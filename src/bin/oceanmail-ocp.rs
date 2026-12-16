@@ -3069,12 +3069,17 @@ mod mail_item_tests {
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 3\nfrom a@x\nrcpt b@y\n\nx").is_err());
         // Version 2 with a body that is not xz.
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 2\nfrom a@x\nrcpt b@y\n\nx").is_err());
-        assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx").is_err());
+        // An unknown keyword (station #248: its exact error).
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx"),
+            r#"bad header line "exec x""#
+        );
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom -f@x\nrcpt b@y\n\nx").is_err());
     }
 
     const NOT_ITEM: &str = "not an OCEANMAIL-MAIL 1 or 2 item";
 
+    #[track_caller]
     fn parse_err(item: &[u8]) -> String {
         parse_mail_item(item).unwrap_err().to_string()
     }
@@ -3121,6 +3126,21 @@ mod mail_item_tests {
         assert_eq!(
             parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt\n\nx"),
             r#"bad header line "rcpt""#
+        );
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\nexec x\n\nx"),
+            r#"bad header line "exec x""#
+        );
+        // `rcpt ` with a trailing space and no value (station #248).
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt \n\nx"),
+            r#"bad recipient """#
+        );
+        // Missing separator, with a blank line later in the message: the
+        // first body line is read as a header line (station #248).
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\nSubject: hi\n\nbody"),
+            r#"bad header line "Subject: hi""#
         );
         // Headers that are not UTF-8.
         assert_eq!(

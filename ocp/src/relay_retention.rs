@@ -108,14 +108,16 @@ impl std::error::Error for PolicyError {}
 
 impl RetentionPolicy {
     /// Refuse values that would retry in a loop or delete before the first
-    /// retry.
+    /// retry: the unconfirmed limit must be longer than the retry interval.
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.retry_interval.is_zero() {
             return Err(PolicyError("retry interval must be above zero"));
         }
-        if self.unconfirmed_limit < self.retry_interval {
+        // Equal values would delete at the first retry's time, before it:
+        // `tick` checks the limit first (station #125).
+        if self.unconfirmed_limit <= self.retry_interval {
             return Err(PolicyError(
-                "unconfirmed limit must be at least one retry interval",
+                "unconfirmed limit must be longer than one retry interval",
             ));
         }
         if self.young_mail.is_zero() {
@@ -376,6 +378,34 @@ mod tests {
             ..RetentionPolicy::default()
         };
         assert!(RelayRetention::new(young).is_err());
+    }
+
+    /// Station #125: an unconfirmed limit equal to the retry interval would
+    /// delete at the first retry's time without retrying, so it is refused.
+    /// One second longer gives the retry first, then the delete.
+    #[test]
+    fn unconfirmed_limit_must_be_longer_than_the_retry_interval() {
+        let interval = Duration::from_secs(12 * HOUR);
+        let equal = RetentionPolicy {
+            retry_interval: interval,
+            unconfirmed_limit: interval,
+            ..RetentionPolicy::default()
+        };
+        assert!(RelayRetention::new(equal).is_err());
+        let just_over = RetentionPolicy {
+            retry_interval: interval,
+            unconfirmed_limit: interval + Duration::from_secs(1),
+            ..RetentionPolicy::default()
+        };
+        let mut r = RelayRetention::new(just_over).unwrap();
+        let t0 = Timestamp(100 * HOUR);
+        assert!(r.admit(fp(1), Origin::Relayed, t0));
+        let at_retry = Timestamp(t0.0 + 12 * HOUR);
+        assert_eq!(r.tick(at_retry), vec![Action::Retry(fp(1))]);
+        assert_eq!(
+            r.tick(Timestamp(at_retry.0 + 1)),
+            vec![Action::Delete(fp(1))]
+        );
     }
 
     #[test]
