@@ -828,23 +828,106 @@ static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// environment back as it was.
 fn with_ocp_env<T>(set: &[(&str, &str)], extra: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let saved: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| k.starts_with(super::ENV_MODE))
+    swap_ocp_env(set, extra, f)
+}
+
+/// `with_ocp_env` without taking `ENV_LOCK`: the caller holds it.
+///
+/// Every key it touches is restored to its prior value, or removed if it had
+/// none: the `OCEANMAIL_OCP*` keys it clears, and every key in `set` and
+/// `extra`. Before station #127 only the prefixed keys were saved, so an
+/// inherited value of an `extra` key (or of a `set` key outside the prefix)
+/// was lost for later tests. Keys and values need not be Unicode.
+fn swap_ocp_env<T>(set: &[(&str, &str)], extra: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+    use std::ffi::OsString;
+    let mut touched: Vec<OsString> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .filter(|k| k.to_str().is_some_and(|k| k.starts_with(super::ENV_MODE)))
         .collect();
-    for (k, _) in &saved {
-        std::env::remove_var(k);
+    for (k, _) in set.iter().chain(extra) {
+        let k = OsString::from(k);
+        if !touched.contains(&k) {
+            touched.push(k);
+        }
+    }
+    let saved: Vec<(OsString, Option<OsString>)> = touched
+        .into_iter()
+        .map(|k| {
+            let v = std::env::var_os(&k);
+            (k, v)
+        })
+        .collect();
+    for (k, v) in &saved {
+        if v.is_some() && k.to_str().is_some_and(|k| k.starts_with(super::ENV_MODE)) {
+            std::env::remove_var(k);
+        }
     }
     for (k, v) in set.iter().chain(extra) {
         std::env::set_var(k, v);
     }
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    for (k, _) in set.iter().chain(extra) {
-        std::env::remove_var(k);
-    }
     for (k, v) in &saved {
-        std::env::set_var(k, v);
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
     }
     out.unwrap_or_else(|p| std::panic::resume_unwind(p))
+}
+
+/// Station #127: values the process already had are back after the helper,
+/// for prefixed keys and for `extra` keys alike, and keys it added are gone.
+#[test]
+fn ocp_env_helper_restores_inherited_values() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let inherited = [
+        ("OCEANMAIL_OCP_MYCALL", "INHERITED"),
+        ("OCEANMAIL_STORE", "/inherited"),
+    ];
+    let before: Vec<_> = [
+        "OCEANMAIL_OCP_MYCALL",
+        "OCEANMAIL_STORE",
+        "OCEANMAIL_OC",
+        "OCEANMAIL_OCP",
+    ]
+    .iter()
+    .map(|k| (*k, std::env::var_os(k)))
+    .collect();
+    for (k, v) in inherited {
+        std::env::set_var(k, v);
+    }
+    let seen = swap_ocp_env(
+        &[("OCEANMAIL_OCP", "responder")],
+        &[("OCEANMAIL_STORE", "/test"), ("OCEANMAIL_OC", "x")],
+        || {
+            (
+                std::env::var("OCEANMAIL_OCP_MYCALL").ok(),
+                std::env::var("OCEANMAIL_STORE").unwrap(),
+            )
+        },
+    );
+    assert_eq!(
+        seen,
+        (None, "/test".to_string()),
+        "inside: exactly set + extra"
+    );
+    let after = (
+        std::env::var("OCEANMAIL_OCP_MYCALL").ok(),
+        std::env::var("OCEANMAIL_STORE").ok(),
+        std::env::var_os("OCEANMAIL_OCP"),
+        std::env::var_os("OCEANMAIL_OC"),
+    );
+    let (had_mode, had_oc) = (before[3].1.clone(), before[2].1.clone());
+    for (k, v) in before {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+    }
+    assert_eq!(after.0.as_deref(), Some("INHERITED"));
+    assert_eq!(after.1.as_deref(), Some("/inherited"));
+    assert_eq!(after.2, had_mode, "a set key goes back to what it was");
+    assert_eq!(after.3, had_oc, "an extra key goes back to what it was");
 }
 
 #[test]
