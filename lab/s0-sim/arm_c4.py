@@ -409,14 +409,19 @@ def resume_wait(rp, ta):
     that one: the most a speculative resume, which sends ITEM in the first
     turn, could save (it saves `turnarounds_before_item` turnarounds). Times
     are the TNC transmit-buffer reports (see the turnaround comment above):
-    when a side started writing, not when its bytes reached the other side."""
+    when a side started writing, not when its bytes reached the other side.
+    A write can fall between two reports and go unseen, so the ITEM turn is
+    only named when the first turn seen is the caller's (its HELLO/OFFER);
+    otherwise the three values are None, not a later caller turn."""
     calls = (ta or {}).get("sessions") or []
     out = {"matched": rp.get("sessions") == len(calls), "sessions": []}
     if not out["matched"]:
         return out
     for r in rp.get("mid_item_resumes") or []:
         runs = calls[r["session"] - 1].get("turn_starts") or []
-        first = next((i for i, (_, side) in enumerate(runs) if side == "caller"), None)
+        # the caller speaks first; if its opening turn went unseen, a later
+        # caller turn (CUSTODY's BYE, say) would pass for the ITEM turn
+        first = 0 if runs and runs[0][1] == "caller" else None
         item = next((i for i, (_, side) in enumerate(runs)
                      if side == "caller" and first is not None and i > first), None)
         out["sessions"].append({

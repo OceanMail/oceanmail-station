@@ -263,11 +263,16 @@ class ResumeWait(unittest.TestCase):
         a.update(profile="poor", resume_wait={"matched": True, "sessions": [self.wait(40.0, 30.0)]})
         b.update(profile="poor", resume_wait={"matched": True, "sessions": [self.wait(60.0, 50.0, 3)]})
         c.update(resume_wait={"matched": False, "sessions": []})
-        md, _ = self.run_summarize([a, b, c, result("c4-old", 0, seed=4)])
+        d = result("c4-poor-d", 0, seed=5)
+        d.update(profile="poor", resume_wait={"matched": True, "sessions": [
+            dict(self.wait(None, None), turnarounds_before_item=None)]})
+        md, _ = self.run_summarize([a, b, c, d, result("c4-old", 0, seed=4)])
         self.assertIn("| c4-poor-a | poor | 1 | 2 | 4096 / 9000 | 40.0 | 2 | 30.0 |", md)
         self.assertIn("| c4-poor-b | poor | 2 | 3 | 4096 / 9000 | 60.0 | 2 | 50.0 |", md)
-        self.assertIn("| poor | 2 | 50.0 / 60.0 | 2 | 40.0 / 50.0 |", md)
+        self.assertIn("| c4-poor-d | poor | 5 | 2 | 4096 / 9000 | – | – | – |", md)
+        self.assertIn("| poor | 3 | 50.0 / 60.0 | 2 | 40.0 / 50.0 |", md)
         self.assertIn("no wait is given for: c4-good-a.", md)
+        self.assertIn("unrecorded), so no wait is given for: c4-poor-d session 2.", md)
         self.assertNotIn("c4-old |", md.split("Wait before the resumed ITEM")[1])
 
     def test_no_table_without_the_block(self):

@@ -314,7 +314,8 @@ def resume_wait_table(runs):
     per mid-item resume, seconds from CONNECTED to the caller's ITEM turn,
     the turnarounds before it, and the most a speculative resume could save;
     then the same per profile (median and max). None when no result has
-    the block. Runs whose calls and captures did not match are named."""
+    the block. Runs whose calls and captures did not match are named, and so
+    are resumes whose ITEM turn could not be told (shown as –)."""
     rs = [r for r in runs if r.get("resume_wait") is not None]
     if not rs:
         return []
@@ -326,7 +327,7 @@ def resume_wait_table(runs):
            "| Run | Profile | Seed | Session | Resume offset / size | CONNECTED to ITEM turn s | "
            "Turnarounds before it | Speculative resume saves at most s |", "|---|---|---|---|---|---|---|---|"]
     per = defaultdict(list)
-    unmatched = []
+    unmatched, unknown = [], []
     for r in sorted(rs, key=lambda x: x["run_id"]):
         w = r["resume_wait"]
         if not w.get("matched"):
@@ -338,6 +339,8 @@ def resume_wait_table(runs):
                 v(x["connect_to_item_s"]), "–" if x["turnarounds_before_item"] is None
                 else x["turnarounds_before_item"], v(x["saving_max_s"])))
             per[r["profile"]].append(x)
+            if x["connect_to_item_s"] is None:
+                unknown.append("%s session %d" % (r["run_id"], x["session"]))
     if per:
         out += ["", "| Profile | Resumes | CONNECTED to ITEM turn s median / max | Turnarounds before it | "
                 "Saves at most s median / max |", "|---|---|---|---|---|"]
@@ -351,6 +354,9 @@ def resume_wait_table(runs):
                 v(pct(sv, .5)), v(max(sv) if sv else None)))
     if unmatched:
         out += ["", "Calls and capture sessions did not match, so no wait is given for: %s." % ", ".join(unmatched)]
+    if unknown:
+        out += ["", "The ITEM turn was not seen (the call dropped first, or the caller's opening turn went "
+                "unrecorded), so no wait is given for: %s." % ", ".join(unknown)]
     return out
 
 

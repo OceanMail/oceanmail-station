@@ -753,6 +753,18 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
                           w["sessions"][0]["saving_max_s"]), (None, None, None))
 
+    def test_resume_wait_unknown_when_the_callers_opening_turn_is_unseen(self):
+        # station #330 review: the HELLO/OFFER write fell between BUFFER
+        # reports, so the first turn seen is the responder's WANT; the
+        # caller's next turn is the ITEM, but nothing shows that, so no wait
+        ta = {"sessions": [{"turn_starts": [[11.35, "responder"], [21.35, "caller"], [34.55, "responder"],
+                                            [47.35, "caller"]]}]}
+        w = arm_c4.resume_wait({"sessions": 1, "mid_item_resumes": [
+            {"fp": "ab" * 16, "session": 1, "offset": 1, "size": 9}]}, ta)
+        self.assertTrue(w["matched"])
+        self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
+                          w["sessions"][0]["saving_max_s"]), (None, None, None))
+
 
 def hello03(station, key_id=b"lab-0123456789abcdef"):
     """A HELLO listing 0.1 to 0.3 with the 0.3 handshake fields (key_id,
