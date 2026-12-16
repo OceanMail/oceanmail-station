@@ -432,6 +432,9 @@ def profile_schedule(spec, start):
             f = float(frac)
         except ValueError:
             raise ValueError("profile change %r: share %r is not a number" % (part, frac))
+        if round(f, 4) != f:
+            # the run id spells each share in percent to 2 decimals (#517 review)
+            raise ValueError("profile change %r: give the share to at most 4 decimals" % part)
         if not (last < f < 1.0):
             raise ValueError("profile change %r: shares must rise strictly between 0 and 1" % part)
         if name == prev:

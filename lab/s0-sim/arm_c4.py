@@ -392,6 +392,12 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
             "progress_turns_max": max((s["progress_turns"] for s in checked), default=None)}
 
 
+def pc_share(f):
+    """A --profile-change share (at most 4 decimals) as percent for the run
+    id: 0.3 -> "30", 0.3015 -> "30.15"."""
+    return "%g" % round(100 * f, 2)
+
+
 _VERSION_LINE = re.compile(r"\[ocp-rs (send|recv|listen) [^]]*\] (.*)")
 _VERSION = re.compile(r"version Some\(\((\d+), (\d+)\)\)")
 
@@ -578,8 +584,10 @@ def main():
         # every input of the schedule, so two plans never share a run_dir (#485 review)
         "-rb%d-bo%d%s" % (a.blackouts, a.blackout_s, "-%d" % a.blackout_s_max if a.blackout_s_max else "")
         if a.blackouts else "",
-        # station #216: every change and its share, e.g. -pc-poor30-good70
-        "-pc-" + "-".join("%s%d" % (n, round(100 * f)) for f, n in pchanges) if pchanges else "",
+        # station #216: every change and its share in percent, e.g.
+        # -pc-poor30-good70 or -pc-poor30.15-good70; shares have at most 4
+        # decimals, so two plans never share a run_dir (#517 review)
+        "-pc-" + "-".join("%s%s" % (n, pc_share(f)) for f, n in pchanges) if pchanges else "",
         {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
         "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
         "-ret-" + a.return_workload if a.return_workload else "",

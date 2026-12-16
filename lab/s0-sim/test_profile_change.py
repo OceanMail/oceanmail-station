@@ -48,10 +48,15 @@ class Schedule(unittest.TestCase):
         for spec, why in (("", "empty"), ("poor", "PROFILE@SHARE"), ("lousy@0.3", "unknown profile"),
                           ("poor@x", "not a number"), ("poor@0", "strictly"), ("poor@1", "strictly"),
                           ("poor@0.6,good@0.4", "strictly"), ("poor@0.5,good@0.5", "strictly"),
-                          ("good@0.3", "already good"), ("poor@0.3,poor@0.6", "already poor")):
+                          ("good@0.3", "already good"), ("poor@0.30001", "4 decimals"), ("poor@0.3,poor@0.6", "already poor")):
             with self.subTest(spec=spec):
                 with self.assertRaisesRegex(ValueError, why):
                     s0lib.profile_schedule(spec, "good")
+
+    def test_run_id_share_keeps_every_decimal(self):
+        import arm_c4
+        self.assertEqual([arm_c4.pc_share(f) for f in (0.3, 0.7, 0.3015, 0.301, 0.0001, 0.9999)],
+                         ["30", "70", "30.15", "30.1", "0.01", "99.99"])
 
     def test_sim_names_and_noise(self):
         self.assertEqual(s0lib.sim_profile("poor"), "poor")
