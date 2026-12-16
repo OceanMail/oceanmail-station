@@ -55,7 +55,10 @@
 //!     item larger than N bytes (as queued, after compression: the unit of
 //!     --max-item-bytes) exits 69 (unavailable), so Postfix bounces it here
 //!     instead of the peer refusing it over the air (station #135). Unset or
-//!     0: no limit. A bad value or an unreadable file exits 75.
+//!     0: no limit. A bad value (a trailing `# comment` included) or an
+//!     unreadable file exits 75, so Postfix defers the mail. The size check
+//!     comes before the SPOOL/out/PEER check: an oversize item bounces even
+//!     for an unknown peer, which itself defers (75).
 //!
 //! oceanmail-ocp station --spool SPOOL --mycall NAME --tnc-port P
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
@@ -1074,20 +1077,35 @@ fn read_enqueue_limit(path: &Path) -> Result<Option<u64>, String> {
 }
 
 fn do_enqueue(argv: &[String]) -> u8 {
-    enqueue_from(argv, Path::new(OCP_DEFAULTS), &mut std::io::stdin())
+    enqueue_from(
+        argv,
+        Path::new(OCP_DEFAULTS),
+        &mut std::io::stdin(),
+        &mut std::io::stderr(),
+    )
 }
 
-fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read) -> u8 {
+/// `enqueue` with its settings file, input and error output given, so tests
+/// can read what Postfix would put in the bounce or the deferral reason.
+fn enqueue_from(
+    argv: &[String],
+    defaults: &Path,
+    input: &mut impl std::io::Read,
+    err: &mut impl Write,
+) -> u8 {
     let [spool, peer, sender, rcpts @ ..] = argv else {
-        eprintln!("usage: oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT...");
+        let _ = writeln!(
+            err,
+            "usage: oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT..."
+        );
         return EX_USAGE;
     };
     if !valid_peer(peer) {
-        eprintln!("oceanmail-ocp enqueue: bad peer name {peer:?}");
+        let _ = writeln!(err, "oceanmail-ocp enqueue: bad peer name {peer:?}");
         return EX_USAGE;
     }
     if rcpts.is_empty() || rcpts.iter().any(|r| !addr_ok(r)) {
-        eprintln!("oceanmail-ocp enqueue: bad or missing recipient");
+        let _ = writeln!(err, "oceanmail-ocp enqueue: bad or missing recipient");
         return EX_USAGE;
     }
     let sender = if sender.is_empty() || sender == "MAILER-DAEMON" || !addr_ok(sender) {
@@ -1099,17 +1117,17 @@ fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read
     let max_item_bytes = match read_enqueue_limit(defaults) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("oceanmail-ocp enqueue: {e}");
+            let _ = writeln!(err, "oceanmail-ocp enqueue: {e}");
             return EX_TEMPFAIL;
         }
     };
     let mut msg = Vec::new();
     if let Err(e) = input.read_to_end(&mut msg) {
-        eprintln!("oceanmail-ocp enqueue: stdin: {e}");
+        let _ = writeln!(err, "oceanmail-ocp enqueue: stdin: {e}");
         return EX_TEMPFAIL;
     }
     if msg.is_empty() {
-        eprintln!("oceanmail-ocp enqueue: empty message");
+        let _ = writeln!(err, "oceanmail-ocp enqueue: empty message");
         return EX_DATAERR;
     }
     // Compression comes before sealing (ADR-009, ADR-014). Sealing
@@ -1119,8 +1137,19 @@ fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read
     // Same comparison as the responder's --max-item-bytes: a larger item
     // would be refused (CUSTODY 2) on every call, so it is a permanent
     // failure here and Postfix bounces it to the sender.
+    //
+    // When ADR-022 sealing lands, this check must move after sealing and
+    // compare the sealed item: that is what is queued, sent and measured
+    // against --max-item-bytes, and sealing adds bytes.
+    //
+    // It comes before the `out/PEER` check on purpose. The limit is one
+    // setting for every peer, so an item over it can never be sent to any
+    // peer: bouncing it now is right even when PEER is unknown. An unknown
+    // peer is a local fault that adding the peer can fix, so it defers (75)
+    // and only reaches mail the size limit lets through.
     if let Some(max) = max_item_bytes.filter(|max| item.len() as u64 > *max) {
-        eprintln!(
+        let _ = writeln!(
+            err,
             "oceanmail-ocp enqueue: message too large for OCP peer {peer}: \
              {} bytes as an OCP item, limit {max}",
             item.len()
@@ -1129,7 +1158,8 @@ fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read
     }
     let dir = Path::new(spool).join("out").join(peer);
     if !dir.is_dir() {
-        eprintln!(
+        let _ = writeln!(
+            err,
             "oceanmail-ocp enqueue: unknown peer {peer} (no {})",
             dir.display()
         );
@@ -1144,7 +1174,7 @@ fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read
             0
         }
         Err(e) => {
-            eprintln!("oceanmail-ocp enqueue: {e}");
+            let _ = writeln!(err, "oceanmail-ocp enqueue: {e}");
             EX_TEMPFAIL
         }
     }
@@ -3101,12 +3131,17 @@ mod mail_item_tests {
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 3\nfrom a@x\nrcpt b@y\n\nx").is_err());
         // Version 2 with a body that is not xz.
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 2\nfrom a@x\nrcpt b@y\n\nx").is_err());
-        assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx").is_err());
+        // An unknown keyword (station #248: its exact error).
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx"),
+            r#"bad header line "exec x""#
+        );
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom -f@x\nrcpt b@y\n\nx").is_err());
     }
 
     const NOT_ITEM: &str = "not an OCEANMAIL-MAIL 1 or 2 item";
 
+    #[track_caller]
     fn parse_err(item: &[u8]) -> String {
         parse_mail_item(item).unwrap_err().to_string()
     }
@@ -3153,6 +3188,21 @@ mod mail_item_tests {
         assert_eq!(
             parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt\n\nx"),
             r#"bad header line "rcpt""#
+        );
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\nexec x\n\nx"),
+            r#"bad header line "exec x""#
+        );
+        // `rcpt ` with a trailing space and no value (station #248).
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt \n\nx"),
+            r#"bad recipient """#
+        );
+        // Missing separator, with a blank line later in the message: the
+        // first body line is read as a header line (station #248).
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\nSubject: hi\n\nbody"),
+            r#"bad header line "Subject: hi""#
         );
         // Headers that are not UTF-8.
         assert_eq!(
@@ -3886,15 +3936,21 @@ mod enqueue_size_tests {
             Fixture { root }
         }
         fn enqueue(&self, msg: &[u8]) -> u8 {
+            self.enqueue_to("testb", msg).0
+        }
+        /// Exit code and what `enqueue` wrote to stderr.
+        fn enqueue_to(&self, peer: &str, msg: &[u8]) -> (u8, String) {
             let argv: Vec<String> = [
                 self.root.join("spool").to_str().unwrap(),
-                "testb",
+                peer,
                 "alice@a.test",
                 "bob@b.test",
             ]
             .map(String::from)
             .to_vec();
-            enqueue_from(&argv, &self.root.join("defaults"), &mut &msg[..])
+            let mut err = Vec::new();
+            let code = enqueue_from(&argv, &self.root.join("defaults"), &mut &msg[..], &mut err);
+            (code, String::from_utf8(err).unwrap())
         }
         fn queued(&self) -> Vec<Vec<u8>> {
             let mut v: Vec<_> = fs::read_dir(self.root.join("spool/out/testb"))
@@ -3975,11 +4031,55 @@ mod enqueue_size_tests {
     #[test]
     fn bad_setting_defers_rather_than_bounces() {
         let (msg, _) = message();
-        for bad in ["-1", "10k", "1 2", "\"5"] {
+        // A trailing comment is part of the value (the file is not a shell
+        // script to `enqueue`), so it is a bad value too: fail closed.
+        for bad in ["-1", "10k", "1 2", "\"5", "500 # bytes"] {
             let f = Fixture::new("bad", Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES={bad}\n")));
             assert_eq!(f.enqueue(&msg), EX_TEMPFAIL, "{bad}");
             assert!(f.queued().is_empty(), "{bad}");
         }
+    }
+
+    /// N6: the bounce text Postfix returns to the sender names the peer,
+    /// the item size and the limit.
+    #[test]
+    fn oversize_error_names_peer_size_and_limit() {
+        let (msg, size) = message();
+        let max = size - 1;
+        let f = Fixture::new("text", Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES={max}\n")));
+        let (code, err) = f.enqueue_to("testb", &msg);
+        assert_eq!(code, EX_UNAVAILABLE);
+        assert_eq!(
+            err,
+            format!(
+                "oceanmail-ocp enqueue: message too large for OCP peer testb: \
+                 {size} bytes as an OCP item, limit {max}\n"
+            )
+        );
+    }
+
+    /// N2: the size check comes before the peer check. An item over the
+    /// limit bounces (69) even for an unknown peer; one within it defers
+    /// (75) until the peer is added.
+    #[test]
+    fn size_is_checked_before_the_peer() {
+        let (msg, size) = message();
+        let f = Fixture::new(
+            "order",
+            Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES={size}\n")),
+        );
+        let (code, err) = f.enqueue_to("nobody", &msg);
+        assert_eq!(code, EX_TEMPFAIL, "{err}");
+        assert!(err.contains("unknown peer nobody"), "{err}");
+
+        // Reversed text does not repeat the original, so xz cannot fold it
+        // away: the item grows well past the limit.
+        let mut big = msg.clone();
+        big.extend(msg.iter().rev());
+        let (code, err) = f.enqueue_to("nobody", &big);
+        assert_eq!(code, EX_UNAVAILABLE, "{err}");
+        assert!(err.contains("too large for OCP peer nobody"), "{err}");
+        assert!(!f.root.join("spool/out/nobody").exists());
     }
 
     #[test]
