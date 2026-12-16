@@ -89,7 +89,17 @@ The source header of `src/bin/oceanmail-ocp.rs` is the full usage text; the bina
 
 Every session it runs is two-way when the peer speaks 0.2 or later: queued items go out, and the peer's offered items are pulled into `SPOOL/in`.
 
-**`enqueue`** takes positional arguments only (Postfix expands `${recipient}` to one argument each). It queues the item atomically (a `.NAME.tmp` file, then a rename) and exits 75 (tempfail) on any I/O error. `OCP_ENQUEUE_MAX_ITEM_BYTES` in `/etc/default/oceanmail-ocp` sets a size limit (station #135); see the source header.
+**`enqueue`** takes positional arguments only (Postfix expands `${recipient}` to one argument each). It queues the item atomically (a `.NAME.tmp` file, then a rename) and exits 75 (tempfail) on any I/O error.
+
+`OCP_ENQUEUE_MAX_ITEM_BYTES` in `/etc/default/oceanmail-ocp` is the largest item, in bytes as queued (after compression, the unit of `--max-item-bytes`), that `enqueue` queues (station #135). Set it to the smallest `--max-item-bytes` your peers use. `enqueue` reads the file itself, because Postfix's pipe runs it without the service's environment. The exit codes tell Postfix what to do:
+
+| Case | Exit | Postfix |
+|---|---|---|
+| Item larger than the limit | 69 (unavailable) | bounces to the sender, with `message too large for OCP peer PEER: N bytes as an OCP item, limit M` |
+| Bad value (not a whole number, including a trailing `# comment` on the line) or unreadable file | 75 (tempfail) | defers the mail until the setting is fixed |
+| Unset, empty or `0` | — | no limit |
+
+The size check comes before the `SPOOL/out/PEER` check. The limit is the same for every peer, so an item over it bounces even when the peer is unknown. An unknown peer by itself defers (75). When ADR-022 sealing is built, the check moves after sealing and measures the sealed item.
 
 **`send`** (one caller session): `--mycall A`, `--tnc-port P --peer B` or `--stdio`, `--state DIR` (custody in `DIR/custody-received.jsonl`), and either `--queue DIR --sent DIR` (offer every file in the queue, move those with custody to `--sent`) or `--from-store DIR` (a relay: offer every verified item in the store, which keeps them; ocp-draft §5). Also `--sealing 0|1` (default `0`), `--guard-s N` (default `900`), `--connect-attempts N` (default `3`). 0.2: `--inbox DIR` wants every item the responder offers back and stores it there (custody in `custody-given.jsonl`); without it the responder's offer is read but nothing is wanted. Exit codes: 0 every item got custody, 1 some did not, 2 link broke, guard or protocol error, 3 no session, 5 ERROR exchange (version, sealing, band).
 
