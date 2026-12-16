@@ -243,6 +243,148 @@ def progress_cost(caller_logs, responder_logs, captures):
             "extra_reverse_turns_max": sum(sent) if sent else None}
 
 
+# Station #331 (gate OCP-5): radio turnarounds per session, from the TNC
+# control transcripts (s0lib writes tnc-<node>-ctl.log: "<epoch> up|down
+# <line>"). Mercury reports its transmit buffer as "BUFFER n"; it rises when
+# the local OCP side writes and falls to 0 once the peer has confirmed the
+# bytes. A side starts a turn when its BUFFER rises from 0 (or from no
+# report). A session's turnarounds are the runs of such starts by the same
+# side, in time order, from the caller's CONNECTED to its DISCONNECTED: the
+# arrows of ocp-draft section 4 / 7.2 (five for a whole 0.1 or 0.2 session).
+# This counts OCP's turns, not every key-up: Mercury's own ARQ turns inside
+# one write are not turns here. A side that writes again before its buffer
+# has drained (for example while Mercury lets the other side's PROGRESS
+# through) starts no new turn, and a write that Mercury takes and confirms
+# between two BUFFER reports is not seen, so the count can only be low.
+_CTL_LINE = re.compile(r"^(\d+(?:\.\d+)?) (up|down) (.*)$")
+_TNC_CONNECTED = re.compile(r"^\[ocp tnc (\d\d):(\d\d):(\d\d(?:\.\d+)?)\] CONNECTED ")
+_SEND_LINE = re.compile(r"\[ocp-rs send [^]]*\] (.*?): version (None|Some\(\((\d+), (\d+)\)\)) .*"
+                        r" progress_rx=(\d+) .* progress_tx=(\d+) rc=")
+TURNAROUND_LIMIT = 5
+
+
+def _ctl_events(path):
+    """[(epoch, "up"|"down", line)] from one tnc-<node>-ctl.log."""
+    out = []
+    if not os.path.exists(path):
+        return out
+    with open(path, errors="replace") as f:
+        for ln in f:
+            m = _CTL_LINE.match(ln.rstrip("\n"))
+            if m:
+                out.append((float(m.group(1)), m.group(2), m.group(3).strip()))
+    return out
+
+
+def _turn_starts(events):
+    """Epochs at which this side's BUFFER rose from 0 (or from no report)."""
+    starts, prev = [], None
+    for t, d, ln in events:
+        if d != "down":
+            continue
+        if ln.startswith("CONNECTED") or ln == "DISCONNECTED":
+            prev = None
+            continue
+        if ln.startswith("BUFFER "):
+            try:
+                v = int(ln.split()[1])
+            except (IndexError, ValueError):
+                continue
+            if v > 0 and not prev:
+                starts.append(t)
+            prev = v
+    return starts
+
+
+def _caller_windows(events):
+    """[(connected_epoch, end_epoch, caller_sent_disconnect)] for the calls
+    this node placed: an "up CONNECT" followed by "down CONNECTED", up to the
+    next "down DISCONNECTED" (or the transcript's end)."""
+    out, calling, start, bye = [], False, None, False
+    for t, d, ln in events:
+        if d == "up" and ln.startswith("CONNECT "):
+            calling, start, bye = True, None, False
+        elif d == "down" and ln.startswith("CONNECTED") and calling:
+            start = t
+        elif d == "up" and ln == "DISCONNECT" and start is not None:
+            bye = True
+        elif d == "down" and ln == "DISCONNECTED" and calling:
+            if start is not None:
+                out.append((start, t, bye))
+            calling, start = False, None
+    if calling and start is not None:
+        out.append((start, events[-1][0] if events else start, bye))
+    return out
+
+
+def _caller_sessions(sender_logs):
+    """[(seconds_of_day_utc, end, version, progress_frames)] per Rust caller
+    session, from the sender logs: the time of its TNC CONNECTED line and its
+    session-summary line. A Python caller logs neither."""
+    out = []
+    for p in sender_logs:
+        if not os.path.exists(p):
+            continue
+        sod = None
+        with open(p, errors="replace") as f:
+            for ln in f:
+                m = _TNC_CONNECTED.search(ln)
+                if m:
+                    sod = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    continue
+                m = _SEND_LINE.search(ln)
+                if m and sod is not None:
+                    ver = "%s.%s" % (m.group(3), m.group(4)) if m.group(3) else None
+                    out.append((sod, m.group(1), ver, int(m.group(5)) + int(m.group(6))))
+                    sod = None
+    return out
+
+
+def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
+    """Station #331 (gate OCP-5): the radio turnarounds of every call from
+    the caller node to the responder node, from both TNC control transcripts.
+
+    Per session: `turnarounds` (see the comment above), and, when the Rust
+    caller's summary line for it is found, its `end`, `version` and
+    `progress` (PROGRESS frames sent and received by the caller). A session
+    is checked when it ran OCP 0.2 or later and ended `complete` (no drop).
+    `progress_turns` are the turns over five put down to PROGRESS, at most
+    two per PROGRESS frame (one sent in a turn of its own splits the other
+    side's turn in two); `turnarounds_without_progress` is the rest, so
+    PROGRESS never fails the check, and `check` is PASS when that is at most
+    five, else FAIL. In S0 runs so far PROGRESS has ridden inside Mercury's
+    ARQ turns and cost no turn here (progress_turns 0)."""
+    c_ev, r_ev = _ctl_events(caller_ctl), _ctl_events(responder_ctl)
+    starts = sorted([(t, "caller") for t in _turn_starts(c_ev)] + [(t, "responder") for t in _turn_starts(r_ev)])
+    rust = _caller_sessions(sender_logs)
+    sessions = []
+    for start, end, bye in _caller_windows(c_ev):
+        runs, last = 0, None
+        for t, side in starts:
+            if start <= t <= end and side != last:
+                runs += 1
+                last = side
+        s = {"turnarounds": runs, "caller_disconnected": bye, "end": None, "version": None,
+             "progress": None, "progress_turns": None, "turnarounds_without_progress": None, "check": None}
+        sod = time.gmtime(start)
+        sod = sod.tm_hour * 3600 + sod.tm_min * 60 + sod.tm_sec + (start % 1)
+        for i, (r_sod, r_end, r_ver, r_prog) in enumerate(rust):
+            if abs((r_sod - sod + 43200) % 86400 - 43200) <= 1.0:
+                s.update(end=r_end, version=r_ver, progress=r_prog)
+                del rust[i]
+                break
+        if s["end"] == "complete" and s["version"] not in (None, "0.1"):
+            s["progress_turns"] = min(2 * s["progress"], max(0, runs - TURNAROUND_LIMIT))
+            s["turnarounds_without_progress"] = runs - s["progress_turns"]
+            s["check"] = "PASS" if s["turnarounds_without_progress"] <= TURNAROUND_LIMIT else "FAIL"
+        sessions.append(s)
+    checked = [s for s in sessions if s["check"]]
+    return {"limit": TURNAROUND_LIMIT, "sessions": sessions, "checked": len(checked),
+            "failed": sum(1 for s in checked if s["check"] == "FAIL"),
+            "max_checked": max((s["turnarounds"] for s in checked), default=None),
+            "progress_turns_max": max((s["progress_turns"] for s in checked), default=None)}
+
+
 _VERSION_LINE = re.compile(r"\[ocp-rs (send|recv|listen) [^]]*\] (.*)")
 _VERSION = re.compile(r"version Some\(\((\d+), (\d+)\)\)")
 
@@ -646,6 +788,14 @@ def main():
              if f.startswith("sender-") and f.endswith(".log")],
             [os.path.join(dirs[n], "listener.log") for n in names[1:]],
             [lab.proxies[n]["data"].captures() for n in names])
+        # Station #331 (gate OCP-5): radio turnarounds per session, per hop
+        result["turnarounds"] = {
+            "%s-%s" % (names[h], names[h + 1]): turnarounds(
+                os.path.join(run_dir, "tnc-%s-ctl.log" % names[h]),
+                os.path.join(run_dir, "tnc-%s-ctl.log" % names[h + 1]),
+                [os.path.join(dirs[names[h]], f) for f in sorted(os.listdir(dirs[names[h]]))
+                 if f.startswith("sender-%d-" % h) and f.endswith(".log")])
+            for h in range(len(names) - 1)}
         if a.peer_auth:
             result["peer_auth"] = peer_auth_cost(
                 a.peer_auth,
