@@ -246,6 +246,35 @@ class Turnarounds(unittest.TestCase):
         self.assertIn("turnarounds_checked", rows[0])
 
 
+class ResumeWait(unittest.TestCase):
+    """Station #330 (ocp-draft 7.5): the wait before each resumed ITEM, per
+    run and per profile; unmatched runs are named, not dropped."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    @staticmethod
+    def wait(secs, saves, session=2):
+        return {"session": session, "fp": "abababab", "offset": 4096, "size": 9000,
+                "connect_to_item_s": secs, "turnarounds_before_item": 2, "saving_max_s": saves}
+
+    def test_per_run_and_per_profile(self):
+        a, b, c = result("c4-poor-a", 0, seed=1), result("c4-poor-b", 0, seed=2), result("c4-good-a", 0, seed=3)
+        a.update(profile="poor", resume_wait={"matched": True, "sessions": [self.wait(40.0, 30.0)]})
+        b.update(profile="poor", resume_wait={"matched": True, "sessions": [self.wait(60.0, 50.0, 3)]})
+        c.update(resume_wait={"matched": False, "sessions": []})
+        md, _ = self.run_summarize([a, b, c, result("c4-old", 0, seed=4)])
+        self.assertIn("| c4-poor-a | poor | 1 | 2 | 4096 / 9000 | 40.0 | 2 | 30.0 |", md)
+        self.assertIn("| c4-poor-b | poor | 2 | 3 | 4096 / 9000 | 60.0 | 2 | 50.0 |", md)
+        self.assertIn("| poor | 2 | 50.0 / 60.0 | 2 | 40.0 / 50.0 |", md)
+        self.assertIn("no wait is given for: c4-good-a.", md)
+        self.assertNotIn("c4-old |", md.split("Wait before the resumed ITEM")[1])
+
+    def test_no_table_without_the_block(self):
+        md, _ = self.run_summarize([result("x", 0)])
+        self.assertNotIn("Wait before the resumed ITEM", md)
+
+
 class Progress(unittest.TestCase):
     """Station #329: the PROGRESS cost per run, in the CSV and its own table."""
 

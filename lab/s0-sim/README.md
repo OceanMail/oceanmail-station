@@ -81,6 +81,19 @@ The Python prototype `ocp.py` stays at 0.1. CI: `s0-sim.yml` smoke runs a
 two-way good/small run on PRs; dispatch `job=c4-v02` for poor-channel,
 forced-drop and two-way runs. SIMULATOR evidence only.
 
+Wait before a resumed ITEM (station #330, ocp-draft 7.5): the turnaround
+counts above also give, per call, the start of each run of turns in seconds
+after the caller's CONNECTED (`turn_starts`). For each mid-item resume on the
+first hop (`resume_points`), `resume_wait` gives the seconds from CONNECTED to
+the caller's ITEM turn (its first turn after the responder's WANT), the
+turnarounds before it, and `saving_max_s`: the time from the caller's first
+turn to that one, the most a speculative resume (ITEM sent from a remembered
+offset in the first turn, without waiting for WANT) could save. Times are when
+the caller started writing, from Mercury's BUFFER reports, not when the bytes
+arrived. Calls and capture sessions are matched in order; a run where their
+counts differ is named in the summary and given no wait. `summarize.py` lists
+each resume and a per-profile median and max. Measurement only: no wire change.
+
 Seeded blackouts (station #215, gate SIM-3): `arm_c4.py --blackouts N` replaces
 `--drop-at`'s one blackout at a fixed point with N blackouts of every link
 (`blackout all`), timed on the first hop's receiver, at points drawn from the seed (`s0lib.blackout_schedule`): shares of the bytes
