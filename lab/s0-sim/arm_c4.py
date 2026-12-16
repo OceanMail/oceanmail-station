@@ -908,7 +908,8 @@ def main():
         result["delivered_payload_bytes"] = sum(expected[f] for f in got)
         dkb = result["delivered_payload_bytes"] / 1024.0
         result["airtime_s_per_delivered_kb"] = round(result["total"]["airtime_total_s"] / dkb, 3) if dkb else None
-        occ = sum(x["occupancy_s"] or 0 for x in hops)
+        # every call, the return calls of a two-way chain included (as airtime)
+        occ = sum(x["occupancy_s"] or 0 for x in hops + ret_hops)
         result["occupancy_s"] = round(occ, 2)
         result["occupancy_s_per_delivered_kb"] = round(occ / dkb, 3) if dkb else None
         up = sum(v["up"] for v in result["total"]["tnc_bytes"].values())
