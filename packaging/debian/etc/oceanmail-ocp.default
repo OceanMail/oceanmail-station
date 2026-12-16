@@ -25,4 +25,7 @@
 # message bounces to its sender here instead of being refused over the air.
 # Set it to the smallest --max-item-bytes your peers use. Read by enqueue
 # itself, not by the service; unset or 0 = no limit, which is the default.
+# Digits only, with no comment after the value on the same line: anything
+# else (for example "500 # bytes") is a bad value, and enqueue then defers
+# all mail (exit 75) until it is fixed.
 #OCP_ENQUEUE_MAX_ITEM_BYTES=

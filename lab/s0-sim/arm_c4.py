@@ -126,7 +126,10 @@ def resume_points(paths):
         if not data:
             continue
         out["sessions"] += 1
-        fs, tail = ocp_rx.frames(data)
+        fs, tail, info = ocp_rx.split(data)
+        if not info["ok"]:
+            out["parse_errors"] += 1  # a corrupt capture (station #250)
+            continue
         out["cut_tail_bytes"].append(tail)
         if tail:
             fs = fs + [_cut_item(data[len(data) - tail:])]
@@ -200,7 +203,11 @@ def progress_frames(paths):
         try:
             with open(path, "rb") as fh:
                 fr, _, info = ocp_rx.split(fh.read())
-        except (OSError, ValueError):
+        except OSError:
+            out["parse_errors"] += 1
+            continue
+        if not info["ok"]:
+            # a corrupt capture (station #250): frames and bytes become unknown
             out["parse_errors"] += 1
             continue
         # PROGRESS never comes before the handshake is done, so in a tagged
@@ -245,6 +252,148 @@ def progress_cost(caller_logs, responder_logs, captures):
             "bytes_on_link": None if fr["parse_errors"] else fr["bytes"],
             "parse_errors": fr["parse_errors"],
             "extra_reverse_turns_max": sum(sent) if sent else None}
+
+
+# Station #331 (gate OCP-5): radio turnarounds per session, from the TNC
+# control transcripts (s0lib writes tnc-<node>-ctl.log: "<epoch> up|down
+# <line>"). Mercury reports its transmit buffer as "BUFFER n"; it rises when
+# the local OCP side writes and falls to 0 once the peer has confirmed the
+# bytes. A side starts a turn when its BUFFER rises from 0 (or from no
+# report). A session's turnarounds are the runs of such starts by the same
+# side, in time order, from the caller's CONNECTED to its DISCONNECTED: the
+# arrows of ocp-draft section 4 / 7.2 (five for a whole 0.1 or 0.2 session).
+# This counts OCP's turns, not every key-up: Mercury's own ARQ turns inside
+# one write are not turns here. A side that writes again before its buffer
+# has drained (for example while Mercury lets the other side's PROGRESS
+# through) starts no new turn, and a write that Mercury takes and confirms
+# between two BUFFER reports is not seen, so the count can only be low.
+_CTL_LINE = re.compile(r"^(\d+(?:\.\d+)?) (up|down) (.*)$")
+_TNC_CONNECTED = re.compile(r"^\[ocp tnc (\d\d):(\d\d):(\d\d(?:\.\d+)?)\] CONNECTED ")
+_SEND_LINE = re.compile(r"\[ocp-rs send [^]]*\] (.*?): version (None|Some\(\((\d+), (\d+)\)\)) .*"
+                        r" progress_rx=(\d+) .* progress_tx=(\d+) rc=")
+TURNAROUND_LIMIT = 5
+
+
+def _ctl_events(path):
+    """[(epoch, "up"|"down", line)] from one tnc-<node>-ctl.log."""
+    out = []
+    if not os.path.exists(path):
+        return out
+    with open(path, errors="replace") as f:
+        for ln in f:
+            m = _CTL_LINE.match(ln.rstrip("\n"))
+            if m:
+                out.append((float(m.group(1)), m.group(2), m.group(3).strip()))
+    return out
+
+
+def _turn_starts(events):
+    """Epochs at which this side's BUFFER rose from 0 (or from no report)."""
+    starts, prev = [], None
+    for t, d, ln in events:
+        if d != "down":
+            continue
+        if ln.startswith("CONNECTED") or ln == "DISCONNECTED":
+            prev = None
+            continue
+        if ln.startswith("BUFFER "):
+            try:
+                v = int(ln.split()[1])
+            except (IndexError, ValueError):
+                continue
+            if v > 0 and not prev:
+                starts.append(t)
+            prev = v
+    return starts
+
+
+def _caller_windows(events):
+    """[(connected_epoch, end_epoch, caller_sent_disconnect)] for the calls
+    this node placed: an "up CONNECT" followed by "down CONNECTED", up to the
+    next "down DISCONNECTED" (or the transcript's end)."""
+    out, calling, start, bye = [], False, None, False
+    for t, d, ln in events:
+        if d == "up" and ln.startswith("CONNECT "):
+            calling, start, bye = True, None, False
+        elif d == "down" and ln.startswith("CONNECTED") and calling:
+            start = t
+        elif d == "up" and ln == "DISCONNECT" and start is not None:
+            bye = True
+        elif d == "down" and ln == "DISCONNECTED" and calling:
+            if start is not None:
+                out.append((start, t, bye))
+            calling, start = False, None
+    if calling and start is not None:
+        out.append((start, events[-1][0] if events else start, bye))
+    return out
+
+
+def _caller_sessions(sender_logs):
+    """[(seconds_of_day_utc, end, version, progress_frames)] per Rust caller
+    session, from the sender logs: the time of its TNC CONNECTED line and its
+    session-summary line. A Python caller logs neither."""
+    out = []
+    for p in sender_logs:
+        if not os.path.exists(p):
+            continue
+        sod = None
+        with open(p, errors="replace") as f:
+            for ln in f:
+                m = _TNC_CONNECTED.search(ln)
+                if m:
+                    sod = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    continue
+                m = _SEND_LINE.search(ln)
+                if m and sod is not None:
+                    ver = "%s.%s" % (m.group(3), m.group(4)) if m.group(3) else None
+                    out.append((sod, m.group(1), ver, int(m.group(5)) + int(m.group(6))))
+                    sod = None
+    return out
+
+
+def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
+    """Station #331 (gate OCP-5): the radio turnarounds of every call from
+    the caller node to the responder node, from both TNC control transcripts.
+
+    Per session: `turnarounds` (see the comment above), and, when the Rust
+    caller's summary line for it is found, its `end`, `version` and
+    `progress` (PROGRESS frames sent and received by the caller). A session
+    is checked when it ran OCP 0.2 or later and ended `complete` (no drop).
+    `progress_turns` are the turns over five put down to PROGRESS, at most
+    two per PROGRESS frame (one sent in a turn of its own splits the other
+    side's turn in two); `turnarounds_without_progress` is the rest, so
+    PROGRESS never fails the check, and `check` is PASS when that is at most
+    five, else FAIL. In S0 runs so far PROGRESS has ridden inside Mercury's
+    ARQ turns and cost no turn here (progress_turns 0)."""
+    c_ev, r_ev = _ctl_events(caller_ctl), _ctl_events(responder_ctl)
+    starts = sorted([(t, "caller") for t in _turn_starts(c_ev)] + [(t, "responder") for t in _turn_starts(r_ev)])
+    rust = _caller_sessions(sender_logs)
+    sessions = []
+    for start, end, bye in _caller_windows(c_ev):
+        runs, last = 0, None
+        for t, side in starts:
+            if start <= t <= end and side != last:
+                runs += 1
+                last = side
+        s = {"turnarounds": runs, "caller_disconnected": bye, "end": None, "version": None,
+             "progress": None, "progress_turns": None, "turnarounds_without_progress": None, "check": None}
+        sod = time.gmtime(start)
+        sod = sod.tm_hour * 3600 + sod.tm_min * 60 + sod.tm_sec + (start % 1)
+        for i, (r_sod, r_end, r_ver, r_prog) in enumerate(rust):
+            if abs((r_sod - sod + 43200) % 86400 - 43200) <= 1.0:
+                s.update(end=r_end, version=r_ver, progress=r_prog)
+                del rust[i]
+                break
+        if s["end"] == "complete" and s["version"] not in (None, "0.1"):
+            s["progress_turns"] = min(2 * s["progress"], max(0, runs - TURNAROUND_LIMIT))
+            s["turnarounds_without_progress"] = runs - s["progress_turns"]
+            s["check"] = "PASS" if s["turnarounds_without_progress"] <= TURNAROUND_LIMIT else "FAIL"
+        sessions.append(s)
+    checked = [s for s in sessions if s["check"]]
+    return {"limit": TURNAROUND_LIMIT, "sessions": sessions, "checked": len(checked),
+            "failed": sum(1 for s in checked if s["check"] == "FAIL"),
+            "max_checked": max((s["turnarounds"] for s in checked), default=None),
+            "progress_turns_max": max((s["progress_turns"] for s in checked), default=None)}
 
 
 _VERSION_LINE = re.compile(r"\[ocp-rs (send|recv|listen) [^]]*\] (.*)")
@@ -350,7 +499,15 @@ def main():
     p.add_argument("--hops", type=int, default=1)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--drop-at", type=float, default=None)
-    p.add_argument("--blackout-s", type=int, default=240)
+    p.add_argument("--blackout-s", type=int, default=240,
+                   help="blackout length for --drop-at, and for --blackouts (the shortest, with --blackout-s-max)")
+    p.add_argument("--blackouts", type=int, default=0,
+                   help="station #215 (gate SIM-3): N blackouts of every link, timed on the first hop's receiver: "
+                        "seed-driven points between 10%% and 90%% of its bytes, at least 10%% apart; the same seed gives the "
+                        "same schedule (s0lib.blackout_schedule). Not with --drop-at")
+    p.add_argument("--blackout-s-max", type=int, default=None,
+                   help="--blackouts: draw each blackout's length from --blackout-s..this (seeded); "
+                        "default every blackout is --blackout-s")
     p.add_argument("--attempts", type=int, default=3)
     p.add_argument("--retry-wait-s", type=int, default=30)
     p.add_argument("--guard-s", type=int, default=900)
@@ -390,6 +547,15 @@ def main():
         p.error("--impl %s needs --ocp-bin pointing at an executable oceanmail-ocp" % a.impl)
     if a.peer_auth and a.impl != "rust":
         p.error("--peer-auth needs --impl rust (there is no Python 0.3)")
+    if a.blackouts and a.drop_at is not None:
+        p.error("--blackouts and --drop-at are two blackout plans: pick one")
+    if a.blackout_s_max is not None and not a.blackouts:
+        p.error("--blackout-s-max needs --blackouts")
+    try:
+        schedule = (s0lib.blackout_schedule(a.seed, a.blackouts, a.blackout_s, a.blackout_s_max)
+                    if a.blackouts else [])
+    except ValueError as e:
+        p.error(str(e))
     if a.max_version is None:
         a.max_version = "0.3" if a.peer_auth else "0.2"
     if a.peer_auth and a.max_version != "0.3":
@@ -400,9 +566,12 @@ def main():
     if a.return_workload and (proto not in ("0.2", "0.3") or a.hops != 1):
         p.error("--return-workload needs --impl rust, --max-version 0.2 or 0.3 and --hops 1")
     vargs = ["--max-version", a.max_version]
-    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s" % (
+    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s" % (
         a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
         "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
+        # every input of the schedule, so two plans never share a run_dir (#485 review)
+        "-rb%d-bo%d%s" % (a.blackouts, a.blackout_s, "-%d" % a.blackout_s_max if a.blackout_s_max else "")
+        if a.blackouts else "",
         {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
         "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
         "-ret-" + a.return_workload if a.return_workload else "",
@@ -430,6 +599,8 @@ def main():
               "workload": a.workload, "corpus": corpus.CORPUS_VERSION, "compression": a.item_format,
               "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at, "start_jitter_s": a.start_jitter_s,
               "blackout_s": a.blackout_s if a.drop_at else None,
+              # station #215: the planned schedule; what fired is in drop.blackouts
+              "blackout_schedule": [{"at": f, "blackout_s": b} for f, b in schedule] or None,
               "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
               "object_bytes": sum(len(o) for o in objs),
               "peer_auth_policy": a.peer_auth,
@@ -507,6 +678,9 @@ def main():
             if a.drop_at is not None and h == 0:
                 threading.Thread(target=s0lib.drop_watcher, args=(lab, dst, result["object_bytes"], a.drop_at,
                                                             a.blackout_s, drop_state), daemon=True).start()
+            if schedule and h == 0:
+                threading.Thread(target=s0lib.blackout_watcher, args=(lab, dst, result["object_bytes"], schedule,
+                                                                      drop_state), daemon=True).start()
             attempts = []
             for att in range(a.attempts):
                 if a.start_jitter_s > 0:
@@ -547,8 +721,16 @@ def main():
                     rem = drop_state["drop_wall"] + a.blackout_s + 5 - time.time()
                     if rem > 0:
                         time.sleep(rem)
+                elif any(b["wall"] >= t0 for b in drop_state.get("blackouts", [])):
+                    pass  # a scheduled blackout hit this attempt: waited out just below
                 else:
                     time.sleep(a.retry_wait_s)
+                # Never call into a running scheduled blackout, also one that
+                # started during the wait or right after the last one ended
+                # (#485 review). One that starts after this check is a real
+                # blackout hitting the next attempt.
+                while schedule and time.time() < drop_state.get("blackout_end", 0) + 5:
+                    time.sleep(1)
                 lab.wait_quiet(6, 300)
             drop_state["done"] = True
             he = lab.snapshot()
@@ -590,7 +772,7 @@ def main():
         result["tnc_bytes_up_total"] = up
         result["tnc_up_per_payload"] = round(up / result["payload_bytes"], 3)
         result["tnc_up_per_object"] = round(up / result["object_bytes"], 3)
-        if drop_state.get("reply"):
+        if drop_state.get("reply") or drop_state.get("blackouts"):
             # Bytes N0 wrote to its TNC beyond the object bytes. Includes bytes
             # Mercury dropped from its TX buffer on link loss, which never went
             # on air, so it is not a re-send count (was resume_waste_bytes).
@@ -617,6 +799,14 @@ def main():
              if f.startswith("sender-") and f.endswith(".log")],
             [os.path.join(dirs[n], "listener.log") for n in names[1:]],
             [lab.proxies[n]["data"].captures() for n in names])
+        # Station #331 (gate OCP-5): radio turnarounds per session, per hop
+        result["turnarounds"] = {
+            "%s-%s" % (names[h], names[h + 1]): turnarounds(
+                os.path.join(run_dir, "tnc-%s-ctl.log" % names[h]),
+                os.path.join(run_dir, "tnc-%s-ctl.log" % names[h + 1]),
+                [os.path.join(dirs[names[h]], f) for f in sorted(os.listdir(dirs[names[h]]))
+                 if f.startswith("sender-%d-" % h) and f.endswith(".log")])
+            for h in range(len(names) - 1)}
         if a.peer_auth:
             result["peer_auth"] = peer_auth_cost(
                 a.peer_auth,
