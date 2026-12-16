@@ -98,6 +98,14 @@ Vessels with no call sign use `--boat-name "Sea Witch"`, which draws the ADR-011
 queues each message as one OCP mail item. ADR-011 leaves the internal form of
 Grid addresses open, so neither tool invents a domain: the operator gives it.
 
+`OCP_ENQUEUE_MAX_ITEM_BYTES` in `/etc/default/oceanmail-ocp` caps the size of
+an item `enqueue` queues, in bytes as queued (the unit of `--max-item-bytes`;
+set it to the smallest your peers use). A larger message exits 69, so Postfix
+bounces it to its sender at once instead of the peer refusing it over the air
+on every call. A bad value, including a trailing `# comment` on the same line,
+or an unreadable file exits 75, so Postfix defers the mail until the setting
+is fixed. Unset or `0` means no limit. See `docs/OCP_RUST.md`.
+
 `oceanmail-ocp.service` is the Station's one Mercury TNC client. It answers
 calls from known peers (those with a queue directory) and calls a peer when
 mail is queued for it (`--poll-s`, default 30 s) or a pull is due
