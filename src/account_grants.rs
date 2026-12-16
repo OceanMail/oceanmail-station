@@ -8,7 +8,8 @@
 //!
 //! ADR-015 §5: a `station_admin` principal sets, changes or cancels an
 //! account's departure date on this Station, and so can the account holder
-//! with the account's own grant (station #137), who alone can agree to a
+//! with the account's own grant and mail credential (station #137), who
+//! alone can agree to a
 //! grace under 7 days. At the departure time the account's grants stop
 //! authorizing requests; the rows stay until purge.
 //! Setting a date reads nothing of the account's mail and creates no grant.
@@ -784,9 +785,11 @@ pub fn build_account_grant_router(state: AccountGrantState) -> Router {
         )
         .route(
             "/api/v1/devices/self/accounts/{account_id}/departure",
-            get(own_departure)
-                .put(put_own_departure)
-                .delete(delete_own_departure),
+            get(own_departure).put(put_own_departure),
+        )
+        .route(
+            "/api/v1/devices/self/accounts/{account_id}/departure/cancel",
+            post(cancel_own_departure),
         )
         .route(
             "/api/v1/devices/self/accounts/{account_id}/departure/confirm-short-grace",
@@ -1128,13 +1131,12 @@ async fn delete_departure(
 // ------------------------------------------------- holder's own departure HTTP
 
 /// Station #137 (ADR-015 §5, "The user can also set their own"): the
-/// account's own grant, as `context_read`, authorizes the holder's departure
-/// routes; `station_admin` does not. A grant comes only from the account's
-/// own credential (ADR-013 §4), so it stands for the holder. Another
-/// account's grant, a device with Station permissions only, an unknown
-/// account and a malformed account name all get the same 403, checked
-/// before anything is read. A departed account's grants authorize nothing,
-/// so after the departure time the holder can no longer change it.
+/// account's own grant, as `context_read`, opens the holder's departure
+/// routes; `station_admin` does not. Another account's grant, a device with
+/// Station permissions only, an unknown account and a malformed account
+/// name all get the same 403, checked before anything is read. A departed
+/// account's grants authorize nothing, so after the departure time the
+/// holder can no longer change it.
 fn own_account(
     state: &AccountGrantState,
     headers: &HeaderMap,
@@ -1144,6 +1146,22 @@ fn own_account(
     let context = state.auth.authenticate(headers, now)?;
     context.require_account(account_id, AccountPermission::ContextRead)?;
     Ok((format!("account_holder:{}", context.actor()), now))
+}
+
+/// A change to the departure ends every grant of the account and, after
+/// #138, its mail: a read grant alone is not enough (Apollo on #496). Past
+/// the grant check, the holder's own mail credential is checked as for the
+/// other holder routes, with the same per-device lockout.
+async fn own_account_with_credential(
+    state: &AccountGrantState,
+    headers: &HeaderMap,
+    account_id: &str,
+    password: &str,
+) -> Result<(String, i64), Box<Response>> {
+    let holder =
+        own_account(state, headers, account_id).map_err(|e| Box::new(e.into_response()))?;
+    holder_gate(state, headers, account_id, password).await?;
+    Ok(holder)
 }
 
 async fn own_departure(
@@ -1167,18 +1185,29 @@ async fn own_departure(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnDepartureBody {
+    password: String,
+    departure_at_unix: i64,
+    #[serde(default)]
+    grace_days: Option<i64>,
+}
+
 /// Set or change the holder's own departure. A grace under 7 days asked
-/// for here is the holder's confirmation of it.
+/// for here, with the account's credential, is the holder's confirmation
+/// of it.
 async fn put_own_departure(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
     ApiPath(account_id): ApiPath<String>,
-    Json(body): Json<DepartureBody>,
+    Json(body): Json<OwnDepartureBody>,
 ) -> Response {
-    let (actor, now) = match own_account(&state, &headers, &account_id) {
-        Ok(holder) => holder,
-        Err(err) => return err.into_response(),
-    };
+    let (actor, now) =
+        match own_account_with_credential(&state, &headers, &account_id, &body.password).await {
+            Ok(holder) => holder,
+            Err(response) => return *response,
+        };
     match set_own_departure(
         &state.db_path,
         &account_id,
@@ -1192,15 +1221,17 @@ async fn put_own_departure(
     }
 }
 
-async fn delete_own_departure(
+async fn cancel_own_departure(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
     ApiPath(account_id): ApiPath<String>,
+    Json(body): Json<HolderBody>,
 ) -> Response {
-    let (actor, now) = match own_account(&state, &headers, &account_id) {
-        Ok(holder) => holder,
-        Err(err) => return err.into_response(),
-    };
+    let (actor, now) =
+        match own_account_with_credential(&state, &headers, &account_id, &body.password).await {
+            Ok(holder) => holder,
+            Err(response) => return *response,
+        };
     match cancel_departure(&state.db_path, &account_id, &actor, now) {
         Ok(cancelled) => private_response(
             json!({ "account_id": account_id, "cancelled": cancelled }),
@@ -1210,17 +1241,20 @@ async fn delete_own_departure(
     }
 }
 
-/// The holder agrees to a grace under 7 days for a departure an admin set,
-/// so the admin can then shorten it. 404 `no_departure` when none is set.
+/// The holder agrees to a grace under 7 days for the departure set now,
+/// for example by an admin, who can then shorten it. 404 `no_departure`
+/// when none is set.
 async fn confirm_own_short_grace(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
     ApiPath(account_id): ApiPath<String>,
+    Json(body): Json<HolderBody>,
 ) -> Response {
-    let (actor, now) = match own_account(&state, &headers, &account_id) {
-        Ok(holder) => holder,
-        Err(err) => return err.into_response(),
-    };
+    let (actor, now) =
+        match own_account_with_credential(&state, &headers, &account_id, &body.password).await {
+            Ok(holder) => holder,
+            Err(response) => return *response,
+        };
     let confirmed =
         confirm_short_grace_as(&state.db_path, &account_id, &actor, now).and_then(|confirmed| {
             Ok(if confirmed {
@@ -1875,6 +1909,7 @@ mod tests {
         lab: &Lab,
         headers: &HeaderMap,
         account: &str,
+        password: &str,
         at: i64,
         grace: Option<i64>,
     ) -> (StatusCode, serde_json::Value) {
@@ -1883,7 +1918,8 @@ mod tests {
                 State(lab.state.clone()),
                 headers.clone(),
                 ApiPath(account.to_string()),
-                Json(DepartureBody {
+                Json(OwnDepartureBody {
+                    password: password.into(),
                     departure_at_unix: at,
                     grace_days: grace,
                 }),
@@ -1893,12 +1929,54 @@ mod tests {
         .await
     }
 
+    async fn cancel_own(
+        lab: &Lab,
+        headers: &HeaderMap,
+        account: &str,
+        password: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        body(
+            cancel_own_departure(
+                State(lab.state.clone()),
+                headers.clone(),
+                ApiPath(account.to_string()),
+                Json(HolderBody {
+                    password: password.into(),
+                }),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn confirm_own(
+        lab: &Lab,
+        headers: &HeaderMap,
+        account: &str,
+        password: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        body(
+            confirm_own_short_grace(
+                State(lab.state.clone()),
+                headers.clone(),
+                ApiPath(account.to_string()),
+                Json(HolderBody {
+                    password: password.into(),
+                }),
+            )
+            .await,
+        )
+        .await
+    }
+
     /// Station #137 AC3: the holder routes answer every principal without
     /// the account's own grant with the same 403, whether the account
-    /// exists, belongs to someone else, or the device is a Station admin.
+    /// exists, belongs to someone else, or the device is a Station admin;
+    /// the right password does not stand in for the grant.
     #[tokio::test]
     async fn holder_departure_routes_need_the_accounts_own_grant() {
-        let lab = lab(None, 1_000);
+        let addr = fake_imap("alice", "pw").await;
+        let lab = lab(Some(ImapVerifier { addr }), 1_000);
         let (admin_id, admin_key) = lab.pair(5, &[StationPermission::StationAdmin]);
         let (bob_id, bob_key) = lab.pair(6, &[StationPermission::StationStatusRead]);
         let (alice_id, alice_key) = lab.pair(7, &[]);
@@ -1915,8 +1993,6 @@ mod tests {
         let admin = lab.login(&admin_id, &admin_key);
         let bob = lab.login(&bob_id, &bob_key);
         let alice_narrow = lab.login(&alice_id, &alice_key);
-        // alice exists (bob's admin could set her departure); "nobody" and a
-        // malformed name do not: all three answer alike.
         set_departure(&lab.db, "alice", 5_000, None, "admin", 1_000).unwrap();
         let mut denials = Vec::new();
         for (headers, account) in [
@@ -1928,17 +2004,20 @@ mod tests {
             (bob.clone(), "not an account"),
             (admin.clone(), "nobody"),
         ] {
-            let state = || State(lab.state.clone());
-            let path = || ApiPath(account.to_string());
-            let responses = [
-                own_departure(state(), headers.clone(), path()).await,
-                delete_own_departure(state(), headers.clone(), path()).await,
-                confirm_own_short_grace(state(), headers.clone(), path()).await,
-            ];
-            for response in responses {
-                denials.push(body(response).await);
-            }
-            denials.push(put_own(&lab, &headers, account, 3_000, Some(1)).await);
+            denials.push(
+                body(
+                    own_departure(
+                        State(lab.state.clone()),
+                        headers.clone(),
+                        ApiPath(account.into()),
+                    )
+                    .await,
+                )
+                .await,
+            );
+            denials.push(put_own(&lab, &headers, account, "pw", 3_000, Some(1)).await);
+            denials.push(cancel_own(&lab, &headers, account, "pw").await);
+            denials.push(confirm_own(&lab, &headers, account, "pw").await);
         }
         let (unauth, rest) = denials.split_at(4);
         for denial in unauth {
@@ -1957,12 +2036,71 @@ mod tests {
         assert_eq!(load_departure(&lab.db, "nobody").unwrap(), None);
     }
 
+    /// Apollo on #496: the default read grant alone cannot change the
+    /// departure. A wrong password changes nothing, counts toward the
+    /// device lockout, and GET still works on the grant alone.
+    #[tokio::test]
+    async fn holder_departure_changes_need_the_accounts_password() {
+        let addr = fake_imap("alice", "pw").await;
+        let lab = lab(Some(ImapVerifier { addr }), 1_000);
+        let (crew_id, crew_key) = lab.pair(10, &[]);
+        store_grant(
+            &lab.db,
+            &crew_id,
+            "alice",
+            &DEFAULT_ACCOUNT_PERMISSIONS,
+            1_000,
+        )
+        .unwrap();
+        let crew = lab.login(&crew_id, &crew_key);
+        set_departure(&lab.db, "alice", 5_000, None, "admin", 1_000).unwrap();
+        let rejected = (
+            StatusCode::FORBIDDEN,
+            json!({ "error": "account_credential_rejected" }),
+        );
+        assert_eq!(
+            put_own(&lab, &crew, "alice", "guess", 1_000, Some(0)).await,
+            rejected
+        );
+        assert_eq!(cancel_own(&lab, &crew, "alice", "guess").await, rejected);
+        assert_eq!(confirm_own(&lab, &crew, "alice", "guess").await, rejected);
+        let kept = load_departure(&lab.db, "alice").unwrap().unwrap();
+        assert_eq!((kept.departure_at_unix, kept.grace_days), (5_000, 30));
+        assert!(!kept.short_grace_confirmed);
+        let (status, got) = body(
+            own_departure(
+                State(lab.state.clone()),
+                crew.clone(),
+                ApiPath("alice".into()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            (status, &got["departure"]["departure_at_unix"]),
+            (StatusCode::OK, &json!(5_000))
+        );
+        // Two more failures reach the lockout; then even the right
+        // password waits.
+        cancel_own(&lab, &crew, "alice", "guess").await;
+        cancel_own(&lab, &crew, "alice", "guess").await;
+        assert_eq!(
+            cancel_own(&lab, &crew, "alice", "pw").await,
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": "too_many_failures" })
+            )
+        );
+        assert!(load_departure(&lab.db, "alice").unwrap().is_some());
+    }
+
     /// Station #137 AC2: the holder sets, changes and cancels their own
     /// departure, and agrees to a grace under 7 days, either with the date
     /// or for a date an admin set.
     #[tokio::test]
     async fn holder_sets_changes_cancels_and_confirms_their_own_departure() {
-        let lab = lab(None, 1_000);
+        let addr = fake_imap("alice", "pw").await;
+        let lab = lab(Some(ImapVerifier { addr }), 1_000);
         let (crew_id, crew_key) = lab.pair(8, &[]);
         let (admin_id, admin_key) = lab.pair(9, &[StationPermission::StationAdmin]);
         store_grant(
@@ -1975,10 +2113,15 @@ mod tests {
         .unwrap();
         let crew = lab.login(&crew_id, &crew_key);
         let admin = lab.login(&admin_id, &admin_key);
-        let state = || State(lab.state.clone());
-        let account = || ApiPath("alice".to_string());
+        let get = || {
+            own_departure(
+                State(lab.state.clone()),
+                crew.clone(),
+                ApiPath("alice".into()),
+            )
+        };
 
-        let (status, got) = body(own_departure(state(), crew.clone(), account()).await).await;
+        let (status, got) = body(get().await).await;
         assert_eq!(
             (status, got),
             (
@@ -1987,15 +2130,13 @@ mod tests {
             )
         );
         // Nothing to confirm yet.
-        let (status, none) =
-            body(confirm_own_short_grace(state(), crew.clone(), account()).await).await;
         assert_eq!(
-            (status, none),
+            confirm_own(&lab, &crew, "alice", "pw").await,
             (StatusCode::NOT_FOUND, json!({ "error": "no_departure" }))
         );
 
         // Set, with the Station default grace.
-        let (status, set) = put_own(&lab, &crew, "alice", 3_000, None).await;
+        let (status, set) = put_own(&lab, &crew, "alice", "pw", 3_000, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             set,
@@ -2005,7 +2146,7 @@ mod tests {
                 "departed": false,
             })
         );
-        let (_, got) = body(own_departure(state(), crew.clone(), account()).await).await;
+        let (_, got) = body(get().await).await;
         assert_eq!(got["departure"], set);
         // The audit names the holder and the device, not station_admin.
         let actor: String = open(&lab.db)
@@ -2022,7 +2163,7 @@ mod tests {
         );
 
         // Change: a grace under 7 days asked for by the holder is confirmed.
-        let (status, short) = put_own(&lab, &crew, "alice", 4_000, Some(2)).await;
+        let (status, short) = put_own(&lab, &crew, "alice", "pw", 4_000, Some(2)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             (
@@ -2034,32 +2175,31 @@ mod tests {
         );
         assert!(event_types(&lab.db).contains(&"account_short_grace_confirmed".to_string()));
         // The usual refusals reach the holder too.
-        let (status, refused) = put_own(&lab, &crew, "alice", 999, None).await;
         assert_eq!(
-            (status, refused),
+            put_own(&lab, &crew, "alice", "pw", 999, None).await,
             (
                 StatusCode::BAD_REQUEST,
                 json!({ "error": "departure_in_past" })
             )
         );
         assert_eq!(
-            put_own(&lab, &crew, "alice", 4_000, Some(-1)).await.0,
+            put_own(&lab, &crew, "alice", "pw", 4_000, Some(-1)).await.0,
             StatusCode::BAD_REQUEST
         );
 
         // Cancel; a second cancel finds none. Cancelling drops the
-        // confirmation, so an admin cannot then set a short grace.
-        let (status, cancelled) =
-            body(delete_own_departure(state(), crew.clone(), account()).await).await;
+        // confirmation with the departure.
         assert_eq!(
-            (status, cancelled),
+            cancel_own(&lab, &crew, "alice", "pw").await,
             (
                 StatusCode::OK,
                 json!({ "account_id": "alice", "cancelled": true })
             )
         );
-        let (_, again) = body(delete_own_departure(state(), crew.clone(), account()).await).await;
-        assert_eq!(again["cancelled"], false);
+        assert_eq!(
+            cancel_own(&lab, &crew, "alice", "pw").await.1["cancelled"],
+            false
+        );
 
         // An admin sets a date; the holder confirms a short grace for it,
         // and then the admin can shorten it.
@@ -2075,8 +2215,7 @@ mod tests {
                 Some("short_grace_needs_holder_confirmation")
             )
         );
-        let (status, confirmed) =
-            body(confirm_own_short_grace(state(), crew.clone(), account()).await).await;
+        let (status, confirmed) = confirm_own(&lab, &crew, "alice", "pw").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(confirmed["short_grace_confirmed"], true);
         assert_eq!(confirmed["grace_days"], 30);
@@ -2091,13 +2230,17 @@ mod tests {
         lab.clock.store(6_000, Ordering::SeqCst);
         let crew = lab.login(&crew_id, &crew_key);
         assert_eq!(
-            own_departure(state(), crew.clone(), account())
-                .await
-                .status(),
+            own_departure(
+                State(lab.state.clone()),
+                crew.clone(),
+                ApiPath("alice".into())
+            )
+            .await
+            .status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            put_own(&lab, &crew, "alice", 9_000, None).await.0,
+            put_own(&lab, &crew, "alice", "pw", 9_000, None).await.0,
             StatusCode::FORBIDDEN
         );
         assert_eq!(

@@ -306,22 +306,31 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
 ### The account holder's own departure (station #137)
 
 ADR-015 §5: "The user can also set their own". The account holder sets,
-changes or cancels their own departure, and agrees to a grace under 7 days,
-from a device that holds the account's own grant with `context_read` (the
-default grant has it; a grant comes only from the account's own credential,
-ADR-013 §4). `station_admin` gives no access to these routes.
+changes or cancels their own departure, and agrees to a grace under 7 days.
+Every route needs a device that holds the account's own grant with
+`context_read` (the default grant has it; a grant comes only from the
+account's own credential, ADR-013 §4). `station_admin` gives no access to
+these routes. A change also needs the account's mail password in the body,
+checked against the Station's mail store as for the other holder routes,
+with the same per-device lockout: a departure ends every grant of the
+account, so a read grant on a lost or shared device is not enough.
 
 | Route | Effect |
 | --- | --- |
-| `GET /api/v1/devices/self/accounts/{account}/departure` | `{"account_id", "departure": null}` or the record above. |
-| `PUT /api/v1/devices/self/accounts/{account}/departure` `{"departure_at_unix": N, "grace_days": N}` | Set or change, as the admin route. A `grace_days` under 7 is the holder's own confirmation: it is accepted and recorded (`short_grace_confirmed: true`). |
-| `DELETE /api/v1/devices/self/accounts/{account}/departure` | Cancel: `{"account_id", "cancelled": true}` (`false` if none was set). |
-| `POST /api/v1/devices/self/accounts/{account}/departure/confirm-short-grace` | Agree to a grace under 7 days for the departure set now (for example by an admin), who can then shorten it. Answers the record, or 404 `no_departure` when none is set. |
+| `GET /api/v1/devices/self/accounts/{account}/departure` | `{"account_id", "departure": null}` or the record above. The grant alone. |
+| `PUT /api/v1/devices/self/accounts/{account}/departure` `{"password", "departure_at_unix": N, "grace_days": N}` | Set or change, as the admin route. A `grace_days` under 7 is the holder's own confirmation: it is accepted and recorded (`short_grace_confirmed: true`). |
+| `POST /api/v1/devices/self/accounts/{account}/departure/cancel` `{"password"}` | Cancel: `{"account_id", "cancelled": true}` (`false` if none was set). |
+| `POST /api/v1/devices/self/accounts/{account}/departure/confirm-short-grace` `{"password"}` | Agree to a grace under 7 days for the departure set now (for example by an admin), who can then shorten it. Answers the record, or 404 `no_departure` when none is set. |
 
 - Any principal without the account's grant (another account's holder, a
   device with Station permissions only, an admin) gets the same 403
   `forbidden` as for an account that does not exist or a malformed account
-  name. The check comes before anything is read.
+  name, whatever password it sends. The grant check comes before the
+  password check and before anything is read.
+- With the grant, a wrong password answers 403
+  `account_credential_rejected` and changes nothing; after 5 failures in
+  10 minutes the device gets 429 `too_many_failures`. No mail store
+  configured answers 503 `account_verification_not_configured`.
 - The other answers are the admin route's: 400 `departure_in_past` or
   `invalid_request`, and the same bounds.
 - At the departure time the account's grants authorize nothing, the
@@ -341,7 +350,8 @@ non-admins on every departure route; the token-to-grants request path one
 second either side of departure. Holder routes (#137): set, change, cancel,
 short grace with the date and for an admin's date, fixed at the departure
 time; the same 403 for no grant, another account's grant, a grant without
-`context_read`, an admin, an unknown and a malformed account.
+`context_read`, an admin, an unknown and a malformed account; a wrong
+password changes nothing and counts toward the lockout.
 INTEGRATION: `tests/lan_tls.rs` checks that the holder routes are served
 and answer 403 to a crew device and an admin without the account's grant;
 the existing `device_pairing` tests still pass against a real Station
