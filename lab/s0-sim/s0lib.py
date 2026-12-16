@@ -11,6 +11,7 @@ SIMULATOR ONLY. Results produced through this module are never on-air evidence.
 """
 import json
 import os
+import random
 import shutil
 import signal
 import socket
@@ -350,6 +351,54 @@ def drop_watcher(lab, node, expected, frac, blackout_s, state):
             state["reply"] = lab.sim_cmd("blackout all %d" % blackout_s)
             return
         time.sleep(0.05)
+
+
+def blackout_schedule(seed, count, blackout_s, blackout_s_max=None, first=0.1, last=0.9, min_gap=0.1):
+    """A seed-driven blackout schedule (station #215, gate SIM-3): `count`
+    blackouts as [(frac, seconds), ...], sorted by frac. Each frac is a share
+    of the expected bytes the receiver has been handed (as drop_watcher), drawn
+    from [first, last] with at least `min_gap` between two. Seconds are
+    `blackout_s`, or a whole number drawn from [blackout_s, blackout_s_max].
+    The same arguments always give the same schedule. SIMULATOR only."""
+    if count < 1:
+        raise ValueError("blackout count must be 1 or more, got %d" % count)
+    if blackout_s < 1 or (blackout_s_max is not None and blackout_s_max < blackout_s):
+        raise ValueError("blackout seconds: need 1 <= min <= max, got %r..%r" % (blackout_s, blackout_s_max))
+    if (count - 1) * min_gap > last - first:
+        raise ValueError("%d blackouts %.2f apart do not fit in %.2f..%.2f" % (count, min_gap, first, last))
+    # Integer seed only: str/bytes seeding is not the same across Python versions.
+    rng = random.Random(215_000_003 * seed + count)
+    # Draw in the slack left once the gaps are taken out, then put them back:
+    # always succeeds, and every spacing of the gaps is possible.
+    slack = (last - first) - (count - 1) * min_gap
+    picks = sorted(rng.uniform(0, slack) for _ in range(count))
+    fracs = [round(first + x + i * min_gap, 4) for i, x in enumerate(picks)]
+    secs = [blackout_s if blackout_s_max is None else rng.randint(blackout_s, blackout_s_max) for _ in fracs]
+    return list(zip(fracs, secs))
+
+
+def blackout_watcher(lab, node, expected, schedule, state):
+    """Run a blackout_schedule: black out the channel each time `node` (the
+    receiver) has been handed frac*expected bytes by its Mercury, counted from
+    when the watcher starts. A blackout never starts while the one before it
+    is still running. Each one that fires is appended to state["blackouts"];
+    state["blackout_end"] is when the latest one ends (wall clock)."""
+    base = lab.proxies[node]["data"].counters()["down"]
+    state.setdefault("blackouts", [])
+    for frac, secs in schedule:
+        target = base + int(expected * frac)
+        while not state.get("done"):
+            now = lab.proxies[node]["data"].counters()["down"]
+            if now >= target and time.time() >= state.get("blackout_end", 0):
+                t = time.time()
+                reply = lab.sim_cmd("blackout all %d" % secs)
+                state["blackouts"].append({"at": frac, "blackout_s": secs, "rx_bytes": now - base,
+                                           "wall": t, "reply": reply})
+                state["blackout_end"] = t + secs
+                break
+            time.sleep(0.05)
+        if state.get("done"):
+            return
 
 
 def keyed_intervals(run_dir, end_block):
