@@ -87,6 +87,14 @@ The source header of `src/bin/oceanmail-ocp.rs` is the full usage text; the bina
 | `--max-peer-items`, `--max-peer-bytes`, `--max-total-items`, `--max-total-bytes`, `--min-free-bytes` | see [Inbound spool limits](#inbound-spool-limits) | |
 | `--station-conf FILE`, `--local-domains D,...`, `--accept-rcpt-domains D,...\|*`, `--peer-senders PEER=D+D,...` | see [Inbound delivery policy](#inbound-delivery-policy) | |
 
+At start, `station` logs one line with the settings it runs with, so the journal shows them without reading the unit or `/etc/default/oceanmail-ocp` (station #132):
+
+```
+[ocp-rs station 06:12:01] effective config: version=0.2.0 mycall=testa spool="/var/spool/oceanmail-ocp" tnc_port=8300 peers=testb,testc band=1 poll_s=30 pull_s=3600 max_item_bytes=off peer_auth=require lab_mode=off
+```
+
+`peers` are the directories under `SPOOL/out` (`none` when there are none), `max_item_bytes=off` means no `--max-item-bytes`. The line holds settings only: no link key, key file or message content.
+
 Every session it runs is two-way when the peer speaks 0.2 or later: queued items go out, and the peer's offered items are pulled into `SPOOL/in`.
 
 **`enqueue`** takes positional arguments only (Postfix expands `${recipient}` to one argument each). It queues the item atomically (a `.NAME.tmp` file, then a rename) and exits 75 (tempfail) on any I/O error. `OCP_ENQUEUE_MAX_ITEM_BYTES` in `/etc/default/oceanmail-ocp` sets a size limit (station #135); see the source header.
