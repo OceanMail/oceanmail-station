@@ -212,14 +212,24 @@ async function showSession(expiresAt) {
     sessionStorage.removeItem(TOKEN_KEY);
     return showSession();
   }
+  $("sign-in").hidden = true;
+  $("sign-out").hidden = false;
+  // #129: only a 200 or 403 confirms the session. No answer, a 5xx or any
+  // other status confirms nothing: the token is kept, since it may still be
+  // valid, and account screens stay locked.
+  if (ctx.status !== 200 && ctx.status !== 403) {
+    lockAccounts();
+    say("session-state", ctx.status === 0
+      ? "Station not reachable; session not confirmed."
+      : "Station answered " + ctx.status + "; session not confirmed.");
+    return;
+  }
   let text = "Signed in";
   if (expiresAt) text += " until " + new Date(expiresAt * 1000).toLocaleTimeString();
   // 403: signed in, but the device has no auth_context_read yet.
   text += ".";
   if (ctx.status === 403) text += " No Station permissions yet.";
   say("session-state", text);
-  $("sign-in").hidden = true;
-  $("sign-out").hidden = false;
   await showAccounts();
 }
 
