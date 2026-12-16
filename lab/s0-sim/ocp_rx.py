@@ -24,6 +24,10 @@ next frame is the caller's OFFER), checks the result parses, and drops the
 tags, so `frames` and everything built on it read 0.3 captures as before.
 `auth_cost` counts what authentication added (station #312).
 
+A capture that does not parse (a frame type OCP does not have, or a length
+varint past 63 bits) counts as one `parse_errors` for that capture, in
+`resent_item_bytes` and `auth_cost`; it never stops the run (station #250).
+
 A frame cut off by the end of a capture (link lost mid-frame) is not
 delivered to the protocol, so its bytes are reported apart as
 `partial_frame_bytes` and are not counted as received item bytes.
@@ -56,7 +60,14 @@ def _varint(b, i):
 def hello_fields(body):
     """{"versions": [(major, minor)], "ext_bytes": n} for a HELLO body, where
     `ext_bytes` is what follows `sealing` (the 0.3 handshake fields, ocp
-    wire.rs HelloAuth); None if the body is not a HELLO."""
+    wire.rs HelloAuth); None if the body is not a HELLO, or not a well-formed one."""
+    try:
+        return _hello_fields(body)
+    except ValueError:
+        return None
+
+
+def _hello_fields(body):
     if body[:3] != b"OCP" or len(body) < 4:
         return None
     n = body[3]
@@ -87,7 +98,12 @@ def _split(data, untagged):
         t = data[i]
         if t not in KNOWN_TYPES:
             return out, len(data) - start, tags, False
-        n, j = _varint(data, i + 1)
+        try:
+            n, j = _varint(data, i + 1)
+        except ValueError:
+            # A length no OCP frame can have (varint past 63 bits): the
+            # capture is corrupt, not cut off (station #250).
+            return out, len(data) - start, tags, False
         if n is None or j + n > len(data):
             return out, len(data) - start, tags, True
         end = j + n
@@ -119,7 +135,7 @@ def split(data):
     if not fs or fs[0][0] != HELLO:
         return plain[0], plain[1], info
     hello = hello_fields(fs[0][1])
-    _, hj = _varint(data, 1)
+    _, hj = _varint(data, 1)  # parsed once already by _split: cannot raise
     info["hello_bytes"] = hj + len(fs[0][1])
     if not hello or not hello["ext_bytes"] or (0, 3) not in hello["versions"]:
         return plain[0], plain[1], info
@@ -246,7 +262,13 @@ def resent_item_bytes(paths):
         if not data:
             continue  # a refused or idle data connection
         res["sessions"] += 1
-        fs, tail = frames(data)
+        fs, tail, info = split(data)
+        if not info["ok"]:
+            # A corrupt capture (a frame type OCP does not have, a length no
+            # frame can have): a parse error for this capture, never an
+            # aborted run (station #250). Its frames are not counted.
+            res["parse_errors"] += 1
+            continue
         res["partial_frame_bytes"] += tail
         offer = []
         for t, body in fs:

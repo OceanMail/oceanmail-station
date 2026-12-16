@@ -370,6 +370,33 @@ class ReceiverAccounting(unittest.TestCase):
         r = ocp_rx.resent_item_bytes([self.cap(offer([b"x" * 10]) + item(3, 0, b"x"))])
         self.assertEqual(r["parse_errors"], 1)
 
+    def test_corrupt_capture_is_a_parse_error_not_an_abort(self):
+        # station #250: an ITEM whose length varint runs past 63 bits, after
+        # a good session; the good capture still counts
+        d = os.urandom(500)
+        good = self.cap(hello("N0", 1, 0) + offer([d]) + item(0, 0, d) + msg(END))
+        bad = self.cap(hello("N0", 1, 0) + offer([d]) + bytes([ITEM]) + b"\xff" * 10 + b"\x01")
+        r = ocp_rx.resent_item_bytes([good, bad])
+        self.assertEqual(r["sessions"], 2)
+        self.assertEqual(r["parse_errors"], 1)
+        self.assertEqual(r["unique_item_bytes_received"], 500)
+        self.assertEqual(ocp_rx.auth_cost([good, bad])["parse_errors"], 1)
+        # and in arm_c4's readers of the same captures, so PROGRESS frames and
+        # bytes on the link become unknown (null) instead of looking valid
+        self.assertEqual(arm_c4.progress_frames([good, bad])["parse_errors"], 1)
+        self.assertIsNone(arm_c4.progress_cost([], [], [[good, bad]])["frames_on_link"])
+        self.assertEqual(arm_c4.resume_points([good, bad])["parse_errors"], 1)
+
+    def test_corrupt_hello_does_not_abort_the_count(self):
+        # a HELLO whose capabilities count varint runs past 63 bits: hello_fields
+        # says "not a HELLO" instead of raising out of split (station #250)
+        body = b"OCP" + bytes([1, 0, 2]) + b"\xff" * 10 + b"\x01"
+        raw = bytes([0x01, len(body)]) + body
+        self.assertIsNone(ocp_rx.hello_fields(body))
+        fs, tail, info = ocp_rx.split(raw)
+        self.assertEqual(len(fs), 1)
+        self.assertEqual(ocp_rx.resent_item_bytes([self.cap(raw)])["parse_errors"], 0)
+
     def test_proxy_captures_down_bytes_per_connection(self):
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))
@@ -588,6 +615,111 @@ class ProgressCost(unittest.TestCase):
         self.assertEqual(cost["bytes_on_link"], 0)
         none = arm_c4.progress_cost([], [], [])
         self.assertIsNone(none["extra_reverse_turns_max"])
+
+
+class Turnarounds(unittest.TestCase):
+    """arm_c4 (station #331, gate OCP-5): radio turnarounds per session from
+    the TNC control transcripts. The base case is the BUFFER pattern of a
+    real good/small two-way S0 run (one call, five turns)."""
+
+    T0 = 1797352824.0   # 16:40:24 UTC
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def ctl(self, name, lines):
+        p = os.path.join(self.tmp, name)
+        with open(p, "w") as f:
+            for t, d, ln in lines:
+                f.write("%.3f %s %s\n" % (self.T0 + t, d, ln))
+        return p
+
+    def sender(self, name, at, end="complete", progress_rx=0, progress_tx=0, version="Some((0, 2))"):
+        tod = self.T0 + at
+        hms = "%02d:%02d:%06.3f" % ((tod // 3600) % 24, (tod // 60) % 60, tod % 60)
+        p = os.path.join(self.tmp, name)
+        with open(p, "w") as f:
+            f.write("[ocp tnc %s] CONNECTED N0 N1 2300 (attempt 1)\n" % hms)
+            f.write("[ocp-rs send 16:41:27] %s: version %s custody 1/1 item_bytes=592 progress_rx=%d | "
+                    "peer_offer=1 want=1 declined=0 pulled_custody=1 progress_tx=%d rc=0 timeline: hello@0.0s\n"
+                    % (end, version, progress_rx, progress_tx))
+        return p
+
+    # caller N0 and responder N1 of one call; times in seconds from T0
+    CALLER = [(-8, "up", "CONNECT N0 N1"), (-7, "down", "BUFFER 0"), (0.45, "down", "CONNECTED N0 N1 2300"),
+              (0.75, "down", "BUFFER 39"), (14.1, "down", "BUFFER 0"), (21.8, "down", "BUFFER 606"),
+              (37.8, "down", "BUFFER 0"), (47.0, "up", "DISCONNECT"), (47.8, "down", "BUFFER 7"),
+              (56.9, "down", "BUFFER 0"), (63.1, "down", "DISCONNECTED")]
+    RESPONDER = [(-9, "down", "BUFFER 0"), (3.2, "down", "CONNECTED N0 N1 2300"), (11.8, "down", "BUFFER 46"),
+                 (25.8, "down", "BUFFER 0"), (35.0, "down", "BUFFER 128"), (35.0, "down", "BUFFER 512"),
+                 (35.8, "down", "BUFFER 612"), (53.6, "down", "BUFFER 0"), (63.2, "down", "DISCONNECTED")]
+
+    def test_whole_two_way_session_is_five_turns_and_passes(self):
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", self.RESPONDER),
+                               [self.sender("sender-0-0.log", 0.45)])
+        self.assertEqual(len(r["sessions"]), 1)
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["end"], s["version"], s["progress"], s["check"]),
+                         (5, "complete", "0.2", 0, "PASS"))
+        self.assertTrue(s["caller_disconnected"])
+        self.assertEqual((r["checked"], r["failed"], r["max_checked"]), (1, 0, 5))
+
+    def test_progress_in_a_turn_of_its_own_does_not_fail(self):
+        # the caller sends PROGRESS between two of the responder's writes:
+        # the responder's turn is split, two extra turnarounds
+        caller = sorted(self.CALLER + [(40.0, "down", "BUFFER 5"), (44.0, "down", "BUFFER 0")])
+        responder = sorted(self.RESPONDER + [(39.0, "down", "BUFFER 0"), (45.0, "down", "BUFFER 300")])
+        r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45, progress_tx=1)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["progress"], s["turnarounds_without_progress"], s["check"]),
+                         (7, 1, 5, "PASS"))
+
+    def test_progress_while_the_other_buffer_is_full_adds_no_turn(self):
+        # Mercury turns the link round inside the responder's write: no
+        # BUFFER edge for the responder, and the caller's PROGRESS and its
+        # final CUSTODY, BYE are one run. The count can only be low.
+        caller = sorted(self.CALLER + [(40.0, "down", "BUFFER 5"), (44.0, "down", "BUFFER 0")])
+        r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", self.RESPONDER),
+                               [self.sender("sender-0-0.log", 0.45, progress_tx=1)])
+        self.assertEqual((r["sessions"][0]["turnarounds"], r["sessions"][0]["check"]), (5, "PASS"))
+
+    def test_an_extra_turn_without_progress_fails(self):
+        caller = sorted(self.CALLER + [(40.0, "down", "BUFFER 5"), (44.0, "down", "BUFFER 0")])
+        responder = sorted(self.RESPONDER + [(39.0, "down", "BUFFER 0"), (45.0, "down", "BUFFER 300")])
+        r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        self.assertEqual((r["sessions"][0]["turnarounds"], r["sessions"][0]["check"]), (7, "FAIL"))
+        self.assertEqual(r["failed"], 1)
+
+    def test_dropped_python_and_listening_sessions(self):
+        # a dropped call (link loss, no DISCONNECT from us), then a call
+        # with no Rust caller line (Python prototype), then a call to this
+        # node that it answered (not one it placed)
+        caller = [(0, "up", "CONNECT N0 N1"), (1, "down", "CONNECTED N0 N1 2300"), (2, "down", "BUFFER 39"),
+                  (9, "down", "DISCONNECTED"),
+                  (20, "up", "CONNECT N0 N1"), (21, "down", "CONNECTED N0 N1 2300"), (22, "down", "BUFFER 39"),
+                  (25, "down", "BUFFER 0"), (30, "up", "DISCONNECT"), (31, "down", "DISCONNECTED"),
+                  (40, "down", "CONNECTED N2 N0 2300"), (41, "down", "BUFFER 9"), (45, "down", "DISCONNECTED")]
+        responder = [(1.5, "down", "CONNECTED N0 N1 2300"), (5, "down", "BUFFER 46"), (9.5, "down", "DISCONNECTED"),
+                     (21.5, "down", "CONNECTED N0 N1 2300"), (26, "down", "BUFFER 46"), (27, "down", "BUFFER 0")]
+        r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 1, end="link closed in phase items")])
+        self.assertEqual([(s["turnarounds"], s["end"], s["caller_disconnected"], s["check"]) for s in r["sessions"]],
+                         [(2, "link closed in phase items", False, None), (2, None, True, None)])
+        self.assertEqual((r["checked"], r["max_checked"]), (0, None))
+
+    def test_0_1_sessions_are_not_checked(self):
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", self.RESPONDER),
+                               [self.sender("sender-0-0.log", 0.45, version="Some((0, 1))")])
+        self.assertEqual((r["sessions"][0]["version"], r["sessions"][0]["check"]), ("0.1", None))
+
+    def test_missing_transcripts_give_no_sessions(self):
+        r = arm_c4.turnarounds(os.path.join(self.tmp, "x"), os.path.join(self.tmp, "y"))
+        self.assertEqual((r["sessions"], r["checked"]), ([], 0))
 
 
 def hello03(station, key_id=b"lab-0123456789abcdef"):
