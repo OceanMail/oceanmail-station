@@ -39,6 +39,11 @@ PROFILES = {
     # SIM-1): CCIR Poor fading at 0 dB in-burst SNR3k, low enough that
     # Mercury stays in its most robust modes. Measured rates: README.
     "tier01": ("--ccir-poor", 0.0),
+    # ADR-007 Tier 1 (0.1 to 0.3 kbps; station #356): CCIR Moderate fading at
+    # 5 dB, between `poor` and `moderate`. A medium item lands in Tier 1; a
+    # small item stays in Tier 0, because the call set-up dominates it.
+    # Measured rates: README.
+    "tier1": ("--ccir-moderate", 5.0),
 }
 
 
