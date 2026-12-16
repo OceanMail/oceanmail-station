@@ -221,8 +221,21 @@ Refuse an offered item when storing it would leave less than
 bytes free on the file system that holds
 .IR SPOOL /in
 (default 268435456, 256 MiB).
+.TP
+.BI \-\-max-relay-bytes " N"
+The share of relay mail held, from all peers (default 134217728, 128 MiB,
+half of
+.BR \-\-max-total-bytes ).
+Relay mail is an item with no recipient in this Station's local domains.
+It is known only once the item has arrived, so this share is checked then:
+a relay item over it is refused like an item over the other limits, and its
+bytes are dropped.
+Local mail is never refused for it.
+It must be below
+.B \-\-max-total-bytes
+so local mail keeps a share relay mail cannot fill.
 .IP
-These five limits are checked before each WANT, both when a peer calls and
+The first five limits are checked before each WANT, both when a peer calls and
 when this Station pulls.
 Held items are those in
 .IR SPOOL /in
