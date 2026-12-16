@@ -501,6 +501,10 @@ def main():
                    help="station #215 (gate SIM-3): N blackouts of every link, timed on the first hop's receiver: "
                         "seed-driven points between 10%% and 90%% of its bytes, at least 10%% apart; the same seed gives the "
                         "same schedule (s0lib.blackout_schedule). Not with --drop-at")
+    p.add_argument("--profile-change", default=None, metavar="PROFILE@SHARE,...",
+                   help="station #216 (gate SIM-4): change every link's profile part-way, e.g. "
+                        "'poor@0.3,good@0.7' starts on --profile, goes to poor once the first hop's receiver "
+                        "has been handed 30%% of the object bytes and back at 70%%")
     p.add_argument("--blackout-s-max", type=int, default=None,
                    help="--blackouts: draw each blackout's length from --blackout-s..this (seeded); "
                         "default every blackout is --blackout-s")
@@ -552,6 +556,12 @@ def main():
                     if a.blackouts else [])
     except ValueError as e:
         p.error(str(e))
+    try:
+        pchanges = s0lib.profile_schedule(a.profile_change, a.profile) if a.profile_change else []
+    except ValueError as e:
+        p.error(str(e))
+    if pchanges and a.drop_at is not None:
+        p.error("--profile-change is timed like --blackouts; it does not go with --drop-at")
     if a.max_version is None:
         a.max_version = "0.3" if a.peer_auth else "0.2"
     if a.peer_auth and a.max_version != "0.3":
@@ -562,12 +572,14 @@ def main():
     if a.return_workload and (proto not in ("0.2", "0.3") or a.hops != 1):
         p.error("--return-workload needs --impl rust, --max-version 0.2 or 0.3 and --hops 1")
     vargs = ["--max-version", a.max_version]
-    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s" % (
+    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s%s" % (
         a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
         "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
         # every input of the schedule, so two plans never share a run_dir (#485 review)
         "-rb%d-bo%d%s" % (a.blackouts, a.blackout_s, "-%d" % a.blackout_s_max if a.blackout_s_max else "")
         if a.blackouts else "",
+        # station #216: every change and its share, e.g. -pc-poor30-good70
+        "-pc-" + "-".join("%s%d" % (n, round(100 * f)) for f, n in pchanges) if pchanges else "",
         {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
         "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
         "-ret-" + a.return_workload if a.return_workload else "",
@@ -597,6 +609,9 @@ def main():
               "blackout_s": a.blackout_s if a.drop_at else None,
               # station #215: the planned schedule; what fired is in drop.blackouts
               "blackout_schedule": [{"at": f, "blackout_s": b} for f, b in schedule] or None,
+              # station #216: planned profile changes; what fired is in profile_changes
+              "profile_schedule": [{"at": f, "profile": n, "No_dBHz": s0lib.no_for(n)}
+                                   for f, n in pchanges] or None,
               "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
               "object_bytes": sum(len(o) for o in objs),
               "peer_auth_policy": a.peer_auth,
@@ -629,6 +644,7 @@ def main():
     lmap = {}
     hops = []
     drop_state = {}
+    pc_state = {}
     try:
         lab.start()
         for n in names[1:]:
@@ -677,6 +693,9 @@ def main():
             if schedule and h == 0:
                 threading.Thread(target=s0lib.blackout_watcher, args=(lab, dst, result["object_bytes"], schedule,
                                                                       drop_state), daemon=True).start()
+            if pchanges and h == 0:
+                threading.Thread(target=s0lib.profile_watcher, args=(lab, dst, result["object_bytes"], pchanges,
+                                                                     pc_state), daemon=True).start()
             attempts = []
             for att in range(a.attempts):
                 if a.start_jitter_s > 0:
@@ -729,12 +748,18 @@ def main():
                     time.sleep(1)
                 lab.wait_quiet(6, 300)
             drop_state["done"] = True
+            pc_state["done"] = True
             he = lab.snapshot()
             hops.append({"hop": h, "from": src, "to": dst, "attempts": attempts, **s0lib.delta(hs, he, run_dir)})
         snap1 = lab.snapshot()
         result["hop_results"] = hops
         result["total"] = s0lib.delta(snap0, snap1, run_dir)
         result["drop"] = {k: v for k, v in drop_state.items() if k != "done"} or None
+        if pchanges:
+            # station #216: the changes that fired, and the sim's own record
+            # of the block each one took effect at
+            result["profile_changes"] = pc_state.get("profile_changes", [])
+            result["profile_changes_sim"] = snap1["sim"].get("profile_changes")
         final = os.path.join(dirs[names[-1]], "store")
         got = set()
         for f in os.listdir(final):

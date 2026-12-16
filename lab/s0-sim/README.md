@@ -94,6 +94,23 @@ The Python prototype `ocp.py` stays at 0.1. CI: `s0-sim.yml` smoke runs a
 two-way good/small run on PRs; dispatch `job=c4-v02` for poor-channel,
 forced-drop and two-way runs. SIMULATOR evidence only.
 
+Profile change during a run (station #216, gate SIM-4): `arm_c4.py
+--profile-change poor@0.3,good@0.7` starts on `--profile` and switches every
+link to `poor` once the first hop's receiver has been handed 30% of the object
+bytes, then back at 70% (shares counted as for `--blackouts`; each change
+needs a higher share and another profile). s0sim's control command `profile
+NAME [No]` does the switch between two 20 ms blocks: watterson_test takes its
+preset and No on the command line, so each channel model is restarted with a
+fresh seed (the same every run), and the fading state starts again at the
+change. A blackout in progress carries on. The result records the plan in
+`profile_schedule`, what fired in `profile_changes`, and the sim's block for
+each in `profile_changes_sim`; the run id gets `-pc-poor30-good70`.
+`summarize.py` keeps these runs out of the clean-run tables and lists them in
+their own table, with `profile_plan` and `profile_changes_fired` in the CSV.
+Gate OCP-3 (b), 5 seeds: `job=c4-rust` with
+`c4_scenarios=["good attach 1 -"]`, `c4_seeds=1 2 3 4 5` and
+`c4_args=--profile-change poor@0.3,good@0.7`. SIMULATOR evidence only.
+
 Seeded blackouts (station #215, gate SIM-3): `arm_c4.py --blackouts N` replaces
 `--drop-at`'s one blackout at a fixed point with N blackouts of every link
 (`blackout all`), timed on the first hop's receiver, at points drawn from the seed (`s0lib.blackout_schedule`): shares of the bytes
