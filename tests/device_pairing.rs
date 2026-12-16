@@ -642,7 +642,12 @@ fn account_grant_needs_the_account_holders_own_mail_credential() {
     assert_eq!(status, 201, "{grant}");
     assert_eq!(
         grant["permissions"],
-        json!(["context_read", "sent_evidence_read"])
+        json!([
+            "context_read",
+            "retrieval_plan_read",
+            "retrieval_plan_write",
+            "sent_evidence_read"
+        ])
     );
     // Effective on the next request, with the same token.
     assert_eq!(account_ctx(&token), 200);
@@ -1063,4 +1068,80 @@ fn console_start_prints_a_code_and_the_ca_fingerprint() {
     let code: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(code["ca_sha256"], Value::Null);
     assert_eq!(code["permissions"], json!([]));
+}
+
+/// #316: a device that links an account the default way can use the
+/// approve-before-transit API; one that asked for less is still refused.
+#[test]
+fn default_account_grant_reaches_the_approval_api() {
+    let imap = fake_imap("alice", "pw");
+    let s = start_env(&[("OCEANMAIL_IMAP_VERIFY_ADDR", format!("127.0.0.1:{imap}"))]);
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let device = |seed: u8, permissions: Option<Value>| {
+        let code = console(&s, &["start"]);
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Alice phone");
+        assert_eq!(status, 201, "{dev}");
+        let device_id = dev["device_id"].as_str().unwrap().to_string();
+        let token = login(&s, &device_id, &key, &station_id).unwrap();
+        let mut body = json!({"account": "alice", "password": "pw"});
+        if let Some(permissions) = permissions {
+            body["permissions"] = permissions;
+        }
+        let (status, grant) = request(
+            &s,
+            "POST",
+            "/api/v1/devices/self/accounts",
+            Some(&token),
+            Some(body),
+        )
+        .unwrap();
+        assert_eq!(status, 201, "{grant}");
+        token
+    };
+    let rules = json!({
+        "sender_in_address_book": false,
+        "sender_in_auto_approve_group": false,
+        "message_under_size_limit": true,
+        "attachments_under_size_limit": false
+    });
+    let calls = |token: &str| {
+        [
+            ("GET", "/api/v1/accounts/alice/approvals", None),
+            ("GET", "/api/v1/accounts/alice/approval-rules", None),
+            (
+                "PUT",
+                "/api/v1/accounts/alice/approval-rules",
+                Some(rules.clone()),
+            ),
+        ]
+        .into_iter()
+        .map(|(method, path, body)| {
+            let (status, answer) = request(&s, method, path, Some(token), body).unwrap();
+            (format!("{method} {path}"), status, answer)
+        })
+        .collect::<Vec<_>>()
+    };
+
+    let default = device(21, None);
+    for (call, status, answer) in calls(&default) {
+        assert_eq!(status, 200, "{call}: {answer}");
+    }
+    let (_, read) = request(
+        &s,
+        "GET",
+        "/api/v1/accounts/alice/approval-rules",
+        Some(&default),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read["rules"]["message_under_size_limit"], true, "{read}");
+
+    let narrow = device(22, Some(json!(["context_read", "sent_evidence_read"])));
+    for (call, status, answer) in calls(&narrow) {
+        assert_eq!(status, 403, "{call}: {answer}");
+    }
 }

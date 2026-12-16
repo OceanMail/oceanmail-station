@@ -78,7 +78,7 @@ jobs:
         with:
           persist-credentials: false
       - name: OCP prototype and Mercury TNC adapter unit tests (no Mercury)
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py
 
   smoke:
     # Also the scheduled regression run (#121), which adds the resume step below.
@@ -92,6 +92,9 @@ jobs:
           persist-credentials: false
       - name: Build pinned toolchain (Mercury, channel model)
         run: |
+          # packages.microsoft.com answers 403 on Ubuntu 24.04 runners and fails
+          # setup.sh's apt-get update; nothing comes from it (desktop #6).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: Byte-compile harness
@@ -178,6 +181,9 @@ jobs:
           persist-credentials: false
       - name: Build pinned toolchain
         run: |
+          # packages.microsoft.com answers 403 on Ubuntu 24.04 runners and fails
+          # setup.sh's apt-get update; nothing comes from it (desktop #6).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: Run matrix shard (simulator, real-time paced)
@@ -223,6 +229,9 @@ jobs:
           persist-credentials: false
       - name: Build pinned toolchain
         run: |
+          # packages.microsoft.com answers 403 on Ubuntu 24.04 runners and fails
+          # setup.sh's apt-get update; nothing comes from it (desktop #6).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: OCP 0.1 run (simulator, real-time paced)
@@ -298,6 +307,9 @@ jobs:
       - name: Build pinned toolchain
         if: matrix.peer_auth == '-' || matrix.impl == 'rust'
         run: |
+          # packages.microsoft.com answers 403 on Ubuntu 24.04 runners and fails
+          # setup.sh's apt-get update; nothing comes from it (desktop #6).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: C4 runs (simulator, real-time paced)
@@ -405,6 +417,9 @@ jobs:
           persist-credentials: false
       - name: Build pinned toolchain
         run: |
+          # packages.microsoft.com answers 403 on Ubuntu 24.04 runners and fails
+          # setup.sh's apt-get update; nothing comes from it (desktop #6).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: OCP 0.1 forced-drop run (simulator, real-time paced)
@@ -459,6 +474,9 @@ jobs:
           persist-credentials: false
       - name: Build pinned toolchain
         run: |
+          # packages.microsoft.com answers 403 on Ubuntu 24.04 runners and fails
+          # setup.sh's apt-get update; nothing comes from it (desktop #6).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: Build Rust oceanmail-ocp
@@ -547,6 +565,9 @@ jobs:
           persist-credentials: false
       - name: Build pinned toolchain
         run: |
+          # packages.microsoft.com answers 403 on Ubuntu 24.04 runners and fails
+          # setup.sh's apt-get update; nothing comes from it (desktop #6).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: Connect-call runs (simulator, real-time paced)
@@ -609,6 +630,9 @@ jobs:
           persist-credentials: false
       - name: Build pinned toolchain
         run: |
+          # packages.microsoft.com answers 403 on Ubuntu 24.04 runners and fails
+          # setup.sh's apt-get update; nothing comes from it (desktop #6).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo bash lab/s0-sim/setup.sh "$RUNNER_TEMP/s0-upstream"
           cp "$RUNNER_TEMP/s0-upstream/s0.env" "$RUNNER_TEMP/s0.env"
       - name: Build Rust oceanmail-ocp

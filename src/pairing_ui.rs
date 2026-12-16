@@ -441,7 +441,7 @@ const text = (n) => (n.children.length ? n.children.map((c) => c.textContent).jo
         assert_eq!(
             out["items"],
             serde_json::json!([[
-                "\u{201c}Bridge tablet\u{201d} can read \u{201c}alice\u{201d}: account details, sent-message evidence.",
+                "\u{201c}Bridge tablet\u{201d} can use \u{201c}alice\u{201d}: account details, sent-message evidence.",
                 "Remove alice"
             ]])
         );

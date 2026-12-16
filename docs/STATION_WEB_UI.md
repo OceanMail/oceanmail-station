@@ -265,8 +265,10 @@ cleared: account screens stay locked.
   is added.
 - To add one, the crew member enters the mail account and its password.
   Before anything is sent, the request names this device (its paired name)
-  and the account, and what the grant allows: account details and
-  sent-message evidence (`context_read`, `sent_evidence_read`). The page
+  and the account, and what the grant allows: account details,
+  sent-message evidence, and approving or rejecting incoming mail before it
+  crosses the radio (`context_read`, `sent_evidence_read`,
+  `retrieval_plan_read`, `retrieval_plan_write`; #316). The page
   sends `POST /api/v1/devices/self/accounts` once. The password field is
   cleared on submit, and the page keeps the password nowhere.
 - The result names the device and the account again, and the list shows

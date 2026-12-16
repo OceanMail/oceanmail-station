@@ -155,7 +155,7 @@ setup_station() { # container grid domain peer peer-domain tnc-port user
     lab_auth_json "$LAB_TOKEN" | docker exec -i "$c" \
         install -o oceanmail -g oceanmail -m 0600 /dev/stdin /etc/oceanmail/lab-auth.json
     docker exec "$c" sh -ec "
-        printf 'OCP_TNC_PORT=$port\nOCEANMAIL_TNC_HOST=$GATEWAY\nOCP_OPTS=\"--poll-s 5 --pull-s 0\"\n' >>/etc/default/oceanmail-ocp
+        printf 'OCP_TNC_PORT=$port\nOCEANMAIL_TNC_HOST=$GATEWAY\nOCP_OPTS=\"--poll-s 5 --pull-s 0\"\nOCEANMAIL_LAB_MODE=1\nOCP_PEER_AUTH=prefer\n' >>/etc/default/oceanmail-ocp
         printf 'OCEANMAIL_QUEUE_POLL_SECONDS=1\nOCEANMAIL_LAB_MODE=1\nOCEANMAIL_LAB_AUTH_FILE=/etc/oceanmail/lab-auth.json\n' >>/etc/default/oceanmail-station
         touch /etc/oceanmail/radio.configured
         useradd --create-home --shell /usr/sbin/nologin $user
@@ -187,6 +187,14 @@ for c in "$A" "$B"; do
     wait_for 60 "oceanmail-ocp in $c listening on its lab modem" docker exec "$c" sh -c \
         'journalctl -u oceanmail-ocp --no-pager -o cat | grep -q ": listening"'
     docker exec "$c" ss -tnp | tee "$EV/tnc-${c#om-e2e-}.txt" | grep -q oceanmail-ocp || fail "oceanmail-ocp in $c not connected to its lab modem"
+done
+for c in "$A" "$B"; do
+    # Station #205: the installed Mercury is the pinned build (version, git,
+    # mode table); the unit's ExecStartPre ran the same check at start.
+    docker exec "$c" oceanmail-ocp mercury-check /usr/bin/mercury | tee "$EV/mercury-check-${c#om-e2e-}.txt" \
+        || fail "installed Mercury in $c does not match packaging/mercury-pin.txt"
+    docker exec "$c" sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep -q "matches the pin"' \
+        || fail "oceanmail-ocp.service in $c did not run the Mercury pin check at start"
 done
 printf 'PASS: packaged oceanmail-ocp services connected to the lab modem\n'
 
