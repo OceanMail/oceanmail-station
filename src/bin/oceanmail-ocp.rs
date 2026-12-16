@@ -98,7 +98,10 @@
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
-//!     on the next session), disconnects, logs why and exits 0.
+//!     on the next session), disconnects, logs why and exits 0. A
+//!     stop also starts no new hand-off to Postfix; one already running
+//!     gets the same grace and is then abandoned and recorded as in
+//!     doubt (station #289).
 //!     At start it deletes `enqueue` temp files (`.NAME.tmp`) in each
 //!     SPOOL/out/PEER older than --stale-tmp-s seconds (default 3600) and
 //!     logs a count per peer: a crash between the write and the rename
@@ -1414,6 +1417,11 @@ struct Spool {
     /// wants only items the approval store has approved. `None`: approval
     /// off, every admitted item is wanted.
     approval: Option<Approval>,
+    /// Station #289: the service's stop request. Once a stop is requested,
+    /// `deliver_pending` starts no new hand-off, and a running one is
+    /// abandoned when the stop grace runs out. `None` (tests, one-shot
+    /// modes): hand-offs ignore stops.
+    stop: Option<Stop>,
 }
 
 /// Approve before transit (`--approval-db`): the selection, and the
@@ -1830,6 +1838,16 @@ impl Spool {
         // Markers are checked before any payload is read, so the cost per
         // pass is one directory listing plus the pending items only.
         for fp_bytes in fps {
+            // Station #289: no new hand-off once a stop is requested, in the
+            // start-up, in-session and post-session passes alike. What is
+            // left is handed over by the next start.
+            if let Some(why) = self.stop.as_ref().and_then(Stop::reason) {
+                log(
+                    "deliver",
+                    &format!("stopping on {why}: remaining hand-offs wait for the next start"),
+                );
+                return;
+            }
             let fp = hex(&fp_bytes);
             let done = self.delivered().join(&fp);
             let rejected = self.delivered().join(format!("{fp}.rejected"));
@@ -1982,7 +2000,7 @@ impl Spool {
                 );
                 return;
             }
-            match self.sendmail(&sender, &rcpts, &msg).await {
+            match self.sendmail_until_stopped(&sender, &rcpts, &msg).await {
                 Ok(()) => {
                     // Durable before it counts: a lost marker after a power
                     // cut would hand the same message to Postfix again. The
@@ -2035,6 +2053,32 @@ impl Spool {
                     }
                 }
             }
+        }
+    }
+
+    /// `sendmail`, abandoned when a stop is requested and its grace runs
+    /// out (station #289). Abandoning drops the run, which kills the child
+    /// (`kill_on_drop`); Postfix may already have queued the message, so the
+    /// outcome is unknown and the item is recorded as in doubt.
+    async fn sendmail_until_stopped(
+        &self,
+        sender: &str,
+        rcpts: &[String],
+        msg: &[u8],
+    ) -> Result<(), SendError> {
+        let Some(stop) = &self.stop else {
+            return self.sendmail(sender, rcpts, msg).await;
+        };
+        let mut stop = stop.clone();
+        let grace_over = async move {
+            stop.requested().await;
+            tokio::time::sleep(stop.remaining()).await;
+        };
+        tokio::select! {
+            r = self.sendmail(sender, rcpts, msg) => r,
+            () = grace_over => Err(SendError::InDoubt(
+                "stopping: abandoned when the stop grace ran out".into(),
+            )),
         }
     }
 
@@ -2557,6 +2601,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         held_logged: Default::default(),
         sendmail_timeout: Duration::from_secs(120),
         approval: approval_select(a.get("approval-db"))?,
+        stop: Some(stop.clone()),
     };
     log(
         "station",
@@ -2774,6 +2819,19 @@ impl Stop {
             std::process::exit(1);
         });
         Ok(Self { rx, grace })
+    }
+
+    /// A stop that the returned sender requests, with no signal handler
+    /// (tests).
+    #[cfg(test)]
+    fn manual(
+        grace: Duration,
+    ) -> (
+        tokio::sync::watch::Sender<Option<(&'static str, Instant)>>,
+        Self,
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (tx, Self { rx, grace })
     }
 
     /// Why a stop was requested, if one was.
@@ -3628,6 +3686,7 @@ mod mail_item_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                stop: None,
                 limits: InboundLimits::OFF,
             };
             for d in [s.out(peer), s.inbox(), s.state()] {
@@ -3719,6 +3778,7 @@ mod mail_item_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                stop: None,
                 // The production default: with limits off, `admit` keeps no
                 // offers, so the `.offered` check below could not fail.
                 limits: InboundLimits::DEFAULT,
@@ -3996,6 +4056,7 @@ mod station_custody_given_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            stop: None,
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
             fs::create_dir_all(d).unwrap();
@@ -4320,6 +4381,7 @@ mod handoff_evidence_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                stop: None,
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
                 fs::create_dir_all(d).unwrap();
@@ -5424,6 +5486,142 @@ mod handoff_evidence_tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Station #289: once a stop is requested, a running hand-off is
+    /// abandoned when the grace runs out, not after the 120 s sendmail
+    /// timeout. It is recorded as in doubt, and no further item is handed
+    /// over on that pass.
+    #[tokio::test]
+    async fn stop_during_a_slow_sendmail_ends_within_the_grace() {
+        let _g = SERIAL.lock().await;
+        let mut f = Fixture::new("stop-slow");
+        let (tx, stop) = Stop::manual(Duration::from_secs(1));
+        f.spool.stop = Some(stop);
+        fs::write(f.spool.root.join("sleep"), "60").unwrap();
+        let first = f.mail();
+        let second = f.hold(&mail_item(
+            "a@a.test",
+            &["c@b.test".into()],
+            b"Message-ID: <m2@a.test>\n\nagain\n",
+        ));
+        let f = std::sync::Arc::new(f);
+        let pass = {
+            let f = f.clone();
+            tokio::spawn(async move { f.pass().await })
+        };
+        // Wait until the first hand-off is running.
+        let calls = f.spool.root.join("calls");
+        let t0 = Instant::now();
+        while !calls.exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "sendmail never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let asked = Instant::now();
+        tx.send(Some(("SIGTERM", asked))).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .expect("the pass ends soon after the grace")
+            .unwrap();
+        let took = asked.elapsed();
+        assert!(
+            took >= Duration::from_millis(900),
+            "ended before the grace: {took:?}"
+        );
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+
+        // One hand-off started; the other item waits for the next start.
+        assert_eq!(f.calls(), 1);
+        let ex = f.exceptions();
+        let doubt: Vec<_> = ex
+            .iter()
+            .filter(|r| r["evidence"] == "handoff_in_doubt")
+            .collect();
+        assert_eq!(doubt.len(), 1, "{ex:?}");
+        let fp = doubt[0]["fp"].as_str().unwrap().to_string();
+        assert!(fp == first || fp == second);
+        assert!(
+            doubt[0]["error"].as_str().unwrap().contains("stopping"),
+            "{ex:?}"
+        );
+        // Recorded, so the progress marker is gone; nothing counts as handed.
+        let d = f.spool.delivered();
+        for x in [&first, &second] {
+            assert!(!d.join(format!("{x}.pending")).exists());
+            assert!(!d.join(format!("{x}.handed")).exists());
+            assert!(!d.join(x).exists());
+        }
+    }
+
+    /// Station #289: a hand-off that ends inside the grace is kept, and no
+    /// new one starts after it.
+    #[tokio::test]
+    async fn stop_lets_the_running_hand_off_finish_and_starts_no_other() {
+        let _g = SERIAL.lock().await;
+        let mut f = Fixture::new("stop-finish");
+        let (tx, stop) = Stop::manual(Duration::from_secs(30));
+        f.spool.stop = Some(stop);
+        fs::write(f.spool.root.join("sleep"), "1").unwrap();
+        let first = f.mail();
+        let second = f.hold(&mail_item(
+            "a@a.test",
+            &["c@b.test".into()],
+            b"Message-ID: <m2@a.test>\n\nagain\n",
+        ));
+        let f = std::sync::Arc::new(f);
+        let pass = {
+            let f = f.clone();
+            tokio::spawn(async move { f.pass().await })
+        };
+        let calls = f.spool.root.join("calls");
+        let t0 = Instant::now();
+        while !calls.exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "sendmail never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tx.send(Some(("SIGTERM", Instant::now()))).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .expect("the pass ends after the running hand-off")
+            .unwrap();
+        assert_eq!(f.calls(), 1);
+        let d = f.spool.delivered();
+        let handed: Vec<_> = [&first, &second]
+            .into_iter()
+            .filter(|x| d.join(x).exists() || d.join(format!("{x}.handed")).exists())
+            .collect();
+        assert_eq!(handed.len(), 1, "exactly the running hand-off is kept");
+        assert!(f
+            .jsonl("exceptions.jsonl")
+            .iter()
+            .all(|r| r["evidence"] != "handoff_in_doubt"));
+    }
+
+    /// Station #289: a stop requested before a pass (the start-up pass, or
+    /// the one after a session) starts no hand-off at all.
+    #[tokio::test]
+    async fn no_hand_off_starts_once_a_stop_is_requested() {
+        let _g = SERIAL.lock().await;
+        let mut f = Fixture::new("stop-before");
+        let (tx, stop) = Stop::manual(Duration::from_secs(30));
+        f.spool.stop = Some(stop);
+        let fp = f.mail();
+        tx.send(Some(("SIGINT", Instant::now()))).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), f.pass())
+            .await
+            .expect("returns at once");
+        assert!(!f.spool.root.join("calls").exists());
+        assert!(!f.spool.delivered().join(format!("{fp}.pending")).exists());
+        // Without the stop, the next start hands it over.
+        f.spool.stop = None;
+        f.pass().await;
+        assert_eq!(f.calls(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -5449,6 +5647,7 @@ mod inbound_limits_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            stop: None,
         };
         for d in [spool.inbox(), spool.state(), spool.delivered()] {
             fs::create_dir_all(d).unwrap();
@@ -6057,6 +6256,7 @@ mod stale_enqueue_tmp_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            stop: None,
         }
     }
 
