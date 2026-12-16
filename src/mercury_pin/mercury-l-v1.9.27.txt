@@ -1,0 +1,206 @@
+Available modulation modes:
+Mode index: 0
+Opening mode DATAC1 (10)
+Modem frame size: 4096 bits
+payload_bytes_per_modem_frame: 510
+n_tx_modem_samples: 33440
+freedv_get_n_max_modem_samples: 3520
+modem_sample_rate: 8000 Hz
+payload bitrate: 976 bit/s
+occupied bandwidth: 1687 Hz (carrier span)
+
+Mode index: 1
+Opening mode DATAC3 (12)
+Modem frame size: 1024 bits
+payload_bytes_per_modem_frame: 126
+n_tx_modem_samples: 25520
+freedv_get_n_max_modem_samples: 3520
+modem_sample_rate: 8000 Hz
+payload bitrate: 316 bit/s
+occupied bandwidth: 562 Hz (carrier span)
+
+Mode index: 2
+Opening mode DATAC0 (14)
+Modem frame size: 128 bits
+payload_bytes_per_modem_frame: 14
+n_tx_modem_samples: 3520
+freedv_get_n_max_modem_samples: 3520
+modem_sample_rate: 8000 Hz
+payload bitrate: 255 bit/s
+occupied bandwidth: 562 Hz (carrier span)
+
+Mode index: 3
+Opening mode DATAC4 (18)
+Modem frame size: 448 bits
+payload_bytes_per_modem_frame: 54
+n_tx_modem_samples: 41360
+freedv_get_n_max_modem_samples: 3520
+modem_sample_rate: 8000 Hz
+payload bitrate: 84 bit/s
+occupied bandwidth: 250 Hz (carrier span)
+
+Mode index: 4
+Opening mode DATAC13 (19)
+Modem frame size: 128 bits
+payload_bytes_per_modem_frame: 14
+n_tx_modem_samples: 15840
+freedv_get_n_max_modem_samples: 3520
+modem_sample_rate: 8000 Hz
+payload bitrate: 57 bit/s
+occupied bandwidth: 187 Hz (carrier span)
+
+Mode index: 5
+Opening mode DATAC14 (20)
+Modem frame size: 40 bits
+payload_bytes_per_modem_frame: 3
+n_tx_modem_samples: 3680
+freedv_get_n_max_modem_samples: 3680
+modem_sample_rate: 8000 Hz
+payload bitrate: 52 bit/s
+occupied bandwidth: 222 Hz (carrier span)
+
+Mode index: 6
+Opening mode FSK_LDPC (9)
+Modem frame size: 256 bits
+payload_bytes_per_modem_frame: 30
+n_tx_modem_samples: 43520
+freedv_get_n_max_modem_samples: 4080
+modem_sample_rate: 8000 Hz
+payload bitrate: 44 bit/s
+
+Mode index: 7
+Opening mode DATAC15 (22)
+Modem frame size: 256 bits
+payload_bytes_per_modem_frame: 30
+n_tx_modem_samples: 29920
+freedv_get_n_max_modem_samples: 3520
+modem_sample_rate: 8000 Hz
+payload bitrate: 64 bit/s
+occupied bandwidth: 187 Hz (carrier span)
+
+Mode index: 8
+Opening mode DATAC16 (23)
+Modem frame size: 128 bits
+payload_bytes_per_modem_frame: 14
+n_tx_modem_samples: 24640
+freedv_get_n_max_modem_samples: 3520
+modem_sample_rate: 8000 Hz
+payload bitrate: 36 bit/s
+occupied bandwidth: 187 Hz (carrier span)
+
+Mode index: 9
+Opening mode DATAC17 (24)
+Modem frame size: 9488 bits
+payload_bytes_per_modem_frame: 1184
+n_tx_modem_samples: 40960
+freedv_get_n_max_modem_samples: 5120
+modem_sample_rate: 8000 Hz
+payload bitrate: 1850 bit/s
+occupied bandwidth: 2250 Hz (carrier span)
+
+Mode index: 10
+Opening mode QAM16C2 (25)
+Modem frame size: 9480 bits
+payload_bytes_per_modem_frame: 1183
+n_tx_modem_samples: 20480
+freedv_get_n_max_modem_samples: 5120
+modem_sample_rate: 8000 Hz
+payload bitrate: 3697 bit/s
+occupied bandwidth: 2250 Hz (carrier span)
+
+Mode index: 11
+Opening mode MFSK (100)
+Modem frame size: 800 bits
+payload_bytes_per_modem_frame: 98
+n_tx_modem_samples: 102400
+modem_sample_rate: 8000 Hz
+payload bitrate: 61 bit/s
+occupied bandwidth: 1000 Hz
+
+Mode index: 12
+Opening mode MFSK500 (103)
+Modem frame size: 800 bits
+payload_bytes_per_modem_frame: 98
+n_tx_modem_samples: 204800
+modem_sample_rate: 8000 Hz
+payload bitrate: 31 bit/s
+occupied bandwidth: 500 Hz
+
+Mode index: 13
+Opening mode DATAC17W (26)
+Modem frame size: 9376 bits
+payload_bytes_per_modem_frame: 1170
+n_tx_modem_samples: 33280
+freedv_get_n_max_modem_samples: 5120
+modem_sample_rate: 8000 Hz
+payload bitrate: 2250 bit/s
+occupied bandwidth: 2750 Hz (carrier span)
+
+Mode index: 14
+Opening mode QAM16C2W (27)
+Modem frame size: 9368 bits
+payload_bytes_per_modem_frame: 1169
+n_tx_modem_samples: 16640
+freedv_get_n_max_modem_samples: 5120
+modem_sample_rate: 8000 Hz
+payload bitrate: 4496 bit/s
+occupied bandwidth: 2750 Hz (carrier span)
+
+Mode index: 15
+Opening mode DATAN1 (28)
+Modem frame size: 1960 bits
+payload_bytes_per_modem_frame: 243
+n_tx_modem_samples: 30720
+freedv_get_n_max_modem_samples: 5120
+modem_sample_rate: 8000 Hz
+payload bitrate: 506 bit/s
+occupied bandwidth: 562 Hz (carrier span)
+
+Mode index: 16
+Opening mode QAM16N1 (29)
+Modem frame size: 1448 bits
+payload_bytes_per_modem_frame: 179
+n_tx_modem_samples: 15360
+freedv_get_n_max_modem_samples: 5120
+modem_sample_rate: 8000 Hz
+payload bitrate: 746 bit/s
+occupied bandwidth: 562 Hz (carrier span)
+
+Mode index: 17
+Opening mode QAM16N2 (30)
+Modem frame size: 1952 bits
+payload_bytes_per_modem_frame: 242
+n_tx_modem_samples: 15360
+freedv_get_n_max_modem_samples: 5120
+modem_sample_rate: 8000 Hz
+payload bitrate: 1008 bit/s
+occupied bandwidth: 562 Hz (carrier span)
+
+Mode index: 18
+Opening mode MFSK2K (104)
+Modem frame size: 800 bits
+payload_bytes_per_modem_frame: 98
+n_tx_modem_samples: 51200
+modem_sample_rate: 8000 Hz
+payload bitrate: 122 bit/s
+occupied bandwidth: 2000 Hz
+
+Mode index: 19
+Opening mode PSK3 (110)
+Modem frame size: 1080 bits
+payload_bytes_per_modem_frame: 133
+n_tx_modem_samples: 30881
+modem_sample_rate: 8000 Hz
+payload bitrate: 276 bit/s
+occupied bandwidth: 1300 Hz
+
+Mode index: 20
+Opening mode PSKC (111)
+Modem frame size: 128 bits
+payload_bytes_per_modem_frame: 14
+n_tx_modem_samples: 11521
+modem_sample_rate: 8000 Hz
+payload bitrate: 78 bit/s
+occupied bandwidth: 1300 Hz
+
+Available LDPC codes:

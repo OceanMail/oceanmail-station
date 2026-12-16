@@ -15,6 +15,9 @@ oceanmail-ocp \- OCP mail link for an OceanMail Station, and OCP session tool
 .I SPOOL PEER SENDER RECIPIENT
 \&...
 .br
+.B oceanmail-ocp mercury-check
+.RI [ MERCURY ]
+.br
 .B oceanmail-ocp send
 .RB ( \-\-tnc-port
 .I P
@@ -104,6 +107,23 @@ from
 .I /etc/default/oceanmail-ocp
 itself (see
 .BR FILES ).
+.TP
+.BR mercury-check " [\fIMERCURY\fR]"
+Compare the Mercury binary
+.I MERCURY
+(default
+.IR /usr/bin/mercury )
+with the build this Station is pinned to: the version and git hash that
+.B mercury \-V
+prints and the mode table that
+.B mercury \-l
+lists (each mode's index, name, mode id, frame size and occupied
+bandwidth).
+Exits 0 with one line naming the build when it matches, and 1 naming every
+difference when it does not.
+.B oceanmail-ocp.service
+runs it before the link starts, so the link does not start with another
+Mercury build.
 .TP
 .B send
 One caller session.

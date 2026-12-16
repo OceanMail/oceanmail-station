@@ -98,12 +98,22 @@
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
-//!     on the next session), disconnects, logs why and exits 0.
+//!     on the next session), disconnects, logs why and exits 0. A
+//!     stop also starts no new hand-off to Postfix; one already running
+//!     gets the same grace and is then abandoned and recorded as in
+//!     doubt (station #289).
 //!     At start it deletes `enqueue` temp files (`.NAME.tmp`) in each
 //!     SPOOL/out/PEER older than --stale-tmp-s seconds (default 3600) and
 //!     logs a count per peer: a crash between the write and the rename
 //!     leaves one behind (station #131). A younger one is left alone, as
 //!     `enqueue` may still be writing it.
+//!
+//! oceanmail-ocp mercury-check [MERCURY]   (default /usr/bin/mercury)
+//!     Station #205: compare the Mercury binary with the Station's pin
+//!     (packaging/mercury-pin.txt: version, git hash and the `mercury -l`
+//!     mode table). Exit 0 and one line naming the build when it matches;
+//!     exit 1 naming every difference when it does not. The packaged
+//!     oceanmail-ocp.service runs it before the link starts.
 //! ```
 //!
 //! An OCP mail item is `OCEANMAIL-MAIL 1\n`, `from <sender>\n`, one
@@ -178,7 +188,9 @@ where
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: oceanmail-ocp send|recv|listen [options]; see the source header");
+    eprintln!(
+        "usage: oceanmail-ocp send|recv|listen|station|enqueue|mercury-check [options]; see the source header"
+    );
     ExitCode::from(64)
 }
 
@@ -349,6 +361,13 @@ fn try_jlog(path: &Path, mut rec: serde_json::Value) -> std::io::Result<()> {
     res
 }
 
+/// Write an empty marker file and make it durable: the file, then the
+/// directory that holds its name (station #218 item 2).
+fn write_synced(path: &Path, dir: &Path) -> std::io::Result<()> {
+    fs::File::create(path)?.sync_all()?;
+    fs::File::open(dir)?.sync_all()
+}
+
 fn hex(fp: &[u8]) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -359,6 +378,22 @@ async fn main() -> ExitCode {
     let Some(mode) = argv.first() else {
         return usage();
     };
+    if mode == "mercury-check" {
+        let mercury = argv.get(1).map_or("/usr/bin/mercury", String::as_str);
+        if argv.len() > 2 {
+            return usage();
+        }
+        return match oceanmail_station::mercury_pin::check(std::path::Path::new(mercury)) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("oceanmail-ocp mercury-check: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if mode == "enqueue" {
         // Positional: Postfix expands ${recipient} to one argument each.
         return ExitCode::from(do_enqueue(&argv[1..]));
@@ -1370,6 +1405,11 @@ struct Spool {
     /// wants only items the approval store has approved. `None`: approval
     /// off, every admitted item is wanted.
     approval: Option<ApprovalSelect>,
+    /// Station #289: the service's stop request. Once a stop is requested,
+    /// `deliver_pending` starts no new hand-off, and a running one is
+    /// abandoned when the stop grace runs out. `None` (tests, one-shot
+    /// modes): hand-offs ignore stops.
+    stop: Option<Stop>,
 }
 
 /// Open the approval store for `--approval-db` (station #345). The schema
@@ -1704,6 +1744,16 @@ impl Spool {
         // Markers are checked before any payload is read, so the cost per
         // pass is one directory listing plus the pending items only.
         for fp_bytes in fps {
+            // Station #289: no new hand-off once a stop is requested, in the
+            // start-up, in-session and post-session passes alike. What is
+            // left is handed over by the next start.
+            if let Some(why) = self.stop.as_ref().and_then(Stop::reason) {
+                log(
+                    "deliver",
+                    &format!("stopping on {why}: remaining hand-offs wait for the next start"),
+                );
+                return;
+            }
             let fp = hex(&fp_bytes);
             let done = self.delivered().join(&fp);
             let rejected = self.delivered().join(format!("{fp}.rejected"));
@@ -1743,6 +1793,40 @@ impl Spool {
                     Err(e) => log("deliver", &format!("{fp}: handed, not recorded: {e}")),
                 }
                 continue;
+            }
+            // A pending marker without a done marker: an earlier hand-off
+            // started and its outcome was never recorded (crash or lost
+            // marker). Postfix may already hold the message. That is
+            // recorded first, before any check below can set the item
+            // aside, so an item Postfix may hold never ends as `set_aside`
+            // only (station #218 item 1).
+            let pending = self.delivered().join(format!("{fp}.pending"));
+            if pending.exists() {
+                let recorded = try_jlog(
+                    &self.exceptions_log(),
+                    serde_json::json!({"fp": fp, "evidence": "handoff_in_doubt"}),
+                );
+                if recorded.is_err() {
+                    // The marker is the only trace of the earlier attempt.
+                    // Wait for the log before anything can consume it.
+                    log(
+                        "deliver",
+                        &format!("{fp}: in doubt but not recorded; item waits"),
+                    );
+                    continue;
+                }
+                log("deliver", &format!("{fp}: earlier hand-off in doubt"));
+                // The record is synced, so the marker has done its job.
+                // Taking it away keeps a pass that does not hand the item
+                // over from recording it again. If it cannot be removed,
+                // the next pass records the item once more, which claims
+                // no more than the truth.
+                if let Err(e) = fs::remove_file(&pending) {
+                    log(
+                        "deliver",
+                        &format!("{fp}: cannot remove progress marker ({e})"),
+                    );
+                }
             }
             let data = match store.read_complete(&fp_bytes) {
                 Ok(d) if oceanmail_station::ocp::wire::fingerprint(&d) == fp_bytes => d,
@@ -1810,41 +1894,19 @@ impl Spool {
                     &format!("{fp}: will not hand over for {}", dropped.join(",")),
                 );
             }
-            let pending = self.delivered().join(format!("{fp}.pending"));
-            let in_doubt = pending.exists();
-            // Record intent first: if progress cannot be recorded, hand
-            // nothing to Postfix (no repeated copies on every pass).
-            if let Err(e) = fs::write(&pending, b"") {
+            // Record intent first, durably (station #218 item 2): if
+            // progress cannot be recorded, hand nothing to Postfix (no
+            // repeated copies on every pass), and a power cut after the
+            // hand-off must not lose the marker that says it may have
+            // happened.
+            if let Err(e) = write_synced(&pending, &self.delivered()) {
                 log(
                     "deliver",
                     &format!("cannot record delivery progress ({e}); hand-offs paused"),
                 );
                 return;
             }
-            // A pending marker without a done marker: an earlier hand-off
-            // started and its outcome was never recorded (crash or lost
-            // marker). Postfix may already hold the message. Say so, then
-            // hand it over again: at-least-once, the item is never dropped.
-            if in_doubt {
-                let recorded = try_jlog(
-                    &self.exceptions_log(),
-                    serde_json::json!({"fp": fp, "evidence": "handoff_in_doubt"}),
-                );
-                if recorded.is_err() {
-                    // The marker is the only trace of the earlier attempt
-                    // and the retry would consume it. Wait for the log.
-                    log(
-                        "deliver",
-                        &format!("{fp}: in doubt but not recorded; hand-off waits"),
-                    );
-                    continue;
-                }
-                log(
-                    "deliver",
-                    &format!("{fp}: earlier hand-off in doubt; handing over again"),
-                );
-            }
-            match self.sendmail(&sender, &rcpts, &msg).await {
+            match self.sendmail_until_stopped(&sender, &rcpts, &msg).await {
                 Ok(()) => {
                     // Durable before it counts: a lost marker after a power
                     // cut would hand the same message to Postfix again. The
@@ -1900,6 +1962,32 @@ impl Spool {
         }
     }
 
+    /// `sendmail`, abandoned when a stop is requested and its grace runs
+    /// out (station #289). Abandoning drops the run, which kills the child
+    /// (`kill_on_drop`); Postfix may already have queued the message, so the
+    /// outcome is unknown and the item is recorded as in doubt.
+    async fn sendmail_until_stopped(
+        &self,
+        sender: &str,
+        rcpts: &[String],
+        msg: &[u8],
+    ) -> Result<(), SendError> {
+        let Some(stop) = &self.stop else {
+            return self.sendmail(sender, rcpts, msg).await;
+        };
+        let mut stop = stop.clone();
+        let grace_over = async move {
+            stop.requested().await;
+            tokio::time::sleep(stop.remaining()).await;
+        };
+        tokio::select! {
+            r = self.sendmail(sender, rcpts, msg) => r,
+            () = grace_over => Err(SendError::InDoubt(
+                "stopping: abandoned when the stop grace ran out".into(),
+            )),
+        }
+    }
+
     async fn sendmail(&self, sender: &str, rcpts: &[String], msg: &[u8]) -> Result<(), SendError> {
         use tokio::io::AsyncWriteExt;
         let mut child = tokio::process::Command::new(&self.sendmail)
@@ -1917,27 +2005,33 @@ impl Spool {
             .ok_or_else(|| SendError::Refused("no stdin".into()))?;
         let msg = msg.to_vec();
         // Only an exit code says what `sendmail` did. Without one (a
-        // failed write or wait, or the timeout, after which the child is
-        // killed, or a signal) Postfix may have queued the message: outcome
-        // unknown.
+        // failed wait, or the timeout, after which the child is killed, or
+        // a signal) Postfix may have queued the message: outcome unknown.
+        // A failed write is not an outcome yet: `sendmail` may have closed
+        // stdin to refuse the message, so stdin is dropped and its exit
+        // status decides (station #218 item 3).
         let run = async move {
-            stdin
-                .write_all(&msg)
-                .await
-                .map_err(|e| SendError::InDoubt(format!("write: {e}")))?;
+            let written = stdin.write_all(&msg).await;
             drop(stdin);
-            child
+            let st = child
                 .wait()
                 .await
-                .map_err(|e| SendError::InDoubt(format!("wait: {e}")))
+                .map_err(|e| SendError::InDoubt(format!("wait: {e}")))?;
+            Ok::<_, SendError>((written, st))
         };
         match tokio::time::timeout(self.sendmail_timeout, run).await {
             Err(_) => Err(SendError::InDoubt("timed out".into())),
             Ok(Err(e)) => Err(e),
-            Ok(Ok(st)) if st.success() => Ok(()),
             // Killed by a signal: it may have queued the message first.
-            Ok(Ok(st)) if st.code().is_none() => Err(SendError::InDoubt(format!("{st}"))),
-            Ok(Ok(st)) => Err(SendError::Refused(format!("exit {st}"))),
+            Ok(Ok((_, st))) if st.code().is_none() => Err(SendError::InDoubt(format!("{st}"))),
+            Ok(Ok((Ok(()), st))) if st.success() => Ok(()),
+            // Success without taking the whole message: it may have queued
+            // part of it. Claim nothing.
+            Ok(Ok((Err(e), st))) if st.success() => {
+                Err(SendError::InDoubt(format!("write: {e}; then {st}")))
+            }
+            Ok(Ok((Ok(()), st))) => Err(SendError::Refused(format!("exit {st}"))),
+            Ok(Ok((Err(e), st))) => Err(SendError::Refused(format!("exit {st} (write: {e})"))),
         }
     }
 }
@@ -2413,6 +2507,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         held_logged: Default::default(),
         sendmail_timeout: Duration::from_secs(120),
         approval: approval_select(a.get("approval-db"))?,
+        stop: Some(stop.clone()),
     };
     log(
         "station",
@@ -2630,6 +2725,19 @@ impl Stop {
             std::process::exit(1);
         });
         Ok(Self { rx, grace })
+    }
+
+    /// A stop that the returned sender requests, with no signal handler
+    /// (tests).
+    #[cfg(test)]
+    fn manual(
+        grace: Duration,
+    ) -> (
+        tokio::sync::watch::Sender<Option<(&'static str, Instant)>>,
+        Self,
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (tx, Self { rx, grace })
     }
 
     /// Why a stop was requested, if one was.
@@ -3478,6 +3586,7 @@ mod mail_item_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                stop: None,
                 limits: InboundLimits::OFF,
             };
             for d in [s.out(peer), s.inbox(), s.state()] {
@@ -3569,6 +3678,7 @@ mod mail_item_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                stop: None,
                 // The production default: with limits off, `admit` keeps no
                 // offers, so the `.offered` check below could not fail.
                 limits: InboundLimits::DEFAULT,
@@ -3846,6 +3956,7 @@ mod station_custody_given_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            stop: None,
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
             fs::create_dir_all(d).unwrap();
@@ -4131,6 +4242,8 @@ mod handoff_evidence_tests {
         /// The fake sendmail reads the message, appends its arguments to
         /// `calls`, and exits with the number in `exit` (0 when absent).
         /// With a `sleep` file it sleeps that many seconds instead.
+        /// With a `noread` file it reads nothing and exits at once with the
+        /// number in it (station #218 item 3).
         fn new(tag: &str) -> Self {
             Self::with_policy(tag, DeliveryPolicy::accept_all())
         }
@@ -4150,7 +4263,8 @@ mod handoff_evidence_tests {
             fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\ncat >{0}/last\necho \"$@\" >>{0}/calls\n\
+                    "#!/bin/sh\n[ -f {0}/noread ] && exit \"$(cat {0}/noread)\"\n\
+                     cat >{0}/last\necho \"$@\" >>{0}/calls\n\
                      [ -f {0}/kill ] && kill -KILL $$\n\
                      [ -f {0}/sleep ] && exec sleep \"$(cat {0}/sleep)\"\n\
                      [ -f {0}/exit ] && exit \"$(cat {0}/exit)\"\nexit 0\n",
@@ -4167,6 +4281,7 @@ mod handoff_evidence_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                stop: None,
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
                 fs::create_dir_all(d).unwrap();
@@ -4330,6 +4445,81 @@ mod handoff_evidence_tests {
         assert_eq!(recs[0]["evidence"], "set_aside");
         assert_eq!(recs[0]["reason"], "fingerprint mismatch");
         assert_eq!(f.calls(), 0);
+    }
+
+    /// Station #218 item 1: an item with a `.pending` marker that is then
+    /// set aside is recorded in doubt first, so the evidence never says
+    /// only "set aside" for an item Postfix may hold. One record of each,
+    /// however many passes.
+    #[tokio::test]
+    async fn in_doubt_item_that_is_set_aside_is_recorded_in_doubt_first() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("doubt-aside");
+        let fp = f.mail();
+        fs::write(f.marker(&format!("{fp}.pending")), b"").unwrap();
+        fs::write(f.spool.inbox().join(&fp), b"changed on disk").unwrap();
+        f.pass().await;
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 2, "{recs:?}");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert_eq!(recs[1]["evidence"], "set_aside");
+        assert_eq!(recs[1]["reason"], "fingerprint mismatch");
+        assert_eq!(f.calls(), 0);
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+    }
+
+    /// Station #218 item 3: a `sendmail` that refuses without reading
+    /// stdin, with an item larger than a pipe holds, is `handoff_failed`
+    /// (it took nothing), not in doubt.
+    #[tokio::test]
+    async fn a_sendmail_that_never_reads_stdin_is_refused() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("noread");
+        let body = format!("Message-ID: <big@a.test>\n\n{}\n", "x".repeat(256 * 1024));
+        let fp = f.hold(&mail_item(
+            "a@a.test",
+            &["b@b.test".into()],
+            body.as_bytes(),
+        ));
+        fs::write(f.spool.root.join("noread"), "75").unwrap();
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0]["fp"], fp);
+        assert_eq!(recs[0]["evidence"], "handoff_failed");
+        assert!(
+            recs[0]["error"].as_str().unwrap().contains("75"),
+            "{recs:?}"
+        );
+        assert!(!f.marker(&format!("{fp}.pending")).exists());
+        fs::remove_file(f.spool.root.join("noread")).unwrap();
+        f.pass().await;
+        assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
+        assert_eq!(f.exceptions().len(), 1, "no in-doubt record");
+        assert!(f.marker(&fp).is_file());
+    }
+
+    /// A `sendmail` that exits 0 without reading the whole message may
+    /// have queued part of it: in doubt, never counted as handed over.
+    #[tokio::test]
+    async fn a_sendmail_that_succeeds_without_reading_is_in_doubt() {
+        let _serial = SERIAL.lock().await;
+        let f = Fixture::new("noread0");
+        let body = format!("Message-ID: <big@a.test>\n\n{}\n", "x".repeat(256 * 1024));
+        let fp = f.hold(&mail_item(
+            "a@a.test",
+            &["b@b.test".into()],
+            body.as_bytes(),
+        ));
+        fs::write(f.spool.root.join("noread"), "0").unwrap();
+        f.pass().await;
+        let recs = f.exceptions();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
+        assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
+        assert!(!f.marker(&fp).exists());
     }
 
     /// A set-aside marker that cannot be written: nothing is recorded (the
@@ -5196,6 +5386,142 @@ mod handoff_evidence_tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Station #289: once a stop is requested, a running hand-off is
+    /// abandoned when the grace runs out, not after the 120 s sendmail
+    /// timeout. It is recorded as in doubt, and no further item is handed
+    /// over on that pass.
+    #[tokio::test]
+    async fn stop_during_a_slow_sendmail_ends_within_the_grace() {
+        let _g = SERIAL.lock().await;
+        let mut f = Fixture::new("stop-slow");
+        let (tx, stop) = Stop::manual(Duration::from_secs(1));
+        f.spool.stop = Some(stop);
+        fs::write(f.spool.root.join("sleep"), "60").unwrap();
+        let first = f.mail();
+        let second = f.hold(&mail_item(
+            "a@a.test",
+            &["c@b.test".into()],
+            b"Message-ID: <m2@a.test>\n\nagain\n",
+        ));
+        let f = std::sync::Arc::new(f);
+        let pass = {
+            let f = f.clone();
+            tokio::spawn(async move { f.pass().await })
+        };
+        // Wait until the first hand-off is running.
+        let calls = f.spool.root.join("calls");
+        let t0 = Instant::now();
+        while !calls.exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "sendmail never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let asked = Instant::now();
+        tx.send(Some(("SIGTERM", asked))).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .expect("the pass ends soon after the grace")
+            .unwrap();
+        let took = asked.elapsed();
+        assert!(
+            took >= Duration::from_millis(900),
+            "ended before the grace: {took:?}"
+        );
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+
+        // One hand-off started; the other item waits for the next start.
+        assert_eq!(f.calls(), 1);
+        let ex = f.exceptions();
+        let doubt: Vec<_> = ex
+            .iter()
+            .filter(|r| r["evidence"] == "handoff_in_doubt")
+            .collect();
+        assert_eq!(doubt.len(), 1, "{ex:?}");
+        let fp = doubt[0]["fp"].as_str().unwrap().to_string();
+        assert!(fp == first || fp == second);
+        assert!(
+            doubt[0]["error"].as_str().unwrap().contains("stopping"),
+            "{ex:?}"
+        );
+        // Recorded, so the progress marker is gone; nothing counts as handed.
+        let d = f.spool.delivered();
+        for x in [&first, &second] {
+            assert!(!d.join(format!("{x}.pending")).exists());
+            assert!(!d.join(format!("{x}.handed")).exists());
+            assert!(!d.join(x).exists());
+        }
+    }
+
+    /// Station #289: a hand-off that ends inside the grace is kept, and no
+    /// new one starts after it.
+    #[tokio::test]
+    async fn stop_lets_the_running_hand_off_finish_and_starts_no_other() {
+        let _g = SERIAL.lock().await;
+        let mut f = Fixture::new("stop-finish");
+        let (tx, stop) = Stop::manual(Duration::from_secs(30));
+        f.spool.stop = Some(stop);
+        fs::write(f.spool.root.join("sleep"), "1").unwrap();
+        let first = f.mail();
+        let second = f.hold(&mail_item(
+            "a@a.test",
+            &["c@b.test".into()],
+            b"Message-ID: <m2@a.test>\n\nagain\n",
+        ));
+        let f = std::sync::Arc::new(f);
+        let pass = {
+            let f = f.clone();
+            tokio::spawn(async move { f.pass().await })
+        };
+        let calls = f.spool.root.join("calls");
+        let t0 = Instant::now();
+        while !calls.exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "sendmail never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tx.send(Some(("SIGTERM", Instant::now()))).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .expect("the pass ends after the running hand-off")
+            .unwrap();
+        assert_eq!(f.calls(), 1);
+        let d = f.spool.delivered();
+        let handed: Vec<_> = [&first, &second]
+            .into_iter()
+            .filter(|x| d.join(x).exists() || d.join(format!("{x}.handed")).exists())
+            .collect();
+        assert_eq!(handed.len(), 1, "exactly the running hand-off is kept");
+        assert!(f
+            .jsonl("exceptions.jsonl")
+            .iter()
+            .all(|r| r["evidence"] != "handoff_in_doubt"));
+    }
+
+    /// Station #289: a stop requested before a pass (the start-up pass, or
+    /// the one after a session) starts no hand-off at all.
+    #[tokio::test]
+    async fn no_hand_off_starts_once_a_stop_is_requested() {
+        let _g = SERIAL.lock().await;
+        let mut f = Fixture::new("stop-before");
+        let (tx, stop) = Stop::manual(Duration::from_secs(30));
+        f.spool.stop = Some(stop);
+        let fp = f.mail();
+        tx.send(Some(("SIGINT", Instant::now()))).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), f.pass())
+            .await
+            .expect("returns at once");
+        assert!(!f.spool.root.join("calls").exists());
+        assert!(!f.spool.delivered().join(format!("{fp}.pending")).exists());
+        // Without the stop, the next start hands it over.
+        f.spool.stop = None;
+        f.pass().await;
+        assert_eq!(f.calls(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -5221,6 +5547,7 @@ mod inbound_limits_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            stop: None,
         };
         for d in [spool.inbox(), spool.state(), spool.delivered()] {
             fs::create_dir_all(d).unwrap();
@@ -5829,6 +6156,7 @@ mod stale_enqueue_tmp_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            stop: None,
         }
     }
 
