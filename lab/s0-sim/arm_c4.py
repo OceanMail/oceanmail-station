@@ -226,16 +226,28 @@ def _varint_bytes(n):
             return bytes(b)
 
 
-def progress_cost(caller_logs, responder_logs, captures):
+def progress_cost(caller_logs, responder_logs, captures, required=("caller", "responder")):
     """The run's PROGRESS cost: what each side sent and received (Rust logs),
     the PROGRESS bytes that reached a node (captures, all nodes), and
     `extra_reverse_turns_max`, an upper bound on the link turnarounds PROGRESS
     cost. Each PROGRESS goes out at most once per interval (300 s default),
     far longer than one Mercury turn, so each can cost at most one turn; one
     that rides with other traffic from its side (CUSTODY, a returned ITEM)
-    costs none, which the bound does not subtract. None where unknown."""
+    costs none, which the bound does not subtract. None where unknown.
+
+    `required` names the sides that run the Rust binary and so must log a
+    session summary. The bound is unknown (None), not a sum that reads a
+    missing side as 0, when a required side logged no summary, or when one
+    side received more PROGRESS than the other side's summaries say it sent
+    (a summary is missing). `missing_summaries` lists why (station #135)."""
     c_tx, c_rx, c_n = progress_counts(caller_logs, "send")
     r_tx, r_rx, r_n = progress_counts(responder_logs, "recv")
+    missing = [side + ": no session summary" for side, n in (("caller", c_n), ("responder", r_n))
+               if side in required and not n]
+    if c_rx is not None and r_tx is not None and c_rx > r_tx:
+        missing.append("caller received %d PROGRESS, responder summaries sent %d" % (c_rx, r_tx))
+    if r_rx is not None and c_tx is not None and r_rx > c_tx:
+        missing.append("responder received %d PROGRESS, caller summaries sent %d" % (r_rx, c_tx))
     fr = {"frames": 0, "bytes": 0, "parse_errors": 0}
     for paths in captures:
         one = progress_frames(paths)
@@ -246,8 +258,8 @@ def progress_cost(caller_logs, responder_logs, captures):
             "responder_sent": r_tx, "responder_received": r_rx, "responder_sessions": r_n,
             "frames_on_link": None if fr["parse_errors"] else fr["frames"],
             "bytes_on_link": None if fr["parse_errors"] else fr["bytes"],
-            "parse_errors": fr["parse_errors"],
-            "extra_reverse_turns_max": sum(sent) if sent else None}
+            "parse_errors": fr["parse_errors"], "missing_summaries": missing,
+            "extra_reverse_turns_max": sum(sent) if sent and not missing else None}
 
 
 # Station #331 (gate OCP-5): radio turnarounds per session, from the TNC
@@ -794,7 +806,9 @@ def main():
             [os.path.join(dirs[n], f) for n in names[:-1] for f in sorted(os.listdir(dirs[n]))
              if f.startswith("sender-") and f.endswith(".log")],
             [os.path.join(dirs[n], "listener.log") for n in names[1:]],
-            [lab.proxies[n]["data"].captures() for n in names])
+            [lab.proxies[n]["data"].captures() for n in names],
+            required={"rust": ("caller", "responder"), "rust-caller": ("caller",),
+                      "rust-responder": ("responder",)}.get(a.impl, ()))
         # Station #331 (gate OCP-5): radio turnarounds per session, per hop
         result["turnarounds"] = {
             "%s-%s" % (names[h], names[h + 1]): turnarounds(

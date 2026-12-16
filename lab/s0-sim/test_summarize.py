@@ -282,13 +282,29 @@ class Progress(unittest.TestCase):
         self.assertEqual(cols, ["progress_caller_sent", "progress_caller_received", "progress_caller_sessions",
                                 "progress_responder_sent", "progress_responder_received",
                                 "progress_responder_sessions", "progress_frames_on_link",
-                                "progress_bytes_on_link", "progress_extra_reverse_turns_max"])
+                                "progress_bytes_on_link", "progress_extra_reverse_turns_max",
+                                "progress_missing_summaries"])
         self.assertEqual(rows[0]["progress_caller_received"], "3")
         self.assertEqual(rows[0]["progress_responder_sessions"], "2")
         with open(os.path.join(HERE, "README.md")) as f:
             readme = f.read()
         for c in cols:
             self.assertIn("`" + c[len("progress_"):], readme, c)
+
+    def test_missing_summary_reads_unknown(self):
+        """Station #135: a bound made unknown by a missing summary says so."""
+        r = result("c4-moderate-medium-rs", 0)
+        r.update(profile="moderate", workload="medium")
+        r["progress"] = {"caller_sent": 0, "caller_received": 2, "caller_sessions": 1,
+                         "responder_sent": None, "responder_received": None, "responder_sessions": 0,
+                         "frames_on_link": 2, "bytes_on_link": 14, "parse_errors": 0,
+                         "missing_summaries": ["responder: no session summary"],
+                         "extra_reverse_turns_max": None}
+        md, rows = self.run_summarize([r])
+        self.assertEqual(rows[0]["progress_extra_reverse_turns_max"], "")
+        self.assertEqual(rows[0]["progress_missing_summaries"], "responder: no session summary")
+        self.assertIn("| c4-moderate-medium-rs | moderate | medium | 1 | – | 0 | – | 2 | 14 | "
+                      "unknown (responder: no session summary) |", md)
 
     def test_no_progress_table_without_progress_counts(self):
         md, rows = self.run_summarize([result("x", 0)])
