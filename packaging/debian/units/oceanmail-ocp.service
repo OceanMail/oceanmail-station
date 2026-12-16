@@ -17,8 +17,14 @@ SupplementaryGroups=postdrop
 EnvironmentFile=/etc/oceanmail/station.conf
 Environment=OCP_TNC_PORT=8300
 Environment=OCP_OPTS=
+# ADR-026 §4: outside lab mode the link starts only with require (#278).
+Environment=OCP_PEER_AUTH=require
 EnvironmentFile=-/etc/default/oceanmail-ocp
-ExecStart=/usr/bin/oceanmail-ocp station --spool /var/spool/oceanmail/ocp --mycall ${grid_name} --tnc-port ${OCP_TNC_PORT} $OCP_OPTS
+# Station #205: the link starts only with the pinned Mercury build (its
+# version, git hash and mode table; packaging/mercury-pin.txt). A different
+# build fails here, and the journal names what differs.
+ExecStartPre=/usr/bin/oceanmail-ocp mercury-check /usr/bin/mercury
+ExecStart=/usr/bin/oceanmail-ocp station --spool /var/spool/oceanmail/ocp --mycall ${grid_name} --tnc-port ${OCP_TNC_PORT} --peer-auth ${OCP_PEER_AUTH} $OCP_OPTS
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

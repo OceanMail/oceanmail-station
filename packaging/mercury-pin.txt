@@ -1,0 +1,49 @@
+# Mercury mode table pin (station #205, pre-RF gate G-8 row TRN-2).
+#
+# The one place the Station states which Mercury build it runs with and the
+# modes and bandwidths it expects from it. `oceanmail-ocp mercury-check`
+# compares a Mercury binary against this file (`mercury -V`, `mercury -l`)
+# and refuses a build that differs, naming each difference. The packaged
+# oceanmail-ocp.service runs it before the link starts.
+#
+# Changing the Mercury pin means changing this file in the same PR as
+# MERCURY_TAG/MERCURY_SHA in packaging/build-debs.sh (a unit test checks
+# that they agree), with the new `mercury -l` output, after reading the
+# upstream diff for mode and protocol changes (docs/UPSTREAM_BASELINE.md).
+#
+# version, git: what `mercury -V` prints ("Mercury Version 1.9.27 (git 2433fa0d)").
+# protocol-minor: ARQ_CONNECT_MINOR and ARQ_CONNECT_MINOR_MIN in
+#   datalink_arq/arq_protocol.h at the pin. The binary does not print it; it
+#   is fixed by version and git, which are checked.
+# bandwidths: the session bandwidths the TNC accepts (BW<Hz>,
+#   ARQ_BANDWIDTH_*_HZ in datalink_arq/arq.h). Fixed by version and git too.
+# mode: `mercury -l` per mode index: name, mode id, modem frame bits and
+#   occupied bandwidth in Hz ("-": the build prints none). All checked.
+tag v1.9.27
+sha 2433fa0d2141af4671b5b0d0391566667720c1c5
+version 1.9.27
+git 2433fa0d
+protocol-minor 3
+bandwidths 500 2300 2750
+#    idx name      id   bits    Hz
+mode  0 DATAC1     10  4096  1687
+mode  1 DATAC3     12  1024   562
+mode  2 DATAC0     14   128   562
+mode  3 DATAC4     18   448   250
+mode  4 DATAC13    19   128   187
+mode  5 DATAC14    20    40   222
+mode  6 FSK_LDPC    9   256     -
+mode  7 DATAC15    22   256   187
+mode  8 DATAC16    23   128   187
+mode  9 DATAC17    24  9488  2250
+mode 10 QAM16C2    25  9480  2250
+mode 11 MFSK      100   800  1000
+mode 12 MFSK500   103   800   500
+mode 13 DATAC17W   26  9376  2750
+mode 14 QAM16C2W   27  9368  2750
+mode 15 DATAN1     28  1960   562
+mode 16 QAM16N1    29  1448   562
+mode 17 QAM16N2    30  1952   562
+mode 18 MFSK2K    104   800  2000
+mode 19 PSK3      110  1080  1300
+mode 20 PSKC      111   128  1300

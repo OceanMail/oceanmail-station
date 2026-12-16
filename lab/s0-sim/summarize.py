@@ -20,6 +20,8 @@ under "Discarded runs" (pre-RF gate SIM-5).
 Arm results (schema oceanmail-s0-result-1) fill the CSV and the arm tables.
 Runs whose Rust sides logged PROGRESS counts also get a per-run PROGRESS
 cost table (station #329).
+Runs with a `turnarounds` block get a per-session radio turnaround table
+with a PASS/FAIL line against five (gate OCP-5, station #331).
 
 Calling and contention results (oceanmail-s0-calls-1, arm_calls.py) get
 their own tables after those, under the same SIM-5 rule. A file with any
@@ -186,8 +188,39 @@ def discarded_md(late):
     return out
 
 
-PROGRESS_FIELDS = ("caller_sent", "responder_sent", "frames_on_link", "bytes_on_link",
-                   "extra_reverse_turns_max")
+# Every per-run PROGRESS figure the README promises in the CSV (station #392).
+# `parse_errors` stays out: it only explains a null frames/bytes figure.
+PROGRESS_FIELDS = ("caller_sent", "caller_received", "caller_sessions",
+                   "responder_sent", "responder_received", "responder_sessions",
+                   "frames_on_link", "bytes_on_link", "extra_reverse_turns_max")
+
+
+def blackout_plan(r):
+    """A run's planned seeded blackouts as text ("27% 900s, 81% 900s"), or
+    "" for a run without a schedule (station #215)."""
+    return ", ".join("%d%% %ds" % (round(100 * b["at"]), b["blackout_s"]) for b in r.get("blackout_schedule") or [])
+
+
+def blackout_table(runs):
+    """Runs with a seeded blackout schedule (station #215, gate SIM-3), kept
+    out of the clean-run tables above and shown here, one row per run."""
+    rs = [r for r in runs if r.get("blackout_schedule")]
+    if not rs:
+        return []
+    out = ["", "Seeded blackout schedule (`arm_c4.py --blackouts`; at = share of the receiver's bytes):", "",
+           "| Run | Profile | Workload | Seed | Planned (at, s) | Fired | Completion | "
+           "Item bytes the receiver got twice | Attempts |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    for r in sorted(rs, key=lambda x: (x["arm"], x["profile"], x["workload"], x["seed"])):
+        plan = blackout_plan(r)
+        hops = r.get("hop_results") or []
+        out.append("| %s | %s | %s | %d | %s | %d | %s | %s | %s |" % (
+            r["run_id"], r["profile"], r["workload"], r["seed"], plan,
+            len((r.get("drop") or {}).get("blackouts") or []),
+            "–" if r.get("completion") is None else "%.0f%%" % (100 * r["completion"]),
+            "–" if r.get("resent_item_bytes_received") is None else r["resent_item_bytes_received"],
+            len(hops[0].get("attempts", [])) if hops else "–"))
+    return out
 
 
 def progress_table(rows):
@@ -212,6 +245,65 @@ def progress_table(rows):
             "–" if not r["drop_at"] else "%d%%" % int(r["drop_at"] * 100),
             v(r["progress_caller_sent"]), v(r["progress_responder_sent"]), v(r["progress_frames_on_link"]),
             v(r["progress_bytes_on_link"]), v(r["progress_extra_reverse_turns_max"])))
+    return out
+
+
+TURNAROUND_LIMIT = 5   # gate OCP-5: a whole two-way session in five radio turnarounds
+
+
+def turnaround_sessions(r):
+    """[(hop, session number, session)] from a result's `turnarounds`
+    block (station #331); [] for results written before it."""
+    out = []
+    for hop, t in sorted((r.get("turnarounds") or {}).items()):
+        for i, s in enumerate(t.get("sessions") or [], 1):
+            out.append((hop, i, s))
+    return out
+
+
+def turnaround_fields(r):
+    """Flat per-run turnaround columns (station #331, gate OCP-5): sessions
+    checked (OCP 0.2 or later, ended complete), how many failed, the most
+    turnarounds in a checked session, and the most turns put down to
+    PROGRESS in one. All None for results written before #331."""
+    if r.get("turnarounds") is None:
+        return {"checked": None, "failed": None, "max": None, "progress_turns_max": None}
+    checked = [s for _, _, s in turnaround_sessions(r) if s.get("check")]
+    return {"checked": len(checked),
+            "failed": sum(1 for s in checked if s["check"] == "FAIL"),
+            "max": max((s["turnarounds"] for s in checked), default=None),
+            "progress_turns_max": max((s.get("progress_turns") or 0 for s in checked), default=None)}
+
+
+def turnaround_table(runs):
+    """Markdown lines for gate OCP-5: radio turnarounds per session from the
+    TNC control transcripts, PASS/FAIL against five for whole OCP 0.2+
+    sessions (no drop). PROGRESS that went out in a turn of its own is
+    listed apart and not counted against the five; none when no result has
+    the block."""
+    rs = [r for r in runs if r.get("turnarounds") is not None]
+    if not rs:
+        return []
+
+    def v(x):
+        return "–" if x is None else str(x)
+    out = ["", "Radio turnarounds per session (gate OCP-5, station #331; from the TNC control transcripts; "
+           "checked: OCP 0.2 or later, ended complete; limit %d, PROGRESS turns listed apart):" % TURNAROUND_LIMIT,
+           "", "| Run | Hop | Session | Version | End | Turnarounds | PROGRESS frames | Turns put down to PROGRESS | "
+           "Turnarounds without PROGRESS | Check |", "|---|---|---|---|---|---|---|---|---|---|"]
+    n_checked = n_failed = 0
+    for r in sorted(rs, key=lambda x: x["run_id"]):
+        for hop, i, s in turnaround_sessions(r):
+            out.append("| %s | %s | %d | %s | %s | %d | %s | %s | %s | %s |" % (
+                r["run_id"], hop, i, v(s.get("version")), v(s.get("end")), s["turnarounds"], v(s.get("progress")),
+                v(s.get("progress_turns")), v(s.get("turnarounds_without_progress")),
+                s.get("check") or "not checked"))
+            if s.get("check"):
+                n_checked += 1
+                n_failed += s["check"] == "FAIL"
+    out += ["", "OCP-5 in S0: %d checked session(s), %d over %d turnarounds: **%s**." % (
+        n_checked, n_failed, TURNAROUND_LIMIT,
+        "no sessions checked" if not n_checked else ("FAIL" if n_failed else "PASS"))]
     return out
 
 
@@ -249,10 +341,11 @@ def peer_auth_tables(rows):
         return "–" if x is None else (fmt(x, d) if d is not None else str(x))
 
     def scen(r):
-        return "%s/%s%s h%s%s" % (r["profile"], r["workload"],
+        return "%s/%s%s h%s%s%s" % (r["profile"], r["workload"],
                                   "+ret-" + r["return_workload"] if r.get("return_workload") else "",
                                   r.get("hops", "–"),
-                                  " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "")
+                                  " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "",
+                                  " blackouts " + r["blackout_plan"] if r.get("blackout_plan") else "")
     out = ["", "Peer authentication cost per run (OCP 0.3, ADR-026; Rust to Rust; handshake = HELLO "
            "handshake fields + the 0.3 version entry; ADR-026 estimated ~50 B per side and 16 B per message):", "",
            "| Run | Policy | Scenario | Seed | 0.3 sessions caller / responder | Handshake B per session caller / "
@@ -377,7 +470,13 @@ def main():
     for r in runs:
         rows.append({
             "run_id": r["run_id"], "arm": r["arm"], "profile": r["profile"], "workload": r["workload"],
-            "seed": r["seed"], "drop_at": r.get("drop_at"), "mails": r["mail_count"],
+            "seed": r["seed"], "drop_at": r.get("drop_at"),
+            # station #215: blackouts planned by a seeded schedule (0 = none)
+            "blackouts": len(r.get("blackout_schedule") or []),
+            "blackouts_fired": len((r.get("drop") or {}).get("blackouts") or []),
+            # the whole plan, so runs with other plans are never paired (#485 review)
+            "blackout_plan": blackout_plan(r),
+            "mails": r["mail_count"],
             "payload_bytes": r["payload_bytes"], "object_bytes": r["object_bytes"],
             "completion": r.get("completion"), "duplicates": r.get("duplicates"),
             "airtime_total_s": (r.get("total") or {}).get("airtime_total_s"),
@@ -399,6 +498,8 @@ def main():
                                  if r.get("resume_points") else None),
             "peer_auth": r.get("peer_auth_policy"),
             **{"pa_" + k: x for k, x in peer_auth_fields(r).items()},
+            # station #331; absent in results written before it
+            **{"turnarounds_" + k: x for k, x in turnaround_fields(r).items()},
         })
     if a.csv and rows:
         with open(a.csv, "w", newline="") as f:
@@ -407,7 +508,7 @@ def main():
             w.writerows(rows)
     groups = defaultdict(list)
     for r in rows:
-        if r["drop_at"]:
+        if r["drop_at"] or r["blackouts"]:
             continue
         groups[(r["arm"], r["profile"], r["workload"])].append(r)
     out = ["**SIMULATOR RESULTS (S0, no radio). Not on-air evidence.**", "",
@@ -425,7 +526,7 @@ def main():
     # mixed workload: per (arm, profile, seed) sum airtime / sum delivered KB over all four workloads
     mixed = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, 0]))
     for r in runs:
-        if r.get("drop_at") or r.get("completion") is None:
+        if r.get("drop_at") or r.get("blackout_schedule") or r.get("completion") is None:
             continue
         key = (r["arm"], r["profile"])
         m = mixed[key][r["seed"]]
@@ -444,7 +545,7 @@ def main():
                                                         fmt(max(vals), 2) if vals else "–"))
     drops = [r for r in rows if r["drop_at"]]
     for r in drops:
-        base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and x["arm"] == r["arm"]
+        base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and not x["blackouts"] and x["arm"] == r["arm"]
                 and x["profile"] == r["profile"] and x["workload"] == r["workload"] and x["completion"] == 1.0
                 and x["tnc_up_total"]]
         # TNC writes, not air: includes bytes Mercury discarded on link loss
@@ -461,7 +562,9 @@ def main():
                 r["tnc_write_excess_bytes"],
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
+    out += blackout_table(runs)
     out += progress_table(rows)
+    out += turnaround_table(runs)
     out += peer_auth_tables(rows)
     out += calls_tables(calls)
     out += discarded_md(late)
