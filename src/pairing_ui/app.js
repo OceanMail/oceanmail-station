@@ -24,9 +24,12 @@ const TOKEN_KEY = "oceanmail-station-device-token";
 const DB_NAME = "oceanmail-station-pairing";
 const DB_STORE = "device";
 const DB_RECORD = "current";
-// A key saved for a pairing that has not finished yet (station #146), with
-// the code it is for, so the same code with the same key can finish it.
-const DB_PENDING = "pending";
+// A key saved for a pairing that has not finished yet (station #146), one
+// entry per code ("pending:" + code), so the same code with the same key can
+// finish it, and two tabs pairing with two codes never touch each other's key.
+const DB_PENDING = "pending:";
+// A pending key is only good while its code is: 5 minutes (src/devices.rs).
+const PENDING_MS = 5 * 60 * 1000;
 // Must match TOKEN_DOMAIN in src/devices.rs.
 const TOKEN_DOMAIN = "oceanmail-station-device-token-v1\0";
 // Crockford base32 without I, L, O, U; ten symbols (src/devices.rs).
@@ -159,13 +162,19 @@ async function store(mode, action) {
 const loadDevice = () => store("readonly", (s) => s.get(DB_RECORD));
 const saveDevice = (record) => store("readwrite", (s) => s.put(record, DB_RECORD));
 const forgetDevice = () => store("readwrite", (s) => s.delete(DB_RECORD));
-const loadPending = () => store("readonly", (s) => s.get(DB_PENDING));
-const savePending = (pending) => store("readwrite", (s) => s.put(pending, DB_PENDING));
-// The device record replaces the pending key in one transaction.
-const finishDevice = (record) =>
+const loadPending = (code) => store("readonly", (s) => s.get(DB_PENDING + code));
+const savePending = (pending) => store("readwrite", (s) => s.put(pending, DB_PENDING + pending.code));
+const dropPending = (code) => store("readwrite", (s) => s.delete(DB_PENDING + code));
+// Every pending entry (the device record has no `pending` mark).
+const allPending = () =>
+  store("readonly", (s) => s.getAll()).then((all) => (all || []).filter((v) => v && v.pending === true));
+const freshPending = (p) => typeof p.savedAt === "number" && Date.now() - p.savedAt < PENDING_MS;
+// The device record replaces this code's pending key in one transaction;
+// any other code's pending key stays.
+const finishDevice = (record, code) =>
   store("readwrite", (s) => {
     s.put(record, DB_RECORD);
-    return s.delete(DB_PENDING);
+    return s.delete(DB_PENDING + code);
   });
 
 /** Ed25519 key pair; the private key is non-extractable (no export path). */
@@ -400,8 +409,8 @@ async function pair(event) {
     // the device it already made.
     let keys = null;
     try {
-      const pending = await loadPending();
-      if (pending && pending.stationId === stationId && pending.code === code && pending.privateKey) {
+      const pending = await loadPending(code);
+      if (pending && pending.stationId === stationId && pending.privateKey && freshPending(pending)) {
         keys = pending;
       }
     } catch (e) {
@@ -410,7 +419,15 @@ async function pair(event) {
     if (!keys) {
       try {
         keys = await newKeyPair();
-        await savePending({ stationId, code, label, privateKey: keys.privateKey, publicKey: keys.publicKey });
+        await savePending({
+          pending: true,
+          stationId,
+          code,
+          label,
+          privateKey: keys.privateKey,
+          publicKey: keys.publicKey,
+          savedAt: Date.now(),
+        });
       } catch (e) {
         say(
           "pair-error",
@@ -423,6 +440,11 @@ async function pair(event) {
     const raw = await crypto.subtle.exportKey("raw", keys.publicKey);
     const r = await call("POST", ROUTES.pair, { code, public_key: hex(raw), label });
     if (r.status !== 201 || !r.data || typeof r.data.device_id !== "string") {
+      if (r.status === 403) {
+        // Refused: this key will never finish a pairing with this code. On
+        // any other answer the pairing may have happened, so the key stays.
+        await dropPending(code).catch(() => {});
+      }
       say(
         "pair-error",
         r.status === 403
@@ -446,7 +468,7 @@ async function pair(event) {
       pairedAt: Date.now(),
     };
     try {
-      await finishDevice(record);
+      await finishDevice(record, code);
     } catch (e) {
       say(
         "pair-error",
@@ -495,13 +517,17 @@ async function start() {
     // A key for another Station is never sent here.
     say("pair-error", "This browser is paired with another Station. Pairing here replaces it.");
   }
+  // A pending key past its code's lifetime can never finish: drop it.
   let pending = null;
   try {
-    pending = await loadPending();
+    for (const p of await allPending()) {
+      if (!freshPending(p)) await dropPending(p.code);
+      else if (p.stationId === stationId) pending = p;
+    }
   } catch (e) {
-    pending = null;
+    pending = pending || null;
   }
-  if (pending && pending.stationId === stationId) {
+  if (pending) {
     $("label").value = pending.label || "";
     say("pair-error", "Pairing did not finish on this browser. Enter the same code again to finish it.");
   }

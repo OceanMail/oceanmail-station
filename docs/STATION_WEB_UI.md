@@ -232,12 +232,15 @@ pairing code) before the browser will open the page.
    there is no fallback to an exportable key.
 3. The crew member enters the code (`XXXXX-XXXXX`, case and dash optional) and
    a device name. The page makes the key with `extractable: false` and saves
-   it in IndexedDB (`oceanmail-station-pairing`, entry `pending`, with the
-   code and Station id) **before** it sends anything. A browser that cannot
+   it in IndexedDB (`oceanmail-station-pairing`, entry `pending:<code>`, with
+   the Station id and the time) **before** it sends anything. A browser that cannot
    save the key stops there and says the code was not used. Then the page
    sends only the raw public key to `POST /api/v1/devices/pair`, and on 201
-   replaces the pending entry with the device record (key pair, device id and
-   Station id) in one transaction. If that save fails, the page says to press
+   replaces that code's pending entry with the device record (key pair,
+   device id and Station id) in one transaction; another code's pending
+   entry (another tab) is left alone. A 403 drops the code's pending entry,
+   and one older than the code's 5 minutes is never used again and is
+   dropped at the next page load. If that save fails, the page says to press
    Pair again with the same code: the saved key is sent again, and the
    Station answers the same code and key with the same device (station #146).
    A reload with a pending key for this Station says so and fills in the
