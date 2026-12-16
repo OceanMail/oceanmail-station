@@ -272,7 +272,7 @@ class ResumeWait(unittest.TestCase):
         self.assertIn("| c4-poor-d | poor | 5 | 2 | 4096 / 9000 | – | – | – |", md)
         self.assertIn("| poor | 3 | 50.0 / 60.0 | 2 | 40.0 / 50.0 |", md)
         self.assertIn("no wait is given for: c4-good-a.", md)
-        self.assertIn("unrecorded), so no wait is given for: c4-poor-d session 2.", md)
+        self.assertIn("a turn went unrecorded), so no wait is given for: c4-poor-d session 2.", md)
         self.assertNotIn("c4-old |", md.split("Wait before the resumed ITEM")[1])
 
     def test_no_table_without_the_block(self):

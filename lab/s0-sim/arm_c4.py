@@ -411,17 +411,22 @@ def resume_wait(rp, ta):
     are the TNC transmit-buffer reports (see the turnaround comment above):
     when a side started writing, not when its bytes reached the other side.
     A write can fall between two reports and go unseen, so the ITEM turn is
-    only named when the first turn seen is the caller's (its HELLO/OFFER);
-    otherwise the three values are None, not a later caller turn."""
+    only named when the first turn seen is the caller's (its HELLO/OFFER)
+    and the responder's CUSTODY turn after the ITEM was seen too (at least
+    four turns): a missed WANT or ITEM report merges two turns of one side
+    and leaves three, where the third would be the BYE. Otherwise the three
+    values are None. A missed report in a session that carries more items
+    after the resumed one can still go undetected."""
     calls = (ta or {}).get("sessions") or []
     out = {"matched": rp.get("sessions") == len(calls), "sessions": []}
     if not out["matched"]:
         return out
     for r in rp.get("mid_item_resumes") or []:
         runs = calls[r["session"] - 1].get("turn_starts") or []
-        # the caller speaks first; if its opening turn went unseen, a later
-        # caller turn (CUSTODY's BYE, say) would pass for the ITEM turn
-        first = 0 if runs and runs[0][1] == "caller" else None
+        # the caller speaks first; if its opening turn went unseen, or a WANT
+        # or ITEM report was missed (fewer than four turns), a later caller
+        # turn (the BYE, say) would pass for the ITEM turn
+        first = 0 if len(runs) >= 4 and runs[0][1] == "caller" else None
         item = next((i for i, (_, side) in enumerate(runs)
                      if side == "caller" and first is not None and i > first), None)
         out["sessions"].append({

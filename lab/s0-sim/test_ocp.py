@@ -753,6 +753,19 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
                           w["sessions"][0]["saving_max_s"]), (None, None, None))
 
+    def test_resume_wait_unknown_when_the_item_report_is_missed(self):
+        # station #330 review: without the ITEM's BUFFER report WANT and
+        # CUSTODY merge into one responder turn and the BYE would pass for
+        # the ITEM; three turns are too few to tell, so no wait
+        caller = [x for x in self.CALLER if x[0] != 21.8]
+        ta = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", self.RESPONDER))
+        self.assertEqual([side for _, side in ta["sessions"][0]["turn_starts"]], ["caller", "responder", "caller"])
+        w = arm_c4.resume_wait({"sessions": 1, "mid_item_resumes": [
+            {"fp": "ab" * 16, "session": 1, "offset": 1, "size": 9}]}, ta)
+        self.assertTrue(w["matched"])
+        self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
+                          w["sessions"][0]["saving_max_s"]), (None, None, None))
+
     def test_resume_wait_unknown_when_the_callers_opening_turn_is_unseen(self):
         # station #330 review: the HELLO/OFFER write fell between BUFFER
         # reports, so the first turn seen is the responder's WANT; the

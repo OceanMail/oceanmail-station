@@ -355,7 +355,7 @@ def resume_wait_table(runs):
     if unmatched:
         out += ["", "Calls and capture sessions did not match, so no wait is given for: %s." % ", ".join(unmatched)]
     if unknown:
-        out += ["", "The ITEM turn was not seen (the call dropped first, or the caller's opening turn went "
+        out += ["", "The ITEM turn could not be told (the call dropped first, or a turn went "
                 "unrecorded), so no wait is given for: %s." % ", ".join(unknown)]
     return out
 

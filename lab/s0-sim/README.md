@@ -104,7 +104,11 @@ turn to that one, the most a speculative resume (ITEM sent from a remembered
 offset in the first turn, without waiting for WANT) could save. Times are when
 the caller started writing, from Mercury's BUFFER reports, not when the bytes
 arrived. Calls and capture sessions are matched in order; a run where their
-counts differ is named in the summary and given no wait. `summarize.py` lists
+counts differ is named in the summary and given no wait. A write can fall
+between two BUFFER reports, so the ITEM turn is named only when the caller's
+opening turn and at least four turns were seen; otherwise the resume is listed
+with no wait. A missed report in a call that carries more items after the
+resumed one can still go unnoticed. `summarize.py` lists
 each resume and a per-profile median and max. Measurement only: no wire change.
 
 Seeded blackouts (station #215, gate SIM-3): `arm_c4.py --blackouts N` replaces
