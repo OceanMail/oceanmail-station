@@ -630,4 +630,196 @@ vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
             })
         );
     }
+
+    /// Station #146: the browser saves its key before it sends the code.
+    /// A browser that cannot save one never sends the code. A pairing whose
+    /// device record could not be saved finishes on the next try with the
+    /// same code and the same saved key, and the pending key is then gone.
+    /// Runs `pair` in Node with a stub IndexedDB whose writes can fail, real
+    /// WebCrypto, and fetch stubbed.
+    #[test]
+    fn pairing_saves_the_key_first_and_resumes_with_it() {
+        const HARNESS: &str = r##"
+const vm = require("vm");
+const fs = require("fs");
+const nodes = {};
+function make(tag) {
+  return { tag, hidden: false, disabled: false, value: "", textContent: "", children: [], listeners: {},
+    addEventListener(t, f) { this.listeners[t] = f; }, append(...c) { this.children.push(...c); },
+    replaceChildren(...c) { this.children = c; }, reset() { nodes.code.value = ""; nodes.label.value = ""; } };
+}
+const $ = (id) => nodes[id] || (nodes[id] = make(id));
+// IndexedDB stub: one object store; a transaction applies its writes only
+// when it completes, and aborts as a whole when `failWrite(key)` says so.
+const data = new Map();
+let failWrite = () => false;
+const indexedDB = {
+  open() {
+    const req = {};
+    const db = {
+      close() {},
+      transaction() {
+        const staged = new Map(data);
+        const writes = [];
+        const tx = {};
+        const request = (result) => ({ result });
+        tx.objectStore = () => ({
+          get: (k) => request(staged.get(k)),
+          put: (v, k) => { writes.push(k); staged.set(k, v); return request(k); },
+          delete: (k) => { writes.push(k); staged.delete(k); return request(undefined); },
+        });
+        setTimeout(() => {
+          if (writes.some((k) => failWrite(k))) {
+            tx.error = { name: "QuotaExceededError" };
+            tx.onabort();
+          } else {
+            data.clear();
+            for (const [k, v] of staged) data.set(k, v);
+            tx.oncomplete();
+          }
+        }, 0);
+        return tx;
+      },
+    };
+    setTimeout(() => { req.result = db; req.onsuccess(); }, 0);
+    return req;
+  },
+};
+const calls = [];
+let answers = [];
+const ctx = {
+  document: { getElementById: $, createElement: make, addEventListener() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  fetch: async (route, opts) => {
+    calls.push({ route, body: opts.body ? JSON.parse(opts.body) : null });
+    const [status, d] = answers.shift() || [0, null];
+    if (status === 0) throw new TypeError("Failed to fetch");
+    return { status, json: async () => d };
+  },
+  indexedDB, crypto: require("crypto").webcrypto, TextEncoder,
+  window: {}, console, Date, encodeURIComponent, setTimeout,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+vm.runInContext('stationId = "station-a";', ctx);
+const pairCalls = () => calls.filter((c) => c.route === "/api/v1/devices/pair");
+async function submit() {
+  $("code").value = "abcde-12345";
+  $("label").value = "Bridge tablet";
+  calls.length = 0;
+  await ctx.pair({ preventDefault() {} });
+  return { error: $("pair-error").textContent, posts: pairCalls().map((c) => c.body.public_key) };
+}
+(async () => {
+  const out = {};
+  // 1. Nothing can be saved: the code is never sent.
+  failWrite = () => true;
+  out.noStorage = await submit();
+  out.noStorage.stored = [...data.keys()];
+  // 2. The key saves, the device record does not: paired on the Station,
+  //    the key kept as pending.
+  failWrite = (k) => k === "current";
+  answers = [[201, { device_id: "dev-1", station_id: "station-a" }]];
+  out.recordLost = await submit();
+  out.recordLost.stored = [...data.keys()];
+  // 3. Same code again, storage back: the same key is sent, and the device
+  //    is saved under that key; the pending entry is gone.
+  failWrite = () => false;
+  answers = [[201, { device_id: "dev-1", station_id: "station-a" }]];
+  out.resumed = await submit();
+  const rec = data.get("current");
+  out.resumed.stored = [...data.keys()];
+  out.resumed.deviceId = rec && rec.deviceId;
+  out.resumed.savedKey = rec ? Buffer.from(await ctx.crypto.subtle.exportKey("raw", rec.publicKey)).toString("hex") : null;
+  out.resumed.paired = $("paired-device").textContent;
+  out.resumed.button = $("pair-submit").disabled;
+  // 4. A different code makes a new key, but never touches the saved device.
+  answers = [[403, {}]];
+  $("code").value = "";
+  const before = data.get("current");
+  calls.length = 0;
+  $("code").value = "abcde-67890";
+  $("label").value = "Bridge tablet";
+  await ctx.pair({ preventDefault() {} });
+  out.otherCode = {
+    posts: pairCalls().map((c) => c.body.public_key),
+    currentKept: data.get("current") === before,
+    pendingCode: data.get("pending") && data.get("pending").code,
+  };
+  process.stdout.write(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"##;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let child = Command::new("node")
+            .args(["-e", HARNESS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(err) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "node is required in CI: {err}"
+                );
+                eprintln!("skipping: node not available ({err})");
+                return;
+            }
+        };
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(APP_JS.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+        // No storage: nothing sent, nothing kept, and the page says the code
+        // is still good.
+        assert_eq!(out["noStorage"]["posts"], serde_json::json!([]), "{out}");
+        assert_eq!(out["noStorage"]["stored"], serde_json::json!([]));
+        assert!(out["noStorage"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("the code was not used"));
+
+        // Paired, record not saved: one request, key kept as pending.
+        let posts = out["recordLost"]["posts"].as_array().unwrap();
+        assert_eq!(posts.len(), 1, "{out}");
+        let key = posts[0].as_str().unwrap();
+        assert_eq!(key.len(), 64);
+        assert_eq!(out["recordLost"]["stored"], serde_json::json!(["pending"]));
+        assert!(out["recordLost"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Press Pair again with the same code"));
+
+        // Same code again: the same key, the device saved under it, the
+        // pending key gone.
+        let r = &out["resumed"];
+        assert_eq!(r["posts"], serde_json::json!([key]), "{out}");
+        assert_eq!(r["stored"], serde_json::json!(["current"]));
+        assert_eq!(r["deviceId"], "dev-1");
+        assert_eq!(r["savedKey"], key);
+        assert_eq!(r["paired"], "dev-1");
+        assert_eq!(r["error"], "");
+        assert_eq!(r["button"], false);
+
+        // Another code: a new key; the saved device stays until a pairing
+        // finishes.
+        let o = &out["otherCode"];
+        let other = o["posts"].as_array().unwrap();
+        assert_eq!(other.len(), 1, "{out}");
+        assert_ne!(other[0].as_str().unwrap(), key);
+        assert_eq!(o["currentKept"], true);
+        assert_eq!(o["pendingCode"], "ABCDE67890");
+    }
 }
