@@ -428,15 +428,18 @@ pub fn record_downloaded(
 
 /// Station #358: record what an OCP session did with an offered item, for
 /// every account whose record of `fp` is approved or downloading. `held`
-/// is the bytes durably stored so far; `custody_stored` means this Station
-/// gave CUSTODY 0 (stored) for it. Returns how many records changed.
+/// is the bytes durably stored so far; `custody_stored` is `Some(size)`
+/// when this Station gave CUSTODY 0 (stored) for it, verified at `size`
+/// bytes. Returns how many records changed.
 ///
 /// - Bytes held and more than last recorded: `download_in_progress` with
 ///   that count (the first stored byte starts it; a resume only moves it
 ///   forward).
 /// - CUSTODY 0: progress at the full size if not yet recorded, then
 ///   `downloaded`, once. A repeated custody slip for an item already
-///   downloaded changes nothing.
+///   downloaded changes nothing. Only a record whose notice declared the
+///   verified size completes: another account's notice of the same
+///   fingerprint with a different size is left as it was.
 ///
 /// `downloaded` means held and verified here, as CUSTODY 0 does (ADR-005):
 /// it says nothing about delivery to the recipient's mailbox. Declined,
@@ -446,7 +449,7 @@ pub fn record_transit(
     connection: &mut Connection,
     fp: &Fingerprint,
     held: u64,
-    custody_stored: bool,
+    custody_stored: Option<u64>,
     now_unix: i64,
 ) -> Result<usize, ApprovalError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -468,7 +471,10 @@ pub fn record_transit(
             _ => continue,
         };
         let known = record.history.len();
-        if custody_stored {
+        if let Some(verified) = custody_stored {
+            if verified != total {
+                continue;
+            }
             if last != Some(total) {
                 record.progress(total, total)?;
             }
@@ -1286,9 +1292,9 @@ mod tests {
         // ann's FP_B stays pending.
 
         // Nothing held yet: nothing changes.
-        assert_eq!(record_transit(&mut c, &FP_A, 0, false, 3).unwrap(), 0);
+        assert_eq!(record_transit(&mut c, &FP_A, 0, None, 3).unwrap(), 0);
         // First stored bytes: downloading, for the approved record only.
-        assert_eq!(record_transit(&mut c, &FP_A, 4, false, 10).unwrap(), 1);
+        assert_eq!(record_transit(&mut c, &FP_A, 4, None, 10).unwrap(), 1);
         assert_eq!(
             item(&c, "ann", &FP_A).unwrap().state(),
             ItemState::DownloadInProgress {
@@ -1299,11 +1305,11 @@ mod tests {
         );
         // The same count again (a session that moved nothing) or less adds
         // nothing; a resume moves it forward.
-        assert_eq!(record_transit(&mut c, &FP_A, 4, false, 11).unwrap(), 0);
-        assert_eq!(record_transit(&mut c, &FP_A, 2, false, 12).unwrap(), 0);
-        assert_eq!(record_transit(&mut c, &FP_A, 7, false, 20).unwrap(), 1);
+        assert_eq!(record_transit(&mut c, &FP_A, 4, None, 11).unwrap(), 0);
+        assert_eq!(record_transit(&mut c, &FP_A, 2, None, 12).unwrap(), 0);
+        assert_eq!(record_transit(&mut c, &FP_A, 7, None, 20).unwrap(), 1);
         // CUSTODY 0: progress at the full size, then downloaded.
-        assert_eq!(record_transit(&mut c, &FP_A, 0, true, 30).unwrap(), 1);
+        assert_eq!(record_transit(&mut c, &FP_A, 0, Some(10), 30).unwrap(), 1);
         assert_eq!(
             item(&c, "ann", &FP_A).unwrap().state(),
             ItemState::Downloaded {
@@ -1312,7 +1318,7 @@ mod tests {
             }
         );
         // A repeated custody slip adds no second completion.
-        assert_eq!(record_transit(&mut c, &FP_A, 10, true, 40).unwrap(), 0);
+        assert_eq!(record_transit(&mut c, &FP_A, 10, Some(10), 40).unwrap(), 0);
         let trail = evidence(&c, "ann", &FP_A).unwrap();
         let steps: Vec<_> = trail
             .iter()
@@ -1334,9 +1340,9 @@ mod tests {
         assert_eq!(names(&c, "bob", &FP_A), ["notice_received", "declined"]);
         assert_eq!(names(&c, "ann", &FP_B), ["notice_received"]);
         // Custody for an item no account approved changes nothing either.
-        assert_eq!(record_transit(&mut c, &FP_B, 10, true, 50).unwrap(), 0);
+        assert_eq!(record_transit(&mut c, &FP_B, 10, Some(10), 50).unwrap(), 0);
         assert_eq!(
-            record_transit(&mut c, &[0x99; 16], 10, true, 50).unwrap(),
+            record_transit(&mut c, &[0x99; 16], 10, Some(10), 50).unwrap(),
             0
         );
     }
@@ -1357,7 +1363,7 @@ mod tests {
         )
         .unwrap();
         user_approve(&mut c, "ann", &FP_A, WaitReason::Queued, "ann", 2).unwrap();
-        assert_eq!(record_transit(&mut c, &FP_A, 0, true, 5).unwrap(), 1);
+        assert_eq!(record_transit(&mut c, &FP_A, 0, Some(10), 5).unwrap(), 1);
         assert_eq!(
             names(&c, "ann", &FP_A),
             [
@@ -1366,6 +1372,52 @@ mod tests {
                 "download_in_progress",
                 "downloaded"
             ]
+        );
+    }
+
+    /// Completion needs the notice's declared size to be the verified one:
+    /// a notice of the same fingerprint with another size is not marked
+    /// downloaded (it stays where it was), while a matching one is.
+    #[test]
+    fn transit_completion_needs_the_declared_size() {
+        let mut c = db();
+        for (account, size) in [("ann", 10), ("bob", 11)] {
+            register(
+                &mut c,
+                account,
+                &FP_A,
+                &notice("x@y.test", size),
+                &LIMITS,
+                WaitReason::Queued,
+                1,
+            )
+            .unwrap();
+            user_approve(&mut c, account, &FP_A, WaitReason::Queued, account, 2).unwrap();
+        }
+        assert_eq!(record_transit(&mut c, &FP_A, 10, None, 3).unwrap(), 2);
+        assert_eq!(record_transit(&mut c, &FP_A, 10, Some(10), 4).unwrap(), 1);
+        assert_eq!(
+            names(&c, "ann", &FP_A),
+            [
+                "notice_received",
+                "approved",
+                "download_in_progress",
+                "downloaded"
+            ]
+        );
+        assert_eq!(
+            item(&c, "bob", &FP_A).unwrap().state(),
+            ItemState::DownloadInProgress {
+                by: ApprovedBy::User,
+                bytes_received: 10,
+                total_bytes: 11
+            }
+        );
+        // Nor does a verified size the notice did not declare.
+        assert_eq!(record_transit(&mut c, &FP_A, 12, Some(12), 5).unwrap(), 0);
+        assert_eq!(
+            names(&c, "bob", &FP_A),
+            ["notice_received", "approved", "download_in_progress"]
         );
     }
 

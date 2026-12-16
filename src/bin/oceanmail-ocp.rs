@@ -588,8 +588,9 @@ async fn do_send(a: &Args) -> Result<u8, String> {
             jlog(
                 &glog,
                 serde_json::json!({
-                    "peer": rep.peer_station, "fp": e.fp, "status": e.status as u8,
-                    "repeat": e.repeat, "impl": "rust", "direction": "pulled",
+                    "peer": rep.peer_station, "fp": e.fp, "size": e.size,
+                    "status": e.status as u8, "repeat": e.repeat, "impl": "rust",
+                    "direction": "pulled",
                     "peer_auth": rep.peer_auth,
                 }),
             );
@@ -1429,6 +1430,25 @@ struct Spool {
 struct Approval {
     select: ApprovalSelect,
     db: PathBuf,
+    /// A completion may be missing from the store: the custody log is
+    /// replayed at the next chance ([`Spool::replay_transit`]). Set at
+    /// start-up and after a failed write.
+    replay_due: std::sync::atomic::AtomicBool,
+}
+
+impl Approval {
+    /// Run `f` on a fresh connection to the store (5 s busy timeout) with
+    /// the time now.
+    fn write(
+        &self,
+        f: impl FnOnce(&mut rusqlite::Connection, i64) -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        let now = i64::try_from(oceanmail_station::ocp::unix_now()).unwrap_or(i64::MAX);
+        let mut c = rusqlite::Connection::open(&self.db).map_err(|e| e.to_string())?;
+        c.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        f(&mut c, now)
+    }
 }
 
 /// Open the approval store for `--approval-db` (station #345). The schema
@@ -1446,6 +1466,7 @@ fn approval_select(db: Option<&str>) -> Result<Option<Approval>, String> {
     Ok(Some(Approval {
         select: ApprovalSelect::new(connection),
         db: PathBuf::from(db),
+        replay_due: std::sync::atomic::AtomicBool::new(true),
     }))
 }
 
@@ -1476,8 +1497,8 @@ impl Spool {
     /// not: an item whose bytes were all held before this session is
     /// finished without passing the selection. The store skips records that
     /// are not approved or downloading. A failure is logged and changes
-    /// nothing else: the custody already given stands, and the next session
-    /// records again.
+    /// nothing else: the custody already given stands, and the completions
+    /// are replayed from the custody log ([`Self::replay_transit`]).
     fn record_transit(
         &self,
         store: &ItemStore,
@@ -1487,44 +1508,122 @@ impl Spool {
         let Some(approval) = &self.approval else {
             return;
         };
-        let mut fps = wanted.to_vec();
+        self.replay_transit();
+        // Fingerprint, and the verified size of an item given CUSTODY 0.
+        let mut items: Vec<(wire::Fingerprint, Option<u64>)> =
+            wanted.iter().map(|fp| (*fp, None)).collect();
         for e in given.iter().filter(|e| e.status == session_stored()) {
-            if let Some(fp) = unhex_fp(&e.fp) {
-                if !fps.contains(&fp) {
-                    fps.push(fp);
-                }
+            let Some(fp) = unhex_fp(&e.fp) else { continue };
+            match items.iter_mut().find(|(f, _)| *f == fp) {
+                Some(item) => item.1 = Some(e.size),
+                None => items.push((fp, Some(e.size))),
             }
         }
-        if fps.is_empty() {
+        if items.is_empty() {
             return;
         }
-        let now = i64::try_from(oceanmail_station::ocp::unix_now()).unwrap_or(i64::MAX);
-        let result = rusqlite::Connection::open(&approval.db)
-            .and_then(|c| c.busy_timeout(Duration::from_secs(5)).map(|()| c))
-            .map_err(|e| e.to_string())
-            .and_then(|mut c| {
-                let mut changed = 0;
-                for fp in &fps {
-                    let id = hex(fp);
-                    let stored = given
-                        .iter()
-                        .any(|e| e.fp == id && e.status == session_stored());
-                    changed +=
-                        approval_store::record_transit(&mut c, fp, store.have(fp), stored, now)
-                            .map_err(|e| format!("{id}: {e}"))?;
-                }
-                Ok(changed)
-            });
+        let result = approval.write(|c, now| {
+            let mut changed = 0;
+            for (fp, verified) in &items {
+                changed += approval_store::record_transit(c, fp, store.have(fp), *verified, now)
+                    .map_err(|e| format!("{}: {e}", hex(fp)))?;
+            }
+            Ok(changed)
+        });
         match result {
             Ok(0) => {}
             Ok(n) => log(
                 "station",
                 &format!("approval store: {n} transit record(s) updated"),
             ),
-            Err(e) => log(
+            Err(e) => {
+                approval
+                    .replay_due
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                log(
+                    "station",
+                    &format!("approval store: transit not recorded ({e}); replayed later"),
+                );
+            }
+        }
+    }
+
+    /// Station #358: record every CUSTODY 0 in the custody log
+    /// (`state/custody-given.jsonl`, durable before the store is written)
+    /// as a completion in the approval store, when one is due: at start-up,
+    /// and after a transit write failed. Completions already recorded, and
+    /// records not approved or downloading, are left as they are, so a
+    /// replay can repeat. Records written before #358 carry no size and are
+    /// not replayed.
+    fn replay_transit(&self) {
+        let Some(approval) = &self.approval else {
+            return;
+        };
+        if !approval
+            .replay_due
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let mut stored: Vec<(wire::Fingerprint, u64)> = Vec::new();
+        let log_path = self.given_log();
+        match fs::read_to_string(&log_path) {
+            Ok(text) => {
+                for line in text.lines() {
+                    let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    if rec["status"].as_u64() != Some(u64::from(session_stored() as u8)) {
+                        continue;
+                    }
+                    let (Some(fp), Some(size)) =
+                        (rec["fp"].as_str().and_then(unhex_fp), rec["size"].as_u64())
+                    else {
+                        continue;
+                    };
+                    if !stored.contains(&(fp, size)) {
+                        stored.push((fp, size));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                approval
+                    .replay_due
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                log(
+                    "station",
+                    &format!("approval store: cannot read {}: {e}", log_path.display()),
+                );
+                return;
+            }
+        }
+        if stored.is_empty() {
+            return;
+        }
+        let result = approval.write(|c, now| {
+            let mut changed = 0;
+            for (fp, size) in &stored {
+                changed += approval_store::record_transit(c, fp, *size, Some(*size), now)
+                    .map_err(|e| format!("{}: {e}", hex(fp)))?;
+            }
+            Ok(changed)
+        });
+        match result {
+            Ok(0) => {}
+            Ok(n) => log(
                 "station",
-                &format!("approval store: transit not recorded ({e})"),
+                &format!("approval store: {n} completion(s) replayed from the custody log"),
             ),
+            Err(e) => {
+                approval
+                    .replay_due
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                log(
+                    "station",
+                    &format!("approval store: replay not recorded ({e}); tried again later"),
+                );
+            }
         }
     }
     fn out(&self, peer: &str) -> PathBuf {
@@ -2644,6 +2743,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     }
     sweep_stale_enqueue_tmp(&spool, stale_tmp);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
+    spool.replay_transit();
     spool.deliver_pending(&store).await;
 
     // Last call per peer; a pull is due pull_s after it (0 = only with mail).
@@ -2697,6 +2797,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     }
                 }
                 tnc::TncEvent::Idle => {
+                    // A completion the approval store missed (station #358).
+                    spool.replay_transit();
                     // Retry local hand-offs that failed (Postfix down) without
                     // waiting for another radio session. Not while stopping:
                     // the next start does it.
@@ -3043,8 +3145,9 @@ fn record_call(
     for e in &rep.custody_given {
         jlog(
             &glog,
-            serde_json::json!({"peer": peer, "fp": e.fp, "status": e.status as u8,
-                "repeat": e.repeat, "direction": "pulled", "peer_auth": rep.peer_auth}),
+            serde_json::json!({"peer": peer, "fp": e.fp, "size": e.size,
+                "status": e.status as u8, "repeat": e.repeat, "direction": "pulled",
+                "peer_auth": rep.peer_auth}),
         );
     }
 }

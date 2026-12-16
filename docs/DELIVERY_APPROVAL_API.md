@@ -89,8 +89,10 @@ engine's `ItemState`, flattened:
 `download_in_progress` and `downloaded` are written by the Station's OCP
 link after each session (`oceanmail-ocp station --approval-db`, #358):
 bytes held so far, then `downloaded` once the Station gave custody for the
-item. `downloaded` is custody on this Station, not delivery to the
-mailbox.
+item, only when the notice's declared size is the verified size. If the
+store cannot be written then, the completion is replayed later from the
+Station's custody log. `downloaded` is custody on this Station, not
+delivery to the mailbox.
 
 `by` is `{"by":"user"}` or `{"by":"rule","rule":"<rule name>"}` with one of
 `sender_in_address_book`, `sender_in_auto_approve_group`,
