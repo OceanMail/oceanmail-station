@@ -1330,6 +1330,9 @@ impl DeliveryPolicy {
     /// least one recipient? Such an item is local mail; any other is relay
     /// mail. A recipient without `@` is delivered here by Postfix, so it
     /// counts as local; one whose domain is not valid does not.
+    ///
+    /// An item with one local recipient is local mail whatever its other
+    /// recipients, so it is never refused for the relay share.
     fn has_local_rcpt(&self, rcpts: &[String]) -> bool {
         rcpts
             .iter()
@@ -2229,11 +2232,20 @@ struct AdmitState {
     relay_held: Option<Result<u64, String>>,
 }
 
-/// Bytes of relay mail held in `SPOOL/in` (station #211): complete items
-/// not yet handed to Postfix whose recipients are all outside the local
-/// domains, except `skip`. A partial item is not counted, since its
-/// recipients are not known yet; it is checked when it completes. An item
-/// that cannot be parsed is not relay mail: it can never be passed on.
+/// Bytes of relay mail the Station holds (station #211), where it sits:
+///
+/// - inbound in `SPOOL/in`: complete items not yet handed to Postfix whose
+///   recipients are all outside the local domains, except `skip`. A partial
+///   item is not counted, since its recipients are not known yet; it is
+///   checked when it completes.
+/// - queued onward in `SPOOL/out/PEER`: items Postfix handed back to the
+///   `ocp` transport for the next hop, with no local recipient and a sender
+///   outside the local domains. Mail written on this Station (local
+///   sender) is local mail, never relay.
+///
+/// An item that cannot be parsed is not relay mail: it can never be passed
+/// on. Copies in `SPOOL/sent` (custody given onward) are not counted: they
+/// are the relay retention's to delete (#117), which is not wired yet.
 fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Result<u64> {
     let mut sum = 0;
     for (fp, it) in held_inbound(spool, store)? {
@@ -2249,6 +2261,34 @@ fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Re
         if let Ok((_, rcpts, _)) = parse_mail_item(&data) {
             if !spool.policy.has_local_rcpt(&rcpts) {
                 sum += it.bytes;
+            }
+        }
+    }
+    for peer in spool.peers() {
+        let dir = match fs::read_dir(spool.out(&peer)) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in dir {
+            let entry = entry?;
+            // `.NAME.tmp`: an `enqueue` still writing, or its leftover.
+            if entry.file_name().to_string_lossy().starts_with('.') || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            let data = match fs::read(entry.path()) {
+                Ok(d) => d,
+                // Sent and moved since the listing.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if let Ok((sender, rcpts, _)) = parse_mail_item(&data) {
+                let local_sender =
+                    addr_domain(&sender).is_some_and(|d| spool.policy.local.contains(&d));
+                if !local_sender && !spool.policy.has_local_rcpt(&rcpts) {
+                    sum += data.len() as u64;
+                }
             }
         }
     }
@@ -5847,6 +5887,33 @@ mod inbound_limits_tests {
         hold(&sp, &store, &mail(&["bob@here.test"], 400), "P");
         let any = mail(&["bob@here.test"], 1);
         assert!(!Admission::new(&sp, &store, "P").check(&entry(&any), &any));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Six's B1 on #118: relay mail queued onward in `SPOOL/out/PEER`
+    /// counts too; mail written here (local sender) and temp files don't.
+    #[test]
+    fn relay_share_counts_relay_mail_queued_onward() {
+        let onward = mail_item("x@away.test", &["y@far.test".to_string()], &[b'x'; 400]);
+        let cap = onward.len() as u64 + 300;
+        let (sp, store) = local_spool("relayo", only(|l| l.relay_bytes = cap));
+        let out = sp.out("next");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("1"), &onward).unwrap();
+        let mine = mail_item("bob@here.test", &["y@far.test".to_string()], &[b'x'; 4000]);
+        fs::write(out.join("2"), &mine).unwrap();
+        fs::write(out.join(".3.tmp"), &onward).unwrap();
+        let next = mail(&["w@far.test"], 400);
+        assert!(next.len() as u64 > 300 && next.len() as u64 <= cap);
+        assert!(
+            !Admission::new(&sp, &store, "P").check(&entry(&next), &next),
+            "the onward item fills the share"
+        );
+        fs::remove_file(out.join("1")).unwrap();
+        assert!(
+            Admission::new(&sp, &store, "P").check(&entry(&next), &next),
+            "local-sender and temp files don't count"
+        );
         let _ = fs::remove_dir_all(&sp.root);
     }
 

@@ -227,6 +227,11 @@ The share of relay mail held, from all peers (default 134217728, 128 MiB,
 half of
 .BR \-\-max-total-bytes ).
 Relay mail is an item with no recipient in this Station's local domains.
+The share counts relay mail held inbound in
+.IR SPOOL /in
+and queued onward in
+.IR SPOOL /out/ PEER
+(there, mail with a sender in the local domains is local mail).
 It is known only once the item has arrived, so this share is checked then:
 a relay item over it is refused like an item over the other limits, and its
 bytes are dropped.
