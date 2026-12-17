@@ -147,7 +147,20 @@ class Calls(unittest.TestCase):
         self.assertIn("Connect-call cost", md)
         self.assertIn("| poor | -3.0 (set) | 1 | 3 | 2 | 33% | 12.5 | 14.0 | 6.2 | 3.1 | 20.0 | 1 | 0 |", md)
         self.assertIn("Window contention", md)
-        self.assertIn("| good | 4 | no | 30 | 300 | 1 | 3 of 4 | 1 | 15.2 | – | 7 | 210.5 | 60.2 | 0 |", md)
+        self.assertIn("| good | 20.0 | 4 | no | 30 | 300 | 1 | 3 of 4 | 1 | 15.2 | – | 7 | 210.5 | 60.2 | 0 |", md)
+
+    def test_contention_rows_show_the_effective_snr(self):
+        # station #534: runs that differ only in --snr-db rendered the same row
+        self.put("ct.json", CONT)
+        self.put("ct2.json", dict(CONT, run_id="contention-good-snr5-b4-hidden-bo30-s1",
+                                  profile_def=dict(CONT["profile_def"], target_inburst_snr3k_db=5,
+                                                   snr_overridden=True)))
+        md, _ = self.run_main()
+        rows = [ln for ln in md.splitlines() if ln.startswith("| good |")]
+        self.assertEqual(len(rows), 2)
+        self.assertNotEqual(rows[0], rows[1])
+        self.assertIn("| good | 20.0 | 4 | no |", rows[0])
+        self.assertIn("| good | 5.0 (set) | 4 | no |", rows[1])
 
     def test_calls_only_directory_needs_no_arm_results(self):
         self.put("cc.json", COST)
