@@ -78,7 +78,7 @@ registered.
 
 - `GET /v0/station/whoami`: `200 {"station_id": "<uuid>", "call_sign": "<name>", "certificate_serial": "<hex>", "certificate_not_after": "<rfc3339>"}`.
 - `POST /v0/station/certificate/renew` with `{"csr_pem": "<pem>"}` for a **new** key pair:
-  `200 {"certificate_pem": "<pem>", "certificate_serial": "<hex>", "certificate_not_before": "<rfc3339>", "certificate_not_after": "<rfc3339>", "previous_certificate_serial": "<hex>"}`.
+  `200 {"certificate_pem": "<pem>", "certificate_serial": "<hex>", "certificate_not_before": "<rfc3339>", "certificate_not_after": "<rfc3339>", "previous_certificate_serial": "<hex>", "previous_certificate_not_after": "<rfc3339>"}`.
   - Only within 90 days of the current certificate's expiry; earlier is
     `409 {"error": "...", "renewable_from": "<rfc3339>"}`.
   - A CSR for the current key, or one that does not parse, is `422`.

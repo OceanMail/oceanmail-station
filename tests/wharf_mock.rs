@@ -342,7 +342,7 @@ impl State {
 
     fn renew(&mut self, cert: &str, req: &Request) -> Response {
         let now = self.now();
-        let (not_after, serial, key_sha, call_sign) = {
+        let (old_not_after, serial, key_sha, call_sign) = {
             let c = &self.certs[cert];
             (
                 c.not_after,
@@ -351,7 +351,7 @@ impl State {
                 c.call_sign.clone(),
             )
         };
-        let renewable_from = not_after - Duration::days(90);
+        let renewable_from = old_not_after - Duration::days(90);
         if now < renewable_from {
             return reply(
                 409,
@@ -383,6 +383,7 @@ impl State {
                 "certificate_pem": pem_text, "certificate_serial": new_serial,
                 "certificate_not_before": rfc3339(now), "certificate_not_after": rfc3339(not_after),
                 "previous_certificate_serial": serial,
+                "previous_certificate_not_after": rfc3339(old_not_after),
             }),
         ))
     }
