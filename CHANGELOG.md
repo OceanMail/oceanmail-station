@@ -99,6 +99,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- `ocp` robustness tests: `link_cut_at_every_frame_boundary` and `link_cut_at_every_byte` run on paused tokio time, so the 5 s per-cut bound is virtual time. A slow CI runner no longer fails the uncut baseline (`cut None: session did not end`); a session that really hangs still fails, naming the cut. (station #540, OCP Q31)
 - Broadcast FEC receiver: a frame over the receiver's cap (by item size or by shard size) is dropped before its shard bytes are copied. `fec::parse_shard` parses a frame in place, borrowing the shard; `Receiver::ingest` and the durable shard store use it, and `parse_frame` still returns an owned copy. (station #145, GH station #463 review)
 - S0 sim: the PROGRESS byte total (`arm_c4.progress_frames`) counts the 16-byte tag of each PROGRESS in an OCP 0.3 session; it was 16 bytes short per frame. SIMULATOR evidence only. (station #126)
 - S0 sim: `summarize.py --items --ocp-bin` records in each row where its v2 bytes came from (`v2_source`: `binary` or `model`), counts modeled rows per workload (`v2_modeled` column), and names them in the report instead of crediting the Station binary for every v2 item. The CMP-1 round trip also parses the queued item, so the binary's own output is checked. JSON rows gain `v2_source`; the Markdown table gains a column. SIMULATOR evidence only. (station #128)
