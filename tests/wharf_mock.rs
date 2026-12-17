@@ -1,0 +1,1214 @@
+//! Station #206 (gate G-10, row INT-4): a Station-side mock Wharf that serves
+//! `docs/STATION_WHARF_CONTRACT.md`, and the contract's vectors
+//! (`tests/vectors/wharf/*.json`) run against it over real mutual TLS.
+//!
+//! Evidence class U: this proves the vectors are consistent with the
+//! contract and that a client written to them works against a server that
+//! follows it. It is not the Wharf; nothing here is on-air or field evidence.
+//!
+//! The mock keeps its state in memory. Its own clock (for renewal windows,
+//! join expiry and future-event checks) starts at the real time and moves
+//! only by an `advance_days` operator step; TLS checks use the real time.
+//! Each connection carries one HTTP/1.1 request (`Connection: close`).
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use ed25519_dalek::{Signer, SigningKey};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
+    DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, PublicKeyData, SerialNumber,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+// ---------------------------------------------------------------- helpers
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn sha256(b: &[u8]) -> Vec<u8> {
+    Sha256::digest(b).to_vec()
+}
+
+fn rfc3339(t: OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+fn parse_rfc3339(s: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+}
+
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url(b: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in b.chunks(3) {
+        let n = chunk.iter().fold(0u32, |a, &x| (a << 8) | u32::from(x)) << (8 * (3 - chunk.len()));
+        for i in 0..=chunk.len() {
+            out.push(B64URL[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn unb64url(s: &str) -> Option<Vec<u8>> {
+    let mut bits = 0u32;
+    let mut n = 0;
+    let mut out = Vec::new();
+    for c in s.bytes() {
+        let v = B64URL.iter().position(|&x| x == c)? as u32;
+        bits = (bits << 6) | v;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+            bits &= (1 << n) - 1;
+        }
+    }
+    (bits == 0 && n < 6).then_some(out)
+}
+
+fn pem_der(pem_text: &str) -> Option<Vec<u8>> {
+    pem::parse(pem_text).ok().map(|p| p.contents().to_vec())
+}
+
+fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn random_hex(n: usize) -> String {
+    let mut b = vec![0u8; n];
+    getrandom::fill(&mut b).unwrap();
+    hex(&b)
+}
+
+// ------------------------------------------------------------- the mock
+
+struct Response {
+    status: u16,
+    headers: Vec<(&'static str, &'static str)>,
+    body: String,
+    json: bool,
+}
+
+fn reply(status: u16, body: Value) -> Response {
+    Response {
+        status,
+        headers: vec![],
+        body: body.to_string(),
+        json: true,
+    }
+}
+
+fn error(status: u16, msg: &str) -> Response {
+    reply(status, json!({ "error": msg }))
+}
+
+fn no_store(mut r: Response) -> Response {
+    r.headers.push(("cache-control", "no-store"));
+    r
+}
+
+struct Registration {
+    call_sign: String,
+    csr_pem: String,
+    token_sha: Vec<u8>,
+    status: &'static str,
+    certificate_pem: Option<String>,
+}
+
+struct Cert {
+    call_sign: String,
+    serial: String,
+    not_after: OffsetDateTime,
+    revoked: bool,
+    key_sha: Vec<u8>,
+    /// A renewal whose predecessor is retired on first use.
+    predecessor: Option<String>,
+    renewals_today: u32,
+}
+
+struct Station {
+    id: String,
+    enabled: bool,
+    grants: HashMap<String, Grant>,
+    events: HashMap<String, (Value, &'static str)>,
+    telemetry: BTreeSet<i64>,
+    acked: i64,
+    pending_key: Option<Vec<u8>>,
+    current_key: Option<Vec<u8>>,
+    key_serial: u64,
+}
+
+struct Grant {
+    status: &'static str,
+    claimed_at: Option<OffsetDateTime>,
+    confirmed_at: Option<OffsetDateTime>,
+    departed_at: Option<OffsetDateTime>,
+    last_event: OffsetDateTime,
+}
+
+struct State {
+    ca_key: KeyPair,
+    ca_cert: rcgen::Certificate,
+    registrations: HashMap<String, Registration>,
+    stations: HashMap<String, Station>,
+    /// By SHA-256 of the client certificate's DER, hex.
+    certs: HashMap<String, Cert>,
+    offset: Duration,
+    directory_key: SigningKey,
+}
+
+impl State {
+    fn now(&self) -> OffsetDateTime {
+        OffsetDateTime::now_utc() + self.offset
+    }
+
+    fn ca_pem(&self) -> String {
+        self.ca_cert.pem()
+    }
+
+    fn ca_sha(&self) -> String {
+        hex(&sha256(self.ca_cert.der()))
+    }
+
+    /// Sign `csr` for `call_sign`, valid 365 days from now.
+    fn issue(&mut self, csr: CertificateSigningRequestParams, call_sign: &str) -> (String, String) {
+        let key_sha = hex(&sha256(csr.public_key.der_bytes()));
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, call_sign);
+        params.distinguished_name = dn;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let serial = random_hex(16);
+        params.serial_number = Some(SerialNumber::from_slice(
+            &(0..16)
+                .map(|i| u8::from_str_radix(&serial[2 * i..2 * i + 2], 16).unwrap())
+                .collect::<Vec<_>>(),
+        ));
+        let real_now = OffsetDateTime::now_utc();
+        params.not_before = real_now - Duration::hours(1);
+        let not_after = self.now() + Duration::days(365);
+        params.not_after = not_after.max(real_now + Duration::days(1));
+        let cert = params
+            .signed_by(&csr.public_key, &self.ca_cert, &self.ca_key)
+            .unwrap();
+        let sha = hex(&sha256(cert.der()));
+        self.certs.insert(
+            sha,
+            Cert {
+                call_sign: call_sign.to_string(),
+                serial: serial.clone(),
+                not_after,
+                revoked: false,
+                key_sha: key_sha.into_bytes(),
+                predecessor: None,
+                renewals_today: 0,
+            },
+        );
+        (cert.pem(), serial)
+    }
+
+    /// The Station behind a client certificate, as the Wharf checks it on
+    /// every request.
+    fn identify(&mut self, cert_sha: Option<&str>) -> Result<String, Response> {
+        let Some(sha) = cert_sha else {
+            return Err(error(401, "client certificate required"));
+        };
+        let now = self.now();
+        let refused = || error(403, "certificate not registered or revoked");
+        let Some(cert) = self.certs.get(sha) else {
+            return Err(refused());
+        };
+        if cert.revoked || cert.not_after <= now {
+            return Err(refused());
+        }
+        let call_sign = cert.call_sign.clone();
+        if !self.stations.get(&call_sign).is_some_and(|s| s.enabled) {
+            return Err(refused());
+        }
+        // First use of a renewed certificate retires its predecessor.
+        if let Some(old) = self.certs.get_mut(sha).and_then(|c| c.predecessor.take()) {
+            if let Some(c) = self.certs.get_mut(&old) {
+                c.revoked = true;
+            }
+        }
+        Ok(call_sign)
+    }
+
+    fn handle(&mut self, method: &str, path: &str, req: &Request) -> Response {
+        let cert = req.cert_sha.as_deref();
+        match (method, path) {
+            ("GET", "/healthz") => Response {
+                status: 200,
+                headers: vec![],
+                body: "ok".into(),
+                json: false,
+            },
+            ("POST", "/v0/stations/registrations") => self.register(req),
+            ("GET", p) if p.starts_with("/v0/stations/registrations/") => {
+                self.poll(&p["/v0/stations/registrations/".len()..], req)
+            }
+            _ => {
+                let call_sign = match self.identify(cert) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
+                match (method, path) {
+                    ("GET", "/v0/station/whoami") => self.whoami(cert.unwrap()),
+                    ("POST", "/v0/station/certificate/renew") => self.renew(cert.unwrap(), req),
+                    ("POST", "/v0/station/grant-events") => self.grant_event(&call_sign, req),
+                    ("GET", "/v0/station/grants") => self.grants(&call_sign),
+                    ("POST", "/v0/station/telemetry") => self.telemetry(&call_sign, req),
+                    ("PUT", "/v0/station/keys/sealing") => self.submit_key(&call_sign, req),
+                    ("GET", "/v0/station/key-directory") => self.directory(),
+                    _ => error(404, "not found"),
+                }
+            }
+        }
+    }
+
+    fn register(&mut self, req: &Request) -> Response {
+        let (Some(call_sign), Some(csr_pem)) =
+            (req.body["call_sign"].as_str(), req.body["csr_pem"].as_str())
+        else {
+            return error(422, "call_sign and csr_pem are required");
+        };
+        if !valid_station_name(call_sign) {
+            return error(422, "not a Station name");
+        }
+        let Ok(csr) = CertificateSigningRequestParams::from_pem(csr_pem) else {
+            return error(422, "CSR does not parse or verify");
+        };
+        drop(csr);
+        let id = new_uuid();
+        let token = format!("omp_{}", random_hex(32));
+        let csr_sha = hex(&sha256(&pem_der(csr_pem).unwrap()));
+        self.registrations.insert(
+            id.clone(),
+            Registration {
+                call_sign: call_sign.to_string(),
+                csr_pem: csr_pem.to_string(),
+                token_sha: sha256(token.as_bytes()),
+                status: "pending",
+                certificate_pem: None,
+            },
+        );
+        no_store(reply(
+            202,
+            json!({
+                "registration_id": id, "poll_token": token, "status": "pending",
+                "csr_sha256": csr_sha, "server_ca_sha256": self.ca_sha(),
+                "server_ca_pem": self.ca_pem(),
+            }),
+        ))
+    }
+
+    fn poll(&mut self, id: &str, req: &Request) -> Response {
+        let Some(token) = &req.bearer else {
+            return error(401, "poll token required");
+        };
+        match self.registrations.get(id) {
+            Some(r) if r.token_sha == sha256(token.as_bytes()) => {
+                let mut body = json!({"id": id, "call_sign": r.call_sign, "status": r.status});
+                if let Some(c) = &r.certificate_pem {
+                    body["certificate_pem"] = json!(c);
+                }
+                no_store(reply(200, body))
+            }
+            _ => error(404, "no such registration"),
+        }
+    }
+
+    fn whoami(&self, cert: &str) -> Response {
+        let c = &self.certs[cert];
+        reply(
+            200,
+            json!({
+                "station_id": self.stations[&c.call_sign].id, "call_sign": c.call_sign,
+                "certificate_serial": c.serial, "certificate_not_after": rfc3339(c.not_after),
+            }),
+        )
+    }
+
+    fn renew(&mut self, cert: &str, req: &Request) -> Response {
+        let now = self.now();
+        let (not_after, serial, key_sha, call_sign) = {
+            let c = &self.certs[cert];
+            (
+                c.not_after,
+                c.serial.clone(),
+                c.key_sha.clone(),
+                c.call_sign.clone(),
+            )
+        };
+        let renewable_from = not_after - Duration::days(90);
+        if now < renewable_from {
+            return reply(
+                409,
+                json!({"error": "not yet renewable", "renewable_from": rfc3339(renewable_from)}),
+            );
+        }
+        let c = self.certs.get_mut(cert).unwrap();
+        if c.renewals_today >= 5 {
+            return error(429, "try again later");
+        }
+        c.renewals_today += 1;
+        let Some(csr) = req.body["csr_pem"]
+            .as_str()
+            .and_then(|p| CertificateSigningRequestParams::from_pem(p).ok())
+        else {
+            return error(422, "CSR does not parse or verify");
+        };
+        if hex(&sha256(csr.public_key.der_bytes())).into_bytes() == key_sha {
+            return error(422, "renewal needs a new key pair");
+        }
+        let (pem_text, new_serial) = self.issue(csr, &call_sign);
+        let new_sha = hex(&sha256(&pem_der(&pem_text).unwrap()));
+        let new = self.certs.get_mut(&new_sha).unwrap();
+        new.predecessor = Some(cert.to_string());
+        let not_after = new.not_after;
+        no_store(reply(
+            200,
+            json!({
+                "certificate_pem": pem_text, "certificate_serial": new_serial,
+                "certificate_not_before": rfc3339(now), "certificate_not_after": rfc3339(not_after),
+                "previous_certificate_serial": serial,
+            }),
+        ))
+    }
+
+    fn grant_event(&mut self, call_sign: &str, req: &Request) -> Response {
+        let now = self.now();
+        let b = &req.body;
+        let (Some(event_id), Some(account), Some(kind), Some(at)) = (
+            b["event_id"]
+                .as_str()
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok()),
+            b["account"].as_str(),
+            b["kind"]
+                .as_str()
+                .filter(|k| matches!(*k, "joined" | "departed")),
+            b["occurred_at"].as_str().and_then(parse_rfc3339),
+        ) else {
+            return error(422, "event_id, account, kind and occurred_at are required");
+        };
+        if at > now + Duration::minutes(10) {
+            return error(422, "occurred_at is in the future");
+        }
+        let st = self.stations.get_mut(call_sign).unwrap();
+        let notice = json!([account, kind, rfc3339(at)]);
+        if let Some((seen, result)) = st.events.get(event_id) {
+            if *seen != notice {
+                return error(409, "event_id reused for another notice");
+            }
+            return reply(200, json!({"event_id": event_id, "result": result}));
+        }
+        // Unconfirmed joins expire after 7 days.
+        st.grants.retain(|_, g| {
+            g.status != "pending" || g.claimed_at.is_some_and(|c| c + Duration::days(7) > now)
+        });
+        let result = match (st.grants.get_mut(account), kind) {
+            (Some(g), _) if at <= g.last_event => "stale",
+            (Some(g), "joined") if g.status == "active" => {
+                g.last_event = at;
+                "already_active"
+            }
+            (Some(g), "joined") if g.status == "pending" => {
+                g.last_event = at;
+                "pending_confirmation"
+            }
+            (_, "joined") => {
+                if st.grants.values().filter(|g| g.status == "pending").count() >= 50 {
+                    return error(429, "too many unconfirmed joins");
+                }
+                st.grants.insert(
+                    account.to_string(),
+                    Grant {
+                        status: "pending",
+                        claimed_at: Some(now),
+                        confirmed_at: None,
+                        departed_at: None,
+                        last_event: at,
+                    },
+                );
+                "pending_confirmation"
+            }
+            (Some(g), _) if g.status == "active" || g.status == "pending" => {
+                g.last_event = at;
+                g.status = if g.confirmed_at.is_some() {
+                    "departed"
+                } else {
+                    "gone"
+                };
+                g.departed_at = Some(now);
+                "departed"
+            }
+            _ => "not_on_station",
+        };
+        st.grants.retain(|_, g| g.status != "gone");
+        st.events.insert(event_id.to_string(), (notice, result));
+        reply(200, json!({"event_id": event_id, "result": result}))
+    }
+
+    fn grants(&self, call_sign: &str) -> Response {
+        let st = &self.stations[call_sign];
+        let mut names: Vec<_> = st.grants.keys().collect();
+        names.sort();
+        let t = |o: Option<OffsetDateTime>| o.map(rfc3339);
+        let list: Vec<Value> = names
+            .into_iter()
+            .map(|a| (a, &st.grants[a]))
+            .filter(|(_, g)| g.confirmed_at.is_some())
+            .map(|(a, g)| {
+                json!({"account": a, "call_sign": call_sign, "status": g.status,
+                       "claimed_at": t(g.claimed_at), "confirmed_at": t(g.confirmed_at),
+                       "departed_at": t(g.departed_at)})
+            })
+            .collect();
+        reply(200, Value::Array(list))
+    }
+
+    fn telemetry(&mut self, call_sign: &str, req: &Request) -> Response {
+        let st = self.stations.get_mut(call_sign).unwrap();
+        let Some(events) = req.body["events"].as_array() else {
+            return error(422, "events is required");
+        };
+        if events.is_empty() || events.len() > 500 {
+            return error(422, "send 1 to 500 events");
+        }
+        let mut seqs = Vec::new();
+        for e in events {
+            let Some(seq) = e["seq"].as_i64().filter(|s| *s >= 1) else {
+                return error(422, "seq out of range");
+            };
+            let kind_ok = e["kind"].as_str().is_some_and(valid_kind);
+            let at_ok = e["occurred_at"].as_str().and_then(parse_rfc3339).is_some();
+            let data_ok = e["data"].is_object() && e["data"].to_string().len() <= 4096;
+            if !kind_ok || !at_ok || !data_ok {
+                return error(422, &format!("bad event {seq}"));
+            }
+            seqs.push(seq);
+        }
+        let (mut accepted, mut duplicates) = (0, 0);
+        for s in seqs {
+            if s <= st.acked || !st.telemetry.insert(s) {
+                duplicates += 1;
+            } else {
+                accepted += 1;
+            }
+        }
+        while st.telemetry.remove(&(st.acked + 1)) {
+            st.acked += 1;
+        }
+        reply(
+            200,
+            json!({"accepted": accepted, "duplicates": duplicates, "acked_through": st.acked}),
+        )
+    }
+
+    fn submit_key(&mut self, call_sign: &str, req: &Request) -> Response {
+        let key = req.body["public_key"].as_str().and_then(unb64url);
+        let Some(key) = key
+            .filter(|k| req.body["alg"] == "x25519" && k.len() == 32 && k.iter().any(|b| *b != 0))
+        else {
+            return error(422, "need an x25519 public key, 32 bytes, base64url");
+        };
+        let st = self.stations.get_mut(call_sign).unwrap();
+        if st.current_key.as_ref() == Some(&key) {
+            st.pending_key = None;
+            return reply(200, json!({"status": "current"}));
+        }
+        st.pending_key = Some(key);
+        reply(202, json!({"status": "pending"}))
+    }
+
+    fn directory(&self) -> Response {
+        let key_id = hex(&sha256(self.directory_key.verifying_key().as_bytes())[..16]);
+        let mut names: Vec<_> = self.stations.keys().collect();
+        names.sort();
+        let records: Vec<Value> = names
+            .into_iter()
+            .filter_map(|n| {
+                let st = &self.stations[n];
+                let key = st.current_key.as_ref()?;
+                let record = json!({
+                    "format": "oceanmail-station-key-record", "v": 1, "kind": "key",
+                    "call_sign": n, "serial": st.key_serial,
+                    "key_id": hex(&sha256(key)[..16]),
+                    "sealing_key": {"alg": "x25519", "public_key": b64url(key)},
+                    "tls_cert_sha256": null, "ocp_link_key": null,
+                    "directory_key_id": key_id,
+                })
+                .to_string();
+                let mut signed = b"OceanMail station key record v1\0".to_vec();
+                signed.extend_from_slice(record.as_bytes());
+                let sig = self.directory_key.sign(&signed);
+                Some(json!({"record": b64url(record.as_bytes()),
+                            "signature": b64url(&sig.to_bytes()), "directory_key_id": key_id}))
+            })
+            .collect();
+        let mut r = reply(200, json!({ "records": records }));
+        r.headers.push(("cache-control", "no-cache"));
+        r
+    }
+
+    // Operator commands.
+
+    fn approve(&mut self, id: &str) {
+        let r = self.registrations.get_mut(id).expect("registration");
+        assert_eq!(r.status, "pending");
+        let (call_sign, csr_pem) = (r.call_sign.clone(), r.csr_pem.clone());
+        let csr = CertificateSigningRequestParams::from_pem(&csr_pem).unwrap();
+        // Replaced hardware keeps the Station and revokes its old certificates.
+        for c in self.certs.values_mut().filter(|c| c.call_sign == call_sign) {
+            c.revoked = true;
+        }
+        self.stations
+            .entry(call_sign.clone())
+            .or_insert_with(|| Station {
+                id: new_uuid(),
+                enabled: true,
+                grants: HashMap::new(),
+                events: HashMap::new(),
+                telemetry: BTreeSet::new(),
+                acked: 0,
+                pending_key: None,
+                current_key: None,
+                key_serial: 0,
+            });
+        let (pem_text, _) = self.issue(csr, &call_sign);
+        let r = self.registrations.get_mut(id).unwrap();
+        r.status = "approved";
+        r.certificate_pem = Some(pem_text);
+    }
+
+    fn operator(&mut self, step: &Value) {
+        let s = |k: &str| step[k].as_str().unwrap().to_string();
+        match step["operator"].as_str().unwrap() {
+            "approve" => self.approve(&s("registration")),
+            "reject" => {
+                self.registrations
+                    .get_mut(&s("registration"))
+                    .unwrap()
+                    .status = "rejected";
+            }
+            "revoke" => {
+                let cs = s("call_sign");
+                for c in self.certs.values_mut().filter(|c| c.call_sign == cs) {
+                    c.revoked = true;
+                }
+            }
+            "disable" => self.stations.get_mut(&s("call_sign")).unwrap().enabled = false,
+            "enable" => self.stations.get_mut(&s("call_sign")).unwrap().enabled = true,
+            "advance_days" => self.offset += Duration::days(step["days"].as_i64().unwrap()),
+            "confirm" => {
+                let now = self.now();
+                let st = self.stations.get_mut(&s("call_sign")).unwrap();
+                let g = st.grants.get_mut(&s("account")).unwrap();
+                g.status = "active";
+                g.confirmed_at = Some(now);
+            }
+            "sign_key" => {
+                let st = self.stations.get_mut(&s("call_sign")).unwrap();
+                if let Some(k) = st.pending_key.take() {
+                    st.current_key = Some(k);
+                }
+                st.key_serial += 1;
+            }
+            other => panic!("unknown operator step {other}"),
+        }
+    }
+}
+
+fn valid_station_name(s: &str) -> bool {
+    let ok = !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    ok && (s.bytes().any(|c| c.is_ascii_digit()) || s.contains('-'))
+}
+
+fn valid_kind(k: &str) -> bool {
+    let b = k.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.'))
+}
+
+// ----------------------------------------------------- HTTP over mutual TLS
+
+struct Request {
+    body: Value,
+    bearer: Option<String>,
+    cert_sha: Option<String>,
+}
+
+struct Mock {
+    addr: SocketAddr,
+    state: Arc<Mutex<State>>,
+}
+
+async fn start_mock() -> Mock {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "mock Wharf Station CA");
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let server_key = KeyPair::generate().unwrap();
+    let mut sp = CertificateParams::new(vec!["wharf.test".to_string()]).unwrap();
+    sp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let server_cert = sp.signed_by(&server_key, &ca_cert, &ca_key).unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![server_cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let state = Arc::new(Mutex::new(State {
+        ca_key,
+        ca_cert,
+        registrations: HashMap::new(),
+        stations: HashMap::new(),
+        certs: HashMap::new(),
+        offset: Duration::ZERO,
+        directory_key: SigningKey::from_bytes(&seed),
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            let st = st.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let cert_sha = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                    .map(|c| hex(&sha256(c)));
+                let Some((method, path, headers, body)) = read_http(&mut tls).await else {
+                    return;
+                };
+                let bearer = headers
+                    .get("authorization")
+                    .and_then(|v| v.split_once(' '))
+                    .filter(|(s, _)| s.eq_ignore_ascii_case("bearer"))
+                    .map(|(_, t)| t.trim().to_string());
+                let body = if body.is_empty() {
+                    Value::Null
+                } else {
+                    match serde_json::from_slice(&body) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            let _ = write_response(&mut tls, &error(400, "bad JSON")).await;
+                            return;
+                        }
+                    }
+                };
+                let req = Request {
+                    body,
+                    bearer,
+                    cert_sha,
+                };
+                let resp = st.lock().unwrap().handle(&method, &path, &req);
+                let _ = write_response(&mut tls, &resp).await;
+            });
+        }
+    });
+    Mock { addr, state }
+}
+
+type Head = (String, String, HashMap<String, String>, Vec<u8>);
+
+async fn read_http<S: AsyncReadExt + Unpin>(s: &mut S) -> Option<Head> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        let n = s.read(&mut chunk).await.ok()?;
+        if n == 0 || buf.len() > 64 * 1024 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8(buf[..end].to_vec()).ok()?;
+    let mut lines = head.split("\r\n");
+    let first: Vec<_> = lines.next()?.split(' ').collect();
+    let headers: HashMap<String, String> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = buf[end + 4..].to_vec();
+    while body.len() < len {
+        let n = s.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Some((
+        first.first()?.to_string(),
+        first.get(1)?.to_string(),
+        headers,
+        body,
+    ))
+}
+
+async fn write_response<S: AsyncWriteExt + Unpin>(s: &mut S, r: &Response) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        r.status,
+        if r.json {
+            "application/json"
+        } else {
+            "text/plain"
+        },
+        r.body.len()
+    );
+    for (k, v) in &r.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    s.write_all(head.as_bytes()).await?;
+    s.write_all(r.body.as_bytes()).await?;
+    s.shutdown().await
+}
+
+// ------------------------------------------------------------- the client
+
+/// A Station's side: its keys, the certificates it was given, and the
+/// values the vectors captured.
+struct Client {
+    addr: SocketAddr,
+    ca_der: CertificateDer<'static>,
+    keys: HashMap<String, KeyPair>,
+    certs: HashMap<String, CertificateDer<'static>>,
+    caps: Map<String, Value>,
+}
+
+enum Answer {
+    Http {
+        status: u16,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    },
+    TlsRefused,
+}
+
+impl Client {
+    fn key(&mut self, slot: &str) -> &KeyPair {
+        self.keys
+            .entry(slot.to_string())
+            .or_insert_with(|| KeyPair::generate().unwrap())
+    }
+
+    fn csr(&mut self, slot: &str) -> String {
+        let key = self.key(slot);
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "station");
+        params.serialize_request(key).unwrap().pem().unwrap()
+    }
+
+    /// Fill `{name}` from the captures and `<csr:slot>` with a fresh CSR.
+    fn fill(&mut self, v: &Value) -> Value {
+        match v {
+            Value::String(s) => {
+                if let Some(slot) = s.strip_prefix("<csr:").and_then(|r| r.strip_suffix('>')) {
+                    return json!(self.csr(slot));
+                }
+                let mut out = s.clone();
+                for (k, cap) in &self.caps {
+                    let pat = format!("{{{k}}}");
+                    if out == pat {
+                        return cap.clone();
+                    }
+                    if let Some(c) = cap.as_str() {
+                        out = out.replace(&pat, c);
+                    }
+                }
+                json!(out)
+            }
+            Value::Array(a) => Value::Array(a.iter().map(|x| self.fill(x)).collect()),
+            Value::Object(o) => {
+                Value::Object(o.iter().map(|(k, x)| (k.clone(), self.fill(x))).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    async fn send(&mut self, who: Option<&str>, req: &Value) -> Answer {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.ca_der.clone()).unwrap();
+        let builder =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(roots);
+        let config = match who {
+            None => builder.with_no_client_auth(),
+            Some("foreign") => {
+                let (cert, key) = foreign_identity();
+                builder.with_client_auth_cert(vec![cert], key).unwrap()
+            }
+            Some(slot) => {
+                let cert = self.certs.get(slot).expect("certificate for slot").clone();
+                let key =
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.keys[slot].serialize_der()));
+                builder.with_client_auth_cert(vec![cert], key).unwrap()
+            }
+        };
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = TcpStream::connect(self.addr).await.unwrap();
+        let name = ServerName::try_from("wharf.test").unwrap();
+        let Ok(mut tls) = connector.connect(name, tcp).await else {
+            return Answer::TlsRefused;
+        };
+        let req = self.fill(req);
+        let body = match req.get("body") {
+            Some(b) => b.to_string(),
+            None => String::new(),
+        };
+        let mut head = format!(
+            "{} {} HTTP/1.1\r\nHost: wharf.test\r\nConnection: close\r\nContent-Length: {}\r\n",
+            req["method"].as_str().unwrap(),
+            req["path"].as_str().unwrap(),
+            body.len()
+        );
+        if !body.is_empty() {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        if let Some(t) = req["bearer"].as_str() {
+            head.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+        head.push_str("\r\n");
+        // TLS 1.3 reports a refused client certificate on the first read.
+        if tls.write_all(head.as_bytes()).await.is_err()
+            || tls.write_all(body.as_bytes()).await.is_err()
+        {
+            return Answer::TlsRefused;
+        }
+        let mut raw = Vec::new();
+        if tls.read_to_end(&mut raw).await.is_err() && raw.is_empty() {
+            return Answer::TlsRefused;
+        }
+        let end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP head");
+        let head = String::from_utf8(raw[..end].to_vec()).unwrap();
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .unwrap()
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let headers = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        Answer::Http {
+            status,
+            headers,
+            body: raw[end + 4..].to_vec(),
+        }
+    }
+}
+
+fn foreign_identity() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut cp = CertificateParams::default();
+    cp.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = cp.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::default();
+    p.distinguished_name.push(DnType::CommonName, "wdx1234");
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cert = p.signed_by(&key, &ca, &ca_key).unwrap();
+    (
+        cert.der().clone(),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
+}
+
+// ------------------------------------------------------------ the matcher
+
+/// Does `got` match the vector's `want`? Placeholders `<kind>` or
+/// `<kind as name>` match by shape and capture; `{name}` must equal a
+/// capture; everything else is exact. Objects must have the same keys.
+fn matches(want: &Value, got: &Value, client: &mut Client, at: &str) -> Result<(), String> {
+    match (want, got) {
+        (Value::String(w), _) if w.starts_with('<') && w.ends_with('>') => {
+            let inner = &w[1..w.len() - 1];
+            let (kind, name) = match inner.split_once(" as ") {
+                Some((k, n)) => (k, Some(n)),
+                None => (inner, None),
+            };
+            let s = got.as_str().ok_or(format!("{at}: want {w}, got {got}"))?;
+            let ok = match kind {
+                "text" => !s.is_empty(),
+                "uuid" => uuid::Uuid::parse_str(s).is_ok(),
+                "token" => s.len() >= 32,
+                "hex" => !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit()),
+                "hex64" => s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()),
+                "hex32" => s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()),
+                "rfc3339" => parse_rfc3339(s).is_some(),
+                "base64url" => unb64url(s).is_some_and(|b| !b.is_empty()),
+                "base64url:64" => unb64url(s).is_some_and(|b| b.len() == 64),
+                "pem:ca" | "pem:certificate" => pem::parse(s)
+                    .is_ok_and(|p| p.tag() == "CERTIFICATE" && !p.contents().is_empty()),
+                other => return Err(format!("{at}: unknown placeholder {other}")),
+            };
+            if !ok {
+                return Err(format!("{at}: {got} is not a {kind}"));
+            }
+            if let Some(n) = name {
+                if kind == "pem:certificate" {
+                    let der = pem_der(s).unwrap();
+                    client
+                        .certs
+                        .insert(n.to_string(), CertificateDer::from(der));
+                }
+                client.caps.insert(n.to_string(), got.clone());
+            }
+            Ok(())
+        }
+        (Value::String(w), _) if w.starts_with('{') && w.ends_with('}') => {
+            let cap = client
+                .caps
+                .get(&w[1..w.len() - 1])
+                .ok_or(format!("{at}: no {w}"))?;
+            (cap == got)
+                .then_some(())
+                .ok_or(format!("{at}: want {w} = {cap}, got {got}"))
+        }
+        (Value::Object(w), Value::Object(g)) => {
+            let wk: BTreeSet<_> = w.keys().collect();
+            let gk: BTreeSet<_> = g.keys().collect();
+            if wk != gk {
+                return Err(format!("{at}: keys {wk:?}, got {gk:?}"));
+            }
+            for (k, v) in w {
+                matches(v, &g[k], client, &format!("{at}.{k}"))?;
+            }
+            Ok(())
+        }
+        (Value::Array(w), Value::Array(g)) if w.len() == g.len() => {
+            for (i, (a, b)) in w.iter().zip(g).enumerate() {
+                matches(a, b, client, &format!("{at}[{i}]"))?;
+            }
+            Ok(())
+        }
+        _ => (want == got)
+            .then_some(())
+            .ok_or(format!("{at}: want {want}, got {got}")),
+    }
+}
+
+// ------------------------------------------------------------- the runner
+
+async fn run_vectors(file: &str) {
+    let path = format!("{}/tests/vectors/wharf/{file}", env!("CARGO_MANIFEST_DIR"));
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mock = start_mock().await;
+    let ca_der = CertificateDer::from(mock.state.lock().unwrap().ca_cert.der().to_vec());
+    let mut client = Client {
+        addr: mock.addr,
+        ca_der,
+        keys: HashMap::new(),
+        certs: HashMap::new(),
+        caps: Map::new(),
+    };
+    for (i, step) in doc["steps"].as_array().unwrap().iter().enumerate() {
+        let at = format!(
+            "{file} step {i} ({})",
+            step["name"].as_str().unwrap_or("unnamed")
+        );
+        if step.get("operator").is_some() {
+            let filled = client.fill(step);
+            mock.state.lock().unwrap().operator(&filled);
+            continue;
+        }
+        if step["setup"] == "register" {
+            register(&mut client, &mock, step).await;
+            continue;
+        }
+        let who = step["as"].as_str();
+        let answer = client.send(who, &step["request"]).await;
+        let want = &step["response"];
+        match answer {
+            Answer::TlsRefused => assert_eq!(want["tls"], "refused", "{at}: TLS refused"),
+            Answer::Http {
+                status,
+                headers,
+                body,
+            } => {
+                assert!(
+                    want.get("tls").is_none(),
+                    "{at}: TLS was not refused ({status})"
+                );
+                assert_eq!(
+                    Some(u64::from(status)),
+                    want["status"].as_u64(),
+                    "{at}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                if let Some(h) = want.get("headers").and_then(Value::as_object) {
+                    for (k, v) in h {
+                        assert_eq!(headers.get(k).map(String::as_str), v.as_str(), "{at}: {k}");
+                    }
+                }
+                if let Some(t) = want.get("text") {
+                    assert_eq!(t.as_str(), std::str::from_utf8(&body).ok(), "{at}");
+                } else if let Some(wb) = want.get("body") {
+                    let got: Value = serde_json::from_slice(&body)
+                        .unwrap_or_else(|e| panic!("{at}: not JSON ({e})"));
+                    if let Err(e) = matches(wb, &got, &mut client, &at) {
+                        panic!("{e}");
+                    }
+                }
+            }
+        }
+    }
+    // The pinned CA is the CA the TLS chain uses.
+    if let (Some(sha), Some(pem_text)) = (client.caps.get("ca_sha"), client.caps.get("ca_pem")) {
+        let der = pem_der(pem_text.as_str().unwrap()).unwrap();
+        assert_eq!(sha.as_str().unwrap(), hex(&sha256(&der)));
+        assert_eq!(der, client.ca_der.to_vec());
+    }
+}
+
+/// `{"setup": "register"}`: register `call_sign` with key `key`, approve it,
+/// and keep the certificate, as the registration vectors do step by step.
+async fn register(client: &mut Client, mock: &Mock, step: &Value) {
+    let slot = step["key"].as_str().unwrap();
+    let req = json!({"method": "POST", "path": "/v0/stations/registrations",
+                     "body": {"call_sign": step["call_sign"], "csr_pem": format!("<csr:{slot}>")}});
+    let Answer::Http {
+        status: 202, body, ..
+    } = client.send(None, &req).await
+    else {
+        panic!("setup registration refused");
+    };
+    let r: Value = serde_json::from_slice(&body).unwrap();
+    let id = r["registration_id"].as_str().unwrap();
+    mock.state.lock().unwrap().approve(id);
+    let poll = json!({"method": "GET", "path": format!("/v0/stations/registrations/{id}"),
+                      "bearer": r["poll_token"]});
+    let Answer::Http {
+        status: 200, body, ..
+    } = client.send(None, &poll).await
+    else {
+        panic!("setup poll refused");
+    };
+    let p: Value = serde_json::from_slice(&body).unwrap();
+    let der = pem_der(p["certificate_pem"].as_str().unwrap()).unwrap();
+    client
+        .certs
+        .insert(slot.to_string(), CertificateDer::from(der));
+}
+
+#[tokio::test]
+async fn transport_vectors() {
+    run_vectors("transport.json").await;
+}
+
+#[tokio::test]
+async fn registration_vectors() {
+    run_vectors("registration.json").await;
+}
+
+#[tokio::test]
+async fn identity_vectors() {
+    run_vectors("identity.json").await;
+}
+
+#[tokio::test]
+async fn grants_vectors() {
+    run_vectors("grants.json").await;
+}
+
+#[tokio::test]
+async fn telemetry_vectors() {
+    run_vectors("telemetry.json").await;
+}
+
+#[tokio::test]
+async fn keys_vectors() {
+    run_vectors("keys.json").await;
+}
+
+/// Every vector file has a test above, so a new file is not silently skipped.
+#[test]
+fn every_vector_file_runs() {
+    let dir = format!("{}/tests/vectors/wharf", env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "grants.json",
+            "identity.json",
+            "keys.json",
+            "registration.json",
+            "telemetry.json",
+            "transport.json"
+        ]
+    );
+}
+
+#[test]
+fn base64url_round_trips() {
+    for n in 0..70 {
+        let b: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
+        assert_eq!(unb64url(&b64url(&b)), Some(b));
+    }
+    assert_eq!(b64url(&[0xff; 32]).len(), 43);
+}

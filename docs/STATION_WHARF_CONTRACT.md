@@ -1,6 +1,6 @@
 # Station–Wharf contract (v0, provisional)
 
-Status: **provisional, work in progress** (station #206, gate G-10, row INT-4 of the pre-RF
+Status: **provisional** (station #206, gate G-10, row INT-4 of the pre-RF
 acceptance gate). Evidence class **U**: the vectors here run against a Station-side mock Wharf
 (`tests/wharf_mock.rs`), not against the Wharf.
 
@@ -142,11 +142,36 @@ and vectors when it does.
 
 ## 7. Vectors and the mock Wharf
 
-`tests/vectors/wharf/*.json` hold one exchange each: the request a Station sends and the answer
-it must get. Values the Wharf chooses (ids, tokens, times, certificates) are written as
-placeholders (`<uuid>`, `<token>`, `<rfc3339>`, `<pem:certificate>`, `<hex64>`, …) and matched
-by shape; values the Station chose are exact. `tests/wharf_mock.rs` serves this contract over
-real mutual TLS (rustls, a throwaway CA from `rcgen`) with in-memory state, and runs every
-vector against it with a client that holds the certificate the mock issued. The mock is test
-code only: it is not a Wharf, and passing it proves the vectors are consistent and that a
-Station client written to them would work against a Wharf that follows this file.
+`tests/vectors/wharf/*.json` hold one scenario each (`transport`, `registration`, `identity`,
+`grants`, `telemetry`, `keys`): an ordered list of steps against one fresh Wharf.
+
+- A **request step** has `request` (`method`, `path`, optional `body` and `bearer`), the client
+  identity `as` (absent: no client certificate; a key slot such as `key1`: the certificate the
+  Wharf issued for that key; `foreign`: a certificate from another CA), and the `response` the
+  Station must get: `status`, optional `headers` (exact values), and `body` (JSON) or `text`; or
+  `{"tls": "refused"}` when the handshake must fail.
+- In expected bodies, `<kind>` matches by shape and `<kind as name>` also keeps the value as
+  `name`: `uuid`, `token` (32 characters or more), `hex`, `hex32`, `hex64`, `rfc3339`, `text`
+  (any non-empty string), `base64url`, `base64url:64` (64 bytes), `pem:ca`, `pem:certificate`
+  (a certificate kept as `name` is the one used later `as` that key slot). `{name}` must equal a
+  kept value. Anything else is exact, and objects must have exactly the keys given.
+- In requests, `{name}` is replaced by the kept value and `<csr:slot>` by a fresh PEM CSR for
+  that slot's ECDSA P-256 key.
+- An **operator step** (`{"operator": ...}`) stands for the Wharf operator: `approve` or
+  `reject` a registration, `revoke`, `disable` or `enable` a Station, `confirm` a crew join as
+  its holder, `sign_key` (sign the pending sealing key), `advance_days` (move the Wharf's clock).
+  `{"setup": "register"}` registers and approves a Station in one step.
+- After a scenario that kept `ca_sha` and `ca_pem`, the runner also checks that the pinned
+  fingerprint is the SHA-256 of that PEM and that it is the CA the TLS handshake used.
+
+`tests/wharf_mock.rs` serves this contract over real mutual TLS (rustls, TLS 1.3 only, a
+throwaway CA from `rcgen`) with in-memory state, and runs every scenario against it with a
+client that holds the certificates the mock issued. The mock is test code only. It is not a
+Wharf, and passing it proves that the vectors agree with this file and that a Station client
+written to them works against a Wharf that follows it. It does not show that the Wharf does.
+
+Not in the vectors yet: the registration and renewal rate limits (`429`), the 1000-pending and
+50-unconfirmed-join caps, join expiry after 7 days, and the body size limits. The mock's
+Station-name check is narrower than ADR-011's (lowercase letters, digits and `-`, with a digit
+or a `-`). Running these vectors against a lab Wharf, and a Station-side Wharf client, are
+follow-up work.
