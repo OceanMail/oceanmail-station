@@ -605,6 +605,18 @@ class ProgressCost(unittest.TestCase):
         r = arm_c4.progress_frames([c1, c2])
         self.assertEqual(r, {"frames": 3, "bytes": 3 * len(whole), "parse_errors": 0})
 
+    def test_tagged_03_frames_count_their_tag(self):
+        # station #126: a 0.3 PROGRESS is header + body + its 16-byte tag
+        prog = arm_c4.PROGRESS
+        body = uvarint(1) + uvarint(0) + uvarint(300)
+        whole = bytes([prog]) + uvarint(len(body)) + body
+        tag = b"\xa5" * 16
+        responder = self.put("n1.down", hello03("N1") + whole + tag + whole + tag)
+        r = arm_c4.progress_frames([responder])
+        self.assertEqual(r, {"frames": 2, "bytes": 2 * (len(whole) + 16), "parse_errors": 0})
+        plain = self.put("n2.down", whole)
+        self.assertEqual(arm_c4.progress_frames([plain])["bytes"], len(whole))
+
     def test_cost_upper_bound_is_progress_sent(self):
         s = self.put("sender-0-0.log", self.SEND)
         r = self.put("listener.log", self.RECV)

@@ -30,10 +30,12 @@
 //! which is how a record torn by a crash mid-append goes.
 //!
 //! When K distinct shards rebuild an item whose fingerprint matches, the
-//! item goes to the caller's `deliver` and the key's file is removed only
-//! after `deliver` returns `Ok`. A crash between the two rebuilds the item
-//! again at the next [`ShardStore::open`] and delivers it again, so callers
-//! dedupe by [`Rebuilt::fp`], as they must for [`Receiver`] anyway. If
+//! completing shard is written like any other, then the item goes to the
+//! caller's `deliver`, and the key's file is removed only after `deliver`
+//! returns `Ok` (station #144: written first, so the file holds all K). A
+//! crash between the two rebuilds the item again at the next
+//! [`ShardStore::open`] and delivers it again, so callers dedupe by
+//! [`Rebuilt::fp`], as they must for [`Receiver`] anyway. If
 //! `deliver` fails, the item is held, in memory and in its file, until
 //! [`ShardStore::deliver_pending`] or the next open delivers it; a held
 //! item never expires. The [`Receiver`] has already marked the key done, so
@@ -47,7 +49,7 @@
 //! being T = 2, and about 7 times at T = 36. One file, one inode, per key.
 
 use crate::fec::{
-    parse_frame, Ingest, ItemKey, Rebuilt, Receiver, BROADCAST_ITEM_MAX_BAND0, DEFAULT_MAX_PARTIALS,
+    parse_shard, Ingest, ItemKey, Rebuilt, Receiver, BROADCAST_ITEM_MAX_BAND0, DEFAULT_MAX_PARTIALS,
 };
 use crate::store::sync_dir;
 use std::collections::HashMap;
@@ -263,8 +265,10 @@ impl ShardStore {
     /// first. The answer is [`Receiver::ingest`]'s, given only once the
     /// frame is durable: a stored shard ([`Ingest::NotYet`],
     /// [`Ingest::Mismatch`]) is fsynced on disk, and a
-    /// [`Ingest::Complete`] item was delivered before its shards were
-    /// removed.
+    /// [`Ingest::Complete`] item's completing shard is fsynced before
+    /// `deliver` is called, and its shards are removed only after `deliver`
+    /// returns `Ok`. A crash inside `deliver` therefore rebuilds and
+    /// delivers the item again at the next open.
     ///
     /// Errors: if writing the frame fails, the error is returned and the
     /// frame is not on disk. A key's first shard is then forgotten by the
@@ -273,10 +277,12 @@ impl ShardStore {
     /// still counts toward K until a restart, when it is gone. If
     /// `deliver` fails, its error is returned and the item is held with its
     /// shards, this one included, as the module doc says. If writing those
-    /// fails too, the item is held in memory only.
+    /// fails too, the item is held in memory only. If only the write of a
+    /// completing shard fails, the item is still delivered and the answer is
+    /// [`Ingest::Complete`].
     pub fn ingest(&mut self, frame: &[u8], now: u64, deliver: Deliver<'_>) -> io::Result<Ingest> {
         self.expire(now)?;
-        let key = parse_frame(frame).ok().map(|s| ItemKey {
+        let key = parse_shard(frame).ok().map(|s| ItemKey {
             tag: s.tag,
             size: s.size,
             t: s.t(),
@@ -289,9 +295,14 @@ impl ShardStore {
                 self.evict_past_limit(Some(&key))?;
             }
             Ingest::Complete(item) => {
+                // The completing shard goes to disk before `deliver` runs, so
+                // a crash inside `deliver` leaves K shards for the next open
+                // to rebuild from (station #144). If the write fails, the
+                // item is still delivered: once `deliver` returns Ok the
+                // shards are not needed.
+                let kept = self.persist(&key, frame, now);
                 if let Err(e) = deliver(item) {
                     // Keep the shards, this one included, and hold the item.
-                    let kept = self.persist(&key, frame, now);
                     match self.keys.get_mut(&key) {
                         Some(st) => st.held = Some(item.clone()),
                         // A first shard (K = 1) that could not be written:
@@ -316,7 +327,11 @@ impl ShardStore {
                     kept?;
                     return Err(e);
                 }
-                self.drop_key(&key)?;
+                // A completing first shard that could not be written left
+                // no file of ours to remove.
+                if self.keys.contains_key(&key) {
+                    self.drop_key(&key)?;
+                }
             }
             Ingest::GaveUp => self.drop_key(&key)?,
             Ingest::Dropped(_) | Ingest::Duplicate | Ingest::AlreadyDone => {}
@@ -506,7 +521,7 @@ fn read_log(key: &ItemKey, path: &Path) -> io::Result<Option<Log>> {
         let Some(frame) = record_at(&bytes, off) else {
             break;
         };
-        let ours = parse_frame(frame)
+        let ours = parse_shard(frame)
             .is_ok_and(|s| s.tag == key.tag && s.size == key.size && s.t() == key.t);
         if !ours {
             break;
