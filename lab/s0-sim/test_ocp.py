@@ -649,7 +649,39 @@ class ProgressCost(unittest.TestCase):
         r = self.put("listener.log", self.RECV.replace("progress_tx=4", "progress_tx=0"))
         cost = arm_c4.progress_cost([s1, s2], [r], [])
         self.assertIsNone(cost["extra_reverse_turns_max"])
-        self.assertEqual(cost["missing_summaries"], ["caller received 8 PROGRESS, responder summaries sent 0"])
+        self.assertEqual(cost["missing_summaries"], ["caller received 8 PROGRESS, responder summaries sent 0",
+                                                     "caller logged 2 sessions past HELLO, responder 1"])
+
+    def test_session_count_mismatch_is_unknown(self):
+        # station #543 (#514 review N1): the second session's PROGRESS was all
+        # lost in a drop and the responder's summary for it is missing; the
+        # PROGRESS counts agree, the session counts do not
+        quiet = self.SEND.replace("progress_rx=4", "progress_rx=0")
+        s1 = self.put("sender-0-0.log", quiet)
+        s2 = self.put("sender-0-1.log", quiet.replace("completed:", "io error:"))
+        r = self.put("listener.log", self.RECV.replace("progress_rx=1", "progress_rx=2"))
+        cost = arm_c4.progress_cost([s1, s2], [r], [])
+        self.assertEqual((cost["caller_hello_sessions"], cost["responder_hello_sessions"]), (2, 1))
+        self.assertIsNone(cost["extra_reverse_turns_max"])
+        self.assertEqual(cost["missing_summaries"], ["caller logged 2 sessions past HELLO, responder 1"])
+        # a Python responder (rust-caller run) is not compared
+        one = arm_c4.progress_cost([s1, s2], [r], [], required=("caller",))
+        self.assertEqual(one["missing_summaries"], [])
+        self.assertIsNone(one["caller_hello_sessions"])
+
+    def test_sessions_before_hello_are_not_compared(self):
+        # a connect only the responder saw: its summary has version None and
+        # nothing else; a clean two-session run stays known
+        s1 = self.put("sender-0-0.log", self.SEND)
+        s2 = self.put("sender-0-1.log", self.SEND)
+        early = ("[ocp-rs recv 01:02:04] peer None (unauthenticated) version None offer=0 want=0 declined=0 "
+                 "custody=0 progress_tx=0 | back_offer=0 back_custody=0 back_bytes=0 progress_rx=0 "
+                 "end: io error timeline: end@1.0s\n")
+        r = self.put("listener.log", self.RECV + early + self.RECV)
+        cost = arm_c4.progress_cost([s1, s2], [r], [])
+        self.assertEqual((cost["caller_hello_sessions"], cost["responder_hello_sessions"]), (2, 2))
+        self.assertEqual(cost["missing_summaries"], [])
+        self.assertEqual(cost["extra_reverse_turns_max"], 10)
 
 
 class Turnarounds(unittest.TestCase):

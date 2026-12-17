@@ -192,6 +192,34 @@ def progress_counts(paths, role):
     return (sent, received, sessions) if sessions else (None, None, 0)
 
 
+# Station #543: a session summary whose HELLO exchange finished. The caller
+# logs "<end>: version Some((0, 2)) ..." and the responder "... version
+# Some((0, 2)) offer=..."; "version None" is a session that ended before HELLO.
+_HELLO_DONE = {"send": re.compile(r"\[ocp-rs send [^]]*\].*: version Some\(.* progress_tx=\d+ rc="),
+               "recv": re.compile(r"\[ocp-rs recv [^]]*\] peer .* version Some\(.* progress_tx=\d+ \| .* end: ")}
+
+
+def hello_sessions(paths, role):
+    """How many session summaries of one role ("send" = caller, "recv" =
+    responder) in these logs finished the HELLO exchange (version not None).
+
+    From the Rust binary (station #543): the caller logs one summary per
+    session that reached the data link, including one that ended before
+    HELLO, and none when the TNC connect failed ("no session (connect
+    failed)"). The responder logs one per session the TNC accepted, again
+    before HELLO too. A connect that one side sees and the other does not
+    gives a summary on one side only, so only sessions that finished HELLO are
+    compared: those reached both sides. PROGRESS needs HELLO, so a session
+    without it never carries PROGRESS."""
+    n = 0
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        with open(path, errors="replace") as fh:
+            n += sum(1 for line in fh if _HELLO_DONE[role].search(line))
+    return n
+
+
 def progress_frames(paths):
     """{"frames", "bytes", "parse_errors"}: PROGRESS frames in one node's
     captured sessions (what Mercury handed it, see ocp_rx.py) and their bytes
@@ -243,7 +271,11 @@ def progress_cost(caller_logs, responder_logs, captures, required=("caller", "re
     session summary. The bound is unknown (None), not a sum that reads a
     missing side as 0, when a required side logged no summary, or when one
     side received more PROGRESS than the other side's summaries say it sent
-    (a summary is missing). `missing_summaries` lists why (station #135)."""
+    (a summary is missing), or, when both sides are required, when the two
+    sides logged a different number of sessions that finished HELLO
+    (station #543: catches a missing summary for a session whose PROGRESS was
+    all lost). The count is per run: summed over every hop. `missing_summaries`
+    lists why (station #135)."""
     c_tx, c_rx, c_n = progress_counts(caller_logs, "send")
     r_tx, r_rx, r_n = progress_counts(responder_logs, "recv")
     missing = [side + ": no session summary" for side, n in (("caller", c_n), ("responder", r_n))
@@ -252,6 +284,11 @@ def progress_cost(caller_logs, responder_logs, captures, required=("caller", "re
         missing.append("caller received %d PROGRESS, responder summaries sent %d" % (c_rx, r_tx))
     if r_rx is not None and c_tx is not None and r_rx > c_tx:
         missing.append("responder received %d PROGRESS, caller summaries sent %d" % (r_rx, c_tx))
+    c_hello = r_hello = None
+    if "caller" in required and "responder" in required:
+        c_hello, r_hello = hello_sessions(caller_logs, "send"), hello_sessions(responder_logs, "recv")
+        if c_hello != r_hello and c_n and r_n:   # no summary at all is reported above
+            missing.append("caller logged %d sessions past HELLO, responder %d" % (c_hello, r_hello))
     fr = {"frames": 0, "bytes": 0, "parse_errors": 0}
     for paths in captures:
         one = progress_frames(paths)
@@ -260,6 +297,7 @@ def progress_cost(caller_logs, responder_logs, captures, required=("caller", "re
     sent = [x for x in (c_tx, r_tx) if x is not None]
     return {"caller_sent": c_tx, "caller_received": c_rx, "caller_sessions": c_n,
             "responder_sent": r_tx, "responder_received": r_rx, "responder_sessions": r_n,
+            "caller_hello_sessions": c_hello, "responder_hello_sessions": r_hello,
             "frames_on_link": None if fr["parse_errors"] else fr["frames"],
             "bytes_on_link": None if fr["parse_errors"] else fr["bytes"],
             "parse_errors": fr["parse_errors"], "missing_summaries": missing,
