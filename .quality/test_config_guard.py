@@ -170,13 +170,9 @@ class ReviewRegressions(unittest.TestCase):
                 with self.assertRaises(ReportError):
                     verify(GitState(root, base))
 
-    def test_rust_test_attributes_and_comments(self) -> None:
-        for source in (
-            '#[test]\n#[cfg(unix)]\nfn auth() {}',
-            '#[test]\n/// explanation\nfn auth() {}',
-            '#[tokio::test]\nasync fn auth() {}',
-        ):
-            self.assertEqual(tests('auth.rs', source), {'auth'})
+    def test_rust_identities_come_from_the_compiled_inventory(self) -> None:
+        # Source matching is gone for Rust: see test_rust_tests (station #6).
+        self.assertEqual(tests('auth.rs', '#[test]\nfn auth() {}'), set())
 
     def test_multi_key_shell_directive(self) -> None:
         self.assertTrue(

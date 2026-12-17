@@ -423,3 +423,41 @@ fn sigterm_during_a_slow_hand_off_exits_within_the_grace() {
     spool_is_whole(&s.root);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Station #132: the start-up line names the settings this run uses, read
+/// from a real start over a temp spool, and no key or message content.
+#[test]
+fn startup_logs_the_effective_configuration() {
+    let tnc = fake_tnc(true);
+    let mut s = spawn("config", tnc.port);
+    assert!(
+        tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
+        "station listening"
+    );
+    sigterm(&s);
+    let (status, _, err) = wait_exit(&mut s, Duration::from_secs(10));
+    assert!(status.success(), "{status}\n{err}");
+    let lines: Vec<&str> = err
+        .lines()
+        .filter(|l| l.contains("effective config:"))
+        .collect();
+    assert_eq!(lines.len(), 1, "one start-up line:\n{err}");
+    let line = lines[0];
+    for want in [
+        format!("version={}", env!("CARGO_PKG_VERSION")),
+        "mycall=testa".to_string(),
+        format!("spool={:?}", s.root.display().to_string()),
+        format!("tnc_port={}", tnc.port),
+        "peers=peerb".to_string(),
+        "band=1".to_string(),
+        "poll_s=3600".to_string(),
+        "pull_s=0".to_string(),
+        "max_item_bytes=off".to_string(),
+        "peer_auth=prefer".to_string(),
+        "lab_mode=on".to_string(),
+    ] {
+        assert!(line.contains(&format!(" {want}")), "{want} missing: {line}");
+    }
+    // Settings only: the message text queued for peerb is not in it.
+    assert!(!line.contains("OCEANMAIL-MAIL"), "{line}");
+}
