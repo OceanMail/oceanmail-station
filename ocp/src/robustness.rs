@@ -343,6 +343,51 @@ struct Run {
     down: Vec<u8>,
 }
 
+/// How long one link-cut session may take. The link-cut tests run on paused
+/// tokio time, so this is virtual time: a slow machine does not count
+/// against it, only a session that stops making progress (station #540).
+const CUT_BOUND: Duration = Duration::from_secs(5);
+
+/// `fut`'s output, or a panic naming `cut` if it has not ended within
+/// `limit`.
+async fn bounded<T>(
+    cut: Option<(Dir, usize)>,
+    limit: Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| panic!("cut {cut:?}: session did not end"))
+}
+
+/// Station #540: on paused time a session that is merely slow in wall-clock
+/// terms (here it blocks its thread for twice the bound) still ends inside
+/// the bound.
+#[tokio::test(start_paused = true)]
+async fn the_cut_bound_ignores_wall_clock_time() {
+    let limit = Duration::from_millis(100);
+    let slow = async {
+        std::thread::sleep(2 * limit);
+        // Then wait on a timer, as a session waits on its peer: the bound
+        // is checked while this is pending.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        7
+    };
+    assert_eq!(bounded(None, limit, slow).await, 7);
+}
+
+/// Station #540: a session that never ends still fails, naming the cut.
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "cut Some((Down, 42)): session did not end")]
+async fn a_hung_session_still_fails_naming_the_cut() {
+    bounded(
+        Some((Dir::Down, 42)),
+        CUT_BOUND,
+        std::future::pending::<()>(),
+    )
+    .await;
+}
+
 /// One two-way session through a pair of relays. `cut`: stop the link once
 /// that many bytes of that direction have been forwarded.
 async fn cut_session(
@@ -389,9 +434,7 @@ async fn cut_session(
             relay(mb_r, ma_w, down_budget, tx.clone(), rx.clone()),
         )
     };
-    let (c, r, up, down) = tokio::time::timeout(Duration::from_secs(5), run)
-        .await
-        .unwrap_or_else(|_| panic!("cut {cut:?}: session did not end"));
+    let (c, r, up, down) = bounded(cut, CUT_BOUND, run).await;
     Run {
         c: c.expect("items accepted"),
         r,
@@ -594,7 +637,11 @@ async fn check_cut(
     partials
 }
 
-#[tokio::test]
+// Paused tokio time (station #540): the session runs over in-memory pipes,
+// so `cut_session`'s bound counts virtual time and a slow runner cannot
+// trip it. A real hang leaves the runtime idle, time jumps ahead, and the
+// bound still fails naming the cut.
+#[tokio::test(start_paused = true)]
 async fn link_cut_at_every_frame_boundary() {
     let mut rng = Rng(0x0CEA_11A1_5EED_0157);
     let mk = |rng: &mut Rng, n| OutItem {
@@ -630,7 +677,11 @@ async fn link_cut_at_every_frame_boundary() {
 
 // --- Link cut at every byte inside a frame (issue #325) ----------------------
 
-#[tokio::test]
+// Paused tokio time (station #540): the session runs over in-memory pipes,
+// so `cut_session`'s bound counts virtual time and a slow runner cannot
+// trip it. A real hang leaves the runtime idle, time jumps ahead, and the
+// bound still fails naming the cut.
+#[tokio::test(start_paused = true)]
 async fn link_cut_at_every_byte() {
     let mut rng = Rng(0x0CEA_11A1_5EED_0325);
     let mk = |rng: &mut Rng, n| OutItem {
