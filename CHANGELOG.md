@@ -99,6 +99,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- Station web UI: after a failed rigctld poll, Dashboard, Details and Watch no longer show the last radio reading as REAL. It is marked STALE with its age ("Last heard 7 min ago: 14.105 MHz USB · RX"), and the next good poll shows it as REAL again. (station #531)
 - Broadcast FEC receiver: a frame over the receiver's cap (by item size or by shard size) is dropped before its shard bytes are copied. `fec::parse_shard` parses a frame in place, borrowing the shard; `Receiver::ingest` and the durable shard store use it, and `parse_frame` still returns an owned copy. (station #145, GH station #463 review)
 - S0 sim: the PROGRESS byte total (`arm_c4.progress_frames`) counts the 16-byte tag of each PROGRESS in an OCP 0.3 session; it was 16 bytes short per frame. SIMULATOR evidence only. (station #126)
 - S0 sim: `summarize.py --items --ocp-bin` records in each row where its v2 bytes came from (`v2_source`: `binary` or `model`), counts modeled rows per workload (`v2_modeled` column), and names them in the report instead of crediting the Station binary for every v2 item. The CMP-1 round trip also parses the queued item, so the binary's own output is checked. JSON rows gain `v2_source`; the Markdown table gains a column. SIMULATOR evidence only. (station #128)
