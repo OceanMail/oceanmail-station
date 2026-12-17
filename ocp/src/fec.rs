@@ -16,7 +16,8 @@
 //! - [`Encoder`] cuts an item for a shard size T and makes original frames
 //!   and repair frames. Repair frame j is the same bytes on every pass
 //!   (§10.2, the low-rate codec), so a later pass just sends new indices.
-//! - [`parse_frame`] applies §10.4 rules 1 to 5 to one frame.
+//! - [`parse_shard`] applies §10.4 rules 1 to 5 to one frame and borrows
+//!   the shard bytes; [`parse_frame`] does the same and copies them.
 //! - [`Receiver`] collects shards per item key (rule 6), rebuilds once it
 //!   holds K distinct indices, and hands the item on only if its
 //!   fingerprint matches the frame tag (rules 7 to 9). With fewer than K it
@@ -29,7 +30,9 @@
 //! sends. A partial item keeps its shards in one buffer of K × T bytes,
 //! and a rebuild's decoder work area is at most [`DECODE_WORK_PER_CAP`] ×
 //! cap: repair indices past [`repair_window`] are dropped before they are
-//! stored, and shards larger than the cap are dropped.
+//! stored, and shards larger than the cap are dropped. A frame is parsed
+//! from a borrowed view, so its shard bytes are copied only once the frame
+//! has passed the cap checks (station #145).
 
 use crate::wire::{fingerprint, Fingerprint};
 use reed_solomon_simd::engine::DefaultEngine;
@@ -176,6 +179,42 @@ pub struct ShardFrame {
     pub shard: Vec<u8>,
 }
 
+/// One shard frame (§10.3) parsed in place: the shard bytes are borrowed
+/// from the frame, so parsing allocates nothing. T is `shard.len()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardRef<'a> {
+    /// First 8 bytes of the item's fingerprint.
+    pub tag: [u8; 8],
+    /// The item's size in bytes, 1 to [`MAX_ITEM_SIZE`].
+    pub size: usize,
+    /// Below K: original shard `index`. Otherwise repair shard `index` − K.
+    pub index: u16,
+    /// The shard bytes, T of them, inside the frame.
+    pub shard: &'a [u8],
+}
+
+impl ShardRef<'_> {
+    /// T, the shard size.
+    pub fn t(&self) -> usize {
+        self.shard.len()
+    }
+
+    /// K for this frame's item.
+    pub fn k(&self) -> usize {
+        original_count(self.size, self.t())
+    }
+
+    /// This frame with its own copy of the shard bytes.
+    pub fn to_frame(&self) -> ShardFrame {
+        ShardFrame {
+            tag: self.tag,
+            size: self.size,
+            index: self.index,
+            shard: self.shard.to_vec(),
+        }
+    }
+}
+
 impl ShardFrame {
     /// T, the shard size.
     pub fn t(&self) -> usize {
@@ -268,9 +307,17 @@ impl fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
-/// Parse one modem frame as a shard (§10.4 rules 1 to 5, in that order).
-/// The receiver's cap (rule 4) is [`Receiver`]'s to check.
+/// Parse one modem frame as a shard (§10.4 rules 1 to 5, in that order)
+/// and copy the shard bytes. The receiver's cap (rule 4) is [`Receiver`]'s
+/// to check; code that checks a cap uses [`parse_shard`], so nothing is
+/// copied before the check.
 pub fn parse_frame(frame: &[u8]) -> Result<ShardFrame, FrameError> {
+    parse_shard(frame).map(|s| s.to_frame())
+}
+
+/// Parse one modem frame as a shard (§10.4 rules 1 to 5, in that order)
+/// without allocating: the shard bytes stay in `frame` (station #145).
+pub fn parse_shard(frame: &[u8]) -> Result<ShardRef<'_>, FrameError> {
     let t = shard_size(frame.len()).ok_or(FrameError::BadLength(frame.len()))?;
     if frame[0] != SHARD_FMT {
         return Err(FrameError::NotOurs(frame[0]));
@@ -296,11 +343,11 @@ pub fn parse_frame(frame: &[u8]) -> Result<ShardFrame, FrameError> {
             return Err(FrameError::RepairOutOfRange(j));
         }
     }
-    Ok(ShardFrame {
+    Ok(ShardRef {
         tag,
         size,
         index,
-        shard: frame[14..body].to_vec(),
+        shard: &frame[14..body],
     })
 }
 
@@ -593,9 +640,10 @@ impl Receiver {
         self.partials.remove(key).is_some()
     }
 
-    /// Take one modem frame.
+    /// Take one modem frame. The shard bytes are copied only after the cap
+    /// checks pass.
     pub fn ingest(&mut self, frame: &[u8]) -> Ingest {
-        let s = match parse_frame(frame) {
+        let s = match parse_shard(frame) {
             Ok(s) => s,
             Err(e) => return Ingest::Dropped(e),
         };
@@ -644,7 +692,7 @@ impl Receiver {
         if !p.take(s.index) {
             return Ingest::Duplicate;
         }
-        p.data.extend_from_slice(&s.shard);
+        p.data.extend_from_slice(s.shard);
         p.index.push(s.index);
         if p.index.len() < k {
             return Ingest::NotYet {
