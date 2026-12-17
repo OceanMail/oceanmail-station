@@ -2298,13 +2298,18 @@ fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Re
             }
         }
     }
-    for peer in spool.peers() {
-        let dir = match fs::read_dir(spool.out(&peer)) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        for entry in dir {
+    // Not `Spool::peers`, which skips what it cannot read: an unreadable
+    // queue must fail the check, not count as empty.
+    let outs = match fs::read_dir(spool.root.join("out")) {
+        Ok(d) => d.collect::<std::io::Result<Vec<_>>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    for out in outs {
+        if !out.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(out.path())? {
             let entry = entry?;
             // `.NAME.tmp`: an `enqueue` still writing, or its leftover.
             if entry.file_name().to_string_lossy().starts_with('.') || !entry.file_type()?.is_file()
@@ -6021,6 +6026,38 @@ mod inbound_limits_tests {
             );
             let _ = fs::remove_dir_all(&sp.root);
         }
+    }
+
+    /// Codex P2 on #509: an onward queue that can't be read fails the
+    /// share check instead of counting as empty.
+    #[test]
+    fn unreadable_onward_queue_refuses_relay_items() {
+        use std::os::unix::fs::PermissionsExt;
+        let (sp, store) = local_spool("relayu", only(|l| l.relay_bytes = 1 << 20));
+        let out = sp.out("next");
+        fs::create_dir_all(&out).unwrap();
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&out).is_ok() {
+            // Running as root: permissions don't bind, nothing to test.
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&sp.root);
+            return;
+        }
+        let next = mail(&["w@far.test"], 10);
+        let adm = Admission::new(&sp, &store, "P");
+        assert!(!adm.check(&entry(&next), &next));
+        let local = mail(&["bob@here.test"], 10);
+        assert!(
+            adm.check(&entry(&local), &local),
+            "local mail is not checked"
+        );
+        adm.record_refusals("answered");
+        assert!(refused(&sp)[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot read the inbound store"));
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&sp.root);
     }
 
     /// Six's B1 on #118: relay mail queued onward in `SPOOL/out/PEER`
