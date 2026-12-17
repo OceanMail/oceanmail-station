@@ -64,6 +64,8 @@ Not run, on purpose:
 
 `corpus.py`, version `s0-corpus-1`, deterministic per seed, synthetic `*.invalid` addresses only: `small` (~1.8 KB with typical Internet header cruft), `medium` (~10 KB quoted reply), `attach` (~100 KB, 72 KiB incompressible attachment in base64), `burst20` (20 small mails queued together).
 
+Item bytes over the corpus (gate CMP-1, CMP-2, CMP-7) need no channel and no root: `summarize.py --items --ocp-bin target/release/oceanmail-ocp --seeds 1-5 --md items.md` measures the Station binary's `enqueue`. The S0 workflow's `smoke` job runs it on every pull request and on the daily `main` run, puts the table in the job summary and in `items/` of the `s0-smoke-results` artifact, and fails only if an item does not round-trip (CMP-1). CMP-2 and CMP-7 are reported, not enforced (station #548).
+
 ## Running
 
 Needs root. On Debian/Ubuntu:
