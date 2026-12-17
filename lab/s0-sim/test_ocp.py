@@ -628,6 +628,29 @@ class ProgressCost(unittest.TestCase):
         none = arm_c4.progress_cost([], [], [])
         self.assertIsNone(none["extra_reverse_turns_max"])
 
+    def test_missing_responder_summary_is_unknown_not_zero(self):
+        # station #135: the caller got two PROGRESS frames and the responder's
+        # summary line is missing; the bound must not read that side as 0
+        send = self.SEND.replace("progress_rx=4", "progress_rx=2").replace("progress_tx=1", "progress_tx=0")
+        s = self.put("sender-0-0.log", send)
+        r = self.put("listener.log", "[ocp-rs recv 01:02:03] listening\n")
+        cost = arm_c4.progress_cost([s], [r], [])
+        self.assertEqual((cost["caller_sent"], cost["caller_received"], cost["responder_sent"]), (0, 2, None))
+        self.assertIsNone(cost["extra_reverse_turns_max"])
+        self.assertEqual(cost["missing_summaries"], ["responder: no session summary"])
+        # a side that is not Rust (rust-caller run) owes no summary
+        self.assertEqual(arm_c4.progress_cost([s], [r], [], required=("caller",))["missing_summaries"], [])
+
+    def test_one_of_two_summaries_missing_is_unknown(self):
+        # two sessions, the responder logged only the one without PROGRESS:
+        # the caller received more than the responder's summaries sent
+        s1 = self.put("sender-0-0.log", self.SEND)
+        s2 = self.put("sender-0-1.log", self.SEND)
+        r = self.put("listener.log", self.RECV.replace("progress_tx=4", "progress_tx=0"))
+        cost = arm_c4.progress_cost([s1, s2], [r], [])
+        self.assertIsNone(cost["extra_reverse_turns_max"])
+        self.assertEqual(cost["missing_summaries"], ["caller received 8 PROGRESS, responder summaries sent 0"])
+
 
 class Turnarounds(unittest.TestCase):
     """arm_c4 (station #331, gate OCP-5): radio turnarounds per session from

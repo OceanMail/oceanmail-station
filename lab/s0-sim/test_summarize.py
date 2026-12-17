@@ -147,7 +147,20 @@ class Calls(unittest.TestCase):
         self.assertIn("Connect-call cost", md)
         self.assertIn("| poor | -3.0 (set) | 1 | 3 | 2 | 33% | 12.5 | 14.0 | 6.2 | 3.1 | 20.0 | 1 | 0 |", md)
         self.assertIn("Window contention", md)
-        self.assertIn("| good | 4 | no | 30 | 300 | 1 | 3 of 4 | 1 | 15.2 | – | 7 | 210.5 | 60.2 | 0 |", md)
+        self.assertIn("| good | 20.0 | 4 | no | 30 | 300 | 1 | 3 of 4 | 1 | 15.2 | – | 7 | 210.5 | 60.2 | 0 |", md)
+
+    def test_contention_rows_show_the_effective_snr(self):
+        # station #534: runs that differ only in --snr-db rendered the same row
+        self.put("ct.json", CONT)
+        self.put("ct2.json", dict(CONT, run_id="contention-good-snr5-b4-hidden-bo30-s1",
+                                  profile_def=dict(CONT["profile_def"], target_inburst_snr3k_db=5,
+                                                   snr_overridden=True)))
+        md, _ = self.run_main()
+        rows = [ln for ln in md.splitlines() if ln.startswith("| good |")]
+        self.assertEqual(len(rows), 2)
+        self.assertNotEqual(rows[0], rows[1])
+        self.assertIn("| good | 20.0 | 4 | no |", rows[0])
+        self.assertIn("| good | 5.0 (set) | 4 | no |", rows[1])
 
     def test_calls_only_directory_needs_no_arm_results(self):
         self.put("cc.json", COST)
@@ -318,13 +331,29 @@ class Progress(unittest.TestCase):
         self.assertEqual(cols, ["progress_caller_sent", "progress_caller_received", "progress_caller_sessions",
                                 "progress_responder_sent", "progress_responder_received",
                                 "progress_responder_sessions", "progress_frames_on_link",
-                                "progress_bytes_on_link", "progress_extra_reverse_turns_max"])
+                                "progress_bytes_on_link", "progress_extra_reverse_turns_max",
+                                "progress_missing_summaries"])
         self.assertEqual(rows[0]["progress_caller_received"], "3")
         self.assertEqual(rows[0]["progress_responder_sessions"], "2")
         with open(os.path.join(HERE, "README.md")) as f:
             readme = f.read()
         for c in cols:
             self.assertIn("`" + c[len("progress_"):], readme, c)
+
+    def test_missing_summary_reads_unknown(self):
+        """Station #135: a bound made unknown by a missing summary says so."""
+        r = result("c4-moderate-medium-rs", 0)
+        r.update(profile="moderate", workload="medium")
+        r["progress"] = {"caller_sent": 0, "caller_received": 2, "caller_sessions": 1,
+                         "responder_sent": None, "responder_received": None, "responder_sessions": 0,
+                         "frames_on_link": 2, "bytes_on_link": 14, "parse_errors": 0,
+                         "missing_summaries": ["responder: no session summary"],
+                         "extra_reverse_turns_max": None}
+        md, rows = self.run_summarize([r])
+        self.assertEqual(rows[0]["progress_extra_reverse_turns_max"], "")
+        self.assertEqual(rows[0]["progress_missing_summaries"], "responder: no session summary")
+        self.assertIn("| c4-moderate-medium-rs | moderate | medium | 1 | – | 0 | – | 2 | 14 | "
+                      "unknown (responder: no session summary) |", md)
 
     def test_no_progress_table_without_progress_counts(self):
         md, rows = self.run_summarize([result("x", 0)])
