@@ -26,6 +26,8 @@ Runs with a `turnarounds` block get a per-session radio turnaround table
 with a PASS/FAIL line against five (gate OCP-5, station #331).
 Runs in the OCP-3 (a) scenario (`poor`, `attach`, two seeded blackouts)
 get a per-seed table with a PASS/FAIL/INSUFFICIENT line (station #328).
+Runs with a `resume_wait` block get the wait before each mid-item resume's
+first ITEM turn, per run and per profile (ocp-draft 7.5, station #330).
 
 Calling and contention results (oceanmail-s0-calls-1, arm_calls.py) get
 their own tables after those, under the same SIM-5 rule. A file with any
@@ -319,7 +321,9 @@ def progress_table(rows):
             r["run_id"], r["profile"], r["workload"], r["seed"],
             "–" if not r["drop_at"] else "%d%%" % int(r["drop_at"] * 100),
             v(r["progress_caller_sent"]), v(r["progress_responder_sent"]), v(r["progress_frames_on_link"]),
-            v(r["progress_bytes_on_link"]), v(r["progress_extra_reverse_turns_max"])))
+            v(r["progress_bytes_on_link"]),
+            "unknown (%s)" % r["progress_missing_summaries"] if r.get("progress_missing_summaries")
+            else v(r["progress_extra_reverse_turns_max"])))
     return out
 
 
@@ -474,6 +478,57 @@ def ocp3a_table(runs, late):
     return out
 
 
+def resume_wait_table(runs):
+    """Markdown lines for ocp-draft 7.5 (speculative resume, station #330):
+    per mid-item resume, seconds from CONNECTED to the caller's ITEM turn,
+    the turnarounds before it, and the most a speculative resume could save;
+    then the same per profile (median and max). None when no result has
+    the block. Runs whose calls and captures did not match are named, and so
+    are resumes whose ITEM turn could not be told (shown as –)."""
+    rs = [r for r in runs if r.get("resume_wait") is not None]
+    if not rs:
+        return []
+
+    def v(x, d=1):
+        return "–" if x is None else fmt(x, d)
+    out = ["", "Wait before the resumed ITEM (ocp-draft 7.5, station #330; the hop the drop plan watched; times from the TNC "
+           "transmit-buffer reports, so when the caller started the ITEM turn; SIMULATOR):", "",
+           "| Run | Profile | Seed | Session | Resume offset / size | CONNECTED to ITEM turn s | "
+           "Turnarounds before it | Speculative resume saves at most s |", "|---|---|---|---|---|---|---|---|"]
+    per = defaultdict(list)
+    unmatched, unknown = [], []
+    for r in sorted(rs, key=lambda x: x["run_id"]):
+        w = r["resume_wait"]
+        if not w.get("matched"):
+            unmatched.append(r["run_id"])
+            continue
+        for x in w.get("sessions") or []:
+            out.append("| %s | %s | %s | %d | %d / %d | %s | %s | %s |" % (
+                r["run_id"], r["profile"], r["seed"], x["session"], x["offset"], x["size"],
+                v(x["connect_to_item_s"]), "–" if x["turnarounds_before_item"] is None
+                else x["turnarounds_before_item"], v(x["saving_max_s"])))
+            per[r["profile"]].append(x)
+            if x["connect_to_item_s"] is None:
+                unknown.append("%s session %d" % (r["run_id"], x["session"]))
+    if per:
+        out += ["", "| Profile | Resumes | CONNECTED to ITEM turn s median / max | Turnarounds before it | "
+                "Saves at most s median / max |", "|---|---|---|---|---|"]
+        order = {"good": 0, "moderate": 1, "poor": 2, "tier01": 3}
+        for prof, xs in sorted(per.items(), key=lambda kv: (order.get(kv[0], 9), kv[0])):
+            c = [x["connect_to_item_s"] for x in xs if x["connect_to_item_s"] is not None]
+            sv = [x["saving_max_s"] for x in xs if x["saving_max_s"] is not None]
+            tb = sorted({x["turnarounds_before_item"] for x in xs if x["turnarounds_before_item"] is not None})
+            out.append("| %s | %d | %s / %s | %s | %s / %s |" % (
+                prof, len(xs), v(pct(c, .5)), v(max(c) if c else None), ", ".join(map(str, tb)) or "–",
+                v(pct(sv, .5)), v(max(sv) if sv else None)))
+    if unmatched:
+        out += ["", "Calls and capture sessions did not match, so no wait is given for: %s." % ", ".join(unmatched)]
+    if unknown:
+        out += ["", "The ITEM turn could not be told (the call dropped first, or a turn went "
+                "unrecorded), so no wait is given for: %s." % ", ".join(unknown)]
+    return out
+
+
 PEER_AUTH_FIELDS = ("caller_sessions_03", "responder_sessions_03", "caller_handshake_bytes_per_session",
                     "responder_handshake_bytes_per_session", "caller_tags", "responder_tags",
                     "caller_tag_bytes", "responder_tag_bytes", "caller_item_tag_overhead_pct",
@@ -555,12 +610,26 @@ def peer_auth_tables(rows):
     return out
 
 
+def snr_cell(r):
+    """A calls result's effective in-burst SNR3k: the `--snr-db` override,
+    marked "(set)", else the profile's value."""
+    pd = r.get("profile_def") or {}
+    return "%s%s" % (fmt(pd.get("target_inburst_snr3k_db")), " (set)" if pd.get("snr_overridden") else "")
+
+
+def _snr_key(r):
+    snr = (r.get("profile_def") or {}).get("target_inburst_snr3k_db")
+    return -snr if snr is not None else 0
+
+
 def calls_tables(calls):
     """Markdown lines for call-cost and contention results (arm_calls.py,
-    schema oceanmail-s0-calls-1); none when there are none."""
+    schema oceanmail-s0-calls-1); none when there are none. Both tables
+    show the effective SNR, so runs that differ only in `--snr-db` are
+    told apart (station #534)."""
     out = []
     cost = sorted((r for r in calls if r.get("scenario") == "call-cost"),
-                  key=lambda r: (r["profile"], -(r["profile_def"]["target_inburst_snr3k_db"]), r["seed"]))
+                  key=lambda r: (r["profile"], _snr_key(r), r["seed"]))
     if cost:
         out += ["", "Connect-call cost (Mercury CONNECT, no mail; connect time in virtual seconds):", "",
                 "| Profile | In-burst SNR3k dB | Seed | Calls | Connected | Miss rate | Connect s median | p90 | "
@@ -568,9 +637,8 @@ def calls_tables(calls):
                 "Caller airtime s / missed call | Half-open | Late blocks |",
                 "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in cost:
-            snr = r["profile_def"]["target_inburst_snr3k_db"]
-            out.append("| %s | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-                r["profile"], fmt(snr), " (set)" if r["profile_def"].get("snr_overridden") else "", r["seed"],
+            out.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                r["profile"], snr_cell(r), r["seed"],
                 r.get("calls_made", "–"), r.get("calls_connected", "–"),
                 "–" if r.get("miss_rate") is None else "%.0f%%" % (100 * r["miss_rate"]),
                 fmt(r.get("connect_s_median")), fmt(r.get("connect_s_p90")),
@@ -579,16 +647,16 @@ def calls_tables(calls):
                 fmt(r.get("caller_airtime_s_per_missed_call_median")),
                 r.get("half_open_calls", "–"), r.get("late_blocks", "–")))
     cont = sorted((r for r in calls if r.get("scenario") == "contention"),
-                  key=lambda r: (r["profile"], r["boats"], r["hidden_boats"], r["backoff_s"], r["seed"]))
+                  key=lambda r: (r["profile"], _snr_key(r), r["boats"], r["hidden_boats"], r["backoff_s"], r["seed"]))
     if cont:
         out += ["", "Window contention (N boats, one small mail each, one shore Station, one window):", "",
-                "| Profile | Boats | Boats hear each other | Backoff s | Window s | Seed | Completed in window | "
-                "After window | First connect s | All completed s | Call attempts | Airtime s | "
-                "Wasted airtime s | Late blocks |",
-                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+                "| Profile | In-burst SNR3k dB | Boats | Boats hear each other | Backoff s | Window s | Seed | "
+                "Completed in window | After window | First connect s | All completed s | Call attempts | "
+                "Airtime s | Wasted airtime s | Late blocks |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in cont:
-            out.append("| %s | %s | %s | %s | %s | %s | %s of %s | %s | %s | %s | %s | %s | %s | %s |" % (
-                r["profile"], r["boats"], "no" if r["hidden_boats"] else "yes", fmt(r["backoff_s"], 0),
+            out.append("| %s | %s | %s | %s | %s | %s | %s | %s of %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                r["profile"], snr_cell(r), r["boats"], "no" if r["hidden_boats"] else "yes", fmt(r["backoff_s"], 0),
                 fmt(r["window_s"], 0), r["seed"], r.get("completed_sessions_in_window", "–"), r["boats"],
                 r.get("sessions_completed_after_window", "–"), fmt(r.get("time_to_first_connect_s")),
                 fmt(r.get("time_to_all_completed_s")), r.get("call_attempts_total", "–"),
@@ -658,6 +726,8 @@ def main():
             "late_blocks": late_blocks(r),
             # station #329; absent in results written before it: shown as "–"
             **{"progress_" + k: (r.get("progress") or {}).get(k) for k in PROGRESS_FIELDS},
+            # station #135: why the bound is unknown (a session summary missing)
+            "progress_missing_summaries": "; ".join((r.get("progress") or {}).get("missing_summaries") or []) or None,
             # station #312; absent in results written before it
             "hops": r.get("hops"), "return_workload": r.get("return_workload"),
             "return_completion": r.get("return_completion"),
@@ -733,6 +803,7 @@ def main():
     out += progress_table(rows)
     out += turnaround_table(runs)
     out += ocp3a_table(runs, late)
+    out += resume_wait_table(runs)
     out += peer_auth_tables(rows)
     out += calls_tables(calls)
     out += discarded_md(late)

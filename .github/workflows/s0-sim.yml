@@ -78,7 +78,7 @@ jobs:
         with:
           persist-credentials: false
       - name: OCP prototype and Mercury TNC adapter unit tests (no Mercury)
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py
 
   smoke:
     # Also the scheduled regression run (#121), which adds the resume step below.
@@ -110,6 +110,16 @@ jobs:
             exit 1; }
       - name: Build Rust oceanmail-ocp
         run: cargo build --release --locked --bin oceanmail-ocp
+      - name: Item bytes over s0-corpus-1 through the Station binary (gate CMP-1, CMP-2, CMP-7)
+        # No channel: item bytes depend on the corpus and the encoder only.
+        # Fails on a CMP-1 round-trip failure. CMP-2 and CMP-7 are reported
+        # (items/items.md in the artifact), not enforced (station #548).
+        run: |
+          mkdir -p "$RUNNER_TEMP/s0res/items"
+          python3 lab/s0-sim/summarize.py --items --ocp-bin "$PWD/target/release/oceanmail-ocp" --seeds 1-5 \
+            --json "$RUNNER_TEMP/s0res/items/items.json" --md "$RUNNER_TEMP/s0res/items/items.md" >/dev/null
+          cat "$RUNNER_TEMP/s0res/items/items.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); bad=[k for k,v in r['summary'].items() if not v['round_trip_ok']]; assert not bad, ('CMP-1 round trip failed', bad); assert all(v['v2_modeled']==0 for v in r['summary'].values()), 'some v2 items were modeled, not made by the binary'" "$RUNNER_TEMP/s0res/items/items.json"
       - name: OCP 0.2 two-way over the simulated channel (Rust both sides, good, small each way)
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
@@ -383,6 +393,17 @@ jobs:
                         *[(s.get(side) or {}).get(k) for side in ("caller", "responder")
                           for k in ("handshake_bytes_per_session", "tags", "tag_bytes", "auth_pct_of_link")],
                         r.get("completion"), r.get("return_completion"), pa.get("parse_errors")))
+          # station #203 (gate G-6): multi-hop and two-way runs, one line per run
+          mh = r.get("multihop_check")
+          if mh and (r.get("hops", 1) > 1 or r.get("return_workload")):
+              calls = ["%s%s>%s %s/%s" % ("" if c["direction"] == "fwd" else "ret ", c["from"], c["to"],
+                                          c["custody_ok"], c["custody_expected"])
+                       for c in r.get("hop_results", []) + (r.get("return_hop_results") or [])]
+              print("::notice title=s0 G-6 %s::%s; hops %s drop_hop %s; completion %s return %s; "
+                    "relays kept %s; custody per call %s" % (
+                        name, mh["check"], r.get("hops"), r.get("drop_hop"), r.get("completion"),
+                        r.get("return_completion"), json.dumps(r.get("relay_copies"), sort_keys=True),
+                        ", ".join(calls)))
           PY
           done
       - name: Results into the job log (base64 tar.gz between markers)

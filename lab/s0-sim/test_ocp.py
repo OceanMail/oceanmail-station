@@ -605,6 +605,18 @@ class ProgressCost(unittest.TestCase):
         r = arm_c4.progress_frames([c1, c2])
         self.assertEqual(r, {"frames": 3, "bytes": 3 * len(whole), "parse_errors": 0})
 
+    def test_tagged_03_frames_count_their_tag(self):
+        # station #126: a 0.3 PROGRESS is header + body + its 16-byte tag
+        prog = arm_c4.PROGRESS
+        body = uvarint(1) + uvarint(0) + uvarint(300)
+        whole = bytes([prog]) + uvarint(len(body)) + body
+        tag = b"\xa5" * 16
+        responder = self.put("n1.down", hello03("N1") + whole + tag + whole + tag)
+        r = arm_c4.progress_frames([responder])
+        self.assertEqual(r, {"frames": 2, "bytes": 2 * (len(whole) + 16), "parse_errors": 0})
+        plain = self.put("n2.down", whole)
+        self.assertEqual(arm_c4.progress_frames([plain])["bytes"], len(whole))
+
     def test_cost_upper_bound_is_progress_sent(self):
         s = self.put("sender-0-0.log", self.SEND)
         r = self.put("listener.log", self.RECV)
@@ -615,6 +627,29 @@ class ProgressCost(unittest.TestCase):
         self.assertEqual(cost["bytes_on_link"], 0)
         none = arm_c4.progress_cost([], [], [])
         self.assertIsNone(none["extra_reverse_turns_max"])
+
+    def test_missing_responder_summary_is_unknown_not_zero(self):
+        # station #135: the caller got two PROGRESS frames and the responder's
+        # summary line is missing; the bound must not read that side as 0
+        send = self.SEND.replace("progress_rx=4", "progress_rx=2").replace("progress_tx=1", "progress_tx=0")
+        s = self.put("sender-0-0.log", send)
+        r = self.put("listener.log", "[ocp-rs recv 01:02:03] listening\n")
+        cost = arm_c4.progress_cost([s], [r], [])
+        self.assertEqual((cost["caller_sent"], cost["caller_received"], cost["responder_sent"]), (0, 2, None))
+        self.assertIsNone(cost["extra_reverse_turns_max"])
+        self.assertEqual(cost["missing_summaries"], ["responder: no session summary"])
+        # a side that is not Rust (rust-caller run) owes no summary
+        self.assertEqual(arm_c4.progress_cost([s], [r], [], required=("caller",))["missing_summaries"], [])
+
+    def test_one_of_two_summaries_missing_is_unknown(self):
+        # two sessions, the responder logged only the one without PROGRESS:
+        # the caller received more than the responder's summaries sent
+        s1 = self.put("sender-0-0.log", self.SEND)
+        s2 = self.put("sender-0-1.log", self.SEND)
+        r = self.put("listener.log", self.RECV.replace("progress_tx=4", "progress_tx=0"))
+        cost = arm_c4.progress_cost([s1, s2], [r], [])
+        self.assertIsNone(cost["extra_reverse_turns_max"])
+        self.assertEqual(cost["missing_summaries"], ["caller received 8 PROGRESS, responder summaries sent 0"])
 
 
 class Turnarounds(unittest.TestCase):
@@ -720,6 +755,63 @@ class Turnarounds(unittest.TestCase):
     def test_missing_transcripts_give_no_sessions(self):
         r = arm_c4.turnarounds(os.path.join(self.tmp, "x"), os.path.join(self.tmp, "y"))
         self.assertEqual((r["sessions"], r["checked"]), ([], 0))
+
+    def test_turn_starts_are_seconds_after_connected(self):
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", self.RESPONDER))
+        self.assertEqual(r["sessions"][0]["turn_starts"],
+                         [[0.3, "caller"], [11.35, "responder"], [21.35, "caller"], [34.55, "responder"],
+                          [47.35, "caller"]])
+
+    def test_resume_wait_is_the_callers_turn_after_want(self):
+        # station #330: a dropped call, then a call that resumes item 1 mid-way;
+        # the ITEM goes out in the caller's second turn, after the WANT
+        caller = [(0, "up", "CONNECT N0 N1"), (1, "down", "CONNECTED N0 N1 2300"), (2, "down", "BUFFER 900"),
+                  (9, "down", "DISCONNECTED")] + [(100 + t, d, ln) for t, d, ln in self.CALLER]
+        responder = [(1.5, "down", "CONNECTED N0 N1 2300"), (9.5, "down", "DISCONNECTED")] + \
+            [(100 + t, d, ln) for t, d, ln in self.RESPONDER]
+        ta = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", responder))
+        rp = {"sessions": 2, "mid_item_resumes": [{"fp": "ab" * 16, "session": 2, "offset": 4096, "size": 9000}]}
+        w = arm_c4.resume_wait(rp, ta)
+        self.assertTrue(w["matched"])
+        self.assertEqual(w["sessions"], [{"session": 2, "fp": "abababab", "offset": 4096, "size": 9000,
+                                          "connect_to_item_s": 21.35, "turnarounds_before_item": 2,
+                                          "saving_max_s": 21.05}])
+
+    def test_resume_wait_needs_calls_and_captures_to_match(self):
+        ta = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", self.RESPONDER))
+        rp = {"sessions": 2, "mid_item_resumes": [{"fp": "ab" * 16, "session": 2, "offset": 1, "size": 9}]}
+        self.assertEqual(arm_c4.resume_wait(rp, ta), {"matched": False, "sessions": []})
+        # no ITEM turn seen (the call dropped before the caller's second turn)
+        short = [x for x in self.CALLER if x[0] < 20 or x[2] == "DISCONNECTED"]
+        ta = arm_c4.turnarounds(self.ctl("c2.log", short), self.ctl("r2.log", self.RESPONDER))
+        w = arm_c4.resume_wait({"sessions": 1, "mid_item_resumes": [dict(rp["mid_item_resumes"][0], session=1)]}, ta)
+        self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
+                          w["sessions"][0]["saving_max_s"]), (None, None, None))
+
+    def test_resume_wait_unknown_when_the_item_report_is_missed(self):
+        # station #330 review: without the ITEM's BUFFER report WANT and
+        # CUSTODY merge into one responder turn and the BYE would pass for
+        # the ITEM; three turns are too few to tell, so no wait
+        caller = [x for x in self.CALLER if x[0] != 21.8]
+        ta = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", self.RESPONDER))
+        self.assertEqual([side for _, side in ta["sessions"][0]["turn_starts"]], ["caller", "responder", "caller"])
+        w = arm_c4.resume_wait({"sessions": 1, "mid_item_resumes": [
+            {"fp": "ab" * 16, "session": 1, "offset": 1, "size": 9}]}, ta)
+        self.assertTrue(w["matched"])
+        self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
+                          w["sessions"][0]["saving_max_s"]), (None, None, None))
+
+    def test_resume_wait_unknown_when_the_callers_opening_turn_is_unseen(self):
+        # station #330 review: the HELLO/OFFER write fell between BUFFER
+        # reports, so the first turn seen is the responder's WANT; the
+        # caller's next turn is the ITEM, but nothing shows that, so no wait
+        ta = {"sessions": [{"turn_starts": [[11.35, "responder"], [21.35, "caller"], [34.55, "responder"],
+                                            [47.35, "caller"]]}]}
+        w = arm_c4.resume_wait({"sessions": 1, "mid_item_resumes": [
+            {"fp": "ab" * 16, "session": 1, "offset": 1, "size": 9}]}, ta)
+        self.assertTrue(w["matched"])
+        self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
+                          w["sessions"][0]["saving_max_s"]), (None, None, None))
 
 
 def hello03(station, key_id=b"lab-0123456789abcdef"):
