@@ -368,6 +368,18 @@ fn try_jlog(path: &Path, mut rec: serde_json::Value) -> std::io::Result<()> {
     res
 }
 
+/// The fingerprint a custody record names in hex, or `None` if it is not one.
+fn unhex_fp(s: &str) -> Option<wire::Fingerprint> {
+    let mut fp = wire::Fingerprint::default();
+    if s.len() != fp.len() * 2 || !s.is_ascii() {
+        return None;
+    }
+    for (b, pair) in fp.iter_mut().zip(s.as_bytes().chunks(2)) {
+        *b = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(fp)
+}
+
 /// Write an empty marker file and make it durable: the file, then the
 /// directory that holds its name (station #218 item 2).
 fn write_synced(path: &Path, dir: &Path) -> std::io::Result<()> {
@@ -583,8 +595,9 @@ async fn do_send(a: &Args) -> Result<u8, String> {
             jlog(
                 &glog,
                 serde_json::json!({
-                    "peer": rep.peer_station, "fp": e.fp, "status": e.status as u8,
-                    "repeat": e.repeat, "impl": "rust", "direction": "pulled",
+                    "peer": rep.peer_station, "fp": e.fp, "size": e.size,
+                    "status": e.status as u8, "repeat": e.repeat, "impl": "rust",
+                    "direction": "pulled",
                     "peer_auth": rep.peer_auth,
                 }),
             );
@@ -1455,7 +1468,7 @@ struct Spool {
     /// Station #345 (ADR-016, gate OCP-10): with `--approval-db`, the inbox
     /// wants only items the approval store has approved. `None`: approval
     /// off, every admitted item is wanted.
-    approval: Option<ApprovalSelect>,
+    approval: Option<Approval>,
     /// Station #289: the service's stop request. Once a stop is requested,
     /// `deliver_pending` starts no new hand-off, and a running one is
     /// abandoned when the stop grace runs out. `None` (tests, one-shot
@@ -1463,11 +1476,37 @@ struct Spool {
     stop: Option<Stop>,
 }
 
+/// Approve before transit (`--approval-db`): the selection, and the
+/// database the session's progress and custody are recorded in (#358).
+struct Approval {
+    select: ApprovalSelect,
+    db: PathBuf,
+    /// A completion may be missing from the store: the custody log is
+    /// replayed at the next chance ([`Spool::replay_transit`]). Set at
+    /// start-up and after a failed write.
+    replay_due: std::sync::atomic::AtomicBool,
+}
+
+impl Approval {
+    /// Run `f` on a fresh connection to the store (5 s busy timeout) with
+    /// the time now.
+    fn write(
+        &self,
+        f: impl FnOnce(&mut rusqlite::Connection, i64) -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        let now = i64::try_from(oceanmail_station::ocp::unix_now()).unwrap_or(i64::MAX);
+        let mut c = rusqlite::Connection::open(&self.db).map_err(|e| e.to_string())?;
+        c.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        f(&mut c, now)
+    }
+}
+
 /// Open the approval store for `--approval-db` (station #345). The schema
 /// is made if missing, so the Station's own service and this one can start
 /// in either order; a database that cannot be opened stops start-up rather
 /// than silently wanting everything.
-fn approval_select(db: Option<&str>) -> Result<Option<ApprovalSelect>, String> {
+fn approval_select(db: Option<&str>) -> Result<Option<Approval>, String> {
     let Some(db) = db else { return Ok(None) };
     let connection =
         rusqlite::Connection::open(db).map_err(|e| format!("--approval-db {db}: {e}"))?;
@@ -1475,14 +1514,168 @@ fn approval_select(db: Option<&str>) -> Result<Option<ApprovalSelect>, String> {
         .busy_timeout(Duration::from_secs(5))
         .map_err(|e| format!("--approval-db {db}: {e}"))?;
     approval_store::initialize(&connection).map_err(|e| format!("--approval-db {db}: {e}"))?;
-    Ok(Some(ApprovalSelect::new(connection)))
+    Ok(Some(Approval {
+        select: ApprovalSelect::new(connection),
+        db: PathBuf::from(db),
+        replay_due: std::sync::atomic::AtomicBool::new(true),
+    }))
 }
 
 impl Spool {
+    /// As [`Self::wants`], noting each wanted item in `wanted` when approval
+    /// is on, so the session's progress can be recorded after it (#358).
+    fn wants_noting(
+        &self,
+        e: &wire::OfferEntry,
+        wanted: &std::sync::Mutex<Vec<wire::Fingerprint>>,
+    ) -> bool {
+        let w = self.wants(e);
+        if w && self.approval.is_some() {
+            wanted.lock().unwrap_or_else(|p| p.into_inner()).push(e.fp);
+        }
+        w
+    }
+
     /// The inbox selection: with approval on, only approved items (station
     /// #345); a waiting, declined or unknown item is left on offer.
     fn wants(&self, e: &wire::OfferEntry) -> bool {
-        self.approval.as_ref().is_none_or(|a| a.wants(e))
+        self.approval.as_ref().is_none_or(|a| a.select.wants(e))
+    }
+
+    /// Station #358: after a session, record in the approval store how far
+    /// each item this session wanted got: bytes durably held, and CUSTODY 0
+    /// (stored) given. Every item given CUSTODY 0 is recorded too, wanted or
+    /// not: an item whose bytes were all held before this session is
+    /// finished without passing the selection. The store skips records that
+    /// are not approved or downloading. A failure is logged and changes
+    /// nothing else: the custody already given stands, and the completions
+    /// are replayed from the custody log ([`Self::replay_transit`]).
+    fn record_transit(
+        &self,
+        store: &ItemStore,
+        wanted: &[wire::Fingerprint],
+        given: &[session::CustodyEvent],
+    ) {
+        let Some(approval) = &self.approval else {
+            return;
+        };
+        self.replay_transit();
+        // Fingerprint, and the verified size of an item given CUSTODY 0.
+        let mut items: Vec<(wire::Fingerprint, Option<u64>)> =
+            wanted.iter().map(|fp| (*fp, None)).collect();
+        for e in given.iter().filter(|e| e.status == session_stored()) {
+            let Some(fp) = unhex_fp(&e.fp) else { continue };
+            match items.iter_mut().find(|(f, _)| *f == fp) {
+                Some(item) => item.1 = Some(e.size),
+                None => items.push((fp, Some(e.size))),
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let result = approval.write(|c, now| {
+            let mut changed = 0;
+            for (fp, verified) in &items {
+                changed += approval_store::record_transit(c, fp, store.have(fp), *verified, now)
+                    .map_err(|e| format!("{}: {e}", hex(fp)))?;
+            }
+            Ok(changed)
+        });
+        match result {
+            Ok(0) => {}
+            Ok(n) => log(
+                "station",
+                &format!("approval store: {n} transit record(s) updated"),
+            ),
+            Err(e) => {
+                approval
+                    .replay_due
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                log(
+                    "station",
+                    &format!("approval store: transit not recorded ({e}); replayed later"),
+                );
+            }
+        }
+    }
+
+    /// Station #358: record every CUSTODY 0 in the custody log
+    /// (`state/custody-given.jsonl`, durable before the store is written)
+    /// as a completion in the approval store, when one is due: at start-up,
+    /// and after a transit write failed. Completions already recorded, and
+    /// records not approved or downloading, are left as they are, so a
+    /// replay can repeat. Records written before #358 carry no size and are
+    /// not replayed.
+    fn replay_transit(&self) {
+        let Some(approval) = &self.approval else {
+            return;
+        };
+        if !approval
+            .replay_due
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let mut stored: Vec<(wire::Fingerprint, u64)> = Vec::new();
+        let log_path = self.given_log();
+        match fs::read_to_string(&log_path) {
+            Ok(text) => {
+                for line in text.lines() {
+                    let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    if rec["status"].as_u64() != Some(u64::from(session_stored() as u8)) {
+                        continue;
+                    }
+                    let (Some(fp), Some(size)) =
+                        (rec["fp"].as_str().and_then(unhex_fp), rec["size"].as_u64())
+                    else {
+                        continue;
+                    };
+                    if !stored.contains(&(fp, size)) {
+                        stored.push((fp, size));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                approval
+                    .replay_due
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                log(
+                    "station",
+                    &format!("approval store: cannot read {}: {e}", log_path.display()),
+                );
+                return;
+            }
+        }
+        if stored.is_empty() {
+            return;
+        }
+        let result = approval.write(|c, now| {
+            let mut changed = 0;
+            for (fp, size) in &stored {
+                changed += approval_store::record_transit(c, fp, *size, Some(*size), now)
+                    .map_err(|e| format!("{}: {e}", hex(fp)))?;
+            }
+            Ok(changed)
+        });
+        match result {
+            Ok(0) => {}
+            Ok(n) => log(
+                "station",
+                &format!("approval store: {n} completion(s) replayed from the custody log"),
+            ),
+            Err(e) => {
+                approval
+                    .replay_due
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                log(
+                    "station",
+                    &format!("approval store: replay not recorded ({e}); tried again later"),
+                );
+            }
+        }
     }
     fn out(&self, peer: &str) -> PathBuf {
         self.root.join("out").join(peer)
@@ -2797,6 +2990,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     );
     sweep_stale_enqueue_tmp(&spool, stale_tmp);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
+    spool.replay_transit();
     spool.deliver_pending(&store).await;
 
     // Last call per peer; a pull is due pull_s after it (0 = only with mail).
@@ -2850,6 +3044,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     }
                 }
                 tnc::TncEvent::Idle => {
+                    // A completion the approval store missed (station #358).
+                    spool.replay_transit();
                     // Retry local hand-offs that failed (Postfix down) without
                     // waiting for another radio session. Not while stopping:
                     // the next start does it.
@@ -3122,7 +3318,8 @@ async fn answer(
         let adm = Admission::new(spool, store, peer);
         let admit = |e: &wire::OfferEntry| adm.admit(e);
         let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
-        let wants = |e: &wire::OfferEntry| spool.wants(e);
+        let wanted = std::sync::Mutex::new(Vec::new());
+        let wants = |e: &wire::OfferEntry| spool.wants_noting(e, &wanted);
         let inbox = Inbox {
             select: &wants,
             ..Inbox::admitting(store, &admit).checking(&check)
@@ -3137,6 +3334,8 @@ async fn answer(
         adm.finish("answered", admission_commits(rep.version, &rep.peer_auth));
         record_answer(spool, &rep);
         spool.note_givers(peer, &rep.custody_given);
+        let wanted = wanted.into_inner().unwrap_or_else(|p| p.into_inner());
+        spool.record_transit(store, &wanted, &rep.custody_given);
         last_call.insert(peer.to_string(), std::time::Instant::now());
         Duration::from_secs(600)
     };
@@ -3193,8 +3392,9 @@ fn record_call(
     for e in &rep.custody_given {
         jlog(
             &glog,
-            serde_json::json!({"peer": peer, "fp": e.fp, "status": e.status as u8,
-                "repeat": e.repeat, "direction": "pulled", "peer_auth": rep.peer_auth}),
+            serde_json::json!({"peer": peer, "fp": e.fp, "size": e.size,
+                "status": e.status as u8, "repeat": e.repeat, "direction": "pulled",
+                "peer_auth": rep.peer_auth}),
         );
     }
 }
@@ -3227,7 +3427,8 @@ async fn call_peer(
     let adm = Admission::new(spool, store, peer);
     let admit = |e: &wire::OfferEntry| adm.admit(e);
     let check = |e: &wire::OfferEntry, d: &[u8]| adm.check(e, d);
-    let wants = |e: &wire::OfferEntry| spool.wants(e);
+    let wanted = std::sync::Mutex::new(Vec::new());
+    let wants = |e: &wire::OfferEntry| spool.wants_noting(e, &wanted);
     let inbox = Inbox {
         select: &wants,
         ..Inbox::admitting(store, &admit).checking(&check)
@@ -3241,6 +3442,8 @@ async fn call_peer(
     };
     adm.finish("pulled", admission_commits(rep.version, &rep.peer_auth));
     record_call(spool, peer, &names, &items, &rep);
+    let wanted = wanted.into_inner().unwrap_or_else(|p| p.into_inner());
+    spool.record_transit(store, &wanted, &rep.custody_given);
     log(
         "station",
         &format!(
