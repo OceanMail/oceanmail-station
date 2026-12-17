@@ -927,6 +927,7 @@ async fn pair(
             json!({
                 "device_id": device.device_id,
                 "station_id": state.registry.station_id,
+                "label": device.label,
                 "permissions": device.permissions,
             }),
             StatusCode::CREATED,

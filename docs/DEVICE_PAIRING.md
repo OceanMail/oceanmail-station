@@ -19,7 +19,8 @@ the account holder's mail credential (§4) and the submission-account binding
 2. **Pair.** The device generates an Ed25519 key pair and sends
    `POST /api/v1/devices/pair` `{"code", "public_key" (64 hex), "label"}`.
    The Station stores device id, public key, label and the permissions named
-   on the code; with none named, the device has **no permissions**.
+   on the code; with none named, the device has **no permissions**. The 201
+   answer is `{"device_id", "station_id", "label", "permissions"}`.
    The `device_paired` event records which key was paired and where the
    request came from (see "Confirming the right device paired").
    **Resuming (station #146).** The same code with the same public key,

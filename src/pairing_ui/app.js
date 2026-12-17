@@ -162,8 +162,23 @@ async function store(mode, action) {
 const loadDevice = () => store("readonly", (s) => s.get(DB_RECORD));
 const saveDevice = (record) => store("readwrite", (s) => s.put(record, DB_RECORD));
 const forgetDevice = () => store("readwrite", (s) => s.delete(DB_RECORD));
-const loadPending = (code) => store("readonly", (s) => s.get(DB_PENDING + code));
-const savePending = (pending) => store("readwrite", (s) => s.put(pending, DB_PENDING + pending.code));
+// The fresh pending key already saved for this code, or else `candidate`,
+// saved now. One read-write transaction, so two tabs pairing with the same
+// code at once end up with one key (#518 review).
+const claimPending = (candidate) =>
+  store("readwrite", (s) => {
+    const out = { result: candidate };
+    const get = s.get(DB_PENDING + candidate.code);
+    get.onsuccess = () => {
+      const p = get.result;
+      if (p && p.pending === true && p.stationId === candidate.stationId && p.privateKey && freshPending(p)) {
+        out.result = p;
+      } else {
+        s.put(candidate, DB_PENDING + candidate.code);
+      }
+    };
+    return out;
+  });
 const dropPending = (code) => store("readwrite", (s) => s.delete(DB_PENDING + code));
 // Every pending entry (the device record has no `pending` mark).
 const allPending = () =>
@@ -409,33 +424,23 @@ async function pair(event) {
     // the device it already made.
     let keys = null;
     try {
-      const pending = await loadPending(code);
-      if (pending && pending.stationId === stationId && pending.privateKey && freshPending(pending)) {
-        keys = pending;
-      }
+      const fresh = await newKeyPair();
+      keys = await claimPending({
+        pending: true,
+        stationId,
+        code,
+        label,
+        privateKey: fresh.privateKey,
+        publicKey: fresh.publicKey,
+        savedAt: Date.now(),
+      });
     } catch (e) {
-      keys = null;
-    }
-    if (!keys) {
-      try {
-        keys = await newKeyPair();
-        await savePending({
-          pending: true,
-          stationId,
-          code,
-          label,
-          privateKey: keys.privateKey,
-          publicKey: keys.publicKey,
-          savedAt: Date.now(),
-        });
-      } catch (e) {
-        say(
-          "pair-error",
-          "This browser could not make or save a device key, so the code was not used. " +
-            "Leave private browsing or free some storage, then try again with the same code."
-        );
-        return;
-      }
+      say(
+        "pair-error",
+        "This browser could not make or save a device key, so the code was not used. " +
+          "Leave private browsing or free some storage, then try again with the same code."
+      );
+      return;
     }
     const raw = await crypto.subtle.exportKey("raw", keys.publicKey);
     const r = await call("POST", ROUTES.pair, { code, public_key: hex(raw), label });
@@ -462,7 +467,8 @@ async function pair(event) {
     const record = {
       stationId,
       deviceId: r.data.device_id,
-      label,
+      // A resumed pairing keeps the name the Station already has.
+      label: typeof r.data.label === "string" ? r.data.label : label,
       privateKey: keys.privateKey,
       publicKey: keys.publicKey,
       pairedAt: Date.now(),

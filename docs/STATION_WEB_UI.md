@@ -238,7 +238,10 @@ pairing code) before the browser will open the page.
    sends only the raw public key to `POST /api/v1/devices/pair`, and on 201
    replaces that code's pending entry with the device record (key pair,
    device id and Station id) in one transaction; another code's pending
-   entry (another tab) is left alone. A 403 drops the code's pending entry,
+   entry (another tab) is left alone. The key is taken or saved in one
+   read-write transaction, so two tabs pairing with the same code use one
+   key, and the device name saved is the one the Station answers with (a
+   resumed pairing keeps its first name). A 403 drops the code's pending entry,
    and one older than the code's 5 minutes is never used again and is
    dropped at the next page load. If that save fails, the page says to press
    Pair again with the same code: the saved key is sent again, and the

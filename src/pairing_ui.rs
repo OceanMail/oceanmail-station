@@ -655,23 +655,38 @@ const $ = (id) => nodes[id] || (nodes[id] = make(id));
 // when it completes, and aborts as a whole when `failWrite(key)` says so.
 const data = new Map();
 let failWrite = () => false;
+let turn = Promise.resolve();
 const indexedDB = {
   open() {
     const req = {};
     const db = {
       close() {},
+      // Transactions run one at a time, as IndexedDB runs overlapping
+      // read-write transactions on one store: each sees the last one's
+      // commit. Requests run in order when the transaction gets its turn,
+      // each onsuccess before the next request.
       transaction() {
-        const staged = new Map(data);
+        let staged = null;
         const writes = [];
+        const ops = [];
         const tx = {};
-        const request = (result) => ({ result });
+        const request = (fn) => {
+          const req = {};
+          ops.push(() => {
+            req.result = fn();
+            if (req.onsuccess) req.onsuccess();
+          });
+          return req;
+        };
         tx.objectStore = () => ({
-          get: (k) => request(staged.get(k)),
-          getAll: () => request([...staged.values()]),
-          put: (v, k) => { writes.push(k); staged.set(k, v); return request(k); },
-          delete: (k) => { writes.push(k); staged.delete(k); return request(undefined); },
+          get: (k) => request(() => staged.get(k)),
+          getAll: () => request(() => [...staged.values()]),
+          put: (v, k) => request(() => { writes.push(k); staged.set(k, v); return k; }),
+          delete: (k) => request(() => { writes.push(k); staged.delete(k); }),
         });
-        setTimeout(() => {
+        turn = turn.then(() => new Promise((done) => setTimeout(() => {
+          staged = new Map(data);
+          while (ops.length) ops.shift()();
           if (writes.some((k) => failWrite(k))) {
             tx.error = { name: "QuotaExceededError" };
             tx.onabort();
@@ -680,7 +695,8 @@ const indexedDB = {
             for (const [k, v] of staged) data.set(k, v);
             tx.oncomplete();
           }
-        }, 0);
+          done();
+        }, 0)));
         return tx;
       },
     };
@@ -728,12 +744,18 @@ async function submit() {
   // Another tab saved a key for another code meanwhile (#518 review).
   const otherTab = { pending: true, stationId: "station-a", code: "FGHJK67890", label: "Phone", savedAt: Date.now() };
   data.set("pending:FGHJK67890", otherTab);
-  // 3. Same code again, storage back: the same key is sent, and the device
-  //    is saved under that key; this code's pending entry is gone, the
-  //    other tab's stays.
+  // 3. Same code again, storage back, another name typed: the same key is
+  //    sent, and the device is saved under that key with the Station's
+  //    name; this code's pending entry is gone, the other tab's stays.
   failWrite = () => false;
-  answers = [[201, { device_id: "dev-1", station_id: "station-a" }]];
-  out.resumed = await submit();
+  answers = [[201, { device_id: "dev-1", station_id: "station-a", label: "Bridge tablet" }]];
+  $("code").value = "abcde-12345";
+  $("label").value = "Renamed";
+  calls.length = 0;
+  await ctx.pair({ preventDefault() {} });
+  out.resumed = { error: $("pair-error").textContent, posts: pairCalls().map((c) => c.body.public_key) };
+  out.resumed.label = data.get("current") && data.get("current").label;
+  out.resumed.shownLabel = $("paired-label").textContent;
   const rec = data.get("current");
   out.resumed.stored = [...data.keys()].sort();
   out.resumed.deviceId = rec && rec.deviceId;
@@ -768,6 +790,15 @@ async function submit() {
   await ctx.pair({ preventDefault() {} });
   out.stale = { first: staleKey, second: pairCalls()[0].body.public_key,
                 fresh: Date.now() - data.get("pending:ABCDE12345").savedAt < 60000 };
+  // 6. Two submissions of one code at once (two tabs): one key for both.
+  data.clear();
+  answers = [[500, {}], [500, {}]];
+  calls.length = 0;
+  $("code").value = "hjkmn-12345";
+  $("label").value = "Tab";
+  await Promise.all([ctx.pair({ preventDefault() {} }), ctx.pair({ preventDefault() {} })]);
+  out.sameCode = { keys: [...new Set(pairCalls().map((c) => c.body.public_key))].length,
+                   posts: pairCalls().length, stored: [...data.keys()] };
   process.stdout.write(JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });
 "##;
@@ -839,6 +870,8 @@ async function submit() {
         assert_eq!(r["deviceId"], "dev-1");
         assert_eq!(r["savedKey"], key);
         assert_eq!(r["paired"], "dev-1");
+        assert_eq!(r["label"], "Bridge tablet", "the Station's name wins");
+        assert_eq!(r["shownLabel"], "Bridge tablet");
         assert_eq!(r["error"], "");
         assert_eq!(r["button"], false);
 
@@ -850,6 +883,13 @@ async function submit() {
         assert_ne!(other[0].as_str().unwrap(), key);
         assert_eq!(o["currentKept"], true);
         assert_eq!(o["stored"], serde_json::json!(["current"]));
+
+        // Two submissions of one code at once share one saved key.
+        assert_eq!(
+            out["sameCode"],
+            serde_json::json!({"keys": 1, "posts": 2, "stored": ["pending:HJKMN12345"]}),
+            "{out}"
+        );
 
         // A pending key past the code's lifetime is replaced, not reused.
         let st = &out["stale"];
