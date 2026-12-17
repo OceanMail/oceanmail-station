@@ -46,7 +46,7 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
         )
         output.mkdir(parents=True)
         state = GitState(repository, options.base)
-        verify(state)
+        verify(state, output / 'rust-inventory')
         write(
             output / 'provenance.json',
             {
