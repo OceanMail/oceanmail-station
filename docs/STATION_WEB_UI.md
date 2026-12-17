@@ -177,7 +177,7 @@ indicator has a `state`: `observed`, `no_record`, `not_configured`,
 | Indicator | Source | Notes |
 |---|---|---|
 | Internet | none | No reachability observer exists. The Station contacts no outside host; the bar shows NOT YET. |
-| Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. |
+| Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. After a failed poll the views show the kept reading as STALE with its age (below). |
 | Grid | newest record in the OCP spool's `custody-received.jsonl` / `custody-given.jsonl` | A named **proxy** (`ocp_spool_latest_custody_proxy`), any custody status; shown as `last custody record HH:MMZ`, or `not reported`. Not proof of contact. Hand-off to Postfix is local and does not count. GRID/CONTROL peer observation is not implemented. |
 | Queued | background Postfix queue observer | Count at the last successful poll; the route never runs `postqueue` itself. |
 
@@ -186,9 +186,13 @@ network/status bar" and "Background communications UX". Out of scope here:
 Grid budgets and credits, transfer progress, trusted time, location and
 registry versions (later slices).
 
-Each panel is marked **REAL** (live Station data), **EMPTY** (real source,
-nothing recorded yet), **NOT YET** (no Station source yet) or **UNAVAILABLE**
-(the route refused or failed). Radio and queue state are never shown as
+Each panel is marked **REAL** (live Station data), **STALE** (an older
+reading kept after a failed poll), **EMPTY** (real source, nothing recorded
+yet), **NOT YET** (no Station source yet) or **UNAVAILABLE** (the route
+refused or failed). The Radio tile, panel and Watch cell show the last
+reading as STALE once a rigctld poll fails, with its age, for example "Last
+heard 7 min ago: 14.105 MHz USB · RX", so frequency and TX/RX are never
+shown as current; the next good poll makes it REAL again (station #531). Radio and queue state are never shown as
 evidence that a message was sent, delivered or read (see `AGENTS.md`,
 Evidence truthfulness).
 
