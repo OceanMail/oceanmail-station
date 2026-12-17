@@ -319,7 +319,9 @@ def progress_table(rows):
             r["run_id"], r["profile"], r["workload"], r["seed"],
             "–" if not r["drop_at"] else "%d%%" % int(r["drop_at"] * 100),
             v(r["progress_caller_sent"]), v(r["progress_responder_sent"]), v(r["progress_frames_on_link"]),
-            v(r["progress_bytes_on_link"]), v(r["progress_extra_reverse_turns_max"])))
+            v(r["progress_bytes_on_link"]),
+            "unknown (%s)" % r["progress_missing_summaries"] if r.get("progress_missing_summaries")
+            else v(r["progress_extra_reverse_turns_max"])))
     return out
 
 
@@ -630,6 +632,8 @@ def main():
             "late_blocks": late_blocks(r),
             # station #329; absent in results written before it: shown as "–"
             **{"progress_" + k: (r.get("progress") or {}).get(k) for k in PROGRESS_FIELDS},
+            # station #135: why the bound is unknown (a session summary missing)
+            "progress_missing_summaries": "; ".join((r.get("progress") or {}).get("missing_summaries") or []) or None,
             # station #312; absent in results written before it
             "hops": r.get("hops"), "return_workload": r.get("return_workload"),
             "return_completion": r.get("return_completion"),

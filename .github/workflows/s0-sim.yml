@@ -110,6 +110,16 @@ jobs:
             exit 1; }
       - name: Build Rust oceanmail-ocp
         run: cargo build --release --locked --bin oceanmail-ocp
+      - name: Item bytes over s0-corpus-1 through the Station binary (gate CMP-1, CMP-2, CMP-7)
+        # No channel: item bytes depend on the corpus and the encoder only.
+        # Fails on a CMP-1 round-trip failure. CMP-2 and CMP-7 are reported
+        # (items/items.md in the artifact), not enforced (station #548).
+        run: |
+          mkdir -p "$RUNNER_TEMP/s0res/items"
+          python3 lab/s0-sim/summarize.py --items --ocp-bin "$PWD/target/release/oceanmail-ocp" --seeds 1-5 \
+            --json "$RUNNER_TEMP/s0res/items/items.json" --md "$RUNNER_TEMP/s0res/items/items.md" >/dev/null
+          cat "$RUNNER_TEMP/s0res/items/items.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); bad=[k for k,v in r['summary'].items() if not v['round_trip_ok']]; assert not bad, ('CMP-1 round trip failed', bad); assert all(v['v2_modeled']==0 for v in r['summary'].values()), 'some v2 items were modeled, not made by the binary'" "$RUNNER_TEMP/s0res/items/items.json"
       - name: OCP 0.2 two-way over the simulated channel (Rust both sides, good, small each way)
         run: |
           set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
