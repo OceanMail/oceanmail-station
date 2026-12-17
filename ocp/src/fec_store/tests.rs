@@ -721,3 +721,99 @@ fn kill_and_restart_keeps_the_shards() {
     assert!(listing(&dir).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+const SINK_MARK: &str = "OCP-FEC-STORE-IN-SINK";
+
+/// Child of [`a_crash_inside_deliver_rebuilds_the_item_at_the_next_open`]:
+/// take all K shards and die inside `deliver`, before the sink commits.
+#[cfg(unix)]
+#[test]
+#[ignore = "run by a_crash_inside_deliver_rebuilds_the_item_at_the_next_open in a child process"]
+fn crash_in_sink_child() {
+    let Ok(dir) = std::env::var(KILL_DIR) else {
+        return;
+    };
+    let frames = Encoder::new(&item(1000, 13), T, CAP)
+        .unwrap()
+        .original_frames();
+    let mut sink = Sink::default();
+    let mut store = open(Path::new(&dir), ShardStoreConfig::default(), NOW, &mut sink);
+    for f in &frames[..9] {
+        take(&mut store, f, NOW, &mut sink);
+    }
+    let _ = store.ingest(&frames[9], NOW, &mut |_: &Rebuilt| {
+        println!("{SINK_MARK}");
+        std::process::abort()
+    });
+    unreachable!("the sink aborts");
+}
+
+/// Station #144: the completing shard is on disk before `deliver` runs, so
+/// a crash inside `deliver` (before the sink commits) loses nothing: the
+/// next open rebuilds the item from the K stored shards and delivers it.
+#[cfg(unix)]
+#[test]
+fn a_crash_inside_deliver_rebuilds_the_item_at_the_next_open() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    let dir = temp_dir("fecstore-sink-crash");
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "fec_store::tests::crash_in_sink_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .args(["--test-threads", "1"])
+        .env(KILL_DIR, &dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.signal(), Some(6), "{:?}", out.status);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(SINK_MARK));
+
+    let data = item(1000, 13);
+    let frames = Encoder::new(&data, T, CAP).unwrap().original_frames();
+    assert_eq!(
+        log_frames(&key_file(&dir)),
+        frames,
+        "all K shards, the completing one included, are on disk"
+    );
+    let mut sink = Sink::default();
+    let store = open(&dir, ShardStoreConfig::default(), NOW + 60, &mut sink);
+    assert_eq!(sink.0.len(), 1);
+    assert_eq!(sink.0[0].fp, fingerprint(&data));
+    assert_eq!(sink.0[0].data, data);
+    assert_eq!((store.partials(), store.held()), (0, 0));
+    assert!(listing(&dir).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Station #144: a completing shard that cannot be written does not stop
+/// the delivery, and a delivered item leaves nothing behind.
+#[test]
+fn a_completing_shard_that_cannot_be_written_is_still_delivered() {
+    let dir = temp_dir("fecstore-complete-unwritable");
+    let data = item(60, 19);
+    let frames = Encoder::new(&data, T, CAP).unwrap().original_frames();
+    assert_eq!(frames.len(), 1);
+    let name = format!(
+        "{}-60-100.shards",
+        fingerprint(&data)[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    fs::create_dir_all(dir.join(&name).join("x")).unwrap();
+    let mut sink = Sink::default();
+    let mut store = open(&dir, ShardStoreConfig::default(), NOW, &mut sink);
+    assert!(matches!(
+        take(&mut store, &frames[0], NOW, &mut sink),
+        Ingest::Complete(_)
+    ));
+    assert_eq!(sink.0.len(), 1);
+    assert_eq!(sink.0[0].data, data);
+    assert_eq!((store.partials(), store.held()), (0, 0));
+    assert_eq!(listing(&dir), [name]);
+    let _ = fs::remove_dir_all(&dir);
+}

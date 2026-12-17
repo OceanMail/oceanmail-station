@@ -279,6 +279,76 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(out["failedTitle"], "Status not available");
     }
 
+    /// Station #531: after a failed poll the cached radio reading is
+    /// STALE with its age, never REAL, and a good poll makes it REAL again.
+    /// Dashboard, Details and Watch all take the radio from `radioState`.
+    /// Runs app.js in Node (`radioState` itself), as the test above.
+    #[test]
+    fn a_cached_radio_reading_is_stale_after_a_failed_poll() {
+        assert_eq!(APP_JS.matches("radioState(d.link.data, now)").count(), 2);
+        assert_eq!(APP_JS.matches("radioState(l, now)").count(), 1);
+        assert_eq!(APP_JS.matches("radioState(").count(), 4);
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+const stub = () => ({ setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+  querySelector() { return {}; }, classList: { toggle() {} } });
+const ctx = {
+  document: { getElementById: stub, addEventListener() {}, createElement: stub,
+    createTextNode(t) { return { t }; }, body: { classList: { toggle() {} } } },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, window: { addEventListener() {} }, Node: function () {},
+  setInterval() {}, fetch() { return new Promise(() => {}); }, console,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const snap = { frequency_hz: 14105000, mode: "USB", ptt_active: false, observed_at_unix: 1000 };
+const link = (radio) => ({ radio: Object.assign({ rigctld_address: "127.0.0.1:4532" }, radio) });
+const now = 1000 + 7 * 60;
+process.stdout.write(JSON.stringify({
+  real: ctx.radioState(link({ last_snapshot: snap }), now),
+  stale: ctx.radioState(link({ last_snapshot: snap, last_error: "timeout" }), now),
+  recovered: ctx.radioState(link({ last_snapshot: Object.assign({}, snap, { observed_at_unix: now }) }), now),
+  never: ctx.radioState(link({ last_error: "refused" }), now),
+  waiting: ctx.radioState(link({}), now),
+  unconfigured: ctx.radioState({ radio: { rigctld_address: null } }, now),
+}));
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        let state = |k: &str| {
+            (
+                out[k]["kind"].as_str().unwrap().to_string(),
+                out[k]["text"].as_str().unwrap().to_string(),
+            )
+        };
+        let reading = "14.105 MHz USB · RX";
+        assert_eq!(state("real"), ("real".into(), reading.into()));
+        assert_eq!(
+            state("stale"),
+            ("stale".into(), format!("Last heard 7 min ago: {reading}"))
+        );
+        assert_eq!(state("recovered"), ("real".into(), reading.into()));
+        assert_eq!(
+            state("never"),
+            ("error".into(), "Radio not answering".into())
+        );
+        assert_eq!(
+            state("waiting"),
+            ("empty".into(), "Waiting for first radio poll".into())
+        );
+        assert_eq!(
+            state("unconfigured"),
+            ("empty".into(), "Radio not configured".into())
+        );
+        // The STALE tag and its styles exist for every place the kind lands.
+        assert!(APP_JS.contains(r#"stale: msg("STALE")"#));
+        for class in [".tag-stale", ".tile-stale", ".cell-stale"] {
+            assert!(STYLE_CSS.contains(class), "{class}");
+        }
+    }
+
     /// Runs `harness` in Node with messages.js and app.js on its stdin
     /// (one script) and returns the JSON
     /// it prints. `None` when `node` is missing locally; in CI (`CI` set) a
@@ -498,7 +568,7 @@ const d = {
   health: ok("/api/v1/health", { status: "ok" }),
   station: ok("/api/v1/station", { service_version: "0.2.0" }),
   link: ok("/api/v1/link", { radio: { rigctld_address: "127.0.0.1:4532", last_error: "timeout",
-    last_snapshot: { frequency_hz: 14105000, mode: "PKTUSB", ptt_active: false }, last_success_at_unix: now - 30 },
+    last_snapshot: { frequency_hz: 14105000, mode: "PKTUSB", ptt_active: false, observed_at_unix: now - 30 }, last_success_at_unix: now - 30 },
     warnings: ["custody-given.jsonl has 1 unreadable line"] }),
   queue: ok("/api/v1/queues/outbound", { entries: [{ arrival_time_unix: now - 600 }, { arrival_time_unix: now - 60 }] }),
   history: ok("/api/v1/queues/outbound/history", { jobs: [] }),
@@ -533,7 +603,10 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(tile(0), ("#overview", "Station REALAnswering0.2.0"));
         assert_eq!(tile(1).0, "#overview");
         assert!(
-            tile(1).1.starts_with("Radio REAL14.105 MHz PKTUSB · RX"),
+            // A failed poll (last_error) marks the cached reading STALE (#531).
+            tile(1)
+                .1
+                .starts_with("Radio STALELast heard 30 s ago: 14.105 MHz PKTUSB · RX"),
             "{}",
             tile(1).1
         );

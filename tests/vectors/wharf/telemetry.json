@@ -1,0 +1,46 @@
+{
+  "contract": "docs/STATION_WHARF_CONTRACT.md section 5.2",
+  "steps": [
+    {"setup": "register", "call_sign": "wdx1234", "key": "key1"},
+    {"name": "a batch is stored and acknowledged",
+     "as": "key1",
+     "request": {"method": "POST", "path": "/v0/station/telemetry", "body": {"events": [
+       {"seq": 1, "occurred_at": "2026-12-10T10:00:00Z", "kind": "link.up", "data": {"peer": "wdx5678"}},
+       {"seq": 2, "occurred_at": "2026-12-10T10:05:00Z", "kind": "radio.tx_minutes", "data": {"minutes": 3}}]}},
+     "response": {"status": 200, "body": {"accepted": 2, "duplicates": 0, "acked_through": 2}}},
+    {"name": "a repeat is counted as duplicates and the cursor stands",
+     "as": "key1",
+     "request": {"method": "POST", "path": "/v0/station/telemetry", "body": {"events": [
+       {"seq": 2, "occurred_at": "2026-12-10T10:05:00Z", "kind": "radio.tx_minutes", "data": {"minutes": 3}}]}},
+     "response": {"status": 200, "body": {"accepted": 0, "duplicates": 1, "acked_through": 2}}},
+    {"name": "after a gap the cursor waits for the missing event",
+     "as": "key1",
+     "request": {"method": "POST", "path": "/v0/station/telemetry", "body": {"events": [
+       {"seq": 4, "occurred_at": "2026-12-10T10:15:00Z", "kind": "link.down", "data": {}}]}},
+     "response": {"status": 200, "body": {"accepted": 1, "duplicates": 0, "acked_through": 2}}},
+    {"as": "key1",
+     "request": {"method": "POST", "path": "/v0/station/telemetry", "body": {"events": [
+       {"seq": 3, "occurred_at": "2026-12-10T10:10:00Z", "kind": "link.up", "data": {}}]}},
+     "response": {"status": 200, "body": {"accepted": 1, "duplicates": 0, "acked_through": 4}}},
+    {"name": "one bad event refuses the whole batch",
+     "as": "key1",
+     "request": {"method": "POST", "path": "/v0/station/telemetry", "body": {"events": [
+       {"seq": 5, "occurred_at": "2026-12-10T10:20:00Z", "kind": "link.up", "data": {}},
+       {"seq": 6, "occurred_at": "2026-12-10T10:20:00Z", "kind": "Link-Up", "data": {}}]}},
+     "response": {"status": 422, "body": {"error": "<text>"}}},
+    {"name": "so its good event was not stored",
+     "as": "key1",
+     "request": {"method": "POST", "path": "/v0/station/telemetry", "body": {"events": [
+       {"seq": 5, "occurred_at": "2026-12-10T10:20:00Z", "kind": "link.up", "data": {}}]}},
+     "response": {"status": 200, "body": {"accepted": 1, "duplicates": 0, "acked_through": 5}}},
+    {"name": "data must be an object",
+     "as": "key1",
+     "request": {"method": "POST", "path": "/v0/station/telemetry", "body": {"events": [
+       {"seq": 6, "occurred_at": "2026-12-10T10:25:00Z", "kind": "link.up", "data": 7}]}},
+     "response": {"status": 422, "body": {"error": "<text>"}}},
+    {"name": "an empty batch is refused",
+     "as": "key1",
+     "request": {"method": "POST", "path": "/v0/station/telemetry", "body": {"events": []}},
+     "response": {"status": 422, "body": {"error": "<text>"}}}
+  ]
+}
