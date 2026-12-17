@@ -6090,35 +6090,37 @@ mod inbound_limits_tests {
         }
     }
 
-    /// Codex P2 on #509: an onward queue that can't be read fails the
-    /// share check instead of counting as empty.
+    /// Codex P2 on #509: an unreadable `SPOOL/out` fails the share check
+    /// instead of counting as empty. (`Spool::peers` returns no peers for
+    /// it, which is what the old loop relied on.)
     #[test]
     fn unreadable_onward_queue_refuses_relay_items() {
         use std::os::unix::fs::PermissionsExt;
         let (sp, store) = local_spool("relayu", only(|l| l.relay_bytes = 1 << 20));
-        let out = sp.out("next");
-        fs::create_dir_all(&out).unwrap();
-        fs::set_permissions(&out, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&out).is_ok() {
-            // Running as root: permissions don't bind, nothing to test.
-            fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
-            let _ = fs::remove_dir_all(&sp.root);
-            return;
+        let out_root = sp.root.join("out");
+        fs::create_dir_all(sp.out("next")).unwrap();
+        // Search but no read: the peer directory is still reachable, the
+        // listing of `SPOOL/out` is not.
+        fs::set_permissions(&out_root, fs::Permissions::from_mode(0o100)).unwrap();
+        let readable = fs::read_dir(&out_root).is_ok();
+        if !readable {
+            assert!(sp.peers().is_empty(), "the case Codex flagged");
+            let next = mail(&["w@far.test"], 10);
+            let adm = Admission::new(&sp, &store, "P");
+            assert!(!adm.check(&entry(&next), &next));
+            let local = mail(&["bob@here.test"], 10);
+            assert!(
+                adm.check(&entry(&local), &local),
+                "local mail is not checked"
+            );
+            adm.record_refusals("answered");
+            assert!(refused(&sp)[0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("cannot read the inbound store"));
         }
-        let next = mail(&["w@far.test"], 10);
-        let adm = Admission::new(&sp, &store, "P");
-        assert!(!adm.check(&entry(&next), &next));
-        let local = mail(&["bob@here.test"], 10);
-        assert!(
-            adm.check(&entry(&local), &local),
-            "local mail is not checked"
-        );
-        adm.record_refusals("answered");
-        assert!(refused(&sp)[0]["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("cannot read the inbound store"));
-        fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
+        // As root permissions don't bind and there is nothing to test.
+        fs::set_permissions(&out_root, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&sp.root);
     }
 
