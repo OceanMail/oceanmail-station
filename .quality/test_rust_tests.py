@@ -207,6 +207,24 @@ class RustInventory(unittest.TestCase):
             with self.assertRaisesRegex(ReportError, 'Cargo features'):
                 _ = inventory(root, work / 'target', environment(work))
 
+    def test_custom_harness_needs_a_reviewed_policy(self) -> None:
+        # Its binary is its own main: listing it would run it, and empty
+        # output would read as a measured target with no tests.
+        for table in (
+            '[lib]\nharness = false\n',
+            '[[test]]\nname = "custom"\npath = "tests/custom.rs"\nharness = false\n',
+        ):
+            with self.subTest(table), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / 'repo'
+                root.mkdir()
+                _ = crate(root)
+                (root / 'tests').mkdir()
+                _ = (root / 'tests/custom.rs').write_text('fn main() {}\n')
+                _ = (root / 'Cargo.toml').write_text(MANIFEST + '\n' + table)
+                work = Path(directory) / 'work'
+                with self.assertRaisesRegex(ReportError, 'harness = false'):
+                    _ = inventory(root, work / 'target', environment(work))
+
     def test_compile_failure_is_not_an_empty_inventory(self) -> None:
         self.check(
             {'src/lib.rs': LIB + '\nfn broken( {}\n'}, 'inventory command failed'

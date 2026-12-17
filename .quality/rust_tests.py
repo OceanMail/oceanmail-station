@@ -9,10 +9,10 @@ its own list. A test's identity is (package, target kind, target, module path).
 Scope is fail-closed. A build or listing that fails, or a listing in an unknown
 format, is a setup failure, never an empty inventory. Every tracked `.rs` file
 of a workspace member must be read by rustc for some target, so an orphaned
-module cannot hold tests nobody measures. Cargo features fail until a reviewed
-feature matrix exists. A `.rs` file outside the workspace (for example a
-separate fuzz crate) is unmeasured: it fails if it carries a test-like
-attribute. Doctests are not inventoried.
+module cannot hold tests nobody measures. Cargo features and `harness = false`
+targets fail until a reviewed matrix or policy exists. A `.rs` file outside the
+workspace (for example a separate fuzz crate) is unmeasured: it fails if it
+carries a test-like attribute. Doctests are not inventoried.
 
 Building runs build scripts and proc macros, and listing runs each compiled test
 binary with `--list`. This has the same trust as the build itself. The scanner
@@ -26,6 +26,8 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tarfile
+import tomllib
+from typing import cast
 
 from diagnostics import ReportError, require
 from execution_policy import environment, reject_external_cargo_config
@@ -128,6 +130,30 @@ def dep_inputs(artifacts: list[list[str]], tree: Path) -> set[str]:
     return found
 
 
+def custom_harness(manifest: Path) -> bool:
+    """Whether any target opts out of libtest. `cargo metadata` omits harness.
+
+    Such a target's binary is its own `main`: listing it would run test code,
+    and an empty output would read as a measured target with no tests.
+    """
+    try:
+        data = tomllib.loads(manifest.read_text())
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise ReportError('cannot read Cargo manifest: ' + str(manifest)) from exc
+    targets: list[object] = [data.get('lib', {})]
+    for table in ('bin', 'test', 'bench', 'example'):
+        entries: object = data.get(table, [])
+        if isinstance(entries, list):
+            targets.extend(cast(list[object], entries))
+        else:
+            targets.append(entries)
+    return any(
+        isinstance(t, dict)
+        and cast(dict[str, object], t).get('harness', True) is not True
+        for t in targets
+    )
+
+
 def listing(executable: str, cwd: Path, env: dict[str, str]) -> set[str]:
     names: set[str] = set()
     for line in run(
@@ -164,6 +190,11 @@ def inventory(tree: Path, target_dir: Path, env: dict[str, str]) -> Inventory:
             'Cargo features need a reviewed test-inventory matrix: ' + package['name'],
         )
         names[package['id']] = package['name']
+        require(
+            not custom_harness(Path(package['manifest_path'])),
+            'harness = false needs a reviewed test-inventory policy: '
+            + package['name'],
+        )
         manifest = Path(package['manifest_path']).resolve().parent
         members.add(manifest.relative_to(tree.resolve()).as_posix())
     output = run(

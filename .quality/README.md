@@ -93,10 +93,15 @@ module path). Parameterized attributes, other test macros, macro-generated tests
 and same-named tests in different modules are all counted, and comments or
 strings cannot fake one. Scope fails closed: a failed build or an unknown listing
 format is a setup failure; a member `.rs` file that rustc never reads (an
-orphaned module) fails; Cargo features fail until a reviewed feature matrix
-exists; and a `.rs` file outside the workspace (such as `ocp/fuzz`) fails if it
-has a test-like attribute. Doctests are not inventoried. Building runs build
+orphaned module) fails; Cargo features and `harness = false` targets fail until
+a reviewed matrix or policy exists; and a `.rs` file outside the workspace (such
+as `ocp/fuzz`) fails if it has a test-like attribute. Doctests are not inventoried. Building runs build
 scripts and proc macros, and listing runs the test binaries with `--list`.
+The target kind (the first `crate-type`) is part of the identity, so reordering
+a lib's `crate-type` reads as removing its tests. A platform-gated module such
+as `#[cfg(windows)] mod x;` is never read on the Linux runner and fails as
+orphaned. A base that does not build fails as a setup error. All three fail
+closed.
 Keeping a test name does not prove its assertions are unchanged.
 
 The ratchet requires a fresh advisory DB fetch and checks completion/index output
