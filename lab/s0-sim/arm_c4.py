@@ -396,13 +396,16 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
     rust = _caller_sessions(sender_logs)
     sessions = []
     for start, end, bye in _caller_windows(c_ev):
-        runs, last = 0, None
+        runs, last, run_starts = 0, None, []
         for t, side in starts:
             if start <= t <= end and side != last:
                 runs += 1
                 last = side
-        s = {"turnarounds": runs, "caller_disconnected": bye, "end": None, "version": None,
-             "progress": None, "progress_turns": None, "turnarounds_without_progress": None, "check": None}
+                run_starts.append([round(t - start, 2), side])
+        # turn_starts: [seconds after CONNECTED, side] of each run (station #330)
+        s = {"turnarounds": runs, "turn_starts": run_starts, "caller_disconnected": bye, "end": None,
+             "version": None, "progress": None, "progress_turns": None, "turnarounds_without_progress": None,
+             "check": None}
         sod = time.gmtime(start)
         sod = sod.tm_hour * 3600 + sod.tm_min * 60 + sod.tm_sec + (start % 1)
         for i, (r_sod, r_end, r_ver, r_prog) in enumerate(rust):
@@ -420,6 +423,48 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
             "failed": sum(1 for s in checked if s["check"] == "FAIL"),
             "max_checked": max((s["turnarounds"] for s in checked), default=None),
             "progress_turns_max": max((s["progress_turns"] for s in checked), default=None)}
+
+
+def resume_wait(rp, ta):
+    """Station #330 (ocp-draft section 7.5, speculative resume): for each
+    mid-item resume of `resume_points` (`rp`, one receiver's captures), how
+    long the session took from the caller's CONNECTED to the turn that
+    carried the first resumed ITEM, and how many turnarounds came before it.
+
+    `ta` is that hop's `turnarounds()` result. Capture sessions and calls are
+    matched in order; if their counts differ nothing is matched (`matched`
+    False). Without speculative resume the caller sends ITEM only after the
+    responder's WANT, so the ITEM turn is the caller's first turn after a
+    responder turn. `saving_max_s` is the time from the caller's first turn to
+    that one: the most a speculative resume, which sends ITEM in the first
+    turn, could save (it saves `turnarounds_before_item` turnarounds). Times
+    are the TNC transmit-buffer reports (see the turnaround comment above):
+    when a side started writing, not when its bytes reached the other side.
+    A write can fall between two reports and go unseen, so the ITEM turn is
+    only named when the first turn seen is the caller's (its HELLO/OFFER)
+    and the responder's CUSTODY turn after the ITEM was seen too (at least
+    four turns): a missed WANT or ITEM report merges two turns of one side
+    and leaves three, where the third would be the BYE. Otherwise the three
+    values are None. A missed report in a session that carries more items
+    after the resumed one can still go undetected."""
+    calls = (ta or {}).get("sessions") or []
+    out = {"matched": rp.get("sessions") == len(calls), "sessions": []}
+    if not out["matched"]:
+        return out
+    for r in rp.get("mid_item_resumes") or []:
+        runs = calls[r["session"] - 1].get("turn_starts") or []
+        # the caller speaks first; if its opening turn went unseen, or a WANT
+        # or ITEM report was missed (fewer than four turns), a later caller
+        # turn (the BYE, say) would pass for the ITEM turn
+        first = 0 if len(runs) >= 4 and runs[0][1] == "caller" else None
+        item = next((i for i, (_, side) in enumerate(runs)
+                     if side == "caller" and first is not None and i > first), None)
+        out["sessions"].append({
+            "session": r["session"], "fp": r["fp"][:8], "offset": r["offset"], "size": r["size"],
+            "connect_to_item_s": runs[item][0] if item is not None else None,
+            "turnarounds_before_item": item,
+            "saving_max_s": round(runs[item][0] - runs[first][0], 2) if item is not None else None})
+    return out
 
 
 _VERSION_LINE = re.compile(r"\[ocp-rs (send|recv|listen) [^]]*\] (.*)")
@@ -1003,6 +1048,10 @@ def main():
                 [os.path.join(dirs[names[h]], f) for f in sorted(os.listdir(dirs[names[h]]))
                  if f.startswith("sender-%d-" % h) and f.endswith(".log")])
             for h in range(len(names) - 1)}
+        # Station #330: what the watched hop's resumes waited before the ITEM
+        # turn (`rp` is that hop's receiver: N1 unless --drop-hop)
+        result["resume_wait"] = resume_wait(
+            rp, result["turnarounds"]["%s-%s" % (names[a.drop_hop], names[a.drop_hop + 1])])
         if a.peer_auth:
             result["peer_auth"] = peer_auth_cost(
                 a.peer_auth,
