@@ -565,10 +565,23 @@ pub fn load_evidence_trail_with_ocp(
     };
 
     // Station #113: join on the Postfix queue id (and arrival window) that
-    // `enqueue` recorded, and on the Message-ID when one is recorded.
+    // `enqueue` recorded, and on the Message-ID when one is recorded. Other
+    // jobs with the same queue id make an overlapping record ambiguous.
+    let other_arrivals: Vec<i64> = {
+        let mut stmt = db(connection.prepare(
+            "SELECT arrival_time_unix FROM observed_outbound_jobs\n\
+             WHERE queue_id = ?1 AND observation_id != ?2",
+        ))?;
+        let rows = db(stmt.query_map(params![queue_id, observation_id], |row| row.get(0)))?;
+        db(rows.collect::<Result<Vec<i64>, _>>())?
+    };
     let key = OcpKey {
         message_id: message_id.as_deref().unwrap_or(""),
-        queue: Some((queue_id.as_str(), arrival)),
+        queue: Some(QueueKey {
+            queue_id: queue_id.as_str(),
+            arrival,
+            other_arrivals: &other_arrivals,
+        }),
     };
     let ocp_matches = ocp.matches(&key);
     let mut steps = Vec::with_capacity(SPECS.len());
@@ -942,27 +955,44 @@ pub struct OcpRecord {
 }
 
 /// What a lookup joins spool records on: the observation's Message-ID (may
-/// be empty: none recorded) and, for an observation, its Postfix queue id
-/// and arrival time (station #113).
+/// be empty: none recorded) and, for an observation, its Postfix queue id,
+/// its arrival time and the arrival times of the other observed jobs with
+/// the same queue id (station #113).
 #[derive(Clone, Copy)]
 struct OcpKey<'a> {
     message_id: &'a str,
-    queue: Option<(&'a str, i64)>,
+    queue: Option<QueueKey<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct QueueKey<'a> {
+    queue_id: &'a str,
+    arrival: i64,
+    /// Other observed jobs that Postfix gave the same queue id.
+    other_arrivals: &'a [i64],
+}
+
+/// `at` lies in the arrival window of a job that arrived at `arrival`: the
+/// window submission binding uses.
+fn in_arrival_window(at: i64, arrival: i64) -> bool {
+    at >= arrival - crate::submission::WINDOW_BEFORE_ARRIVAL
+        && at <= arrival + crate::submission::WINDOW_AFTER_ARRIVAL
 }
 
 impl OcpKey<'_> {
     /// The record names this observation's queue id, and `enqueue` queued it
-    /// inside the observation's arrival window (the one submission binding
-    /// uses), since Postfix reuses queue ids. A record without an enqueue
-    /// time never joins: no guessing.
+    /// inside this observation's arrival window and no other observed job's
+    /// with that queue id: Postfix reuses queue ids, and a record two jobs
+    /// could own joins neither (as in submission binding). A record without
+    /// an enqueue time never joins: no guessing.
     fn queue_match(&self, r: &OcpRecord) -> bool {
-        let Some((queue_id, arrival)) = self.queue else {
+        let Some(q) = self.queue else {
             return false;
         };
-        r.queue_id.as_deref() == Some(queue_id)
+        r.queue_id.as_deref() == Some(q.queue_id)
             && r.enqueued_at_unix.is_some_and(|at| {
-                at >= arrival - crate::submission::WINDOW_BEFORE_ARRIVAL
-                    && at <= arrival + crate::submission::WINDOW_AFTER_ARRIVAL
+                in_arrival_window(at, q.arrival)
+                    && !q.other_arrivals.iter().any(|a| in_arrival_window(at, *a))
             })
     }
     fn message_id_match(&self, r: &OcpRecord) -> bool {
@@ -2489,6 +2519,54 @@ mod tests {
             let (recorded, records) = received(&[rec("ee55", extra.clone())]);
             assert!(!recorded && records.is_empty(), "{extra}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Station #113 review (B1): Postfix reused queue id ABC123 for a second
+    /// job 1000 s after the first. A record queued inside both arrival
+    /// windows could belong to either job, so it joins neither; one inside
+    /// only the second job's window joins that job alone.
+    #[test]
+    fn a_queue_id_record_two_jobs_could_own_joins_neither() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        let at = 1_700_000_000_i64;
+        let obs2 = "station-a:postfix:ABC123:1700001000";
+        let connection = Connection::open(&db).unwrap();
+        full_schema(&connection);
+        insert_job(&connection, 0);
+        connection
+            .execute(
+                "INSERT INTO observed_outbound_jobs VALUES (?1, 'ABC123', ?2, 1100, 1110,\n\
+                 'deferred', 'deferred', 'carol@a.test', 10, '[{\"address\":\"dan@b.test\"}]', 0, NULL)",
+                params![obs2, at + 1000],
+            )
+            .unwrap();
+        let rec = |fp: &str, enqueued: i64| {
+            json!({"peer": "stationb", "name": "q", "fp": fp, "status": 0, "ts": (at + 5000) as f64,
+                   "queue_id": "ABC123", "enqueued_at_unix": enqueued})
+            .to_string()
+        };
+        let custody = |obs: &str, lines: &[String]| {
+            write_lines(&dir, "custody-received.jsonl", lines);
+            let trail = load_evidence_trail_with_ocp(&connection, obs, &scan_ocp_spool(&dir))
+                .unwrap()
+                .unwrap();
+            let step = step(&trail, "ocp_custody_received_by_next_hop");
+            (step.recorded, step.records.len())
+        };
+        // In both windows: ambiguous, so neither observation shows custody.
+        let both = [rec("ee55", at + 1010)];
+        assert_eq!(custody(OBS, &both), (false, 0));
+        assert_eq!(custody(obs2, &both), (false, 0));
+        // Inside only the second job's window (over an hour after the first).
+        let second = [rec("ff66", at + 3700)];
+        assert_eq!(custody(OBS, &second), (false, 0));
+        assert_eq!(custody(obs2, &second), (true, 1));
+        // Inside only the first job's window (before the second arrived).
+        let first = [rec("aa77", at + 10)];
+        assert_eq!(custody(OBS, &first), (true, 1));
+        assert_eq!(custody(obs2, &first), (false, 0));
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -161,7 +161,9 @@ never writes to the spool.
   `custody-received.jsonl` record whose `queue_id` equals the observation's
   Postfix queue id and whose `enqueued_at_unix` lies in the observation's
   arrival window (300 s before to 3600 s after `arrival_time_unix`, the window
-  submission binding uses, since Postfix reuses queue ids); or when its
+  submission binding uses, since Postfix reuses queue ids) and in no other
+  observed job's window with the same queue id (a record two jobs could own
+  joins neither, as in submission binding); or when its
   fingerprint `fp` equals the fingerprint of such a record (so
   `custody-given.jsonl`, which carries no Message-ID, joins through the
   matching `handed-to-postfix.jsonl` record). `joined_by` says which key

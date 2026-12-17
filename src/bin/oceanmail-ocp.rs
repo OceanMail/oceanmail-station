@@ -753,6 +753,9 @@ impl Outbox {
                     let _ = fs::create_dir_all(&o.sent);
                     if let Err(e) = fs::rename(o.dir.join(&names[i]), o.sent.join(&names[i])) {
                         log("recv", &format!("outbox {}: {e}", names[i]));
+                    } else {
+                        // Station #113: the item left the queue; so does its id.
+                        let _ = fs::remove_file(queue_id_file(&o.dir, &names[i]));
                     }
                 }
             }
@@ -4273,7 +4276,8 @@ mod station_custody_given_tests {
 
     /// Station #113: an item `enqueue` queued with a Postfix queue id gets
     /// that id and its enqueue time in its custody-received record, and the
-    /// `.NAME.qid` file goes once the item has moved to sent/.
+    /// `.NAME.qid` file goes once the item has moved to sent/, on the caller
+    /// path and on the responder path (the peer pulled the item).
     #[tokio::test]
     async fn custody_received_records_carry_the_postfix_queue_id() {
         let a = test_spool("qa", "B");
@@ -4285,6 +4289,13 @@ mod station_custody_given_tests {
         );
         let queued = queue_item(&a.out("B"), &item, Some("4F2A1B9C0D")).unwrap();
         assert!(queue_id_file(&a.out("B"), &queued).exists());
+        let reply = mail_item(
+            "b@b.test",
+            &["a@a.test".into()],
+            b"Subject: to A\n\nhello\n",
+        );
+        let pulled = queue_item(&b.out("A"), &reply, Some("7C1D2E3F4A")).unwrap();
+        let store_a = ItemStore::open(a.inbox()).unwrap();
         let store_b = ItemStore::open(b.inbox()).unwrap();
         let ccfg = CallerConfig::new("A", 1, false);
         let rcfg = ResponderConfig::new("B", 1, false);
@@ -4302,7 +4313,14 @@ mod station_custody_given_tests {
         let (xr, xw) = tokio::io::split(x);
         let (yr, yw) = tokio::io::split(y);
         let (crep, _) = tokio::join!(
-            session::call_exchange(&ccfg, &items, None, LinkSignals::default(), xr, xw),
+            session::call_exchange(
+                &ccfg,
+                &items,
+                Some(Inbox::all(&store_a)),
+                LinkSignals::default(),
+                xr,
+                xw
+            ),
             Outbox::respond(
                 Some(&outbox),
                 &rcfg,
@@ -4325,6 +4343,9 @@ mod station_custody_given_tests {
         );
         assert!(a.sent("B").join(&queued).exists());
         assert!(!queue_id_file(&a.out("B"), &queued).exists());
+        // B's item, pulled by A: moved to B's sent/, and its id file gone.
+        assert!(b.sent("A").join(&pulled).exists());
+        assert!(!queue_id_file(&b.out("A"), &pulled).exists());
         for spool in [&a, &b] {
             let _ = fs::remove_dir_all(&spool.root);
         }
