@@ -26,7 +26,7 @@ GitHub surface. Use the organization
 
 Current Station documentation already records important upstream boundaries:
 
-- exact Mercury pin in `docs/UPSTREAM_BASELINE.md` (HERMES/UUCP/libcmime inputs removed 2026-12-08);
+- exact Mercury pin in `docs/UPSTREAM_BASELINE.md`. The libcmime inputs were removed on 2026-09-26 ([`7bfbe6e`](https://github.com/OceanMail/oceanmail-station/commit/7bfbe6ec28fe98219881198ea93e5e3bf98d1274)), and the HERMES/UUCP inputs on 2026-12-08 ([`05ebb3f`](https://github.com/OceanMail/oceanmail-station/commit/05ebb3f05d24bd615a19cd2e461c61b58a882bf4), #94);
 - upstream-first separation in `AGENTS.md` and `docs/STATION_ARCHITECTURE.md`;
 - no downstream upstream patch is carried since the HERMES laboratory delta was removed with UUCP (2026-12-08; in Git history).
 

@@ -45,7 +45,7 @@ Measured, c4-rust (`--impl rust`), one hop, seeds 1-3, Mercury v1.9.27 (`2433fa0
 | `tier1` | small | 48.5, 56.0, 52.8 | 48-56 | 0 |
 | `tier1` | medium | 142.2, 166.2, 137.5 | 137-166 | 1 |
 
-A repeat of `tier1` medium seed 1 gave 142.4 bps (148.18 s against 148.46 s): runs repeat to about 1%. For a Tier 1 link use `tier1` with `medium` (or larger) items; for Tier 0 use `tier01`. Re-measure both after any Mercury pin change, because the rate comes from Mercury's mode choice at these SNRs, not from the profiles themselves.
+Medium repeats closely: `tier1` medium seed 1 gave 142.2, 142.4 and 142.6 bps over three runs on two hosts. Small does not: `tier1` small seed 1 gave 48.5 bps on one host and 20.1 bps on another (one attempt each, the hop took 107 s and 257 s), so small rates vary run to run, always in Tier 0. For a Tier 1 link use `tier1` with `medium` (or larger) items; for Tier 0 use `tier01`. Re-measure both after any Mercury pin change, because the rate comes from Mercury's mode choice at these SNRs, not from the profiles themselves.
 
 ## Arms
 
@@ -88,11 +88,41 @@ Each run lives in `/tmp/s0runs/<run_id>/` (sim keying log, Mercury logs, OCP log
 
 `arm_c4.py --impl rust` runs the Station's Rust `oceanmail-ocp` on both sides
 and negotiates OCP 0.2 (`--max-version 0.1` forces 0.1). `--return-workload W`
-(one hop) puts workload W in N1's outbox: each call carries mail both ways
-(two-way exchange, project issue #42), and the result adds `return_completion`.
+puts workload W in the far end's outbox (N1 on one hop): each call carries mail
+both ways (two-way exchange, project issue #42), and the result adds
+`return_completion`.
 The Python prototype `ocp.py` stays at 0.1. CI: `s0-sim.yml` smoke runs a
 two-way good/small run on PRs; dispatch `job=c4-v02` for poor-channel,
 forced-drop and two-way runs. SIMULATOR evidence only.
+
+Multi-hop two-way (station #203, gate G-6, pre-RF gate row GRID-1): with
+`--hops N` and `--return-workload W`, the return mail starts at the far end
+and comes back one hop per call. Every call is made by the node nearer N0
+(`arm_c4.leg_plan`): N0→N1, N1→N2, ... for the outbound mail, where the last
+call also pulls the return mail one hop, then N(N-2)→N(N-1) down to N0→N1 for
+the return mail. A relay offers on what it holds: the outbound mail from its
+store, the return mail from its inbox, and it keeps both copies. A relay stops
+listening while it calls (Mercury serves one TNC client) and listens again
+before it is called. `--drop-hop H` moves the `--drop-at` or `--blackouts`
+plan onto hop H's call, timed on that hop's receiver: `--drop-hop 1` on a
+3-hop chain blacks out the middle hop. The blackout is of the whole channel,
+and only that call is running. `tnc_write_excess_bytes` is then counted on that
+call's sender during that call. `resume_points` reads that hop's receiver over
+the whole run: on a two-way chain that includes the return items it pulled
+on its own call onward, so `mid_item_resumes` can list return items too
+(`cmp4_check` looks at the outbound items only).
+
+The result adds `return_hop_results` (the return calls, in the same shape as
+`hop_results`), `custody_received`/`custody_given` per call (status-0 records
+the caller wrote in that call), `relay_copies` (verified copies at each relay)
+and `multihop_check`: `PASS` when every item and return item arrived under
+its fingerprint, every relay kept a verified copy of both, and every call
+recorded custody for each item it moved. For the G-6 run, dispatch
+
+```
+job=c4-rust  c4_impls=["rust"]  c4_scenarios=["good medium 3 0.5 small"]
+c4_seeds=1 2 3  c4_args=--drop-hop 1
+```
 
 Seeded blackouts (station #215, gate SIM-3): `arm_c4.py --blackouts N` replaces
 `--drop-at`'s one blackout at a fixed point with N blackouts of every link
