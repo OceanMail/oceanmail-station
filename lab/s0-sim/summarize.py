@@ -24,6 +24,8 @@ Runs whose Rust sides logged PROGRESS counts also get a per-run PROGRESS
 cost table (station #329).
 Runs with a `turnarounds` block get a per-session radio turnaround table
 with a PASS/FAIL line against five (gate OCP-5, station #331).
+Runs with a `resume_wait` block get the wait before each mid-item resume's
+first ITEM turn, per run and per profile (ocp-draft 7.5, station #330).
 
 Calling and contention results (oceanmail-s0-calls-1, arm_calls.py) get
 their own tables after those, under the same SIM-5 rule. A file with any
@@ -382,6 +384,57 @@ def turnaround_table(runs):
     return out
 
 
+def resume_wait_table(runs):
+    """Markdown lines for ocp-draft 7.5 (speculative resume, station #330):
+    per mid-item resume, seconds from CONNECTED to the caller's ITEM turn,
+    the turnarounds before it, and the most a speculative resume could save;
+    then the same per profile (median and max). None when no result has
+    the block. Runs whose calls and captures did not match are named, and so
+    are resumes whose ITEM turn could not be told (shown as –)."""
+    rs = [r for r in runs if r.get("resume_wait") is not None]
+    if not rs:
+        return []
+
+    def v(x, d=1):
+        return "–" if x is None else fmt(x, d)
+    out = ["", "Wait before the resumed ITEM (ocp-draft 7.5, station #330; the hop the drop plan watched; times from the TNC "
+           "transmit-buffer reports, so when the caller started the ITEM turn; SIMULATOR):", "",
+           "| Run | Profile | Seed | Session | Resume offset / size | CONNECTED to ITEM turn s | "
+           "Turnarounds before it | Speculative resume saves at most s |", "|---|---|---|---|---|---|---|---|"]
+    per = defaultdict(list)
+    unmatched, unknown = [], []
+    for r in sorted(rs, key=lambda x: x["run_id"]):
+        w = r["resume_wait"]
+        if not w.get("matched"):
+            unmatched.append(r["run_id"])
+            continue
+        for x in w.get("sessions") or []:
+            out.append("| %s | %s | %s | %d | %d / %d | %s | %s | %s |" % (
+                r["run_id"], r["profile"], r["seed"], x["session"], x["offset"], x["size"],
+                v(x["connect_to_item_s"]), "–" if x["turnarounds_before_item"] is None
+                else x["turnarounds_before_item"], v(x["saving_max_s"])))
+            per[r["profile"]].append(x)
+            if x["connect_to_item_s"] is None:
+                unknown.append("%s session %d" % (r["run_id"], x["session"]))
+    if per:
+        out += ["", "| Profile | Resumes | CONNECTED to ITEM turn s median / max | Turnarounds before it | "
+                "Saves at most s median / max |", "|---|---|---|---|---|"]
+        order = {"good": 0, "moderate": 1, "poor": 2, "tier01": 3}
+        for prof, xs in sorted(per.items(), key=lambda kv: (order.get(kv[0], 9), kv[0])):
+            c = [x["connect_to_item_s"] for x in xs if x["connect_to_item_s"] is not None]
+            sv = [x["saving_max_s"] for x in xs if x["saving_max_s"] is not None]
+            tb = sorted({x["turnarounds_before_item"] for x in xs if x["turnarounds_before_item"] is not None})
+            out.append("| %s | %d | %s / %s | %s | %s / %s |" % (
+                prof, len(xs), v(pct(c, .5)), v(max(c) if c else None), ", ".join(map(str, tb)) or "–",
+                v(pct(sv, .5)), v(max(sv) if sv else None)))
+    if unmatched:
+        out += ["", "Calls and capture sessions did not match, so no wait is given for: %s." % ", ".join(unmatched)]
+    if unknown:
+        out += ["", "The ITEM turn could not be told (the call dropped first, or a turn went "
+                "unrecorded), so no wait is given for: %s." % ", ".join(unknown)]
+    return out
+
+
 PEER_AUTH_FIELDS = ("caller_sessions_03", "responder_sessions_03", "caller_handshake_bytes_per_session",
                     "responder_handshake_bytes_per_session", "caller_tags", "responder_tags",
                     "caller_tag_bytes", "responder_tag_bytes", "caller_item_tag_overhead_pct",
@@ -642,6 +695,7 @@ def main():
     out += blackout_table(runs)
     out += progress_table(rows)
     out += turnaround_table(runs)
+    out += resume_wait_table(runs)
     out += peer_auth_tables(rows)
     out += calls_tables(calls)
     out += discarded_md(late)

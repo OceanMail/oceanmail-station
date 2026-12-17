@@ -756,6 +756,63 @@ class Turnarounds(unittest.TestCase):
         r = arm_c4.turnarounds(os.path.join(self.tmp, "x"), os.path.join(self.tmp, "y"))
         self.assertEqual((r["sessions"], r["checked"]), ([], 0))
 
+    def test_turn_starts_are_seconds_after_connected(self):
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", self.RESPONDER))
+        self.assertEqual(r["sessions"][0]["turn_starts"],
+                         [[0.3, "caller"], [11.35, "responder"], [21.35, "caller"], [34.55, "responder"],
+                          [47.35, "caller"]])
+
+    def test_resume_wait_is_the_callers_turn_after_want(self):
+        # station #330: a dropped call, then a call that resumes item 1 mid-way;
+        # the ITEM goes out in the caller's second turn, after the WANT
+        caller = [(0, "up", "CONNECT N0 N1"), (1, "down", "CONNECTED N0 N1 2300"), (2, "down", "BUFFER 900"),
+                  (9, "down", "DISCONNECTED")] + [(100 + t, d, ln) for t, d, ln in self.CALLER]
+        responder = [(1.5, "down", "CONNECTED N0 N1 2300"), (9.5, "down", "DISCONNECTED")] + \
+            [(100 + t, d, ln) for t, d, ln in self.RESPONDER]
+        ta = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", responder))
+        rp = {"sessions": 2, "mid_item_resumes": [{"fp": "ab" * 16, "session": 2, "offset": 4096, "size": 9000}]}
+        w = arm_c4.resume_wait(rp, ta)
+        self.assertTrue(w["matched"])
+        self.assertEqual(w["sessions"], [{"session": 2, "fp": "abababab", "offset": 4096, "size": 9000,
+                                          "connect_to_item_s": 21.35, "turnarounds_before_item": 2,
+                                          "saving_max_s": 21.05}])
+
+    def test_resume_wait_needs_calls_and_captures_to_match(self):
+        ta = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", self.RESPONDER))
+        rp = {"sessions": 2, "mid_item_resumes": [{"fp": "ab" * 16, "session": 2, "offset": 1, "size": 9}]}
+        self.assertEqual(arm_c4.resume_wait(rp, ta), {"matched": False, "sessions": []})
+        # no ITEM turn seen (the call dropped before the caller's second turn)
+        short = [x for x in self.CALLER if x[0] < 20 or x[2] == "DISCONNECTED"]
+        ta = arm_c4.turnarounds(self.ctl("c2.log", short), self.ctl("r2.log", self.RESPONDER))
+        w = arm_c4.resume_wait({"sessions": 1, "mid_item_resumes": [dict(rp["mid_item_resumes"][0], session=1)]}, ta)
+        self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
+                          w["sessions"][0]["saving_max_s"]), (None, None, None))
+
+    def test_resume_wait_unknown_when_the_item_report_is_missed(self):
+        # station #330 review: without the ITEM's BUFFER report WANT and
+        # CUSTODY merge into one responder turn and the BYE would pass for
+        # the ITEM; three turns are too few to tell, so no wait
+        caller = [x for x in self.CALLER if x[0] != 21.8]
+        ta = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", self.RESPONDER))
+        self.assertEqual([side for _, side in ta["sessions"][0]["turn_starts"]], ["caller", "responder", "caller"])
+        w = arm_c4.resume_wait({"sessions": 1, "mid_item_resumes": [
+            {"fp": "ab" * 16, "session": 1, "offset": 1, "size": 9}]}, ta)
+        self.assertTrue(w["matched"])
+        self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
+                          w["sessions"][0]["saving_max_s"]), (None, None, None))
+
+    def test_resume_wait_unknown_when_the_callers_opening_turn_is_unseen(self):
+        # station #330 review: the HELLO/OFFER write fell between BUFFER
+        # reports, so the first turn seen is the responder's WANT; the
+        # caller's next turn is the ITEM, but nothing shows that, so no wait
+        ta = {"sessions": [{"turn_starts": [[11.35, "responder"], [21.35, "caller"], [34.55, "responder"],
+                                            [47.35, "caller"]]}]}
+        w = arm_c4.resume_wait({"sessions": 1, "mid_item_resumes": [
+            {"fp": "ab" * 16, "session": 1, "offset": 1, "size": 9}]}, ta)
+        self.assertTrue(w["matched"])
+        self.assertEqual((w["sessions"][0]["connect_to_item_s"], w["sessions"][0]["turnarounds_before_item"],
+                          w["sessions"][0]["saving_max_s"]), (None, None, None))
+
 
 def hello03(station, key_id=b"lab-0123456789abcdef"):
     """A HELLO listing 0.1 to 0.3 with the 0.3 handshake fields (key_id,
