@@ -395,7 +395,7 @@ def resume_wait_table(runs):
 
     def v(x, d=1):
         return "–" if x is None else fmt(x, d)
-    out = ["", "Wait before the resumed ITEM (ocp-draft 7.5, station #330; first hop; times from the TNC "
+    out = ["", "Wait before the resumed ITEM (ocp-draft 7.5, station #330; the hop the drop plan watched; times from the TNC "
            "transmit-buffer reports, so when the caller started the ITEM turn; SIMULATOR):", "",
            "| Run | Profile | Seed | Session | Resume offset / size | CONNECTED to ITEM turn s | "
            "Turnarounds before it | Speculative resume saves at most s |", "|---|---|---|---|---|---|---|---|"]
