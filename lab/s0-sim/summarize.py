@@ -7,7 +7,9 @@
 
 --items reports mean OCP mail-item bytes, v1 (raw) against v2 (xz), over
 s0-corpus-1 (pre-RF gate CMP-7, with the CMP-1 round trip and CMP-2 size
-checks). Item bytes depend on the corpus and the encoder only, not on the
+checks). CMP-2 is also reported like-for-like (v2 against the same xz on the
+full message, headers kept), with a table that splits each v2 item into item
+header, xz container and LZMA2 data (station #264). Item bytes depend on the corpus and the encoder only, not on the
 channel profile.
 
 All numbers are SIMULATOR results (evidence_level=SIMULATOR). The Markdown
@@ -101,11 +103,22 @@ def item_sizes(seeds, ocp_bin=None):
         else:
             queued = corpus.station_item(m)
         ux = len(corpus.uuxcomp_like(m))
+        like = len(corpus.uuxcomp_like(m, strip_headers=False))
+        head_len = v2.index(b"\n\n") + 2
         rows.append({
             "workload": w, "seed": seed, "index": i, "message_bytes": len(m),
             "v1_item_bytes": len(v1), "v2_item_bytes": len(v2), "v2_source": source,
             "queued_item_bytes": len(queued), "queued_version": _version(queued),
             "uuxcomp_like_bytes": ux, "v2_over_uuxcomp": len(v2) / ux,
+            # Like-for-like (station #264): the same xz settings on the same
+            # full message, headers kept. The v2 item minus that baseline is
+            # the item header plus `other`: the Station's encoder against the
+            # host liblzma (--ocp-bin) and uuxcomp_like's trailing-space trim.
+            "like_for_like_bytes": like, "v2_over_like_for_like": len(v2) / like,
+            "item_header_bytes": head_len,
+            "kept_headers_bytes": like - ux,
+            "other_bytes": len(v2) - head_len - like,
+            "xz_container_bytes": corpus.xz_container_bytes(v2[head_len:]),
             "round_trip_ok": all(_round_trips(x, v, m) for v, x in
                                  ((1, v1), (2, v2), (_version(queued), queued))),
         })
@@ -151,8 +164,16 @@ def items_report(seeds, ocp_bin=None):
                corpus.CORPUS_VERSION, ",".join(map(str, seeds)), src), "",
            "| Workload | items | v2 modeled | mean v1 bytes | mean v2 bytes | mean queued bytes | "
            "drop v1 to queued | CMP-7 (>= 30%) | v2 / uuxcomp_like max | CMP-2 (<= 105%) | "
-           "CMP-1 round trip |",
-           "|---|---|---|---|---|---|---|---|---|---|---|"]
+           "v2 / like-for-like max | like-for-like (<= 105%) | CMP-1 round trip |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    parts = ["", "Where the v2 bytes go (means per item). v2 item = item header + xz container "
+             "+ LZMA2 data. v2 item - uuxcomp_like = item header + kept headers + other. "
+             "Kept headers = like-for-like - uuxcomp_like: what the headers uuxcomp "
+             "strips cost after xz. Other = encoder difference (with `--ocp-bin`) and "
+             "uuxcomp_like's trim of trailing whitespace. The xz container is in both.", "",
+             "| Workload | items | v2 item | uuxcomp_like | like-for-like | item header | "
+             "kept headers (xz) | other | xz container | LZMA2 data |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     summary = {}
 
     def line(label, rs, gate):
@@ -161,15 +182,28 @@ def items_report(seeds, ocp_bin=None):
         q = statistics.mean(r["queued_item_bytes"] for r in rs)
         drop = 1 - q / v1
         worst = max(r["v2_over_uuxcomp"] for r in rs)
+        worst_like = max(r["v2_over_like_for_like"] for r in rs)
         rt = all(r["round_trip_ok"] for r in rs)
         mod = sum(r["v2_source"] == "model" for r in rs)
+
+        def mean(k):
+            return statistics.mean(r[k] for r in rs)
+        split = {k: mean(k) for k in ("uuxcomp_like_bytes", "like_for_like_bytes", "item_header_bytes",
+                                      "kept_headers_bytes", "other_bytes", "xz_container_bytes")}
         summary[label] = {"items": len(rs), "v2_modeled": mod, "mean_v1": v1, "mean_v2": v2,
                           "mean_queued": q, "drop": drop, "max_v2_over_uuxcomp": worst,
-                          "round_trip_ok": rt}
-        out.append("| %s | %d | %d | %.1f | %.1f | %.1f | %.1f%% | %s | %.3f | %s | %s |" % (
+                          "max_v2_over_like_for_like": worst_like, "round_trip_ok": rt,
+                          **{"mean_" + k: x for k, x in split.items()}}
+        out.append("| %s | %d | %d | %.1f | %.1f | %.1f | %.1f%% | %s | %.3f | %s | %.3f | %s | %s |" % (
             label, len(rs), mod, v1, v2, q, 100 * drop,
             ("pass" if drop >= CMP7_BAR else "**MISS**") if gate else "–",
-            worst, "pass" if worst <= CMP2_BAR else "**MISS**", "pass" if rt else "**FAIL**"))
+            worst, "pass" if worst <= CMP2_BAR else "**MISS**",
+            worst_like, "pass" if worst_like <= CMP2_BAR else "**MISS**", "pass" if rt else "**FAIL**"))
+        parts.append("| %s | %d | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f |" % (
+            label, len(rs), v2, split["uuxcomp_like_bytes"], split["like_for_like_bytes"],
+            split["item_header_bytes"], split["kept_headers_bytes"], split["other_bytes"],
+            split["xz_container_bytes"],
+            v2 - split["item_header_bytes"] - split["xz_container_bytes"]))
 
     by = defaultdict(list)
     for r in rows:
@@ -182,7 +216,9 @@ def items_report(seeds, ocp_bin=None):
             line(w + " (not in CMP-7)", by[w], False)
     out += ["", "Drop = 1 - mean queued item bytes / mean v1 item bytes. CMP-7 is judged on "
             "small and medium only. CMP-2 compares each v2 item with `corpus.uuxcomp_like()` "
-            "of the same mail."]
+            "of the same mail, which strips headers first. Like-for-like compares it with "
+            "`corpus.uuxcomp_like(strip_headers=False)`: the same xz settings on the same "
+            "full message (station #264). Both use the 105% bar."] + parts
     return rows, summary, "\n".join(out) + "\n"
 
 
