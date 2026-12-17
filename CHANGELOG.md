@@ -101,6 +101,8 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- S0 `summarize.py`: the window contention table shows the effective in-burst SNR3k (the `--snr-db` override marked "(set)", else the profile's), so runs that differ only in SNR no longer render the same row. (station #534)
+
 - `ocp` robustness tests: `link_cut_at_every_frame_boundary` and `link_cut_at_every_byte` run on paused tokio time, so the 5 s per-cut bound is virtual time. A slow CI runner no longer fails the uncut baseline (`cut None: session did not end`); a session that really hangs still fails, naming the cut. (station #540, OCP Q31)
 - Broadcast FEC shard store: the shard that completes an item is fsynced before the item goes to `deliver`, so a crash inside `deliver` rebuilds and delivers the item at the next open (it was lost: the store held only K − 1 shards). A completing shard that cannot be written no longer turns a delivered item into an error. (station #144, GH station #471 review)
 - Broadcast FEC receiver: a frame over the receiver's cap (by item size or by shard size) is dropped before its shard bytes are copied. `fec::parse_shard` parses a frame in place, borrowing the shard; `Receiver::ingest` and the durable shard store use it, and `parse_frame` still returns an owned copy. (station #145, GH station #463 review)
