@@ -405,7 +405,8 @@ def ocp3a_scenario(r):
 def ocp3a_check(r):
     """One run's OCP-3 (a) numbers and verdict: `sessions` (sessions until
     nothing was left to send, None if the item never got through),
-    `custody` (CUSTODY 0 records per item), `fingerprint_ok` (every item
+    `custody` (CUSTODY 0 records per item), `fired` (blackouts that
+    fired; both planned ones must, the schedule alone is not enough), `fingerprint_ok` (every item
     in the final store under its own fingerprint, and the decoded message
     the same for mail-v2 items), `resumed` (every item resumed mid-item
     in a later session), `resent` (item bytes the receiver got twice, None
@@ -419,6 +420,7 @@ def ocp3a_check(r):
     fingerprint_ok = bool(items) and all(x.get("delivered") and x.get("message_matches") is not False
                                          for x in items)
     resumed = bool(items) and all(x.get("mid_item_resumed") for x in items)
+    fired = len((r.get("drop") or {}).get("blackouts") or [])
     resent = r.get("resent_item_bytes_received")
     fails = []
     if r.get("completion") != 1.0:
@@ -429,6 +431,8 @@ def ocp3a_check(r):
         fails.append("CUSTODY 0 records %s, not one per item" % custody)
     if not fingerprint_ok:
         fails.append("fingerprint or message changed")
+    if fired < OCP3A_BLACKOUTS:
+        fails.append("%d of %d blackouts fired" % (fired, OCP3A_BLACKOUTS))
     if not resumed and sessions is not None:
         # (a run that never got through already fails above)
         fails.append("no mid-item resume (no blackout ended a session: use --blackout-s 900)")
@@ -437,7 +441,7 @@ def ocp3a_check(r):
     elif resent:
         fails.append("%d bytes re-sent" % resent)
     return {"sessions": sessions, "custody": custody, "fingerprint_ok": fingerprint_ok,
-            "resumed": resumed, "resent": resent, "fails": fails}
+            "resumed": resumed, "fired": fired, "resent": resent, "fails": fails}
 
 
 def ocp3a_table(runs, late):
@@ -461,7 +465,7 @@ def ocp3a_table(runs, late):
         ok = not c["fails"]
         (passed.add(r["seed"]) if ok else failed.append(r))
         out.append("| %d | %s | %s; %d | %s | %s | %s | %s | %s | %s |" % (
-            r["seed"], r["run_id"], blackout_plan(r), len((r.get("drop") or {}).get("blackouts") or []),
+            r["seed"], r["run_id"], blackout_plan(r), c["fired"],
             "–" if c["sessions"] is None else c["sessions"], "yes" if c["resumed"] else "**no**", ", ".join(map(str, c["custody"])) or "–",
             "unchanged" if c["fingerprint_ok"] else "**changed or missing**",
             "–" if c["resent"] is None else c["resent"],

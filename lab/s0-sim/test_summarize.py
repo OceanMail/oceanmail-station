@@ -449,6 +449,15 @@ class Ocp3a(unittest.TestCase):
         self.assertIn("| 1 | %s | 30%% 900s, 70%% 900s; 2 | 4 | yes | 1 | unchanged | 0 | **FAIL**: not through "
                       "within 3 sessions |" % r["run_id"], md)
 
+    def test_a_blackout_that_did_not_fire_fails(self):
+        # planned is not fired: the watcher stops once the call is over
+        # (station #555 review)
+        r = ocp3a_run(1)
+        r["drop"]["blackouts"] = r["drop"]["blackouts"][:1]
+        md, _ = self.run_summarize([r])
+        self.assertIn("| 1 | %s | 30%% 900s, 70%% 900s; 1 | 2 | yes | 1 | unchanged | 0 | **FAIL**: 1 of 2 "
+                      "blackouts fired |" % r["run_id"], md)
+
     def test_a_run_with_no_resume_fails(self):
         # both blackouts ridden out inside one session (ARQ): nothing resumed,
         # so the run is no evidence for the gate (station #555 review)
