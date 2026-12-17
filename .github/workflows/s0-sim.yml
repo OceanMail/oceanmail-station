@@ -78,7 +78,7 @@ jobs:
         with:
           persist-credentials: false
       - name: OCP prototype and Mercury TNC adapter unit tests (no Mercury)
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py
 
   smoke:
     # Also the scheduled regression run (#121), which adds the resume step below.
@@ -383,6 +383,17 @@ jobs:
                         *[(s.get(side) or {}).get(k) for side in ("caller", "responder")
                           for k in ("handshake_bytes_per_session", "tags", "tag_bytes", "auth_pct_of_link")],
                         r.get("completion"), r.get("return_completion"), pa.get("parse_errors")))
+          # station #203 (gate G-6): multi-hop and two-way runs, one line per run
+          mh = r.get("multihop_check")
+          if mh and (r.get("hops", 1) > 1 or r.get("return_workload")):
+              calls = ["%s%s>%s %s/%s" % ("" if c["direction"] == "fwd" else "ret ", c["from"], c["to"],
+                                          c["custody_ok"], c["custody_expected"])
+                       for c in r.get("hop_results", []) + (r.get("return_hop_results") or [])]
+              print("::notice title=s0 G-6 %s::%s; hops %s drop_hop %s; completion %s return %s; "
+                    "relays kept %s; custody per call %s" % (
+                        name, mh["check"], r.get("hops"), r.get("drop_hop"), r.get("completion"),
+                        r.get("return_completion"), json.dumps(r.get("relay_copies"), sort_keys=True),
+                        ", ".join(calls)))
           PY
           done
       - name: Results into the job log (base64 tar.gz between markers)
