@@ -44,3 +44,7 @@ doc = false
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+# Station #206: the mock Wharf (tests/wharf_mock.rs) reads Station CSRs.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
