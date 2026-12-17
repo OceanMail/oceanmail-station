@@ -152,7 +152,8 @@ setup_station() { # container grid domain peer peer-domain tnc-port user
     # The lab channel replaces the radio: rigctld and the packaged Mercury
     # unit stay masked, and OCP is pointed at this Station's lab modem.
     docker exec "$c" systemctl mask oceanmail-mercury.service oceanmail-rigctld.service
-    lab_auth_json "$LAB_TOKEN" | docker exec -i "$c" \
+    # outbound_evidence_read: the forward trail check (station #113).
+    lab_auth_json "$LAB_TOKEN" station_status_read outbound_evidence_read | docker exec -i "$c" \
         install -o oceanmail -g oceanmail -m 0600 /dev/stdin /etc/oceanmail/lab-auth.json
     docker exec "$c" sh -ec "
         printf 'OCP_TNC_PORT=$port\nOCEANMAIL_TNC_HOST=$GATEWAY\nOCP_OPTS=\"--poll-s 5 --pull-s 0\"\nOCEANMAIL_LAB_MODE=1\nOCP_PEER_AUTH=prefer\n' >>/etc/default/oceanmail-ocp
@@ -247,6 +248,17 @@ print("Station evidence:", [(j["queue_id"], j["evidence_state"]) for j in jobs])
 PY
 }
 
+# Station #113: the forward job's observation, as the Station recorded it from
+# postqueue -j (observation id and queue id), one line each.
+forward_job() { # container recipient
+    docker exec "$1" curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/queues/outbound/history \
+        | python3 -c '
+import json, sys
+jobs = [j for j in json.load(sys.stdin)["jobs"] if any(r.get("address") == sys.argv[1] for r in j["recipients"])]
+assert len(jobs) == 1, jobs
+print(jobs[0]["observation_id"]); print(jobs[0]["queue_id"])' "$2"
+}
+
 calls_by() { # container: completed caller sessions
     docker exec "$1" sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep -c "call [a-z0-9-]*: rc="' || true
 }
@@ -261,7 +273,17 @@ wait_for 30 "Station observer saw the message in Postfix (forward)" ina sh -c \
     "curl -fsS -H '$LAB_AUTH' http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q bob@stationb.test"
 ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
 wait_for 60 "Postfix handed the message to the OCP queue (forward)" queued "$A" testb 1
-ina sh -c "ls -l $SPOOL/out/testb" | tee "$EV/ocp-queued-forward.txt"
+ina sh -c "ls -la $SPOOL/out/testb" | tee "$EV/ocp-queued-forward.txt"
+# Station #113 AC 1: the queue id Postfix's pipe passed (${queue_id}, kept in
+# .NAME.qid) is the queue id of the postqueue -j observation. If not, stop.
+FWD_OBS="$(forward_job "$A" bob@stationb.test | sed -n 1p)"
+FWD_QID="$(forward_job "$A" bob@stationb.test | sed -n 2p)"
+PIPE_QID="$(ina sh -c "cat $SPOOL/out/testb/.*.qid")"
+printf 'observation %s\npostqueue -j queue_id %s\npipe queue_id %s\n' "$FWD_OBS" "$FWD_QID" "$PIPE_QID" \
+    | tee "$EV/queue-id-forward.txt"
+if [ -z "$PIPE_QID" ] || [ "$PIPE_QID" != "$FWD_QID" ]; then
+    fail "pipe queue_id ($PIPE_QID) is not the observed postqueue -j queue_id ($FWD_QID)"
+fi
 if inb grep -qs "$MSG_ID" /var/mail/bob; then fail "mail delivered before any OCP call (forward)"; fi
 link_idle
 t0=$SECONDS
@@ -270,7 +292,19 @@ wait_for "$SESSION_TIMEOUT" "far-side mailbox has $MSG_ID (forward)" inb grep -q
 printf 'OCP call and hand-off took %ss\n' "$((SECONDS - t0))" | tee "$EV/session-seconds-forward.txt"
 wait_for 120 "A recorded custody and moved the item to sent (forward)" queue_empty "$A" testb
 evidence_left_postfix "$A" bob@stationb.test forward
-printf 'PASS (forward): far-side mailbox holds %s; sender Station recorded only left_postfix_queue\n' "$MSG_ID"
+# Station #113: the observation's trail now has the OCP custody step, joined
+# on that queue id (no Message-ID is recorded for the observation).
+ina curl -fsS -H "$LAB_AUTH" "http://127.0.0.1:8080/api/v1/messages/$FWD_OBS/evidence" >"$EV/trail-forward.json"
+python3 - "$EV/trail-forward.json" "$FWD_QID" <<'PY' || fail "trail has no OCP custody step joined by queue id (forward)"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t["postfix_queue_id"] == sys.argv[2], t["postfix_queue_id"]
+s = next(s for s in t["steps"] if s["step"] == "ocp_custody_received_by_next_hop")
+assert s["recorded"], s
+assert any(r["joined_by"] == "queue_id" and r["status"] == 0 for r in s["records"]), s["records"]
+print("trail:", t["strongest_recorded_step"], [(r["joined_by"], r["status"]) for r in s["records"]])
+PY
+printf 'PASS (forward): far-side mailbox holds %s; trail joins the OCP custody by Postfix queue id %s\n' "$MSG_ID" "$FWD_QID"
 
 section "two-way: one call from A sends a second message and pulls B's reply"
 link_idle
