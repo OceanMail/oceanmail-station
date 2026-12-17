@@ -30,6 +30,9 @@ the account holder's mail credential (§4) and the submission-account binding
    device whose answer was lost, or that could not save the device id,
    finish with the key it already holds. Any other key with a used code, an
    expired code, or a revoked device is refused as before.
+   A resume works even while the peer is locked out for failed attempts, so
+   a lost answer followed by bad retries does not strand the saved key;
+   everything else stays refused during the lockout.
 3. **Log in.** `POST /api/v1/devices/{id}/challenge` returns a 32-byte
    challenge (60 s, one outstanding per device). The device signs
    `"oceanmail-station-device-token-v1\0" || station_id || "\0" || device_id || "\0" || challenge`

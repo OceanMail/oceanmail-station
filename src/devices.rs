@@ -351,6 +351,27 @@ fn resumed_pairing(
     }
 }
 
+/// Log a resumed pairing and commit, returning the device it resumed.
+fn commit_resume(
+    tx: rusqlite::Transaction<'_>,
+    device: DeviceRecord,
+    origin: PairOrigin,
+    now: i64,
+) -> Result<DeviceRecord, PairError> {
+    log_event(
+        &tx,
+        Some(&device.device_id),
+        None,
+        now,
+        "device_pair_resumed",
+        "pairing_code",
+        Some(&json!({ "source": origin.source() }).to_string()),
+    )
+    .map_err(|_| PairError::Storage)?;
+    tx.commit().map_err(|_| PairError::Storage)?;
+    Ok(device)
+}
+
 pub fn load_device(db_path: &Path, device_id: &str) -> rusqlite::Result<Option<DeviceRecord>> {
     let connection = open(db_path)?;
     let row = connection
@@ -619,19 +640,30 @@ impl DeviceRegistry {
             return Err(PairError::Invalid);
         }
         let peer = origin.peer;
-        if self.peer_locked(peer, now) {
-            return Err(PairError::Rejected);
-        }
+        // A locked-out peer may still resume a pairing it already made
+        // (station #146): the lockout stops guessing new codes, and a resume
+        // needs a used code and the key it was used with. Nothing else gets
+        // through, and a miss while locked counts no further failure.
+        let locked = self.peer_locked(peer, now);
         let mut connection = open(&self.db_path).map_err(|_| PairError::Storage)?;
         let Some(normalized) = normalize_code(code) else {
-            self.note_pair_failure(&connection, peer, now)
-                .map_err(|_| PairError::Storage)?;
+            if !locked {
+                self.note_pair_failure(&connection, peer, now)
+                    .map_err(|_| PairError::Storage)?;
+            }
             return Err(PairError::Rejected);
         };
         let hash = code_hash(&normalized);
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| PairError::Storage)?;
+        if locked {
+            let key_hex = hex(&key_bytes);
+            return match resumed_pairing(&tx, &hash, &key_hex, now)? {
+                Some(device) => commit_resume(tx, device, origin, now),
+                None => Err(PairError::Rejected),
+            };
+        }
         let found: Option<(String, String, String)> = tx
             .query_row(
                 "SELECT pairing_id, permissions_json, created_by FROM device_pairing_codes\n\
@@ -650,18 +682,7 @@ impl DeviceRegistry {
             // device the code already made, not a refusal. A different key
             // with a used code is refused as before.
             if let Some(device) = resumed_pairing(&tx, &hash, &key_hex, now)? {
-                log_event(
-                    &tx,
-                    Some(&device.device_id),
-                    None,
-                    now,
-                    "device_pair_resumed",
-                    "pairing_code",
-                    Some(&json!({ "source": origin.source() }).to_string()),
-                )
-                .map_err(|_| PairError::Storage)?;
-                tx.commit().map_err(|_| PairError::Storage)?;
-                return Ok(device);
+                return commit_resume(tx, device, origin, now);
             }
             drop(tx);
             self.note_pair_failure(&connection, peer, now)
@@ -1519,6 +1540,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(locked, 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_locked_out_peer_can_still_resume_its_own_pairing() {
+        let (root, db, reg) = setup();
+        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let phone = PairOrigin::network(ListenerKind::LanTls, "192.168.1.30".parse().unwrap());
+        let first = reg
+            .pair(phone, &code.code, &pub_hex(&key(1)), "phone", 101)
+            .unwrap();
+        // The answer was lost; the retries then lock the peer out.
+        for i in 0..PAIR_PEER_FAILURE_LIMIT {
+            assert_eq!(
+                reg.pair(phone, "00000-00000", &pub_hex(&key(9)), "x", 102 + i as i64),
+                Err(PairError::Rejected)
+            );
+        }
+        let again = reg
+            .pair(phone, &code.code, &pub_hex(&key(1)), "phone", 130)
+            .unwrap();
+        assert_eq!(again.device_id, first.device_id);
+        // Only the resume gets through: a new code, or the used code with
+        // another key, is still refused while the peer is locked out.
+        let fresh = create_pairing_code(&db, &[], "t", 131).unwrap();
+        assert_eq!(
+            reg.pair(phone, &fresh.code, &pub_hex(&key(2)), "b", 132),
+            Err(PairError::Rejected)
+        );
+        assert_eq!(
+            reg.pair(phone, &code.code, &pub_hex(&key(2)), "b", 133),
+            Err(PairError::Rejected)
+        );
+        assert_eq!(list_devices(&db).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 
