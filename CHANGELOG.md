@@ -103,6 +103,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ### Fixed
 
 - S0 sim: the OCP-5 turnaround check (`arm_c4.turnarounds`, `summarize.py`) no longer reports PASS when the transcripts cannot establish the count: a missing or unmatched responder transcript, a side whose turns are not seen, a Rust session with no call in the caller transcript, or a session over five with PROGRESS frames (whose turn is not identified) is `INSUFFICIENT`, with the reason, and the run's OCP-5 line then reads `INSUFFICIENT EVIDENCE`. The PROGRESS allowance is gone. SIMULATOR evidence only. (station #139)
+- Station web UI: after a failed rigctld poll, Dashboard, Details and Watch no longer show the last radio reading as REAL. It is marked STALE with its age ("Last heard 7 min ago: 14.105 MHz USB · RX"), and the next good poll shows it as REAL again. (station #531)
 - S0 sim: the PROGRESS turn bound (`progress.extra_reverse_turns_max`) is unknown, not a sum that reads a missing side as 0, when a side running the Rust binary logged no session summary or one side received more PROGRESS than the other side's summaries sent. `missing_summaries` (CSV `progress_missing_summaries`) says which, and the PROGRESS table shows `unknown` with the reason. SIMULATOR evidence only. (station #135)
 - S0 `summarize.py`: the window contention table shows the effective in-burst SNR3k (the `--snr-db` override marked "(set)", else the profile's), so runs that differ only in SNR no longer render the same row. (station #534)
 
