@@ -195,8 +195,9 @@ def progress_counts(paths, role):
 def progress_frames(paths):
     """{"frames", "bytes", "parse_errors"}: PROGRESS frames in one node's
     captured sessions (what Mercury handed it, see ocp_rx.py) and their bytes
-    on the link, type byte and length varint included. A frame the capture cut
-    off was never delivered and does not count."""
+    on the link, type byte and length varint included, and in an OCP 0.3
+    session its 16-byte tag (station #126). A frame the capture cut off was
+    never delivered and does not count."""
     out = {"frames": 0, "bytes": 0, "parse_errors": 0}
     for path in paths:
         try:
@@ -209,10 +210,13 @@ def progress_frames(paths):
             # a corrupt capture (station #250): frames and bytes become unknown
             out["parse_errors"] += 1
             continue
+        # PROGRESS never comes before the handshake is done, so in a tagged
+        # 0.3 stream every PROGRESS carries a tag.
+        tag = ocp_rx.TAG_LEN if info["version_03"] and info["tags"] else 0
         for t, body in fr:
             if t == PROGRESS:
                 out["frames"] += 1
-                out["bytes"] += 1 + len(_varint_bytes(len(body))) + len(body)
+                out["bytes"] += 1 + len(_varint_bytes(len(body))) + len(body) + tag
     return out
 
 
