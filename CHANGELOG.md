@@ -101,6 +101,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- S0 sim: the PROGRESS turn bound (`progress.extra_reverse_turns_max`) is unknown, not a sum that reads a missing side as 0, when a side running the Rust binary logged no session summary or one side received more PROGRESS than the other side's summaries sent. `missing_summaries` (CSV `progress_missing_summaries`) says which, and the PROGRESS table shows `unknown` with the reason. SIMULATOR evidence only. (station #135)
 - S0 `summarize.py`: the window contention table shows the effective in-burst SNR3k (the `--snr-db` override marked "(set)", else the profile's), so runs that differ only in SNR no longer render the same row. (station #534)
 
 - `ocp` robustness tests: `link_cut_at_every_frame_boundary` and `link_cut_at_every_byte` run on paused tokio time, so the 5 s per-cut bound is virtual time. A slow CI runner no longer fails the uncut baseline (`cut None: session did not end`); a session that really hangs still fails, naming the cut. (station #540, OCP Q31)
