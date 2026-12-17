@@ -298,10 +298,33 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
   `device_events` with the acting principal (`account_departure_set`,
   `account_departure_changed`, `account_departure_cancelled`,
   `departure_default_grace_changed`).
-- Not in this slice: purge at the end of grace (#138), the pre-purge warning
-  (#139), refusing new outbound mail after departure (#140), and the
-  departure notice to the Server (Server frozen). Nothing uses
-  `grace_ends_at_unix` yet.
+- Not in this slice: purge at the end of grace (#138), refusing new
+  outbound mail after departure (#140), and the departure notice to the
+  Server (Server frozen). The pre-purge warning (#139) is below.
+
+### Pre-purge warning (station #139)
+
+ADR-015 owner answer 2: warn from 7 days before purge. An account is listed
+from 7 days before its purge time (`grace_ends_at_unix`) until it is purged,
+soonest purge first. A purge that is due but has not run yet stays listed.
+
+| Route | Who | Lists |
+| --- | --- | --- |
+| `GET /api/v1/accounts/purge-warnings` | `station_admin` (as the departure routes) | Every such account. |
+| `GET /api/v1/devices/self/purge-warnings` | Any paired device, acting for itself | Only accounts this device holds a grant for. |
+
+Answer: `{"warning_days": 7, "accounts": [...]}`. Each account has
+`account_id`, `departure_at_unix`, `grace_days`, `purge_at_unix`, `departed`
+and `unsynced_items`.
+
+- `unsynced_items` is always `"unknown"`: there is no sync model yet, so the
+  Station can't tell what a device hasn't synced. It is never 0 by default.
+- The device route reads the device's grant rows directly. After departure
+  those grants authorize nothing else, but they still show which accounts
+  were this device's. That is when the warning matters. A device whose grant
+  was removed no longer sees the account. A device route shows only
+  departure and purge times, never mail or other devices.
+- Nothing is pushed: a device or Desktop reads the list when it checks in.
 
 ### The account holder's own departure (station #137)
 
