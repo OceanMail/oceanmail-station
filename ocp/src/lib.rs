@@ -279,6 +279,7 @@ pub fn append_custody_given(
         let rec = serde_json::json!({
             "peer": rep.peer_station,
             "fp": e.fp,
+            "size": e.size,
             "status": e.status as u8,
             "repeat": e.repeat,
             "impl": "rust",

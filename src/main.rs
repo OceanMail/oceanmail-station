@@ -92,6 +92,11 @@ async fn main() -> Result<(), AnyError> {
         postqueue_timeout,
     ));
 
+    // ADR-015 §5: purge each departed account at the end of its grace.
+    // Checked at start (a purge cut short resumes here) and then hourly.
+    let purge_check_seconds = positive_seconds_env("OCEANMAIL_PURGE_CHECK_SECONDS", 3600)?;
+    tokio::spawn(purge_loop(db_path.clone(), purge_check_seconds));
+
     let radio: SharedRadioObservation = match env::var("OCEANMAIL_RIGCTLD_ADDR") {
         Ok(value) => {
             // Fail startup on a bad or non-loopback address rather than
@@ -364,6 +369,33 @@ fn positive_seconds_env(name: &str, default: u64) -> Result<u64, AnyError> {
             )
             .into()),
         },
+    }
+}
+
+async fn purge_loop(db_path: PathBuf, seconds: u64) {
+    let mut ticker = interval(Duration::from_secs(seconds));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let db = db_path.clone();
+        let now = now_unix();
+        let result = tokio::task::spawn_blocking(move || {
+            oceanmail_station::account_grants::run_due_purges(&db, now)
+        })
+        .await;
+        match result {
+            Ok(Ok(purged)) => {
+                for record in purged {
+                    eprintln!(
+                        "account purge: {} departure_at_unix={} grants_removed={}",
+                        record.account_id, record.departure_at_unix, record.grants_removed
+                    );
+                }
+            }
+            // Retried at the next check; each stage is committed on its own.
+            Ok(Err(err)) => eprintln!("account purge failed, retrying next check: {err}"),
+            Err(err) => eprintln!("account purge task failed, retrying next check: {err}"),
+        }
     }
 }
 

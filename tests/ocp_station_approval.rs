@@ -22,6 +22,7 @@ use oceanmail_station::delivery_approval::{store, Notice, SizeLimits, WaitReason
 use oceanmail_station::ocp::session::{
     call_exchange, CallerConfig, CallerReport, LinkSignals, OutItem, SessionEnd,
 };
+use oceanmail_station::ocp::store::ItemStore;
 use oceanmail_station::ocp::wire::{fingerprint, CustodyStatus};
 use rusqlite::Connection;
 
@@ -230,6 +231,11 @@ async fn station_wants_only_approved_items_and_pulls_a_later_approval() {
     assert_eq!(c.end, SessionEnd::Complete);
     assert_eq!(c.custody, vec![Some(CustodyStatus::Stored), None, None]);
     assert_eq!(c.item_bytes_sent, items[0].data.len() as u64);
+    // #358: the approved item's record shows it arrived (custody 0); the
+    // others are untouched.
+    wait_state(&conn, &fps[0], "downloaded");
+    assert_eq!(state(&conn, &fps[1]), "notice_received");
+    assert_eq!(state(&conn, &fps[2]), "declined");
 
     // The waiting item is approved; the next session pulls it. The
     // declined one stays on offer, still unwanted.
@@ -238,10 +244,163 @@ async fn station_wants_only_approved_items_and_pulls_a_later_approval() {
     assert_eq!(c.end, SessionEnd::Complete);
     assert_eq!(c.custody, vec![Some(CustodyStatus::Stored), None]);
     assert_eq!(c.item_bytes_sent, items[1].data.len() as u64);
+    wait_state(&conn, &fps[1], "downloaded");
+    assert_eq!(state(&conn, &fps[2]), "declined");
+    // Each arrival is one progress entry at the full size, then one
+    // completion, at the time the session ended; nothing claims more.
+    for fp in &fps[..2] {
+        let trail = store::evidence(&conn, "ann", fp).unwrap();
+        let names: Vec<_> = trail.iter().map(|e| e.to_state.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "notice_received",
+                "approved",
+                "download_in_progress",
+                "downloaded"
+            ]
+        );
+        assert!(trail[3].at_unix >= trail[1].at_unix && trail[3].actor.is_none());
+    }
+}
+
+/// Apollo's case on #494: every byte of an approved item arrived, but the
+/// session broke before CUSTODY. The next offer finds it held, so the
+/// station gives CUSTODY 0 without asking the selection; the record must
+/// still end at downloaded, not stay in progress.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_held_before_the_session_is_recorded_when_custody_is_given() {
+    let root = temp_root("held");
+    let db = root.join("station.db");
+    let items = [mail(2)];
+    let fp = fingerprint(&items[0].data);
+    let mut conn = register(&db, &items);
+    store::user_approve(&mut conn, "ann", &fp, WaitReason::Queued, "ann", 101).unwrap();
+    let inbox = ItemStore::open(root.join("spool").join("in")).unwrap();
+    inbox.write(&fp, 0, &items[0].data).unwrap();
+    let len = items[0].data.len() as u64;
+    store::record_transit(&mut conn, &fp, len, None, 150).unwrap();
+    assert_eq!(state(&conn, &fp), "download_in_progress");
+
+    let tnc = fake_tnc();
+    let _station = spawn(&root, tnc.port, Some(&db));
+    let mut link = connect(tnc);
+    let c = session(&mut link, &items).await;
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(c.custody, vec![Some(CustodyStatus::Stored)]);
+    assert_eq!(c.item_bytes_sent, 0, "nothing sent again");
+    wait_state(&conn, &fp, "downloaded");
+    let trail = store::evidence(&conn, "ann", &fp).unwrap();
+    let names: Vec<_> = trail.iter().map(|e| e.to_state.as_str()).collect();
     assert_eq!(
-        store::item(&conn, "ann", &fps[2]).unwrap().state().name(),
-        "declined"
+        names,
+        [
+            "notice_received",
+            "approved",
+            "download_in_progress",
+            "downloaded"
+        ]
     );
+}
+
+/// Primary's review of #494: the approval store cannot be written just
+/// after CUSTODY 0 (another writer holds it past the busy timeout). The
+/// custody stands and the record stays approved; once the store is free,
+/// the next session's pass replays the completion from the custody log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_the_store_missed_is_replayed_on_the_next_pass() {
+    let root = temp_root("replay-pass");
+    let db = root.join("station.db");
+    let items = [mail(1), mail(2)];
+    let fps: Vec<_> = items.iter().map(|i| fingerprint(&i.data)).collect();
+    let mut conn = register(&db, &items);
+    store::user_approve(&mut conn, "ann", &fps[0], WaitReason::Queued, "ann", 101).unwrap();
+
+    let tnc = fake_tnc();
+    let _station = spawn(&root, tnc.port, Some(&db));
+    let mut link = connect(tnc);
+    let lock = hold_write_lock(&db);
+    let c = session(&mut link, &items[..1]).await;
+    assert_eq!(c.custody, vec![Some(CustodyStatus::Stored)]);
+    wait_log(&root, "transit not recorded");
+    assert_eq!(state(&conn, &fps[0]), "approved");
+    drop(lock);
+
+    // The next session moves nothing for this item (its peer cleared it
+    // after CUSTODY 0); the pass replays the completion.
+    let c = session(&mut link, &items[1..]).await;
+    assert_eq!(c.custody, vec![None]);
+    wait_state(&conn, &fps[0], "downloaded");
+    assert_eq!(state(&conn, &fps[1]), "notice_received");
+}
+
+/// As above, but the Station stops before the store is free: start-up
+/// replays the completion from the custody log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_the_store_missed_is_replayed_at_start_up() {
+    let root = temp_root("replay-start");
+    let db = root.join("station.db");
+    let items = [mail(1)];
+    let fp = fingerprint(&items[0].data);
+    let mut conn = register(&db, &items);
+    store::user_approve(&mut conn, "ann", &fp, WaitReason::Queued, "ann", 101).unwrap();
+
+    let tnc = fake_tnc();
+    let mut first = spawn(&root, tnc.port, Some(&db));
+    let mut link = connect(tnc);
+    let lock = hold_write_lock(&db);
+    let c = session(&mut link, &items).await;
+    assert_eq!(c.custody, vec![Some(CustodyStatus::Stored)]);
+    wait_log(&root, "transit not recorded");
+    // Stopped, keeping its spool for the restart.
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    std::mem::forget(first);
+    drop(lock);
+    assert_eq!(state(&conn, &fp), "approved");
+
+    let tnc = fake_tnc();
+    let _station = spawn(&root, tnc.port, Some(&db));
+    wait_state(&conn, &fp, "downloaded");
+}
+
+/// Another writer holding the approval store: an open write transaction
+/// (readers, such as the selection, still read it). Dropped, it rolls back.
+fn hold_write_lock(db: &Path) -> Connection {
+    let c = Connection::open(db).unwrap();
+    c.execute_batch("BEGIN IMMEDIATE; UPDATE delivery_approval_items SET account_id = account_id")
+        .unwrap();
+    c
+}
+
+fn wait_log(root: &Path, text: &str) {
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = std::fs::read_to_string(root.join("station.log")).unwrap_or_default();
+        if log.contains(text) {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "no {text:?} in:\n{log}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn state(conn: &Connection, fp: &oceanmail_station::ocp::wire::Fingerprint) -> &'static str {
+    store::item(conn, "ann", fp).unwrap().state().name()
+}
+
+/// The station records transit just after the session, so allow it a
+/// moment.
+fn wait_state(conn: &Connection, fp: &oceanmail_station::ocp::wire::Fingerprint, want: &str) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while state(conn, fp) != want {
+        assert!(
+            std::time::Instant::now() < end,
+            "state {} (want {want})",
+            state(conn, fp)
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
