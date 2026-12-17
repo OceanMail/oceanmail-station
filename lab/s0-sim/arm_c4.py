@@ -195,8 +195,9 @@ def progress_counts(paths, role):
 def progress_frames(paths):
     """{"frames", "bytes", "parse_errors"}: PROGRESS frames in one node's
     captured sessions (what Mercury handed it, see ocp_rx.py) and their bytes
-    on the link, type byte and length varint included. A frame the capture cut
-    off was never delivered and does not count."""
+    on the link, type byte and length varint included, and in an OCP 0.3
+    session its 16-byte tag (station #126). A frame the capture cut off was
+    never delivered and does not count."""
     out = {"frames": 0, "bytes": 0, "parse_errors": 0}
     for path in paths:
         try:
@@ -209,10 +210,13 @@ def progress_frames(paths):
             # a corrupt capture (station #250): frames and bytes become unknown
             out["parse_errors"] += 1
             continue
+        # PROGRESS never comes before the handshake is done, so in a tagged
+        # 0.3 stream every PROGRESS carries a tag.
+        tag = ocp_rx.TAG_LEN if info["version_03"] and info["tags"] else 0
         for t, body in fr:
             if t == PROGRESS:
                 out["frames"] += 1
-                out["bytes"] += 1 + len(_varint_bytes(len(body))) + len(body)
+                out["bytes"] += 1 + len(_varint_bytes(len(body))) + len(body) + tag
     return out
 
 
@@ -500,6 +504,66 @@ def make_lab_keys(ocp_bin, run_dir, names):
     return kd
 
 
+def leg_plan(hops, two_way):
+    """Station #203 (gate G-6): the calls of one run, in order, as
+    [(hop, direction)]. Every call is made by the node nearer N0
+    (names[hop]) to names[hop + 1], so the chain keeps one calling
+    direction. "fwd" legs run hop 0 to the last one. On a two-way chain the
+    return mail starts at the far end: the last forward call already pulls
+    it one hop, and "ret" legs then bring it back from hop H-2 down to hop 0,
+    one hop per call. One hop, or one way: the forward legs only, as before."""
+    legs = [(h, "fwd") for h in range(hops)]
+    if two_way:
+        legs += [(h, "ret") for h in reversed(range(hops - 1))]
+    return legs
+
+
+def jsonl_since(path, offset):
+    """The records appended to a JSON-lines file after byte `offset`, and the
+    new offset. A file that does not exist yet has none."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except FileNotFoundError:
+        return [], offset
+    return [json.loads(x) for x in data.decode().splitlines() if x.strip()], offset + len(data)
+
+
+def verified_copies(directory, wanted):
+    """The fingerprints in `wanted` that `directory` holds as a file of that
+    name whose content still hashes to it (a .part never counts)."""
+    out = set()
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return out
+    for f in names:
+        if f in wanted:
+            with open(os.path.join(directory, f), "rb") as fh:
+                if fp(fh.read()) == f:
+                    out.add(f)
+    return out
+
+
+def multihop_check(hops, completion, return_completion, relays, legs):
+    """Station #203 (gate G-6) on one run: the mail crossed unchanged (every
+    item at the far end, and every return item at N0, under its fingerprint),
+    every relay kept a verified copy of what it passed on, and every call
+    recorded custody for each item it moved (status 0, once per item and
+    leg). `relays` is {node: {"forward_kept": n, "forward_expected": n,
+    "return_kept": n|None, "return_expected": n|None}}; `legs` the
+    per-call records with "custody_ok" and "custody_expected". PASS needs
+    all three; one hop has no relay and only the custody check."""
+    unchanged = completion == 1.0 and return_completion in (None, 1.0)
+    kept = all(r["forward_kept"] == r["forward_expected"]
+               and r["return_kept"] == r["return_expected"] for r in relays.values())
+    custody = bool(legs) and all(x["custody_ok"] == x["custody_expected"] for x in legs)
+    return {"hops": hops, "items_unchanged": unchanged, "relays_keep_copies": kept,
+            "custody_every_hop": custody,
+            "check": "PASS" if unchanged and kept and custody else "FAIL"}
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--profile", default="good", choices=sorted(s0lib.PROFILES))
@@ -516,6 +580,11 @@ def main():
     p.add_argument("--blackout-s-max", type=int, default=None,
                    help="--blackouts: draw each blackout's length from --blackout-s..this (seeded); "
                         "default every blackout is --blackout-s")
+    p.add_argument("--drop-hop", type=int, default=0,
+                   help="station #203 (gate G-6): the hop whose call the --drop-at or --blackouts plan watches, "
+                        "timed on that hop's receiver (0 = the first hop, as before; 1 on a 3-hop chain = the "
+                        "middle hop). The blackout is of the whole simulated channel, so it lands on the call "
+                        "that is running")
     p.add_argument("--attempts", type=int, default=3)
     p.add_argument("--retry-wait-s", type=int, default=30)
     p.add_argument("--guard-s", type=int, default=900)
@@ -571,11 +640,16 @@ def main():
     if a.max_version == "0.3" and not a.peer_auth:
         p.error("--max-version 0.3 needs --peer-auth (0.3 is only spoken with lab keys)")
     proto = a.max_version if a.impl == "rust" and a.max_version in ("0.2", "0.3") else "0.1"
-    if a.return_workload and (proto not in ("0.2", "0.3") or a.hops != 1):
-        p.error("--return-workload needs --impl rust, --max-version 0.2 or 0.3 and --hops 1")
+    if a.return_workload and (proto not in ("0.2", "0.3") or a.impl != "rust"):
+        p.error("--return-workload needs --impl rust and --max-version 0.2 or 0.3")
+    if not 0 <= a.drop_hop < a.hops:
+        p.error("--drop-hop must name a hop of the chain: 0..%d" % (a.hops - 1))
+    if a.drop_hop and a.drop_at is None and not a.blackouts:
+        p.error("--drop-hop needs a blackout plan (--drop-at or --blackouts)")
     vargs = ["--max-version", a.max_version]
-    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s" % (
+    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s%s" % (
         a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
+        "-dh%d" % a.drop_hop if a.drop_hop else "",
         "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
         # every input of the schedule, so two plans never share a run_dir (#485 review)
         "-rb%d-bo%d%s" % (a.blackouts, a.blackout_s, "-%d" % a.blackout_s_max if a.blackout_s_max else "")
@@ -605,7 +679,8 @@ def main():
                               "target_inburst_snr3k_db": s0lib.PROFILES[a.profile][1],
                               "No_dBHz": s0lib.no_for(a.profile)},
               "workload": a.workload, "corpus": corpus.CORPUS_VERSION, "compression": a.item_format,
-              "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at, "start_jitter_s": a.start_jitter_s,
+              "hops": a.hops, "seed": a.seed, "drop_at": a.drop_at,
+              "drop_hop": a.drop_hop if (a.drop_at is not None or a.blackouts) else None, "start_jitter_s": a.start_jitter_s,
               "blackout_s": a.blackout_s if a.drop_at else None,
               # station #215: the planned schedule; what fired is in drop.blackouts
               "blackout_schedule": [{"at": f, "blackout_s": b} for f, b in schedule] or None,
@@ -627,7 +702,7 @@ def main():
         robjs = [make_obj(m) for m in rmsgs]
         ret_expected = {fp(o): len(m) for o, m in zip(robjs, rmsgs)}
         for k, o in enumerate(robjs):
-            open(os.path.join(dirs["N1"], "outbox", "ret-%03d" % k), "wb").write(o)
+            open(os.path.join(dirs[names[-1]], "outbox", "ret-%03d" % k), "wb").write(o)
         result.update({"return_workload": a.return_workload, "return_mail_count": len(rmsgs),
                        "return_payload_bytes": sum(len(m) for m in rmsgs),
                        "return_object_bytes": sum(len(o) for o in robjs)})
@@ -640,53 +715,94 @@ def main():
     listeners = []
     lmap = {}
     hops = []
+    ret_hops = []
     drop_state = {}
+    legs = leg_plan(a.hops, bool(a.return_workload))
+    # custody records are appended per node; each call reads what it added
+    clog_off = {}
+
+    def custody_since(n, name):
+        path = os.path.join(dirs[n], "state", name)
+        recs, clog_off[(n, name)] = jsonl_since(path, clog_off.get((n, name), 0))
+        return recs
+
+    def start_listener(n):
+        lp = os.path.join(dirs[n], "listener.log")
+        if rust_responder:
+            lcmd = [a.ocp_bin, "listen", "--tnc-port", str(lab.ports[n]["tnc"]), "--store",
+                    os.path.join(dirs[n], "store"), "--station", n] + vargs + auth_args(n)
+            if a.return_workload:
+                lcmd += ["--outbox", os.path.join(dirs[n], "outbox"),
+                         "--outbox-sent", os.path.join(dirs[n], "outbox-sent")]
+        else:
+            lcmd = [sys.executable, os.path.join(HERE, "mercury_tnc.py"), "listen", "--port",
+                    str(lab.ports[n]["tnc"]), "--mycall", n, "--",
+                    sys.executable, os.path.join(HERE, "ocp.py"), "recv", "--store",
+                    os.path.join(dirs[n], "store"), "--station", n]
+        # append: a relay that listens again (return legs) keeps its first log
+        lmap[n] = subprocess.Popen(
+            lcmd,
+            stdout=subprocess.DEVNULL, stderr=open(lp, "a"), start_new_session=True)
+        listeners.append(lmap[n])
+        return lp
+
+    def stop_listener(n):
+        proc = lmap.pop(n, None)
+        if proc is None:
+            return
+        try:
+            os.killpg(proc.pid, 9)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        time.sleep(3)
+
+    def wait_listening(lp, seen):
+        t_end = time.time() + 120
+        while time.time() < t_end and open(lp).read().count("listening") <= seen:
+            time.sleep(0.5)
+
     try:
         lab.start()
         for n in names[1:]:
-            lp = os.path.join(dirs[n], "listener.log")
-            if rust_responder:
-                lcmd = [a.ocp_bin, "listen", "--tnc-port", str(lab.ports[n]["tnc"]), "--store",
-                        os.path.join(dirs[n], "store"), "--station", n] + vargs + auth_args(n)
-                if a.return_workload:
-                    lcmd += ["--outbox", os.path.join(dirs[n], "outbox"),
-                             "--outbox-sent", os.path.join(dirs[n], "outbox-sent")]
-            else:
-                lcmd = [sys.executable, os.path.join(HERE, "mercury_tnc.py"), "listen", "--port",
-                        str(lab.ports[n]["tnc"]), "--mycall", n, "--",
-                        sys.executable, os.path.join(HERE, "ocp.py"), "recv", "--store",
-                        os.path.join(dirs[n], "store"), "--station", n]
-            lmap[n] = subprocess.Popen(
-                lcmd,
-                stdout=subprocess.DEVNULL, stderr=open(lp, "w"), start_new_session=True)
-            listeners.append(lmap[n])
+            start_listener(n)
         for n in names[1:]:
-            lp = os.path.join(dirs[n], "listener.log")
-            t_end = time.time() + 120
-            while time.time() < t_end and "listening" not in open(lp).read():
-                time.sleep(0.5)
+            wait_listening(os.path.join(dirs[n], "listener.log"), 0)
         snap0 = lab.snapshot()
-        for h in range(a.hops):
+        for h, direction in legs:
             src, dst = names[h], names[h + 1]
-            if h > 0:
-                # Mercury serves one TNC client: the relay stops listening
-                # before it calls the next hop (a Station would multiplex)
-                try:
-                    os.killpg(lmap[src].pid, 9)
-                except ProcessLookupError:
-                    pass
-                time.sleep(3)
+            # Mercury serves one TNC client: the caller must not be listening
+            # (a relay stops listening before it calls; a Station would
+            # multiplex), and the node it calls must be
+            stop_listener(src)
+            if dst not in lmap:
+                lp = os.path.join(dirs[dst], "listener.log")
+                seen = open(lp).read().count("listening")
+                start_listener(dst)
+                wait_listening(lp, seen)
+            if direction == "fwd" and h > 0:
                 # relay forwards what it holds custody of
                 st = os.path.join(dirs[src], "store")
                 for f in sorted(os.listdir(st)):
                     # .meta sidecars (Rust store) describe an item; they are not items
                     if not f.endswith((".part", ".meta")):
                         shutil.copy(os.path.join(st, f), os.path.join(dirs[src], "queue", f))
+            if direction == "ret":
+                # relay offers back the return mail it took custody of; its
+                # inbox keeps its own copy
+                ib = os.path.join(dirs[dst], "inbox")
+                for f in sorted(os.listdir(ib)):
+                    # .meta sidecars (Rust inbox) describe an item; they are not items
+                    if not f.startswith(".") and not f.endswith((".part", ".meta")):
+                        shutil.copy(os.path.join(ib, f), os.path.join(dirs[dst], "outbox", f))
             hs = lab.snapshot()
-            if a.drop_at is not None and h == 0:
+            watch = direction == "fwd" and h == a.drop_hop
+            if watch and (a.drop_at is not None or schedule):
+                drop_state["done"] = False
+            if a.drop_at is not None and watch:
                 threading.Thread(target=s0lib.drop_watcher, args=(lab, dst, result["object_bytes"], a.drop_at,
                                                             a.blackout_s, drop_state), daemon=True).start()
-            if schedule and h == 0:
+            if schedule and watch:
                 threading.Thread(target=s0lib.blackout_watcher, args=(lab, dst, result["object_bytes"], schedule,
                                                                       drop_state), daemon=True).start()
             attempts = []
@@ -700,6 +816,9 @@ def main():
                 extra = vargs + auth_args(src) if rust_caller else []
                 if a.return_workload:
                     extra = extra + ["--inbox", os.path.join(dirs[src], "inbox")]
+                # "sender-H-A.log" (forward) and "sender-H-rA.log" (return) both
+                # match the per-hop "sender-H-" pattern turnarounds() reads
+                slog = "sender-%d-%s%d.log" % (h, "r" if direction == "ret" else "", att)
                 sp = subprocess.Popen(
                     sender + ["send"] + extra + ["--tnc-port",
                      str(lab.ports[src]["tnc"]), "--mycall", src, "--peer", dst,
@@ -707,7 +826,7 @@ def main():
                      "--state", os.path.join(dirs[src], "state"), "--guard-s", str(a.guard_s),
                      "--tnc-log", os.path.join(dirs[src], "caller-tnc.log")],
                     stdout=subprocess.DEVNULL,
-                    stderr=open(os.path.join(dirs[src], "sender-%d-%d.log" % (h, att)), "w"),
+                    stderr=open(os.path.join(dirs[src], slog), "w"),
                     start_new_session=True)
                 try:
                     rc = sp.wait(timeout=a.session_timeout)
@@ -725,7 +844,7 @@ def main():
                 attempts.append({"rc": rc, "wall_s": round(time.time() - t0, 1), "items_left": len(left)})
                 if not left:
                     break
-                if drop_state.get("reply") and att == 0:
+                if watch and drop_state.get("reply") and att == 0:
                     rem = drop_state["drop_wall"] + a.blackout_s + 5 - time.time()
                     if rem > 0:
                         time.sleep(rem)
@@ -740,9 +859,20 @@ def main():
                 while schedule and time.time() < drop_state.get("blackout_end", 0) + 5:
                     time.sleep(1)
                 lab.wait_quiet(6, 300)
-            drop_state["done"] = True
+            if watch:
+                drop_state["done"] = True
             he = lab.snapshot()
-            hops.append({"hop": h, "from": src, "to": dst, "attempts": attempts, **s0lib.delta(hs, he, run_dir)})
+            # Station #203: custody this call recorded, per direction. Forward:
+            # the callee gave the caller custody (caller's custody-received).
+            # Return: the caller gave the callee custody (caller's custody-given).
+            got_c = [c for c in custody_since(src, "custody-received.jsonl") if c.get("status") == 0]
+            gave_c = [c for c in custody_since(src, "custody-given.jsonl") if c.get("status") == 0]
+            rec = {"hop": h, "direction": direction, "from": src, "to": dst, "attempts": attempts,
+                   "custody_received": len(got_c), "custody_given": len(gave_c),
+                   "custody_received_fps": len({c["fp"] for c in got_c}),
+                   "custody_given_fps": len({c["fp"] for c in gave_c}),
+                   **s0lib.delta(hs, he, run_dir)}
+            (hops if direction == "fwd" else ret_hops).append(rec)
         snap1 = lab.snapshot()
         result["hop_results"] = hops
         result["total"] = s0lib.delta(snap0, snap1, run_dir)
@@ -768,12 +898,34 @@ def main():
             both = result["return_delivered_payload_bytes"] + sum(expected[f] for f in got)
             result["airtime_s_per_delivered_kb_both_ways"] = (
                 round(result["total"]["airtime_total_s"] / (both / 1024.0), 3) if both else None)
+        # Station #203 (gate G-6): every relay keeps a verified copy of what it
+        # passed on (forward: its store; return: its inbox), and every call
+        # recorded custody for each item it moved. The last forward call also
+        # pulls the return mail one hop.
+        result["return_hop_results"] = ret_hops or None
+        relays = {}
+        for n in names[1:-1]:
+            relays[n] = {"forward_kept": len(verified_copies(os.path.join(dirs[n], "store"), expected)),
+                         "forward_expected": len(expected),
+                         "return_kept": (len(verified_copies(os.path.join(dirs[n], "inbox"), ret_expected))
+                                         if a.return_workload else None),
+                         "return_expected": len(ret_expected) if a.return_workload else None}
+        result["relay_copies"] = relays or None
+        for rec in hops + ret_hops:
+            moves_ret = bool(a.return_workload) and (rec["direction"] == "ret" or rec["hop"] == a.hops - 1)
+            rec["custody_expected"] = ((len(expected) if rec["direction"] == "fwd" else 0)
+                                       + (len(ret_expected) if moves_ret else 0))
+            rec["custody_ok"] = ((rec["custody_received_fps"] if rec["direction"] == "fwd" else 0)
+                                 + (rec["custody_given_fps"] if moves_ret else 0))
+        result["multihop_check"] = multihop_check(a.hops, len(got) / len(msgs), result.get("return_completion"),
+                                                  relays, hops + ret_hops)
         result["duplicates"] = 0  # store is keyed by fingerprint: a repeat is a no-op by construction
         result["completion"] = len(got) / len(msgs)
         result["delivered_payload_bytes"] = sum(expected[f] for f in got)
         dkb = result["delivered_payload_bytes"] / 1024.0
         result["airtime_s_per_delivered_kb"] = round(result["total"]["airtime_total_s"] / dkb, 3) if dkb else None
-        occ = sum(x["occupancy_s"] or 0 for x in hops)
+        # every call, the return calls of a two-way chain included (as airtime)
+        occ = sum(x["occupancy_s"] or 0 for x in hops + ret_hops)
         result["occupancy_s"] = round(occ, 2)
         result["occupancy_s_per_delivered_kb"] = round(occ / dkb, 3) if dkb else None
         up = sum(v["up"] for v in result["total"]["tnc_bytes"].values())
@@ -784,8 +936,13 @@ def main():
             # Bytes N0 wrote to its TNC beyond the object bytes. Includes bytes
             # Mercury dropped from its TX buffer on link loss, which never went
             # on air, so it is not a re-send count (was resume_waste_bytes).
+            # Counted over the watched call only (Adama on #516): on a two-way
+            # chain its sender is also the callee of a return call, so its
+            # whole-run upload would include the return mail. For one hop the
+            # watched call is the run, as before.
+            watched = next(x for x in hops if x["hop"] == a.drop_hop)
             result["tnc_write_excess_bytes"] = max(
-                0, result["total"]["tnc_bytes"]["N0"]["up"] - result["object_bytes"])
+                0, watched["tnc_bytes"][watched["from"]]["up"] - result["object_bytes"])
         # Receiver side: ITEM bytes each node got more than once, from the
         # bytes Mercury handed it (see ocp_rx.py). None if a capture did not parse.
         rx = {n: ocp_rx.resent_item_bytes(lab.proxies[n]["data"].captures()) for n in names}
@@ -797,7 +954,8 @@ def main():
         custody = [json.loads(x) for x in open(crec)] if os.path.exists(crec) else []
         # Station #295 (CMP-4): did each item resume inside itself after the
         # drop, arrive once with its fingerprint, and still decode?
-        rp = resume_points(lab.proxies[names[1]]["data"].captures())
+        # (on the receiver of the hop the plan watched: N1 unless --drop-hop)
+        rp = resume_points(lab.proxies[names[a.drop_hop + 1]]["data"].captures())
         resumed = {r["fp"] for r in rp["mid_item_resumes"]}
         ok_custody = [c["fp"] for c in custody if c["status"] == 0]
         result["resume_points"] = rp
@@ -873,7 +1031,7 @@ def main():
                                                  "occupancy_s_per_delivered_kb", "tnc_up_per_object",
                                                  "tnc_write_excess_bytes", "resent_item_bytes_received", "progress",
                                                  "return_completion", "peer_auth",
-                                                 "airtime_s_per_delivered_kb_both_ways")}))
+                                                 "airtime_s_per_delivered_kb_both_ways", "multihop_check")}))
 
 
 if __name__ == "__main__":
