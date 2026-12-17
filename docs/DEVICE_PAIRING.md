@@ -273,7 +273,7 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
 - **At the departure time the account's grants stop authorizing requests**,
   on every device. The check is part of the grant read that every request
   already does, so it needs no restart and no token change. The grant rows
-  stay until purge (station #138); the device no longer sees them in
+  stay until purge (station #138, below); the device no longer sees them in
   `GET /api/v1/devices/self/accounts`, and adding a grant for a departed
   account answers 409 `account_departed` after the credential check.
 - A departure can be changed or cancelled only before it passes (ADR-015 §5).
@@ -298,15 +298,49 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
   `device_events` with the acting principal (`account_departure_set`,
   `account_departure_changed`, `account_departure_cancelled`,
   `departure_default_grace_changed`).
-- Not in this slice: purge at the end of grace (#138), refusing new
-  outbound mail after departure (#140), and the departure notice to the
-  Server (Server frozen). The pre-purge warning (#139) is below.
+- Not in this slice: refusing new outbound mail after departure (#140),
+  and the departure notice to the Server (Server frozen). Purge at
+  `grace_ends_at_unix` and the pre-purge warning are below.
+
+### Purge at the end of grace (station #138)
+
+ADR-015 §5 "Purge". At `grace_ends_at_unix` the Station daemon removes the
+account's grants, which are its device-to-account links, on every device,
+and keeps one purge record. It checks when it starts and then every
+`OCEANMAIL_PURGE_CHECK_SECONDS` (default 3600, a positive whole number).
+No admin action starts or reads anything.
+
+- **Stages**, each its own SQLite transaction: `started` (the purge record
+  is written), `grants_removed`, and `purged` (any grant added since is
+  removed too, and the record gets its purge time). A purge cut short at any
+  point is found again at the next check and resumes at the stage after the
+  last one committed. Once a departure's record says `purged`, nothing more
+  is done for it. A record whose stage the Station does not know stops that
+  purge with an error rather than guess.
+- **Purge record**, table `account_purges`, one row per account and
+  departure: `account_id`, `departure_at_unix`, `grace_days`,
+  `started_at_unix`, `purged_at_unix`, `stage`, `grants_removed`. No
+  content and no credential. `device_events` gets `account_purge_started`,
+  one `account_grant_removed` per device (actor `purge`), and
+  `account_purged` with the same counts.
+- **After purge** the account's former devices get the same 403
+  `forbidden` as for an account the Station never knew. The departure row
+  stays as the account's tombstone: the admin `GET .../departure` still
+  shows it (`departed: true`), new mail from the account is still refused at
+  submission, and the holder's mail credential, which this slice does not
+  remove, still makes no new grant (409 `account_departed`). Nothing brings a
+  purged account back yet.
+- **Not in this slice:** the account's working copy and content keys
+  (encryption-at-rest gate, #12), and so the unsynced-item count the ADR
+  asks the record to hold; relay copies, the Server copy, and stripping the
+  account binding from transport evidence.
 
 ### Pre-purge warning (station #139)
 
 ADR-015 owner answer 2: warn from 7 days before purge. An account is listed
-from 7 days before its purge time (`grace_ends_at_unix`) until it is purged,
-soonest purge first. A purge that is due but has not run yet stays listed.
+from 7 days before its purge time (`grace_ends_at_unix`) until its purge
+has finished, soonest purge first. A purge that is due but has not finished
+yet stays listed; a finished one is not, although its departure row stays.
 
 | Route | Who | Lists |
 | --- | --- | --- |
