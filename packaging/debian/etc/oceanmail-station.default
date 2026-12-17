@@ -8,6 +8,9 @@
 #OCEANMAIL_QUEUE_POLL_SECONDS=5
 # Kill a hung `postqueue -j` after this many seconds (failed observation).
 #OCEANMAIL_POSTQUEUE_TIMEOUT_SECONDS=30
+# How often to check for departed accounts whose grace has ended, and purge
+# them (ADR-015). Also checked once at start.
+#OCEANMAIL_PURGE_CHECK_SECONDS=3600
 # ADR-013 account grants: the Station's own IMAP service on loopback, used
 # only to check a crew member's mail password once; never stored.
 #OCEANMAIL_IMAP_VERIFY_ADDR=127.0.0.1:143

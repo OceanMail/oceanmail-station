@@ -151,6 +151,7 @@ main { flex: 1; min-width: 0; padding: 16px 20px 40px; max-width: 1400px; margin
 .tag-real { color: var(--real); }
 .tag-empty { color: var(--empty); }
 .tag-notyet { color: var(--notyet); }
+.tag-stale { color: var(--notyet); }
 .tag-error { color: var(--error); }
 #signin form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 #signin input {
@@ -182,6 +183,7 @@ body.offline .status-bar .si-value { color: var(--muted); }
 .tile-detail { color: var(--muted); font-size: 13px; }
 .tile-real { border-inline-start-color: var(--real); }
 .tile-notyet { border-inline-start-color: var(--notyet); }
+.tile-stale { border-inline-start-color: var(--notyet); border-inline-start-style: dashed; }
 .tile-error { border-inline-start-color: var(--error); }
 .tile-error .tile-value { color: var(--error); }
 .attention-list { margin: 0; padding-inline-start: 20px; }
@@ -201,6 +203,7 @@ body.watching .preview-note { display: none; }
 .cell-error { border-inline-start-color: var(--error); }
 .cell-error .value { color: var(--error); }
 .cell-notyet { border-inline-start-color: var(--notyet); }
+.cell-stale { border-inline-start-color: var(--notyet); border-inline-start-style: dashed; }
 @media (max-width: 600px) {
   /* Narrow screens: the navigation becomes a row above the content. */
   .shell { flex-direction: column; align-items: stretch; }
