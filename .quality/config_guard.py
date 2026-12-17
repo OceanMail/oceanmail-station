@@ -8,12 +8,13 @@ This first policy does not silently remap renamed files or changed exceptions.
 import ast
 from collections import Counter
 import io
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import tokenize
 
 from diagnostics import Finding, digest, ledger, require
 from git_state import GitState
+import rust_tests
 from suppression_inventory import PYTHON_DIRECTIVE
 
 
@@ -108,7 +109,7 @@ def candidates(filename: str, source: str) -> list[Finding]:
 
 
 def tests(filename: str, source: str) -> set[str]:
-    """Recognize a subset of test forms; this is not a complete test inventory."""
+    """Python test identities by AST. Rust identities come from rust_tests."""
     if filename.endswith('.py'):
         found: set[str] = set()
 
@@ -123,19 +124,11 @@ def tests(filename: str, source: str) -> set[str]:
 
         walk(ast.parse(source, filename=filename).body)
         return found
-    if filename.endswith('.rs'):
-        return set(
-            re.findall(
-                r'#\[\s*(?:[A-Za-z_][\w]*::)*test\s*\]'
-                r'(?:\s|#\[[^\]]*\]|//[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*'
-                r'(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)',
-                source,
-            )
-        )
     return set()
 
 
-def verify(state: GitState) -> None:
+def verify(state: GitState, work: Path | None = None) -> None:
+    """`work` is an empty directory for the Rust test inventory build."""
     state.require_clean()
     old_files, new_files = state.tracked(state.base), state.tracked(state.head)
     for filename in sorted(set(old_files) | set(new_files)):
@@ -176,6 +169,10 @@ def verify(state: GitState) -> None:
                 <= tests(filename, source),
                 'test identities removed/renamed: ' + filename,
             )
+    if any(name.endswith('.rs') for name in new_files):
+        require(work is not None, 'Rust test inventory needs a work directory')
+        assert work is not None
+        rust_tests.compare(state, work)
     from diagnostics import compare
 
     trusted = ledger(state.read(state.base, '.quality/suppressions.json'))
