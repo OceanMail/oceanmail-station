@@ -306,27 +306,30 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
 
 ADR-015 §5 "Purge". At `grace_ends_at_unix` the Station daemon removes the
 account's grants, which are its device-to-account links, on every device,
-and closes the departure. It checks when it starts and then every
+and keeps one purge record. It checks when it starts and then every
 `OCEANMAIL_PURGE_CHECK_SECONDS` (default 3600, a positive whole number).
 No admin action starts or reads anything.
 
 - **Stages**, each its own SQLite transaction: `started` (the purge record
-  is written), `grants_removed`, `purged` (any grant added since is removed
-  too, the record gets its purge time, and the departure row is deleted).
-  The departure row stays until the last stage, so a purge cut short at any
+  is written), `grants_removed`, and `purged` (any grant added since is
+  removed too, and the record gets its purge time). A purge cut short at any
   point is found again at the next check and resumes at the stage after the
-  last one committed. Running it again after `purged` finds nothing to do.
+  last one committed. Once a departure's record says `purged`, nothing more
+  is done for it. A record whose stage the Station does not know stops that
+  purge with an error rather than guess.
 - **Purge record**, table `account_purges`, one row per account and
   departure: `account_id`, `departure_at_unix`, `grace_days`,
   `started_at_unix`, `purged_at_unix`, `stage`, `grants_removed`. No
   content and no credential. `device_events` gets `account_purge_started`,
   one `account_grant_removed` per device (actor `purge`), and
   `account_purged` with the same counts.
-- **After purge** the account is unknown on this Station: its former
-  devices get the same 403 `forbidden` as for an account the Station never
-  knew, the admin `GET .../departure` answers `"departure": null`, and the
-  holder's own credential can make a new grant, which is a new join
-  (ADR-015 §4).
+- **After purge** the account's former devices get the same 403
+  `forbidden` as for an account the Station never knew. The departure row
+  stays as the account's tombstone: the admin `GET .../departure` still
+  shows it (`departed: true`), new mail from the account is still refused at
+  submission, and the holder's mail credential, which this slice does not
+  remove, still makes no new grant (409 `account_departed`). Nothing brings a
+  purged account back yet.
 - **Not in this slice:** the account's working copy and content keys
   (encryption-at-rest gate, #12), and so the unsynced-item count the ADR
   asks the record to hold; relay copies, the Server copy, and stripping the

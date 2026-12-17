@@ -89,7 +89,8 @@ pub fn initialize_account_grant_schema(connection: &Connection) -> rusqlite::Res
              id INTEGER PRIMARY KEY CHECK (id = 1),\n\
              default_grace_days INTEGER NOT NULL\n\
          );",
-    )
+    )?;
+    initialize_purge_schema(connection)
 }
 
 /// Mail login names: letters, digits and `. _ + @ -`, 1 to 128 characters.
@@ -593,7 +594,8 @@ pub enum PurgeStage {
     Started,
     /// The account's grants (its device-to-account links) are gone.
     GrantsRemoved,
-    /// The departure is closed and the record has its purge time.
+    /// The record has its purge time. The departure row stays as the
+    /// account's tombstone.
     Purged,
 }
 
@@ -663,15 +665,22 @@ fn read_purge(
 
 fn purge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PurgeRecord> {
     let stage: String = row.get(5)?;
+    // An unknown stage fails the read, so the purge stops and says so
+    // rather than guess where it stood.
+    let stage = PurgeStage::parse(&stage).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            5,
+            rusqlite::types::Type::Text,
+            format!("unknown purge stage {stage:?}").into(),
+        )
+    })?;
     Ok(PurgeRecord {
         account_id: row.get(0)?,
         departure_at_unix: row.get(1)?,
         grace_days: row.get(2)?,
         started_at_unix: row.get(3)?,
         purged_at_unix: row.get(4)?,
-        // An unknown stage would be a newer Station's; treat the purge as
-        // not started past its record, so it is redone, never skipped.
-        stage: PurgeStage::parse(&stage).unwrap_or(PurgeStage::Started),
+        stage,
         grants_removed: row.get(6)?,
     })
 }
@@ -679,7 +688,6 @@ fn purge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PurgeRecord> {
 /// Every purge record for `account_id`, oldest departure first.
 pub fn load_purge_records(db: &Path, account_id: &str) -> rusqlite::Result<Vec<PurgeRecord>> {
     let connection = open(db)?;
-    initialize_purge_schema(&connection)?;
     let mut statement = connection.prepare(
         "SELECT account_id, departure_at_unix, grace_days, started_at_unix,\n\
                 purged_at_unix, stage, grants_removed\n\
@@ -689,12 +697,15 @@ pub fn load_purge_records(db: &Path, account_id: &str) -> rusqlite::Result<Vec<P
     rows.collect()
 }
 
-/// Accounts whose grace has ended at `now`. The departure row stays until
-/// the purge's last stage, so an unfinished purge is found here again.
+/// Departures whose grace has ended at `now` and whose purge has not
+/// finished. A purge cut short is found here again.
 fn due_purges(connection: &Connection, now: i64) -> rusqlite::Result<Vec<Departure>> {
     let mut statement = connection.prepare(
-        "SELECT account_id, departure_at_unix, grace_days, short_grace_confirmed_at_unix\n\
-         FROM account_departures ORDER BY account_id",
+        "SELECT d.account_id, d.departure_at_unix, d.grace_days, d.short_grace_confirmed_at_unix\n\
+         FROM account_departures d WHERE NOT EXISTS (\n\
+             SELECT 1 FROM account_purges p WHERE p.account_id = d.account_id\n\
+             AND p.departure_at_unix = d.departure_at_unix AND p.stage = 'purged')\n\
+         ORDER BY d.account_id",
     )?;
     let rows = statement.query_map([], |row| {
         Ok(Departure {
@@ -724,7 +735,6 @@ pub fn advance_purge(
     now: i64,
 ) -> rusqlite::Result<Option<PurgeStage>> {
     let mut connection = open(db)?;
-    initialize_purge_schema(&connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(departure) = read_departure(&transaction, account_id)? else {
         return Ok(None);
@@ -756,6 +766,7 @@ pub fn advance_purge(
             )?;
             PurgeStage::Started
         }
+        Some(record) if record.stage == PurgeStage::Purged => return Ok(None),
         Some(record) if record.stage == PurgeStage::Started => {
             let removed = remove_account_grants(&transaction, account_id, now)?;
             transaction.execute(
@@ -780,12 +791,10 @@ pub fn advance_purge(
                     now
                 ],
             )?;
-            // The departure is done with: the account is unknown here again,
-            // and a later join is a new one (ADR-015 §4).
-            transaction.execute(
-                "DELETE FROM account_departures WHERE account_id = ?1",
-                params![account_id],
-            )?;
+            // The departure row stays: it is what keeps the account's
+            // submissions refused (`submission::decide`) and a new grant
+            // answering `account_departed`, since the account's mail
+            // credential outlives this slice of the purge.
             log_departure_event(
                 &transaction,
                 now,
@@ -2654,7 +2663,8 @@ mod tests {
         assert!(load_account_devices(&db, "alice").unwrap().is_empty());
         assert_eq!(load_account_devices(&db, "bob").unwrap().len(), 1);
         assert_eq!(load_account_grants(&db, "dev-1", end).unwrap().len(), 1);
-        assert_eq!(load_departure(&db, "alice").unwrap(), None);
+        // The departure stays as the account's tombstone.
+        assert!(load_departure(&db, "alice").unwrap().unwrap().departed(end));
         assert_eq!(
             events_where(&db, "account_purged"),
             vec![(
@@ -2721,7 +2731,6 @@ mod tests {
             let record = load_purge_records(&db, "alice").unwrap();
             assert_eq!(record.len(), 1);
             assert_eq!(record[0].purged_at_unix, None);
-            // The departure stays until the last stage, so it is found again.
             assert!(load_departure(&db, "alice").unwrap().is_some());
 
             // Restart an hour later.
@@ -2815,7 +2824,7 @@ mod tests {
         let (status, own) = body(list_own(State(lab.state.clone()), crew.clone()).await).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(own, json!({ "account_grants": [] }));
-        // The admin sees no departure for the account: it is unknown here.
+        // The admin still sees the departure, as passed.
         let (status, dep) = body(
             departure(
                 State(lab.state.clone()),
@@ -2826,7 +2835,74 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(dep, json!({ "account_id": "alice", "departure": null }));
+        assert_eq!(dep["departure"]["departed"], json!(true));
+        // Her mail credential outlives this purge; it makes no new grant.
+        let (status, refused) = body(
+            add_own(
+                State(lab.state.clone()),
+                crew.clone(),
+                Json(AddBody {
+                    account: "alice".into(),
+                    password: "pw".into(),
+                    permissions: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"], "account_departed");
+        assert!(load_account_devices(&lab.db, "alice").unwrap().is_empty());
+    }
+
+    /// Codex P1 on #551: a purge must not reopen submission. The Postfix
+    /// policy refuses a departed account's new mail before, during and
+    /// after the purge.
+    #[test]
+    fn purge_keeps_the_departed_accounts_submissions_refused() {
+        let (root, db) = temp_db();
+        let end = departed_alice(&db);
+        let submit = |account: &str, now: i64| {
+            let attributes: std::collections::HashMap<String, String> = [
+                ("request", "smtpd_access_policy"),
+                ("protocol_state", "END-OF-MESSAGE"),
+                ("sasl_username", account),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+            crate::submission::decide(&db, &attributes, now)
+        };
+        use crate::submission::PolicyDecision::{Dunno, RejectDeparted};
+        assert_eq!(submit("alice", end - 1), RejectDeparted);
+        advance_purge(&db, "alice", end).unwrap();
+        assert_eq!(submit("alice", end), RejectDeparted);
+        run_due_purges(&db, end).unwrap();
+        assert_eq!(
+            load_purge_records(&db, "alice").unwrap()[0].stage,
+            PurgeStage::Purged
+        );
+        assert_eq!(submit("alice", end), RejectDeparted);
+        assert_eq!(submit("alice", end + 365 * DAY), RejectDeparted);
+        assert_eq!(submit("bob", end), Dunno);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unknown_purge_stage_stops_the_purge() {
+        let (root, db) = temp_db();
+        let end = departed_alice(&db);
+        advance_purge(&db, "alice", end).unwrap();
+        open(&db)
+            .unwrap()
+            .execute("UPDATE account_purges SET stage = 'shredded'", [])
+            .unwrap();
+        assert!(advance_purge(&db, "alice", end).is_err());
+        assert!(run_due_purges(&db, end).is_err());
+        assert!(load_purge_records(&db, "alice").is_err());
+        // Nothing was guessed: alice's grants are still there.
+        assert_eq!(load_account_devices(&db, "alice").unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Against a real Dovecot: `OCEANMAIL_TEST_IMAP_ADDR=127.0.0.1:143
