@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import lzma
+import math
 import os
 import shutil
 import random
@@ -347,6 +348,31 @@ def _caller_sessions(sender_logs):
     return out
 
 
+# The session-summary lines (src/bin/oceanmail-ocp.rs): the caller's starts
+# with its end, the responder's ends with "end: <end> timeline:".
+_GUARD = {"caller": re.compile(r"\[ocp-rs send [^]]*\] guard timeout in phase "),
+          "responder": re.compile(r"\[ocp-rs recv [^]]*\] peer .* end: guard timeout in phase ")}
+
+
+def guard_timeouts(caller_logs, responder_logs):
+    """Station #326 (gate OCP-5): Rust sessions that ended on the idle guard
+    (`SessionEnd::GuardTimeout`, logged "guard timeout in phase ..." in the
+    session-summary line), per side: {"caller": n, "responder": n}. A side
+    whose logs are all missing is None. A Python side logs no such line."""
+    out = {}
+    for side, paths in (("caller", caller_logs), ("responder", responder_logs)):
+        seen, n = False, 0
+        for path in paths:
+            try:
+                with open(path, errors="replace") as f:
+                    seen = True
+                    n += sum(1 for ln in f if _GUARD[side].search(ln))
+            except FileNotFoundError:
+                continue
+        out[side] = n if seen else None
+    return out
+
+
 def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
     """Station #331 (gate OCP-5): the radio turnarounds of every call from
     the caller node to the responder node, from both TNC control transcripts.
@@ -507,6 +533,9 @@ def main():
     p.add_argument("--attempts", type=int, default=3)
     p.add_argument("--retry-wait-s", type=int, default=30)
     p.add_argument("--guard-s", type=int, default=900)
+    p.add_argument("--one-way-delay-s", type=float, default=0.0,
+                   help="station #326 (gate OCP-5): added one-way delay on every link, in seconds "
+                        "(s0sim, gate SIM-2; whole 20 ms blocks); 0 = none")
     p.add_argument("--session-timeout", type=int, default=5400)
     p.add_argument("--start-jitter-s", type=float, default=0.0,
                    help="wait a seeded random 0..N s before each call, so the session start does not sit at the "
@@ -561,8 +590,10 @@ def main():
     proto = a.max_version if a.impl == "rust" and a.max_version in ("0.2", "0.3") else "0.1"
     if a.return_workload and (proto not in ("0.2", "0.3") or a.hops != 1):
         p.error("--return-workload needs --impl rust, --max-version 0.2 or 0.3 and --hops 1")
+    if not math.isfinite(a.one_way_delay_s) or a.one_way_delay_s < 0:
+        p.error("--one-way-delay-s must be a finite number >= 0")
     vargs = ["--max-version", a.max_version]
-    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s" % (
+    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s%s" % (
         a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
         "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
         # every input of the schedule, so two plans never share a run_dir (#485 review)
@@ -571,7 +602,9 @@ def main():
         {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
         "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
         "-ret-" + a.return_workload if a.return_workload else "",
-        "-pa-" + a.peer_auth if a.peer_auth else "")
+        "-pa-" + a.peer_auth if a.peer_auth else "",
+        # station #326: runs with another delay never share a run_dir
+        "-owd%g" % a.one_way_delay_s if a.one_way_delay_s else "")
     run_dir = os.path.join("/tmp/s0runs", run_id)
     shutil.rmtree(run_dir, ignore_errors=True)
     os.makedirs(run_dir)
@@ -600,6 +633,8 @@ def main():
               "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
               "object_bytes": sum(len(o) for o in objs),
               "peer_auth_policy": a.peer_auth,
+              # station #326: the delay asked for; sim_final has what the sim applied
+              "one_way_delay_s": a.one_way_delay_s,
               "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     dirs = {}
     for n in names:
@@ -630,6 +665,8 @@ def main():
     hops = []
     drop_state = {}
     try:
+        # s0sim reads the added delay from its environment (gate SIM-2)
+        os.environ["S0_ONE_WAY_DELAY_S"] = repr(a.one_way_delay_s)
         lab.start()
         for n in names[1:]:
             lp = os.path.join(dirs[n], "listener.log")
@@ -795,6 +832,11 @@ def main():
              if f.startswith("sender-") and f.endswith(".log")],
             [os.path.join(dirs[n], "listener.log") for n in names[1:]],
             [lab.proxies[n]["data"].captures() for n in names])
+        # Station #326 (gate OCP-5): sessions that ended on the idle guard
+        result["guard_timeouts"] = guard_timeouts(
+            [os.path.join(dirs[n], f) for n in names[:-1] for f in sorted(os.listdir(dirs[n]))
+             if f.startswith("sender-") and f.endswith(".log")],
+            [os.path.join(dirs[n], "listener.log") for n in names[1:]])
         # Station #331 (gate OCP-5): radio turnarounds per session, per hop
         result["turnarounds"] = {
             "%s-%s" % (names[h], names[h + 1]): turnarounds(
