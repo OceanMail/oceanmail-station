@@ -137,7 +137,9 @@ then `summarize.py` over the results of both policies together.
 (section 5.5). SIMULATOR evidence only. Results use schema
 `oceanmail-s0-calls-1`, not the arm result schema. `summarize.py` gives them
 their own tables (connect-call cost and window contention) after the arm
-tables, and leaves the arm CSV and tables as they were. The SIM-5 rule applies
+tables, and leaves the arm CSV and tables as they were. Both tables show the
+effective in-burst SNR3k, the `--snr-db` value marked "(set)" or else the
+profile's. The SIM-5 rule applies
 to them too: a calls result with `late_blocks > 0` is left out and listed under
 "Discarded runs". A result file with any other schema is skipped, with one line
 on stderr naming it.
