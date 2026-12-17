@@ -147,7 +147,20 @@ class Calls(unittest.TestCase):
         self.assertIn("Connect-call cost", md)
         self.assertIn("| poor | -3.0 (set) | 1 | 3 | 2 | 33% | 12.5 | 14.0 | 6.2 | 3.1 | 20.0 | 1 | 0 |", md)
         self.assertIn("Window contention", md)
-        self.assertIn("| good | 4 | no | 30 | 300 | 1 | 3 of 4 | 1 | 15.2 | – | 7 | 210.5 | 60.2 | 0 |", md)
+        self.assertIn("| good | 20.0 | 4 | no | 30 | 300 | 1 | 3 of 4 | 1 | 15.2 | – | 7 | 210.5 | 60.2 | 0 |", md)
+
+    def test_contention_rows_show_the_effective_snr(self):
+        # station #534: runs that differ only in --snr-db rendered the same row
+        self.put("ct.json", CONT)
+        self.put("ct2.json", dict(CONT, run_id="contention-good-snr5-b4-hidden-bo30-s1",
+                                  profile_def=dict(CONT["profile_def"], target_inburst_snr3k_db=5,
+                                                   snr_overridden=True)))
+        md, _ = self.run_main()
+        rows = [ln for ln in md.splitlines() if ln.startswith("| good |")]
+        self.assertEqual(len(rows), 2)
+        self.assertNotEqual(rows[0], rows[1])
+        self.assertIn("| good | 20.0 | 4 | no |", rows[0])
+        self.assertIn("| good | 5.0 (set) | 4 | no |", rows[1])
 
     def test_calls_only_directory_needs_no_arm_results(self):
         self.put("cc.json", COST)
@@ -246,6 +259,40 @@ class Turnarounds(unittest.TestCase):
         md, rows = self.run_summarize([result("x", 0)])
         self.assertNotIn("Radio turnarounds", md)
         self.assertIn("turnarounds_checked", rows[0])
+
+
+class ResumeWait(unittest.TestCase):
+    """Station #330 (ocp-draft 7.5): the wait before each resumed ITEM, per
+    run and per profile; unmatched runs are named, not dropped."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    @staticmethod
+    def wait(secs, saves, session=2):
+        return {"session": session, "fp": "abababab", "offset": 4096, "size": 9000,
+                "connect_to_item_s": secs, "turnarounds_before_item": 2, "saving_max_s": saves}
+
+    def test_per_run_and_per_profile(self):
+        a, b, c = result("c4-poor-a", 0, seed=1), result("c4-poor-b", 0, seed=2), result("c4-good-a", 0, seed=3)
+        a.update(profile="poor", resume_wait={"matched": True, "sessions": [self.wait(40.0, 30.0)]})
+        b.update(profile="poor", resume_wait={"matched": True, "sessions": [self.wait(60.0, 50.0, 3)]})
+        c.update(resume_wait={"matched": False, "sessions": []})
+        d = result("c4-poor-d", 0, seed=5)
+        d.update(profile="poor", resume_wait={"matched": True, "sessions": [
+            dict(self.wait(None, None), turnarounds_before_item=None)]})
+        md, _ = self.run_summarize([a, b, c, d, result("c4-old", 0, seed=4)])
+        self.assertIn("| c4-poor-a | poor | 1 | 2 | 4096 / 9000 | 40.0 | 2 | 30.0 |", md)
+        self.assertIn("| c4-poor-b | poor | 2 | 3 | 4096 / 9000 | 60.0 | 2 | 50.0 |", md)
+        self.assertIn("| c4-poor-d | poor | 5 | 2 | 4096 / 9000 | – | – | – |", md)
+        self.assertIn("| poor | 3 | 50.0 / 60.0 | 2 | 40.0 / 50.0 |", md)
+        self.assertIn("no wait is given for: c4-good-a.", md)
+        self.assertIn("a turn went unrecorded), so no wait is given for: c4-poor-d session 2.", md)
+        self.assertNotIn("c4-old |", md.split("Wait before the resumed ITEM")[1])
+
+    def test_no_table_without_the_block(self):
+        md, _ = self.run_summarize([result("x", 0)])
+        self.assertNotIn("Wait before the resumed ITEM", md)
 
 
 class Progress(unittest.TestCase):
