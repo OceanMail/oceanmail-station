@@ -45,6 +45,17 @@ these values yet, nothing here transmits, and nothing here is RF permission.
 | `OCEANMAIL_RENDEZVOUS_INTERVAL_SECS` | 1200 (20 min) | Time between window starts | ADR-012's own worked example uses 20-minute windows. |
 | `OCEANMAIL_RENDEZVOUS_LENGTH_SECS` | 300 (5 min) | Length of one window | Room for announcements and a few directed exchanges; borrows the crew's radio for a quarter of the time at most. |
 | `OCEANMAIL_RENDEZVOUS_GUARD_SECS` | 5 | Clock error allowed per Station | GNSS or NTP time is well inside this; leaves 290 s to transmit in. |
+| `OCEANMAIL_GATEWAY_MODE` | off | Gateway mode: `full`, `minimal` or `off` (station decisions §15) | Internet access alone does not make a Station a gateway, so the default offers no ordinary third-party gateway service. Emergency traffic is accepted in every mode (§16). |
+| `OCEANMAIL_GATEWAY_ADVERT_TTL_SECS` | 900 (15 min) | How long one "Internet link up" observation keeps the gateway advertisement alive (Full mode only) | Long enough to ride out one missed link check; short enough that a gateway that lost its uplink stops being chosen within a quarter hour. |
+
+**Gateway (station #204, gate G-7 row GRID-4).** `src/gateway_policy.rs`
+holds the rules: only Full advertises, and only while the Internet link is
+up. Each advertisement expires at the last link-up observation plus the TTL,
+and a link seen down ends it at once. Full accepts ordinary third-party gateway work.
+Minimal accepts it only as a fallback, when no Full gateway is available or
+the work has stalled; what counts as stalled is still open policy (§15), so
+the caller decides. Off refuses it. Emergency is accepted in every mode while
+the link is up. Nothing probes the link or sends the advertisement yet.
 
 The `OCEANMAIL_RENDEZVOUS_*` values must be identical on every Station or
 windows will not line up. Overriding them on one boat takes it off the shared
