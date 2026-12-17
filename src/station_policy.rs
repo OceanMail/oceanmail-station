@@ -3,7 +3,8 @@
 //!
 //! The policy modules ([`crate::delivery_repair`], [`crate::route_admission`],
 //! [`crate::band2_fairness`], [`crate::lease`], [`crate::capacity_tier`],
-//! [`crate::radio_borrow`], [`crate::rendezvous`]) deliberately have no
+//! [`crate::radio_borrow`], [`crate::rendezvous`], [`crate::gateway_policy`])
+//! deliberately have no
 //! defaults: ADR-005, ADR-007, ADR-008 and ADR-012 leave these numbers to
 //! measurement. A daemon that uses them still needs a value for each, so
 //! this module holds one documented starting value per setting, every one
@@ -22,6 +23,7 @@
 use crate::band2_fairness::SelectionPolicy;
 use crate::capacity_tier::{TierThresholds, TierWeights};
 use crate::delivery_repair::{RepairPolicy, RepairPolicyError};
+use crate::gateway_policy::{GatewayMode, GatewayPolicy};
 use crate::lease::{LeaseError, LeasePolicy};
 use crate::radio_borrow::BorrowPolicy;
 use crate::rendezvous::{WindowPolicy, WindowPolicyError};
@@ -95,6 +97,12 @@ pub const RENDEZVOUS_LENGTH_SECS: Setting =
     setting("OCEANMAIL_RENDEZVOUS_LENGTH_SECS", "300", "ADR-012");
 pub const RENDEZVOUS_GUARD_SECS: Setting =
     setting("OCEANMAIL_RENDEZVOUS_GUARD_SECS", "5", "ADR-012");
+/// Station decisions §15: Internet access alone does not make a Station a
+/// gateway, so the default offers no ordinary third-party service.
+/// Emergency traffic is accepted in every mode (§16).
+pub const GATEWAY_MODE: Setting = setting("OCEANMAIL_GATEWAY_MODE", "off", "decisions §15");
+pub const GATEWAY_ADVERT_TTL_SECS: Setting =
+    setting("OCEANMAIL_GATEWAY_ADVERT_TTL_SECS", "900", "ADR-025");
 
 /// Every setting, in the order the docs and the startup log list them.
 pub const SETTINGS: &[Setting] = &[
@@ -119,6 +127,8 @@ pub const SETTINGS: &[Setting] = &[
     RENDEZVOUS_INTERVAL_SECS,
     RENDEZVOUS_LENGTH_SECS,
     RENDEZVOUS_GUARD_SECS,
+    GATEWAY_MODE,
+    GATEWAY_ADVERT_TTL_SECS,
 ];
 
 /// A setting that could not be used, named by its environment variable.
@@ -155,6 +165,7 @@ pub struct StationPolicy {
     pub tier_window_samples: usize,
     pub borrow: BorrowPolicy,
     pub rendezvous: WindowPolicy,
+    pub gateway: GatewayPolicy,
     /// Each setting's effective text and origin, in [`SETTINGS`] order.
     pub effective: Vec<(Setting, String, Origin)>,
 }
@@ -317,6 +328,17 @@ impl StationPolicy {
             rejected(key, e)
         })?;
 
+        let mode_text = r.text(GATEWAY_MODE);
+        let mode: GatewayMode = mode_text.parse().map_err(|reason| PolicyError {
+            key: GATEWAY_MODE.key,
+            reason,
+        })?;
+        let gateway = GatewayPolicy::new(
+            mode,
+            Duration::from_secs(r.number(GATEWAY_ADVERT_TTL_SECS)?),
+        )
+        .map_err(|e| rejected(GATEWAY_ADVERT_TTL_SECS.key, e))?;
+
         Ok(Self {
             repair,
             route_attempts,
@@ -327,6 +349,7 @@ impl StationPolicy {
             tier_window_samples,
             borrow,
             rendezvous,
+            gateway,
             effective: r.effective,
         })
     }
@@ -381,6 +404,8 @@ mod tests {
         assert_eq!(policy.tier_thresholds, TierThresholds::adr007_initial());
         assert_eq!(policy.band2.max_turns, 16);
         assert_eq!(policy.borrow.voice_lookback, Duration::from_secs(300));
+        assert_eq!(policy.gateway.mode, GatewayMode::Off);
+        assert_eq!(policy.gateway.advert_ttl, Duration::from_secs(900));
         assert_eq!(
             policy.summary(),
             format!(
@@ -443,6 +468,14 @@ mod tests {
     }
 
     #[test]
+    fn gateway_mode_override_is_parsed_and_a_bad_one_named() {
+        let policy = load_with(&[("OCEANMAIL_GATEWAY_MODE", " Full ")]).unwrap();
+        assert_eq!(policy.gateway.mode, GatewayMode::Full);
+        let err = load_with(&[("OCEANMAIL_GATEWAY_MODE", "eager")]).unwrap_err();
+        assert_eq!(err.key, "OCEANMAIL_GATEWAY_MODE");
+    }
+
+    #[test]
     fn module_rules_still_apply_to_overrides() {
         let cases: &[(&str, &str, &str)] = &[
             (
@@ -495,6 +528,11 @@ mod tests {
                 "OCEANMAIL_RENDEZVOUS_LENGTH_SECS",
                 "1200",
                 "OCEANMAIL_RENDEZVOUS_INTERVAL_SECS",
+            ),
+            (
+                "OCEANMAIL_GATEWAY_ADVERT_TTL_SECS",
+                "0",
+                "OCEANMAIL_GATEWAY_ADVERT_TTL_SECS",
             ),
         ];
         for (key, value, named) in cases {
