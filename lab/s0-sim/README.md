@@ -134,7 +134,7 @@ preset and No on the command line, so each channel model is restarted with a
 fresh seed (the same every run), and the fading state starts again at the
 change. A blackout in progress carries on. The result records the plan in
 `profile_schedule`, what fired in `profile_changes`, and the sim's block for
-each in `profile_changes_sim`; the run id gets `-pc-poor30-good70`.
+each in `profile_changes_sim`; the run id gets `-pc-poor30-good70`. If spelling the plan out would make the run directory's control socket path longer than AF_UNIX allows (107 bytes), the run id gets `-pc` and 10 hex digits of the plan's SHA-256 instead; `profile_schedule` in the result still gives the plan.
 `summarize.py` keeps these runs out of the clean-run tables and lists them in
 their own table, with `profile_plan` and `profile_changes_fired` in the CSV.
 Gate OCP-3 (b), 5 seeds: `job=c4-rust` with

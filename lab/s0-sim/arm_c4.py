@@ -402,6 +402,31 @@ def pc_share(f):
     return "%g" % round(100 * f, 2)
 
 
+RUN_ROOT = "/tmp/s0runs"
+# AF_UNIX sun_path is 108 bytes on Linux, its NUL included; the longest
+# socket Lab puts in a run_dir is sim-ctl.sock
+SOCK_PATH_MAX = 107
+
+
+def sock_path_fits(run_id):
+    return len(os.path.join(RUN_ROOT, run_id, "sim-ctl.sock").encode()) <= SOCK_PATH_MAX
+
+
+def pc_tag(pchanges, run_id_without):
+    """The run id's --profile-change part (station #216): every change and
+    its share in percent, e.g. -pc-poor30-good70. If that would make the
+    run_dir's control socket path too long for AF_UNIX, -pc plus 10 hex
+    digits of its SHA-256 instead (#517 Codex review); the result JSON keeps
+    the full schedule either way. `run_id_without` is the run id with no
+    profile-change part, to measure the room left."""
+    if not pchanges:
+        return ""
+    full = "-pc-" + "-".join("%s%s" % (n, pc_share(f)) for f, n in pchanges)
+    if sock_path_fits(run_id_without + full):
+        return full
+    return "-pc" + hashlib.sha256(full.encode()).hexdigest()[:10]
+
+
 _VERSION_LINE = re.compile(r"\[ocp-rs (send|recv|listen) [^]]*\] (.*)")
 _VERSION = re.compile(r"version Some\(\((\d+), (\d+)\)\)")
 
@@ -651,22 +676,27 @@ def main():
     if a.drop_hop and a.drop_at is None and not a.blackouts:
         p.error("--drop-hop needs a blackout plan (--drop-at or --blackouts)")
     vargs = ["--max-version", a.max_version]
-    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s%s%s" % (
-        a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
-        "-dh%d" % a.drop_hop if a.drop_hop else "",
-        "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
-        # every input of the schedule, so two plans never share a run_dir (#485 review)
-        "-rb%d-bo%d%s" % (a.blackouts, a.blackout_s, "-%d" % a.blackout_s_max if a.blackout_s_max else "")
-        if a.blackouts else "",
-        # station #216: every change and its share in percent, e.g.
-        # -pc-poor30-good70 or -pc-poor30.15-good70; shares have at most 4
-        # decimals, so two plans never share a run_dir (#517 review)
-        "-pc-" + "-".join("%s%s" % (n, pc_share(f)) for f, n in pchanges) if pchanges else "",
-        {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
-        "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
-        "-ret-" + a.return_workload if a.return_workload else "",
-        "-pa-" + a.peer_auth if a.peer_auth else "")
-    run_dir = os.path.join("/tmp/s0runs", run_id)
+    def make_run_id(pc):
+        return "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s%s%s" % (
+            a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
+            "-dh%d" % a.drop_hop if a.drop_hop else "",
+            "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
+            # every input of the schedule, so two plans never share a run_dir (#485 review)
+            "-rb%d-bo%d%s" % (a.blackouts, a.blackout_s, "-%d" % a.blackout_s_max if a.blackout_s_max else "")
+            if a.blackouts else "",
+            # station #216: shares have at most 4 decimals, so two plans
+            # never share a run_dir (#517 review); see pc_tag
+            pc,
+            {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
+            "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
+            "-ret-" + a.return_workload if a.return_workload else "",
+            "-pa-" + a.peer_auth if a.peer_auth else "")
+    run_id = make_run_id("")
+    run_id = make_run_id(pc_tag(pchanges, run_id))
+    if not sock_path_fits(run_id):
+        p.error("run id %s is too long for the simulator's control socket (%d bytes at most for %s)"
+                % (run_id, SOCK_PATH_MAX, os.path.join(RUN_ROOT, "RUN_ID", "sim-ctl.sock")))
+    run_dir = os.path.join(RUN_ROOT, run_id)
     shutil.rmtree(run_dir, ignore_errors=True)
     os.makedirs(run_dir)
     names = ["N%d" % i for i in range(a.hops + 1)]

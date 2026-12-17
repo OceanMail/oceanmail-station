@@ -58,6 +58,23 @@ class Schedule(unittest.TestCase):
         self.assertEqual([arm_c4.pc_share(f) for f in (0.3, 0.7, 0.3015, 0.301, 0.0001, 0.9999)],
                          ["30", "70", "30.15", "30.1", "0.01", "99.99"])
 
+    def test_run_id_schedule_is_hashed_only_when_the_socket_path_would_not_fit(self):
+        import arm_c4
+        plan = s0lib.profile_schedule("poor@0.3,good@0.7", "good")
+        self.assertEqual(arm_c4.pc_tag(plan, "c4-good-small-mail-v2-h1-s1-rs"), "-pc-poor30-good70")
+        self.assertEqual(arm_c4.pc_tag([], "c4-good-small-mail-v2-h1-s1-rs"), "")
+        # Codex on #517: attach both ways, peer auth, moderate then awgn-clean
+        plan = s0lib.profile_schedule("moderate@0.3,awgn-clean@0.7", "good")
+        base = "c4-good-attach-uuxcomp-like-h1-s1-rs-ret-attach-pa-require"
+        full = "-pc-moderate30-awgn-clean70"
+        self.assertFalse(arm_c4.sock_path_fits(base + full))
+        tag = arm_c4.pc_tag(plan, base)
+        self.assertRegex(tag, r"^-pc[0-9a-f]{10}$")
+        self.assertTrue(arm_c4.sock_path_fits(base + tag))
+        # a different plan gets a different tag
+        other = s0lib.profile_schedule("moderate@0.3,awgn-clean@0.71", "good")
+        self.assertNotEqual(arm_c4.pc_tag(other, base), tag)
+
     def test_sim_names_and_noise(self):
         self.assertEqual(s0lib.sim_profile("poor"), "poor")
         self.assertEqual(s0lib.sim_profile("tier1"), "moderate")
