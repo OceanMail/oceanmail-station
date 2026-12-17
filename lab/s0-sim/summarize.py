@@ -300,11 +300,13 @@ def blackout_table(runs):
 
 def profile_plan(r):
     """A run's planned profile changes as text ("good, poor at 30%, good at
-    70%"), or "" for a run on one profile (station #216)."""
+    70%"), or "" for a run on one profile (station #216). Shares keep every
+    decimal arm_c4 accepts (30.15%), since the peer-auth pairing keys on
+    this text (#517 review)."""
     pl = r.get("profile_schedule") or []
     if not pl:
         return ""
-    return ", ".join([r["profile"]] + ["%s at %d%%" % (c["profile"], round(100 * c["at"])) for c in pl])
+    return ", ".join([r["profile"]] + ["%s at %g%%" % (c["profile"], round(100 * c["at"], 2)) for c in pl])
 
 
 def profile_change_table(runs):

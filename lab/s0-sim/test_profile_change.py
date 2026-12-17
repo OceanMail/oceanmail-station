@@ -220,6 +220,14 @@ class Summary(unittest.TestCase):
         self.assertIn("| C4-OCP-0.2 | good | attach | 1 | 100% |", clean)
         self.assertIn("| pc | good, poor at 30%, good at 70% | attach | 2 | 1 of 2 | 100% | 0 | 1 |", md)
 
+    def test_plans_that_differ_in_decimals_stay_apart(self):
+        # #517 review: the peer-auth pairing keys on profile_plan
+        a = result("pc-a", seed=1, plan=[(0.301, "poor")], fired=1)
+        b = result("pc-b", seed=1, plan=[(0.3015, "poor")], fired=1)
+        _, rows = self.run_summarize([a, b])
+        self.assertEqual({r["run_id"]: r["profile_plan"] for r in rows},
+                         {"pc-a": "good, poor at 30.1%", "pc-b": "good, poor at 30.15%"})
+
     def test_no_table_without_such_runs(self):
         md, _ = self.run_summarize([result("clean")])
         self.assertNotIn("Profile change during the run", md)
