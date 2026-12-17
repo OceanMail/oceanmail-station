@@ -35,10 +35,9 @@ The public PR and its linked Actions runs record evidence for the merged head.
 Earlier measurements do not establish results for later commits.
 
 Remaining limitations are explicit: Rust/shell directive matching over-approximates
-candidates. Rust test matching under-approximates: attribute-argument forms,
-alternative test macros and same-named tests in different modules are not fully
-tracked, and unknown forms are not rejected. Deleting those tests can evade the
-guard. Before S3b, establish authoritative per-target enumeration. Local
+candidates. Rust test identities now come from a compiled per-target
+inventory (station #6; see README.md), which closes the earlier
+under-approximation; doctests are not inventoried. Local
 scanner isolation is not a sandbox for malicious builds. The report-only
 measurement audit does not provide the ratchet adapter's stronger freshness
 validation. Complete CI enforcement and executable-line thresholds remain S4.
