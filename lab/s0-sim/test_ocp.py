@@ -755,6 +755,21 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual([(s["turnarounds"], s["check"], s["reason"]) for s in r["sessions"]],
                          [(None, "INSUFFICIENT", "no call in the caller transcript")])
 
+    def test_rust_session_without_a_call_keeps_its_place(self):
+        # station #513 review (Codex): two Rust calls, and the caller's
+        # transcript shows only the second. The first call's placeholder
+        # comes first, so resume_wait() gives session 2 the second call's
+        # times and session 1 none.
+        senders = [self.sender("sender-0-0.log", -99.55), self.sender("sender-0-1.log", 0.45)]
+        caller = [(-100, "down", "BUFFER 0")] + self.CALLER
+        r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", self.RESPONDER), senders)
+        self.assertEqual([(s["turnarounds"], s["check"]) for s in r["sessions"]], [(None, "INSUFFICIENT"), (5, "PASS")])
+        w = arm_c4.resume_wait({"sessions": 2, "mid_item_resumes": [
+            {"fp": "ab" * 16, "session": 1, "offset": 1, "size": 9},
+            {"fp": "cd" * 16, "session": 2, "offset": 1, "size": 9}]}, r)
+        self.assertTrue(w["matched"])
+        self.assertEqual([(x["session"], x["connect_to_item_s"]) for x in w["sessions"]], [(1, None), (2, 21.35)])
+
     def test_progress_while_the_other_buffer_is_full_adds_no_turn(self):
         # Mercury turns the link round inside the responder's write: no
         # BUFFER edge for the responder, and the caller's PROGRESS and its

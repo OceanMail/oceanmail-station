@@ -403,7 +403,7 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
     starts = sorted([(t, "caller") for t in c_starts] + [(t, "responder") for t in r_starts])
     r_windows = _connected_windows(r_ev)
     rust = _caller_sessions(sender_logs)
-    sessions = []
+    sessions, sods = [], []
     for start, end, bye in _caller_windows(c_ev):
         runs, last, run_starts = 0, None, []
         for t, side in starts:
@@ -439,13 +439,21 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
             else:
                 s["check"] = "PASS" if runs <= TURNAROUND_LIMIT else "FAIL"
         sessions.append(s)
-    # A whole Rust session with no call in the caller's transcript.
+        sods.append(sod)
+    # A whole Rust session with no call in the caller's transcript. It goes
+    # in its place by time of day, not at the end: resume_wait() matches
+    # captures to these sessions by position.
     for r_sod, r_end, r_ver, r_prog in rust:
         if r_end == "complete" and r_ver not in (None, "0.1"):
             sessions.append({"turnarounds": None, "turn_starts": [], "caller_disconnected": None, "end": r_end,
                              "version": r_ver,
                              "progress": r_prog, "check": "INSUFFICIENT",
                              "reason": "no call in the caller transcript"})
+            sods.append(r_sod)
+    if sods:
+        # seconds from the first session, across midnight (runs are short)
+        order = sorted(range(len(sessions)), key=lambda i: (sods[i] - sods[0] + 43200) % 86400)
+        sessions = [sessions[i] for i in order]
     checked = [s for s in sessions if s["check"]]
     decided = [s for s in checked if s["check"] != "INSUFFICIENT"]
     return {"limit": TURNAROUND_LIMIT, "sessions": sessions, "checked": len(checked),
