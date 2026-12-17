@@ -572,6 +572,20 @@ fn a_t2_item_at_the_cap_rebuilds_from_originals_only() {
     assert_eq!(r.data, data);
 }
 
+/// Station #145: `parse_shard` borrows the shard bytes from the frame, and
+/// `parse_frame` is the same fields with a copy.
+#[test]
+fn parse_shard_borrows_the_shard_from_the_frame() {
+    let f = Encoder::new(&item(100, 5), 36, CAP)
+        .unwrap()
+        .original_frame(1);
+    let s = parse_shard(&f).unwrap();
+    assert_eq!(s.shard.as_ptr(), f[14..].as_ptr());
+    assert_eq!((s.t(), s.k(), s.index, s.size), (36, 3, 1, 100));
+    assert_eq!(s.to_frame(), parse_frame(&f).unwrap());
+    assert_eq!(parse_shard(&f[..19]), Err(FrameError::BadLength(19)));
+}
+
 /// Station #459: a shard larger than the cap is dropped, since one shard
 /// would hold more than a whole item.
 #[test]

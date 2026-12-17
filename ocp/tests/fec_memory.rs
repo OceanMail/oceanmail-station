@@ -181,4 +181,25 @@ fn receiver_heap_is_bounded_by_the_cap() {
     eprintln!("{max} partials at T = 2: {h} B held");
     assert_eq!(rx.partials(), max);
     assert!(h <= max * PER_PARTIAL, "{max} partials hold {h} B");
+    drop(rx);
+
+    // 5. Station #145: frames over a small receiver's cap, by item size and
+    //    by shard size, are dropped without copying their shard bytes.
+    let small = 64 * KIB;
+    let big_item = Encoder::new(&item(small + 1, 4), 492, small + 1)
+        .unwrap()
+        .original_frame(0);
+    let big_shard = Encoder::new(&item(10, 5), small + 2, small + 2)
+        .unwrap()
+        .original_frame(0);
+    let mut rx = Receiver::new(small, 1);
+    for (what, f) in [("item", &big_item), ("shard", &big_shard)] {
+        // From the heap just before this frame: the test harness's capture
+        // of the line below allocates too.
+        let base = LIVE.load(Relaxed);
+        let (got, peak) = ingest(&mut rx, f, base);
+        assert!(matches!(got, Ingest::Dropped(_)), "{what}: {got:?}");
+        eprintln!("over the cap by {what}: {peak} B peak");
+        assert_eq!(peak, 0, "over the cap by {what}: {peak} B allocated");
+    }
 }

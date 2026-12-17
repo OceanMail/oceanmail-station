@@ -45,7 +45,7 @@ Measured, c4-rust (`--impl rust`), one hop, seeds 1-3, Mercury v1.9.27 (`2433fa0
 | `tier1` | small | 48.5, 56.0, 52.8 | 48-56 | 0 |
 | `tier1` | medium | 142.2, 166.2, 137.5 | 137-166 | 1 |
 
-A repeat of `tier1` medium seed 1 gave 142.4 bps (148.18 s against 148.46 s): runs repeat to about 1%. For a Tier 1 link use `tier1` with `medium` (or larger) items; for Tier 0 use `tier01`. Re-measure both after any Mercury pin change, because the rate comes from Mercury's mode choice at these SNRs, not from the profiles themselves.
+Medium repeats closely: `tier1` medium seed 1 gave 142.2, 142.4 and 142.6 bps over three runs on two hosts. Small does not: `tier1` small seed 1 gave 48.5 bps on one host and 20.1 bps on another (one attempt each, the hop took 107 s and 257 s), so small rates vary run to run, always in Tier 0. For a Tier 1 link use `tier1` with `medium` (or larger) items; for Tier 0 use `tier01`. Re-measure both after any Mercury pin change, because the rate comes from Mercury's mode choice at these SNRs, not from the profiles themselves.
 
 ## Arms
 
