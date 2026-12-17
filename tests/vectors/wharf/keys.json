@@ -1,0 +1,32 @@
+{
+  "contract": "docs/STATION_WHARF_CONTRACT.md section 5.1 and oceanmail-server docs/KEY_DIRECTORY.md",
+  "steps": [
+    {"setup": "register", "call_sign": "wdx1234", "key": "key1"},
+    {"name": "an unsupported algorithm is refused",
+     "as": "key1",
+     "request": {"method": "PUT", "path": "/v0/station/keys/sealing", "body": {"alg": "rsa", "public_key": "AAEC"}},
+     "response": {"status": 422, "body": {"error": "<text>"}}},
+    {"name": "an all-zero key is refused",
+     "as": "key1",
+     "request": {"method": "PUT", "path": "/v0/station/keys/sealing", "body": {"alg": "x25519", "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},
+     "response": {"status": 422, "body": {"error": "<text>"}}},
+    {"name": "a new key waits for the operator",
+     "as": "key1",
+     "request": {"method": "PUT", "path": "/v0/station/keys/sealing", "body": {"alg": "x25519", "public_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"}},
+     "response": {"status": 202, "body": {"status": "pending"}}},
+    {"name": "the directory is empty until a record is signed",
+     "as": "key1",
+     "request": {"method": "GET", "path": "/v0/station/key-directory"},
+     "response": {"status": 200, "headers": {"cache-control": "no-cache"}, "body": {"records": []}}},
+    {"operator": "sign_key", "call_sign": "wdx1234"},
+    {"name": "the key in the newest record is current",
+     "as": "key1",
+     "request": {"method": "PUT", "path": "/v0/station/keys/sealing", "body": {"alg": "x25519", "public_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"}},
+     "response": {"status": 200, "body": {"status": "current"}}},
+    {"name": "the directory serves the signed record",
+     "as": "key1",
+     "request": {"method": "GET", "path": "/v0/station/key-directory"},
+     "response": {"status": 200, "headers": {"cache-control": "no-cache"},
+       "body": {"records": [{"record": "<base64url>", "signature": "<base64url:64>", "directory_key_id": "<hex32>"}]}}}
+  ]
+}
