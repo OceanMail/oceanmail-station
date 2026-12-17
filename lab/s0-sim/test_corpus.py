@@ -8,6 +8,7 @@ item-size report behind CMP-7. Python model of the Station's mail items
 Set OCEANMAIL_OCP_BIN to an oceanmail-ocp binary to also check the items the
 Station's own `enqueue` writes.
 """
+import lzma
 import os
 import sys
 import unittest
@@ -46,6 +47,22 @@ class CorpusRoundTrip(unittest.TestCase):
         with self.assertRaises(ValueError):
             corpus.parse_item(b"OCEANMAIL-MAIL 3\nfrom a@x\nrcpt b@y\n\nx")
 
+    def test_xz_container_is_everything_but_the_lzma2_data(self):
+        for w, seed, i, m in corpus.all_messages(range(1, 3), ("small", "medium", "attach")):
+            with self.subTest(workload=w, seed=seed):
+                xz = corpus.xz_station(m)
+                raw = lzma.compress(m, format=lzma.FORMAT_RAW, filters=[
+                    {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME}])
+                self.assertEqual(corpus.xz_container_bytes(xz), len(xz) - len(raw))
+        with self.assertRaises(ValueError):
+            corpus.xz_container_bytes(b"not xz at all")
+
+    def test_like_for_like_keeps_every_header(self):
+        m = corpus.workload("small", 1)[0]
+        full = lzma.decompress(corpus.uuxcomp_like(m, strip_headers=False))
+        self.assertIn(b"DKIM-Signature:", full)
+        self.assertNotIn(b"DKIM-Signature:", lzma.decompress(corpus.uuxcomp_like(m)))
+
     def test_corpus_is_deterministic(self):
         self.assertEqual(list(corpus.all_messages(SEEDS)), list(corpus.all_messages(SEEDS)))
 
@@ -74,8 +91,33 @@ class ItemSize(unittest.TestCase):
     def test_report_marks_a_miss_as_a_miss(self):
         for label, s in self.summary.items():
             line = next(l for l in self.md.splitlines() if l.startswith("| %s |" % label))
-            self.assertEqual("**MISS**" in line.split("|")[-3],
+            self.assertEqual("**MISS**" in line.split("|")[-5],
                              s["max_v2_over_uuxcomp"] > summarize.CMP2_BAR, line)
+
+    def test_report_marks_a_like_for_like_miss_as_a_miss(self):
+        for label, s in self.summary.items():
+            line = next(l for l in self.md.splitlines() if l.startswith("| %s |" % label))
+            self.assertEqual("**MISS**" in line.split("|")[-3],
+                             s["max_v2_over_like_for_like"] > summarize.CMP2_BAR, line)
+
+    def test_overhead_split_adds_up(self):
+        # station #264: v2 item = uuxcomp_like + item header + kept headers
+        # + other, and = item header + xz container + LZMA2 data.
+        for r in self.rows:
+            self.assertEqual(r["v2_item_bytes"],
+                             r["uuxcomp_like_bytes"] + r["item_header_bytes"]
+                             + r["kept_headers_bytes"] + r["other_bytes"], r)
+            self.assertEqual(r["v2_over_like_for_like"],
+                             r["v2_item_bytes"] / r["like_for_like_bytes"])
+            self.assertEqual(r["item_header_bytes"], len(
+                corpus.mail_item(b"", 1)))
+            # Python model: no encoder difference, so `other` is only what
+            # uuxcomp_like's trailing-whitespace trim does to the xz size.
+            m = corpus.workload(r["workload"], r["seed"])[r["index"]]
+            self.assertEqual(r["other_bytes"],
+                             len(corpus.xz_station(m)) - r["like_for_like_bytes"], r)
+        self.assertIn("| small | 5 |", self.md.split("Where the v2 bytes go")[1])
+        self.assertIn("| medium | 5 |", self.md.split("Where the v2 bytes go")[1])
 
 
 @unittest.skipUnless(os.environ.get("OCEANMAIL_OCP_BIN"), "OCEANMAIL_OCP_BIN not set")
