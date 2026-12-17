@@ -1364,9 +1364,13 @@ impl DeliveryPolicy {
     /// An item with one local recipient is local mail whatever its other
     /// recipients, so it is never refused for the relay share.
     fn has_local_rcpt(&self, rcpts: &[String]) -> bool {
-        rcpts
-            .iter()
-            .any(|r| !r.contains('@') || addr_domain(r).is_some_and(|d| self.local.contains(&d)))
+        rcpts.iter().any(|r| {
+            // `%` and `!` route the address on elsewhere (see `rcpt_ok`):
+            // such a recipient is relay mail, never local mail.
+            let local = r.rsplit_once('@').map_or(r.as_str(), |(l, _)| l);
+            !local.contains(['%', '!'])
+                && (!r.contains('@') || addr_domain(r).is_some_and(|d| self.local.contains(&d)))
+        })
     }
 
     fn rcpt_ok(&self, rcpt: &str) -> bool {
@@ -5988,6 +5992,35 @@ mod inbound_limits_tests {
         let any = mail(&["bob@here.test"], 1);
         assert!(!Admission::new(&sp, &store, "P").check(&entry(&any), &any));
         let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Helios's C1 on #509: a routed recipient (`%` or `!` in the local
+    /// part) is relay mail even under a local domain, so it fills the share
+    /// and never makes an item local mail.
+    #[test]
+    fn relay_share_counts_routed_recipients_as_relay_mail() {
+        for (n, r) in ["x%far.test@here.test", "far.test!x"]
+            .into_iter()
+            .enumerate()
+        {
+            let routed = mail(&[r], 400);
+            let cap = routed.len() as u64;
+            let (sp, store) = local_spool(&format!("relayr{n}"), only(|l| l.relay_bytes = cap));
+            hold(&sp, &store, &routed, "P");
+            let next = mail(&["w@far.test"], 1);
+            assert!(
+                !Admission::new(&sp, &store, "P").check(&entry(&next), &next),
+                "{r}: the routed item fills the share"
+            );
+            let _ = fs::remove_dir_all(&sp.root);
+
+            let (sp, store) = local_spool(&format!("relayq{n}"), only(|l| l.relay_bytes = 1));
+            assert!(
+                !Admission::new(&sp, &store, "P").check(&entry(&routed), &routed),
+                "{r}: a routed item is refused for the share"
+            );
+            let _ = fs::remove_dir_all(&sp.root);
+        }
     }
 
     /// Six's B1 on #118: relay mail queued onward in `SPOOL/out/PEER`
