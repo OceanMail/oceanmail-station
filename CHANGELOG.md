@@ -97,6 +97,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- Broadcast FEC shard store: the shard that completes an item is fsynced before the item goes to `deliver`, so a crash inside `deliver` rebuilds and delivers the item at the next open (it was lost: the store held only K − 1 shards). A completing shard that cannot be written no longer turns a delivered item into an error. (station #144, GH station #471 review)
 - S0 sim: `summarize.py --items --ocp-bin` records in each row where its v2 bytes came from (`v2_source`: `binary` or `model`), counts modeled rows per workload (`v2_modeled` column), and names them in the report instead of crediting the Station binary for every v2 item. The CMP-1 round trip also parses the queued item, so the binary's own output is checked. JSON rows gain `v2_source`; the Markdown table gains a column. SIMULATOR evidence only. (station #128)
 - Crew pairing page: "Signed in" shows only when the Station confirms the session (200, or 403 with no Station permissions yet). No answer, a 5xx or another unexpected status shows that the session is not confirmed, keeps the token and sign-out, and leaves the mail account section locked; before, it fell through to "Signed in". (station #129)
 - `ocp::relay_retention`: a policy whose unconfirmed limit equals the retry interval is now refused. At that boundary `tick` deleted the copy at the first retry's time without retrying it; the limit must now be longer than one retry interval. The defaults (12 h, 3 d) are unchanged. (station #125)
