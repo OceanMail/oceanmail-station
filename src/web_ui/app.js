@@ -191,7 +191,7 @@ function bytes(n) {
 }
 
 function tag(kind) {
-  const text = { real: msg("REAL"), empty: msg("EMPTY"), notyet: msg("NOT YET"), error: msg("UNAVAILABLE") }[kind];
+  const text = { real: msg("REAL"), stale: msg("STALE"), empty: msg("EMPTY"), notyet: msg("NOT YET"), error: msg("UNAVAILABLE") }[kind];
   return el("span", { class: "tag tag-" + kind }, t(text));
 }
 
@@ -222,14 +222,20 @@ function failed(title, res) {
 
 // --------------------------------------------------------------- summaries
 
-function radioState(link) {
+// The radio reading every view shows. After a failed poll the cached
+// reading is kind "stale" and says how old it is, so frequency and TX/RX
+// are never presented as current (station #531); the next successful poll
+// clears last_error and the reading is "real" again.
+function radioState(link, now) {
   const radio = link && link.radio;
   if (!radio || !radio.rigctld_address) return { kind: "empty", text: t("Radio not configured") };
   if (radio.last_error && !radio.last_snapshot) return { kind: "error", text: t("Radio not answering") };
   const snap = radio.last_snapshot;
   if (!snap) return { kind: "empty", text: t("Waiting for first radio poll") };
   const ptt = snap.ptt_active === true ? "TX" : snap.ptt_active === false ? "RX" : "PTT ?";
-  return { kind: "real", text: freq(snap.frequency_hz) + " " + (snap.mode || "") + " · " + ptt };
+  const reading = freq(snap.frequency_hz) + " " + (snap.mode || "") + " · " + ptt;
+  if (radio.last_error) return { kind: "stale", text: t("Last heard {0}: {1}", age(snap.observed_at_unix, now), reading) };
+  return { kind: "real", text: reading };
 }
 
 function evidenceCounts(history) {
@@ -269,7 +275,7 @@ function renderOverview(d, now) {
 
   if (d.link.data) {
     const l = d.link.data;
-    const r = radioState(l);
+    const r = radioState(l, now);
     const radio = l.radio || {};
     const snap = radio.last_snapshot || {};
     out.push(panel(t("Radio"), r.kind, ROUTES.link, rows([
@@ -388,7 +394,7 @@ function renderDashboard(d, summary, now) {
   tiles.push(tile(t("Station"), d.health.data ? t("Answering") : t("Not answering"), d.health.data ? "real" : "error",
     "#overview", d.station.data ? d.station.data.service_version : null));
 
-  const r = d.link.data ? radioState(d.link.data) : { kind: "error", text: t("Unavailable") };
+  const r = d.link.data ? radioState(d.link.data, now) : { kind: "error", text: t("Unavailable") };
   const radio = (d.link.data && d.link.data.radio) || {};
   tiles.push(tile(t("Radio"), r.text, r.kind, "#overview",
     radio.rigctld_address ? t("Last poll {0}", age(radio.last_success_at_unix, now)) : null));
@@ -426,7 +432,7 @@ function watchCell(label, value, kind) {
 function renderWatch(d, now) {
   const cells = [];
   cells.push(watchCell(t("Station"), d.health.data ? t("OK") : t("DOWN"), d.health.data ? "real" : "error"));
-  const r = d.link.data ? radioState(d.link.data) : { kind: "error", text: t("Unavailable") };
+  const r = d.link.data ? radioState(d.link.data, now) : { kind: "error", text: t("Unavailable") };
   cells.push(watchCell(t("Radio"), r.text, r.kind));
   if (d.queue.data) {
     const entries = d.queue.data.entries || [];
