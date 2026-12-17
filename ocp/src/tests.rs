@@ -1043,11 +1043,14 @@ async fn custody_log_appends_one_line_per_record() {
                 "peer",
                 "peer_auth",
                 "repeat",
+                "size",
                 "status",
                 "ts"
             ]
         );
         assert_eq!(line["peer"], "N0");
+        // Station #358: the verified size, for the approval store's replay.
+        assert_eq!(line["size"], ev.size);
         // ADR-026 §6 (#311): no link keys in this pair, so unauthenticated.
         assert_eq!(line["peer_auth"], "unauthenticated");
         assert_eq!(line["fp"], ev.fp.as_str());
