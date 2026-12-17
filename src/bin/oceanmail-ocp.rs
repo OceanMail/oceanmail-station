@@ -98,6 +98,10 @@
 //!     the approval store has approved are wanted; waiting, declined and
 //!     unknown items get no WANT and stay on offer (ADR-016, station #345).
 //!     Without it (the default) every admitted item is wanted.
+//!     At start it logs one `effective config:` line with the version,
+//!     --mycall, --spool, TNC port, peers (directories under SPOOL/out),
+//!     band, poll and pull intervals, --max-item-bytes, --peer-auth and
+//!     lab mode: settings only, no key material (station #132).
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
@@ -2647,6 +2651,47 @@ fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerCon
     Ok((rcfg, ccfg))
 }
 
+/// What `oceanmail-ocp station` runs with, for its start-up line
+/// (station #132).
+struct EffectiveConfig<'a> {
+    mycall: &'a str,
+    spool: &'a Path,
+    tnc_port: u16,
+    /// Known peers: the directories under `SPOOL/out`.
+    peers: &'a [String],
+    band: u8,
+    poll: Duration,
+    pull_s: u64,
+    max_item_bytes: Option<u64>,
+    peer_auth: session::PeerAuth,
+    lab: bool,
+}
+
+/// The start-up line (station #132): settings only, as `key=value` pairs.
+/// It names no key, key file or message, so it is safe in the journal.
+fn effective_config_line(c: &EffectiveConfig) -> String {
+    let peers = if c.peers.is_empty() {
+        "none".to_string()
+    } else {
+        c.peers.join(",")
+    };
+    format!(
+        "effective config: version={} mycall={} spool={:?} tnc_port={} peers={peers} band={} \
+         poll_s={} pull_s={} max_item_bytes={} peer_auth={} lab_mode={}",
+        env!("CARGO_PKG_VERSION"),
+        c.mycall,
+        c.spool.display().to_string(),
+        c.tnc_port,
+        c.band,
+        c.poll.as_secs(),
+        c.pull_s,
+        c.max_item_bytes
+            .map_or_else(|| "off".to_string(), |n| n.to_string()),
+        c.peer_auth,
+        if c.lab { "on" } else { "off" },
+    )
+}
+
 /// Station #131: delete `enqueue` temp files (`.NAME.tmp`, see
 /// `queue_item`) in each `out/PEER` whose mtime is at least `max_age` old.
 /// A crash between the write and the rename leaves one behind for good;
@@ -2771,6 +2816,23 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     ] {
         fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    // Station #132: one line with what this service runs with, so the
+    // journal shows it without reading the unit and the defaults file.
+    log(
+        "station",
+        &effective_config_line(&EffectiveConfig {
+            mycall: &mycall,
+            spool: &spool.root,
+            tnc_port: port,
+            peers: &spool.peers(),
+            band: rcfg.band,
+            poll,
+            pull_s,
+            max_item_bytes: rcfg.max_item_bytes,
+            peer_auth: policy,
+            lab,
+        }),
+    );
     sweep_stale_enqueue_tmp(&spool, stale_tmp);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
     spool.replay_transit();
@@ -6498,5 +6560,54 @@ mod stale_enqueue_tmp_tests {
         // A second start finds nothing more to do.
         assert!(sweep_stale_enqueue_tmp(&spool, hour).is_empty());
         fs::remove_dir_all(&spool.root).unwrap();
+    }
+}
+
+/// Station #132: the start-up line.
+#[cfg(test)]
+mod effective_config_tests {
+    use super::*;
+
+    fn config<'a>(spool: &'a Path, peers: &'a [String]) -> EffectiveConfig<'a> {
+        EffectiveConfig {
+            mycall: "testa",
+            spool,
+            tnc_port: 8300,
+            peers,
+            band: 2,
+            poll: Duration::from_secs(30),
+            pull_s: 3600,
+            max_item_bytes: Some(65536),
+            peer_auth: session::PeerAuth::Require,
+            lab: false,
+        }
+    }
+
+    #[test]
+    fn line_names_every_setting() {
+        let spool = Path::new("/var/spool/oceanmail ocp");
+        let peers = ["peerb".to_string(), "peerc".to_string()];
+        assert_eq!(
+            effective_config_line(&config(spool, &peers)),
+            format!(
+                "effective config: version={} mycall=testa \
+                 spool=\"/var/spool/oceanmail ocp\" tnc_port=8300 peers=peerb,peerc band=2 \
+                 poll_s=30 pull_s=3600 max_item_bytes=65536 peer_auth=require lab_mode=off",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+
+    #[test]
+    fn no_peers_no_limit_and_lab_mode() {
+        let spool = Path::new("/s");
+        let mut c = config(spool, &[]);
+        c.max_item_bytes = None;
+        c.peer_auth = session::PeerAuth::Prefer;
+        c.lab = true;
+        let line = effective_config_line(&c);
+        assert!(line.contains(" peers=none "), "{line}");
+        assert!(line.contains(" max_item_bytes=off "), "{line}");
+        assert!(line.ends_with(" peer_auth=prefer lab_mode=on"), "{line}");
     }
 }
