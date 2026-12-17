@@ -91,25 +91,65 @@ KEEP = {h.lower() for h in (
     "Content-Type Content-Transfer-Encoding Content-Disposition Content-ID Content-Description").split()}
 
 
-def uuxcomp_like(msg):
+def uuxcomp_like(msg, strip_headers=True):
     """Emulation of HERMES uuxcomp's documented transform at the pinned
     revision: header allowlist (README "Header handling"), then xz preset
     9|EXTREME with CRC64 (xz_compression.c). The uuxcomp binary itself is NOT
-    run in S0; this is the size model only."""
+    run in S0; this is the size model only.
+
+    With `strip_headers=False` every header is kept: the same xz settings
+    on the same full message the Station compresses, which is the
+    like-for-like baseline for a v2 item (station #264)."""
     head, sep, body = msg.partition(b"\r\n\r\n")
-    kept, cur = [], None
-    for line in head.split(b"\r\n"):
-        if line[:1] in (b" ", b"\t"):
-            if cur is not None and cur[0]:
-                cur[1].append(line)
-            continue
-        name = line.split(b":", 1)[0].strip().lower().decode(errors="replace")
-        cur = (name in KEEP or name.startswith("chat-"), [line])
-        kept.append(cur)
-    newhead = b"\r\n".join(b"\r\n".join(c[1]) for c in kept if c[0])
-    stripped = newhead + sep + body.rstrip() + b"\r\n"
+    if strip_headers:
+        kept, cur = [], None
+        for line in head.split(b"\r\n"):
+            if line[:1] in (b" ", b"\t"):
+                if cur is not None and cur[0]:
+                    cur[1].append(line)
+                continue
+            name = line.split(b":", 1)[0].strip().lower().decode(errors="replace")
+            cur = (name in KEEP or name.startswith("chat-"), [line])
+            kept.append(cur)
+        head = b"\r\n".join(b"\r\n".join(c[1]) for c in kept if c[0])
+    stripped = head + sep + body.rstrip() + b"\r\n"
     return lzma.compress(stripped, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64,
                          preset=9 | lzma.PRESET_EXTREME)
+
+
+def _varint(b, pos):
+    """An xz multibyte integer at `pos`: (value, next position)."""
+    v = shift = 0
+    while True:
+        c = b[pos]
+        pos += 1
+        v |= (c & 0x7F) << shift
+        shift += 7
+        if not c & 0x80:
+            return v, pos
+
+
+XZ_CHECK_BYTES = {0: 0, 1: 4, 4: 8, 10: 32}
+
+
+def xz_container_bytes(stream):
+    """Bytes of a one-block .xz stream that are not LZMA2 data: stream
+    header and footer, block header, block padding, check and index.
+    Read from the stream itself, so it is exact for any encoder (the
+    Station's bundled liblzma included)."""
+    if stream[:6] != b"\xfd7zXZ\0" or stream[-2:] != b"YZ":
+        raise ValueError("not an xz stream")
+    check = XZ_CHECK_BYTES[stream[7] & 0x0F]
+    backward = (int.from_bytes(stream[-8:-4], "little") + 1) * 4
+    index = stream[-12 - backward:-12]
+    if index[:1] != b"\0":
+        raise ValueError("no xz index before the footer")
+    records, pos = _varint(index, 1)
+    if records != 1:
+        raise ValueError("expected one xz block, found %d" % records)
+    unpadded, _ = _varint(index, pos)
+    block_header = (stream[12] + 1) * 4
+    return len(stream) - (unpadded - block_header - check)
 
 
 def shared_precompress(msg):

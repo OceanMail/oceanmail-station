@@ -55,7 +55,10 @@
 //!     item larger than N bytes (as queued, after compression: the unit of
 //!     --max-item-bytes) exits 69 (unavailable), so Postfix bounces it here
 //!     instead of the peer refusing it over the air (station #135). Unset or
-//!     0: no limit. A bad value or an unreadable file exits 75.
+//!     0: no limit. A bad value (a trailing `# comment` included) or an
+//!     unreadable file exits 75, so Postfix defers the mail. The size check
+//!     comes before the SPOOL/out/PEER check: an oversize item bounces even
+//!     for an unknown peer, which itself defers (75).
 //!
 //! oceanmail-ocp station --spool SPOOL --mycall NAME --tnc-port P
 //!                       [--poll-s 30] [--pull-s 3600] [--band 1] [--progress-s 300]
@@ -95,10 +98,17 @@
 //!     the approval store has approved are wanted; waiting, declined and
 //!     unknown items get no WANT and stay on offer (ADR-016, station #345).
 //!     Without it (the default) every admitted item is wanted.
+//!     At start it logs one `effective config:` line with the version,
+//!     --mycall, --spool, TNC port, peers (directories under SPOOL/out),
+//!     band, poll and pull intervals, --max-item-bytes, --peer-auth and
+//!     lab mode: settings only, no key material (station #132).
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
-//!     on the next session), disconnects, logs why and exits 0.
+//!     on the next session), disconnects, logs why and exits 0. A
+//!     stop also starts no new hand-off to Postfix; one already running
+//!     gets the same grace and is then abandoned and recorded as in
+//!     doubt (station #289).
 //!     At start it deletes `enqueue` temp files (`.NAME.tmp`) in each
 //!     SPOOL/out/PEER older than --stale-tmp-s seconds (default 3600) and
 //!     logs a count per peer: a crash between the write and the rename
@@ -1067,20 +1077,35 @@ fn read_enqueue_limit(path: &Path) -> Result<Option<u64>, String> {
 }
 
 fn do_enqueue(argv: &[String]) -> u8 {
-    enqueue_from(argv, Path::new(OCP_DEFAULTS), &mut std::io::stdin())
+    enqueue_from(
+        argv,
+        Path::new(OCP_DEFAULTS),
+        &mut std::io::stdin(),
+        &mut std::io::stderr(),
+    )
 }
 
-fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read) -> u8 {
+/// `enqueue` with its settings file, input and error output given, so tests
+/// can read what Postfix would put in the bounce or the deferral reason.
+fn enqueue_from(
+    argv: &[String],
+    defaults: &Path,
+    input: &mut impl std::io::Read,
+    err: &mut impl Write,
+) -> u8 {
     let [spool, peer, sender, rcpts @ ..] = argv else {
-        eprintln!("usage: oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT...");
+        let _ = writeln!(
+            err,
+            "usage: oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT..."
+        );
         return EX_USAGE;
     };
     if !valid_peer(peer) {
-        eprintln!("oceanmail-ocp enqueue: bad peer name {peer:?}");
+        let _ = writeln!(err, "oceanmail-ocp enqueue: bad peer name {peer:?}");
         return EX_USAGE;
     }
     if rcpts.is_empty() || rcpts.iter().any(|r| !addr_ok(r)) {
-        eprintln!("oceanmail-ocp enqueue: bad or missing recipient");
+        let _ = writeln!(err, "oceanmail-ocp enqueue: bad or missing recipient");
         return EX_USAGE;
     }
     let sender = if sender.is_empty() || sender == "MAILER-DAEMON" || !addr_ok(sender) {
@@ -1092,17 +1117,17 @@ fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read
     let max_item_bytes = match read_enqueue_limit(defaults) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("oceanmail-ocp enqueue: {e}");
+            let _ = writeln!(err, "oceanmail-ocp enqueue: {e}");
             return EX_TEMPFAIL;
         }
     };
     let mut msg = Vec::new();
     if let Err(e) = input.read_to_end(&mut msg) {
-        eprintln!("oceanmail-ocp enqueue: stdin: {e}");
+        let _ = writeln!(err, "oceanmail-ocp enqueue: stdin: {e}");
         return EX_TEMPFAIL;
     }
     if msg.is_empty() {
-        eprintln!("oceanmail-ocp enqueue: empty message");
+        let _ = writeln!(err, "oceanmail-ocp enqueue: empty message");
         return EX_DATAERR;
     }
     // Compression comes before sealing (ADR-009, ADR-014). Sealing
@@ -1112,8 +1137,19 @@ fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read
     // Same comparison as the responder's --max-item-bytes: a larger item
     // would be refused (CUSTODY 2) on every call, so it is a permanent
     // failure here and Postfix bounces it to the sender.
+    //
+    // When ADR-022 sealing lands, this check must move after sealing and
+    // compare the sealed item: that is what is queued, sent and measured
+    // against --max-item-bytes, and sealing adds bytes.
+    //
+    // It comes before the `out/PEER` check on purpose. The limit is one
+    // setting for every peer, so an item over it can never be sent to any
+    // peer: bouncing it now is right even when PEER is unknown. An unknown
+    // peer is a local fault that adding the peer can fix, so it defers (75)
+    // and only reaches mail the size limit lets through.
     if let Some(max) = max_item_bytes.filter(|max| item.len() as u64 > *max) {
-        eprintln!(
+        let _ = writeln!(
+            err,
             "oceanmail-ocp enqueue: message too large for OCP peer {peer}: \
              {} bytes as an OCP item, limit {max}",
             item.len()
@@ -1122,7 +1158,8 @@ fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read
     }
     let dir = Path::new(spool).join("out").join(peer);
     if !dir.is_dir() {
-        eprintln!(
+        let _ = writeln!(
+            err,
             "oceanmail-ocp enqueue: unknown peer {peer} (no {})",
             dir.display()
         );
@@ -1137,7 +1174,7 @@ fn enqueue_from(argv: &[String], defaults: &Path, input: &mut impl std::io::Read
             0
         }
         Err(e) => {
-            eprintln!("oceanmail-ocp enqueue: {e}");
+            let _ = writeln!(err, "oceanmail-ocp enqueue: {e}");
             EX_TEMPFAIL
         }
     }
@@ -1402,6 +1439,11 @@ struct Spool {
     /// wants only items the approval store has approved. `None`: approval
     /// off, every admitted item is wanted.
     approval: Option<ApprovalSelect>,
+    /// Station #289: the service's stop request. Once a stop is requested,
+    /// `deliver_pending` starts no new hand-off, and a running one is
+    /// abandoned when the stop grace runs out. `None` (tests, one-shot
+    /// modes): hand-offs ignore stops.
+    stop: Option<Stop>,
 }
 
 /// Open the approval store for `--approval-db` (station #345). The schema
@@ -1736,6 +1778,16 @@ impl Spool {
         // Markers are checked before any payload is read, so the cost per
         // pass is one directory listing plus the pending items only.
         for fp_bytes in fps {
+            // Station #289: no new hand-off once a stop is requested, in the
+            // start-up, in-session and post-session passes alike. What is
+            // left is handed over by the next start.
+            if let Some(why) = self.stop.as_ref().and_then(Stop::reason) {
+                log(
+                    "deliver",
+                    &format!("stopping on {why}: remaining hand-offs wait for the next start"),
+                );
+                return;
+            }
             let fp = hex(&fp_bytes);
             let done = self.delivered().join(&fp);
             let rejected = self.delivered().join(format!("{fp}.rejected"));
@@ -1888,7 +1940,7 @@ impl Spool {
                 );
                 return;
             }
-            match self.sendmail(&sender, &rcpts, &msg).await {
+            match self.sendmail_until_stopped(&sender, &rcpts, &msg).await {
                 Ok(()) => {
                     // Durable before it counts: a lost marker after a power
                     // cut would hand the same message to Postfix again. The
@@ -1941,6 +1993,32 @@ impl Spool {
                     }
                 }
             }
+        }
+    }
+
+    /// `sendmail`, abandoned when a stop is requested and its grace runs
+    /// out (station #289). Abandoning drops the run, which kills the child
+    /// (`kill_on_drop`); Postfix may already have queued the message, so the
+    /// outcome is unknown and the item is recorded as in doubt.
+    async fn sendmail_until_stopped(
+        &self,
+        sender: &str,
+        rcpts: &[String],
+        msg: &[u8],
+    ) -> Result<(), SendError> {
+        let Some(stop) = &self.stop else {
+            return self.sendmail(sender, rcpts, msg).await;
+        };
+        let mut stop = stop.clone();
+        let grace_over = async move {
+            stop.requested().await;
+            tokio::time::sleep(stop.remaining()).await;
+        };
+        tokio::select! {
+            r = self.sendmail(sender, rcpts, msg) => r,
+            () = grace_over => Err(SendError::InDoubt(
+                "stopping: abandoned when the stop grace ran out".into(),
+            )),
         }
     }
 
@@ -2380,6 +2458,47 @@ fn station_configs(a: &Args, mycall: &str) -> Result<(ResponderConfig, CallerCon
     Ok((rcfg, ccfg))
 }
 
+/// What `oceanmail-ocp station` runs with, for its start-up line
+/// (station #132).
+struct EffectiveConfig<'a> {
+    mycall: &'a str,
+    spool: &'a Path,
+    tnc_port: u16,
+    /// Known peers: the directories under `SPOOL/out`.
+    peers: &'a [String],
+    band: u8,
+    poll: Duration,
+    pull_s: u64,
+    max_item_bytes: Option<u64>,
+    peer_auth: session::PeerAuth,
+    lab: bool,
+}
+
+/// The start-up line (station #132): settings only, as `key=value` pairs.
+/// It names no key, key file or message, so it is safe in the journal.
+fn effective_config_line(c: &EffectiveConfig) -> String {
+    let peers = if c.peers.is_empty() {
+        "none".to_string()
+    } else {
+        c.peers.join(",")
+    };
+    format!(
+        "effective config: version={} mycall={} spool={:?} tnc_port={} peers={peers} band={} \
+         poll_s={} pull_s={} max_item_bytes={} peer_auth={} lab_mode={}",
+        env!("CARGO_PKG_VERSION"),
+        c.mycall,
+        c.spool.display().to_string(),
+        c.tnc_port,
+        c.band,
+        c.poll.as_secs(),
+        c.pull_s,
+        c.max_item_bytes
+            .map_or_else(|| "off".to_string(), |n| n.to_string()),
+        c.peer_auth,
+        if c.lab { "on" } else { "off" },
+    )
+}
+
 /// Station #131: delete `enqueue` temp files (`.NAME.tmp`, see
 /// `queue_item`) in each `out/PEER` whose mtime is at least `max_age` old.
 /// A crash between the write and the rename leaves one behind for good;
@@ -2463,6 +2582,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         held_logged: Default::default(),
         sendmail_timeout: Duration::from_secs(120),
         approval: approval_select(a.get("approval-db"))?,
+        stop: Some(stop.clone()),
     };
     log(
         "station",
@@ -2503,6 +2623,23 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     ] {
         fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    // Station #132: one line with what this service runs with, so the
+    // journal shows it without reading the unit and the defaults file.
+    log(
+        "station",
+        &effective_config_line(&EffectiveConfig {
+            mycall: &mycall,
+            spool: &spool.root,
+            tnc_port: port,
+            peers: &spool.peers(),
+            band: rcfg.band,
+            poll,
+            pull_s,
+            max_item_bytes: rcfg.max_item_bytes,
+            peer_auth: policy,
+            lab,
+        }),
+    );
     sweep_stale_enqueue_tmp(&spool, stale_tmp);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
     spool.deliver_pending(&store).await;
@@ -2680,6 +2817,19 @@ impl Stop {
             std::process::exit(1);
         });
         Ok(Self { rx, grace })
+    }
+
+    /// A stop that the returned sender requests, with no signal handler
+    /// (tests).
+    #[cfg(test)]
+    fn manual(
+        grace: Duration,
+    ) -> (
+        tokio::sync::watch::Sender<Option<(&'static str, Instant)>>,
+        Self,
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (tx, Self { rx, grace })
     }
 
     /// Why a stop was requested, if one was.
@@ -2981,12 +3131,17 @@ mod mail_item_tests {
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 3\nfrom a@x\nrcpt b@y\n\nx").is_err());
         // Version 2 with a body that is not xz.
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 2\nfrom a@x\nrcpt b@y\n\nx").is_err());
-        assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx").is_err());
+        // An unknown keyword (station #248: its exact error).
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x\nrcpt b@y\nexec x\n\nx"),
+            r#"bad header line "exec x""#
+        );
         assert!(parse_mail_item(b"OCEANMAIL-MAIL 1\nfrom -f@x\nrcpt b@y\n\nx").is_err());
     }
 
     const NOT_ITEM: &str = "not an OCEANMAIL-MAIL 1 or 2 item";
 
+    #[track_caller]
     fn parse_err(item: &[u8]) -> String {
         parse_mail_item(item).unwrap_err().to_string()
     }
@@ -3033,6 +3188,21 @@ mod mail_item_tests {
         assert_eq!(
             parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt\n\nx"),
             r#"bad header line "rcpt""#
+        );
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\nexec x\n\nx"),
+            r#"bad header line "exec x""#
+        );
+        // `rcpt ` with a trailing space and no value (station #248).
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt \n\nx"),
+            r#"bad recipient """#
+        );
+        // Missing separator, with a blank line later in the message: the
+        // first body line is read as a header line (station #248).
+        assert_eq!(
+            parse_err(b"OCEANMAIL-MAIL 1\nfrom a@x.test\nrcpt b@y.test\nSubject: hi\n\nbody"),
+            r#"bad header line "Subject: hi""#
         );
         // Headers that are not UTF-8.
         assert_eq!(
@@ -3528,6 +3698,7 @@ mod mail_item_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                stop: None,
                 limits: InboundLimits::OFF,
             };
             for d in [s.out(peer), s.inbox(), s.state()] {
@@ -3619,6 +3790,7 @@ mod mail_item_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                stop: None,
                 // The production default: with limits off, `admit` keeps no
                 // offers, so the `.offered` check below could not fail.
                 limits: InboundLimits::DEFAULT,
@@ -3764,15 +3936,21 @@ mod enqueue_size_tests {
             Fixture { root }
         }
         fn enqueue(&self, msg: &[u8]) -> u8 {
+            self.enqueue_to("testb", msg).0
+        }
+        /// Exit code and what `enqueue` wrote to stderr.
+        fn enqueue_to(&self, peer: &str, msg: &[u8]) -> (u8, String) {
             let argv: Vec<String> = [
                 self.root.join("spool").to_str().unwrap(),
-                "testb",
+                peer,
                 "alice@a.test",
                 "bob@b.test",
             ]
             .map(String::from)
             .to_vec();
-            enqueue_from(&argv, &self.root.join("defaults"), &mut &msg[..])
+            let mut err = Vec::new();
+            let code = enqueue_from(&argv, &self.root.join("defaults"), &mut &msg[..], &mut err);
+            (code, String::from_utf8(err).unwrap())
         }
         fn queued(&self) -> Vec<Vec<u8>> {
             let mut v: Vec<_> = fs::read_dir(self.root.join("spool/out/testb"))
@@ -3853,11 +4031,55 @@ mod enqueue_size_tests {
     #[test]
     fn bad_setting_defers_rather_than_bounces() {
         let (msg, _) = message();
-        for bad in ["-1", "10k", "1 2", "\"5"] {
+        // A trailing comment is part of the value (the file is not a shell
+        // script to `enqueue`), so it is a bad value too: fail closed.
+        for bad in ["-1", "10k", "1 2", "\"5", "500 # bytes"] {
             let f = Fixture::new("bad", Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES={bad}\n")));
             assert_eq!(f.enqueue(&msg), EX_TEMPFAIL, "{bad}");
             assert!(f.queued().is_empty(), "{bad}");
         }
+    }
+
+    /// N6: the bounce text Postfix returns to the sender names the peer,
+    /// the item size and the limit.
+    #[test]
+    fn oversize_error_names_peer_size_and_limit() {
+        let (msg, size) = message();
+        let max = size - 1;
+        let f = Fixture::new("text", Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES={max}\n")));
+        let (code, err) = f.enqueue_to("testb", &msg);
+        assert_eq!(code, EX_UNAVAILABLE);
+        assert_eq!(
+            err,
+            format!(
+                "oceanmail-ocp enqueue: message too large for OCP peer testb: \
+                 {size} bytes as an OCP item, limit {max}\n"
+            )
+        );
+    }
+
+    /// N2: the size check comes before the peer check. An item over the
+    /// limit bounces (69) even for an unknown peer; one within it defers
+    /// (75) until the peer is added.
+    #[test]
+    fn size_is_checked_before_the_peer() {
+        let (msg, size) = message();
+        let f = Fixture::new(
+            "order",
+            Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES={size}\n")),
+        );
+        let (code, err) = f.enqueue_to("nobody", &msg);
+        assert_eq!(code, EX_TEMPFAIL, "{err}");
+        assert!(err.contains("unknown peer nobody"), "{err}");
+
+        // Reversed text does not repeat the original, so xz cannot fold it
+        // away: the item grows well past the limit.
+        let mut big = msg.clone();
+        big.extend(msg.iter().rev());
+        let (code, err) = f.enqueue_to("nobody", &big);
+        assert_eq!(code, EX_UNAVAILABLE, "{err}");
+        assert!(err.contains("too large for OCP peer nobody"), "{err}");
+        assert!(!f.root.join("spool/out/nobody").exists());
     }
 
     #[test]
@@ -3896,6 +4118,7 @@ mod station_custody_given_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            stop: None,
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
             fs::create_dir_all(d).unwrap();
@@ -4220,6 +4443,7 @@ mod handoff_evidence_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                stop: None,
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
                 fs::create_dir_all(d).unwrap();
@@ -5324,6 +5548,142 @@ mod handoff_evidence_tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Station #289: once a stop is requested, a running hand-off is
+    /// abandoned when the grace runs out, not after the 120 s sendmail
+    /// timeout. It is recorded as in doubt, and no further item is handed
+    /// over on that pass.
+    #[tokio::test]
+    async fn stop_during_a_slow_sendmail_ends_within_the_grace() {
+        let _g = SERIAL.lock().await;
+        let mut f = Fixture::new("stop-slow");
+        let (tx, stop) = Stop::manual(Duration::from_secs(1));
+        f.spool.stop = Some(stop);
+        fs::write(f.spool.root.join("sleep"), "60").unwrap();
+        let first = f.mail();
+        let second = f.hold(&mail_item(
+            "a@a.test",
+            &["c@b.test".into()],
+            b"Message-ID: <m2@a.test>\n\nagain\n",
+        ));
+        let f = std::sync::Arc::new(f);
+        let pass = {
+            let f = f.clone();
+            tokio::spawn(async move { f.pass().await })
+        };
+        // Wait until the first hand-off is running.
+        let calls = f.spool.root.join("calls");
+        let t0 = Instant::now();
+        while !calls.exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "sendmail never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let asked = Instant::now();
+        tx.send(Some(("SIGTERM", asked))).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .expect("the pass ends soon after the grace")
+            .unwrap();
+        let took = asked.elapsed();
+        assert!(
+            took >= Duration::from_millis(900),
+            "ended before the grace: {took:?}"
+        );
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+
+        // One hand-off started; the other item waits for the next start.
+        assert_eq!(f.calls(), 1);
+        let ex = f.exceptions();
+        let doubt: Vec<_> = ex
+            .iter()
+            .filter(|r| r["evidence"] == "handoff_in_doubt")
+            .collect();
+        assert_eq!(doubt.len(), 1, "{ex:?}");
+        let fp = doubt[0]["fp"].as_str().unwrap().to_string();
+        assert!(fp == first || fp == second);
+        assert!(
+            doubt[0]["error"].as_str().unwrap().contains("stopping"),
+            "{ex:?}"
+        );
+        // Recorded, so the progress marker is gone; nothing counts as handed.
+        let d = f.spool.delivered();
+        for x in [&first, &second] {
+            assert!(!d.join(format!("{x}.pending")).exists());
+            assert!(!d.join(format!("{x}.handed")).exists());
+            assert!(!d.join(x).exists());
+        }
+    }
+
+    /// Station #289: a hand-off that ends inside the grace is kept, and no
+    /// new one starts after it.
+    #[tokio::test]
+    async fn stop_lets_the_running_hand_off_finish_and_starts_no_other() {
+        let _g = SERIAL.lock().await;
+        let mut f = Fixture::new("stop-finish");
+        let (tx, stop) = Stop::manual(Duration::from_secs(30));
+        f.spool.stop = Some(stop);
+        fs::write(f.spool.root.join("sleep"), "1").unwrap();
+        let first = f.mail();
+        let second = f.hold(&mail_item(
+            "a@a.test",
+            &["c@b.test".into()],
+            b"Message-ID: <m2@a.test>\n\nagain\n",
+        ));
+        let f = std::sync::Arc::new(f);
+        let pass = {
+            let f = f.clone();
+            tokio::spawn(async move { f.pass().await })
+        };
+        let calls = f.spool.root.join("calls");
+        let t0 = Instant::now();
+        while !calls.exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "sendmail never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tx.send(Some(("SIGTERM", Instant::now()))).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .expect("the pass ends after the running hand-off")
+            .unwrap();
+        assert_eq!(f.calls(), 1);
+        let d = f.spool.delivered();
+        let handed: Vec<_> = [&first, &second]
+            .into_iter()
+            .filter(|x| d.join(x).exists() || d.join(format!("{x}.handed")).exists())
+            .collect();
+        assert_eq!(handed.len(), 1, "exactly the running hand-off is kept");
+        assert!(f
+            .jsonl("exceptions.jsonl")
+            .iter()
+            .all(|r| r["evidence"] != "handoff_in_doubt"));
+    }
+
+    /// Station #289: a stop requested before a pass (the start-up pass, or
+    /// the one after a session) starts no hand-off at all.
+    #[tokio::test]
+    async fn no_hand_off_starts_once_a_stop_is_requested() {
+        let _g = SERIAL.lock().await;
+        let mut f = Fixture::new("stop-before");
+        let (tx, stop) = Stop::manual(Duration::from_secs(30));
+        f.spool.stop = Some(stop);
+        let fp = f.mail();
+        tx.send(Some(("SIGINT", Instant::now()))).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), f.pass())
+            .await
+            .expect("returns at once");
+        assert!(!f.spool.root.join("calls").exists());
+        assert!(!f.spool.delivered().join(format!("{fp}.pending")).exists());
+        // Without the stop, the next start hands it over.
+        f.spool.stop = None;
+        f.pass().await;
+        assert_eq!(f.calls(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -5349,6 +5709,7 @@ mod inbound_limits_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            stop: None,
         };
         for d in [spool.inbox(), spool.state(), spool.delivered()] {
             fs::create_dir_all(d).unwrap();
@@ -5957,6 +6318,7 @@ mod stale_enqueue_tmp_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            stop: None,
         }
     }
 
@@ -5995,5 +6357,54 @@ mod stale_enqueue_tmp_tests {
         // A second start finds nothing more to do.
         assert!(sweep_stale_enqueue_tmp(&spool, hour).is_empty());
         fs::remove_dir_all(&spool.root).unwrap();
+    }
+}
+
+/// Station #132: the start-up line.
+#[cfg(test)]
+mod effective_config_tests {
+    use super::*;
+
+    fn config<'a>(spool: &'a Path, peers: &'a [String]) -> EffectiveConfig<'a> {
+        EffectiveConfig {
+            mycall: "testa",
+            spool,
+            tnc_port: 8300,
+            peers,
+            band: 2,
+            poll: Duration::from_secs(30),
+            pull_s: 3600,
+            max_item_bytes: Some(65536),
+            peer_auth: session::PeerAuth::Require,
+            lab: false,
+        }
+    }
+
+    #[test]
+    fn line_names_every_setting() {
+        let spool = Path::new("/var/spool/oceanmail ocp");
+        let peers = ["peerb".to_string(), "peerc".to_string()];
+        assert_eq!(
+            effective_config_line(&config(spool, &peers)),
+            format!(
+                "effective config: version={} mycall=testa \
+                 spool=\"/var/spool/oceanmail ocp\" tnc_port=8300 peers=peerb,peerc band=2 \
+                 poll_s=30 pull_s=3600 max_item_bytes=65536 peer_auth=require lab_mode=off",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+
+    #[test]
+    fn no_peers_no_limit_and_lab_mode() {
+        let spool = Path::new("/s");
+        let mut c = config(spool, &[]);
+        c.max_item_bytes = None;
+        c.peer_auth = session::PeerAuth::Prefer;
+        c.lab = true;
+        let line = effective_config_line(&c);
+        assert!(line.contains(" peers=none "), "{line}");
+        assert!(line.contains(" max_item_bytes=off "), "{line}");
+        assert!(line.ends_with(" peer_auth=prefer lab_mode=on"), "{line}");
     }
 }

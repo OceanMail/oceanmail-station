@@ -502,6 +502,36 @@ async fn crew_device_on_lan_reaches_no_management_route() {
             .unwrap();
         assert_eq!(status, 403, "{method} {path} for a crew device on LAN");
     }
+    // Station #137: the holder's own departure routes are routed and need
+    // the account's own grant; neither device has one for alice, and
+    // station_admin is no substitute (nor is a password).
+    let own_departure = json!({"password": "pw", "departure_at_unix": 4_102_444_800_i64});
+    let password = json!({"password": "pw"});
+    for headers in [&crew, &admin] {
+        for (method, path, body) in [
+            ("GET", "/api/v1/devices/self/accounts/alice/departure", None),
+            (
+                "PUT",
+                "/api/v1/devices/self/accounts/alice/departure",
+                Some(own_departure.clone()),
+            ),
+            (
+                "POST",
+                "/api/v1/devices/self/accounts/alice/departure/cancel",
+                Some(password.clone()),
+            ),
+            (
+                "POST",
+                "/api/v1/devices/self/accounts/alice/departure/confirm-short-grace",
+                Some(password.clone()),
+            ),
+        ] {
+            let (status, _) = https(&s, &ca, method, path, Some(headers), body)
+                .await
+                .unwrap();
+            assert_eq!(status, 403, "{method} {path} without alice's grant");
+        }
+    }
 
     // Nothing moved: same devices, same permissions, nobody revoked, and the
     // crew device still cannot list devices after its escalation attempt.

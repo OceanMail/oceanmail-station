@@ -142,12 +142,20 @@ impl Drop for Station {
 }
 
 fn spawn(tag: &str, port: u16) -> Station {
+    spawn_with(tag, port, &["--sendmail", "/bin/false"], |_| {})
+}
+
+/// `spawn` with other `extra` arguments (`--sendmail` among them), and
+/// `prep` run on the spool root before the station starts.
+fn spawn_with(tag: &str, port: u16, extra: &[&str], prep: impl FnOnce(&Path)) -> Station {
     let root = std::env::temp_dir().join(format!(
         "oceanmail-ocp-stop-{}-{tag}-{}",
         std::process::id(),
         port
     ));
     let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    prep(&root);
     // A known peer with one queued item; the spool layout station creates.
     let out = root.join("out").join("peerb");
     std::fs::create_dir_all(&out).unwrap();
@@ -163,7 +171,7 @@ fn spawn(tag: &str, port: u16) -> Station {
         .arg(port.to_string())
         // No call of our own during the test.
         .args(["--poll-s", "3600", "--pull-s", "0", "--stop-grace-s", "2"])
-        .args(["--sendmail", "/bin/false"])
+        .args(extra)
         // The fake peer runs an unauthenticated 0.2 session: lab mode, so
         // the default `prefer` starts (station #278 / #340).
         .env("OCEANMAIL_LAB_MODE", "1")
@@ -343,4 +351,113 @@ fn second_signal_exits_at_once() {
         "second signal took {took:?}\n{err}"
     );
     assert!(err.contains("second signal (SIGTERM)"), "logged:\n{err}");
+}
+
+/// Station #289: SIGTERM while the start-up pass waits on a slow
+/// `sendmail` ends the service inside `--stop-grace-s` (2 s here), not
+/// after the 120 s sendmail timeout. The hand-off is recorded as in doubt.
+#[test]
+fn sigterm_during_a_slow_hand_off_exits_within_the_grace() {
+    use std::os::unix::fs::PermissionsExt;
+    let tnc = fake_tnc(true);
+    let dir = std::env::temp_dir().join(format!(
+        "oceanmail-ocp-stop-{}-slow-sendmail-{}",
+        std::process::id(),
+        tnc.port
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let started = dir.join("started");
+    let script = dir.join("sendmail");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\ntouch {}\nexec sleep 60\n",
+            started.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let item = b"OCEANMAIL-MAIL 1\nfrom a@a.test\nrcpt b@b.test\n\nhi\n";
+    let fp = wire::fingerprint(item);
+    let mut s = spawn_with(
+        "slow-hand-off",
+        tnc.port,
+        // b.test is local, so the item is handed over (not held).
+        &[
+            "--sendmail",
+            script.to_str().unwrap(),
+            "--local-domains",
+            "b.test",
+        ],
+        |root| {
+            let store = oceanmail_station::ocp::store::ItemStore::open(root.join("in")).unwrap();
+            store.write(&fp, 0, item).unwrap();
+            store.finish(&fp, item.len() as u64).unwrap();
+        },
+    );
+    let t0 = Instant::now();
+    while !started.exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "start-up hand-off never ran"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    sigterm(&s);
+    let (status, took, err) = wait_exit(&mut s, Duration::from_secs(15));
+    assert!(status.success(), "exit after SIGTERM: {status}\n{err}");
+    assert!(took < Duration::from_secs(6), "stop took {took:?}\n{err}");
+    assert!(
+        err.contains("stopping on SIGTERM"),
+        "stop reason logged:\n{err}"
+    );
+    let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+    let log = std::fs::read_to_string(s.root.join("state/handoff-exceptions.jsonl")).unwrap();
+    assert!(
+        log.lines().any(|l| {
+            let r: serde_json::Value = serde_json::from_str(l).unwrap();
+            r["fp"] == hex.as_str() && r["evidence"] == "handoff_in_doubt"
+        }),
+        "in doubt recorded:\n{log}"
+    );
+    spool_is_whole(&s.root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Station #132: the start-up line names the settings this run uses, read
+/// from a real start over a temp spool, and no key or message content.
+#[test]
+fn startup_logs_the_effective_configuration() {
+    let tnc = fake_tnc(true);
+    let mut s = spawn("config", tnc.port);
+    assert!(
+        tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
+        "station listening"
+    );
+    sigterm(&s);
+    let (status, _, err) = wait_exit(&mut s, Duration::from_secs(10));
+    assert!(status.success(), "{status}\n{err}");
+    let lines: Vec<&str> = err
+        .lines()
+        .filter(|l| l.contains("effective config:"))
+        .collect();
+    assert_eq!(lines.len(), 1, "one start-up line:\n{err}");
+    let line = lines[0];
+    for want in [
+        format!("version={}", env!("CARGO_PKG_VERSION")),
+        "mycall=testa".to_string(),
+        format!("spool={:?}", s.root.display().to_string()),
+        format!("tnc_port={}", tnc.port),
+        "peers=peerb".to_string(),
+        "band=1".to_string(),
+        "poll_s=3600".to_string(),
+        "pull_s=0".to_string(),
+        "max_item_bytes=off".to_string(),
+        "peer_auth=prefer".to_string(),
+        "lab_mode=on".to_string(),
+    ] {
+        assert!(line.contains(&format!(" {want}")), "{want} missing: {line}");
+    }
+    // Settings only: the message text queued for peerb is not in it.
+    assert!(!line.contains("OCEANMAIL-MAIL"), "{line}");
 }

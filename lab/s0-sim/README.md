@@ -14,16 +14,17 @@ transport B ─ TCP ─ [counting proxy] ─ Mercury B (-x sock) ┘  one Watter
 
 - **Mercury `-x sock`** is Mercury's own framed, virtual-clock lockstep bench transport (`audioio/sock_wire.h` at the pin). The simulator owns time: each Mercury instance only advances when it is handed a 20 ms audio block. `s0sim.py` paces virtual time to wall clock (1×) because the transport above Mercury (OCP) runs on wall-clock timers. Every run records `late_blocks` / `max_late_ms`; a run that fell behind real time is visible, not hidden. `summarize.py` discards any run with `late_blocks > 0` from the CSV and tables and lists it under "Discarded runs" (pre-RF gate SIM-5).
 - **Channel model:** Mercury's `utils/watterson_test` (Watterson multipath + Gaussian Doppler + AWGN, CCIR 520 / ITU-R F.1487 presets), one process per direction with its own fading seed, so forward and reverse paths fade independently.
-- **Profiles** (`s0lib.PROFILES`): `good` = CCIR Good (0.5 ms, 0.1 Hz) at 15 dB in-burst SNR3k; `moderate` = CCIR Moderate (1 ms, 0.5 Hz) at 8 dB; `poor` = CCIR Poor (2 ms, 1 Hz) at 3 dB; `tier01` = CCIR Poor at 0 dB, for ADR-007 Tier 0-1 runs (below); `awgn-clean` for plumbing checks. SNR is set through `--No`: with Mercury's default drive level, in-burst SNR3k = −No − 10.6 dB (calibrated 2026-12-05 from the channel model's own SNR3k report, corrected for duty cycle as Mercury's `socksim_test.go` does).
+- **Profiles** (`s0lib.PROFILES`): `good` = CCIR Good (0.5 ms, 0.1 Hz) at 15 dB in-burst SNR3k; `moderate` = CCIR Moderate (1 ms, 0.5 Hz) at 8 dB; `poor` = CCIR Poor (2 ms, 1 Hz) at 3 dB; `tier01` = CCIR Poor at 0 dB, for ADR-007 Tier 0-1 runs (below); `tier1` = CCIR Moderate at 5 dB, for ADR-007 Tier 1 runs (below); `awgn-clean` for plumbing checks. SNR is set through `--No`: with Mercury's default drive level, in-burst SNR3k = −No − 10.6 dB (calibrated 2026-12-05 from the channel model's own SNR3k report, corrected for duty cycle as Mercury's `socksim_test.go` does).
 - **Airtime ground truth:** every block in which a Mercury instance reports PTT on is counted as that station's airtime, measured in the simulator, outside Mercury. Channel occupancy (first key-up to last key-down of a hop) comes from the same keying log.
 - **Byte counts:** a counting proxy sits between each transport and its Mercury TNC (control + data port), so every arm is measured at the same boundary.
 - **Dropouts:** `blackout <link|all> <seconds>` on the sim control socket feeds silence into the channel(s); the far end hears only noise. Used for the forced-drop resume test.
-- **Re-sent bytes (station #114):** arm C4 captures every byte Mercury hands each node on its data port, one file per data connection, and `ocp_rx.py` replays them. `resent_item_bytes_received` counts ITEM bytes a node got at offsets of an item it had already received; `receiver_items` gives it per node with `partial_frame_bytes` (a frame cut off by link loss, never delivered to OCP, not counted) and `parse_errors` (if any, the total is `null`). `tnc_write_excess_bytes` (named `resume_waste_bytes` in results written before station #114, which are not rewritten) is what the sender wrote to its TNC beyond the object bytes; it includes bytes Mercury discarded from its transmit buffer on link loss, which never went on air, so it is not a re-send count. Airtime spent on bytes the receiver already held is not measured: the simulator times keying per block, not per byte.
+- **Re-sent bytes (station #114):** arm C4 captures every byte Mercury hands each node on its data port, one file per data connection, and `ocp_rx.py` replays them. `resent_item_bytes_received` counts ITEM bytes a node got at offsets of an item it had already received; `receiver_items` gives it per node with `partial_frame_bytes` (a frame cut off by link loss, never delivered to OCP, not counted) and `parse_errors` (if any, the total is `null`). Capturing costs one extra `write` and `flush` per chunk the proxy forwards from Mercury (one `recv` of up to 64 KiB), on that connection's pump thread, before the chunk is passed on. Only arm C4 turns captures on (station #250). A capture that does not parse (a frame type OCP does not have, or a length varint past 63 bits) counts as one `parse_errors` for that capture and never stops the run. `captures()` is read after the session ends. `tnc_write_excess_bytes` (named `resume_waste_bytes` in results written before station #114, which are not rewritten) is what the sender wrote to its TNC beyond the object bytes; it includes bytes Mercury discarded from its transmit buffer on link loss, which never went on air, so it is not a re-send count. Airtime spent on bytes the receiver already held is not measured: the simulator times keying per block, not per byte.
 - **PROGRESS cost (station #329, spec §7.3):** in OCP 0.2 the receiving side sends PROGRESS every `--progress-s` (300 s by default) while an item is coming in. Arm C4 records it per run in `progress`: `caller_sent`/`caller_received` and `responder_sent`/`responder_received`, summed from the Rust binary's per-session log lines (`progress_tx`, `progress_rx`; `null` for a Python side, which speaks 0.1 and has no PROGRESS), and `caller_sessions`/`responder_sessions`, how many such lines were summed (0 for a Python side); `frames_on_link` and `bytes_on_link`, the PROGRESS frames that reached a node and their bytes with type and length (from the same captures as the re-sent bytes, all nodes; `null` if a capture did not parse); and `extra_reverse_turns_max`, the PROGRESS messages sent. That last one is an upper bound on the link turnarounds PROGRESS cost: the interval is much longer than one Mercury turn, so each PROGRESS costs at most one turn, and one that goes out with other traffic from its side (CUSTODY, a returned ITEM) costs none, which the bound does not subtract. `summarize.py` adds all of these to the CSV as `progress_<field>` columns (`PROGRESS_FIELDS`; the capture `parse_errors` count stays in the result only) and lists the sent counts, link frames, bytes and turns per run in a PROGRESS table.
+- **Radio turnarounds (station #331, gate OCP-5):** arm C4 counts OCP's turns per call in `turnarounds` (one block per hop, `N0-N1`), from the TNC control transcripts (`tnc-<node>-ctl.log`). Mercury reports its transmit buffer as `BUFFER n`; a side starts a turn when its buffer rises from 0, and a session's `turnarounds` are the runs of such starts by the same side, from the caller's `CONNECTED` to its `DISCONNECTED`: the arrows of `ocp-draft` §4 and §7.2, five for a whole session. Mercury's own ARQ turns inside one write are not counted, and a side that writes again before its buffer has drained starts no new turn, so the count can only be low. Each session also carries the Rust caller's `end`, `version` and `progress` (PROGRESS frames it sent and received in that session). A session is checked when it ran OCP 0.2 or later and ended `complete` (no drop): `progress_turns` are the turns over five put down to PROGRESS, at most two per PROGRESS frame (one sent in a turn of its own splits the other side's turn), `turnarounds_without_progress` is the rest, so PROGRESS never fails the check, and `check` is `PASS` at five or fewer, else `FAIL`. In S0 runs so far PROGRESS rode inside Mercury's ARQ turns and cost no turn here (a moderate/medium two-way run with seven PROGRESS frames counted five). `summarize.py` adds `turnarounds_checked`, `turnarounds_failed`, `turnarounds_max` and `turnarounds_progress_turns_max` to the CSV, lists every session in a turnaround table and ends it with one PASS/FAIL line for OCP-5.
 - **Peer authentication cost (station #312, ADR-026):** `arm_c4.py --impl rust --peer-auth off|prefer|require` gives every node lab link keys (`keys-N<i>` in the run directory: its own pair, made by an empty-queue `oceanmail-ocp send`, and every other node's public key) and runs both Rust sides with that policy. `require` negotiates OCP 0.3 (`--max-version` defaults to 0.3 with `--peer-auth`); `off` is the same run without authentication (0.2), so the two pair up on scenario and seed. The result's `peer_auth` block has, per side (caller, responder): 0.3 sessions, `handshake_bytes` (the HELLO's handshake fields plus its 2-byte 0.3 version entry) and per session, `tags` and `tag_bytes` (16 per authenticated message), the ITEM tag overhead in % of ITEM frame bytes, and the auth bytes as % of all bytes that side sent; next to ADR-026's estimates (~50 B per side, 16 B per message). The bytes come from the same receive captures as the re-sent bytes (`ocp_rx.auth_cost` reads 0.3 streams: tags after each authenticated frame, the caller's HELLO and OFFER untagged, ERROR never tagged); the negotiated version and the responder's authenticated/unauthenticated count come from the Rust session lines. Airtime is the simulator's, as for every arm. `summarize.py` lists the cost per run and an off-vs-require table (completion, return completion, airtime, mid-item resumes, attempts). There is no Python 0.3: `--peer-auth` needs `--impl rust`.
 - **Multi-hop:** nodes are joined by a list of links; a node hears every neighbour that is keyed. Short chains run each hop as its own simulated HF link.
 
-## ADR-007 Tier 0-1 profile (`tier01`)
+## ADR-007 Tier 0-1 and Tier 1 profiles (`tier01`, `tier1`)
 
 `tier01` (station #213, gate SIM-1) is for runs that need the link in ADR-007 capacity Tier 0 or 1, a delivered rate below 0.3 kbps (`TierThresholds::adr007_initial()`: Tier 1 from 0.1 kbps, Tier 2 from 0.3 kbps). It keeps CCIR Poor fading and drops the in-burst SNR3k to 0 dB, so Mercury stays in its most robust modes. Use it like any other profile, for example for SCH-3 runs:
 
@@ -31,7 +32,20 @@ transport B ─ TCP ─ [counting proxy] ─ Mercury B (-x sock) ┘  one Watter
 sudo -E python3 lab/s0-sim/arm_c4.py --impl rust --profile tier01 --workload small --out /tmp/t01.json
 ```
 
-Delivered rate for a hop = the receiver's TNC data-port bytes (`tnc_bytes.<rx>.down`) x 8 / the hop's `virtual_s`. That is bytes Mercury handed up, so it includes OCP framing. Measured: see the PR that added the profile (S0 dispatch). SIMULATOR only, never on-air evidence. Re-measure after any Mercury pin change, because the rate comes from Mercury's mode choice at this SNR, not from the profile itself.
+`tier1` (station #356) is for runs that need the link in Tier 1 (0.1 to 0.3 kbps). It uses CCIR Moderate fading at 5 dB in-burst SNR3k, between `poor` and `moderate`.
+
+Delivered rate for a hop = the receiver's TNC data-port bytes (`hop_results[].tnc_bytes.<rx>.down`) x 8 / the hop's `virtual_s`. That is bytes Mercury handed up, so it includes OCP framing. The hop's time includes the call set-up and every turnaround, so the rate depends on the item size as well as on the profile: a small item (about 650 bytes on the link) is mostly set-up time and stays in Tier 0 on every profile, `good` included (78 bps, seed 1).
+
+Measured, c4-rust (`--impl rust`), one hop, seeds 1-3, Mercury v1.9.27 (`2433fa0d`), 2026-12-16. **SIMULATOR results only, never on-air evidence:**
+
+| Profile | Workload | Rate per seed (bps) | Range | ADR-007 tier |
+|---|---|---|---|---|
+| `tier01` | small | 37.8, 34.4, 33.9 | 34-38 | 0 |
+| `tier01` | medium | 93.0, 89.4, 80.8 | 81-93 | 0 |
+| `tier1` | small | 48.5, 56.0, 52.8 | 48-56 | 0 |
+| `tier1` | medium | 142.2, 166.2, 137.5 | 137-166 | 1 |
+
+A repeat of `tier1` medium seed 1 gave 142.4 bps (148.18 s against 148.46 s): runs repeat to about 1%. For a Tier 1 link use `tier1` with `medium` (or larger) items; for Tier 0 use `tier01`. Re-measure both after any Mercury pin change, because the rate comes from Mercury's mode choice at these SNRs, not from the profiles themselves.
 
 ## Arms
 
@@ -79,6 +93,31 @@ and negotiates OCP 0.2 (`--max-version 0.1` forces 0.1). `--return-workload W`
 The Python prototype `ocp.py` stays at 0.1. CI: `s0-sim.yml` smoke runs a
 two-way good/small run on PRs; dispatch `job=c4-v02` for poor-channel,
 forced-drop and two-way runs. SIMULATOR evidence only.
+
+Seeded blackouts (station #215, gate SIM-3): `arm_c4.py --blackouts N` replaces
+`--drop-at`'s one blackout at a fixed point with N blackouts of every link
+(`blackout all`), timed on the first hop's receiver, at points drawn from the seed (`s0lib.blackout_schedule`): shares of the bytes
+the receiver has been handed, between 10% and 90% and at least 10% apart. The
+same seed gives the same schedule on every machine. Each blackout lasts
+`--blackout-s`, or a seeded whole number of seconds up to `--blackout-s-max`,
+and the next one waits until it has ended. A 900 s blackout ends the Mercury
+session (240 s does not: ARQ rides it out), so for resume across sessions, as
+gate OCP-3 asks (poor, attach, 2 blackouts, 10 seeds), dispatch
+
+```
+job=c4-rust  c4_impls=["rust"]  c4_scenarios=["poor attach 1 -"]
+c4_seeds=1 2 3 4 5 6 7 8 9 10  c4_args=--blackouts 2 --blackout-s 900 --attempts 4
+```
+
+Each 900 s blackout ends a session, so two of them use two attempts; `--attempts 4`
+leaves room for one more link loss (the default 3 leaves exactly one call to finish).
+The caller never calls again while a scheduled blackout runs.
+
+The result has `blackout_schedule` (planned) and `drop.blackouts` (fired, with
+the receiver's byte count and the sim's reply). A blackout planned past the
+point where the run finished does not fire. `summarize.py` lists these runs in
+their own table and leaves them out of the clean-run medians. SIMULATOR
+evidence only: no row is on-air, bench-RF or field evidence.
 
 Peer authentication (OCP 0.3, station #312): dispatch `job=c4-rust` with
 `c4_impls=["rust"]`, `c4_peer_auth=["off", "require"]` and scenarios that
