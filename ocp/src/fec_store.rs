@@ -47,7 +47,7 @@
 //! being T = 2, and about 7 times at T = 36. One file, one inode, per key.
 
 use crate::fec::{
-    parse_frame, Ingest, ItemKey, Rebuilt, Receiver, BROADCAST_ITEM_MAX_BAND0, DEFAULT_MAX_PARTIALS,
+    parse_shard, Ingest, ItemKey, Rebuilt, Receiver, BROADCAST_ITEM_MAX_BAND0, DEFAULT_MAX_PARTIALS,
 };
 use crate::store::sync_dir;
 use std::collections::HashMap;
@@ -276,7 +276,7 @@ impl ShardStore {
     /// fails too, the item is held in memory only.
     pub fn ingest(&mut self, frame: &[u8], now: u64, deliver: Deliver<'_>) -> io::Result<Ingest> {
         self.expire(now)?;
-        let key = parse_frame(frame).ok().map(|s| ItemKey {
+        let key = parse_shard(frame).ok().map(|s| ItemKey {
             tag: s.tag,
             size: s.size,
             t: s.t(),
@@ -506,7 +506,7 @@ fn read_log(key: &ItemKey, path: &Path) -> io::Result<Option<Log>> {
         let Some(frame) = record_at(&bytes, off) else {
             break;
         };
-        let ours = parse_frame(frame)
+        let ours = parse_shard(frame)
             .is_ok_and(|s| s.tag == key.tag && s.size == key.size && s.t() == key.t);
         if !ours {
             break;
