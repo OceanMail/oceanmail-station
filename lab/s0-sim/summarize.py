@@ -736,8 +736,10 @@ def main():
                                                         fmt(max(vals), 2) if vals else "–"))
     drops = [r for r in rows if r["drop_at"]]
     for r in drops:
-        base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and not x["blackouts"] and not x["one_way_delay_s"]
-                and x["arm"] == r["arm"]
+        # the no-drop baseline at the same one-way delay (#537 Codex review),
+        # so a delayed drop run is not charged for what the delay costs
+        base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and not x["blackouts"]
+                and x["one_way_delay_s"] == r["one_way_delay_s"] and x["arm"] == r["arm"]
                 and x["profile"] == r["profile"] and x["workload"] == r["workload"] and x["completion"] == 1.0
                 and x["tnc_up_total"]]
         # TNC writes, not air: includes bytes Mercury discarded on link loss
@@ -750,7 +752,8 @@ def main():
                 "|---|---|---|---|---|---|---|---|---|"]
         for r in sorted(drops, key=lambda x: (x["arm"], x["drop_at"], x["seed"])):
             out.append("| %s | %s | %d%% | %d | %.0f%% | %s | %s | %s | %s |" % (
-                r["arm"], r["profile"], int(r["drop_at"] * 100), r["seed"], 100 * (r["completion"] or 0),
+                r["arm"], r["profile"] + (" (delay %gs)" % r["one_way_delay_s"] if r["one_way_delay_s"] else ""),
+                int(r["drop_at"] * 100), r["seed"], 100 * (r["completion"] or 0),
                 r["tnc_write_excess_bytes"],
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))

@@ -109,6 +109,20 @@ class Summary(unittest.TestCase):
         md, _ = self.run_summarize([other, result("d2", 2.0, seed=2)])
         self.assertNotIn("| m0 |", md.split("Added one-way delay")[1].split("PROGRESS cost")[0])
 
+    def test_a_delayed_drop_is_measured_against_no_drop_runs_at_the_same_delay(self):
+        # Codex on #537: 0 s baseline writes 100, 2 s baseline 180, delayed
+        # drop 200: the drop cost 20 bytes, not 100
+        runs = []
+        for run_id, delay, up, drop in (("b0", 0, 100, None), ("b2", 2.0, 180, None),
+                                        ("x2", 2.0, 200, 0.5), ("x0", 0, 130, 0.5)):
+            r = result(run_id, delay)
+            r["tnc_bytes_up_total"], r["drop_at"] = up, drop
+            runs.append(r)
+        md, rows = self.run_summarize(runs)
+        drops = md.split("Forced drop during")[1].split("\n\n")[1]
+        self.assertIn("| C4-OCP-0.2 | moderate (delay 2s) | 50% | 1 | 100% | 20 |", drops)
+        self.assertIn("| C4-OCP-0.2 | moderate | 50% | 1 | 100% | 30 |", drops)
+
     def test_no_table_without_delay_runs(self):
         md, _ = self.run_summarize([result("d0", 0)])
         self.assertNotIn("Added one-way delay", md)
