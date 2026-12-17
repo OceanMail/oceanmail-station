@@ -388,7 +388,9 @@ def turnaround_table(runs):
 
 # Gate OCP-3 (a) (station #328): S0 `poor`, `attach`, 2 seeded blackouts per
 # run, 10 seeds. Every item reaches CUSTODY 0 within 3 sessions, its
-# fingerprint unchanged, with 0 re-sent bytes.
+# fingerprint unchanged, with 0 re-sent bytes. Each item must also have
+# resumed mid-item at least once: a run whose blackouts did not end a
+# session (240 s ones, which Mercury's ARQ rides out) tests no resume.
 OCP3A_PROFILE, OCP3A_WORKLOAD, OCP3A_BLACKOUTS = "poor", "attach", 2
 OCP3A_SEEDS, OCP3A_MAX_SESSIONS = 10, 3
 
@@ -405,9 +407,10 @@ def ocp3a_check(r):
     nothing was left to send, None if the item never got through),
     `custody` (CUSTODY 0 records per item), `fingerprint_ok` (every item
     in the final store under its own fingerprint, and the decoded message
-    the same for mail-v2 items), `resent` (item bytes the receiver got
-    twice, None if a capture did not parse) and `fails`, the reasons it
-    fails (empty for a pass)."""
+    the same for mail-v2 items), `resumed` (every item resumed mid-item
+    in a later session), `resent` (item bytes the receiver got twice, None
+    if a capture did not parse) and `fails`, the reasons it fails (empty
+    for a pass)."""
     hops = r.get("hop_results") or []
     attempts = hops[0].get("attempts", []) if hops else []
     sessions = next((i for i, a in enumerate(attempts, 1) if a.get("items_left") == 0), None)
@@ -415,6 +418,7 @@ def ocp3a_check(r):
     custody = [x.get("custody_records") for x in items]
     fingerprint_ok = bool(items) and all(x.get("delivered") and x.get("message_matches") is not False
                                          for x in items)
+    resumed = bool(items) and all(x.get("mid_item_resumed") for x in items)
     resent = r.get("resent_item_bytes_received")
     fails = []
     if r.get("completion") != 1.0:
@@ -425,12 +429,15 @@ def ocp3a_check(r):
         fails.append("CUSTODY 0 records %s, not one per item" % custody)
     if not fingerprint_ok:
         fails.append("fingerprint or message changed")
+    if not resumed and sessions is not None:
+        # (a run that never got through already fails above)
+        fails.append("no mid-item resume (no blackout ended a session: use --blackout-s 900)")
     if resent is None:
         fails.append("re-sent bytes unknown (capture did not parse)")
     elif resent:
         fails.append("%d bytes re-sent" % resent)
     return {"sessions": sessions, "custody": custody, "fingerprint_ok": fingerprint_ok,
-            "resent": resent, "fails": fails}
+            "resumed": resumed, "resent": resent, "fails": fails}
 
 
 def ocp3a_table(runs, late):
@@ -444,18 +451,18 @@ def ocp3a_table(runs, late):
     if not rs and not dropped:
         return []
     out = ["", "Gate OCP-3 (a) (station #328): `%s`, `%s`, %d seeded blackouts, %d seeds; every item at "
-           "CUSTODY 0 within %d sessions, fingerprint unchanged, 0 re-sent bytes:" % (
+           "CUSTODY 0 within %d sessions, resumed mid-item, fingerprint unchanged, 0 re-sent bytes:" % (
                OCP3A_PROFILE, OCP3A_WORKLOAD, OCP3A_BLACKOUTS, OCP3A_SEEDS, OCP3A_MAX_SESSIONS), "",
-           "| Seed | Run | Blackouts (planned; fired) | Sessions | CUSTODY 0 per item | Fingerprint | "
-           "Re-sent bytes | Check |", "|---|---|---|---|---|---|---|---|"]
+           "| Seed | Run | Blackouts (planned; fired) | Sessions | Resumed mid-item | CUSTODY 0 per item | "
+           "Fingerprint | Re-sent bytes | Check |", "|---|---|---|---|---|---|---|---|---|"]
     passed, failed = set(), []
     for r in sorted(rs, key=lambda x: (x["seed"], x["run_id"])):
         c = ocp3a_check(r)
         ok = not c["fails"]
         (passed.add(r["seed"]) if ok else failed.append(r))
-        out.append("| %d | %s | %s; %d | %s | %s | %s | %s | %s |" % (
+        out.append("| %d | %s | %s; %d | %s | %s | %s | %s | %s | %s |" % (
             r["seed"], r["run_id"], blackout_plan(r), len((r.get("drop") or {}).get("blackouts") or []),
-            "–" if c["sessions"] is None else c["sessions"], ", ".join(map(str, c["custody"])) or "–",
+            "–" if c["sessions"] is None else c["sessions"], "yes" if c["resumed"] else "**no**", ", ".join(map(str, c["custody"])) or "–",
             "unchanged" if c["fingerprint_ok"] else "**changed or missing**",
             "–" if c["resent"] is None else c["resent"],
             "PASS" if ok else "**FAIL**: " + "; ".join(c["fails"])))

@@ -400,18 +400,21 @@ class PeerAuth(unittest.TestCase):
         self.assertIn("pa_caller_tags", rows[0])
 
 
-def ocp3a_run(seed, sessions=2, resent=0, custody=1, completion=1.0, late=0, delivered=True):
+def ocp3a_run(seed, sessions=2, resent=0, custody=1, completion=1.0, late=0, delivered=True, resumed=None):
     """An arm_c4 result in the OCP-3 (a) scenario: poor, attach, two seeded
-    blackouts; the item got through in session `sessions`."""
-    r = result("c4-poor-attach-uuxcomp-like-h1-s%d-rb2-bo240-rs" % seed, late, seed=seed)
+    900 s blackouts; the item got through in session `sessions`, resumed
+    mid-item when a later session carried it (unless `resumed` says)."""
+    if resumed is None:
+        resumed = sessions > 1
+    r = result("c4-poor-attach-uuxcomp-like-h1-s%d-rb2-bo900-rs" % seed, late, seed=seed)
     left = [1] * (sessions - 1) + [0] if sessions else [1, 1, 1]
     r.update({"arm": "C4-OCP-0.2", "profile": "poor", "workload": "attach", "hops": 1, "mail_count": 1,
               "completion": completion, "resent_item_bytes_received": resent,
-              "blackout_schedule": [{"at": 0.3, "blackout_s": 240}, {"at": 0.7, "blackout_s": 240}],
+              "blackout_schedule": [{"at": 0.3, "blackout_s": 900}, {"at": 0.7, "blackout_s": 900}],
               "drop": {"blackouts": [{"wall": 1.0}, {"wall": 2.0}]},
               "hop_results": [{"attempts": [{"rc": 0, "items_left": n} for n in left]}],
               "cmp4_check": {"items": [{"fp": "ab" * 32, "delivered": delivered, "message_matches": None,
-                                        "custody_records": custody}]}})
+                                        "custody_records": custody, "mid_item_resumed": resumed}]}})
     return r
 
 
@@ -423,8 +426,8 @@ class Ocp3a(unittest.TestCase):
         return Main.run_summarize(self, results)
 
     def test_ten_passing_seeds_pass(self):
-        md, _ = self.run_summarize([ocp3a_run(s, sessions=1 + s % 3) for s in range(1, 11)])
-        self.assertIn("| 3 | c4-poor-attach-uuxcomp-like-h1-s3-rb2-bo240-rs | 30% 240s, 70% 240s; 2 | 1 | 1 | "
+        md, _ = self.run_summarize([ocp3a_run(s, sessions=2 + s % 2) for s in range(1, 11)])
+        self.assertIn("| 3 | c4-poor-attach-uuxcomp-like-h1-s3-rb2-bo900-rs | 30% 900s, 70% 900s; 2 | 3 | yes | 1 | "
                       "unchanged | 0 | PASS |", md)
         self.assertIn("OCP-3 (a) in S0: 10 seed(s) pass, 0 fail: **PASS**.", md)
 
@@ -437,19 +440,28 @@ class Ocp3a(unittest.TestCase):
         self.assertIn("**FAIL**: completion 0%; not through within 3 sessions |", md)
         self.assertIn("**FAIL**: CUSTODY 0 records [2], not one per item |", md)
         self.assertIn("**FAIL**: re-sent bytes unknown (capture did not parse) |", md)
-        self.assertIn("Failed: seed 8, logs in `/tmp/s0runs/c4-poor-attach-uuxcomp-like-h1-s8-rb2-bo240-rs/`", md)
+        self.assertIn("Failed: seed 8, logs in `/tmp/s0runs/c4-poor-attach-uuxcomp-like-h1-s8-rb2-bo900-rs/`", md)
         self.assertIn("6 seed(s) pass, 4 fail: **FAIL**.", md)
 
     def test_a_fourth_session_fails(self):
         r = ocp3a_run(1, sessions=4)
         md, _ = self.run_summarize([r])
-        self.assertIn("| 1 | %s | 30%% 240s, 70%% 240s; 2 | 4 | 1 | unchanged | 0 | **FAIL**: not through "
+        self.assertIn("| 1 | %s | 30%% 900s, 70%% 900s; 2 | 4 | yes | 1 | unchanged | 0 | **FAIL**: not through "
                       "within 3 sessions |" % r["run_id"], md)
+
+    def test_a_run_with_no_resume_fails(self):
+        # both blackouts ridden out inside one session (ARQ): nothing resumed,
+        # so the run is no evidence for the gate (station #555 review)
+        r = ocp3a_run(1, sessions=1)
+        md, _ = self.run_summarize([r])
+        self.assertIn("| 1 | %s | 30%% 900s, 70%% 900s; 2 | 1 | **no** | 1 | unchanged | 0 | **FAIL**: no mid-item "
+                      "resume (no blackout ended a session: use --blackout-s 900) |" % r["run_id"], md)
+        self.assertIn("0 seed(s) pass, 1 fail: **FAIL**.", md)
 
     def test_missing_and_discarded_seeds_are_insufficient(self):
         runs = [ocp3a_run(s) for s in range(1, 9)] + [ocp3a_run(9, late=3)]
         md, _ = self.run_summarize(runs)
-        self.assertIn("Discarded (SIM-5, late_blocks 3): seed 9, `c4-poor-attach-uuxcomp-like-h1-s9-rb2-bo240-rs`", md)
+        self.assertIn("Discarded (SIM-5, late_blocks 3): seed 9, `c4-poor-attach-uuxcomp-like-h1-s9-rb2-bo900-rs`", md)
         self.assertIn("8 seed(s) pass, 0 fail: **INSUFFICIENT: no kept run for seed(s) 9, 10**.", md)
 
     def test_other_scenarios_have_no_table(self):
