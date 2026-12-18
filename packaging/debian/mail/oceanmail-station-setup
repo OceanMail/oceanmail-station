@@ -24,7 +24,8 @@
 #   /etc/oceanmail/station.conf        grid name + mail domain (this tool's record)
 #   /etc/postfix/main.cf               myhostname, mydestination, loopback-only
 #                                      listener, transport_maps
-#   /etc/postfix/master.cf             the ocp pipe transport, if missing
+#   /etc/postfix/master.cf             the ocp pipe transport (rewritten on every
+#                                      run, so an older entry gains ${queue_id})
 #   /etc/default/oceanmail-station     OCEANMAIL_STATION_NAME
 #
 # Postfix listens on loopback only. LAN submission needs SMTP AUTH and is
@@ -54,7 +55,7 @@ valid_domain() {
 }
 
 interim_name() { # ADR-011 section 2 interim rule: boat name + 4 characters
-    base="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-27)"
+    base="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-27)"
     [ -n "$base" ] || die "boat name has no letters or digits"
     # 31 characters with no look-alikes; reject bytes >= 248 so the draw is uniform.
     alphabet=abcdefghjkmnpqrstuvwxyz23456789
@@ -109,9 +110,11 @@ if [ -n "$BOAT_NAME" ]; then
         GRID_NAME="$(interim_name "$BOAT_NAME")"
     fi
 fi
-GRID_NAME="$(printf '%s' "$GRID_NAME" | tr 'A-Z' 'a-z')"
-MAIL_DOMAIN="$(printf '%s' "$MAIL_DOMAIN" | tr 'A-Z' 'a-z')"
-[ -n "$GRID_NAME" ] && [ -n "$MAIL_DOMAIN" ] || usage
+GRID_NAME="$(printf '%s' "$GRID_NAME" | tr '[:upper:]' '[:lower:]')"
+MAIL_DOMAIN="$(printf '%s' "$MAIL_DOMAIN" | tr '[:upper:]' '[:lower:]')"
+if [ -z "$GRID_NAME" ] || [ -z "$MAIL_DOMAIN" ]; then
+    usage
+fi
 valid_grid_name "$GRID_NAME" || die "grid name must be [a-z0-9-], 1-32 characters, no leading/trailing hyphen (ADR-011)"
 valid_domain "$MAIL_DOMAIN" || die "mail domain is not a valid domain name"
 
@@ -132,6 +135,7 @@ mv "$TMP" "$CONF"
 
 # ------------------------------------------------------------------ Postfix
 # Postfix listens on the IPv4 loopback address only.
+# shellcheck disable=SC2016 # $myhostname is Postfix's, not the shell's
 postconf -e \
     "myhostname = $MAIL_DOMAIN" \
     "mydomain = $MAIL_DOMAIN" \
@@ -144,10 +148,11 @@ postconf -e \
 [ -f "$TRANSPORT" ] || printf '# Managed by oceanmail-peer.\n' >"$TRANSPORT"
 postmap "$TRANSPORT"
 # OCP: queue each message for the peer named by the transport next hop;
-# oceanmail-ocp.service carries it.
-if [ -z "$(postconf -M ocp/unix 2>/dev/null)" ]; then
-    postconf -M 'ocp/unix=ocp unix - n n - - pipe flags=q user=oceanmail argv=/usr/bin/oceanmail-ocp enqueue /var/spool/oceanmail/ocp $nexthop $sender $recipient'
-fi
+# oceanmail-ocp.service carries it. ${queue_id} lets the status API join the
+# Postfix observation to the OCP item (station #113). Written on every run,
+# so a Station set up before #113 gets it too.
+# shellcheck disable=SC2016 # pipe(8) expands ${queue_id}, $nexthop etc., not the shell
+postconf -M 'ocp/unix=ocp unix - n n - - pipe flags=q user=oceanmail argv=/usr/bin/oceanmail-ocp enqueue --queue-id ${queue_id} /var/spool/oceanmail/ocp $nexthop $sender $recipient'
 postfix check
 
 # ------------------------------------------------------------------ Station
@@ -174,6 +179,6 @@ elif postfix status >/dev/null 2>&1; then
     postfix start >/dev/null 2>&1 || true
 fi
 
-printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRID_NAME" | tr 'a-z' 'A-Z')"
+printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRID_NAME" | tr '[:lower:]' '[:upper:]')"
 printf 'Local mail domain: %s\n' "$MAIL_DOMAIN"
 printf 'Next: oceanmail-peer add PEER --mail-domain DOMAIN, then set up the radio with oceanmail-radio-setup (man 8 oceanmail-radio-setup).\n'
