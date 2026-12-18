@@ -194,20 +194,22 @@ class Calls(unittest.TestCase):
         self.assertIn("| contention-late | 5 | 900.0 |", md)
 
 
-def session(turns, version="0.2", end="complete", progress=0):
+def session(turns, version="0.2", end="complete", progress=0, reason=None):
     """One arm_c4.turnarounds() session record, checked the way it does."""
     s = {"turnarounds": turns, "caller_disconnected": True, "end": end, "version": version,
-         "progress": progress, "progress_turns": None, "turnarounds_without_progress": None, "check": None}
+         "progress": progress, "check": None, "reason": None}
     if end == "complete" and version not in (None, "0.1"):
-        s["progress_turns"] = min(2 * progress, max(0, turns - 5))
-        s["turnarounds_without_progress"] = turns - s["progress_turns"]
-        s["check"] = "PASS" if s["turnarounds_without_progress"] <= 5 else "FAIL"
+        if reason is None and turns > 5 and progress:
+            reason = "over 5 with PROGRESS, whose turn is not identified"
+        s["reason"] = reason
+        s["check"] = "INSUFFICIENT" if reason else ("PASS" if turns <= 5 else "FAIL")
     return s
 
 
 class Turnarounds(unittest.TestCase):
     """Station #331 (gate OCP-5): turnarounds per session, PASS/FAIL against
-    five for whole OCP 0.2 sessions; PROGRESS turns listed apart."""
+    five for whole OCP 0.2 sessions; INSUFFICIENT when the transcripts cannot
+    decide (station #139), and then the run's line is not PASS."""
 
     def run_summarize(self, results):
         return Main.run_summarize(self, results)
@@ -219,41 +221,54 @@ class Turnarounds(unittest.TestCase):
         by = {x["run_id"]: x for x in rows}
         self.assertEqual(by["c4-good-small-rs"]["turnarounds_checked"], "1")
         self.assertEqual(by["c4-good-small-rs"]["turnarounds_failed"], "0")
+        self.assertEqual(by["c4-good-small-rs"]["turnarounds_insufficient"], "0")
         self.assertEqual(by["c4-good-small-rs"]["turnarounds_max"], "5")
         self.assertEqual(by["c4-old"]["turnarounds_checked"], "")
-        self.assertIn("| c4-good-small-rs | N0-N1 | 1 | 0.2 | complete | 5 | 0 | 0 | 5 | PASS |", md)
-        self.assertIn("OCP-5 in S0: 1 checked session(s), 0 over 5 turnarounds: **PASS**.", md)
+        self.assertIn("| c4-good-small-rs | N0-N1 | 1 | 0.2 | complete | 5 | 0 | PASS | – |", md)
+        self.assertIn("OCP-5 in S0: 1 checked session(s), 0 over 5 turnarounds, 0 not decided: **PASS**.", md)
 
-    def test_progress_turns_are_listed_apart_and_do_not_fail(self):
+    def test_an_undecided_session_keeps_the_line_off_pass(self):
         r = result("c4-moderate-medium-rs", 0)
-        r["turnarounds"] = {"N0-N1": {"sessions": [session(9, progress=2), session(5, progress=7)]}}
+        r["turnarounds"] = {"N0-N1": {"sessions": [session(5, progress=7), session(9, progress=2),
+                                                    session(1, reason="no responder transcript")]}}
         md, rows = self.run_summarize([r])
-        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 1 | 0.2 | complete | 9 | 2 | 4 | 5 | PASS |", md)
-        # PROGRESS that cost no turn (as in S0 so far) takes nothing off
-        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 2 | 0.2 | complete | 5 | 7 | 0 | 5 | PASS |", md)
-        self.assertEqual(rows[0]["turnarounds_failed"], "0")
-        self.assertEqual(rows[0]["turnarounds_progress_turns_max"], "4")
-        self.assertIn("**PASS**", md)
+        # PROGRESS that cost no turn (as in S0 so far) changes nothing
+        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 1 | 0.2 | complete | 5 | 7 | PASS | – |", md)
+        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 2 | 0.2 | complete | 9 | 2 | INSUFFICIENT | "
+                      "over 5 with PROGRESS, whose turn is not identified |", md)
+        self.assertIn("| 3 | 0.2 | complete | 1 | 0 | INSUFFICIENT | no responder transcript |", md)
+        self.assertEqual((rows[0]["turnarounds_failed"], rows[0]["turnarounds_insufficient"]), ("0", "2"))
+        self.assertEqual(rows[0]["turnarounds_max"], "5")
+        self.assertIn("3 checked session(s), 0 over 5 turnarounds, 2 not decided: **INSUFFICIENT EVIDENCE**.", md)
+        self.assertNotIn("**PASS**", md)
 
     def test_extra_turn_without_progress_fails(self):
         r = result("c4-bad-rs", 0)
         r["turnarounds"] = {"N0-N1": {"sessions": [session(7, progress=0), session(6, progress=1)]}}
         md, rows = self.run_summarize([r])
-        self.assertIn("| c4-bad-rs | N0-N1 | 1 | 0.2 | complete | 7 | 0 | 0 | 7 | FAIL |", md)
-        self.assertIn("| c4-bad-rs | N0-N1 | 2 | 0.2 | complete | 6 | 1 | 1 | 5 | PASS |", md)
+        self.assertIn("| c4-bad-rs | N0-N1 | 1 | 0.2 | complete | 7 | 0 | FAIL | – |", md)
+        self.assertIn("| c4-bad-rs | N0-N1 | 2 | 0.2 | complete | 6 | 1 | INSUFFICIENT |", md)
         self.assertEqual(rows[0]["turnarounds_failed"], "1")
         self.assertEqual(rows[0]["turnarounds_max"], "7")
-        self.assertIn("2 checked session(s), 1 over 5 turnarounds: **FAIL**.", md)
+        self.assertIn("2 checked session(s), 1 over 5 turnarounds, 1 not decided: **FAIL**.", md)
 
     def test_dropped_and_0_1_sessions_are_not_checked(self):
         r = result("c4-drop-rs", 0)
         r["turnarounds"] = {"N0-N1": {"sessions": [session(3, end="link closed in phase items"),
                                                     session(8, version="0.1"), session(5)]}}
         md, rows = self.run_summarize([r])
-        self.assertIn("| c4-drop-rs | N0-N1 | 1 | 0.2 | link closed in phase items | 3 | 0 | – | – | not checked |", md)
-        self.assertIn("| c4-drop-rs | N0-N1 | 2 | 0.1 | complete | 8 | 0 | – | – | not checked |", md)
+        self.assertIn("| c4-drop-rs | N0-N1 | 1 | 0.2 | link closed in phase items | 3 | 0 | not checked | – |", md)
+        self.assertIn("| c4-drop-rs | N0-N1 | 2 | 0.1 | complete | 8 | 0 | not checked | – |", md)
         self.assertEqual(rows[0]["turnarounds_checked"], "1")
         self.assertIn("**PASS**", md)
+
+    def test_session_without_a_count_is_listed(self):
+        r = result("c4-nocaller-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [session(None, reason="no call in the caller transcript")]}}
+        md, rows = self.run_summarize([r])
+        self.assertIn("| c4-nocaller-rs | N0-N1 | 1 | 0.2 | complete | – | 0 | INSUFFICIENT | "
+                      "no call in the caller transcript |", md)
+        self.assertEqual(rows[0]["turnarounds_max"], "")
 
     def test_no_table_without_turnarounds(self):
         md, rows = self.run_summarize([result("x", 0)])
