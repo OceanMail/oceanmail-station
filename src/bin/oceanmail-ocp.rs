@@ -1918,12 +1918,20 @@ impl Spool {
             }
             // The `.part` first: the store renames `.part` to `<fp>` when the
             // item completes, so checked in this order an item mid-rename is
-            // always seen in one of the two places.
-            let in_store =
-                |n: &str| fs::symlink_metadata(store.dir().join(n)).is_ok_and(|m| m.is_file());
+            // always seen in one of the two places. Only "not found" counts
+            // as gone: if `SPOOL/in` cannot be read, the record stays (#582
+            // review), since losing it would undercount a surviving partial.
+            let in_store = |n: &str| match fs::symlink_metadata(store.dir().join(n)) {
+                Ok(m) => Some(m.is_file()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+                Err(_) => None,
+            };
             let delivered = self.delivered().join(fp).exists();
-            if !delivered && (in_store(&format!("{fp}.part")) || in_store(fp)) {
-                continue;
+            if !delivered {
+                match (in_store(&format!("{fp}.part")), in_store(fp)) {
+                    (Some(false), Some(false)) => {}
+                    _ => continue, // held, or the store cannot be read
+                }
             }
             match fs::remove_file(e.path()) {
                 Ok(()) => removed += 1,
@@ -6585,6 +6593,25 @@ mod inbound_limits_tests {
             0,
             "a second pass removes nothing"
         );
+
+        // While SPOOL/in cannot be read, nothing more goes, even for an item
+        // whose record would go once it can be (#582 review). Here `in` is
+        // a plain file for a moment, so every lookup under it fails, and not
+        // with "not found".
+        let aside = sp.root.join("in-aside");
+        fs::rename(store.dir(), &aside).unwrap();
+        fs::write(store.dir(), "").unwrap();
+        fs::write(rec(&gone), "P 10\n").unwrap();
+        assert_eq!(sp.sweep_offer_metadata(&store), 0);
+        assert!(rec(&partial).exists() && rec(&gone).exists());
+        fs::remove_file(store.dir()).unwrap();
+        fs::rename(&aside, store.dir()).unwrap();
+        assert_eq!(
+            sp.sweep_offer_metadata(&store),
+            1,
+            "once readable, the orphan goes"
+        );
+        assert!(rec(&partial).exists());
 
         // Once the partial is gone too, its record goes.
         fs::remove_file(
