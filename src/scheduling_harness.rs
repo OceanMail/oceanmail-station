@@ -745,10 +745,14 @@ impl Harness {
             let transmit_deferred =
                 plan.is_some_and(|p| !matches!(p, RadioPlan::ListenAndTransmit(_)));
             // What is left of the transmit span, if windows gate this tick.
-            let transmit_left = match plan {
-                Some(RadioPlan::ListenAndTransmit(w)) => now_ms.map(|at| {
-                    Duration::from_millis(u64::try_from(w.transmit_end_ms() - at).unwrap_or(0))
-                }),
+            // Taken from the span's end in `elapsed` terms, not from `now_ms`,
+            // so a sub-millisecond `elapsed` cannot stretch the turn past it
+            // (Codex P2 on #572).
+            let transmit_left = match (plan, self.windows.as_ref()) {
+                (Some(RadioPlan::ListenAndTransmit(w)), Some(windows)) => Some(
+                    Duration::from_millis(windows.elapsed_ms(w.transmit_end_ms()))
+                        .saturating_sub(elapsed),
+                ),
                 _ => None,
             };
 
@@ -817,8 +821,12 @@ impl Harness {
                     },
                     other => other,
                 });
-                if let (Ok(Decision::Run { .. }), Some(left)) = (&decision, transmit_left) {
-                    self.turn_ends_at = Some(elapsed + left);
+                // The turn ends where the grant ends: the span's end or
+                // sooner (Adama's N1 on #572).
+                if let (Ok(Decision::Run { max_duration, .. }), Some(_)) =
+                    (&decision, transmit_left)
+                {
+                    self.turn_ends_at = Some(elapsed + *max_duration);
                 }
                 Some(decision)
             };
@@ -1884,6 +1892,36 @@ mod tests {
         assert_eq!(trace.events[2].decision, "Control");
         // 100..350, the end of the transmit span, counts; the rest does not.
         assert_eq!(h.control_used(), Duration::from_millis(250));
+    }
+
+    // Codex P2 on #572: a sub-millisecond `elapsed` must not stretch a turn
+    // past the span (it ends at 350 ms here).
+    #[test]
+    fn a_fractional_elapsed_never_grants_past_the_span() {
+        let mut h = windowed(1, TimeSource::Valid, false);
+        let mut t = control_tick(0);
+        t.elapsed = Duration::from_micros(349_500);
+        let trace = h.run("windows", vec![t, control_tick(1_100)]);
+        assert_eq!(trace.events[0].decision, "Control");
+        // 0.5 ms left, which the trace shows rounded down to 0 ms.
+        assert_eq!(trace.events[0].max_duration_ms, Some(0));
+        assert_eq!(h.control_used(), Duration::from_micros(500));
+    }
+
+    // Adama's N1 on #572: a grant shorter than the span ends where the
+    // grant ends, so control time never passes the cap.
+    #[test]
+    fn a_turn_shorter_than_the_span_ends_with_its_grant() {
+        let mut h = harness(100_000, 100, 10).with_rendezvous_windows(RendezvousWindows {
+            policy: WindowPolicy::new(EPOCH, 1_000, 400, 50).unwrap(),
+            origin_unix_ms: EPOCH,
+            every: 1,
+            can_listen_continuously: false,
+            time: TimeSource::Valid,
+        });
+        let trace = h.run("windows", vec![control_tick(100), control_tick(1_100)]);
+        assert_eq!(trace.events[0].max_duration_ms, Some(100));
+        assert_eq!(h.control_used(), Duration::from_millis(100));
     }
 
     // Codex P2 on #572: with no tick between two windows, the first turn
