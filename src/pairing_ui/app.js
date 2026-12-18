@@ -1,6 +1,7 @@
 // OceanMail Station pairing screen (SW-01, ADR-013). Served on the TLS LAN
 // listener only. A crew device enters the pairing code, makes an Ed25519 key
-// with WebCrypto as non-extractable, keeps it in IndexedDB, pairs, then signs
+// with WebCrypto as non-extractable, keeps it in IndexedDB before it pairs
+// (so a browser that cannot keep a key never spends the code), pairs, then signs
 // a Station challenge to get a short-lived device token
 // (docs/DEVICE_PAIRING.md). Signed in, the device can add a mail account
 // with that account's own credential (SW-02): the request and its result
@@ -23,6 +24,12 @@ const TOKEN_KEY = "oceanmail-station-device-token";
 const DB_NAME = "oceanmail-station-pairing";
 const DB_STORE = "device";
 const DB_RECORD = "current";
+// A key saved for a pairing that has not finished yet (station #146), one
+// entry per code ("pending:" + code), so the same code with the same key can
+// finish it, and two tabs pairing with two codes never touch each other's key.
+const DB_PENDING = "pending:";
+// A pending key is only good while its code is: 5 minutes (src/devices.rs).
+const PENDING_MS = 5 * 60 * 1000;
 // Must match TOKEN_DOMAIN in src/devices.rs.
 const TOKEN_DOMAIN = "oceanmail-station-device-token-v1\0";
 // Crockford base32 without I, L, O, U; ten symbols (src/devices.rs).
@@ -155,6 +162,35 @@ async function store(mode, action) {
 const loadDevice = () => store("readonly", (s) => s.get(DB_RECORD));
 const saveDevice = (record) => store("readwrite", (s) => s.put(record, DB_RECORD));
 const forgetDevice = () => store("readwrite", (s) => s.delete(DB_RECORD));
+// The fresh pending key already saved for this code, or else `candidate`,
+// saved now. One read-write transaction, so two tabs pairing with the same
+// code at once end up with one key (#518 review).
+const claimPending = (candidate) =>
+  store("readwrite", (s) => {
+    const out = { result: candidate };
+    const get = s.get(DB_PENDING + candidate.code);
+    get.onsuccess = () => {
+      const p = get.result;
+      if (p && p.pending === true && p.stationId === candidate.stationId && p.privateKey && freshPending(p)) {
+        out.result = p;
+      } else {
+        s.put(candidate, DB_PENDING + candidate.code);
+      }
+    };
+    return out;
+  });
+const dropPending = (code) => store("readwrite", (s) => s.delete(DB_PENDING + code));
+// Every pending entry (the device record has no `pending` mark).
+const allPending = () =>
+  store("readonly", (s) => s.getAll()).then((all) => (all || []).filter((v) => v && v.pending === true));
+const freshPending = (p) => typeof p.savedAt === "number" && Date.now() - p.savedAt < PENDING_MS;
+// The device record replaces this code's pending key in one transaction;
+// any other code's pending key stays.
+const finishDevice = (record, code) =>
+  store("readwrite", (s) => {
+    s.put(record, DB_RECORD);
+    return s.delete(DB_PENDING + code);
+  });
 
 /** Ed25519 key pair; the private key is non-extractable (no export path). */
 async function newKeyPair() {
@@ -380,10 +416,40 @@ async function pair(event) {
   const button = $("pair-submit");
   button.disabled = true;
   try {
-    const keys = await newKeyPair();
+    // Station #146: the key is saved before the code is sent. A browser
+    // that cannot keep it stops here, and the code is still good. A key
+    // already saved for this same code is used again, so a pairing whose
+    // answer was lost, or whose device id could not be saved, finishes
+    // with the same key: the Station answers the same code and key with
+    // the device it already made.
+    let keys = null;
+    try {
+      const fresh = await newKeyPair();
+      keys = await claimPending({
+        pending: true,
+        stationId,
+        code,
+        label,
+        privateKey: fresh.privateKey,
+        publicKey: fresh.publicKey,
+        savedAt: Date.now(),
+      });
+    } catch (e) {
+      say(
+        "pair-error",
+        "This browser could not make or save a device key, so the code was not used. " +
+          "Leave private browsing or free some storage, then try again with the same code."
+      );
+      return;
+    }
     const raw = await crypto.subtle.exportKey("raw", keys.publicKey);
     const r = await call("POST", ROUTES.pair, { code, public_key: hex(raw), label });
     if (r.status !== 201 || !r.data || typeof r.data.device_id !== "string") {
+      if (r.status === 403) {
+        // Refused: this key will never finish a pairing with this code. On
+        // any other answer the pairing may have happened, so the key stays.
+        await dropPending(code).catch(() => {});
+      }
       say(
         "pair-error",
         r.status === 403
@@ -401,17 +467,26 @@ async function pair(event) {
     const record = {
       stationId,
       deviceId: r.data.device_id,
-      label,
+      // A resumed pairing keeps the name the Station already has.
+      label: typeof r.data.label === "string" ? r.data.label : label,
       privateKey: keys.privateKey,
       publicKey: keys.publicKey,
       pairedAt: Date.now(),
     };
-    await saveDevice(record);
+    try {
+      await finishDevice(record, code);
+    } catch (e) {
+      say(
+        "pair-error",
+        "Paired, but this browser could not save the device. Press Pair again with the same code to finish."
+      );
+      return;
+    }
     $("pair-form").reset();
     showPaired(record, await fingerprint(raw));
     await signIn(record);
   } catch (e) {
-    say("pair-error", "Could not make or save the device key on this browser.");
+    say("pair-error", "Could not pair this browser (" + (e && e.name ? e.name : "error") + ").");
   } finally {
     button.disabled = false;
   }
@@ -447,6 +522,20 @@ async function start() {
   if (record) {
     // A key for another Station is never sent here.
     say("pair-error", "This browser is paired with another Station. Pairing here replaces it.");
+  }
+  // A pending key past its code's lifetime can never finish: drop it.
+  let pending = null;
+  try {
+    for (const p of await allPending()) {
+      if (!freshPending(p)) await dropPending(p.code);
+      else if (p.stationId === stationId) pending = p;
+    }
+  } catch (e) {
+    pending = pending || null;
+  }
+  if (pending) {
+    $("label").value = pending.label || "";
+    say("pair-error", "Pairing did not finish on this browser. Enter the same code again to finish it.");
   }
   try {
     await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
