@@ -143,6 +143,40 @@ job=c4-rust  c4_impls=["rust"]  c4_scenarios=["good medium 3 0.5 small"]
 c4_seeds=1 2 3  c4_args=--drop-hop 1
 ```
 
+Profile change during a run (station #216, gate SIM-4): `arm_c4.py
+--profile-change poor@0.3,good@0.7` starts on `--profile` and switches every
+link to `poor` once the first hop's receiver has been handed 30% of the object
+bytes, then back at 70% (shares counted as for `--blackouts`; each change
+needs a higher share and another profile). s0sim's control command `profile
+NAME [No]` does the switch between two 20 ms blocks: watterson_test takes its
+preset and No on the command line, so each channel model is restarted with a
+fresh seed (the same every run), and the fading state starts again at the
+change. A blackout in progress carries on. The result records the plan in
+`profile_schedule`, what fired in `profile_changes`, and the sim's block for
+each in `profile_changes_sim`; the run id gets `-pc-poor30-good70`. If spelling the plan out would make the run directory's control socket path longer than AF_UNIX allows (107 bytes), the run id gets `-pc` and 10 hex digits of the plan's SHA-256 instead; `profile_schedule` in the result still gives the plan.
+`summarize.py` keeps these runs out of the clean-run tables and lists them in
+their own table, with `profile_plan` and `profile_changes_fired` in the CSV.
+Gate OCP-3 (b), 5 seeds: `job=c4-rust` with
+`c4_scenarios=["good attach 1 -"]`, `c4_seeds=1 2 3 4 5` and
+`c4_args=--profile-change poor@0.3,good@0.7`. SIMULATOR evidence only.
+
+Added one-way delay (station #326, gate OCP-5): `arm_c4.py
+--one-way-delay-s D` passes D to s0sim (`S0_ONE_WAY_DELAY_S`, gate SIM-2), so
+every link carries an extra D seconds one way (whole 20 ms blocks); the run
+id gets `-owdD` and the result `one_way_delay_s` (the sim's own figure is
+`sim_final.added_one_way_delay_s`). Every run records `guard_timeouts`: Rust
+sessions per side that ended on the idle guard, from the session-summary
+lines (None for a side without logs). `summarize.py` lists delay runs, next
+to the 0 s runs of the same scenario, with completion both ways, guard
+timeouts, PROGRESS sent and the item bytes a receiver got twice, and names
+every run with re-sent bytes; delay runs stay out of the clean-run tables.
+OCP-5's delay rows: three dispatches of `job=c4-rust` with
+`c4_impls=["rust"]`, `c4_scenarios=["moderate small 1 - small", "moderate
+medium 1 - medium"]`, `c4_seeds=1 2 3 4 5` and `c4_args` empty,
+`--one-way-delay-s 2` and `--one-way-delay-s 10`. `arm_c4.py` always sets
+`S0_ONE_WAY_DELAY_S` from `--one-way-delay-s` (default 0), so a value set in
+the environment beforehand is ignored: use the flag. SIMULATOR evidence only.
+
 Seeded blackouts (station #215, gate SIM-3): `arm_c4.py --blackouts N` replaces
 `--drop-at`'s one blackout at a fixed point with N blackouts of every link
 (`blackout all`), timed on the first hop's receiver, at points drawn from the seed (`s0lib.blackout_schedule`): shares of the bytes

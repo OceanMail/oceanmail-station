@@ -19,9 +19,20 @@ the account holder's mail credential (§4) and the submission-account binding
 2. **Pair.** The device generates an Ed25519 key pair and sends
    `POST /api/v1/devices/pair` `{"code", "public_key" (64 hex), "label"}`.
    The Station stores device id, public key, label and the permissions named
-   on the code; with none named, the device has **no permissions**.
+   on the code; with none named, the device has **no permissions**. The 201
+   answer is `{"device_id", "station_id", "label", "permissions"}`.
    The `device_paired` event records which key was paired and where the
    request came from (see "Confirming the right device paired").
+   **Resuming (station #146).** The same code with the same public key,
+   while the code is still within its 5 minutes, answers 201 with the device
+   that code already made (same device id, label and permissions) and writes
+   a `device_pair_resumed` event; it is not counted as a failure. This lets a
+   device whose answer was lost, or that could not save the device id,
+   finish with the key it already holds. Any other key with a used code, an
+   expired code, or a revoked device is refused as before.
+   A resume works even while the peer is locked out for failed attempts, so
+   a lost answer followed by bad retries does not strand the saved key;
+   everything else stays refused during the lockout.
 3. **Log in.** `POST /api/v1/devices/{id}/challenge` returns a 32-byte
    challenge (60 s, one outstanding per device). The device signs
    `"oceanmail-station-device-token-v1\0" || station_id || "\0" || device_id || "\0" || challenge`
@@ -105,7 +116,7 @@ single use.
 ## Validation
 
 STATIC / UNIT: `cargo test --locked` (`devices::tests`): code format,
-single-use and expiry, failure lockout, weak/duplicate keys, wrong key, wrong
+single-use and expiry, same-code same-key resume, failure lockout, weak/duplicate keys, wrong key, wrong
 station, consumed and expired challenges, token expiry, immediate revocation
 and permission change, corrupt permissions fail closed, key fingerprint
 format, fingerprint and source stored in the `device_paired` event (IPv4 and
@@ -273,12 +284,12 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
 - **At the departure time the account's grants stop authorizing requests**,
   on every device. The check is part of the grant read that every request
   already does, so it needs no restart and no token change. The grant rows
-  stay until purge (station #138); the device no longer sees them in
+  stay until purge (station #138, below); the device no longer sees them in
   `GET /api/v1/devices/self/accounts`, and adding a grant for a departed
   account answers 409 `account_departed` after the credential check.
 - A departure can be changed or cancelled only before it passes (ADR-015 §5).
-  After that both answer 409 `departure_passed`. There is no route yet to
-  bring a departed account back before purge.
+  After that both answer 409 `departure_passed`, and the account is brought
+  back with a restore instead (below).
 - `departure_at_unix` before the Station's current time answers 400
   `departure_in_past`; the current second is accepted and ends access at
   once. More than 3650 days ahead answers 400 `invalid_request`.
@@ -298,10 +309,71 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
   `device_events` with the acting principal (`account_departure_set`,
   `account_departure_changed`, `account_departure_cancelled`,
   `departure_default_grace_changed`).
-- Not in this slice: purge at the end of grace (#138), the pre-purge warning
-  (#139), refusing new outbound mail after departure (#140), and the
-  departure notice to the Server (Server frozen). Nothing uses
-  `grace_ends_at_unix` yet.
+- Not in this slice: the pre-purge warning (#139), refusing new outbound
+  mail after departure (#140), and the departure notice to the Server
+  (Server frozen). Purge at `grace_ends_at_unix` is below.
+
+### Purge at the end of grace (station #138)
+
+ADR-015 §5 "Purge". At `grace_ends_at_unix` the Station daemon removes the
+account's grants, which are its device-to-account links, on every device,
+and keeps one purge record. It checks when it starts and then every
+`OCEANMAIL_PURGE_CHECK_SECONDS` (default 3600, a positive whole number).
+No admin action starts or reads anything.
+
+- **Stages**, each its own SQLite transaction: `started` (the purge record
+  is written), `grants_removed`, and `purged` (any grant added since is
+  removed too, and the record gets its purge time). A purge cut short at any
+  point is found again at the next check and resumes at the stage after the
+  last one committed. Once a departure's record says `purged`, nothing more
+  is done for it. A record whose stage the Station does not know stops that
+  purge with an error rather than guess.
+- **Purge record**, table `account_purges`, one row per account and
+  departure: `account_id`, `departure_at_unix`, `grace_days`,
+  `started_at_unix`, `purged_at_unix`, `stage`, `grants_removed`. No
+  content and no credential. `device_events` gets `account_purge_started`,
+  one `account_grant_removed` per device (actor `purge`), and
+  `account_purged` with the same counts.
+- **After purge** the account's former devices get the same 403
+  `forbidden` as for an account the Station never knew. The departure row
+  stays as the account's tombstone: the admin `GET .../departure` still
+  shows it (`departed: true`), new mail from the account is still refused at
+  submission, and the holder's mail credential, which this slice does not
+  remove, still makes no new grant (409 `account_departed`). Nothing brings a
+  purged account back yet.
+- **Not in this slice:** the account's working copy and content keys
+  (encryption-at-rest gate, #12), and so the unsynced-item count the ADR
+  asks the record to hold; relay copies, the Server copy, and stripping the
+  account binding from transport evidence.
+
+### Restoring a departed account before purge (station #173)
+
+Owner answer Q21 (2026-12-09): the account holder, with their mail
+credential, and the admin may restore access any time before purge, and
+every restore is logged in `device_events`.
+
+| Route | Who | Effect |
+| --- | --- | --- |
+| `POST /api/v1/accounts/{account}/departure/restore` | `station_admin`, as for the other departure routes | `{"account_id", "restored": true}` |
+| `POST /api/v1/devices/self/accounts/{account}/departure/restore` `{"password"}` | a paired device with the account's own mail password | `{"account_id", "restored": true}` |
+
+- A restore removes the departure. The account's grants were never removed
+  before purge, so every device that held one is authorized again at once,
+  with the same token. Nothing else changes, and no grant is created.
+- The holder route asks for the mail credential, not a grant: after the
+  departure the account's grants authorize nothing, and the credential is
+  the authority (ADR-013 §4). Any paired device with the password may
+  restore. A device that held no grant still needs to add one for its own
+  access. A wrong password answers 403 `account_credential_rejected`, with
+  the same per-device lockout as the other holder routes. No mail store
+  configured answers 503 `account_verification_not_configured`.
+- 404 `no_departure` when none is set. 409 `departure_not_passed` before the
+  departure time: cancel it instead. 409 `purge_due` from
+  `grace_ends_at_unix` on, when the purge is due or done (#138), and also
+  as soon as a purge has started, whatever the request's clock says.
+- `device_events` records `account_departure_restored` with the actor (the
+  admin's principal, or `account_holder:` and the device's principal) and
+  the departure it undid.
 
 ### The account holder's own departure (station #137)
 

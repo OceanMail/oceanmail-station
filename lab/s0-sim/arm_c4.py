@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import lzma
+import math
 import os
 import shutil
 import random
@@ -381,6 +382,31 @@ def _connected_windows(events):
     return out
 
 
+# The session-summary lines (src/bin/oceanmail-ocp.rs): the caller's starts
+# with its end, the responder's ends with "end: <end> timeline:".
+_GUARD = {"caller": re.compile(r"\[ocp-rs send [^]]*\] guard timeout in phase "),
+          "responder": re.compile(r"\[ocp-rs recv [^]]*\] peer .* end: guard timeout in phase ")}
+
+
+def guard_timeouts(caller_logs, responder_logs):
+    """Station #326 (gate OCP-5): Rust sessions that ended on the idle guard
+    (`SessionEnd::GuardTimeout`, logged "guard timeout in phase ..." in the
+    session-summary line), per side: {"caller": n, "responder": n}. A side
+    whose logs are all missing is None. A Python side logs no such line."""
+    out = {}
+    for side, paths in (("caller", caller_logs), ("responder", responder_logs)):
+        seen, n = False, 0
+        for path in paths:
+            try:
+                with open(path, errors="replace") as f:
+                    seen = True
+                    n += sum(1 for ln in f if _GUARD[side].search(ln))
+            except FileNotFoundError:
+                continue
+        out[side] = n if seen else None
+    return out
+
+
 def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
     """Station #331 (gate OCP-5): the radio turnarounds of every call from
     the caller node to the responder node, from both TNC control transcripts.
@@ -460,6 +486,37 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
             "failed": sum(1 for s in checked if s["check"] == "FAIL"),
             "insufficient": sum(1 for s in checked if s["check"] == "INSUFFICIENT"),
             "max_checked": max((s["turnarounds"] for s in decided), default=None)}
+
+
+def pc_share(f):
+    """A --profile-change share (at most 4 decimals) as percent for the run
+    id: 0.3 -> "30", 0.3015 -> "30.15"."""
+    return "%g" % round(100 * f, 2)
+
+
+RUN_ROOT = "/tmp/s0runs"
+# AF_UNIX sun_path is 108 bytes on Linux, its NUL included; the longest
+# socket Lab puts in a run_dir is sim-ctl.sock
+SOCK_PATH_MAX = 107
+
+
+def sock_path_fits(run_id):
+    return len(os.path.join(RUN_ROOT, run_id, "sim-ctl.sock").encode()) <= SOCK_PATH_MAX
+
+
+def pc_tag(pchanges, run_id_without):
+    """The run id's --profile-change part (station #216): every change and
+    its share in percent, e.g. -pc-poor30-good70. If that would make the
+    run_dir's control socket path too long for AF_UNIX, -pc plus 10 hex
+    digits of its SHA-256 instead (#517 Codex review); the result JSON keeps
+    the full schedule either way. `run_id_without` is the run id with no
+    profile-change part, to measure the room left."""
+    if not pchanges:
+        return ""
+    full = "-pc-" + "-".join("%s%s" % (n, pc_share(f)) for f, n in pchanges)
+    if sock_path_fits(run_id_without + full):
+        return full
+    return "-pc" + hashlib.sha256(full.encode()).hexdigest()[:10]
 
 
 def resume_wait(rp, ta):
@@ -673,6 +730,10 @@ def main():
                    help="station #215 (gate SIM-3): N blackouts of every link, timed on the first hop's receiver: "
                         "seed-driven points between 10%% and 90%% of its bytes, at least 10%% apart; the same seed gives the "
                         "same schedule (s0lib.blackout_schedule). Not with --drop-at")
+    p.add_argument("--profile-change", default=None, metavar="PROFILE@SHARE,...",
+                   help="station #216 (gate SIM-4): change every link's profile part-way, e.g. "
+                        "'poor@0.3,good@0.7' starts on --profile, goes to poor once the first hop's receiver "
+                        "has been handed 30%% of the object bytes and back at 70%%")
     p.add_argument("--blackout-s-max", type=int, default=None,
                    help="--blackouts: draw each blackout's length from --blackout-s..this (seeded); "
                         "default every blackout is --blackout-s")
@@ -684,6 +745,9 @@ def main():
     p.add_argument("--attempts", type=int, default=3)
     p.add_argument("--retry-wait-s", type=int, default=30)
     p.add_argument("--guard-s", type=int, default=900)
+    p.add_argument("--one-way-delay-s", type=float, default=0.0,
+                   help="station #326 (gate OCP-5): added one-way delay on every link, in seconds "
+                        "(s0sim, gate SIM-2; whole 20 ms blocks); 0 = none")
     p.add_argument("--session-timeout", type=int, default=5400)
     p.add_argument("--start-jitter-s", type=float, default=0.0,
                    help="wait a seeded random 0..N s before each call, so the session start does not sit at the "
@@ -729,6 +793,12 @@ def main():
                     if a.blackouts else [])
     except ValueError as e:
         p.error(str(e))
+    try:
+        pchanges = s0lib.profile_schedule(a.profile_change, a.profile) if a.profile_change else []
+    except ValueError as e:
+        p.error(str(e))
+    if pchanges and a.drop_at is not None:
+        p.error("--profile-change is timed like --blackouts; it does not go with --drop-at")
     if a.max_version is None:
         a.max_version = "0.3" if a.peer_auth else "0.2"
     if a.peer_auth and a.max_version != "0.3":
@@ -742,19 +812,32 @@ def main():
         p.error("--drop-hop must name a hop of the chain: 0..%d" % (a.hops - 1))
     if a.drop_hop and a.drop_at is None and not a.blackouts:
         p.error("--drop-hop needs a blackout plan (--drop-at or --blackouts)")
+    if not math.isfinite(a.one_way_delay_s) or a.one_way_delay_s < 0:
+        p.error("--one-way-delay-s must be a finite number >= 0")
     vargs = ["--max-version", a.max_version]
-    run_id = "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s%s" % (
-        a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
-        "-dh%d" % a.drop_hop if a.drop_hop else "",
-        "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
-        # every input of the schedule, so two plans never share a run_dir (#485 review)
-        "-rb%d-bo%d%s" % (a.blackouts, a.blackout_s, "-%d" % a.blackout_s_max if a.blackout_s_max else "")
-        if a.blackouts else "",
-        {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
-        "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
-        "-ret-" + a.return_workload if a.return_workload else "",
-        "-pa-" + a.peer_auth if a.peer_auth else "")
-    run_dir = os.path.join("/tmp/s0runs", run_id)
+    def make_run_id(pc):
+        return "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s%s%s%s" % (
+            a.profile, a.workload, a.item_format, a.hops, a.seed, "-drop%02d" % int(a.drop_at * 100) if a.drop_at else "",
+            "-dh%d" % a.drop_hop if a.drop_hop else "",
+            "-bo%d" % a.blackout_s if a.drop_at and a.blackout_s != 240 else "",
+            # every input of the schedule, so two plans never share a run_dir (#485 review)
+            "-rb%d-bo%d%s" % (a.blackouts, a.blackout_s, "-%d" % a.blackout_s_max if a.blackout_s_max else "")
+            if a.blackouts else "",
+            # station #216: shares have at most 4 decimals, so two plans
+            # never share a run_dir (#517 review); see pc_tag
+            pc,
+            {"python": "", "rust": "-rs", "rust-caller": "-rsc", "rust-responder": "-rsr"}[a.impl],
+            "-v01" if a.impl != "python" and a.max_version == "0.1" else "",
+            "-ret-" + a.return_workload if a.return_workload else "",
+            "-pa-" + a.peer_auth if a.peer_auth else "",
+            # station #326: runs with another delay never share a run_dir
+            "-owd%g" % a.one_way_delay_s if a.one_way_delay_s else "")
+    run_id = make_run_id("")
+    run_id = make_run_id(pc_tag(pchanges, run_id))
+    if not sock_path_fits(run_id):
+        p.error("run id %s is too long for the simulator's control socket (%d bytes at most for %s)"
+                % (run_id, SOCK_PATH_MAX, os.path.join(RUN_ROOT, "RUN_ID", "sim-ctl.sock")))
+    run_dir = os.path.join(RUN_ROOT, run_id)
     shutil.rmtree(run_dir, ignore_errors=True)
     os.makedirs(run_dir)
     names = ["N%d" % i for i in range(a.hops + 1)]
@@ -780,9 +863,14 @@ def main():
               "blackout_s": a.blackout_s if a.drop_at else None,
               # station #215: the planned schedule; what fired is in drop.blackouts
               "blackout_schedule": [{"at": f, "blackout_s": b} for f, b in schedule] or None,
+              # station #216: planned profile changes; what fired is in profile_changes
+              "profile_schedule": [{"at": f, "profile": n, "No_dBHz": s0lib.no_for(n)}
+                                   for f, n in pchanges] or None,
               "mail_count": len(msgs), "payload_bytes": sum(len(m) for m in msgs),
               "object_bytes": sum(len(o) for o in objs),
               "peer_auth_policy": a.peer_auth,
+              # station #326: the delay asked for; sim_final has what the sim applied
+              "one_way_delay_s": a.one_way_delay_s,
               "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     dirs = {}
     for n in names:
@@ -813,6 +901,7 @@ def main():
     hops = []
     ret_hops = []
     drop_state = {}
+    pc_state = {}
     legs = leg_plan(a.hops, bool(a.return_workload))
     # custody records are appended per node; each call reads what it added
     clog_off = {}
@@ -859,6 +948,8 @@ def main():
             time.sleep(0.5)
 
     try:
+        # s0sim reads the added delay from its environment (gate SIM-2)
+        os.environ["S0_ONE_WAY_DELAY_S"] = repr(a.one_way_delay_s)
         lab.start()
         for n in names[1:]:
             start_listener(n)
@@ -901,6 +992,9 @@ def main():
             if schedule and watch:
                 threading.Thread(target=s0lib.blackout_watcher, args=(lab, dst, result["object_bytes"], schedule,
                                                                       drop_state), daemon=True).start()
+            if pchanges and direction == "fwd" and h == 0:
+                threading.Thread(target=s0lib.profile_watcher, args=(lab, dst, result["object_bytes"], pchanges,
+                                                                     pc_state), daemon=True).start()
             attempts = []
             for att in range(a.attempts):
                 if a.start_jitter_s > 0:
@@ -957,6 +1051,8 @@ def main():
                 lab.wait_quiet(6, 300)
             if watch:
                 drop_state["done"] = True
+            if direction == "fwd" and h == 0:
+                pc_state["done"] = True
             he = lab.snapshot()
             # Station #203: custody this call recorded, per direction. Forward:
             # the callee gave the caller custody (caller's custody-received).
@@ -973,6 +1069,11 @@ def main():
         result["hop_results"] = hops
         result["total"] = s0lib.delta(snap0, snap1, run_dir)
         result["drop"] = {k: v for k, v in drop_state.items() if k != "done"} or None
+        if pchanges:
+            # station #216: the changes that fired, and the sim's own record
+            # of the block each one took effect at
+            result["profile_changes"] = pc_state.get("profile_changes", [])
+            result["profile_changes_sim"] = snap1["sim"].get("profile_changes")
         final = os.path.join(dirs[names[-1]], "store")
         got = set()
         for f in os.listdir(final):
@@ -1063,6 +1164,11 @@ def main():
             [lab.proxies[n]["data"].captures() for n in names],
             required={"rust": ("caller", "responder"), "rust-caller": ("caller",),
                       "rust-responder": ("responder",)}.get(a.impl, ()))
+        # Station #326 (gate OCP-5): sessions that ended on the idle guard
+        result["guard_timeouts"] = guard_timeouts(
+            [os.path.join(dirs[n], f) for n in names[:-1] for f in sorted(os.listdir(dirs[n]))
+             if f.startswith("sender-") and f.endswith(".log")],
+            [os.path.join(dirs[n], "listener.log") for n in names[1:]])
         # Station #331 (gate OCP-5): radio turnarounds per session, per hop
         result["turnarounds"] = {
             "%s-%s" % (names[h], names[h + 1]): turnarounds(

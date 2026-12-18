@@ -41,9 +41,9 @@ const MAX_ATTRIBUTES: usize = 256;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// A binding matches an observed job when Postfix reported end of data no
 /// earlier than this before the queue file's arrival time...
-const WINDOW_BEFORE_ARRIVAL: i64 = 300;
+pub(crate) const WINDOW_BEFORE_ARRIVAL: i64 = 300;
 /// ...and no later than this after it (slow uploads over a thin link).
-const WINDOW_AFTER_ARRIVAL: i64 = 3600;
+pub(crate) const WINDOW_AFTER_ARRIVAL: i64 = 3600;
 /// ADR-015 §5 "At departure": the answer to new mail from an account whose
 /// departure time has passed. 5xx, so the client gives up instead of
 /// retrying, and the text says why.
