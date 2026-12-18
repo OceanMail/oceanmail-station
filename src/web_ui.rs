@@ -369,6 +369,11 @@ process.stdout.write(JSON.stringify({
             .contains(r#"<p id="radio-live" class="sr-only" aria-live="polite" hidden></p>"#));
         assert!(APP_JS.contains(r#"document.getElementById("radio-live").hidden = v !== "radio";"#));
         assert!(STYLE_CSS.contains(".sr-only {"));
+        // A failed link read replaces the last reading in the live region
+        // (Codex P2 on #570), never leaves it as current.
+        assert!(APP_JS.contains(
+            r#"setText("radio-live", link.data ? radioAnnouncement(link.data) : t("Radio status unavailable"));"#
+        ));
         // No control is drawn: no button, form, input or select.
         let view = &APP_JS[APP_JS.find("function renderRadio(").unwrap()..];
         let view = &view[..view.find("\n}\n").unwrap()];

@@ -209,4 +209,5 @@ const MESSAGES = [
   "{0}, {1}, PTT {2}",
   "Radio not answering; last reading {0} is stale",
   "Radio: {0}",
+  "Radio status unavailable",
 ];

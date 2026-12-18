@@ -958,7 +958,9 @@ async function load() {
     paint("watch", () => renderWatch(d, now));
     paint("radio", () => renderRadio(d, now));
     paint("status", () => renderStatus(summary, now));
-    if (link.data) setText("radio-live", radioAnnouncement(link.data));
+    // A failed link read says so, so the region never keeps an old
+    // reading as current (Codex P2 on #570).
+    setText("radio-live", link.data ? radioAnnouncement(link.data) : t("Radio status unavailable"));
     try {
       renderStatusBar(summary.data, now);
     } catch (e) {
