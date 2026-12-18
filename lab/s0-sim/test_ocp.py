@@ -569,7 +569,7 @@ class ProgressCost(unittest.TestCase):
             "timeline: hello@0.0s end@99.0s\n")
     RECV = ("[ocp-rs recv 01:02:03] peer Some(\"N0\") (unauthenticated) version Some((0, 2)) offer=3 want=3 "
             "declined=0 custody=3 progress_tx=4 | back_offer=0 back_custody=0 back_bytes=0 progress_rx=1 "
-            "end: completed timeline: hello@0.0s end@99.0s\n")
+            "end: completed timeline: hello@0.0s offer@0.0s want@1.0s items@2.0s custody@98.0s end@99.0s\n")
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -650,7 +650,8 @@ class ProgressCost(unittest.TestCase):
         cost = arm_c4.progress_cost([s1, s2], [r], [])
         self.assertIsNone(cost["extra_reverse_turns_max"])
         self.assertEqual(cost["missing_summaries"], ["caller received 8 PROGRESS, responder summaries sent 0",
-                                                     "caller logged 2 sessions past HELLO, responder 1"])
+                                                     "caller logged 2 sessions with the HELLO reply, responder 1 with "
+                                                     "the caller's HELLO"])
 
     def test_session_count_mismatch_is_unknown(self):
         # station #543 (#514 review N1): the second session's PROGRESS was all
@@ -663,7 +664,8 @@ class ProgressCost(unittest.TestCase):
         cost = arm_c4.progress_cost([s1, s2], [r], [])
         self.assertEqual((cost["caller_hello_sessions"], cost["responder_hello_sessions"]), (2, 1))
         self.assertIsNone(cost["extra_reverse_turns_max"])
-        self.assertEqual(cost["missing_summaries"], ["caller logged 2 sessions past HELLO, responder 1"])
+        self.assertEqual(cost["missing_summaries"],
+                         ["caller logged 2 sessions with the HELLO reply, responder 1 with the caller's HELLO"])
         # a Python responder (rust-caller run) is not compared
         one = arm_c4.progress_cost([s1, s2], [r], [], required=("caller",))
         self.assertEqual(one["missing_summaries"], [])
@@ -682,6 +684,35 @@ class ProgressCost(unittest.TestCase):
         self.assertEqual((cost["caller_hello_sessions"], cost["responder_hello_sessions"]), (2, 2))
         self.assertEqual(cost["missing_summaries"], [])
         self.assertEqual(cost["extra_reverse_turns_max"], 10)
+
+    def test_hello_reply_lost_is_not_a_missing_summary(self):
+        # #554 Codex P2: the drop came after the responder got the caller's
+        # HELLO and before the caller got the reply. Both summaries are
+        # there: the responder's says Some, the caller's None, and the
+        # responder never got an OFFER. The bound stays known.
+        lost = ("[ocp-rs send 01:05:00] io error: version None custody 0/3 item_bytes=0 progress_rx=0 | "
+                "peer_offer=0 want=0 declined=0 pulled_custody=0 progress_tx=0 rc=4 timeline: hello@0.0s end@30.0s\n")
+        s1 = self.put("sender-0-0.log", self.SEND)
+        s2 = self.put("sender-0-1.log", lost)
+        half = self.RECV.replace("progress_tx=4", "progress_tx=0").replace("progress_rx=1", "progress_rx=0").replace(
+            "timeline: hello@0.0s offer@0.0s want@1.0s items@2.0s custody@98.0s end@99.0s",
+            "timeline: hello@0.0s offer@0.0s end@30.0s")
+        r = self.put("listener.log", self.RECV + half)
+        cost = arm_c4.progress_cost([s1, s2], [r], [])
+        self.assertEqual((cost["caller_hello_sessions"], cost["responder_hello_sessions"],
+                          cost["responder_offer_sessions"]), (1, 2, 1))
+        self.assertEqual(cost["missing_summaries"], [])
+        self.assertEqual(cost["extra_reverse_turns_max"], 5)
+
+    def test_missing_caller_summary_after_offer_is_unknown(self):
+        # the responder got two OFFERs, the caller logged one session
+        s = self.put("sender-0-0.log", self.SEND)
+        quiet = self.RECV.replace("progress_tx=4", "progress_tx=0").replace("progress_rx=1", "progress_rx=0")
+        r = self.put("listener.log", self.RECV + quiet)
+        cost = arm_c4.progress_cost([s], [r], [])
+        self.assertIsNone(cost["extra_reverse_turns_max"])
+        self.assertEqual(cost["missing_summaries"],
+                         ["responder logged 2 sessions with an OFFER, caller 1 with the HELLO reply"])
 
 
 class Turnarounds(unittest.TestCase):
