@@ -65,6 +65,39 @@
 //! `teardown_reserve`, and never hands `band2_fairness` more than
 //! `max_duration - teardown_reserve` as spendable budget.
 //!
+//! ## ADR-012 rendezvous windows (station #179)
+//!
+//! A scenario may also gate call attempts on rendezvous windows with
+//! [`Harness::with_rendezvous_windows`]: a real `rendezvous::WindowPolicy`,
+//! the Unix time (UTC, ms) that `elapsed` zero stands for, the attended
+//! subset (`every`), whether the Station can listen without borrowing the
+//! radio, and whether its clock is valid. [`Tick::time_source`] changes the
+//! clock's validity from that tick on. Each tick asks the real
+//! `rendezvous::radio_plan` what the radio may do at that instant:
+//! - Only `ListenAndTransmit` admits a call attempt. The lease then decides
+//!   as before, and a granted turn is cut to what is left of the window's
+//!   transmit span, so no turn runs past it. The teardown reserve comes out
+//!   of that shorter turn.
+//! - Any other plan defers every candidate, Emergency included: nothing is
+//!   transmitted, and the trace says `Deferred` with the plan, the window
+//!   and the `elapsed` time of the next transmit span. Band 0's relation
+//!   to windows is undecided (SCH-6), so the harness fails closed.
+//! - With an invalid clock `radio_plan` never transmits. The trace records
+//!   the wait (`WaitForValidTime` or `ListenContinuously`) with no next
+//!   transmit time, since none can be known.
+//! - A named route-setup candidate that is not admitted, by route backoff
+//!   or by the window, gets `route_setup_not_before_ms`: the first instant
+//!   in a transmit span at or after both its backoff and now. The later of
+//!   the two wins.
+//! - A deferred tick stops an active lease turn without renewing or
+//!   releasing the lease: the radio is not the Station's to use, as in an
+//!   Emergency handoff, so control time stops counting at the deferral.
+//!
+//! Window timing comes from a scripted clock. A trace is SIMULATOR
+//! bookkeeping, never evidence that a window was heard or transmitted in.
+//! Not modelled: reading a real clock or deciding its validity (GNSS, NTP),
+//! listening, channel rotation, and daemon wiring.
+//!
 //! ## OCP session interrupt and resume (station #160, a slice of #21)
 //!
 //! A tick may also script one [`OcpEvent`]: a session start, a link drop,
@@ -121,9 +154,10 @@ use crate::capacity_tier::{
     TierWeights,
 };
 use crate::classify::{self, AuthorizedEmergency, Candidate, ServerPromotion, WorkKind};
-use crate::lease::{Decision, LeaseController, LeasePolicy, Work};
+use crate::lease::{Decision, EligibleWork, LeaseController, LeasePolicy, Work};
 use crate::ocp::session::SessionEnd;
 use crate::ocp::wire::{CustodyStatus, Range, WantEntry};
+use crate::rendezvous::{radio_plan, RadioPlan, TimeSource, Window, WindowPolicy};
 use crate::route_admission::{
     Admission, AttemptOutcome, AttemptPolicy, RouteAttemptTracker, RouteId,
 };
@@ -162,6 +196,72 @@ pub struct Tick {
     /// estimator at the start of this tick. Ignored unless the harness was
     /// built [`Harness::with_capacity_tiers`].
     pub throughput: Vec<ThroughputSample>,
+    /// The clock's validity from this tick on (station #179). `None` keeps
+    /// the current one. Ignored unless the harness was built
+    /// [`Harness::with_rendezvous_windows`].
+    pub time_source: Option<TimeSource>,
+}
+
+/// ADR-012 rendezvous windows for a scenario (station #179).
+#[derive(Debug, Clone, Copy)]
+pub struct RendezvousWindows {
+    pub policy: WindowPolicy,
+    /// Unix time (UTC, ms) that `Tick::elapsed` zero stands for.
+    pub origin_unix_ms: i64,
+    /// Attended subset: every `every`-th window (`WindowPolicy::next_attended`).
+    pub every: u32,
+    /// The Station hears without borrowing the radio (R2, R3, R4).
+    pub can_listen_continuously: bool,
+    /// The clock's validity at the start; `Tick::time_source` changes it.
+    pub time: TimeSource,
+}
+
+impl RendezvousWindows {
+    fn unix_ms(&self, elapsed: Duration) -> i64 {
+        self.origin_unix_ms
+            .saturating_add(i64::try_from(ms(elapsed)).unwrap_or(i64::MAX))
+    }
+
+    fn elapsed_ms(&self, unix_ms: i64) -> u64 {
+        u64::try_from(unix_ms.saturating_sub(self.origin_unix_ms)).unwrap_or(0)
+    }
+
+    fn plan(&self, at_ms: i64) -> RadioPlan {
+        radio_plan(
+            &self.policy,
+            at_ms,
+            self.every,
+            self.time,
+            self.can_listen_continuously,
+        )
+    }
+
+    /// The first instant at or after `at_ms` inside an attended window's
+    /// transmit span. Meaningful only with a valid clock.
+    fn earliest_transmit_ms(&self, at_ms: i64) -> i64 {
+        let w = self.policy.next_attended(at_ms, self.every);
+        if at_ms < w.transmit_start_ms() {
+            w.transmit_start_ms()
+        } else if at_ms < w.transmit_end_ms() {
+            at_ms
+        } else {
+            // In the window's trailing guard: its transmit span is over.
+            self.policy
+                .next_attended(w.listen_end_ms(), self.every)
+                .transmit_start_ms()
+        }
+    }
+}
+
+/// `RadioPlan` as the trace names it, with the window it refers to.
+fn plan_parts(plan: RadioPlan) -> (&'static str, Option<Window>) {
+    match plan {
+        RadioPlan::ListenAndTransmit(w) => ("ListenAndTransmit", Some(w)),
+        RadioPlan::Listen(w) => ("Listen", Some(w)),
+        RadioPlan::WaitFor(w) => ("WaitFor", Some(w)),
+        RadioPlan::ListenContinuously => ("ListenContinuously", None),
+        RadioPlan::WaitForValidTime => ("WaitForValidTime", None),
+    }
 }
 
 /// A scripted OCP session event (station #160). Byte budgets are
@@ -479,6 +579,20 @@ pub struct TraceEvent {
     /// Band 2 cost per item offered to selection, in ms (tier-scaled when
     /// tiers are configured).
     pub band2_costs_ms: Vec<(String, u64)>,
+    /// ADR-012 radio plan this tick (station #179); `None` without windows.
+    pub radio_plan: Option<&'static str>,
+    /// The window the plan refers to, by number; `None` without windows or
+    /// without a valid clock.
+    pub window_index: Option<i64>,
+    /// Whether the window rules deferred every call attempt this tick.
+    pub transmit_deferred: bool,
+    /// When deferred with a valid clock: the `elapsed` ms at which the next
+    /// attended transmit span starts. `None` while the clock is invalid.
+    pub next_transmit_at_ms: Option<u64>,
+    /// A named route-setup candidate not admitted this tick: the first
+    /// `elapsed` ms in a transmit span at or after its backoff. With no
+    /// windows, the backoff alone; `None` while the clock is invalid.
+    pub route_setup_not_before_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -511,6 +625,7 @@ pub struct Harness {
     teardown_reserve: Duration,
     ocp: OcpModel,
     tiers: Option<(TierEstimator, TierWeights)>,
+    windows: Option<RendezvousWindows>,
 }
 
 impl Harness {
@@ -528,7 +643,14 @@ impl Harness {
             teardown_reserve,
             ocp: OcpModel::new(),
             tiers: None,
+            windows: None,
         }
+    }
+
+    /// Gate call attempts on ADR-012 rendezvous windows (station #179).
+    pub fn with_rendezvous_windows(mut self, windows: RendezvousWindows) -> Self {
+        self.windows = Some(windows);
+        self
     }
 
     /// Apply ADR-007 capacity tiers from scripted throughput (station #178).
@@ -594,6 +716,22 @@ impl Harness {
                 .map(|_| derived.unwrap_or(CapacityTier::Survival));
             let mut background_deferred = false;
 
+            // ADR-012: only a transmit span admits a call attempt.
+            if let (Some(w), Some(time)) = (self.windows.as_mut(), tick.time_source) {
+                w.time = time;
+            }
+            let now_ms = self.windows.as_ref().map(|w| w.unix_ms(elapsed));
+            let plan = self.windows.as_ref().zip(now_ms).map(|(w, at)| w.plan(at));
+            let transmit_deferred =
+                plan.is_some_and(|p| !matches!(p, RadioPlan::ListenAndTransmit(_)));
+            // What is left of the transmit span, if windows gate this tick.
+            let transmit_left = match plan {
+                Some(RadioPlan::ListenAndTransmit(w)) => now_ms.map(|at| {
+                    Duration::from_millis(u64::try_from(w.transmit_end_ms() - at).unwrap_or(0))
+                }),
+                _ => None,
+            };
+
             let mut candidates: Vec<Candidate> = tick
                 .work_kinds
                 .iter()
@@ -608,8 +746,24 @@ impl Harness {
                 })
                 .map(Candidate::Classified)
                 .collect();
+            let mut route_setup_not_before_ms = None;
             if let Some(route) = &tick.route_setup_candidate {
-                if matches!(self.admit_route(route, elapsed), Admission::Admit) {
+                let admission = self.admit_route(route, elapsed);
+                if admission != Admission::Admit || transmit_deferred {
+                    // The later of the backoff and the next transmit span.
+                    let backoff = match admission {
+                        Admission::Deny { retry_not_before } => retry_not_before.max(elapsed),
+                        Admission::Admit => elapsed,
+                    };
+                    route_setup_not_before_ms = match self.windows.as_ref() {
+                        None => Some(ms(backoff)),
+                        Some(w) if w.time == TimeSource::Valid => {
+                            Some(w.elapsed_ms(w.earliest_transmit_ms(w.unix_ms(backoff))))
+                        }
+                        Some(_) => None,
+                    };
+                }
+                if matches!(admission, Admission::Admit) {
                     if let Ok(class) = classify::classify(&WorkKind::NecessaryRouteSetup, None) {
                         // tier_allows never defers route setup; checked
                         // anyway so the rule lives in one place.
@@ -624,7 +778,36 @@ impl Harness {
             }
             let eligible = classify::eligible_work(&candidates);
 
-            let decision = self.lease.decide(elapsed, eligible);
+            let decision = if transmit_deferred {
+                // Outside a transmit span the radio is not the Station's to
+                // use. The lease treats that like an Emergency handoff: the
+                // active turn stops and control time stops counting, and
+                // the lease is neither renewed nor released. Nothing runs.
+                let _ = self.lease.decide(
+                    elapsed,
+                    EligibleWork {
+                        emergency: true,
+                        ..Default::default()
+                    },
+                );
+                None
+            } else {
+                Some(self.lease.decide(elapsed, eligible).map(|d| match d {
+                    // No turn runs past the transmit span.
+                    Decision::Run { work, max_duration } => Decision::Run {
+                        work,
+                        max_duration: transmit_left.map_or(max_duration, |t| max_duration.min(t)),
+                    },
+                    other => other,
+                }))
+            };
+            let (plan_name, plan_window) = plan.map(plan_parts).unzip();
+            let next_transmit_at_ms = match (self.windows.as_ref(), now_ms) {
+                (Some(w), Some(at)) if transmit_deferred && w.time == TimeSource::Valid => {
+                    Some(w.elapsed_ms(w.earliest_transmit_ms(at)))
+                }
+                _ => None,
+            };
 
             let mut event = TraceEvent {
                 tick: index,
@@ -643,17 +826,23 @@ impl Harness {
                 delivered_bps,
                 background_deferred,
                 band2_costs_ms: Vec::new(),
+                radio_plan: plan_name,
+                window_index: plan_window.flatten().map(|w| w.index),
+                transmit_deferred,
+                next_transmit_at_ms,
+                route_setup_not_before_ms,
             };
             let payload_granted = matches!(
                 decision,
-                Ok(Decision::Run {
+                Some(Ok(Decision::Run {
                     work: Work::Payload,
                     ..
-                })
+                }))
             );
 
             match decision {
-                Ok(Decision::Run { work, max_duration }) => {
+                None => event.decision = "Deferred".to_string(),
+                Some(Ok(Decision::Run { work, max_duration })) => {
                     event.decision = format!("{work:?}");
                     event.max_duration_ms = Some(ms(max_duration));
 
@@ -697,10 +886,10 @@ impl Harness {
                         event.band2_any_estimated = any_estimated;
                     }
                 }
-                Ok(Decision::Emergency) => event.decision = "Emergency".to_string(),
-                Ok(Decision::Release) => event.decision = "Release".to_string(),
-                Ok(Decision::Expired) => event.decision = "Expired".to_string(),
-                Err(err) => event.decision = format!("Error({err:?})"),
+                Some(Ok(Decision::Emergency)) => event.decision = "Emergency".to_string(),
+                Some(Ok(Decision::Release)) => event.decision = "Release".to_string(),
+                Some(Ok(Decision::Expired)) => event.decision = "Expired".to_string(),
+                Some(Err(err)) => event.decision = format!("Error({err:?})"),
             }
 
             if let Some((route, outcome)) = tick.route_outcome {
@@ -1584,5 +1773,196 @@ mod tests {
         assert_eq!(e["capacity_tier_applied"], 1);
         assert_eq!(e["delivered_bps"], 200);
         assert_eq!(e["band2_costs_ms"][0], serde_json::json!(["r1", 160]));
+    }
+
+    // ---------------------------------------- rendezvous windows (#179)
+
+    // Windows every 1000 ms, 400 ms long, 50 ms guard, window 0 starting at
+    // `elapsed` zero: listen [i*1000-50, i*1000+450), transmit
+    // [i*1000+50, i*1000+350). Illustration only; ADR-012 sets no values.
+    const EPOCH: i64 = 1_767_225_600_000;
+
+    fn windowed(every: u32, time: TimeSource, listen: bool) -> Harness {
+        harness(100_000, 50_000, 10).with_rendezvous_windows(RendezvousWindows {
+            policy: WindowPolicy::new(EPOCH, 1_000, 400, 50).unwrap(),
+            origin_unix_ms: EPOCH,
+            every,
+            can_listen_continuously: listen,
+            time,
+        })
+    }
+
+    fn control_tick(elapsed_ms: u64) -> Tick {
+        let mut t = tick(elapsed_ms);
+        t.work_kinds.push((WorkKind::GridDiscovery, None));
+        t
+    }
+
+    #[test]
+    fn attempts_outside_windows_are_deferred_to_the_next_attended_window() {
+        let mut h = windowed(2, TimeSource::Valid, false);
+        let mut payload = tick(2_100);
+        payload
+            .work_kinds
+            .push((WorkKind::AccountMailPayload, None));
+        payload.band2_items.push(body_item("m1", 100));
+        payload.band2_items.push(body_item("m2", 200));
+        let trace = h.run(
+            "windows",
+            vec![
+                control_tick(0),     // window 0, leading guard: listen only
+                control_tick(100),   // window 0 transmit span
+                control_tick(400),   // window 0 trailing guard
+                control_tick(1_100), // window 1: not attended (every 2)
+                payload,             // window 2 transmit span
+            ],
+        );
+        let e = &trace.events;
+
+        assert_eq!(e[0].decision, "Deferred");
+        assert_eq!(e[0].radio_plan, Some("Listen"));
+        assert_eq!(e[0].window_index, Some(0));
+        assert!(e[0].transmit_deferred);
+        assert_eq!(e[0].next_transmit_at_ms, Some(50));
+
+        assert_eq!(e[1].decision, "Control");
+        assert_eq!(e[1].radio_plan, Some("ListenAndTransmit"));
+        assert!(!e[1].transmit_deferred);
+        assert_eq!(e[1].next_transmit_at_ms, None);
+        // Cut to what is left of the transmit span (350 - 100).
+        assert_eq!(e[1].max_duration_ms, Some(250));
+
+        // In the trailing guard the next span is window 2's, not window 1's.
+        assert_eq!(e[2].decision, "Deferred");
+        assert_eq!(e[2].radio_plan, Some("Listen"));
+        assert_eq!(e[2].next_transmit_at_ms, Some(2_050));
+        assert_eq!(e[3].decision, "Deferred");
+        assert_eq!(e[3].radio_plan, Some("WaitFor"));
+        assert_eq!(e[3].window_index, Some(2));
+        assert_eq!(e[3].next_transmit_at_ms, Some(2_050));
+
+        // Deferrals neither released nor expired the lease.
+        assert_eq!(e[4].decision, "Payload");
+        assert_eq!(e[4].window_index, Some(2));
+        assert_eq!(e[4].max_duration_ms, Some(250));
+        // The teardown reserve comes out of the cut turn: 240 ms usable.
+        assert_eq!(e[4].teardown_reserved_ms, 10);
+        assert_eq!(e[4].band2_used_ms, 100);
+        assert_eq!(e[4].band2_selected, vec!["m1".to_string()]);
+    }
+
+    #[test]
+    fn a_deferral_stops_control_time_without_ending_the_lease() {
+        let mut h = windowed(1, TimeSource::Valid, false);
+        let trace = h.run(
+            "windows",
+            vec![control_tick(100), control_tick(400), control_tick(1_100)],
+        );
+        assert_eq!(trace.events[0].decision, "Control");
+        assert_eq!(trace.events[1].decision, "Deferred");
+        assert_eq!(trace.events[2].decision, "Control");
+        // 100..400 counts; the wait from 400 to 1100 does not.
+        assert_eq!(h.control_used(), Duration::from_millis(300));
+    }
+
+    #[test]
+    fn invalid_clock_never_admits_a_transmit_and_records_the_wait() {
+        let mut h = windowed(1, TimeSource::Invalid, false);
+        let mut emergency = control_tick(1_100);
+        emergency.emergency = Some(AuthorizedEmergency::already_authorized_elsewhere());
+        let mut valid = control_tick(2_100);
+        valid.time_source = Some(TimeSource::Valid);
+        let mut invalid = control_tick(3_100);
+        invalid.time_source = Some(TimeSource::Invalid);
+        let trace = h.run(
+            "windows",
+            vec![control_tick(100), emergency, valid, invalid],
+        );
+        let e = &trace.events;
+        for i in [0, 1, 3] {
+            assert_eq!(e[i].decision, "Deferred", "tick {i}");
+            assert_eq!(e[i].radio_plan, Some("WaitForValidTime"), "tick {i}");
+            assert_eq!(e[i].window_index, None);
+            assert_eq!(e[i].next_transmit_at_ms, None, "no time can be known");
+            assert!(e[i].transmit_deferred);
+        }
+        // A valid clock from tick 2 on, then invalid again from tick 3.
+        assert_eq!(e[2].decision, "Control");
+        assert_eq!(e[2].radio_plan, Some("ListenAndTransmit"));
+
+        let mut listening = windowed(1, TimeSource::Invalid, true);
+        let trace = listening.run("windows", vec![control_tick(100)]);
+        assert_eq!(trace.events[0].decision, "Deferred");
+        assert_eq!(trace.events[0].radio_plan, Some("ListenContinuously"));
+    }
+
+    /// Fails a route at `fail_ms`, then names it again at `retry_ms`.
+    fn route_retry(h: &mut Harness, fail_ms: u64, retry_ms: u64) -> (TraceEvent, Duration) {
+        let route: RouteId = "dest-a".to_string();
+        let mut setup = tick(fail_ms.saturating_sub(20));
+        setup.route_setup_candidate = Some(route.clone());
+        let mut fail = tick(fail_ms);
+        fail.route_outcome = Some((route.clone(), AttemptOutcome::NoProgress));
+        fail.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut retry = control_tick(retry_ms);
+        retry.route_setup_candidate = Some(route.clone());
+        let mut trace = h.run("windows", vec![setup, fail, retry]);
+        assert_eq!(trace.events[0].decision, "RouteSetup");
+        let Admission::Deny { retry_not_before } =
+            h.admit_route(&route, Duration::from_millis(retry_ms))
+        else {
+            panic!("the route should be backed off");
+        };
+        (trace.events.pop().unwrap(), retry_not_before)
+    }
+
+    #[test]
+    fn route_backoff_and_window_gating_combine_and_the_later_wins() {
+        // Backoff ends inside the transmit span: the backoff wins.
+        let (e, backoff) = route_retry(&mut windowed(1, TimeSource::Valid, false), 120, 130);
+        assert_eq!(e.decision, "Control", "the route is not classified");
+        assert!(ms(backoff) > 130 && ms(backoff) < 350, "{backoff:?}");
+        assert_eq!(e.route_setup_not_before_ms, Some(ms(backoff)));
+
+        // Backoff ends after the transmit span: the next window wins.
+        let (e, backoff) = route_retry(&mut windowed(1, TimeSource::Valid, false), 330, 340);
+        assert!(ms(backoff) > 350, "{backoff:?}");
+        assert_eq!(e.route_setup_not_before_ms, Some(1_050));
+
+        // Backoff over but the window closed: the window alone defers it.
+        let mut h = windowed(1, TimeSource::Valid, false);
+        let mut t = tick(500);
+        t.route_setup_candidate = Some("dest-b".to_string());
+        let trace = h.run("windows", vec![t]);
+        assert_eq!(trace.events[0].decision, "Deferred");
+        assert_eq!(trace.events[0].route_setup_not_before_ms, Some(1_050));
+
+        // Without windows the backoff alone is reported.
+        let (e, backoff) = route_retry(&mut harness(100_000, 50_000, 10), 120, 130);
+        assert_eq!(e.route_setup_not_before_ms, Some(ms(backoff)));
+        assert_eq!(e.radio_plan, None);
+        assert!(!e.transmit_deferred);
+    }
+
+    #[test]
+    fn window_fields_serialize_into_the_trace() {
+        let mut h = windowed(1, TimeSource::Valid, false);
+        let json = h.run("windows", vec![control_tick(0)]).to_json();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let e = &v["events"][0];
+        assert_eq!(e["decision"], "Deferred");
+        assert_eq!(e["radio_plan"], "Listen");
+        assert_eq!(e["window_index"], 0);
+        assert_eq!(e["transmit_deferred"], true);
+        assert_eq!(e["next_transmit_at_ms"], 50);
+
+        let json = harness(1_000, 400, 0)
+            .run("plain", vec![control_tick(0)])
+            .to_json();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let e = &v["events"][0];
+        assert_eq!(e["decision"], "Control");
+        assert!(e["radio_plan"].is_null());
+        assert_eq!(e["transmit_deferred"], false);
     }
 }
