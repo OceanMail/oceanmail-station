@@ -14,6 +14,10 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+        # Semver-compatible updates only. Dependabot counts a 0.y bump
+        # (rcgen 0.13 -> 0.14) as major, so breaking updates that need code
+        # changes come as their own PRs instead of failing the group (#566).
+        update-types: ["minor", "patch"]
         # Exact pins are upgraded deliberately (Cargo.toml, ocp/Cargo.toml):
         # liblzma keeps xz bytes stable (ADR-014), reed-solomon-simd has one
         # maintainer (ADR-028). They come as their own PRs, outside the group.
