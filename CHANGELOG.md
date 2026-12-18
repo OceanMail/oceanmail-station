@@ -109,6 +109,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- `oceanmail-ocp station`: `delivered/<fp>.offered` records no longer pile up. Each delivery pass, the one at start included, removes the record of an item handed to Postfix or no longer in `SPOOL/in`, and keeps it for a resumable partial and for a complete item not yet handed over. (station #574)
 - S0 sim: the OCP-5 turnaround check (`arm_c4.turnarounds`, `summarize.py`) no longer reports PASS when the transcripts cannot establish the count: a missing or unmatched responder transcript, a side whose turns are not seen, a Rust session with no call in the caller transcript, or a session over five with PROGRESS frames (whose turn is not identified) is `INSUFFICIENT`, with the reason, and the run's OCP-5 line then reads `INSUFFICIENT EVIDENCE`. The PROGRESS allowance is gone. SIMULATOR evidence only. (station #139)
 - `oceanmail-ocp station`: an item a peer pulls while this Station answers its call now gets a `custody-received.jsonl` record, the same record (fields and order) as one handed over on our own call, with `queue_id` and `enqueued_at_unix` when `enqueue` kept them. Mail a boat pulls from a shore Station now shows `ocp_custody_received_by_next_hop` in its evidence trail and joins by queue id. (station #553)
 - S0 sim: a capture whose HELLO frame is not a well-formed HELLO is a parse error (corrupt capture), not a valid session; the other captures still count. The #493 regression test now expects one parse error. (station #533, OCP Q28)

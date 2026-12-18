@@ -1896,6 +1896,52 @@ impl Spool {
         }
     }
 
+    /// Station #574: remove `delivered/<fp>.offered` records that no
+    /// longer count for anything. `held_inbound` reads them only for an item
+    /// still held in `SPOOL/in` and not handed to Postfix, so a record goes
+    /// once its item has a `delivered/<fp>` marker, or once `SPOOL/in` holds
+    /// neither `<fp>.part` nor `<fp>`. A resumable partial and a complete
+    /// item not yet handed over keep theirs. Returns how many were removed;
+    /// the count and each failure are logged.
+    fn sweep_offer_metadata(&self, store: &ItemStore) -> usize {
+        let Ok(entries) = fs::read_dir(self.delivered()) else {
+            return 0; // nothing recorded yet
+        };
+        let mut removed = 0usize;
+        for e in entries.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(fp) = name.strip_suffix(".offered") else {
+                continue;
+            };
+            if fp.len() != 32 || !fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                continue;
+            }
+            // The `.part` first: the store renames `.part` to `<fp>` when the
+            // item completes, so checked in this order an item mid-rename is
+            // always seen in one of the two places.
+            let in_store =
+                |n: &str| fs::symlink_metadata(store.dir().join(n)).is_ok_and(|m| m.is_file());
+            let delivered = self.delivered().join(fp).exists();
+            if !delivered && (in_store(&format!("{fp}.part")) || in_store(fp)) {
+                continue;
+            }
+            match fs::remove_file(e.path()) {
+                Ok(()) => removed += 1,
+                Err(err) => log(
+                    "station",
+                    &format!("offer record {}: {err}", e.path().display()),
+                ),
+            }
+        }
+        if removed > 0 {
+            log(
+                "station",
+                &format!("removed {removed} offer record(s) of items no longer held"),
+            );
+        }
+        removed
+    }
+
     /// The (peer, offered size) pairs recorded by `note_offer`.
     fn offers(&self, fp: &str) -> Vec<(String, u64)> {
         fs::read_to_string(self.delivered().join(format!("{fp}.offered")))
@@ -2038,6 +2084,9 @@ impl Spool {
     /// are left out of the hand-off and recorded.
     async fn deliver_pending(&self, store: &ItemStore) {
         use std::sync::atomic::Ordering;
+        // Station #574: on every pass, the start-up one included, so offer
+        // records of items handed over or gone do not pile up.
+        self.sweep_offer_metadata(store);
         if self.policy.accepts_nothing() {
             // Nothing could be handed over, and setting every item aside
             // for what is most likely a missing setting would be hard to
@@ -6471,6 +6520,98 @@ mod inbound_limits_tests {
         assert!(adm.admit(&entry(&data(500, 3))), "1000 + 500 = 1500");
         // The resume of the partial adds nothing, even with the store full.
         assert!(Admission::new(&sp, &store, "P").admit(&entry(&big)));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #574: an offer record goes once its item is handed to
+    /// Postfix or no longer in `SPOOL/in`; a resumable partial and a complete
+    /// item not yet handed over keep theirs, so limits still count them.
+    #[test]
+    fn offer_records_of_items_no_longer_held_are_swept() {
+        let (sp, store) = spool("offersweep", only(|l| l.total_items = 100));
+        let (partial, held, handed, gone) = (data(1000, 1), data(10, 2), data(10, 3), data(10, 4));
+        let adm = Admission::new(&sp, &store, "P");
+        for d in [&partial, &held, &handed, &gone] {
+            assert!(adm.admit(&entry(d)));
+        }
+        adm.finish("answered", true);
+        let rec = |d: &[u8]| {
+            sp.delivered()
+                .join(format!("{}.offered", hex(&fingerprint(d))))
+        };
+        for d in [&partial, &held, &handed, &gone] {
+            assert!(rec(d).exists(), "finish wrote one record per admitted item");
+        }
+        store
+            .write(&fingerprint(&partial), 0, &partial[..10])
+            .unwrap(); // the link broke
+        for d in [&held, &handed] {
+            store.write(&fingerprint(d), 0, d).unwrap();
+            store.finish(&fingerprint(d), d.len() as u64).unwrap();
+        }
+        fs::write(sp.delivered().join(hex(&fingerprint(&handed))), "").unwrap();
+        // `gone` never got a byte: nothing of it is in SPOOL/in.
+        // Neither a name that is not a fingerprint nor another record kind goes.
+        let other = [
+            sp.delivered().join("notes.offered"),
+            sp.delivered()
+                .join(format!("{}.from", hex(&fingerprint(&gone)))),
+        ];
+        for f in &other {
+            fs::write(f, "P\n").unwrap();
+        }
+
+        assert_eq!(sp.sweep_offer_metadata(&store), 2);
+        assert!(
+            rec(&partial).exists(),
+            "a resumable partial keeps its record"
+        );
+        assert!(
+            rec(&held).exists(),
+            "an item not yet handed over keeps its record"
+        );
+        assert!(!rec(&handed).exists(), "handed to Postfix");
+        assert!(!rec(&gone).exists(), "no longer in SPOOL/in");
+        for f in &other {
+            assert!(f.exists(), "{}", f.display());
+        }
+        // The partial still counts at its offered size, for its peer.
+        let held_items = held_inbound(&sp, &store).unwrap();
+        let p = &held_items[&hex(&fingerprint(&partial))];
+        assert_eq!(p.bytes, 1000);
+        assert!(p.peers.contains("P"));
+        assert_eq!(
+            sp.sweep_offer_metadata(&store),
+            0,
+            "a second pass removes nothing"
+        );
+
+        // Once the partial is gone too, its record goes.
+        fs::remove_file(
+            store
+                .dir()
+                .join(format!("{}.part", hex(&fingerprint(&partial)))),
+        )
+        .unwrap();
+        assert_eq!(sp.sweep_offer_metadata(&store), 1);
+        assert!(!rec(&partial).exists());
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #574: every delivery pass sweeps, the start-up one included.
+    #[tokio::test]
+    async fn a_delivery_pass_sweeps_offer_records() {
+        let (sp, store) = spool("offerpass", only(|l| l.total_items = 100));
+        let gone = data(10, 5);
+        let adm = Admission::new(&sp, &store, "P");
+        assert!(adm.admit(&entry(&gone)));
+        adm.finish("answered", true);
+        let rec = sp
+            .delivered()
+            .join(format!("{}.offered", hex(&fingerprint(&gone))));
+        assert!(rec.exists());
+        sp.deliver_pending(&store).await;
+        assert!(!rec.exists());
         let _ = fs::remove_dir_all(&sp.root);
     }
 
