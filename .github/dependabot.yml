@@ -17,8 +17,10 @@ updates:
         # Exact pins are upgraded deliberately (Cargo.toml, ocp/Cargo.toml):
         # liblzma keeps xz bytes stable (ADR-014), reed-solomon-simd has one
         # maintainer (ADR-028). They come as their own PRs, outside the group.
+        # liblzma* also covers liblzma-sys, which carries the bundled xz
+        # sources under a caret requirement (Tigh on #563).
         exclude-patterns:
-          - liblzma
+          - liblzma*
           - reed-solomon-simd
     commit-message:
       prefix: "deps(cargo)"
