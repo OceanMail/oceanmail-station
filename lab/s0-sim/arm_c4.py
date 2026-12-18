@@ -393,6 +393,24 @@ def _caller_sessions(sender_logs):
     return out
 
 
+def _connected_windows(events):
+    """[(connected_epoch, end_epoch)] for every session in one transcript,
+    placed or answered: "down CONNECTED" up to "down DISCONNECTED" (or the
+    transcript's end)."""
+    out, start = [], None
+    for t, d, ln in events:
+        if d != "down":
+            continue
+        if ln.startswith("CONNECTED"):
+            start = t
+        elif ln == "DISCONNECTED" and start is not None:
+            out.append((start, t))
+            start = None
+    if start is not None:
+        out.append((start, events[-1][0]))
+    return out
+
+
 # The session-summary lines (src/bin/oceanmail-ocp.rs): the caller's starts
 # with its end, the responder's ends with "end: <end> timeline:".
 _GUARD = {"caller": re.compile(r"\[ocp-rs send [^]]*\] guard timeout in phase "),
@@ -426,16 +444,21 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
     caller's summary line for it is found, its `end`, `version` and
     `progress` (PROGRESS frames sent and received by the caller). A session
     is checked when it ran OCP 0.2 or later and ended `complete` (no drop).
-    `progress_turns` are the turns over five put down to PROGRESS, at most
-    two per PROGRESS frame (one sent in a turn of its own splits the other
-    side's turn in two); `turnarounds_without_progress` is the rest, so
-    PROGRESS never fails the check, and `check` is PASS when that is at most
-    five, else FAIL. In S0 runs so far PROGRESS has ridden inside Mercury's
-    ARQ turns and cost no turn here (progress_turns 0)."""
+    `check` is PASS at five turnarounds or fewer and FAIL above five, but
+    only when the transcripts can establish the count (station #139):
+    otherwise it is INSUFFICIENT, with the `reason`, never PASS. That is the
+    case when the responder's transcript is missing or shows no session
+    during the call, when one side's turns are not seen in it, when a Rust
+    caller session has no call in the caller's transcript, and when a
+    session is over five with PROGRESS frames: the transcripts do not say
+    which turn a PROGRESS went out in, so neither PASS nor FAIL is shown.
+    In S0 runs so far PROGRESS has ridden inside Mercury's ARQ turns."""
     c_ev, r_ev = _ctl_events(caller_ctl), _ctl_events(responder_ctl)
-    starts = sorted([(t, "caller") for t in _turn_starts(c_ev)] + [(t, "responder") for t in _turn_starts(r_ev)])
+    c_starts, r_starts = _turn_starts(c_ev), _turn_starts(r_ev)
+    starts = sorted([(t, "caller") for t in c_starts] + [(t, "responder") for t in r_starts])
+    r_windows = _connected_windows(r_ev)
     rust = _caller_sessions(sender_logs)
-    sessions = []
+    sessions, sods = [], []
     for start, end, bye in _caller_windows(c_ev):
         runs, last, run_starts = 0, None, []
         for t, side in starts:
@@ -445,8 +468,7 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
                 run_starts.append([round(t - start, 2), side])
         # turn_starts: [seconds after CONNECTED, side] of each run (station #330)
         s = {"turnarounds": runs, "turn_starts": run_starts, "caller_disconnected": bye, "end": None,
-             "version": None, "progress": None, "progress_turns": None, "turnarounds_without_progress": None,
-             "check": None}
+             "version": None, "progress": None, "check": None, "reason": None}
         sod = time.gmtime(start)
         sod = sod.tm_hour * 3600 + sod.tm_min * 60 + sod.tm_sec + (start % 1)
         for i, (r_sod, r_end, r_ver, r_prog) in enumerate(rust):
@@ -455,15 +477,44 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
                 del rust[i]
                 break
         if s["end"] == "complete" and s["version"] not in (None, "0.1"):
-            s["progress_turns"] = min(2 * s["progress"], max(0, runs - TURNAROUND_LIMIT))
-            s["turnarounds_without_progress"] = runs - s["progress_turns"]
-            s["check"] = "PASS" if s["turnarounds_without_progress"] <= TURNAROUND_LIMIT else "FAIL"
+            # Mercury reports CONNECTED to the two sides a few seconds apart.
+            answered = any(a <= end + 5 and b >= start - 5 for a, b in r_windows)
+            if not r_ev:
+                s["reason"] = "no responder transcript"
+            elif not answered:
+                s["reason"] = "no session in the responder transcript"
+            elif not any(start <= t <= end for t in c_starts):
+                s["reason"] = "no caller turn seen"
+            elif not any(start - 5 <= t <= end for t in r_starts):
+                s["reason"] = "no responder turn seen"
+            elif runs > TURNAROUND_LIMIT and s["progress"]:
+                s["reason"] = "over %d with PROGRESS, whose turn is not identified" % TURNAROUND_LIMIT
+            if s["reason"]:
+                s["check"] = "INSUFFICIENT"
+            else:
+                s["check"] = "PASS" if runs <= TURNAROUND_LIMIT else "FAIL"
         sessions.append(s)
+        sods.append(sod)
+    # A whole Rust session with no call in the caller's transcript. It goes
+    # in its place by time of day, not at the end: resume_wait() matches
+    # captures to these sessions by position.
+    for r_sod, r_end, r_ver, r_prog in rust:
+        if r_end == "complete" and r_ver not in (None, "0.1"):
+            sessions.append({"turnarounds": None, "turn_starts": [], "caller_disconnected": None, "end": r_end,
+                             "version": r_ver,
+                             "progress": r_prog, "check": "INSUFFICIENT",
+                             "reason": "no call in the caller transcript"})
+            sods.append(r_sod)
+    if sods:
+        # seconds from the first session, across midnight (runs are short)
+        order = sorted(range(len(sessions)), key=lambda i: (sods[i] - sods[0] + 43200) % 86400)
+        sessions = [sessions[i] for i in order]
     checked = [s for s in sessions if s["check"]]
+    decided = [s for s in checked if s["check"] != "INSUFFICIENT"]
     return {"limit": TURNAROUND_LIMIT, "sessions": sessions, "checked": len(checked),
             "failed": sum(1 for s in checked if s["check"] == "FAIL"),
-            "max_checked": max((s["turnarounds"] for s in checked), default=None),
-            "progress_turns_max": max((s["progress_turns"] for s in checked), default=None)}
+            "insufficient": sum(1 for s in checked if s["check"] == "INSUFFICIENT"),
+            "max_checked": max((s["turnarounds"] for s in decided), default=None)}
 
 
 def pc_share(f):

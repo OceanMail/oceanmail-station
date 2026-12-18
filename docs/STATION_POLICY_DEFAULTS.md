@@ -60,3 +60,19 @@ the link is up. Nothing probes the link or sends the advertisement yet.
 The `OCEANMAIL_RENDEZVOUS_*` values must be identical on every Station or
 windows will not line up. Overriding them on one boat takes it off the shared
 schedule; they belong in a signed network profile once one exists.
+
+## Mail storage (station #211, gate STO-7)
+
+The storage values are `oceanmail-ocp station` options, not
+`oceanmail-station` variables; set them through `OCP_OPTS` in
+`/etc/default/oceanmail-ocp`. See `docs/OCP_RUST.md` "Inbound spool limits".
+
+| Option | Default | Meaning | Why this value |
+|---|---|---|---|
+| `--max-total-bytes` | 268435456 (256 MiB) | Mail held inbound, from all peers | Stands for the spec §7 mail space of about 2× a month's sendable volume. |
+| `--max-relay-bytes` | 134217728 (128 MiB) | Relay mail held inbound (no recipient in the local domains); must be below `--max-total-bytes` | Spec §7: relay cap about 1× or 0.5× a month's volume. 1× is half the total; 0.5× would be a quarter. Spec OPEN-12 (d) (setting or fixed value) is open, so it is a setting. |
+
+The relay share counts relay mail held inbound and queued onward
+(`SPOOL/in` and `SPOOL/out/PEER`), not relay copies already sent on, which
+are the relay retention's (#117). Local mail is never refused for the relay
+share and never expires.
