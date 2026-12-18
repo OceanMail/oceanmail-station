@@ -382,6 +382,30 @@ queue. Neither route has sender, recipient, Message-ID, fingerprint or item
 names; the summary has no peer names either. The directory is listed on each
 request (no cap: only names and sizes are read, never item contents).
 
+## Queue observer health
+
+`GET /api/v1/queues/outbound/observer` (loopback, `station_status_read`)
+reports the background Postfix queue observer, which runs `postqueue -j`
+every `OCEANMAIL_QUEUE_POLL_SECONDS` (default 5):
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | Always `autonomous_postfix_polling`. |
+| `poll_interval_seconds` | The poll interval in use. |
+| `last_attempt_at_unix` | When the last poll started; null before the first. |
+| `last_success_at_unix` | When the last poll succeeded; null before the first. |
+| `last_observed_entry_count` | Postfix queue entries at the last successful poll. |
+| `consecutive_failures` | Failed polls since the last success. A success resets it to 0. |
+| `last_error` | The last failure's message; null after a success. |
+| `last_success_age_seconds` | Seconds since the last successful poll; null before the first. |
+| `stale` | True when the time since the last successful poll, or since the observer started if none has succeeded, is more than 3 × `poll_interval_seconds` (station #174). |
+
+`last_success_age_seconds` and `stale` are worked out when the route is read,
+so a stuck or failing observer still shows as stale. A Station that keeps
+failing to read Postfix, or never has, is stale after three intervals, even
+though `last_observed_entry_count` still holds the old count. A clock that
+went back counts as no time passed. The start time is not in the answer.
+
 ## Validation
 
 ```bash
@@ -403,7 +427,9 @@ without temp files, dot files, subdirectories, symlinks or badly named peer
 directories, reports a missing `out/` or an unreadable peer as `unknown` with
 null counts (and the summary unknown with it), and checks the permission
 first; rigctld parser fail-closed cases; only `get_*` commands sent to a fake
-rigctld; non-loopback rigctld address rejected.
+rigctld; non-loopback rigctld address rejected; the queue observer is not
+stale at start or at exactly 3 intervals, is stale past 3, and a success
+clears it.
 
 INTEGRATION: real Station process with fake postqueue and fake rigctld;
 daemon-observed Postfix departure; Message-ID lookup from one test-written
@@ -413,7 +439,8 @@ written by the real `oceanmail-ocp enqueue`, a left-over `.tmp` file is not
 counted, and the routes answer `unknown` before `out/` exists; the summary is
 served on the TLS listener to a paired device token (`tests/lan_tls.rs`) and
 answers 401 without one; observer failure keeps the stale snapshot and
-reports the error; no secret in logs/SQLite. A manual check against Hamlib
+reports the error; a Postfix that always fails makes the observer `stale`
+within about 4 s at a 1 s poll; no secret in logs/SQLite. A manual check against Hamlib
 4.5.5 `rigctld -m 1` (dummy rig) on 2026-12-05 returned frequency and mode
 and `get_ptt: RPRT -11`, which the API reports as `ptt_active: null`.
 
