@@ -28,7 +28,8 @@ Runs with an added one-way delay (`arm_c4.py --one-way-delay-s`, gate
 OCP-5, station #326) are kept out of the clean-run tables and get their own
 table: completion, guard timeouts, PROGRESS sent and re-sent bytes per run.
 Runs with a `turnarounds` block get a per-session radio turnaround table
-with a PASS/FAIL line against five (gate OCP-5, station #331).
+with one line against five (gate OCP-5, station #331): PASS only when every
+checked session's count is established and none is over five (station #139).
 Runs with a `resume_wait` block get the wait before each mid-item resume's
 first ITEM turn, per run and per profile (ocp-draft 7.5, station #330).
 
@@ -418,24 +419,35 @@ def turnaround_sessions(r):
 
 def turnaround_fields(r):
     """Flat per-run turnaround columns (station #331, gate OCP-5): sessions
-    checked (OCP 0.2 or later, ended complete), how many failed, the most
-    turnarounds in a checked session, and the most turns put down to
-    PROGRESS in one. All None for results written before #331."""
+    checked (OCP 0.2 or later, ended complete), how many failed, how many
+    the transcripts could not decide (station #139), and the most
+    turnarounds in a decided one. All None for results without the block."""
     if r.get("turnarounds") is None:
-        return {"checked": None, "failed": None, "max": None, "progress_turns_max": None}
+        return {"checked": None, "failed": None, "insufficient": None, "max": None}
     checked = [s for _, _, s in turnaround_sessions(r) if s.get("check")]
+    decided = [s for s in checked if s["check"] in ("PASS", "FAIL")]
     return {"checked": len(checked),
             "failed": sum(1 for s in checked if s["check"] == "FAIL"),
-            "max": max((s["turnarounds"] for s in checked), default=None),
-            "progress_turns_max": max((s.get("progress_turns") or 0 for s in checked), default=None)}
+            "insufficient": len(checked) - len(decided),
+            "max": max((s["turnarounds"] for s in decided), default=None)}
+
+
+def turnaround_verdict(n_checked, n_failed, n_insufficient):
+    """The OCP-5 line's verdict: FAIL on any session over five, PASS only
+    when every checked session was decided and none failed (station #139)."""
+    if not n_checked:
+        return "no sessions checked"
+    if n_failed:
+        return "FAIL"
+    return "INSUFFICIENT EVIDENCE" if n_insufficient else "PASS"
 
 
 def turnaround_table(runs):
     """Markdown lines for gate OCP-5: radio turnarounds per session from the
     TNC control transcripts, PASS/FAIL against five for whole OCP 0.2+
-    sessions (no drop). PROGRESS that went out in a turn of its own is
-    listed apart and not counted against the five; none when no result has
-    the block."""
+    sessions (no drop), INSUFFICIENT with the reason when the transcripts
+    cannot establish the count (station #139); none when no result has the
+    block."""
     rs = [r for r in runs if r.get("turnarounds") is not None]
     if not rs:
         return []
@@ -443,22 +455,22 @@ def turnaround_table(runs):
     def v(x):
         return "–" if x is None else str(x)
     out = ["", "Radio turnarounds per session (gate OCP-5, station #331; from the TNC control transcripts; "
-           "checked: OCP 0.2 or later, ended complete; limit %d, PROGRESS turns listed apart):" % TURNAROUND_LIMIT,
-           "", "| Run | Hop | Session | Version | End | Turnarounds | PROGRESS frames | Turns put down to PROGRESS | "
-           "Turnarounds without PROGRESS | Check |", "|---|---|---|---|---|---|---|---|---|---|"]
-    n_checked = n_failed = 0
+           "checked: OCP 0.2 or later, ended complete; limit %d):" % TURNAROUND_LIMIT,
+           "", "| Run | Hop | Session | Version | End | Turnarounds | PROGRESS frames | Check | Why not decided |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    n_checked = n_failed = n_insufficient = 0
     for r in sorted(rs, key=lambda x: x["run_id"]):
         for hop, i, s in turnaround_sessions(r):
-            out.append("| %s | %s | %d | %s | %s | %d | %s | %s | %s | %s |" % (
-                r["run_id"], hop, i, v(s.get("version")), v(s.get("end")), s["turnarounds"], v(s.get("progress")),
-                v(s.get("progress_turns")), v(s.get("turnarounds_without_progress")),
-                s.get("check") or "not checked"))
+            out.append("| %s | %s | %d | %s | %s | %s | %s | %s | %s |" % (
+                r["run_id"], hop, i, v(s.get("version")), v(s.get("end")), v(s.get("turnarounds")),
+                v(s.get("progress")), s.get("check") or "not checked", v(s.get("reason"))))
             if s.get("check"):
                 n_checked += 1
                 n_failed += s["check"] == "FAIL"
-    out += ["", "OCP-5 in S0: %d checked session(s), %d over %d turnarounds: **%s**." % (
-        n_checked, n_failed, TURNAROUND_LIMIT,
-        "no sessions checked" if not n_checked else ("FAIL" if n_failed else "PASS"))]
+                n_insufficient += s["check"] not in ("PASS", "FAIL")
+    out += ["", "OCP-5 in S0: %d checked session(s), %d over %d turnarounds, %d not decided: **%s**." % (
+        n_checked, n_failed, TURNAROUND_LIMIT, n_insufficient,
+        turnaround_verdict(n_checked, n_failed, n_insufficient))]
     return out
 
 
