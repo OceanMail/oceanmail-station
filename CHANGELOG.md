@@ -107,6 +107,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- `oceanmail-ocp station`: an item a peer pulls while this Station answers its call now gets a `custody-received.jsonl` record, the same record (fields and order) as one handed over on our own call, with `queue_id` and `enqueued_at_unix` when `enqueue` kept them. Mail a boat pulls from a shore Station now shows `ocp_custody_received_by_next_hop` in its evidence trail and joins by queue id. (station #553)
 - Station web UI: after a failed rigctld poll, Dashboard, Details and Watch no longer show the last radio reading as REAL. It is marked STALE with its age ("Last heard 7 min ago: 14.105 MHz USB · RX"), and the next good poll shows it as REAL again. (station #531)
 - S0 sim: the PROGRESS turn bound (`progress.extra_reverse_turns_max`) is unknown, not a sum that reads a missing side as 0, when a side running the Rust binary logged no session summary or one side received more PROGRESS than the other side's summaries sent. `missing_summaries` (CSV `progress_missing_summaries`) says which, and the PROGRESS table shows `unknown` with the reason. SIMULATOR evidence only. (station #135)
 - S0 `summarize.py`: the window contention table shows the effective in-burst SNR3k (the `--snr-db` override marked "(set)", else the profile's), so runs that differ only in SNR no longer render the same row. (station #534)

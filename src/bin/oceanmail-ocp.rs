@@ -724,6 +724,15 @@ fn responder_config(a: &Args) -> Result<ResponderConfig, String> {
 struct Outbox {
     dir: PathBuf,
     sent: PathBuf,
+    /// Station mode: where custody the peer gave for an outbound item is
+    /// recorded, and that peer (station #553). `None` for lab `recv`/`listen`.
+    received: Option<ReceivedLog>,
+}
+
+/// A Station's `custody-received.jsonl` and the peer whose outbox it is.
+struct ReceivedLog {
+    log: PathBuf,
+    peer: String,
 }
 
 impl Outbox {
@@ -733,6 +742,7 @@ impl Outbox {
             (Some(d), Some(s)) => Ok(Some(Outbox {
                 dir: d.into(),
                 sent: s.into(),
+                received: None,
             })),
             _ => Err("--outbox and --outbox-sent go together".into()),
         }
@@ -762,6 +772,22 @@ impl Outbox {
         let rep = session::respond_exchange(cfg, inbox, &items, signals, r, w).await;
         if let Some(o) = this {
             for (i, st) in rep.outbound_custody.iter().enumerate() {
+                // Station #553: the peer pulled this item and answered for
+                // it; record that as `record_call` does for an item we
+                // offered on our call, before its id file goes.
+                if let (Some(st), Some(rl)) = (st, &o.received) {
+                    jlog(
+                        &rl.log,
+                        custody_received_record(
+                            &rl.peer,
+                            &o.dir,
+                            &names[i],
+                            &items[i],
+                            *st,
+                            &rep.peer_auth,
+                        ),
+                    );
+                }
                 if *st == Some(session_stored()) {
                     let _ = fs::create_dir_all(&o.sent);
                     if let Err(e) = fs::rename(o.dir.join(&names[i]), o.sent.join(&names[i])) {
@@ -3227,6 +3253,10 @@ async fn answer(
         let outbox = Outbox {
             dir: spool.out(peer),
             sent: spool.sent(peer),
+            received: Some(ReceivedLog {
+                log: spool.state().join("custody-received.jsonl"),
+                peer: peer.to_string(),
+            }),
         };
         let signals = stop.session_signals(t.ctl.signals());
         let data = t.data().map_err(|e| log("station", &e.to_string()))?;
@@ -3269,6 +3299,38 @@ async fn answer(
     Ok(())
 }
 
+/// The `custody-received.jsonl` record for outbound item `name` in `queue`
+/// (`out/PEER`), which `peer` answered with `st`: on our call (`record_call`)
+/// or when the peer called and pulled it (`Outbox::respond`, station #553).
+/// One shape for both, so the status API joins either.
+fn custody_received_record(
+    peer: &str,
+    queue: &Path,
+    name: &str,
+    item: &OutItem,
+    st: oceanmail_station::ocp::wire::CustodyStatus,
+    peer_auth: &session::PeerAuthStatus,
+) -> serde_json::Value {
+    let id = parse_mail_item(&item.data)
+        .ok()
+        .and_then(|(_, _, msg)| message_id(&msg));
+    let mut rec = with_message_id(
+        serde_json::json!({"peer": peer, "name": name,
+            "fp": hex(&item.entry().fp), "status": st as u8,
+            "peer_auth": peer_auth}),
+        id,
+    );
+    // Station #113: the Postfix queue id `enqueue` kept, and when it
+    // queued the item, so the status API can join the observation.
+    if let Some(qid) = read_queue_id(queue, name) {
+        rec["queue_id"] = serde_json::json!(qid);
+        if let Some(at) = enqueued_at_unix(name) {
+            rec["enqueued_at_unix"] = serde_json::json!(at);
+        }
+    }
+    rec
+}
+
 /// Record what one caller session settled: custody received per offered
 /// item (moving stored items to sent/), and custody given per pulled item.
 fn record_call(
@@ -3282,24 +3344,10 @@ fn record_call(
     let clog = spool.state().join("custody-received.jsonl");
     for (i, st) in rep.custody.iter().enumerate() {
         if let Some(st) = st {
-            let id = parse_mail_item(&items[i].data)
-                .ok()
-                .and_then(|(_, _, msg)| message_id(&msg));
-            let mut rec = with_message_id(
-                serde_json::json!({"peer": peer, "name": names[i],
-                    "fp": hex(&items[i].entry().fp), "status": *st as u8,
-                    "peer_auth": rep.peer_auth}),
-                id,
+            jlog(
+                &clog,
+                custody_received_record(peer, &queue, &names[i], &items[i], *st, &rep.peer_auth),
             );
-            // Station #113: the Postfix queue id `enqueue` kept, and when it
-            // queued the item, so the status API can join the observation.
-            if let Some(qid) = read_queue_id(&queue, &names[i]) {
-                rec["queue_id"] = serde_json::json!(qid);
-                if let Some(at) = enqueued_at_unix(&names[i]) {
-                    rec["enqueued_at_unix"] = serde_json::json!(at);
-                }
-            }
-            jlog(&clog, rec);
             if *st == session_stored() {
                 let sent = spool.sent(peer);
                 let _ = fs::create_dir_all(&sent);
@@ -4118,6 +4166,7 @@ mod mail_item_tests {
         let outbox_b = Outbox {
             dir: b.out("A"),
             sent: b.sent("A"),
+            received: None,
         };
         let (x, y) = tokio::io::duplex(1 << 16);
         let (xr, xw) = tokio::io::split(x);
@@ -4511,6 +4560,7 @@ mod station_custody_given_tests {
         let outbox = Outbox {
             dir: b.out("A"),
             sent: b.sent("A"),
+            received: None,
         };
         let (x, y) = tokio::io::duplex(1 << 16);
         let (xr, xw) = tokio::io::split(x);
@@ -4554,6 +4604,103 @@ mod station_custody_given_tests {
         }
     }
 
+    /// Station #553: an item a peer pulls from us while we answer its call
+    /// gets the same `custody-received.jsonl` record as one we hand over on
+    /// our own call (same fields, same order), so it shows in its evidence
+    /// trail. Lab `recv`/`listen` (no `received` log) writes none.
+    #[tokio::test]
+    async fn an_item_the_peer_pulls_gets_a_custody_received_record() {
+        let a = test_spool("pa", "B");
+        let b = test_spool("pb", "A");
+        let reply = mail_item(
+            "b@b.test",
+            &["a@a.test".into()],
+            b"Message-ID: <pulled-553@b.test>\nSubject: to A\n\nhello\n",
+        );
+        let pulled = queue_item(&b.out("A"), &reply, Some("7C1D2E3F4A")).unwrap();
+        let (names_b, items_b) = read_queue(&b.out("A"), 1).unwrap();
+        let store_a = ItemStore::open(a.inbox()).unwrap();
+        let store_b = ItemStore::open(b.inbox()).unwrap();
+        let ccfg = CallerConfig::new("A", 1, false);
+        let rcfg = ResponderConfig::new("B", 1, false);
+        let outbox = Outbox {
+            dir: b.out("A"),
+            sent: b.sent("A"),
+            received: Some(ReceivedLog {
+                log: b.state().join("custody-received.jsonl"),
+                peer: "A".into(),
+            }),
+        };
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (xr, xw) = tokio::io::split(x);
+        let (yr, yw) = tokio::io::split(y);
+        let (crep, rrep) = tokio::join!(
+            session::call_exchange(
+                &ccfg,
+                &[],
+                Some(Inbox::all(&store_a)),
+                LinkSignals::default(),
+                xr,
+                xw
+            ),
+            Outbox::respond(
+                Some(&outbox),
+                &rcfg,
+                Inbox::all(&store_b),
+                LinkSignals::default(),
+                yr,
+                yw
+            )
+        );
+        assert_eq!(crep.expect("session").custody_given.len(), 1, "A pulled it");
+        assert!(b.sent("A").join(&pulled).exists());
+        assert!(!queue_id_file(&b.out("A"), &pulled).exists());
+
+        let received = fs::read_to_string(b.state().join("custody-received.jsonl")).unwrap();
+        let lines: Vec<&str> = received.lines().collect();
+        assert_eq!(lines.len(), 1, "{received}");
+        let rec: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        // The record `record_call` would write for this item and answer,
+        // field for field and in the same order (`ts` is added by jlog).
+        let mut expected = custody_received_record(
+            "A",
+            &b.out("A"),
+            &names_b[0],
+            &items_b[0],
+            session_stored(),
+            &rrep.peer_auth,
+        );
+        assert!(
+            expected.get("queue_id").is_none(),
+            "the id file is gone by now"
+        );
+        expected["queue_id"] = serde_json::json!("7C1D2E3F4A");
+        expected["enqueued_at_unix"] = serde_json::json!(enqueued_at_unix(&pulled));
+        let keys = |v: &serde_json::Value| -> Vec<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        let mut got = rec.clone();
+        got.as_object_mut().unwrap().remove("ts");
+        assert_eq!(keys(&got), keys(&expected), "{rec}");
+        assert_eq!(got, expected);
+        assert_eq!(rec["peer"], "A");
+        assert_eq!(rec["status"], 0);
+        assert_eq!(rec["message_id"], "<pulled-553@b.test>");
+
+        // ... and the evidence trail finds it, by its Message-ID.
+        let scan = oceanmail_station::status_api::scan_ocp_spool(&b.state());
+        let trail =
+            oceanmail_station::status_api::ocp_spool_only_trail(&scan, "<pulled-553@b.test>")
+                .expect("a recorded step");
+        assert_eq!(
+            trail["strongest_recorded_step"], "ocp_custody_received_by_next_hop",
+            "{trail}"
+        );
+        for spool in [&a, &b] {
+            let _ = fs::remove_dir_all(&spool.root);
+        }
+    }
+
     /// Station #100: one Station-mode exchange with mail in both directions.
     /// The caller pulls an item (caller path) and the responder accepts one
     /// (responder path). Both custody-given records must land in
@@ -4590,6 +4737,7 @@ mod station_custody_given_tests {
         let outbox = Outbox {
             dir: b.out("A"),
             sent: b.sent("A"),
+            received: None,
         };
 
         let (x, y) = tokio::io::duplex(1 << 16);
@@ -4741,6 +4889,7 @@ mod station_custody_given_tests {
         let outbox = Outbox {
             dir: b.out("A"),
             sent: b.sent("A"),
+            received: None,
         };
 
         let (x, y) = tokio::io::duplex(1 << 16);
@@ -6365,6 +6514,7 @@ mod inbound_limits_tests {
         let outbox = Outbox {
             dir: b.out("A"),
             sent: b.sent("A"),
+            received: None,
         };
         let (adm_a, adm_b) = (
             Admission::new(&a, &store_a, "B"),
