@@ -2576,13 +2576,15 @@ impl<'a> Admission<'a> {
             Err(why) => Err(why.clone()),
             Ok((held, free)) => {
                 let peer = &self.peer;
+                // Sizes come from OFFERs (u64, any value): the sums saturate,
+                // and a saturated sum is over any byte limit (station #573).
                 let (mut pi, mut pb, mut ti, mut tb) = (0u64, 0u64, 0u64, 0u64);
                 for it in held.values() {
                     ti += 1;
-                    tb += it.bytes;
+                    tb = tb.saturating_add(it.bytes);
                     if it.peers.contains(peer) {
                         pi += 1;
-                        pb += it.bytes;
+                        pb = pb.saturating_add(it.bytes);
                     }
                 }
                 let prior = held.get(&fp);
@@ -2594,8 +2596,11 @@ impl<'a> Admission<'a> {
                 let add_pb = if mine { add_b } else { e.size };
                 // Bytes still to arrive, against free space.
                 let to_write = e.size.saturating_sub(self.store.have(&e.fp));
-                let over =
-                    |limit: u64, now: u64, add: u64| limit > 0 && add > 0 && now + add > limit;
+                // A sum past u64::MAX is over any limit: refused, never a
+                // wrap or a panic (station #573).
+                let over = |limit: u64, now: u64, add: u64| {
+                    limit > 0 && add > 0 && now.checked_add(add).is_none_or(|sum| sum > limit)
+                };
                 if over(lim.peer_items, pi, add_pi) {
                     Err(format!("peer item limit ({} items)", lim.peer_items))
                 } else if over(lim.peer_bytes, pb, add_pb) {
@@ -6426,6 +6431,44 @@ mod inbound_limits_tests {
         hold(&sp, &store, &data(1, 1), "P");
         hold(&sp, &store, &data(1, 2), "Q");
         assert!(!Admission::new(&sp, &store, "R").admit(&entry(&data(1, 3))));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    #[test]
+    fn an_offer_of_u64_max_bytes_is_refused_without_overflow() {
+        // Station #573: the held bytes plus a huge offered size must not wrap
+        // (or panic in a debug build); the sum is over the limit.
+        let huge = |seed: u8| OfferEntry {
+            size: u64::MAX,
+            ..entry(&data(8, seed))
+        };
+        for (name, lim) in [
+            ("ovf-total", only(|l| l.total_bytes = 100)),
+            ("ovf-peer", only(|l| l.peer_bytes = 100)),
+        ] {
+            let (sp, store) = spool(name, lim);
+            hold(&sp, &store, &data(60, 1), "P");
+            let adm = Admission::new(&sp, &store, "P");
+            assert!(!adm.admit(&huge(2)), "{name}: u64::MAX bytes on top of 60");
+            assert!(
+                adm.admit(&entry(&data(40, 3))),
+                "{name}: the limit still works"
+            );
+            adm.record_refusals("answered");
+            let r = refused(&sp);
+            assert_eq!(r.len(), 1, "{name}");
+            assert_eq!(r[0]["status"], 2);
+            assert!(r[0]["reason"].as_str().unwrap().contains("byte limit"));
+            let _ = fs::remove_dir_all(&sp.root);
+        }
+        // With the byte limits off, huge offers are counted, not summed past
+        // u64::MAX: a third one takes the held sum over the top.
+        let (sp, store) = spool("ovf-items", only(|l| l.total_items = 10));
+        let adm = Admission::new(&sp, &store, "P");
+        for seed in 1..=3 {
+            assert!(adm.admit(&huge(seed)), "item limit only");
+        }
+        assert!(adm.admit(&entry(&data(1, 9))), "still under 10 items");
         let _ = fs::remove_dir_all(&sp.root);
     }
 
