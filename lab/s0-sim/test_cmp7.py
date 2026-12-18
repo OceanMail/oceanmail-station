@@ -113,6 +113,44 @@ class Summary(unittest.TestCase):
         self.assertIn("| C4-OCP-0.2 | moderate | small | 1 | 50% | 1000 | 1 | 50% | 500 | 50.0% | PASS |",
                       self.cmp7(md))
 
+    def test_partial_completion_is_named_under_the_table(self):
+        md, _ = self.run_summarize([
+            result("v1", "mail-v1", 1, [(1000, True), (99999, False)]),
+            result("v2", "mail-v2", 1, [(500, True)]),
+        ])
+        self.assertIn("Completion below 100%: C4-OCP-0.2 moderate small mail-v1. Those means cover only", md)
+        md, _ = self.run_summarize([result("v1", "mail-v1", 1, [(1000, True)]),
+                                    result("v2", "mail-v2", 1, [(500, True)])])
+        self.assertNotIn("Completion below 100%", md)
+
+    def mixed(self, md):
+        return md.split("Mixed workload")[1].split("\n\n")[1]
+
+    def test_cmp7_runs_are_not_a_mixed_workload_seed(self):
+        # the README recipe: small and medium in both formats, one seed.
+        # Four runs, but not the four workloads (station #567 review)
+        md, _ = self.run_summarize([
+            result("s1", "mail-v1", 1, [(1000, True)]), result("s2", "mail-v2", 1, [(600, True)]),
+            result("m1", "mail-v1", 1, [(9000, True)], workload="medium"),
+            result("m2", "mail-v2", 1, [(7000, True)], workload="medium"),
+        ])
+        mixed = self.mixed(md)
+        self.assertIn("| C4-OCP-0.2 mail-v1 | moderate | 0 | – |", mixed)
+        self.assertIn("| C4-OCP-0.2 mail-v2 | moderate | 0 | – |", mixed)
+
+    def test_all_four_workloads_in_both_formats_make_one_seed_each(self):
+        rs = [result("%s-%s" % (w, f), f, 1, [(1000, True)], workload=w)
+              for w in ("small", "medium", "attach", "burst20") for f in ("mail-v1", "mail-v2")]
+        mixed = self.mixed(self.run_summarize(rs)[0])
+        self.assertIn("| C4-OCP-0.2 mail-v1 | moderate | 1 |", mixed)
+        self.assertIn("| C4-OCP-0.2 mail-v2 | moderate | 1 |", mixed)
+        # four runs with a workload twice and one missing are not a mixed seed
+        twice = [r for r in rs if r["run_id"] != "burst20-mail-v1"]
+        twice.append(result("small-again", "mail-v1", 1, [(1000, True)]))
+        mixed = self.mixed(self.run_summarize(twice)[0])
+        self.assertIn("| C4-OCP-0.2 mail-v1 | moderate | 0 |", mixed)
+        self.assertIn("| C4-OCP-0.2 mail-v2 | moderate | 1 |", mixed)
+
     def test_a_missing_format_shows_no_verdict(self):
         md, _ = self.run_summarize([result("v1", "mail-v1", 1, [(1000, True)])])
         self.assertIn("| C4-OCP-0.2 | moderate | small | 1 | 100% | 1000 | 0 | – | – | – | – |", self.cmp7(md))

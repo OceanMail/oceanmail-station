@@ -151,7 +151,9 @@ per arm, profile and workload: the mean bytes of the items delivered in
 clean runs (no drop, blackouts or delay), from `cmp4_check`, for v1 and v2,
 the drop, and PASS when v2 is at least 30% smaller. The CSV gains
 `item_format`, `delivered_items` and `delivered_item_bytes`, and the
-clean-run table lists mail-item runs apart (`C4-OCP-0.2 mail-v1`). For the
+clean-run and mixed-workload tables list mail-item runs apart
+(`C4-OCP-0.2 mail-v1`). A mixed-workload seed needs each of the four
+workloads exactly once, so the CMP-7 runs alone give no mixed figure. For the
 gate: `job=c4-rust`, `c4_scenarios=["moderate small 1 -", "moderate medium
 1 -"]`, `c4_seeds=1 2 3 4 5`, once with `c4_args=--item-format mail-v1` and
 once with `--item-format mail-v2`. SIMULATOR evidence only.
