@@ -323,8 +323,17 @@ submit_big() { # container from to msgid subject tag: ~32 KiB, so the call lasts
         head -c 24576 /dev/urandom | base64 -w 76
     } | docker exec -i "$1" /usr/sbin/sendmail -i -f "$2" "$3"
 }
-held_by() { # container msgid: the Station holds the mail (OCP store, Postfix queue or mailbox)
-    docker exec "$1" grep -rqsF "$2" "$SPOOL/in" /var/spool/postfix /var/mail
+queued_item() { # container peer: the name of the one item queued for peer
+    local n
+    n="$(docker exec "$1" sh -c "find $SPOOL/out/$2 -maxdepth 1 -type f ! -name '.*' -printf '%f\n'")"
+    [ "$(printf '%s\n' "$n" | grep -c .)" = 1 ] || fail "expected one item queued for $2 in $1, found: $n"
+    printf '%s\n' "$n"
+}
+held_by() { # container sha256 fp16: the Station's OCP store holds the complete item
+    # (in/<32 hex fingerprint>, never a .part); the bytes may be xz, so match
+    # them by hash, not by Message-ID (Codex P2 on #562)
+    docker exec "$1" sh -c "find $SPOOL/in -maxdepth 1 -type f -name '$3*' ! -name '*.*' -exec sha256sum {} +" |
+        grep -q "^$2 "
 }
 pf_unit() { # container: the systemd unit Postfix's master runs in (postfix.service on Debian 13)
     docker exec "$1" sh -c 'ps -o unit= -p "$(pgrep -o -x master)"' | tr -d ' '
@@ -338,6 +347,7 @@ submit_big "$B" bob@stationb.test alice@stationa.test "$K_REPLY_ID" "Kill -9 rep
 wait_for 60 "B queued the kill-test reply for A" queued "$B" testa 1
 submit_big "$A" alice@stationa.test bob@stationb.test "$K_ID" "Kill -9" kill
 wait_for 60 "A queued the kill-test message" queued "$A" testb 1
+K_ITEM_A="$(queued_item "$A" testb)"; K_ITEM_B="$(queued_item "$B" testa)"
 PF_A="$(pf_unit "$A")"; PF_B="$(pf_unit "$B")"
 if [ -z "$PF_A" ] || [ -z "$PF_B" ]; then fail "no Postfix master process found"; fi
 printf 'Postfix master unit: %s (A), %s (B)\n' "$PF_A" "$PF_B" | tee "$EV/kill-postfix-unit.txt"
@@ -363,15 +373,20 @@ done
 # No false custody: whatever a sender has moved to sent/ (custody given),
 # the other Station already holds. The sender is read first, so a later
 # custody can only add to the receiver.
-k_custody() { # sender receiver peer msgid
-    if docker exec "$1" grep -rqsF "$4" "$SPOOL/sent/$3"; then
-        held_by "$2" "$4" || fail "custody recorded for $4 but the far Station does not hold it"
-        printf 'custody for %s given before the kill, and the far side holds it\n' "$4"
+# Items are matched by queue name (time-fingerprint) and hash: the queued
+# bytes may be xz-compressed (OCEANMAIL-MAIL 2), so a Message-ID grep would
+# never see custody.
+k_custody() { # sender receiver peer item-name
+    local sum
+    sum="$(docker exec "$1" sh -c "cd $SPOOL/sent/$3 2>/dev/null && sha256sum ./$4" 2>/dev/null | cut -d' ' -f1)"
+    if [ -n "$sum" ]; then
+        held_by "$2" "$sum" "${4##*-}" || fail "custody recorded for $4 but the far Station does not hold it"
+        printf 'custody for %s given before the kill, and the far side holds it (sha256 %s)\n' "$4" "$sum"
     else
         printf 'no custody for %s before the kill\n' "$4"
     fi
 }
-{ k_custody "$A" "$B" testb "$K_ID"; k_custody "$B" "$A" testa "$K_REPLY_ID"; } | tee "$EV/kill-custody.txt"
+{ k_custody "$A" "$B" testb "$K_ITEM_A"; k_custody "$B" "$A" testa "$K_ITEM_B"; } | tee "$EV/kill-custody.txt"
 for c in "$A" "$B"; do
     docker exec "$c" journalctl -b -u oceanmail-ocp --no-pager -o short-precise >"$EV/kill-ocp-journal-${c#om-e2e-}.txt" 2>&1 || true
 done
