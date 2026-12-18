@@ -47,6 +47,12 @@ PROFILES = {
 }
 
 
+def sim_profile(profile):
+    """s0sim's name for a profile's fading preset (s0sim takes No apart)."""
+    return {None: "awgn-clean", "--ccir-good": "good", "--ccir-moderate": "moderate",
+            "--ccir-poor": "poor"}[PROFILES[profile][0]]
+
+
 def no_for(profile, snr_db=None):
     """Noise density for a profile; snr_db overrides the profile's target
     in-burst SNR3k (SNR sweeps keep the profile's multipath/Doppler preset)."""
@@ -191,15 +197,12 @@ class Lab:
         sim_args = [sys.executable, os.path.join(HERE, "s0sim.py"),
                     "--nodes", ",".join(self.nodes),
                     "--links", ",".join("%s-%s" % l for l in self.links),
-                    "--profile", "awgn-clean" if self.profile == "awgn-clean" else "good",
+                    "--profile", "good",
                     "--no", "%.2f" % no_for(self.profile, self.snr_db),
                     "--seed", str(self.seed),
                     "--watterson", WATTERSON, "--run-dir", rd, "--control", self.ctl]
-        preset = PROFILES[self.profile][0]
         # s0sim maps its own profile names; pass the preset through by name
-        sim_args[sim_args.index("--profile") + 1] = {
-            None: "awgn-clean", "--ccir-good": "good", "--ccir-moderate": "moderate",
-            "--ccir-poor": "poor"}[preset]
+        sim_args[sim_args.index("--profile") + 1] = sim_profile(self.profile)
         self.sim = subprocess.Popen(sim_args, stdout=open(os.path.join(rd, "sim.out"), "w"),
                                     stderr=subprocess.STDOUT, start_new_session=True)
         self.procs.append(self.sim)
@@ -257,6 +260,11 @@ class Lab:
 
     def stats(self):
         return json.loads(self.sim_cmd("stats"))
+
+    def set_profile(self, profile):
+        """Station #216 (gate SIM-4): switch every link to `profile` (a name
+        in PROFILES: its preset and its No) from the sim's next block."""
+        return self.sim_cmd("profile %s %.2f" % (sim_profile(profile), no_for(profile, self.snr_db)))
 
     def snapshot(self):
         st = self.stats()
@@ -400,6 +408,59 @@ def blackout_watcher(lab, node, expected, schedule, state):
                 state["blackouts"].append({"at": frac, "blackout_s": secs, "rx_bytes": now - base,
                                            "wall": t, "reply": reply})
                 state["blackout_end"] = t + secs
+                break
+            time.sleep(0.05)
+        if state.get("done"):
+            return
+
+
+def profile_schedule(spec, start):
+    """Parse `--profile-change` (station #216, gate SIM-4): "poor@0.3,good@0.7"
+    is [(0.3, "poor"), (0.7, "good")]: switch to `poor` once the receiver has
+    been handed 30% of the expected bytes, back to `good` at 70%. Shares must
+    rise strictly inside (0, 1), names must be in PROFILES, and each change
+    must differ from the profile before it (`start` for the first)."""
+    out, prev, last = [], start, 0.0
+    for part in [x.strip() for x in spec.split(",") if x.strip()]:
+        name, sep, frac = part.partition("@")
+        if not sep:
+            raise ValueError("profile change %r: want PROFILE@SHARE, e.g. poor@0.3" % part)
+        if name not in PROFILES:
+            raise ValueError("profile change %r: unknown profile %r (have %s)"
+                             % (part, name, ", ".join(sorted(PROFILES))))
+        try:
+            f = float(frac)
+        except ValueError:
+            raise ValueError("profile change %r: share %r is not a number" % (part, frac))
+        if round(f, 4) != f:
+            # the run id spells each share in percent to 2 decimals (#517 review)
+            raise ValueError("profile change %r: give the share to at most 4 decimals" % part)
+        if not (last < f < 1.0):
+            raise ValueError("profile change %r: shares must rise strictly between 0 and 1" % part)
+        if name == prev:
+            raise ValueError("profile change %r: already %s by then" % (part, name))
+        out.append((f, name))
+        prev, last = name, f
+    if not out:
+        raise ValueError("--profile-change is empty")
+    return out
+
+
+def profile_watcher(lab, node, expected, schedule, state):
+    """Run a profile_schedule as blackout_watcher runs a blackout schedule:
+    change every link's profile each time `node` (the receiver) has been
+    handed frac*expected bytes, counted from when the watcher starts. Each
+    change made is appended to state["profile_changes"]."""
+    base = lab.proxies[node]["data"].counters()["down"]
+    state.setdefault("profile_changes", [])
+    for frac, name in schedule:
+        target = base + int(expected * frac)
+        while not state.get("done"):
+            now = lab.proxies[node]["data"].counters()["down"]
+            if now >= target:
+                reply = lab.set_profile(name)
+                state["profile_changes"].append({"at": frac, "profile": name, "rx_bytes": now - base,
+                                                 "wall": time.time(), "reply": reply})
                 break
             time.sleep(0.05)
         if state.get("done"):

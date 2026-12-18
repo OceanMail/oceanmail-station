@@ -497,6 +497,11 @@ async fn crew_device_on_lan_reaches_no_management_route() {
             "/api/v1/accounts/alice/departure".to_string(),
             None,
         ),
+        (
+            "POST",
+            "/api/v1/accounts/alice/departure/restore".to_string(),
+            None,
+        ),
     ] {
         let (status, _) = https(&s, &ca, method, &path, Some(&crew), body)
             .await
@@ -532,6 +537,23 @@ async fn crew_device_on_lan_reaches_no_management_route() {
                 .unwrap();
             assert_eq!(status, 403, "{method} {path} without alice's grant");
         }
+    }
+
+    // Station #173: the holder's restore route is routed. It needs the
+    // account's mail credential, not a grant; with no mail store configured
+    // here it answers 503 for both devices and changes nothing.
+    for headers in [&crew, &admin] {
+        let (status, _) = https(
+            &s,
+            &ca,
+            "POST",
+            "/api/v1/devices/self/accounts/alice/departure/restore",
+            Some(headers),
+            Some(password.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 503, "holder restore without a mail store");
     }
 
     // Nothing moved: same devices, same permissions, nobody revoked, and the

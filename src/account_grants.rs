@@ -306,6 +306,10 @@ pub enum DepartureError {
     Invalid,
     /// Grace below the floor without the account holder's confirmation.
     ShortGraceUnconfirmed,
+    /// Restore: the departure time has not passed; cancel it instead.
+    NotPassed,
+    /// Restore: the grace has ended, so the purge is due or done.
+    PurgeDue,
     Storage,
 }
 
@@ -960,6 +964,50 @@ pub fn purge_warnings(
     Ok(warnings)
 }
 
+/// Station #173 (owner answer Q21, 2026-12-09): give a departed account its
+/// access back before purge. The departure is removed, so the account's
+/// grants, which stay until purge, authorize again; nothing else changes.
+/// Ok(false): no departure is set. Refused while the departure has not
+/// passed (cancel it instead) and once the grace has ended.
+pub fn restore_departure(
+    db: &Path,
+    account_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<bool, DepartureError> {
+    let mut connection = open(db)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(existing) = read_departure(&transaction, account_id)? else {
+        return Ok(false);
+    };
+    if !existing.departed(now) {
+        return Err(DepartureError::NotPassed);
+    }
+    // A purge that has started (its record exists) wins over the clock of
+    // a request that read `now` just before the grace ended (Codex P2).
+    if existing.grace_ends_at_unix() <= now
+        || read_purge(&transaction, account_id, existing.departure_at_unix)?.is_some()
+    {
+        return Err(DepartureError::PurgeDue);
+    }
+    transaction.execute(
+        "DELETE FROM account_departures WHERE account_id = ?1",
+        params![account_id],
+    )?;
+    log_departure_event(
+        &transaction,
+        now,
+        "account_departure_restored",
+        actor,
+        &format!(
+            "{account_id} departure_at_unix={} grace_days={}",
+            existing.departure_at_unix, existing.grace_days
+        ),
+    )?;
+    transaction.commit()?;
+    Ok(true)
+}
+
 // ---------------------------------------------------------------- IMAP check
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1176,6 +1224,14 @@ pub fn build_account_grant_router(state: AccountGrantState) -> Router {
             get(own_purge_warnings),
         )
         .route("/api/v1/accounts/purge-warnings", get(all_purge_warnings))
+        .route(
+            "/api/v1/devices/self/accounts/{account_id}/departure/restore",
+            post(restore_own_departure),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/departure/restore",
+            post(restore_departure_admin),
+        )
         .route(
             "/api/v1/accounts/departure-policy",
             get(departure_policy).put(set_departure_policy),
@@ -1426,8 +1482,61 @@ fn departure_error(err: DepartureError) -> Response {
             StatusCode::CONFLICT,
             "short_grace_needs_holder_confirmation",
         ),
+        DepartureError::NotPassed => error(StatusCode::CONFLICT, "departure_not_passed"),
+        DepartureError::PurgeDue => error(StatusCode::CONFLICT, "purge_due"),
         DepartureError::Storage => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
     }
+}
+
+fn restore_response(account_id: &str, result: Result<bool, DepartureError>) -> Response {
+    match result {
+        Ok(true) => private_response(
+            json!({ "account_id": account_id, "restored": true }),
+            StatusCode::OK,
+        ),
+        Ok(false) => error(StatusCode::NOT_FOUND, "no_departure"),
+        Err(err) => departure_error(err),
+    }
+}
+
+/// Station #173: the admin restores a departed account before purge.
+async fn restore_departure_admin(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+    ApiPath(account_id): ApiPath<String>,
+) -> Response {
+    let (actor, now) = match admin(&state, &headers) {
+        Ok(admin) => admin,
+        Err(err) => return err.into_response(),
+    };
+    if !valid_account_id(&account_id) {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let result = restore_departure(&state.db_path, &account_id, &actor, now);
+    restore_response(&account_id, result)
+}
+
+/// Station #173: the account holder restores their own departed account
+/// before purge. The account's grants authorize nothing once it has
+/// departed, so this route does not ask for one: a paired device and the
+/// account's own mail credential are the authority (ADR-013 §4), with the
+/// same per-device lockout as the other holder routes.
+async fn restore_own_departure(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+    ApiPath(account_id): ApiPath<String>,
+    Json(body): Json<HolderBody>,
+) -> Response {
+    if let Err(response) = holder_gate(&state, &headers, &account_id, &body.password).await {
+        return *response;
+    }
+    let now = state.now();
+    let actor = match state.auth.authenticate(&headers, now) {
+        Ok(context) => format!("account_holder:{}", context.actor()),
+        Err(err) => return err.into_response(),
+    };
+    let result = restore_departure(&state.db_path, &account_id, &actor, now);
+    restore_response(&account_id, result)
 }
 
 async fn departure(
@@ -3177,6 +3286,306 @@ mod tests {
         assert_eq!(
             own(HeaderMap::new()).await.status(),
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // ------------------------------------------------------------ restore
+
+    fn restore_events(db: &Path) -> Vec<(String, String)> {
+        let connection = open(db).unwrap();
+        crate::devices::initialize_device_schema(&connection).unwrap();
+        let mut statement = connection
+            .prepare(
+                "SELECT actor, detail FROM device_events\n\
+                 WHERE event_type = 'account_departure_restored' ORDER BY event_id",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// Station #173 (owner answer Q21): a departed account gets its existing
+    /// grants back any time before purge, and only then.
+    #[test]
+    fn restore_brings_the_grants_back_between_departure_and_purge() {
+        let (root, db) = temp_db();
+        let perms = [AccountPermission::ContextRead];
+        store_grant(&db, "dev-1", "alice", &perms, 1_000).unwrap();
+        store_grant(&db, "dev-2", "alice", &perms, 1_000).unwrap();
+        assert_eq!(restore_departure(&db, "alice", "admin", 1_000), Ok(false));
+        set_departure(&db, "alice", 2_000, Some(7), "admin", 1_000).unwrap();
+
+        // Not passed yet: that is a cancel, not a restore.
+        assert_eq!(
+            restore_departure(&db, "alice", "admin", 1_999),
+            Err(DepartureError::NotPassed)
+        );
+        assert!(load_departure(&db, "alice").unwrap().is_some());
+
+        // Departed at 2_000: no grant authorizes; restore gives both back.
+        assert!(load_account_grants(&db, "dev-1", 2_000).unwrap().is_empty());
+        assert_eq!(restore_departure(&db, "alice", "admin", 2_000), Ok(true));
+        assert_eq!(load_departure(&db, "alice").unwrap(), None);
+        for device in ["dev-1", "dev-2"] {
+            let grants = load_account_grants(&db, device, 2_000).unwrap();
+            assert_eq!(grants.len(), 1, "{device}");
+        }
+        assert_eq!(
+            restore_events(&db),
+            vec![(
+                "admin".to_string(),
+                "alice departure_at_unix=2000 grace_days=7".to_string()
+            )]
+        );
+        // Nothing left to restore.
+        assert_eq!(restore_departure(&db, "alice", "admin", 2_001), Ok(false));
+
+        // The last second of grace still restores; at its end the purge is due.
+        let departure = set_departure(&db, "alice", 3_000, Some(7), "admin", 2_001).unwrap();
+        let end = departure.grace_ends_at_unix();
+        assert_eq!(
+            restore_departure(&db, "alice", "admin", end),
+            Err(DepartureError::PurgeDue)
+        );
+        assert!(load_departure(&db, "alice").unwrap().is_some());
+        assert_eq!(restore_events(&db).len(), 1);
+        assert_eq!(restore_departure(&db, "alice", "holder", end - 1), Ok(true));
+        assert_eq!(restore_events(&db).len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// With #551's tombstone: a purged account stays departed; restore
+    /// refuses it, and nothing of the purge is undone.
+    #[test]
+    fn a_purged_account_cannot_be_restored() {
+        let (root, db) = temp_db();
+        let end = departed_alice(&db);
+        assert_eq!(run_due_purges(&db, end).unwrap().len(), 1);
+        assert_eq!(
+            restore_departure(&db, "alice", "admin", end + DAY),
+            Err(DepartureError::PurgeDue)
+        );
+        assert!(load_departure(&db, "alice").unwrap().unwrap().departed(end));
+        assert!(load_account_devices(&db, "alice").unwrap().is_empty());
+        assert!(restore_events(&db).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Codex P2 on #559: a restore whose `now` is still in grace but that
+    /// reaches the database after the purge has started is refused, and the
+    /// purge still finishes.
+    #[test]
+    fn a_restore_after_the_purge_started_is_refused() {
+        let (root, db) = temp_db();
+        let end = departed_alice(&db);
+        assert_eq!(
+            advance_purge(&db, "alice", end).unwrap(),
+            Some(PurgeStage::Started)
+        );
+        assert_eq!(
+            restore_departure(&db, "alice", "admin", end - 1),
+            Err(DepartureError::PurgeDue)
+        );
+        assert!(load_departure(&db, "alice").unwrap().is_some());
+        assert!(restore_events(&db).is_empty());
+        let purged = run_due_purges(&db, end).unwrap();
+        assert_eq!(purged.len(), 1);
+        assert_eq!(purged[0].grants_removed, 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn restore_admin(
+        lab: &Lab,
+        headers: &HeaderMap,
+        account: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        body(
+            restore_departure_admin(
+                State(lab.state.clone()),
+                headers.clone(),
+                ApiPath(account.to_string()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn restore_own(
+        lab: &Lab,
+        headers: &HeaderMap,
+        account: &str,
+        password: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        body(
+            restore_own_departure(
+                State(lab.state.clone()),
+                headers.clone(),
+                ApiPath(account.to_string()),
+                Json(HolderBody {
+                    password: password.into(),
+                }),
+            )
+            .await,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn admin_restores_a_departed_account_over_http() {
+        let lab = lab(None, 1_000);
+        let (admin_id, admin_key) = lab.pair(7, &[StationPermission::StationAdmin]);
+        let (crew_id, crew_key) = lab.pair(8, &[StationPermission::StationStatusRead]);
+        let admin = lab.login(&admin_id, &admin_key);
+        store_grant(
+            &lab.db,
+            &crew_id,
+            "alice",
+            &[AccountPermission::ContextRead],
+            1_000,
+        )
+        .unwrap();
+
+        assert_eq!(
+            restore_admin(&lab, &admin, "alice").await,
+            (StatusCode::NOT_FOUND, json!({ "error": "no_departure" }))
+        );
+        assert_eq!(
+            restore_admin(&lab, &admin, "bad name").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            put_dep(&lab, &admin, "alice", 2_000, Some(7)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            restore_admin(&lab, &admin, "alice").await,
+            (
+                StatusCode::CONFLICT,
+                json!({ "error": "departure_not_passed" })
+            )
+        );
+
+        lab.clock.store(2_000, Ordering::SeqCst);
+        let admin = lab.login(&admin_id, &admin_key);
+        let crew = lab.login(&crew_id, &crew_key);
+        // Without station_admin: 403, and nothing changes.
+        assert_eq!(
+            restore_admin(&lab, &crew, "alice").await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(load_departure(&lab.db, "alice").unwrap().is_some());
+        let allowed = |headers: &HeaderMap| {
+            lab.state
+                .auth
+                .authenticate(headers, lab.now())
+                .unwrap()
+                .require_account("alice", AccountPermission::ContextRead)
+                .is_ok()
+        };
+        assert!(!allowed(&crew));
+        assert_eq!(
+            restore_admin(&lab, &admin, "alice").await,
+            (
+                StatusCode::OK,
+                json!({ "account_id": "alice", "restored": true })
+            )
+        );
+        // The same token works for the account again: the grant came back.
+        assert!(allowed(&crew));
+        let events = restore_events(&lab.db);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].0.contains(&admin_id), "{:?}", events[0]);
+
+        // At the end of grace the purge is due: 409, the departure stays.
+        assert_eq!(
+            put_dep(&lab, &admin, "alice", 2_000, Some(7)).await.0,
+            StatusCode::OK
+        );
+        lab.clock.store(2_000 + 7 * DAY, Ordering::SeqCst);
+        let admin = lab.login(&admin_id, &admin_key);
+        assert_eq!(
+            restore_admin(&lab, &admin, "alice").await,
+            (StatusCode::CONFLICT, json!({ "error": "purge_due" }))
+        );
+        assert!(load_departure(&lab.db, "alice").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_holder_restores_with_their_mail_credential() {
+        let addr = fake_imap("alice", "pw").await;
+        let lab = lab(Some(ImapVerifier { addr }), 1_000);
+        let (admin_id, admin_key) = lab.pair(9, &[StationPermission::StationAdmin]);
+        let (crew_id, crew_key) = lab.pair(10, &[]);
+        let (other_id, other_key) = lab.pair(11, &[]);
+        store_grant(
+            &lab.db,
+            &crew_id,
+            "alice",
+            &[AccountPermission::ContextRead],
+            1_000,
+        )
+        .unwrap();
+        let admin = lab.login(&admin_id, &admin_key);
+        assert_eq!(
+            put_dep(&lab, &admin, "alice", 2_000, Some(7)).await.0,
+            StatusCode::OK
+        );
+        let crew = lab.login(&crew_id, &crew_key);
+        // Before departure the holder cancels; restore says so.
+        assert_eq!(
+            restore_own(&lab, &crew, "alice", "pw").await,
+            (
+                StatusCode::CONFLICT,
+                json!({ "error": "departure_not_passed" })
+            )
+        );
+
+        lab.clock.store(2_000, Ordering::SeqCst);
+        let crew = lab.login(&crew_id, &crew_key);
+        let other = lab.login(&other_id, &other_key);
+        // A wrong password changes nothing.
+        assert_eq!(
+            restore_own(&lab, &crew, "alice", "wrong").await,
+            (
+                StatusCode::FORBIDDEN,
+                json!({ "error": "account_credential_rejected" })
+            )
+        );
+        assert!(load_departure(&lab.db, "alice").unwrap().is_some());
+        // No credential at all: 401.
+        assert_eq!(
+            restore_own(&lab, &HeaderMap::new(), "alice", "pw").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // The credential is the authority, not the old grant: a device that
+        // held none restores too. Its own access still needs a grant.
+        assert_eq!(
+            restore_own(&lab, &other, "alice", "pw").await,
+            (
+                StatusCode::OK,
+                json!({ "account_id": "alice", "restored": true })
+            )
+        );
+        assert_eq!(
+            load_account_grants(&lab.db, &crew_id, 2_000).unwrap().len(),
+            1
+        );
+        assert!(load_account_grants(&lab.db, &other_id, 2_000)
+            .unwrap()
+            .is_empty());
+        let events = restore_events(&lab.db);
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0].0.starts_with("account_holder:") && events[0].0.contains(&other_id),
+            "{:?}",
+            events[0]
+        );
+        // Restored, so nothing is left to restore.
+        assert_eq!(
+            restore_own(&lab, &crew, "alice", "pw").await,
+            (StatusCode::NOT_FOUND, json!({ "error": "no_departure" }))
         );
     }
 
