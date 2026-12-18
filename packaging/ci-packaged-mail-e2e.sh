@@ -11,7 +11,9 @@
 #
 # Then the reply goes the other way inside one call placed by A: A sends a
 # second message and pulls B's queued reply in the same OCP 0.2 session
-# (every call sends queued mail and pulls the peer's mail). The only lab
+# (every call sends queued mail and pulls the peer's mail). A second such
+# call is cut by SIGKILL to every Station service on both sides, which then
+# restart (station #201). The only lab
 # substitution is the modem: both Stations reach one disposable container
 # running the two pinned Mercury peers over a PulseAudio null-sink loop
 # (scripts/phase4i-mercury-docker-loop.sh), so the packaged oceanmail-mercury
@@ -301,6 +303,97 @@ ina sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep "call testb: "' 
 tail -n 2 "$EV/two-way-call.txt" | grep -q "pulled 1" || fail "A's call did not report pulling the reply"
 wait_for 120 "B moved the reply to sent after A's custody" queue_empty "$B" testa
 printf 'PASS (two-way): one call from A delivered %s to bob and pulled %s to alice\n' "$MSG2_ID" "$REPLY_ID"
+
+section "Kill -9 of every Station service during a two-way session"
+# Station #201 (pre-RF gate G-4, STO-6, ADR-010): SIGKILL every Station
+# service on both Stations (the OCP link, the Station service and Postfix)
+# while one call from A carries mail each way, then let them restart. No
+# item may be lost, none handed to Postfix twice, no custody given for an
+# item the far side did not hold, and the queues must drain by themselves.
+# The lab modem container is not a Station service and keeps running.
+K_ID="<packaged-e2e-kill-$RUN_ID@stationa.test>"
+K_REPLY_ID="<packaged-e2e-kill-reply-$RUN_ID@stationb.test>"
+KILL_AFTER_S="${KILL_AFTER_S:-4}"
+submit_big() { # container from to msgid subject tag: ~32 KiB, so the call lasts
+    {
+        printf 'From: <%s>\nTo: <%s>\nDate: %s\nMessage-ID: %s\nSubject: %s\n' "$2" "$3" "$(date -Ru)" "$4" "$5"
+        printf 'MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n'
+        printf 'OceanMail packaged-Station INTEGRATION test %s (%s).\nLab channel only. Not on air.\n' "$RUN_ID" "$6"
+        head -c 24576 /dev/urandom | base64 -w 76
+    } | docker exec -i "$1" /usr/sbin/sendmail -i -f "$2" "$3"
+}
+held_by() { # container msgid: the Station holds the mail (OCP store, Postfix queue or mailbox)
+    docker exec "$1" grep -rqsF "$2" "$SPOOL/in" /var/spool/postfix /var/mail
+}
+connects() { # container: link sessions opened since the last boot
+    docker exec "$1" sh -c 'journalctl -b -u oceanmail-ocp --no-pager -o cat | grep -c "CONNECTED "' || true
+}
+link_idle
+ina systemctl stop oceanmail-ocp.service
+submit_big "$B" bob@stationb.test alice@stationa.test "$K_REPLY_ID" "Kill -9 reply" kill-reply
+wait_for 60 "B queued the kill-test reply for A" queued "$B" testa 1
+submit_big "$A" alice@stationa.test bob@stationb.test "$K_ID" "Kill -9" kill
+wait_for 60 "A queued the kill-test message" queued "$A" testb 1
+ina sh -c "cd $SPOOL/out/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-a.txt"
+inb sh -c "cd $SPOOL/out/testa && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-b.txt"
+CONNECTS_BEFORE="$(connects "$A")"
+ina systemctl start oceanmail-ocp.service
+k_connected() { [ "$(connects "$A")" -gt "$CONNECTS_BEFORE" ]; }
+wait_for 120 "A's call to B connected" k_connected
+sleep "$KILL_AFTER_S"
+# The kill must land inside the session, or this section proves nothing.
+if inb grep -qsF "$K_ID" /var/mail/bob && ina grep -qsF "$K_REPLY_ID" /var/mail/alice; then
+    fail "the two-way call finished within ${KILL_AFTER_S}s of CONNECTED; lower KILL_AFTER_S"
+fi
+for c in "$A" "$B"; do
+    docker exec "$c" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service postfix@-.service
+done
+printf 'killed (SIGKILL) oceanmail-ocp, oceanmail-station and postfix@- on both Stations %ss after CONNECTED\n' \
+    "$KILL_AFTER_S" | tee "$EV/kill-moment.txt"
+# No false custody: whatever a sender has moved to sent/ (custody given),
+# the other Station already holds. The sender is read first, so a later
+# custody can only add to the receiver.
+k_custody() { # sender receiver peer msgid
+    if docker exec "$1" grep -rqsF "$4" "$SPOOL/sent/$3"; then
+        held_by "$2" "$4" || fail "custody recorded for $4 but the far Station does not hold it"
+        printf 'custody for %s given before the kill, and the far side holds it\n' "$4"
+    else
+        printf 'no custody for %s before the kill\n' "$4"
+    fi
+}
+{ k_custody "$A" "$B" testb "$K_ID"; k_custody "$B" "$A" testa "$K_REPLY_ID"; } | tee "$EV/kill-custody.txt"
+for c in "$A" "$B"; do
+    docker exec "$c" journalctl -b -u oceanmail-ocp --no-pager -o short-precise >"$EV/kill-ocp-journal-${c#om-e2e-}.txt" 2>&1 || true
+    # oceanmail-* units restart themselves (Restart=always); Postfix is started again.
+    docker exec "$c" systemctl reset-failed postfix@-.service >/dev/null 2>&1 || true
+    docker exec "$c" systemctl restart postfix@-.service
+done
+for c in "$A" "$B"; do
+    wait_for 60 "oceanmail-ocp restarted in $c" docker exec "$c" systemctl is-active --quiet oceanmail-ocp.service
+    wait_for 60 "Station service restarted in $c" docker exec "$c" curl -fsS http://127.0.0.1:8080/api/v1/health
+done
+wait_for "$SESSION_TIMEOUT" "far-side mailbox has $K_ID after the kill" inb grep -qF "$K_ID" /var/mail/bob
+wait_for "$SESSION_TIMEOUT" "A's mailbox has $K_REPLY_ID after the kill" ina grep -qF "$K_REPLY_ID" /var/mail/alice
+wait_for 120 "A's queue for B drained after the kill" queue_empty "$A" testb
+wait_for 120 "B's queue for A drained after the kill" queue_empty "$B" testa
+# No duplicate hand-off: each message reached Postfix and the mailbox once.
+k_once() { # container mailbox msgid
+    local n q
+    n="$(docker exec "$1" grep -cF "Message-ID: $3" "$2" || true)"
+    [ "$n" = 1 ] || fail "$3 is in $2 $n times, expected once"
+    q="$(docker exec "$1" sh -c 'journalctl --no-pager -o cat 2>/dev/null; cat /var/log/mail.log 2>/dev/null; true' \
+        | grep -F "message-id=$3" | sed -n 's/^\(.*[: ]\)\{0,1\}\([0-9A-Za-z]\{5,\}\): message-id=.*/\2/p' | sort -u | wc -l)"
+    [ "$q" = 1 ] || fail "$3 entered Postfix $q times on the receiving Station, expected once"
+    printf '%s: once in %s, one Postfix queue ID\n' "$3" "$2"
+}
+{ k_once "$B" /var/mail/bob "$K_ID"; k_once "$A" /var/mail/alice "$K_REPLY_ID"; } | tee "$EV/kill-once.txt"
+# No lost or changed item: the queued item is the one now in sent/.
+ina sh -c "cd $SPOOL/sent/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-sent-a.txt"
+inb sh -c "cd $SPOOL/sent/testa && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-sent-b.txt"
+grep -qFf "$EV/kill-queued-a.txt" "$EV/kill-sent-a.txt" || fail "A's queued item changed or was lost across the kill"
+grep -qFf "$EV/kill-queued-b.txt" "$EV/kill-sent-b.txt" || fail "B's queued item changed or was lost across the kill"
+printf 'PASS: kill -9 of every Station service mid-session: no item lost, none handed to Postfix twice,\n'
+printf '      no false custody, and both queues drained after the services restarted\n'
 
 section "Refusals"
 if ina /usr/bin/oceanmail-ocp enqueue "$SPOOL" nopeer alice@stationa.test bob@stationb.test </dev/null 2>"$EV/enqueue-refused.txt"; then
