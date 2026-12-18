@@ -307,7 +307,8 @@ pub struct EvidenceTrail {
 const TRAIL_NOTE: &str = "Each step is filled only from its own recorded evidence. An empty step means \
 no record, never 'probably happened'. Postfix departure is not transmission; process success is not \
 receipt; far-side mailbox receipt is not human reading. OCP steps are joined by Message-ID \
-(a correlation key, not proof of identity) and by fingerprint.";
+(a correlation key, not proof of identity), by the Postfix queue id oceanmail-ocp enqueue recorded \
+within the arrival window, and by fingerprint.";
 
 #[derive(Clone, Copy)]
 enum Recorder {
@@ -453,8 +454,9 @@ fn ocp_trail_step(
     kind: OcpKind,
     ocp: &OcpSpoolScan,
     matched: &[&OcpRecord],
-    message_id: &str,
+    key: &OcpKey,
 ) -> TrailStep {
+    let message_id = key.message_id;
     let fills = |r: &OcpRecord| {
         !r.conflicts_with(message_id) && (!kind.is_custody() || r.status == Some(OCP_STATUS_STORED))
     };
@@ -477,7 +479,7 @@ fn ocp_trail_step(
         records: of_kind
             .iter()
             .filter(|r| recorded || r.conflicts_with(message_id))
-            .map(|r| r.trail_json(message_id))
+            .map(|r| r.trail_json(key))
             .collect(),
     }
 }
@@ -488,11 +490,15 @@ const OCP_ONLY_NOTE: &str = "No Postfix observation is recorded for this Message
 /// recorded for it. `None` when no OCP step has a record. Never used on the
 /// per-account routes: spool records carry no account binding.
 pub fn ocp_spool_only_trail(ocp: &OcpSpoolScan, message_id: &str) -> Option<Value> {
-    let matched = ocp.matches(Some(message_id));
+    let key = OcpKey {
+        message_id,
+        queue: None,
+    };
+    let matched = ocp.matches(&key);
     let steps: Vec<TrailStep> = SPECS
         .iter()
         .filter_map(|spec| match spec.recorder {
-            Recorder::Ocp(kind) => Some(ocp_trail_step(spec, kind, ocp, &matched, message_id)),
+            Recorder::Ocp(kind) => Some(ocp_trail_step(spec, kind, ocp, &matched, &key)),
             _ => None,
         })
         .collect();
@@ -525,9 +531,10 @@ pub fn load_evidence_trail_with_ocp(
     if !table_present(connection, "observed_outbound_jobs")? {
         return Ok(None);
     }
-    let job: Option<(String, i64, String, String, i64)> = db(connection
+    let job: Option<(String, i64, String, String, i64, i64)> = db(connection
         .query_row(
-            "SELECT queue_id, first_seen_at_unix, sender, recipients_json, present_in_postfix\n\
+            "SELECT queue_id, first_seen_at_unix, sender, recipients_json, present_in_postfix,\n\
+                    arrival_time_unix\n\
              FROM observed_outbound_jobs WHERE observation_id = ?1",
             params![observation_id],
             |row| {
@@ -537,11 +544,12 @@ pub fn load_evidence_trail_with_ocp(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional())?;
-    let Some((queue_id, first_seen, sender, recipients_json, present)) = job else {
+    let Some((queue_id, first_seen, sender, recipients_json, present, arrival)) = job else {
         return Ok(None);
     };
     let message_id = if table_present(connection, "observed_message_identities")? {
@@ -556,17 +564,30 @@ pub fn load_evidence_trail_with_ocp(
         None
     };
 
-    let ocp_matches = ocp.matches(message_id.as_deref());
+    // Station #113: join on the Postfix queue id (and arrival window) that
+    // `enqueue` recorded, and on the Message-ID when one is recorded. Other
+    // jobs with the same queue id make an overlapping record ambiguous.
+    let other_arrivals: Vec<i64> = {
+        let mut stmt = db(connection.prepare(
+            "SELECT arrival_time_unix FROM observed_outbound_jobs\n\
+             WHERE queue_id = ?1 AND observation_id != ?2",
+        ))?;
+        let rows = db(stmt.query_map(params![queue_id, observation_id], |row| row.get(0)))?;
+        db(rows.collect::<Result<Vec<i64>, _>>())?
+    };
+    let key = OcpKey {
+        message_id: message_id.as_deref().unwrap_or(""),
+        queue: Some(QueueKey {
+            queue_id: queue_id.as_str(),
+            arrival,
+            other_arrivals: &other_arrivals,
+        }),
+    };
+    let ocp_matches = ocp.matches(&key);
     let mut steps = Vec::with_capacity(SPECS.len());
     for spec in SPECS {
         if let Recorder::Ocp(kind) = spec.recorder {
-            steps.push(ocp_trail_step(
-                spec,
-                kind,
-                ocp,
-                &ocp_matches,
-                message_id.as_deref().unwrap_or(""),
-            ));
+            steps.push(ocp_trail_step(spec, kind, ocp, &ocp_matches, &key));
             continue;
         }
         let table_present_now = match spec.recorder {
@@ -872,6 +893,9 @@ pub const MAX_OCP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_OCP_LINES: usize = 20_000;
 /// Same cap the OCP daemon applies to `message_id` (#95).
 const MAX_OCP_MESSAGE_ID_BYTES: usize = 998;
+/// Longest Postfix queue id a spool record may carry (station #113; the
+/// same bound as `oceanmail-ocp enqueue --queue-id`).
+const MAX_QUEUE_ID_BYTES: usize = 32;
 const MAX_OCP_FIELD_BYTES: usize = 256;
 const OCP_STATUS_STORED: u8 = 0;
 
@@ -923,27 +947,88 @@ pub struct OcpRecord {
     /// Custody records only (ADR-026 §6). A record written before station
     /// #311, or with an unreadable field, is unauthenticated.
     peer_auth: Option<PeerAuthStatus>,
+    /// `custody-received.jsonl` only (station #113): the Postfix queue id
+    /// `enqueue` was given, and when it queued the item.
+    queue_id: Option<String>,
+    enqueued_at_unix: Option<i64>,
     ts: f64,
+}
+
+/// What a lookup joins spool records on: the observation's Message-ID (may
+/// be empty: none recorded) and, for an observation, its Postfix queue id,
+/// its arrival time and the arrival times of the other observed jobs with
+/// the same queue id (station #113).
+#[derive(Clone, Copy)]
+struct OcpKey<'a> {
+    message_id: &'a str,
+    queue: Option<QueueKey<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct QueueKey<'a> {
+    queue_id: &'a str,
+    arrival: i64,
+    /// Other observed jobs that Postfix gave the same queue id.
+    other_arrivals: &'a [i64],
+}
+
+/// `at` lies in the arrival window of a job that arrived at `arrival`: the
+/// window submission binding uses.
+fn in_arrival_window(at: i64, arrival: i64) -> bool {
+    at >= arrival - crate::submission::WINDOW_BEFORE_ARRIVAL
+        && at <= arrival + crate::submission::WINDOW_AFTER_ARRIVAL
+}
+
+impl OcpKey<'_> {
+    /// The record names this observation's queue id, and `enqueue` queued it
+    /// inside this observation's arrival window and no other observed job's
+    /// with that queue id: Postfix reuses queue ids, and a record two jobs
+    /// could own joins neither (as in submission binding). A record without
+    /// an enqueue time never joins: no guessing.
+    fn queue_match(&self, r: &OcpRecord) -> bool {
+        let Some(q) = self.queue else {
+            return false;
+        };
+        r.queue_id.as_deref() == Some(q.queue_id)
+            && r.enqueued_at_unix.is_some_and(|at| {
+                in_arrival_window(at, q.arrival)
+                    && !q.other_arrivals.iter().any(|a| in_arrival_window(at, *a))
+            })
+    }
+    fn message_id_match(&self, r: &OcpRecord) -> bool {
+        !self.message_id.is_empty() && r.message_id.as_deref() == Some(self.message_id)
+    }
 }
 
 impl OcpRecord {
     /// True when this record names a Message-ID other than the one asked
-    /// for. Such a record can only have been joined through its fingerprint,
-    /// and it is evidence about a message that calls itself something else.
+    /// for. Such a record can only have been joined through its fingerprint
+    /// or queue id, and it is evidence about a message that calls itself
+    /// something else. Without a Message-ID to compare, nothing conflicts.
     fn conflicts_with(&self, message_id: &str) -> bool {
-        self.message_id
-            .as_deref()
-            .is_some_and(|own| own != message_id)
+        !message_id.is_empty()
+            && self
+                .message_id
+                .as_deref()
+                .is_some_and(|own| own != message_id)
     }
 
-    /// `message_id` is the key the lookup used. A record that carries a
-    /// different (or no) Message-ID was matched through its fingerprint.
-    fn trail_json(&self, message_id: &str) -> Value {
+    /// `key` is what the lookup joined on. A record that matches neither the
+    /// Message-ID nor the queue id was matched through its fingerprint.
+    fn trail_json(&self, key: &OcpKey) -> Value {
+        let message_id = key.message_id;
+        let joined_by = if key.message_id_match(self) {
+            "message_id"
+        } else if key.queue_match(self) {
+            "queue_id"
+        } else {
+            "fingerprint"
+        };
         let mut v = json!({
             "observed_at_unix": self.ts.floor() as i64,
             "fp": self.fp,
             "evidence_source": format!("ocp-spool:{}", self.kind.file_name()),
-            "joined_by": if self.message_id.as_deref() == Some(message_id) { "message_id" } else { "fingerprint" },
+            "joined_by": joined_by,
         });
         if let Some(peer) = &self.peer {
             v["peer"] = json!(peer);
@@ -1051,24 +1136,22 @@ impl OcpSpoolScan {
         }
     }
 
-    /// Records for one message: those carrying its Message-ID, plus records
-    /// of any kind with a fingerprint seen on one of those. Without a
-    /// Message-ID there is no key, so nothing matches. A fingerprint-joined
-    /// record may name a different Message-ID; `ocp_trail_step` keeps such a
-    /// record from filling a step.
-    fn matches(&self, message_id: Option<&str>) -> Vec<&OcpRecord> {
-        let Some(message_id) = message_id else {
-            return Vec::new();
-        };
+    /// Records for one message: those carrying its Message-ID or (station
+    /// #113) its Postfix queue id inside the arrival window, plus records of
+    /// any kind with a fingerprint seen on one of those. Without either key
+    /// nothing matches. A fingerprint-joined record may name a different
+    /// Message-ID; `ocp_trail_step` keeps such a record from filling a step.
+    fn matches(&self, key: &OcpKey) -> Vec<&OcpRecord> {
+        let anchor = |r: &OcpRecord| key.message_id_match(r) || key.queue_match(r);
         let fps: HashSet<&str> = self
             .records
             .iter()
-            .filter(|r| r.message_id.as_deref() == Some(message_id))
+            .filter(|r| anchor(r))
             .map(|r| r.fp.as_str())
             .collect();
         self.records
             .iter()
-            .filter(|r| r.message_id.as_deref() == Some(message_id) || fps.contains(r.fp.as_str()))
+            .filter(|r| anchor(r) || fps.contains(r.fp.as_str()))
             .collect()
     }
 }
@@ -1266,6 +1349,26 @@ fn parse_ocp_line(line: &[u8], kind: OcpKind) -> Option<OcpRecord> {
             auth => auth,
         }
     });
+    // Station #113: only custody-received records carry these. An unusable
+    // value drops the field (no queue-id join), not the record.
+    let (queue_id, enqueued_at_unix) = if kind == OcpKind::CustodyReceived {
+        (
+            object
+                .get("queue_id")
+                .and_then(Value::as_str)
+                .filter(|q| {
+                    (1..=MAX_QUEUE_ID_BYTES).contains(&q.len())
+                        && q.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                .map(str::to_string),
+            object
+                .get("enqueued_at_unix")
+                .and_then(Value::as_u64)
+                .and_then(|t| i64::try_from(t).ok()),
+        )
+    } else {
+        (None, None)
+    };
     Some(OcpRecord {
         kind,
         fp: fp.to_ascii_lowercase(),
@@ -1273,6 +1376,8 @@ fn parse_ocp_line(line: &[u8], kind: OcpKind) -> Option<OcpRecord> {
         peer,
         status,
         peer_auth,
+        queue_id,
+        enqueued_at_unix,
         ts,
     })
 }
@@ -1532,6 +1637,14 @@ async fn outbound_queue_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lookup key with only a Message-ID (the vessel-wide spool lookup).
+    fn mid_key(message_id: &str) -> OcpKey<'_> {
+        OcpKey {
+            message_id,
+            queue: None,
+        }
+    }
     use crate::radio_observer::RadioObservation;
     use axum::http::{header, HeaderValue};
     use std::{fs, sync::Arc};
@@ -2076,8 +2189,8 @@ mod tests {
         let scan = scan_ocp_spool(&dir);
         let s = scan.summary(OcpKind::CustodyReceived);
         assert_eq!((s.records, s.malformed_lines), (3, 0));
-        assert_eq!(scan.matches(Some("<a\tb@x>")).len(), 1);
-        assert_eq!(scan.matches(Some(&long)).len(), 0);
+        assert_eq!(scan.matches(&mid_key("<a\tb@x>")).len(), 1);
+        assert_eq!(scan.matches(&mid_key(&long)).len(), 0);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2218,7 +2331,7 @@ mod tests {
             let line = v.to_string();
             parse_ocp_line(line.as_bytes(), kind)
                 .unwrap()
-                .trail_json(MID)
+                .trail_json(&mid_key(MID))
         };
         let authed = || json!({"peer_auth": "authenticated(wkrp-2026)"});
         let plain = || json!({"peer_auth": "unauthenticated"});
@@ -2306,7 +2419,7 @@ mod tests {
         .to_string();
         let r = parse_ocp_line(line.as_bytes(), Received)
             .unwrap()
-            .trail_json(MID);
+            .trail_json(&mid_key(MID));
         assert_eq!(
             r["custody_text"],
             "custody accepted by the peer holding link key k1 (authenticated)"
@@ -2318,9 +2431,143 @@ mod tests {
         .to_string();
         let r = parse_ocp_line(line.as_bytes(), OcpKind::HandedToPostfix)
             .unwrap()
-            .trail_json(MID);
+            .trail_json(&mid_key(MID));
         assert!(r.get("peer_auth").is_none());
         assert!(r.get("custody_text").is_none());
+    }
+
+    /// Station #113: with no Message-ID recorded, an observation joins its
+    /// OCP item through the Postfix queue id `enqueue` recorded, inside the
+    /// arrival window; a reused queue id outside it joins nothing; a record
+    /// without a queue id (or without an enqueue time) joins nothing.
+    #[test]
+    fn trail_joins_ocp_records_by_queue_id_in_the_arrival_window() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        let at = 1_700_000_000_i64; // insert_job's arrival time, queue id ABC123
+        let rec = |fp: &str, extra: Value| {
+            let mut v = json!({"peer": "stationb", "name": "q", "fp": fp, "status": 0,
+                               "ts": (at + 600) as f64});
+            if let Value::Object(m) = extra {
+                for (k, x) in m {
+                    v[k] = x;
+                }
+            }
+            v.to_string()
+        };
+        let connection = Connection::open(&db).unwrap();
+        full_schema(&connection);
+        insert_job(&connection, 0);
+        let received = |lines: &[String]| {
+            write_lines(&dir, "custody-received.jsonl", lines);
+            let trail = load_evidence_trail_with_ocp(&connection, OBS, &scan_ocp_spool(&dir))
+                .unwrap()
+                .unwrap();
+            assert!(trail.message_id.is_none());
+            let step = step(&trail, "ocp_custody_received_by_next_hop");
+            (step.recorded, step.records.clone())
+        };
+
+        // Hit: same queue id, queued 10 s after arrival.
+        let (recorded, records) = received(&[
+            rec(
+                "ee55",
+                json!({"queue_id": "ABC123", "enqueued_at_unix": at + 10}),
+            ),
+            rec(
+                "ff66",
+                json!({"queue_id": "XYZ789", "enqueued_at_unix": at + 10}),
+            ),
+        ]);
+        assert!(recorded);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["fp"], "ee55");
+        assert_eq!(records[0]["joined_by"], "queue_id");
+        // The window's edges are the submission binding's.
+        for edge in [
+            at - crate::submission::WINDOW_BEFORE_ARRIVAL,
+            at + crate::submission::WINDOW_AFTER_ARRIVAL,
+        ] {
+            let (recorded, _) = received(&[rec(
+                "ee55",
+                json!({"queue_id": "ABC123", "enqueued_at_unix": edge}),
+            )]);
+            assert!(recorded, "{edge}");
+        }
+
+        // Postfix reused the queue id hours later: not this observation.
+        for outside in [
+            at - crate::submission::WINDOW_BEFORE_ARRIVAL - 1,
+            at + crate::submission::WINDOW_AFTER_ARRIVAL + 1,
+            at + 7 * 24 * 3600,
+        ] {
+            let (recorded, records) = received(&[rec(
+                "ee55",
+                json!({"queue_id": "ABC123", "enqueued_at_unix": outside}),
+            )]);
+            assert!(!recorded && records.is_empty(), "{outside}");
+        }
+
+        // No queue id, a malformed one, or no enqueue time: no OCP steps, no
+        // guessing from the arrival time alone.
+        for extra in [
+            json!({}),
+            json!({"queue_id": "ABC123"}),
+            json!({"queue_id": "ABC-123", "enqueued_at_unix": at}),
+            json!({"queue_id": 7, "enqueued_at_unix": at}),
+        ] {
+            let (recorded, records) = received(&[rec("ee55", extra.clone())]);
+            assert!(!recorded && records.is_empty(), "{extra}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Station #113 review (B1): Postfix reused queue id ABC123 for a second
+    /// job 1000 s after the first. A record queued inside both arrival
+    /// windows could belong to either job, so it joins neither; one inside
+    /// only the second job's window joins that job alone.
+    #[test]
+    fn a_queue_id_record_two_jobs_could_own_joins_neither() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        let at = 1_700_000_000_i64;
+        let obs2 = "station-a:postfix:ABC123:1700001000";
+        let connection = Connection::open(&db).unwrap();
+        full_schema(&connection);
+        insert_job(&connection, 0);
+        connection
+            .execute(
+                "INSERT INTO observed_outbound_jobs VALUES (?1, 'ABC123', ?2, 1100, 1110,\n\
+                 'deferred', 'deferred', 'carol@a.test', 10, '[{\"address\":\"dan@b.test\"}]', 0, NULL)",
+                params![obs2, at + 1000],
+            )
+            .unwrap();
+        let rec = |fp: &str, enqueued: i64| {
+            json!({"peer": "stationb", "name": "q", "fp": fp, "status": 0, "ts": (at + 5000) as f64,
+                   "queue_id": "ABC123", "enqueued_at_unix": enqueued})
+            .to_string()
+        };
+        let custody = |obs: &str, lines: &[String]| {
+            write_lines(&dir, "custody-received.jsonl", lines);
+            let trail = load_evidence_trail_with_ocp(&connection, obs, &scan_ocp_spool(&dir))
+                .unwrap()
+                .unwrap();
+            let step = step(&trail, "ocp_custody_received_by_next_hop");
+            (step.recorded, step.records.len())
+        };
+        // In both windows: ambiguous, so neither observation shows custody.
+        let both = [rec("ee55", at + 1010)];
+        assert_eq!(custody(OBS, &both), (false, 0));
+        assert_eq!(custody(obs2, &both), (false, 0));
+        // Inside only the second job's window (over an hour after the first).
+        let second = [rec("ff66", at + 3700)];
+        assert_eq!(custody(OBS, &second), (false, 0));
+        assert_eq!(custody(obs2, &second), (true, 1));
+        // Inside only the first job's window (before the second arrived).
+        let first = [rec("aa77", at + 10)];
+        assert_eq!(custody(OBS, &first), (true, 1));
+        assert_eq!(custody(obs2, &first), (false, 0));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2563,7 +2810,7 @@ mod tests {
         // Not read: no count, no record, no step.
         assert!(!scan.summary(OcpKind::CustodyGiven).file_present);
         assert_eq!(scan.summary(OcpKind::CustodyGiven).records, 0);
-        assert!(scan.matches(Some(MID)).is_empty());
+        assert!(scan.matches(&mid_key(MID)).is_empty());
         assert!(ocp_spool_only_trail(&scan, MID).is_none());
 
         let value = link(state.clone()).await;
