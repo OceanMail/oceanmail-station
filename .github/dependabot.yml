@@ -1,0 +1,37 @@
+# Dependency and action-pin updates as PRs (station #147). No auto-merge:
+# each Dependabot PR goes through the normal review and required checks
+# (RULES.md 5), like any other PR.
+version: 2
+updates:
+  # Root Cargo workspace (station and ocp). ocp/fuzz is its own workspace
+  # and is not covered here.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      cargo:
+        patterns: ["*"]
+        # Exact pins are upgraded deliberately (Cargo.toml, ocp/Cargo.toml):
+        # liblzma keeps xz bytes stable (ADR-014), reed-solomon-simd has one
+        # maintainer (ADR-028). They come as their own PRs, outside the group.
+        exclude-patterns:
+          - liblzma
+          - reed-solomon-simd
+    commit-message:
+      prefix: "deps(cargo)"
+  # Workflow actions. Actions stay pinned by full SHA (docs/PUBLIC_CI.md):
+  # Dependabot bumps the SHA and the version comment next to it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "deps(actions)"
