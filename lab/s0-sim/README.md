@@ -143,12 +143,29 @@ job=c4-rust  c4_impls=["rust"]  c4_scenarios=["good medium 3 0.5 small"]
 c4_seeds=1 2 3  c4_args=--drop-hop 1
 ```
 
+Profile change during a run (station #216, gate SIM-4): `arm_c4.py
+--profile-change poor@0.3,good@0.7` starts on `--profile` and switches every
+link to `poor` once the first hop's receiver has been handed 30% of the object
+bytes, then back at 70% (shares counted as for `--blackouts`; each change
+needs a higher share and another profile). s0sim's control command `profile
+NAME [No]` does the switch between two 20 ms blocks: watterson_test takes its
+preset and No on the command line, so each channel model is restarted with a
+fresh seed (the same every run), and the fading state starts again at the
+change. A blackout in progress carries on. The result records the plan in
+`profile_schedule`, what fired in `profile_changes`, and the sim's block for
+each in `profile_changes_sim`; the run id gets `-pc-poor30-good70`. If spelling the plan out would make the run directory's control socket path longer than AF_UNIX allows (107 bytes), the run id gets `-pc` and 10 hex digits of the plan's SHA-256 instead; `profile_schedule` in the result still gives the plan.
+`summarize.py` keeps these runs out of the clean-run tables and lists them in
+their own table, with `profile_plan` and `profile_changes_fired` in the CSV.
+Gate OCP-3 (b), 5 seeds: `job=c4-rust` with
+`c4_scenarios=["good attach 1 -"]`, `c4_seeds=1 2 3 4 5` and
+`c4_args=--profile-change poor@0.3,good@0.7`. SIMULATOR evidence only.
+
 CMP-7, v2 against v1 item bytes (station #567): `arm_c4.py --item-format
 mail-v1` sends `OCEANMAIL-MAIL 1` items (the message as it is) with the same
 header as `--item-format mail-v2`, so only the body differs. Run the same
 scenarios and seeds once with each. `summarize.py` then adds a CMP-7 table
 per arm, profile and workload: the mean bytes of the items delivered in
-clean runs (no drop, blackouts or delay), from `cmp4_check`, for v1 and v2,
+clean runs (no drop, blackouts, profile change or delay), from `cmp4_check`, for v1 and v2,
 the drop, and PASS when v2 is at least 30% smaller. The CSV gains
 `item_format`, `delivered_items` and `delivered_item_bytes`, and the
 clean-run and mixed-workload tables list mail-item runs apart

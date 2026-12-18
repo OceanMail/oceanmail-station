@@ -113,6 +113,16 @@ class Summary(unittest.TestCase):
         self.assertIn("| C4-OCP-0.2 | moderate | small | 1 | 50% | 1000 | 1 | 50% | 500 | 50.0% | PASS |",
                       self.cmp7(md))
 
+    def test_a_profile_change_run_is_not_a_cmp7_run(self):
+        # main skips a profile-change run as not clean (station #216); CMP-7
+        # must too, or it is averaged in (#571 review)
+        changed = result("v2-pc", "mail-v2", 2, [(5, True)])
+        changed["profile_schedule"] = [{"profile": "poor", "at": 0.3}]
+        md, _ = self.run_summarize([result("v1", "mail-v1", 1, [(1000, True)]),
+                                    result("v2", "mail-v2", 1, [(500, True)]), changed])
+        self.assertIn("| C4-OCP-0.2 | moderate | small | 1 | 100% | 1000 | 1 | 100% | 500 | 50.0% | PASS |",
+                      self.cmp7(md))
+
     def test_partial_completion_is_named_under_the_table(self):
         md, _ = self.run_summarize([
             result("v1", "mail-v1", 1, [(1000, True), (99999, False)]),
