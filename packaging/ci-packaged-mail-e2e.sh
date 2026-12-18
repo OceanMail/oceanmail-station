@@ -203,12 +203,13 @@ printf 'PASS: packaged oceanmail-ocp services connected to the lab modem\n'
 # One TNC client per Station answers and places calls. Each session's end
 # is logged as "teardown:"; wait until every CONNECTED has its teardown.
 # Counted per boot (-b): the journal is persistent across the power cut.
+# And since the unit's last start: a link cut by SIGKILL (station #201)
+# never logs its teardown.
 link_idle() {
     local c
     for c in "$A" "$B"; do
-        # shellcheck disable=SC2016 # expanded by the container's sh, not here
         wait_for 120 "oceanmail-ocp in $c finished the previous link" docker exec "$c" sh -c \
-            '[ "$(journalctl -b -u oceanmail-ocp --no-pager -o cat | grep -c "CONNECTED ")" -le "$(journalctl -b -u oceanmail-ocp --no-pager -o cat | grep -c "teardown:")" ]'
+            'journalctl -b -u oceanmail-ocp --no-pager -o cat | awk "/Starting oceanmail-ocp.service/ { c = 0; t = 0 } /CONNECTED / { c++ } /teardown:/ { t++ } END { exit !(c <= t) }"'
     done
     sleep 10 # the lab modem needs ~10 s to tear a link down
 }
@@ -338,7 +339,7 @@ wait_for 60 "B queued the kill-test reply for A" queued "$B" testa 1
 submit_big "$A" alice@stationa.test bob@stationb.test "$K_ID" "Kill -9" kill
 wait_for 60 "A queued the kill-test message" queued "$A" testb 1
 PF_A="$(pf_unit "$A")"; PF_B="$(pf_unit "$B")"
-[ -n "$PF_A" ] && [ -n "$PF_B" ] || fail "no Postfix master process found"
+if [ -z "$PF_A" ] || [ -z "$PF_B" ]; then fail "no Postfix master process found"; fi
 printf 'Postfix master unit: %s (A), %s (B)\n' "$PF_A" "$PF_B" | tee "$EV/kill-postfix-unit.txt"
 ina sh -c "cd $SPOOL/out/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-a.txt"
 inb sh -c "cd $SPOOL/out/testa && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-b.txt"
