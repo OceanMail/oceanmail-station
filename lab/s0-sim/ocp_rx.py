@@ -127,7 +127,8 @@ def split(data):
     parse with tags), "role" ("caller" or "responder", from whether the frame
     after HELLO is the untagged OFFER, for a 0.3 stream; else None), "tags",
     "hello_bytes" (the framed HELLO), "hello_ext_bytes" (its handshake fields)
-    and "ok" (False: the stream did not parse either way)."""
+    and "ok" (False: the stream did not parse either way, or its HELLO
+    frame is not a well-formed HELLO)."""
     plain = _split(data, None)
     info = {"version_03": False, "role": None, "tags": 0, "hello_bytes": None,
             "hello_ext_bytes": 0, "ok": plain[3]}
@@ -137,7 +138,12 @@ def split(data):
     hello = hello_fields(fs[0][1])
     _, hj = _varint(data, 1)  # parsed once already by _split: cannot raise
     info["hello_bytes"] = hj + len(fs[0][1])
-    if not hello or not hello["ext_bytes"] or (0, 3) not in hello["versions"]:
+    if hello is None:
+        # A HELLO frame whose body is not a well-formed HELLO: the capture is
+        # corrupt, not a valid session (station Q28, #493 review).
+        info["ok"] = False
+        return plain[0], plain[1], info
+    if not hello["ext_bytes"] or (0, 3) not in hello["versions"]:
         return plain[0], plain[1], info
     # This side offered 0.3. Try the caller's layout (OFFER untagged), then
     # the responder's; fall back to no tags (the peer did not take 0.3).
