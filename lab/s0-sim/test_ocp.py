@@ -389,13 +389,32 @@ class ReceiverAccounting(unittest.TestCase):
 
     def test_corrupt_hello_does_not_abort_the_count(self):
         # a HELLO whose capabilities count varint runs past 63 bits: hello_fields
-        # says "not a HELLO" instead of raising out of split (station #250)
+        # says "not a HELLO" instead of raising out of split (station #250),
+        # and the capture counts as corrupt, one parse error (Q28)
         body = b"OCP" + bytes([1, 0, 2]) + b"\xff" * 10 + b"\x01"
         raw = bytes([0x01, len(body)]) + body
         self.assertIsNone(ocp_rx.hello_fields(body))
         fs, tail, info = ocp_rx.split(raw)
         self.assertEqual(len(fs), 1)
-        self.assertEqual(ocp_rx.resent_item_bytes([self.cap(raw)])["parse_errors"], 0)
+        self.assertFalse(info["ok"])
+        self.assertEqual(ocp_rx.resent_item_bytes([self.cap(raw)])["parse_errors"], 1)
+
+    def test_malformed_hello_is_a_parse_error_and_the_next_capture_counts(self):
+        # Q28: a malformed HELLO marks only its own capture corrupt; the good
+        # capture after it is still counted by every reader
+        d = os.urandom(300)
+        good = self.cap(hello("N0", 1, 0) + offer([d]) + item(0, 0, d) + msg(END))
+        for body in (b"OCP" + bytes([1, 0, 2]) + b"\xff" * 10 + b"\x01",  # caps varint too long
+                     b"OCP" + bytes([5, 0, 2]),  # version list past the body
+                     b"XYZ" + bytes([1, 0, 2, 0, 0, 0, 0])):  # not "OCP"
+            bad = self.cap(bytes([0x01, len(body)]) + body + offer([d]) + item(0, 0, d) + msg(END))
+            r = ocp_rx.resent_item_bytes([bad, good])
+            self.assertEqual(r["parse_errors"], 1, body)
+            self.assertEqual(r["sessions"], 2, body)  # as in the #250 test
+            self.assertEqual(r["unique_item_bytes_received"], 300, body)
+            self.assertEqual(ocp_rx.auth_cost([bad, good])["parse_errors"], 1, body)
+            self.assertEqual(arm_c4.progress_frames([bad, good])["parse_errors"], 1, body)
+            self.assertEqual(arm_c4.resume_points([bad, good])["parse_errors"], 1, body)
 
     def test_proxy_captures_down_bytes_per_connection(self):
         srv = socket.socket()

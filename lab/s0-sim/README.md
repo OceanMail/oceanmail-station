@@ -143,6 +143,23 @@ job=c4-rust  c4_impls=["rust"]  c4_scenarios=["good medium 3 0.5 small"]
 c4_seeds=1 2 3  c4_args=--drop-hop 1
 ```
 
+Profile change during a run (station #216, gate SIM-4): `arm_c4.py
+--profile-change poor@0.3,good@0.7` starts on `--profile` and switches every
+link to `poor` once the first hop's receiver has been handed 30% of the object
+bytes, then back at 70% (shares counted as for `--blackouts`; each change
+needs a higher share and another profile). s0sim's control command `profile
+NAME [No]` does the switch between two 20 ms blocks: watterson_test takes its
+preset and No on the command line, so each channel model is restarted with a
+fresh seed (the same every run), and the fading state starts again at the
+change. A blackout in progress carries on. The result records the plan in
+`profile_schedule`, what fired in `profile_changes`, and the sim's block for
+each in `profile_changes_sim`; the run id gets `-pc-poor30-good70`. If spelling the plan out would make the run directory's control socket path longer than AF_UNIX allows (107 bytes), the run id gets `-pc` and 10 hex digits of the plan's SHA-256 instead; `profile_schedule` in the result still gives the plan.
+`summarize.py` keeps these runs out of the clean-run tables and lists them in
+their own table, with `profile_plan` and `profile_changes_fired` in the CSV.
+Gate OCP-3 (b), 5 seeds: `job=c4-rust` with
+`c4_scenarios=["good attach 1 -"]`, `c4_seeds=1 2 3 4 5` and
+`c4_args=--profile-change poor@0.3,good@0.7`. SIMULATOR evidence only.
+
 Added one-way delay (station #326, gate OCP-5): `arm_c4.py
 --one-way-delay-s D` passes D to s0sim (`S0_ONE_WAY_DELAY_S`, gate SIM-2), so
 every link carries an extra D seconds one way (whole 20 ms blocks); the run
