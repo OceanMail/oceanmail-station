@@ -325,6 +325,9 @@ submit_big() { # container from to msgid subject tag: ~32 KiB, so the call lasts
 held_by() { # container msgid: the Station holds the mail (OCP store, Postfix queue or mailbox)
     docker exec "$1" grep -rqsF "$2" "$SPOOL/in" /var/spool/postfix /var/mail
 }
+pf_unit() { # container: the systemd unit Postfix's master runs in (postfix.service on Debian 13)
+    docker exec "$1" sh -c 'ps -o unit= -p "$(pgrep -o -x master)"' | tr -d ' '
+}
 connects() { # container: link sessions opened since the last boot
     docker exec "$1" sh -c 'journalctl -b -u oceanmail-ocp --no-pager -o cat | grep -c "CONNECTED "' || true
 }
@@ -334,6 +337,9 @@ submit_big "$B" bob@stationb.test alice@stationa.test "$K_REPLY_ID" "Kill -9 rep
 wait_for 60 "B queued the kill-test reply for A" queued "$B" testa 1
 submit_big "$A" alice@stationa.test bob@stationb.test "$K_ID" "Kill -9" kill
 wait_for 60 "A queued the kill-test message" queued "$A" testb 1
+PF_A="$(pf_unit "$A")"; PF_B="$(pf_unit "$B")"
+[ -n "$PF_A" ] && [ -n "$PF_B" ] || fail "no Postfix master process found"
+printf 'Postfix master unit: %s (A), %s (B)\n' "$PF_A" "$PF_B" | tee "$EV/kill-postfix-unit.txt"
 ina sh -c "cd $SPOOL/out/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-a.txt"
 inb sh -c "cd $SPOOL/out/testa && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-b.txt"
 CONNECTS_BEFORE="$(connects "$A")"
@@ -345,11 +351,14 @@ sleep "$KILL_AFTER_S"
 if inb grep -qsF "$K_ID" /var/mail/bob && ina grep -qsF "$K_REPLY_ID" /var/mail/alice; then
     fail "the two-way call finished within ${KILL_AFTER_S}s of CONNECTED; lower KILL_AFTER_S"
 fi
+docker exec "$A" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service "$PF_A"
+docker exec "$B" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service "$PF_B"
+printf 'killed (SIGKILL) oceanmail-ocp, oceanmail-station and %s on both Stations %ss after CONNECTED\n' \
+    "$PF_A" "$KILL_AFTER_S" | tee "$EV/kill-moment.txt"
+sleep 1
 for c in "$A" "$B"; do
-    docker exec "$c" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service postfix@-.service
+    if docker exec "$c" pgrep -x master >/dev/null; then fail "Postfix master still running in $c after SIGKILL"; fi
 done
-printf 'killed (SIGKILL) oceanmail-ocp, oceanmail-station and postfix@- on both Stations %ss after CONNECTED\n' \
-    "$KILL_AFTER_S" | tee "$EV/kill-moment.txt"
 # No false custody: whatever a sender has moved to sent/ (custody given),
 # the other Station already holds. The sender is read first, so a later
 # custody can only add to the receiver.
@@ -364,9 +373,12 @@ k_custody() { # sender receiver peer msgid
 { k_custody "$A" "$B" testb "$K_ID"; k_custody "$B" "$A" testa "$K_REPLY_ID"; } | tee "$EV/kill-custody.txt"
 for c in "$A" "$B"; do
     docker exec "$c" journalctl -b -u oceanmail-ocp --no-pager -o short-precise >"$EV/kill-ocp-journal-${c#om-e2e-}.txt" 2>&1 || true
-    # oceanmail-* units restart themselves (Restart=always); Postfix is started again.
-    docker exec "$c" systemctl reset-failed postfix@-.service >/dev/null 2>&1 || true
-    docker exec "$c" systemctl restart postfix@-.service
+done
+# oceanmail-* units restart themselves (Restart=always); Postfix is started again.
+docker exec "$A" sh -c "systemctl reset-failed $PF_A; systemctl restart $PF_A"
+docker exec "$B" sh -c "systemctl reset-failed $PF_B; systemctl restart $PF_B"
+for c in "$A" "$B"; do
+    wait_for 30 "Postfix master back in $c" docker exec "$c" pgrep -x master
 done
 for c in "$A" "$B"; do
     wait_for 60 "oceanmail-ocp restarted in $c" docker exec "$c" systemctl is-active --quiet oceanmail-ocp.service
