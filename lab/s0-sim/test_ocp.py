@@ -719,18 +719,75 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual((s["turnarounds"], s["end"], s["version"], s["progress"], s["check"]),
                          (5, "complete", "0.2", 0, "PASS"))
         self.assertTrue(s["caller_disconnected"])
-        self.assertEqual((r["checked"], r["failed"], r["max_checked"]), (1, 0, 5))
+        self.assertEqual((r["checked"], r["failed"], r["insufficient"], r["max_checked"]), (1, 0, 0, 5))
+        self.assertIsNone(s["reason"])
 
-    def test_progress_in_a_turn_of_its_own_does_not_fail(self):
-        # the caller sends PROGRESS between two of the responder's writes:
-        # the responder's turn is split, two extra turnarounds
+    def test_over_five_with_progress_is_insufficient_not_pass(self):
+        # station #139: six or more turns and a PROGRESS frame whose turn the
+        # transcripts do not show. It may explain the extra turns or not, so
+        # the session is neither PASS nor FAIL.
         caller = sorted(self.CALLER + [(40.0, "down", "BUFFER 5"), (44.0, "down", "BUFFER 0")])
         responder = sorted(self.RESPONDER + [(39.0, "down", "BUFFER 0"), (45.0, "down", "BUFFER 300")])
         r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", responder),
                                [self.sender("sender-0-0.log", 0.45, progress_tx=1)])
         s = r["sessions"][0]
-        self.assertEqual((s["turnarounds"], s["progress"], s["turnarounds_without_progress"], s["check"]),
-                         (7, 1, 5, "PASS"))
+        self.assertEqual((s["turnarounds"], s["progress"], s["check"]), (7, 1, "INSUFFICIENT"))
+        self.assertIn("PROGRESS", s["reason"])
+        self.assertEqual((r["checked"], r["failed"], r["insufficient"], r["max_checked"]), (1, 0, 1, None))
+
+    def test_six_turns_and_one_progress_is_insufficient(self):
+        # the second case reproduced on #492: one extra run (the responder
+        # writes again after the caller's last turn), one PROGRESS received
+        responder = sorted(self.RESPONDER + [(39.0, "down", "BUFFER 0"), (50.0, "down", "BUFFER 20")])
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45, progress_rx=1)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["check"]), (6, "INSUFFICIENT"))
+
+    def test_missing_responder_transcript_is_insufficient(self):
+        # the first case reproduced on #492: caller turns alone are one run
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), os.path.join(self.tmp, "none.log"),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["check"], s["reason"]), (1, "INSUFFICIENT", "no responder transcript"))
+        self.assertEqual((r["checked"], r["failed"], r["insufficient"]), (1, 0, 1))
+
+    def test_responder_transcript_without_the_session_is_insufficient(self):
+        # a responder transcript from another run, or one cut short
+        other = [(t + 600, d, ln) for t, d, ln in self.RESPONDER]
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", other),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["check"], s["reason"]), ("INSUFFICIENT", "no session in the responder transcript"))
+
+    def test_responder_turns_not_seen_is_insufficient(self):
+        # connected, but no BUFFER reports from the responder's TNC
+        responder = [x for x in self.RESPONDER if not x[2].startswith("BUFFER")]
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        self.assertEqual((r["sessions"][0]["check"], r["sessions"][0]["reason"]),
+                         ("INSUFFICIENT", "no responder turn seen"))
+
+    def test_rust_session_without_a_call_in_the_caller_transcript_is_insufficient(self):
+        r = arm_c4.turnarounds(os.path.join(self.tmp, "none.log"), self.ctl("r.log", self.RESPONDER),
+                               [self.sender("sender-0-0.log", 0.45)])
+        self.assertEqual([(s["turnarounds"], s["check"], s["reason"]) for s in r["sessions"]],
+                         [(None, "INSUFFICIENT", "no call in the caller transcript")])
+
+    def test_rust_session_without_a_call_keeps_its_place(self):
+        # station #513 review (Codex): two Rust calls, and the caller's
+        # transcript shows only the second. The first call's placeholder
+        # comes first, so resume_wait() gives session 2 the second call's
+        # times and session 1 none.
+        senders = [self.sender("sender-0-0.log", -99.55), self.sender("sender-0-1.log", 0.45)]
+        caller = [(-100, "down", "BUFFER 0")] + self.CALLER
+        r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", self.RESPONDER), senders)
+        self.assertEqual([(s["turnarounds"], s["check"]) for s in r["sessions"]], [(None, "INSUFFICIENT"), (5, "PASS")])
+        w = arm_c4.resume_wait({"sessions": 2, "mid_item_resumes": [
+            {"fp": "ab" * 16, "session": 1, "offset": 1, "size": 9},
+            {"fp": "cd" * 16, "session": 2, "offset": 1, "size": 9}]}, r)
+        self.assertTrue(w["matched"])
+        self.assertEqual([(x["session"], x["connect_to_item_s"]) for x in w["sessions"]], [(1, None), (2, 21.35)])
 
     def test_progress_while_the_other_buffer_is_full_adds_no_turn(self):
         # Mercury turns the link round inside the responder's write: no
