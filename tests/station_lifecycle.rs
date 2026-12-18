@@ -486,9 +486,44 @@ fn web_ui_is_served_on_loopback_without_station_data() {
     let mut rebound = String::new();
     stream.read_to_string(&mut rebound).unwrap();
     assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
-    // Data routes are unchanged: still 401 without a credential.
+    // Data routes are unchanged: still 401 without a credential. That
+    // includes /api/v1/link, the Radio view's only source (station #323):
+    // the view adds no route and no way around the credential.
+    for route in ["/api/v1/station", "/api/v1/link"] {
+        assert_eq!(
+            get_as(s.port, route, None).map(|r| r.0),
+            Some(401),
+            "{route}"
+        );
+    }
+    // The Radio view reads /api/v1/link with station_status_read only, and
+    // every field it shows is there; unconfigured is said, not guessed.
     assert_eq!(
-        get_as(s.port, "/api/v1/station", None).map(|r| r.0),
-        Some(401)
+        get_as(s.port, "/api/v1/link", Some(OTHER_TOKEN)).map(|r| r.0),
+        Some(403)
+    );
+    let (code, link) = get_as(s.port, "/api/v1/link", Some(STATUS_TOKEN)).unwrap();
+    assert_eq!(code, 200);
+    let radio = &link["radio"];
+    assert_eq!(radio["observer"], "not_configured");
+    for field in [
+        "rigctld_address",
+        "poll_interval_seconds",
+        "last_attempt_at_unix",
+        "last_success_at_unix",
+        "consecutive_failures",
+        "last_error",
+        "last_snapshot",
+        "note",
+    ] {
+        assert!(radio.get(field).is_some(), "radio.{field} missing: {radio}");
+    }
+    assert!(
+        link["not_available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g.as_str().unwrap().starts_with("mercury_modem_state")),
+        "{link}"
     );
 }
