@@ -2489,7 +2489,7 @@ fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Re
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if let Ok((_, rcpts, _)) = parse_mail_item(&data) {
+        if let Some((_, rcpts)) = accounted_envelope(parse_mail_item(&data))? {
             if !spool.policy.has_local_rcpt(&rcpts) {
                 sum += it.bytes;
             }
@@ -2519,7 +2519,7 @@ fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Re
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            if let Ok((sender, rcpts, _)) = parse_mail_item(&data) {
+            if let Some((sender, rcpts)) = accounted_envelope(parse_mail_item(&data))? {
                 let local_sender =
                     addr_domain(&sender).is_some_and(|d| spool.policy.local.contains(&d));
                 if !local_sender && !spool.policy.has_local_rcpt(&rcpts) {
@@ -2529,6 +2529,23 @@ fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Re
         }
     }
     Ok(sum)
+}
+
+/// The envelope of a stored item, for the relay share: `None` for an item
+/// that is not a valid mail item (it can never be passed on, so it is not
+/// relay mail). A retryable failure (out of memory) is an error: the item
+/// stays and may be relay mail, so the share can't be counted without it
+/// (Codex P2 on #509).
+fn accounted_envelope(
+    parsed: Result<oceanmail_station::ocp::mail_item::MailItem<'_>, MailItemError>,
+) -> std::io::Result<Option<(String, Vec<String>)>> {
+    match parsed {
+        Ok((sender, rcpts, _)) => Ok(Some((sender, rcpts))),
+        Err(MailItemError::Bad(_)) => Ok(None),
+        Err(MailItemError::Retry(e)) => Err(std::io::Error::other(format!(
+            "cannot classify a stored item now ({e})"
+        ))),
+    }
 }
 
 /// The admission check for one session with `peer` (station #187). Several
@@ -6291,6 +6308,24 @@ mod inbound_limits_tests {
             );
             let _ = fs::remove_dir_all(&sp.root);
         }
+    }
+
+    /// Codex P2 on #509 (`a1cca8a`): an item that can't be classified now
+    /// (out of memory) fails the count; a bad item is just not relay mail.
+    #[test]
+    fn retryable_parse_failure_fails_the_relay_count() {
+        let e = accounted_envelope(Err(MailItemError::Retry("no memory".into()))).unwrap_err();
+        assert!(e.to_string().contains("cannot classify"), "{e}");
+        assert_eq!(
+            accounted_envelope(Err(MailItemError::Bad("x".into()))).unwrap(),
+            None
+        );
+        let item = mail(&["a@far.test"], 1);
+        let (sender, rcpts) = accounted_envelope(parse_mail_item(&item)).unwrap().unwrap();
+        assert_eq!(
+            (sender.as_str(), rcpts),
+            ("alice@away.test", vec!["a@far.test".to_string()])
+        );
     }
 
     /// Codex P2 on #509: an unreadable `SPOOL/out` fails the share check
