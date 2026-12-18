@@ -24,6 +24,9 @@ Runs whose Rust sides logged PROGRESS counts also get a per-run PROGRESS
 cost table (station #329).
 Runs with a `profile_schedule` (`arm_c4.py --profile-change`, gate SIM-4,
 station #216) are kept out of the clean-run tables and get their own table.
+Runs with an added one-way delay (`arm_c4.py --one-way-delay-s`, gate
+OCP-5, station #326) are kept out of the clean-run tables and get their own
+table: completion, guard timeouts, PROGRESS sent and re-sent bytes per run.
 Runs with a `turnarounds` block get a per-session radio turnaround table
 with a PASS/FAIL line against five (gate OCP-5, station #331).
 Runs with a `resume_wait` block get the wait before each mid-item resume's
@@ -332,6 +335,47 @@ def profile_change_table(runs):
     return out
 
 
+def delay_table(rows):
+    """Runs with an added one-way delay (station #326, gate OCP-5), one row
+    per run, kept out of the clean-run tables: completion both ways, the
+    sessions that ended on the idle guard, PROGRESS sent and the item bytes
+    a receiver got twice, next to the 0 s runs of the same scenario. A run
+    with re-sent bytes is named below the table, for its log to be read."""
+    rs = [r for r in rows if r.get("one_way_delay_s")]
+    if not rs:
+        return []
+
+    def v(x):
+        return "–" if x in (None, "") else str(x)
+
+    def pc(x):
+        return "–" if x is None else "%.0f%%" % (100 * x)
+    out = ["", "Added one-way delay (`arm_c4.py --one-way-delay-s`, gate OCP-5; guard = sessions ended on the "
+           "idle guard):", "",
+           "| Run | Profile | Workload | Return | Seed | Delay s | Completion | Return completion | "
+           "Guard caller / responder | PROGRESS sent caller / responder | Item bytes the receiver got twice |",
+           "|---|---|---|---|---|---|---|---|---|---|---|"]
+    resent = []
+    # the 0 s baseline of the same scenario sits next to them (it stays in
+    # the clean tables too)
+    keys = {(r["arm"], r["profile"], r["workload"], r.get("return_workload"), r.get("hops")) for r in rs}
+    rs += [r for r in rows if not r.get("one_way_delay_s") and not r["drop_at"] and not r["blackouts"]
+           and not r["profile_plan"]
+           and (r["arm"], r["profile"], r["workload"], r.get("return_workload"), r.get("hops")) in keys]
+    for r in sorted(rs, key=lambda x: (x["profile"], x["workload"], x["one_way_delay_s"], x["seed"])):
+        out.append("| %s | %s | %s | %s | %d | %g | %s | %s | %s / %s | %s / %s | %s |" % (
+            r["run_id"], r["profile"], r["workload"], v(r.get("return_workload")), r["seed"],
+            r["one_way_delay_s"], pc(r["completion"]), pc(r.get("return_completion")),
+            v(r.get("guard_timeouts_caller")), v(r.get("guard_timeouts_responder")),
+            v(r.get("progress_caller_sent")), v(r.get("progress_responder_sent")),
+            v(r.get("resent_item_bytes_received"))))
+        if r.get("resent_item_bytes_received"):
+            resent.append(r["run_id"])
+    if resent:
+        out += ["", "Re-sent item bytes, to be explained from the run's logs: %s." % ", ".join(resent)]
+    return out
+
+
 def progress_table(rows):
     """Markdown lines for the OCP 0.2 PROGRESS cost per run (station #329,
     spec §7.3), for runs where a side logged PROGRESS counts (Rust OCP); none
@@ -503,12 +547,13 @@ def peer_auth_tables(rows):
         return "–" if x is None else (fmt(x, d) if d is not None else str(x))
 
     def scen(r):
-        return "%s/%s%s h%s%s%s%s" % (r["profile"], r["workload"],
+        return "%s/%s%s h%s%s%s%s%s" % (r["profile"], r["workload"],
                                   "+ret-" + r["return_workload"] if r.get("return_workload") else "",
                                   r.get("hops", "–"),
                                   " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "",
                                   " blackouts " + r["blackout_plan"] if r.get("blackout_plan") else "",
-                                  " profiles " + r["profile_plan"] if r.get("profile_plan") else "")
+                                  " profiles " + r["profile_plan"] if r.get("profile_plan") else "",
+                                  " delay %gs" % r["one_way_delay_s"] if r.get("one_way_delay_s") else "")
     out = ["", "Peer authentication cost per run (OCP 0.3, ADR-026; Rust to Rust; handshake = HELLO "
            "handshake fields + the 0.3 version entry; ADR-026 estimated ~50 B per side and 16 B per message):", "",
            "| Run | Policy | Scenario | Seed | 0.3 sessions caller / responder | Handshake B per session caller / "
@@ -681,6 +726,10 @@ def main():
             **{"pa_" + k: x for k, x in peer_auth_fields(r).items()},
             # station #331; absent in results written before it
             **{"turnarounds_" + k: x for k, x in turnaround_fields(r).items()},
+            # station #326; absent in results written before it (no delay)
+            "one_way_delay_s": r.get("one_way_delay_s") or 0,
+            "guard_timeouts_caller": (r.get("guard_timeouts") or {}).get("caller"),
+            "guard_timeouts_responder": (r.get("guard_timeouts") or {}).get("responder"),
         })
     if a.csv and rows:
         with open(a.csv, "w", newline="") as f:
@@ -689,7 +738,7 @@ def main():
             w.writerows(rows)
     groups = defaultdict(list)
     for r in rows:
-        if r["drop_at"] or r["blackouts"] or r["profile_plan"]:
+        if r["drop_at"] or r["blackouts"] or r["profile_plan"] or r["one_way_delay_s"]:
             continue
         groups[(r["arm"], r["profile"], r["workload"])].append(r)
     out = ["**SIMULATOR RESULTS (S0, no radio). Not on-air evidence.**", "",
@@ -708,7 +757,7 @@ def main():
     mixed = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, 0]))
     for r in runs:
         if (r.get("drop_at") or r.get("blackout_schedule") or r.get("profile_schedule")
-                or r.get("completion") is None):
+                or r.get("one_way_delay_s") or r.get("completion") is None):
             continue
         key = (r["arm"], r["profile"])
         m = mixed[key][r["seed"]]
@@ -727,8 +776,10 @@ def main():
                                                         fmt(max(vals), 2) if vals else "–"))
     drops = [r for r in rows if r["drop_at"]]
     for r in drops:
+        # the no-drop baseline at the same one-way delay (#537 Codex review),
+        # so a delayed drop run is not charged for what the delay costs
         base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and not x["blackouts"] and not x["profile_plan"]
-                and x["arm"] == r["arm"]
+                and x["one_way_delay_s"] == r["one_way_delay_s"] and x["arm"] == r["arm"]
                 and x["profile"] == r["profile"] and x["workload"] == r["workload"] and x["completion"] == 1.0
                 and x["tnc_up_total"]]
         # TNC writes, not air: includes bytes Mercury discarded on link loss
@@ -741,12 +792,14 @@ def main():
                 "|---|---|---|---|---|---|---|---|---|"]
         for r in sorted(drops, key=lambda x: (x["arm"], x["drop_at"], x["seed"])):
             out.append("| %s | %s | %d%% | %d | %.0f%% | %s | %s | %s | %s |" % (
-                r["arm"], r["profile"], int(r["drop_at"] * 100), r["seed"], 100 * (r["completion"] or 0),
+                r["arm"], r["profile"] + (" (delay %gs)" % r["one_way_delay_s"] if r["one_way_delay_s"] else ""),
+                int(r["drop_at"] * 100), r["seed"], 100 * (r["completion"] or 0),
                 r["tnc_write_excess_bytes"],
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
     out += blackout_table(runs)
     out += profile_change_table(runs)
+    out += delay_table(rows)
     out += progress_table(rows)
     out += turnaround_table(runs)
     out += resume_wait_table(runs)
