@@ -304,7 +304,7 @@ Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a
 
 ## Station mail items
 
-`oceanmail-ocp enqueue` (the Postfix `ocp` transport) wraps each message as one OCP item. The header is plain text in both versions: the format line, `from <sender>`, one `rcpt <address>` per recipient, each ending in `\n`, then an empty line.
+`oceanmail-ocp enqueue` (the Postfix `ocp` transport) wraps each message as one OCP item. `oceanmail-station-setup` writes the transport as `argv=/usr/bin/oceanmail-ocp enqueue --queue-id ${queue_id} SPOOL $nexthop $sender $recipient`, and rewrites an older entry on every run (station #113). `enqueue` keeps Postfix's queue id (1-32 ASCII letters and digits) in `out/PEER/.NAME.qid`, which `read_queue` never offers, and the caller path copies it with the enqueue time (`enqueued_at_unix`, from the item name) into the item's `custody-received.jsonl` records; the file goes when the item moves to `sent/`, whether this Station called the peer or the peer called and pulled the item. The queue id never goes over the air. An item a peer pulls while answering gets no `custody-received.jsonl` record at all (only `custody-given` is written on that path), so it does not join by queue id either. A missing or malformed `--queue-id` queues the mail without it (logged). The header is plain text in both versions: the format line, `from <sender>`, one `rcpt <address>` per recipient, each ending in `\n`, then an empty line.
 
 | Format line | After the empty line |
 |---|---|
@@ -343,7 +343,7 @@ Lab only: `OCEANMAIL_OCP_LAB_WRITE_DELAY_MS` (CLI, not the daemon) delays what a
 
 | File | Written by | Fields |
 |---|---|---|
-| `state/custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, `peer_auth`, optional `message_id` |
+| `state/custody-received.jsonl` | caller path (`call_peer`), per outbound item the peer answered | `peer`, `name`, `fp`, `status`, `peer_auth`, optional `message_id`, optional `queue_id` and `enqueued_at_unix` (station #113) |
 | `state/custody-given.jsonl` | caller path (`record_call`), per item pulled from the peer | `peer`, `fp`, `size`, `status`, `repeat`, `direction` (`pulled`), `peer_auth` |
 | `state/custody-given.jsonl` (same file) | responder path (`record_answer`, via `ocp::append_custody_given`), per item a calling peer handed over | `peer`, `fp`, `size`, `status`, `repeat`, `impl`, `direction` (`answered`), `peer_auth` |
 | `state/handed-to-postfix.jsonl` | `deliver_pending`, per item handed to Postfix | `fp`, `sender`, `rcpts`, `evidence` (`handed_to_postfix`), optional `message_id` |

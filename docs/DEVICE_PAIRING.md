@@ -19,9 +19,20 @@ the account holder's mail credential (§4) and the submission-account binding
 2. **Pair.** The device generates an Ed25519 key pair and sends
    `POST /api/v1/devices/pair` `{"code", "public_key" (64 hex), "label"}`.
    The Station stores device id, public key, label and the permissions named
-   on the code; with none named, the device has **no permissions**.
+   on the code; with none named, the device has **no permissions**. The 201
+   answer is `{"device_id", "station_id", "label", "permissions"}`.
    The `device_paired` event records which key was paired and where the
    request came from (see "Confirming the right device paired").
+   **Resuming (station #146).** The same code with the same public key,
+   while the code is still within its 5 minutes, answers 201 with the device
+   that code already made (same device id, label and permissions) and writes
+   a `device_pair_resumed` event; it is not counted as a failure. This lets a
+   device whose answer was lost, or that could not save the device id,
+   finish with the key it already holds. Any other key with a used code, an
+   expired code, or a revoked device is refused as before.
+   A resume works even while the peer is locked out for failed attempts, so
+   a lost answer followed by bad retries does not strand the saved key;
+   everything else stays refused during the lockout.
 3. **Log in.** `POST /api/v1/devices/{id}/challenge` returns a 32-byte
    challenge (60 s, one outstanding per device). The device signs
    `"oceanmail-station-device-token-v1\0" || station_id || "\0" || device_id || "\0" || challenge`
@@ -105,7 +116,7 @@ single use.
 ## Validation
 
 STATIC / UNIT: `cargo test --locked` (`devices::tests`): code format,
-single-use and expiry, failure lockout, weak/duplicate keys, wrong key, wrong
+single-use and expiry, same-code same-key resume, failure lockout, weak/duplicate keys, wrong key, wrong
 station, consumed and expired challenges, token expiry, immediate revocation
 and permission change, corrupt permissions fail closed, key fingerprint
 format, fingerprint and source stored in the `device_paired` event (IPv4 and

@@ -630,4 +630,270 @@ vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
             })
         );
     }
+
+    /// Station #146: the browser saves its key before it sends the code.
+    /// A browser that cannot save one never sends the code. A pairing whose
+    /// device record could not be saved finishes on the next try with the
+    /// same code and the same saved key, and the pending key is then gone.
+    /// Pending keys are per code, so another tab's stays; a refused code's
+    /// key is dropped, and one older than the code's 5 minutes is replaced.
+    /// Runs `pair` in Node with a stub IndexedDB whose writes can fail, real
+    /// WebCrypto, and fetch stubbed.
+    #[test]
+    fn pairing_saves_the_key_first_and_resumes_with_it() {
+        const HARNESS: &str = r##"
+const vm = require("vm");
+const fs = require("fs");
+const nodes = {};
+function make(tag) {
+  return { tag, hidden: false, disabled: false, value: "", textContent: "", children: [], listeners: {},
+    addEventListener(t, f) { this.listeners[t] = f; }, append(...c) { this.children.push(...c); },
+    replaceChildren(...c) { this.children = c; }, reset() { nodes.code.value = ""; nodes.label.value = ""; } };
+}
+const $ = (id) => nodes[id] || (nodes[id] = make(id));
+// IndexedDB stub: one object store; a transaction applies its writes only
+// when it completes, and aborts as a whole when `failWrite(key)` says so.
+const data = new Map();
+let failWrite = () => false;
+let turn = Promise.resolve();
+const indexedDB = {
+  open() {
+    const req = {};
+    const db = {
+      close() {},
+      // Transactions run one at a time, as IndexedDB runs overlapping
+      // read-write transactions on one store: each sees the last one's
+      // commit. Requests run in order when the transaction gets its turn,
+      // each onsuccess before the next request.
+      transaction() {
+        let staged = null;
+        const writes = [];
+        const ops = [];
+        const tx = {};
+        const request = (fn) => {
+          const req = {};
+          ops.push(() => {
+            req.result = fn();
+            if (req.onsuccess) req.onsuccess();
+          });
+          return req;
+        };
+        tx.objectStore = () => ({
+          get: (k) => request(() => staged.get(k)),
+          getAll: () => request(() => [...staged.values()]),
+          put: (v, k) => request(() => { writes.push(k); staged.set(k, v); return k; }),
+          delete: (k) => request(() => { writes.push(k); staged.delete(k); }),
+        });
+        turn = turn.then(() => new Promise((done) => setTimeout(() => {
+          staged = new Map(data);
+          while (ops.length) ops.shift()();
+          if (writes.some((k) => failWrite(k))) {
+            tx.error = { name: "QuotaExceededError" };
+            tx.onabort();
+          } else {
+            data.clear();
+            for (const [k, v] of staged) data.set(k, v);
+            tx.oncomplete();
+          }
+          done();
+        }, 0)));
+        return tx;
+      },
+    };
+    setTimeout(() => { req.result = db; req.onsuccess(); }, 0);
+    return req;
+  },
+};
+const calls = [];
+let answers = [];
+const ctx = {
+  document: { getElementById: $, createElement: make, addEventListener() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  fetch: async (route, opts) => {
+    calls.push({ route, body: opts.body ? JSON.parse(opts.body) : null });
+    const [status, d] = answers.shift() || [0, null];
+    if (status === 0) throw new TypeError("Failed to fetch");
+    return { status, json: async () => d };
+  },
+  indexedDB, crypto: require("crypto").webcrypto, TextEncoder,
+  window: {}, console, Date, encodeURIComponent, setTimeout,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+vm.runInContext('stationId = "station-a";', ctx);
+const pairCalls = () => calls.filter((c) => c.route === "/api/v1/devices/pair");
+async function submit() {
+  $("code").value = "abcde-12345";
+  $("label").value = "Bridge tablet";
+  calls.length = 0;
+  await ctx.pair({ preventDefault() {} });
+  return { error: $("pair-error").textContent, posts: pairCalls().map((c) => c.body.public_key) };
+}
+(async () => {
+  const out = {};
+  // 1. Nothing can be saved: the code is never sent.
+  failWrite = () => true;
+  out.noStorage = await submit();
+  out.noStorage.stored = [...data.keys()];
+  // 2. The key saves, the device record does not: paired on the Station,
+  //    the key kept as pending for this code.
+  failWrite = (k) => k === "current";
+  answers = [[201, { device_id: "dev-1", station_id: "station-a" }]];
+  out.recordLost = await submit();
+  out.recordLost.stored = [...data.keys()];
+  // Another tab saved a key for another code meanwhile (#518 review).
+  const otherTab = { pending: true, stationId: "station-a", code: "FGHJK67890", label: "Phone", savedAt: Date.now() };
+  data.set("pending:FGHJK67890", otherTab);
+  // 3. Same code again, storage back, another name typed: the same key is
+  //    sent, and the device is saved under that key with the Station's
+  //    name; this code's pending entry is gone, the other tab's stays.
+  failWrite = () => false;
+  answers = [[201, { device_id: "dev-1", station_id: "station-a", label: "Bridge tablet" }]];
+  $("code").value = "abcde-12345";
+  $("label").value = "Renamed";
+  calls.length = 0;
+  await ctx.pair({ preventDefault() {} });
+  out.resumed = { error: $("pair-error").textContent, posts: pairCalls().map((c) => c.body.public_key) };
+  out.resumed.label = data.get("current") && data.get("current").label;
+  out.resumed.shownLabel = $("paired-label").textContent;
+  const rec = data.get("current");
+  out.resumed.stored = [...data.keys()].sort();
+  out.resumed.deviceId = rec && rec.deviceId;
+  out.resumed.savedKey = rec ? Buffer.from(await ctx.crypto.subtle.exportKey("raw", rec.publicKey)).toString("hex") : null;
+  out.resumed.paired = $("paired-device").textContent;
+  out.resumed.button = $("pair-submit").disabled;
+  out.resumed.otherTabKept = data.get("pending:FGHJK67890") === otherTab;
+  data.delete("pending:FGHJK67890");
+  // 4. A different code makes a new key, never touches the saved device,
+  //    and a refusal (403) drops that code's pending key.
+  answers = [[403, {}]];
+  const before = data.get("current");
+  calls.length = 0;
+  $("code").value = "abcde-67890";
+  $("label").value = "Bridge tablet";
+  await ctx.pair({ preventDefault() {} });
+  out.otherCode = {
+    posts: pairCalls().map((c) => c.body.public_key),
+    currentKept: data.get("current") === before,
+    stored: [...data.keys()].sort(),
+  };
+  // 5. A pending key older than the code's 5 minutes is not used again.
+  answers = [[500, {}]];
+  calls.length = 0;
+  $("code").value = "abcde-12345";
+  await ctx.pair({ preventDefault() {} });
+  const kept = data.get("pending:ABCDE12345");
+  kept.savedAt -= 6 * 60 * 1000;
+  const staleKey = pairCalls()[0].body.public_key;
+  answers = [[500, {}]];
+  calls.length = 0;
+  await ctx.pair({ preventDefault() {} });
+  out.stale = { first: staleKey, second: pairCalls()[0].body.public_key,
+                fresh: Date.now() - data.get("pending:ABCDE12345").savedAt < 60000 };
+  // 6. Two submissions of one code at once (two tabs): one key for both.
+  data.clear();
+  answers = [[500, {}], [500, {}]];
+  calls.length = 0;
+  $("code").value = "hjkmn-12345";
+  $("label").value = "Tab";
+  await Promise.all([ctx.pair({ preventDefault() {} }), ctx.pair({ preventDefault() {} })]);
+  out.sameCode = { keys: [...new Set(pairCalls().map((c) => c.body.public_key))].length,
+                   posts: pairCalls().length, stored: [...data.keys()] };
+  process.stdout.write(JSON.stringify(out));
+})().catch((e) => { console.error(e); process.exit(1); });
+"##;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let child = Command::new("node")
+            .args(["-e", HARNESS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(err) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "node is required in CI: {err}"
+                );
+                eprintln!("skipping: node not available ({err})");
+                return;
+            }
+        };
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(APP_JS.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+        // No storage: nothing sent, nothing kept, and the page says the code
+        // is still good.
+        assert_eq!(out["noStorage"]["posts"], serde_json::json!([]), "{out}");
+        assert_eq!(out["noStorage"]["stored"], serde_json::json!([]));
+        assert!(out["noStorage"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("the code was not used"));
+
+        // Paired, record not saved: one request, key kept as pending.
+        let posts = out["recordLost"]["posts"].as_array().unwrap();
+        assert_eq!(posts.len(), 1, "{out}");
+        let key = posts[0].as_str().unwrap();
+        assert_eq!(key.len(), 64);
+        assert_eq!(
+            out["recordLost"]["stored"],
+            serde_json::json!(["pending:ABCDE12345"])
+        );
+        assert!(out["recordLost"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Press Pair again with the same code"));
+
+        // Same code again: the same key, the device saved under it, this
+        // code's pending key gone and another tab's kept.
+        let r = &out["resumed"];
+        assert_eq!(r["posts"], serde_json::json!([key]), "{out}");
+        assert_eq!(
+            r["stored"],
+            serde_json::json!(["current", "pending:FGHJK67890"])
+        );
+        assert_eq!(r["otherTabKept"], true);
+        assert_eq!(r["deviceId"], "dev-1");
+        assert_eq!(r["savedKey"], key);
+        assert_eq!(r["paired"], "dev-1");
+        assert_eq!(r["label"], "Bridge tablet", "the Station's name wins");
+        assert_eq!(r["shownLabel"], "Bridge tablet");
+        assert_eq!(r["error"], "");
+        assert_eq!(r["button"], false);
+
+        // Another code: a new key; the saved device stays; refused, so its
+        // pending key is dropped.
+        let o = &out["otherCode"];
+        let other = o["posts"].as_array().unwrap();
+        assert_eq!(other.len(), 1, "{out}");
+        assert_ne!(other[0].as_str().unwrap(), key);
+        assert_eq!(o["currentKept"], true);
+        assert_eq!(o["stored"], serde_json::json!(["current"]));
+
+        // Two submissions of one code at once share one saved key.
+        assert_eq!(
+            out["sameCode"],
+            serde_json::json!({"keys": 1, "posts": 2, "stored": ["pending:HJKMN12345"]}),
+            "{out}"
+        );
+
+        // A pending key past the code's lifetime is replaced, not reused.
+        let st = &out["stale"];
+        assert_ne!(st["first"], st["second"], "{out}");
+        assert_eq!(st["fresh"], true);
+    }
 }
