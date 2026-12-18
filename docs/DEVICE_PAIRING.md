@@ -358,7 +358,8 @@ every restore is logged in `device_events`.
   configured answers 503 `account_verification_not_configured`.
 - 404 `no_departure` when none is set. 409 `departure_not_passed` before the
   departure time: cancel it instead. 409 `purge_due` from
-  `grace_ends_at_unix` on, when the purge is due or done (#138).
+  `grace_ends_at_unix` on, when the purge is due or done (#138), and also
+  as soon as a purge has started, whatever the request's clock says.
 - `device_events` records `account_departure_restored` with the actor (the
   admin's principal, or `account_holder:` and the device's principal) and
   the departure it undid.

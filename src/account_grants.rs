@@ -907,7 +907,11 @@ pub fn restore_departure(
     if !existing.departed(now) {
         return Err(DepartureError::NotPassed);
     }
-    if existing.grace_ends_at_unix() <= now {
+    // A purge that has started (its record exists) wins over the clock of
+    // a request that read `now` just before the grace ended (Codex P2).
+    if existing.grace_ends_at_unix() <= now
+        || read_purge(&transaction, account_id, existing.departure_at_unix)?.is_some()
+    {
         return Err(DepartureError::PurgeDue);
     }
     transaction.execute(
@@ -3091,6 +3095,29 @@ mod tests {
         assert!(load_departure(&db, "alice").unwrap().unwrap().departed(end));
         assert!(load_account_devices(&db, "alice").unwrap().is_empty());
         assert!(restore_events(&db).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Codex P2 on #559: a restore whose `now` is still in grace but that
+    /// reaches the database after the purge has started is refused, and the
+    /// purge still finishes.
+    #[test]
+    fn a_restore_after_the_purge_started_is_refused() {
+        let (root, db) = temp_db();
+        let end = departed_alice(&db);
+        assert_eq!(
+            advance_purge(&db, "alice", end).unwrap(),
+            Some(PurgeStage::Started)
+        );
+        assert_eq!(
+            restore_departure(&db, "alice", "admin", end - 1),
+            Err(DepartureError::PurgeDue)
+        );
+        assert!(load_departure(&db, "alice").unwrap().is_some());
+        assert!(restore_events(&db).is_empty());
+        let purged = run_due_purges(&db, end).unwrap();
+        assert_eq!(purged.len(), 1);
+        assert_eq!(purged[0].grants_removed, 2);
         let _ = std::fs::remove_dir_all(root);
     }
 
