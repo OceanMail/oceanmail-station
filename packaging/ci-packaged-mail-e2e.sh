@@ -249,12 +249,16 @@ PY
 }
 
 # Station #113: the forward job's observation, as the Station recorded it from
-# postqueue -j (observation id and queue id), one line each.
+# postqueue -j (observation id and queue id), one line each. A message sent
+# with sendmail first sits in maildrop under one queue id, and pickup queues
+# it again under a new one. The observer may see both. The maildrop id never
+# reaches a transport, so a job last seen in maildrop is not the forward job.
 forward_job() { # container recipient
     docker exec "$1" curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/queues/outbound/history \
         | python3 -c '
 import json, sys
-jobs = [j for j in json.load(sys.stdin)["jobs"] if any(r.get("address") == sys.argv[1] for r in j["recipients"])]
+jobs = [j for j in json.load(sys.stdin)["jobs"] if any(r.get("address") == sys.argv[1] for r in j["recipients"])
+        and j.get("last_queue_name") != "maildrop"]
 assert len(jobs) == 1, jobs
 print(jobs[0]["observation_id"]); print(jobs[0]["queue_id"])' "$2"
 }
