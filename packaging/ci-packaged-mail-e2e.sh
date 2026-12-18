@@ -378,7 +378,8 @@ done
 # never see custody.
 k_custody() { # sender receiver peer item-name
     local sum
-    sum="$(docker exec "$1" sh -c "cd $SPOOL/sent/$3 2>/dev/null && sha256sum ./$4" 2>/dev/null | cut -d' ' -f1)"
+    # no custody: the item is not in sent/ yet (not a failure under set -e)
+    sum="$(docker exec "$1" sh -c "cd $SPOOL/sent/$3 2>/dev/null && sha256sum ./$4 || true" 2>/dev/null | cut -d' ' -f1)"
     if [ -n "$sum" ]; then
         held_by "$2" "$sum" "${4##*-}" || fail "custody recorded for $4 but the far Station does not hold it"
         printf 'custody for %s given before the kill, and the far side holds it (sha256 %s)\n' "$4" "$sum"
