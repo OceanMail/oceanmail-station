@@ -286,8 +286,9 @@ process.stdout.write(JSON.stringify(out));
     #[test]
     fn a_cached_radio_reading_is_stale_after_a_failed_poll() {
         assert_eq!(APP_JS.matches("radioState(d.link.data, now)").count(), 2);
-        assert_eq!(APP_JS.matches("radioState(l, now)").count(), 1);
-        assert_eq!(APP_JS.matches("radioState(").count(), 4);
+        // Details and the Radio view (#323) take the link read as `l`.
+        assert_eq!(APP_JS.matches("radioState(l, now)").count(), 2);
+        assert_eq!(APP_JS.matches("radioState(").count(), 5);
         const HARNESS: &str = r#"
 const vm = require("vm");
 const fs = require("fs");
@@ -347,6 +348,163 @@ process.stdout.write(JSON.stringify({
         for class in [".tag-stale", ".tile-stale", ".cell-stale"] {
             assert!(STYLE_CSS.contains(class), "{class}");
         }
+    }
+
+    /// Station #323: the read-only Radio view. It shows the observer in
+    /// full (address, frequency, mode, passband, PTT, poll ages, failures,
+    /// Hamlib command errors) in a labelled list, says "not configured" and
+    /// "not answering" in words, lists the Mercury modem as NOT YET from
+    /// the link route's own gaps, and offers no control. The polite live
+    /// region is announced only on a change of state or reading, never
+    /// because time passed.
+    #[test]
+    fn radio_view_is_read_only_and_says_what_it_knows() {
+        // Page: a nav link, a hidden view, and one live region that only
+        // shows with the view.
+        assert!(INDEX_HTML.contains(r##"<a href="#radio" id="nav-radio">"##));
+        assert!(INDEX_HTML.contains(
+            r#"<section id="view-radio" class="view" aria-labelledby="nav-radio" hidden></section>"#
+        ));
+        assert!(INDEX_HTML
+            .contains(r#"<p id="radio-live" class="sr-only" aria-live="polite" hidden></p>"#));
+        assert!(APP_JS.contains(r#"document.getElementById("radio-live").hidden = v !== "radio";"#));
+        assert!(STYLE_CSS.contains(".sr-only {"));
+        // No control is drawn: no button, form, input or select.
+        let view = &APP_JS[APP_JS.find("function renderRadio(").unwrap()..];
+        let view = &view[..view.find("\n}\n").unwrap()];
+        for control in [
+            r#"el("button""#,
+            r#"el("form""#,
+            r#"el("input""#,
+            r#"el("select""#,
+        ] {
+            assert!(!view.contains(control), "radio view draws {control}");
+        }
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+function DomNode() {}
+function make(tag) {
+  return Object.assign(Object.create(DomNode.prototype), { tag, attrs: {}, children: [], className: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); }, append(...c) { this.children.push(...c); } });
+}
+function text(n) { return n.t !== undefined ? n.t : n.children.map(text).join(""); }
+function find(n, pred, out) { if (n.tag && pred(n)) out.push(n); (n.children || []).forEach((c) => find(c, pred, out)); return out; }
+const ctx = {
+  document: { getElementById() { return make("x"); }, addEventListener() {}, createElement: make,
+    createTextNode(t) { return { t }; }, body: { classList: { toggle() {} } } },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, window: { addEventListener() {} }, setInterval() {},
+  fetch() { return new Promise(() => {}); }, console,
+};
+ctx.Node = DomNode;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const now = 1700000600;
+const snap = { observed_at_unix: now - 20, frequency_hz: 14105000, mode: "PKTUSB", passband_hz: 2400, ptt_active: false, command_errors: ["get_ptt: RPRT -11"] };
+const radio = { observer: "rigctld_read_only", rigctld_address: "127.0.0.1:4532", poll_interval_seconds: 5,
+  last_attempt_at_unix: now - 5, last_success_at_unix: now - 20, consecutive_failures: 0, last_error: null, last_snapshot: snap, note: "NOTE" };
+const link = (r) => ({ route: "/api/v1/link", status: 200, data: { radio: r, not_available: ["ocp_session_records: x", "mercury_modem_state: no read path"] } });
+const view = (d) => ctx.renderRadio({ link: d }, now).map((p) => {
+  const dl = find(p, (n) => n.tag === "dl", [])[0];
+  return {
+    title: text(p.children[0]), label: dl ? dl.attrs["aria-label"] : null,
+    rows: dl ? Object.fromEntries(dl.children.reduce((a, n, i) => (i % 2 ? a[a.length - 1].push(text(n)) : a.push([text(n)]), a), [])) : null,
+    items: find(p, (n) => n.tag === "li", []).map(text),
+  };
+});
+const changed = Object.assign({}, radio, { last_snapshot: Object.assign({}, snap, { ptt_active: true }) });
+const later = Object.assign({}, radio, { last_snapshot: Object.assign({}, snap, { observed_at_unix: now }), last_success_at_unix: now });
+process.stdout.write(JSON.stringify({
+  real: view(link(radio)),
+  stale: view(link(Object.assign({}, radio, { last_error: "timeout", consecutive_failures: 2 })))[0],
+  unconfigured: view(link({ observer: "not_configured", rigctld_address: null, consecutive_failures: 0, last_snapshot: null, note: "N" }))[0],
+  never: view(link(Object.assign({}, radio, { last_snapshot: null, last_success_at_unix: null, last_error: "refused" })))[0],
+  unavailable: view({ route: "/api/v1/link", status: 403, data: null }),
+  say: {
+    real: ctx.radioAnnouncement(link(radio).data), later: ctx.radioAnnouncement(link(later).data),
+    tx: ctx.radioAnnouncement(link(changed).data),
+    stale: ctx.radioAnnouncement(link(Object.assign({}, radio, { last_error: "timeout" })).data),
+    unconfigured: ctx.radioAnnouncement({ radio: {} }),
+    never: ctx.radioAnnouncement(link(Object.assign({}, radio, { last_snapshot: null, last_error: "refused" })).data),
+  },
+}));
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        let real = &out["real"];
+        assert_eq!(real[0]["title"], "Radio REAL");
+        assert_eq!(real[0]["label"], "Radio readings");
+        assert_eq!(
+            real[0]["rows"],
+            serde_json::json!({
+                "State": "14.105 MHz PKTUSB · RX",
+                "rigctld address": "127.0.0.1:4532",
+                "Frequency": "14.105 MHz",
+                "Mode": "PKTUSB",
+                "Passband": "2400 Hz",
+                "PTT": "RX (not transmitting)",
+                "Reading taken": "20 s ago",
+                "Last successful poll": "20 s ago",
+                "Last poll attempt": "5 s ago",
+                "Poll every": "5 s",
+                "Failures in a row": "0",
+                "Last error": "none",
+                "Hamlib command errors": "get_ptt: RPRT -11",
+            })
+        );
+        // The modem is NOT YET, from the route's own gap; no controls.
+        assert_eq!(real[1]["title"], "Mercury modem (TNC) NOT YET");
+        assert_eq!(
+            real[1]["items"],
+            serde_json::json!(["mercury_modem_state: no read path"])
+        );
+        assert_eq!(real[2]["title"], "Radio controls NOT YET");
+        assert_eq!(real.as_array().unwrap().len(), 3);
+        // A failed poll keeps the reading, marked STALE, with the error.
+        let stale = &out["stale"];
+        assert_eq!(stale["title"], "Radio STALE");
+        assert_eq!(
+            stale["rows"]["State"],
+            "Last heard 20 s ago: 14.105 MHz PKTUSB · RX"
+        );
+        assert_eq!(stale["rows"]["Last error"], "timeout");
+        assert_eq!(stale["rows"]["Failures in a row"], "2");
+        // Unconfigured and never answered say so; no reading is invented.
+        let unconfigured = &out["unconfigured"];
+        assert_eq!(unconfigured["title"], "Radio EMPTY");
+        assert_eq!(unconfigured["rows"]["State"], "Radio not configured");
+        assert_eq!(unconfigured["rows"]["rigctld address"], "not configured");
+        for row in ["Frequency", "Mode", "Passband", "PTT", "Poll every"] {
+            assert_eq!(unconfigured["rows"][row], "—", "{row}");
+        }
+        assert_eq!(unconfigured["rows"]["Reading taken"], "never");
+        let never = &out["never"];
+        assert_eq!(never["title"], "Radio UNAVAILABLE");
+        assert_eq!(never["rows"]["State"], "Radio not answering");
+        assert_eq!(never["rows"]["Frequency"], "—");
+        // A refused read is one UNAVAILABLE panel that says why.
+        assert_eq!(out["unavailable"].as_array().unwrap().len(), 1);
+        assert_eq!(out["unavailable"][0]["title"], "Radio UNAVAILABLE");
+        // The live region: time passing alone changes nothing; a PTT change
+        // and a failed poll do.
+        let say = &out["say"];
+        assert_eq!(
+            say["real"],
+            "Radio: 14.105 MHz, PKTUSB, PTT RX (not transmitting)"
+        );
+        assert_eq!(say["later"], say["real"]);
+        assert_eq!(
+            say["tx"],
+            "Radio: 14.105 MHz, PKTUSB, PTT TX (transmitting)"
+        );
+        assert_eq!(
+            say["stale"],
+            "Radio not answering; last reading 14.105 MHz, PKTUSB, PTT RX (not transmitting) is stale"
+        );
+        assert_eq!(say["unconfigured"], "Radio not configured");
+        assert_eq!(say["never"], "Radio not answering");
     }
 
     /// Runs `harness` in Node with messages.js and app.js on its stdin
@@ -412,6 +570,7 @@ process.stdout.write(JSON.stringify({
             ("nav-dashboard", "Dashboard"),
             ("nav-overview", "Details"),
             ("nav-watch", "Watch"),
+            ("nav-radio", "Radio"),
             ("nav-status", "Status"),
         ] {
             let at = nav
@@ -527,7 +686,7 @@ process.stdout.write(JSON.stringify(out));
             r#"<section id="view-dashboard" class="view dashboard" aria-labelledby="nav-dashboard"></section>"#
         ));
         // Only the landing view is shown before the script runs.
-        for view in ["overview", "watch", "status"] {
+        for view in ["overview", "watch", "radio", "status"] {
             let tag = format!(r#"<section id="view-{view}""#);
             let at = INDEX_HTML.find(&tag).unwrap();
             let open = &INDEX_HTML[at..at + INDEX_HTML[at..].find('>').unwrap()];
@@ -601,7 +760,7 @@ process.stdout.write(JSON.stringify(out));
         };
         assert_eq!(tiles.len(), 4, "{tiles:?}");
         assert_eq!(tile(0), ("#overview", "Station REALAnswering0.2.0"));
-        assert_eq!(tile(1).0, "#overview");
+        assert_eq!(tile(1).0, "#radio");
         assert!(
             // A failed poll (last_error) marks the cached reading STALE (#531).
             tile(1)
@@ -628,7 +787,7 @@ process.stdout.write(JSON.stringify(out));
             serde_json::from_value(out["attention"].clone()).unwrap();
         let want = [
             ("#overview", "Queue observer failing (2 in a row)."),
-            ("#overview", "Radio poll error: timeout"),
+            ("#radio", "Radio poll error: timeout"),
             ("#overview", "custody-given.jsonl has 1 unreadable line"),
             ("#status", "Queued indicator is failing."),
             ("#overview", "Could not read /api/v1/security/storage."),
@@ -766,7 +925,7 @@ process.stdout.write(JSON.stringify(out));
         let load = &APP_JS[APP_JS.find("async function load()").unwrap()..];
         let load = &load[..load.find("\n}\n").unwrap()];
         assert!(!load.contains("replaceChildren"), "{load}");
-        for view in ["dashboard", "overview", "watch", "status"] {
+        for view in ["dashboard", "overview", "watch", "radio", "status"] {
             assert!(load.contains(&format!(r#"paint("{view}""#)), "{view}");
         }
         // Every link and open/close control a view draws carries a key.
@@ -1182,6 +1341,7 @@ for (const [label, d, s] of [["good", good, summaries.good], ["empty", empty, su
   check(label + " dashboard", ctx.renderDashboard(d, s, now), 1);
   check(label + " overview", ctx.renderOverview(d, now), 1);
   check(label + " watch", ctx.renderWatch(d, now), 1);
+  check(label + " radio", ctx.renderRadio(d, now), 1);
   check(label + " status", ctx.renderStatus(s ? ok("/api/v1/status/summary", Object.assign({ note: "n" }, s)) : no("/api/v1/status/summary", 0), now), 1);
   ctx.renderStatusBar(s, now);
   check(label + " status bar", Object.values(statusNodes), 1);
@@ -1582,7 +1742,7 @@ out.lang = html.attrs.lang; out.dir = html.attrs.dir;
 out.arg = ctx.t("Oldest {0}", "5 min ago");
 const all = [];
 for (const d of [good, empty, failing]) {
-  for (const nodes of [ctx.renderDashboard(d, summary, now), ctx.renderOverview(d, now), ctx.renderWatch(d, now),
+  for (const nodes of [ctx.renderDashboard(d, summary, now), ctx.renderOverview(d, now), ctx.renderWatch(d, now), ctx.renderRadio(d, now),
     ctx.renderStatus(ok("/api/v1/status/summary", summary), now), ctx.renderStatus(no("/api/v1/status/summary", 0), now)]) {
     for (const n of nodes) texts(n, all);
   }
