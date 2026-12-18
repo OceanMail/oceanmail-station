@@ -197,19 +197,22 @@ def progress_counts(paths, role):
 # "<end>: version Some((0, 2)) ..." once it has the responder's HELLO; the
 # responder logs "... version Some((0, 2)) offer=..." once it has the caller's
 # HELLO, before its own reply is known to have arrived (ocp/src/session.rs
-# respond_inner), and its timeline gets a "want@" (0.2) or "items@" (0.1)
-# mark only after the caller's OFFER arrived, which the caller sends only
-# after it has the HELLO reply. "version None" ended before HELLO.
+# respond_inner). The caller sends its OFFER with its HELLO, so a responder
+# "want@" mark proves nothing about the reply. In 0.2 and later the
+# responder marks "items@" only after the caller's WANT arrived, and the
+# caller sends WANT only after it has the HELLO reply. 0.1 has no such mark
+# (and no PROGRESS), so 0.1 sessions are not counted there (#554 review).
+# "version None" ended before HELLO.
 _HELLO_DONE = {"send": re.compile(r"\[ocp-rs send [^]]*\].*: version Some\(.* progress_tx=\d+ rc="),
                "recv": re.compile(r"\[ocp-rs recv [^]]*\] peer .* version Some\(.* progress_tx=\d+ \| .* end: ")}
-_PAST_OFFER = re.compile(r" timeline: .*\b(want|items|custody|return-items|return-custody|bye)@")
+_PAST_WANT = re.compile(r"version Some\(\(0, (?:[2-9]|\d\d+)\)\).* timeline: .*\b(items|custody|return-items|return-custody|bye)@")
 
 
 def hello_sessions(paths, role):
-    """(hello, past_offer): how many session summaries of one role ("send" =
+    """(hello, past_want): how many session summaries of one role ("send" =
     caller, "recv" = responder) in these logs got the peer's HELLO (version
-    not None), and, for the responder, how many also got the caller's OFFER
-    (None for the caller).
+    not None), and, for the responder, how many 0.2+ sessions also got the
+    caller's WANT (None for the caller).
 
     From the Rust binary (station #543): the caller logs one summary per
     session that reached the data link, including one that ended before
@@ -220,8 +223,8 @@ def hello_sessions(paths, role):
 
     With every summary present, a caller session with the HELLO reply has a
     responder session that got the caller's HELLO (caller hello <= responder
-    hello), and a responder session that got the OFFER has a caller session
-    with the HELLO reply (responder past_offer <= caller hello). A drop
+    hello), and a responder session that got the WANT has a caller session
+    with the HELLO reply (responder past_want <= caller hello). A drop
     between those points makes the counts differ legitimately, so only these
     two inequalities are checked. PROGRESS needs HELLO, so a session without
     it never carries PROGRESS."""
@@ -233,7 +236,7 @@ def hello_sessions(paths, role):
             for line in fh:
                 if _HELLO_DONE[role].search(line):
                     n += 1
-                    past += bool(_PAST_OFFER.search(line))
+                    past += bool(_PAST_WANT.search(line))
     return n, (past if role == "recv" else None)
 
 
@@ -291,8 +294,8 @@ def progress_cost(caller_logs, responder_logs, captures, required=("caller", "re
     (a summary is missing), or, when both sides are required, when the
     session counts show a missing summary: more caller sessions with the
     HELLO reply than responder sessions with the caller's HELLO, or more
-    responder sessions that got an OFFER than caller sessions with the HELLO
-    reply (station #543, see hello_sessions: catches a missing summary for a
+    responder 0.2+ sessions that got the caller's WANT than caller sessions
+    with the HELLO reply (station #543, see hello_sessions: catches a missing summary for a
     session whose PROGRESS was all lost). The counts are per run: summed over
     every hop. `missing_summaries`
     lists why (station #135)."""
@@ -304,17 +307,17 @@ def progress_cost(caller_logs, responder_logs, captures, required=("caller", "re
         missing.append("caller received %d PROGRESS, responder summaries sent %d" % (c_rx, r_tx))
     if r_rx is not None and c_tx is not None and r_rx > c_tx:
         missing.append("responder received %d PROGRESS, caller summaries sent %d" % (r_rx, c_tx))
-    c_hello = r_hello = r_offer = None
+    c_hello = r_hello = r_want = None
     if "caller" in required and "responder" in required:
         c_hello, _ = hello_sessions(caller_logs, "send")
-        r_hello, r_offer = hello_sessions(responder_logs, "recv")
+        r_hello, r_want = hello_sessions(responder_logs, "recv")
         if c_n and r_n:   # no summary at all is reported above
             if c_hello > r_hello:
                 missing.append("caller logged %d sessions with the HELLO reply, responder %d with "
                                "the caller's HELLO" % (c_hello, r_hello))
-            if r_offer > c_hello:
-                missing.append("responder logged %d sessions with an OFFER, caller %d with the "
-                               "HELLO reply" % (r_offer, c_hello))
+            if r_want > c_hello:
+                missing.append("responder logged %d sessions with the caller's WANT, caller %d with "
+                               "the HELLO reply" % (r_want, c_hello))
     fr = {"frames": 0, "bytes": 0, "parse_errors": 0}
     for paths in captures:
         one = progress_frames(paths)
@@ -324,7 +327,7 @@ def progress_cost(caller_logs, responder_logs, captures, required=("caller", "re
     return {"caller_sent": c_tx, "caller_received": c_rx, "caller_sessions": c_n,
             "responder_sent": r_tx, "responder_received": r_rx, "responder_sessions": r_n,
             "caller_hello_sessions": c_hello, "responder_hello_sessions": r_hello,
-            "responder_offer_sessions": r_offer,
+            "responder_want_sessions": r_want,
             "frames_on_link": None if fr["parse_errors"] else fr["frames"],
             "bytes_on_link": None if fr["parse_errors"] else fr["bytes"],
             "parse_errors": fr["parse_errors"], "missing_summaries": missing,

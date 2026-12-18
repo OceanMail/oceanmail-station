@@ -696,23 +696,39 @@ class ProgressCost(unittest.TestCase):
         s2 = self.put("sender-0-1.log", lost)
         half = self.RECV.replace("progress_tx=4", "progress_tx=0").replace("progress_rx=1", "progress_rx=0").replace(
             "timeline: hello@0.0s offer@0.0s want@1.0s items@2.0s custody@98.0s end@99.0s",
-            "timeline: hello@0.0s offer@0.0s end@30.0s")
+            "timeline: hello@0.0s offer@0.0s want@0.1s end@30.0s")
         r = self.put("listener.log", self.RECV + half)
         cost = arm_c4.progress_cost([s1, s2], [r], [])
         self.assertEqual((cost["caller_hello_sessions"], cost["responder_hello_sessions"],
-                          cost["responder_offer_sessions"]), (1, 2, 1))
+                          cost["responder_want_sessions"]), (1, 2, 1))
         self.assertEqual(cost["missing_summaries"], [])
         self.assertEqual(cost["extra_reverse_turns_max"], 5)
 
     def test_missing_caller_summary_after_offer_is_unknown(self):
-        # the responder got two OFFERs, the caller logged one session
+        # the responder got the caller's WANT in two sessions, the caller
+        # logged one
         s = self.put("sender-0-0.log", self.SEND)
         quiet = self.RECV.replace("progress_tx=4", "progress_tx=0").replace("progress_rx=1", "progress_rx=0")
         r = self.put("listener.log", self.RECV + quiet)
         cost = arm_c4.progress_cost([s], [r], [])
         self.assertIsNone(cost["extra_reverse_turns_max"])
         self.assertEqual(cost["missing_summaries"],
-                         ["responder logged 2 sessions with an OFFER, caller 1 with the HELLO reply"])
+                         ["responder logged 2 sessions with the caller's WANT, caller 1 with the HELLO reply"])
+
+    def test_01_sessions_are_not_counted_past_want(self):
+        # 0.1 marks items@ right after the responder's own send, so it says
+        # nothing about the caller; a lost HELLO reply at 0.1 stays known
+        v01 = self.RECV.replace("Some((0, 2))", "Some((0, 1))").replace("progress_tx=4", "progress_tx=0") \
+            .replace("progress_rx=1", "progress_rx=0").replace("want@1.0s ", "")
+        s = self.put("sender-0-0.log", self.SEND.replace("progress_rx=4", "progress_rx=0").replace(
+            "progress_tx=1", "progress_tx=0").replace("Some((0, 2))", "Some((0, 1))"))
+        lost = ("[ocp-rs send 01:05:00] io error: version None custody 0/3 item_bytes=0 progress_rx=0 | "
+                "peer_offer=0 want=0 declined=0 pulled_custody=0 progress_tx=0 rc=4 timeline: hello@0.0s end@30.0s\n")
+        s2 = self.put("sender-0-1.log", lost)
+        r = self.put("listener.log", v01 + v01)
+        cost = arm_c4.progress_cost([s, s2], [r], [])
+        self.assertEqual(cost["responder_want_sessions"], 0)
+        self.assertEqual(cost["missing_summaries"], [])
 
 
 class Turnarounds(unittest.TestCase):
