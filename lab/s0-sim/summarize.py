@@ -547,22 +547,46 @@ def peer_auth_fields(r):
     return out
 
 
-def peer_auth_tables(rows):
+# Station #576: the run inputs that must be identical for an off and a
+# require run to be compared. Everything arm_c4 records about the scenario,
+# not the outcome; the arm is compared without its "-auth-<policy>" suffix.
+PAIR_SETTINGS = ("implementation", "profile", "profile_def", "workload", "corpus", "compression", "hops",
+                 "seed", "drop_at", "drop_hop", "start_jitter_s", "blackout_s", "blackout_schedule",
+                 "profile_schedule", "one_way_delay_s", "return_workload")
+
+
+def pair_settings(r):
+    """The settings an off / require pair must share (station #576), as a
+    hashable key built from a run result."""
+    arm = r.get("arm") or ""
+    policy = r.get("peer_auth_policy")
+    if policy and arm.endswith("-auth-" + policy):
+        arm = arm[:-len("-auth-" + policy)]
+    return json.dumps([arm] + [r.get(k) for k in PAIR_SETTINGS], sort_keys=True)
+
+
+def peer_auth_tables(rows, settings=None):
     """Markdown lines for OCP 0.3 peer authentication (station #312): the
-    cost per run, then off against require on the same scenario and seed.
-    None when no run set a peer-auth policy."""
+    cost per run, then off against require on identical scenario settings.
+    `settings` maps run id to `pair_settings` (station #576): runs pair only
+    when those match, and a run with no single counterpart is listed as
+    unpaired. None when no run set a peer-auth policy."""
     rs = [r for r in rows if r.get("peer_auth")]
     if not rs:
         return []
+    settings = settings or {}
 
     def v(x, d=None):
         return "–" if x is None else (fmt(x, d) if d is not None else str(x))
 
     def scen(r):
-        return "%s/%s%s h%s%s%s%s%s" % (r["profile"], r["workload"],
+        return "%s/%s%s h%s%s%s%s%s%s%s" % (r["profile"], r["workload"],
                                   "+ret-" + r["return_workload"] if r.get("return_workload") else "",
                                   r.get("hops", "–"),
                                   " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "",
+                                  # station #576: a forced drop's blackout and hop
+                                  " bo%gs" % r["blackout_s"] if r["drop_at"] and r.get("blackout_s") else "",
+                                  " dh%d" % r["drop_hop"] if r.get("drop_hop") else "",
                                   " blackouts " + r["blackout_plan"] if r.get("blackout_plan") else "",
                                   " profiles " + r["profile_plan"] if r.get("profile_plan") else "",
                                   " delay %gs" % r["one_way_delay_s"] if r.get("one_way_delay_s") else "")
@@ -582,10 +606,18 @@ def peer_auth_tables(rows):
             v(r["pa_caller_item_tag_overhead_pct"], 2), v(r["pa_responder_item_tag_overhead_pct"], 2),
             v(r["pa_caller_auth_pct_of_link"], 2), v(r["pa_responder_auth_pct_of_link"], 2),
             v(r["pa_parse_errors"])))
-    pairs = defaultdict(dict)
+    # station #576: pair only on identical settings, one run per policy
+    groups = defaultdict(lambda: defaultdict(list))
     for r in rs:
-        pairs[(scen(r), r["seed"])][r["peer_auth"]] = r
-    both = [(k, p) for k, p in sorted(pairs.items()) if "off" in p and "require" in p]
+        groups[settings.get(r["run_id"], r["run_id"])][r["peer_auth"]].append(r)
+    both, unpaired = [], []
+    for p in groups.values():
+        if len(p.get("off", [])) == 1 and len(p.get("require", [])) == 1:
+            o, q = p["off"][0], p["require"][0]
+            both.append(((scen(o), o["seed"]), {"off": o, "require": q}))
+        else:
+            unpaired += [x for xs in p.values() for x in xs]
+    both.sort(key=lambda kp: (kp[0][0], kp[0][1], kp[1]["off"]["run_id"]))
     if both:
         out += ["", "Peer authentication off vs require, same scenario and seed (completion and resumes should "
                 "match; airtime is the cost):", "",
@@ -605,6 +637,12 @@ def peer_auth_tables(rows):
                 v(o["airtime_total_s"], 1), v(q["airtime_total_s"], 1), ch,
                 v(o.get("mid_item_resumes")), v(q.get("mid_item_resumes")),
                 v(o["attempts"]), v(q["attempts"])))
+    unpaired = [r for r in unpaired if r["peer_auth"] in ("off", "require")]
+    if unpaired:
+        out += ["", "Not paired (no single run with the other policy on identical settings: profile, workload, "
+                "seed, hops, drop, blackouts, profile changes, delay, item format; station #576): "
+                + ", ".join("%s (%s, %s)" % (r["run_id"], r["peer_auth"], scen(r))
+                            for r in sorted(unpaired, key=lambda x: x["run_id"]))]
     return out
 
 
@@ -704,6 +742,8 @@ def main():
         rows.append({
             "run_id": r["run_id"], "arm": r["arm"], "profile": r["profile"], "workload": r["workload"],
             "seed": r["seed"], "drop_at": r.get("drop_at"),
+            # station #576: a forced drop's blackout length and hop
+            "blackout_s": r.get("blackout_s"), "drop_hop": r.get("drop_hop"),
             # station #215: blackouts planned by a seeded schedule (0 = none)
             "blackouts": len(r.get("blackout_schedule") or []),
             "blackouts_fired": len((r.get("drop") or {}).get("blackouts") or []),
@@ -815,7 +855,7 @@ def main():
     out += progress_table(rows)
     out += turnaround_table(runs)
     out += resume_wait_table(runs)
-    out += peer_auth_tables(rows)
+    out += peer_auth_tables(rows, {r["run_id"]: pair_settings(r) for r in runs})
     out += calls_tables(calls)
     out += discarded_md(late)
     md = "\n".join(out) + "\n"
