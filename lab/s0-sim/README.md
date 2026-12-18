@@ -143,6 +143,19 @@ job=c4-rust  c4_impls=["rust"]  c4_scenarios=["good medium 3 0.5 small"]
 c4_seeds=1 2 3  c4_args=--drop-hop 1
 ```
 
+CMP-7, v2 against v1 item bytes (station #567): `arm_c4.py --item-format
+mail-v1` sends `OCEANMAIL-MAIL 1` items (the message as it is) with the same
+header as `--item-format mail-v2`, so only the body differs. Run the same
+scenarios and seeds once with each. `summarize.py` then adds a CMP-7 table
+per arm, profile and workload: the mean bytes of the items delivered in
+clean runs (no drop, blackouts or delay), from `cmp4_check`, for v1 and v2,
+the drop, and PASS when v2 is at least 30% smaller. The CSV gains
+`item_format`, `delivered_items` and `delivered_item_bytes`, and the
+clean-run table lists mail-item runs apart (`C4-OCP-0.2 mail-v1`). For the
+gate: `job=c4-rust`, `c4_scenarios=["moderate small 1 -", "moderate medium
+1 -"]`, `c4_seeds=1 2 3 4 5`, once with `c4_args=--item-format mail-v1` and
+once with `--item-format mail-v2`. SIMULATOR evidence only.
+
 Added one-way delay (station #326, gate OCP-5): `arm_c4.py
 --one-way-delay-s D` passes D to s0sim (`S0_ONE_WAY_DELAY_S`, gate SIM-2), so
 every link carries an extra D seconds one way (whole 20 ms blocks); the run

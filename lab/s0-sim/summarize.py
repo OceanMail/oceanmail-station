@@ -301,6 +301,58 @@ def blackout_table(runs):
     return out
 
 
+CMP7_FORMATS = ("mail-v1", "mail-v2")
+CMP7_MIN_DROP = 0.30
+
+
+def delivered_items(r):
+    """How many items a run delivered and their bytes, from its per-item
+    check (cmp4_check, station #567); both None in a run without one."""
+    check = r.get("cmp4_check")
+    if not check:
+        return {"delivered_items": None, "delivered_item_bytes": None}
+    got = [x["object_bytes"] for x in check.get("items") or [] if x.get("delivered")]
+    return {"delivered_items": len(got), "delivered_item_bytes": sum(got)}
+
+
+def cmp7_table(rows):
+    """CMP-7 (station #567): mean ITEM bytes delivered, `OCEANMAIL-MAIL 2`
+    against `OCEANMAIL-MAIL 1` (arm_c4 --item-format mail-v1 / mail-v2),
+    per arm, profile and workload, over clean runs only (no drop,
+    blackouts or delay). PASS when v2 is at least 30% smaller. The mean is
+    over every delivered item of every run, so a run that delivered fewer
+    items counts for less; completion shows that."""
+    rs = [r for r in rows if r["item_format"] in CMP7_FORMATS and not r["drop_at"]
+          and not r["blackouts"] and not r["one_way_delay_s"]]
+    if not rs:
+        return []
+    out = ["", "CMP-7 mean item bytes delivered, v2 against v1 (clean runs; PASS when v2 is at least "
+           "%d%% smaller; SIMULATOR evidence only):" % round(100 * CMP7_MIN_DROP), "",
+           "| Arm | Profile | Workload | v1 runs | v1 completion | v1 mean item bytes | v2 runs | "
+           "v2 completion | v2 mean item bytes | drop | CMP-7 |",
+           "|---|---|---|---|---|---|---|---|---|---|---|"]
+    groups = defaultdict(lambda: {f: [] for f in CMP7_FORMATS})
+    for r in rs:
+        groups[(r["arm"], r["profile"], r["workload"])][r["item_format"]].append(r)
+    order = {"good": 0, "moderate": 1, "poor": 2}
+    for (arm, prof, wl), by in sorted(groups.items(), key=lambda kv: (kv[0][0], order.get(kv[0][1], 9), kv[0][2])):
+        cells, means = [], {}
+        for f in CMP7_FORMATS:
+            runs = by[f]
+            # every delivered item weighs the same, whichever run it is in
+            count = sum(r["delivered_items"] or 0 for r in runs)
+            means[f] = sum(r["delivered_item_bytes"] or 0 for r in runs) / count if count else None
+            comp = sum(r["completion"] or 0 for r in runs) / len(runs) if runs else None
+            cells += [str(len(runs)), "–" if comp is None else "%.0f%%" % (100 * comp),
+                      "–" if means[f] is None else "%.0f" % means[f]]
+        v1, v2 = means["mail-v1"], means["mail-v2"]
+        drop = 1 - v2 / v1 if v1 and v2 is not None else None
+        out.append("| %s | %s | %s | %s | %s | %s |" % (
+            arm, prof, wl, " | ".join(cells), "–" if drop is None else "%.1f%%" % (100 * drop),
+            "–" if drop is None else ("PASS" if drop >= CMP7_MIN_DROP else "FAIL")))
+    return out
+
+
 def delay_table(rows):
     """Runs with an added one-way delay (station #326, gate OCP-5), one row
     per run, kept out of the clean-run tables: completion both ways, the
@@ -663,6 +715,10 @@ def main():
             "blackout_plan": blackout_plan(r),
             "mails": r["mail_count"],
             "payload_bytes": r["payload_bytes"], "object_bytes": r["object_bytes"],
+            # station #567: what the objects are (arm_c4 --item-format) and
+            # the items delivered, for CMP-7 (None without a per-item check)
+            "item_format": r.get("compression"),
+            **delivered_items(r),
             "completion": r.get("completion"), "duplicates": r.get("duplicates"),
             "airtime_total_s": (r.get("total") or {}).get("airtime_total_s"),
             "occupancy_s": r.get("occupancy_s"),
@@ -701,7 +757,9 @@ def main():
     for r in rows:
         if r["drop_at"] or r["blackouts"] or r["one_way_delay_s"]:
             continue
-        groups[(r["arm"], r["profile"], r["workload"])].append(r)
+        # mail-item runs apart from the size-model ones (station #567)
+        arm = r["arm"] + (" " + r["item_format"] if r["item_format"] in CMP7_FORMATS else "")
+        groups[(arm, r["profile"], r["workload"])].append(r)
     out = ["**SIMULATOR RESULTS (S0, no radio). Not on-air evidence.**", "",
            "| Arm | Profile | Workload | n | Completion | Airtime s/KB median | p90 | Channel-occupancy s/KB median | TNC bytes / object bytes |",
            "|---|---|---|---|---|---|---|---|---|"]
@@ -758,6 +816,7 @@ def main():
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
     out += blackout_table(runs)
+    out += cmp7_table(rows)
     out += delay_table(rows)
     out += progress_table(rows)
     out += turnaround_table(runs)
