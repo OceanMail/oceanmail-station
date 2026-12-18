@@ -1,7 +1,8 @@
 // OceanMail Station web UI, preview: operator overview, compact watch, the
 // persistent status bar with its #status detail view (station #322), and
 // the collapsible left navigation (SW-16), and the landing dashboard: a few
-// key tiles, each opening the detail view behind it (owner 2026-12-11 17:43Z).
+// key tiles, each opening the detail view behind it (owner 2026-12-11 17:43Z),
+// and the read-only #radio view (station #323).
 // Background refresh redraws the views in place without moving keyboard
 // focus, scroll position or open sections (SW-13). When the Station stops
 // answering, the last values stay on screen, marked offline and "as of"
@@ -37,7 +38,7 @@ const ROUTES = {
   summary: "/api/v1/status/summary",
 };
 
-const VIEWS = ["dashboard", "overview", "watch", "status"];
+const VIEWS = ["dashboard", "overview", "watch", "radio", "status"];
 const DEFAULT_VIEW = "dashboard";
 
 // ------------------------------------------------------- languages (SW-20)
@@ -368,7 +369,7 @@ function attention(d, summary) {
     items.push([t("Queue observer failing ({0} in a row).", d.observer.data.consecutive_failures), "#overview", "observer"]);
   }
   const radio = d.link.data && d.link.data.radio;
-  if (radio && radio.last_error) items.push([t("Radio poll error: {0}", radio.last_error), "#overview", "radio-error"]);
+  if (radio && radio.last_error) items.push([t("Radio poll error: {0}", radio.last_error), "#radio", "radio-error"]);
   // Keyed by text (not position), so focus follows the same warning when
   // another one clears; a repeated text gets a count suffix.
   const seen = new Map();
@@ -396,7 +397,7 @@ function renderDashboard(d, summary, now) {
 
   const r = d.link.data ? radioState(d.link.data, now) : { kind: "error", text: t("Unavailable") };
   const radio = (d.link.data && d.link.data.radio) || {};
-  tiles.push(tile(t("Radio"), r.text, r.kind, "#overview",
+  tiles.push(tile(t("Radio"), r.text, r.kind, "#radio",
     radio.rigctld_address ? t("Last poll {0}", age(radio.last_success_at_unix, now)) : null));
 
   if (d.queue.data) {
@@ -451,6 +452,69 @@ function renderWatch(d, now) {
     cells.push(watchCell(t("Last custody given"), age(given.latest_record_at_unix, now), given.records ? "real" : "empty"));
   }
   return [el("div", { class: "watch-grid" }, ...cells)];
+}
+
+// ------------------------------------------------------ radio view (#323)
+
+// The radio observer in full, read-only, from the same /api/v1/link read as
+// the other views. Nothing here keys, tunes or sets the radio: the Station
+// only sends Hamlib get_* commands, and the page sends no write at all.
+// Unconfigured and not answering are said in words; a reading is radio
+// state at poll time, never evidence about a message.
+function pttText(snap) {
+  return snap.ptt_active === true ? t("TX (transmitting)") : snap.ptt_active === false ? t("RX (not transmitting)") : t("unknown");
+}
+
+function renderRadio(d, now) {
+  if (!d.link.data) return [failed(t("Radio"), d.link)];
+  const l = d.link.data;
+  const r = radioState(l, now);
+  const radio = l.radio || {};
+  const snap = radio.last_snapshot || null;
+  const s = snap || {};
+  const dash = "—";
+  const readings = rows([
+    [t("State"), r.text],
+    [t("rigctld address"), radio.rigctld_address || t("not configured")],
+    [t("Frequency"), snap ? freq(s.frequency_hz) : dash],
+    [t("Mode"), snap && s.mode ? s.mode : dash],
+    [t("Passband"), snap && s.passband_hz ? t("{0} Hz", s.passband_hz) : dash],
+    [t("PTT"), snap ? pttText(s) : dash],
+    [t("Reading taken"), snap ? age(s.observed_at_unix, now) : t("never")],
+    [t("Last successful poll"), age(radio.last_success_at_unix, now)],
+    [t("Last poll attempt"), age(radio.last_attempt_at_unix, now)],
+    [t("Poll every"), radio.poll_interval_seconds ? t("{0} s", radio.poll_interval_seconds) : dash],
+    [t("Failures in a row"), String(radio.consecutive_failures || 0)],
+    [t("Last error"), radio.last_error || t("none")],
+    [t("Hamlib command errors"), s.command_errors && s.command_errors.length ? s.command_errors.join("; ") : t("none")],
+  ]);
+  readings.setAttribute("aria-label", t("Radio readings"));
+  // The Mercury modem has no Station read path yet: say so from the link
+  // route's own gap list, never as an empty or idle reading.
+  const gaps = (l.not_available || []).filter((g) => g.startsWith("mercury_modem_state"));
+  return [
+    panel(t("Radio"), r.kind, ROUTES.link, readings, el("p", { class: "note" }, radio.note || "")),
+    panel(t("Mercury modem (TNC)"), "notyet", ROUTES.link,
+      el("p", {}, t("No Station read path for the modem's state yet.")),
+      gaps.length ? el("ul", {}, ...gaps.map((g) => el("li", {}, g))) : null),
+    panel(t("Radio controls"), "notyet", null,
+      el("p", {}, t("None. This page never keys, tunes or sets the radio; the Station only reads it through rigctld.")),
+      el("p", { class: "note" }, t("Radio state is not evidence that any message was sent, delivered or read."))),
+  ];
+}
+
+// What the polite live region says about the radio: the state and, while
+// it is current, the reading. No ages, so a refresh alone announces
+// nothing; a change of state, frequency, mode or PTT does.
+function radioAnnouncement(link) {
+  const radio = (link && link.radio) || {};
+  const snap = radio.last_snapshot;
+  if (!radio.rigctld_address) return t("Radio not configured");
+  if (radio.last_error && !snap) return t("Radio not answering");
+  if (!snap) return t("Waiting for first radio poll");
+  const reading = t("{0}, {1}, PTT {2}", freq(snap.frequency_hz), snap.mode || "—", pttText(snap));
+  if (radio.last_error) return t("Radio not answering; last reading {0} is stale", reading);
+  return t("Radio: {0}", reading);
 }
 
 // ------------------------------------------------------ status bar (#322)
@@ -702,6 +766,7 @@ function paintLastOffline() {
   paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
   paint("overview", () => renderOverview(d, at));
   paint("watch", () => renderWatch(d, at));
+  paint("radio", () => renderRadio(d, at));
   paint("status", () => renderStatus(state.last.summary, at));
 }
 
@@ -823,6 +888,8 @@ function showView() {
   }
   document.getElementById("status-bar").setAttribute("aria-current", v === "status" ? "page" : "false");
   document.body.classList.toggle("watching", v === "watch");
+  // The radio live region speaks only while its view is shown.
+  document.getElementById("radio-live").hidden = v !== "radio";
   try {
     if (v === "watch") sessionStorage.setItem(WATCH_KEY, "1");
     else sessionStorage.removeItem(WATCH_KEY);
@@ -889,7 +956,11 @@ async function load() {
     paint("dashboard", () => renderDashboard(d, summary.data, now));
     paint("overview", () => renderOverview(d, now));
     paint("watch", () => renderWatch(d, now));
+    paint("radio", () => renderRadio(d, now));
     paint("status", () => renderStatus(summary, now));
+    // A failed link read says so, so the region never keeps an old
+    // reading as current (Codex P2 on #570).
+    setText("radio-live", link.data ? radioAnnouncement(link.data) : t("Radio status unavailable"));
     try {
       renderStatusBar(summary.data, now);
     } catch (e) {
@@ -921,7 +992,9 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("view-dashboard").replaceChildren();
     document.getElementById("view-overview").replaceChildren();
     document.getElementById("view-watch").replaceChildren();
+    document.getElementById("view-radio").replaceChildren();
     document.getElementById("view-status").replaceChildren();
+    setText("radio-live", "");
     renderStatusBar(null, 0);
     showSignin("");
   });
