@@ -48,9 +48,15 @@
 //! Station mail path (packaged `oceanmail-ocp.service`, Postfix `ocp` transport):
 //!
 //! ```text
-//! oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT...
+//! oceanmail-ocp enqueue [--queue-id ID] SPOOL PEER SENDER RECIPIENT...
 //!     Postfix pipe: wrap the message on stdin as an OCP mail item and queue
 //!     it atomically in SPOOL/out/PEER. Exit 75 (tempfail) on any I/O error.
+//!     --queue-id is Postfix's ${queue_id} (station #113): 1-32 ASCII
+//!     letters and digits. It is kept next to the item (`.NAME.qid`) and
+//!     copied into the item's `custody-received.jsonl` records, so the
+//!     status API can join the Postfix observation to the OCP item. It is
+//!     never sent over the air. A missing or malformed value queues the mail
+//!     without it (logged), so the evidence join stays empty, never guessed.
 //!     With OCP_ENQUEUE_MAX_ITEM_BYTES=N in /etc/default/oceanmail-ocp, an
 //!     item larger than N bytes (as queued, after compression: the unit of
 //!     --max-item-bytes) exits 69 (unavailable), so Postfix bounces it here
@@ -760,6 +766,9 @@ impl Outbox {
                     let _ = fs::create_dir_all(&o.sent);
                     if let Err(e) = fs::rename(o.dir.join(&names[i]), o.sent.join(&names[i])) {
                         log("recv", &format!("outbox {}: {e}", names[i]));
+                    } else {
+                        // Station #113: the item left the queue; so does its id.
+                        let _ = fs::remove_file(queue_id_file(&o.dir, &names[i]));
                     }
                 }
             }
@@ -1106,10 +1115,29 @@ fn enqueue_from(
     input: &mut impl std::io::Read,
     err: &mut impl Write,
 ) -> u8 {
+    // Station #113: Postfix's queue id, as `--queue-id ID` before the
+    // positionals. Evidence only: a bad value never stops the mail.
+    let (queue_id, argv) = match argv {
+        [flag, id, rest @ ..] if flag == "--queue-id" => {
+            if valid_queue_id(id) {
+                (Some(id.as_str()), rest)
+            } else {
+                log(
+                    "enqueue",
+                    &format!(
+                        "--queue-id {:?} is not a Postfix queue id; queued without it",
+                        id
+                    ),
+                );
+                (None, rest)
+            }
+        }
+        _ => (None, argv),
+    };
     let [spool, peer, sender, rcpts @ ..] = argv else {
         let _ = writeln!(
             err,
-            "usage: oceanmail-ocp enqueue SPOOL PEER SENDER RECIPIENT..."
+            "usage: oceanmail-ocp enqueue [--queue-id ID] SPOOL PEER SENDER RECIPIENT..."
         );
         return EX_USAGE;
     };
@@ -1178,11 +1206,17 @@ fn enqueue_from(
         );
         return EX_TEMPFAIL;
     }
-    match queue_item(&dir, &item) {
+    match queue_item(&dir, &item, queue_id) {
         Ok(name) => {
             log(
                 "enqueue",
-                &format!("queued {name} for {peer} ({} bytes)", item.len()),
+                &format!(
+                    "queued {name} for {peer} ({} bytes){}",
+                    item.len(),
+                    queue_id
+                        .map(|q| format!(", postfix queue id {q}"))
+                        .unwrap_or_default()
+                ),
             );
             0
         }
@@ -1193,10 +1227,38 @@ fn enqueue_from(
     }
 }
 
+/// A Postfix queue id as `enqueue` accepts it (station #113): 1 to 32 ASCII
+/// letters and digits, which covers the short (hex) and long queue id forms.
+fn valid_queue_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The file next to queued item `name` that holds its Postfix queue id.
+/// A dot name, so `read_queue` never offers it.
+fn queue_id_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!(".{name}.qid"))
+}
+
+/// The Postfix queue id kept for queued item `name`, if any and well formed.
+fn read_queue_id(dir: &Path, name: &str) -> Option<String> {
+    let text = fs::read_to_string(queue_id_file(dir, name)).ok()?;
+    let id = text.trim_end_matches('\n');
+    valid_queue_id(id).then(|| id.to_string())
+}
+
+/// Seconds since the epoch at which `enqueue` queued item `name` (the name
+/// starts with the milliseconds).
+fn enqueued_at_unix(name: &str) -> Option<u64> {
+    let ms: u64 = name.split('-').next()?.parse().ok()?;
+    Some(ms / 1000)
+}
+
 /// Write `item` durably into the queue directory `dir` and return its name.
 /// The name is time-ordered, and the fingerprint of the item's bytes as
-/// queued (and sent: ocp-draft §2) keeps names unique.
-fn queue_item(dir: &Path, item: &[u8]) -> std::io::Result<String> {
+/// queued (and sent: ocp-draft §2) keeps names unique. With a Postfix queue
+/// id, `.NAME.qid` is written first, so an item a call can see always has
+/// its id beside it.
+fn queue_item(dir: &Path, item: &[u8], queue_id: Option<&str>) -> std::io::Result<String> {
     let fp = oceanmail_station::ocp::wire::fingerprint(item);
     let name = format!(
         "{:013}-{}",
@@ -1207,7 +1269,13 @@ fn queue_item(dir: &Path, item: &[u8]) -> std::io::Result<String> {
         &hex(&fp)[..16]
     );
     let tmp = dir.join(format!(".{name}.tmp"));
+    let qid = queue_id_file(dir, &name);
     let res = (|| -> std::io::Result<()> {
+        if let Some(id) = queue_id {
+            let mut q = OpenOptions::new().write(true).create_new(true).open(&qid)?;
+            q.write_all(format!("{id}\n").as_bytes())?;
+            q.sync_all()?;
+        }
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(item)?;
         f.sync_all()?;
@@ -1216,6 +1284,9 @@ fn queue_item(dir: &Path, item: &[u8]) -> std::io::Result<String> {
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
+        if queue_id.is_some() {
+            let _ = fs::remove_file(&qid);
+        }
     }
     res.map(|()| name)
 }
@@ -3214,20 +3285,29 @@ fn record_call(
             let id = parse_mail_item(&items[i].data)
                 .ok()
                 .and_then(|(_, _, msg)| message_id(&msg));
-            jlog(
-                &clog,
-                with_message_id(
-                    serde_json::json!({"peer": peer, "name": names[i],
-                        "fp": hex(&items[i].entry().fp), "status": *st as u8,
-                        "peer_auth": rep.peer_auth}),
-                    id,
-                ),
+            let mut rec = with_message_id(
+                serde_json::json!({"peer": peer, "name": names[i],
+                    "fp": hex(&items[i].entry().fp), "status": *st as u8,
+                    "peer_auth": rep.peer_auth}),
+                id,
             );
+            // Station #113: the Postfix queue id `enqueue` kept, and when it
+            // queued the item, so the status API can join the observation.
+            if let Some(qid) = read_queue_id(&queue, &names[i]) {
+                rec["queue_id"] = serde_json::json!(qid);
+                if let Some(at) = enqueued_at_unix(&names[i]) {
+                    rec["enqueued_at_unix"] = serde_json::json!(at);
+                }
+            }
+            jlog(&clog, rec);
             if *st == session_stored() {
                 let sent = spool.sent(peer);
                 let _ = fs::create_dir_all(&sent);
                 if let Err(e) = fs::rename(queue.join(&names[i]), sent.join(&names[i])) {
                     log("station", &format!("{}: {e}", names[i]));
+                } else {
+                    // Recorded above; the item is no longer queued.
+                    let _ = fs::remove_file(queue_id_file(&queue, &names[i]));
                 }
             }
         }
@@ -3706,7 +3786,7 @@ mod mail_item_tests {
         fs::create_dir_all(&dir).unwrap();
         let item = compressed_mail_item("a@x.test", &["b@y.test".into()], &text_message());
         assert!(item.starts_with(MAIL_MAGIC_XZ.as_bytes()));
-        let name = queue_item(&dir, &item).unwrap();
+        let name = queue_item(&dir, &item, None).unwrap();
         let fp = oceanmail_station::ocp::wire::fingerprint(&item);
         assert!(name.ends_with(&format!("-{}", &hex(&fp)[..16])), "{name}");
         assert_eq!(fs::read(dir.join(&name)).unwrap(), item, "queued as sent");
@@ -4141,6 +4221,29 @@ mod enqueue_size_tests {
         fn enqueue(&self, msg: &[u8]) -> u8 {
             self.enqueue_to("testb", msg).0
         }
+        /// Exit code of `enqueue` with these leading arguments.
+        fn enqueue_args(&self, lead: &[&str], msg: &[u8]) -> u8 {
+            let mut argv: Vec<String> = lead.iter().map(|s| s.to_string()).collect();
+            argv.extend(
+                [
+                    self.root.join("spool").to_str().unwrap(),
+                    "testb",
+                    "alice@a.test",
+                    "bob@b.test",
+                ]
+                .map(String::from),
+            );
+            let mut err = Vec::new();
+            enqueue_from(&argv, &self.root.join("defaults"), &mut &msg[..], &mut err)
+        }
+        fn names(&self) -> Vec<String> {
+            let mut v: Vec<String> = fs::read_dir(self.root.join("spool/out/testb"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        }
         /// Exit code and what `enqueue` wrote to stderr.
         fn enqueue_to(&self, peer: &str, msg: &[u8]) -> (u8, String) {
             let argv: Vec<String> = [
@@ -4298,6 +4401,43 @@ mod enqueue_size_tests {
             Ok(None)
         );
     }
+
+    /// Station #113: `--queue-id` keeps Postfix's queue id beside the item.
+    #[test]
+    fn queue_id_is_kept_beside_the_item() {
+        let f = Fixture::new("qid", None);
+        assert_eq!(
+            f.enqueue_args(&["--queue-id", "4F2A1B9C0D"], b"Subject: s\n\nhi\n"),
+            0
+        );
+        let names = f.names();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let item = names.iter().find(|n| !n.starts_with('.')).unwrap();
+        let dir = f.root.join("spool/out/testb");
+        assert_eq!(read_queue_id(&dir, item).as_deref(), Some("4F2A1B9C0D"));
+        assert!(enqueued_at_unix(item).is_some());
+        let _ = fs::remove_dir_all(&f.root);
+    }
+
+    /// A long-form queue id is accepted; a malformed one queues the mail
+    /// without an id (the evidence join stays empty); a missing value is a
+    /// usage error like any other short argument list.
+    #[test]
+    fn queue_id_forms() {
+        assert!(valid_queue_id("4dHsT02ptXzJ7G"));
+        assert!(valid_queue_id("ABC123"));
+        for bad in ["", "ab-cd", "a b", "x/../y", &"A".repeat(33)] {
+            assert!(!valid_queue_id(bad), "{bad:?}");
+        }
+        let f = Fixture::new("qidbad", None);
+        assert_eq!(
+            f.enqueue_args(&["--queue-id", "../etc"], b"Subject: s\n\nhi\n"),
+            0
+        );
+        assert_eq!(f.names().len(), 1, "queued, without a .qid file");
+        assert_eq!(f.enqueue_args(&["--queue-id"], b""), EX_USAGE);
+        let _ = fs::remove_dir_all(&f.root);
+    }
 }
 
 #[cfg(test)]
@@ -4335,6 +4475,83 @@ mod station_custody_given_tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    /// Station #113: an item `enqueue` queued with a Postfix queue id gets
+    /// that id and its enqueue time in its custody-received record, and the
+    /// `.NAME.qid` file goes once the item has moved to sent/, on the caller
+    /// path and on the responder path (the peer pulled the item).
+    #[tokio::test]
+    async fn custody_received_records_carry_the_postfix_queue_id() {
+        let a = test_spool("qa", "B");
+        let b = test_spool("qb", "A");
+        let item = mail_item(
+            "a@a.test",
+            &["b@b.test".into()],
+            b"Subject: to B\n\nhello\n",
+        );
+        let queued = queue_item(&a.out("B"), &item, Some("4F2A1B9C0D")).unwrap();
+        assert!(queue_id_file(&a.out("B"), &queued).exists());
+        let reply = mail_item(
+            "b@b.test",
+            &["a@a.test".into()],
+            b"Subject: to A\n\nhello\n",
+        );
+        let pulled = queue_item(&b.out("A"), &reply, Some("7C1D2E3F4A")).unwrap();
+        let store_a = ItemStore::open(a.inbox()).unwrap();
+        let store_b = ItemStore::open(b.inbox()).unwrap();
+        let ccfg = CallerConfig::new("A", 1, false);
+        let rcfg = ResponderConfig::new("B", 1, false);
+        let (names, items) = read_queue(&a.out("B"), ccfg.band).unwrap();
+        assert_eq!(
+            names,
+            vec![queued.clone()],
+            "the .qid file is never offered"
+        );
+        let outbox = Outbox {
+            dir: b.out("A"),
+            sent: b.sent("A"),
+        };
+        let (x, y) = tokio::io::duplex(1 << 16);
+        let (xr, xw) = tokio::io::split(x);
+        let (yr, yw) = tokio::io::split(y);
+        let (crep, _) = tokio::join!(
+            session::call_exchange(
+                &ccfg,
+                &items,
+                Some(Inbox::all(&store_a)),
+                LinkSignals::default(),
+                xr,
+                xw
+            ),
+            Outbox::respond(
+                Some(&outbox),
+                &rcfg,
+                Inbox::all(&store_b),
+                LinkSignals::default(),
+                yr,
+                yw
+            )
+        );
+        record_call(&a, "B", &names, &items, &crep.expect("item accepted"));
+        let received = fs::read_to_string(a.state().join("custody-received.jsonl")).unwrap();
+        let rec: serde_json::Value =
+            serde_json::from_str(received.lines().next().unwrap()).unwrap();
+        assert_eq!(rec["status"], 0);
+        assert_eq!(rec["queue_id"], "4F2A1B9C0D");
+        assert_eq!(
+            rec["enqueued_at_unix"].as_u64(),
+            enqueued_at_unix(&queued),
+            "{rec}"
+        );
+        assert!(a.sent("B").join(&queued).exists());
+        assert!(!queue_id_file(&a.out("B"), &queued).exists());
+        // B's item, pulled by A: moved to B's sent/, and its id file gone.
+        assert!(b.sent("A").join(&pulled).exists());
+        assert!(!queue_id_file(&b.out("A"), &pulled).exists());
+        for spool in [&a, &b] {
+            let _ = fs::remove_dir_all(&spool.root);
+        }
     }
 
     /// Station #100: one Station-mode exchange with mail in both directions.
