@@ -123,6 +123,16 @@ class Summary(unittest.TestCase):
         self.assertIn("| C4-OCP-0.2 | moderate (delay 2s) | 50% | 1 | 100% | 20 |", drops)
         self.assertIn("| C4-OCP-0.2 | moderate | 50% | 1 | 100% | 30 |", drops)
 
+    def test_a_profile_change_run_is_not_a_baseline(self):
+        # Adama's N2 on #537: a 0 s run whose profile changed part-way is not
+        # the clean baseline of a delay run
+        changing = result("pc0", 0)
+        changing["profile_schedule"] = [{"at": 0.3, "profile": "poor"}]
+        md, _ = self.run_summarize([changing, result("d0", 0), result("d2", 2.0, seed=2)])
+        delayed = md.split("Added one-way delay")[1].split("PROGRESS cost")[0]
+        self.assertIn("| d0 |", delayed)
+        self.assertNotIn("| pc0 |", delayed)
+
     def test_no_table_without_delay_runs(self):
         md, _ = self.run_summarize([result("d0", 0)])
         self.assertNotIn("Added one-way delay", md)

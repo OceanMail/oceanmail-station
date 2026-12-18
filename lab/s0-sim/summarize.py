@@ -22,6 +22,8 @@ under "Discarded runs" (pre-RF gate SIM-5).
 Arm results (schema oceanmail-s0-result-1) fill the CSV and the arm tables.
 Runs whose Rust sides logged PROGRESS counts also get a per-run PROGRESS
 cost table (station #329).
+Runs with a `profile_schedule` (`arm_c4.py --profile-change`, gate SIM-4,
+station #216) are kept out of the clean-run tables and get their own table.
 Runs with an added one-way delay (`arm_c4.py --one-way-delay-s`, gate
 OCP-5, station #326) are kept out of the clean-run tables and get their own
 table: completion, guard timeouts, PROGRESS sent and re-sent bytes per run.
@@ -301,6 +303,38 @@ def blackout_table(runs):
     return out
 
 
+def profile_plan(r):
+    """A run's planned profile changes as text ("good, poor at 30%, good at
+    70%"), or "" for a run on one profile (station #216). Shares keep every
+    decimal arm_c4 accepts (30.15%), since the peer-auth pairing keys on
+    this text (#517 review)."""
+    pl = r.get("profile_schedule") or []
+    if not pl:
+        return ""
+    return ", ".join([r["profile"]] + ["%s at %g%%" % (c["profile"], round(100 * c["at"], 2)) for c in pl])
+
+
+def profile_change_table(runs):
+    """Runs whose profile changed part-way (station #216, gate SIM-4), kept
+    out of the clean-run tables and shown here, one row per run. A change
+    that did not fire (the run ended first) shows in Fired."""
+    rs = [r for r in runs if r.get("profile_schedule")]
+    if not rs:
+        return []
+    out = ["", "Profile change during the run (`arm_c4.py --profile-change`; at = share of the receiver's bytes):",
+           "", "| Run | Profiles | Workload | Seed | Fired | Completion | Item bytes the receiver got twice | "
+           "Attempts |", "|---|---|---|---|---|---|---|---|"]
+    for r in sorted(rs, key=lambda x: (x["arm"], profile_plan(x), x["workload"], x["seed"])):
+        hops = r.get("hop_results") or []
+        out.append("| %s | %s | %s | %d | %d of %d | %s | %s | %s |" % (
+            r["run_id"], profile_plan(r), r["workload"], r["seed"], len(r.get("profile_changes") or []),
+            len(r["profile_schedule"]),
+            "–" if r.get("completion") is None else "%.0f%%" % (100 * r["completion"]),
+            "–" if r.get("resent_item_bytes_received") is None else r["resent_item_bytes_received"],
+            len(hops[0].get("attempts", [])) if hops else "–"))
+    return out
+
+
 def delay_table(rows):
     """Runs with an added one-way delay (station #326, gate OCP-5), one row
     per run, kept out of the clean-run tables: completion both ways, the
@@ -326,6 +360,7 @@ def delay_table(rows):
     # the clean tables too)
     keys = {(r["arm"], r["profile"], r["workload"], r.get("return_workload"), r.get("hops")) for r in rs}
     rs += [r for r in rows if not r.get("one_way_delay_s") and not r["drop_at"] and not r["blackouts"]
+           and not r["profile_plan"]
            and (r["arm"], r["profile"], r["workload"], r.get("return_workload"), r.get("hops")) in keys]
     for r in sorted(rs, key=lambda x: (x["profile"], x["workload"], x["one_way_delay_s"], x["seed"])):
         out.append("| %s | %s | %s | %s | %d | %g | %s | %s | %s / %s | %s / %s | %s |" % (
@@ -512,11 +547,12 @@ def peer_auth_tables(rows):
         return "–" if x is None else (fmt(x, d) if d is not None else str(x))
 
     def scen(r):
-        return "%s/%s%s h%s%s%s%s" % (r["profile"], r["workload"],
+        return "%s/%s%s h%s%s%s%s%s" % (r["profile"], r["workload"],
                                   "+ret-" + r["return_workload"] if r.get("return_workload") else "",
                                   r.get("hops", "–"),
                                   " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "",
                                   " blackouts " + r["blackout_plan"] if r.get("blackout_plan") else "",
+                                  " profiles " + r["profile_plan"] if r.get("profile_plan") else "",
                                   " delay %gs" % r["one_way_delay_s"] if r.get("one_way_delay_s") else "")
     out = ["", "Peer authentication cost per run (OCP 0.3, ADR-026; Rust to Rust; handshake = HELLO "
            "handshake fields + the 0.3 version entry; ADR-026 estimated ~50 B per side and 16 B per message):", "",
@@ -661,6 +697,9 @@ def main():
             "blackouts_fired": len((r.get("drop") or {}).get("blackouts") or []),
             # the whole plan, so runs with other plans are never paired (#485 review)
             "blackout_plan": blackout_plan(r),
+            # station #216: profiles changed part-way ("" = one profile)
+            "profile_plan": profile_plan(r),
+            "profile_changes_fired": len(r.get("profile_changes") or []),
             "mails": r["mail_count"],
             "payload_bytes": r["payload_bytes"], "object_bytes": r["object_bytes"],
             "completion": r.get("completion"), "duplicates": r.get("duplicates"),
@@ -699,7 +738,7 @@ def main():
             w.writerows(rows)
     groups = defaultdict(list)
     for r in rows:
-        if r["drop_at"] or r["blackouts"] or r["one_way_delay_s"]:
+        if r["drop_at"] or r["blackouts"] or r["profile_plan"] or r["one_way_delay_s"]:
             continue
         groups[(r["arm"], r["profile"], r["workload"])].append(r)
     out = ["**SIMULATOR RESULTS (S0, no radio). Not on-air evidence.**", "",
@@ -717,7 +756,8 @@ def main():
     # mixed workload: per (arm, profile, seed) sum airtime / sum delivered KB over all four workloads
     mixed = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, 0]))
     for r in runs:
-        if r.get("drop_at") or r.get("blackout_schedule") or r.get("one_way_delay_s") or r.get("completion") is None:
+        if (r.get("drop_at") or r.get("blackout_schedule") or r.get("profile_schedule")
+                or r.get("one_way_delay_s") or r.get("completion") is None):
             continue
         key = (r["arm"], r["profile"])
         m = mixed[key][r["seed"]]
@@ -738,7 +778,7 @@ def main():
     for r in drops:
         # the no-drop baseline at the same one-way delay (#537 Codex review),
         # so a delayed drop run is not charged for what the delay costs
-        base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and not x["blackouts"]
+        base = [x["tnc_up_total"] for x in rows if not x["drop_at"] and not x["blackouts"] and not x["profile_plan"]
                 and x["one_way_delay_s"] == r["one_way_delay_s"] and x["arm"] == r["arm"]
                 and x["profile"] == r["profile"] and x["workload"] == r["workload"] and x["completion"] == 1.0
                 and x["tnc_up_total"]]
@@ -758,6 +798,7 @@ def main():
                 "–" if r["resent_item_bytes_received"] is None else r["resent_item_bytes_received"],
                 r["attempts"], r["duplicates"]))
     out += blackout_table(runs)
+    out += profile_change_table(runs)
     out += delay_table(rows)
     out += progress_table(rows)
     out += turnaround_table(runs)
