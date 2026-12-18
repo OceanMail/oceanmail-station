@@ -144,6 +144,23 @@ job=c4-rust  c4_impls=["rust"]  c4_scenarios=["good medium 3 0.5 small"]
 c4_seeds=1 2 3  c4_args=--drop-hop 1
 ```
 
+Added one-way delay (station #326, gate OCP-5): `arm_c4.py
+--one-way-delay-s D` passes D to s0sim (`S0_ONE_WAY_DELAY_S`, gate SIM-2), so
+every link carries an extra D seconds one way (whole 20 ms blocks); the run
+id gets `-owdD` and the result `one_way_delay_s` (the sim's own figure is
+`sim_final.added_one_way_delay_s`). Every run records `guard_timeouts`: Rust
+sessions per side that ended on the idle guard, from the session-summary
+lines (None for a side without logs). `summarize.py` lists delay runs, next
+to the 0 s runs of the same scenario, with completion both ways, guard
+timeouts, PROGRESS sent and the item bytes a receiver got twice, and names
+every run with re-sent bytes; delay runs stay out of the clean-run tables.
+OCP-5's delay rows: three dispatches of `job=c4-rust` with
+`c4_impls=["rust"]`, `c4_scenarios=["moderate small 1 - small", "moderate
+medium 1 - medium"]`, `c4_seeds=1 2 3 4 5` and `c4_args` empty,
+`--one-way-delay-s 2` and `--one-way-delay-s 10`. `arm_c4.py` always sets
+`S0_ONE_WAY_DELAY_S` from `--one-way-delay-s` (default 0), so a value set in
+the environment beforehand is ignored: use the flag. SIMULATOR evidence only.
+
 Seeded blackouts (station #215, gate SIM-3): `arm_c4.py --blackouts N` replaces
 `--drop-at`'s one blackout at a fixed point with N blackouts of every link
 (`blackout all`), timed on the first hop's receiver, at points drawn from the seed (`s0lib.blackout_schedule`): shares of the bytes
