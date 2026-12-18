@@ -363,9 +363,8 @@ fn failing_observer_reports_stale() {
         &[("OCEANMAIL_QUEUE_POLL_SECONDS", "1")],
     );
     wait_healthy(&s);
-    let (_, first) = get(s.port, "/api/v1/queues/outbound/observer").unwrap();
-    assert_eq!(first["stale"], false, "a fresh start is not stale: {first}");
-    assert!(first["last_success_age_seconds"].is_null(), "{first}");
+    // A fresh start is not stale: the unit test covers it, since a slow
+    // start-up can take past three 1 s intervals here.
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let (_, v) = get(s.port, "/api/v1/queues/outbound/observer").unwrap();
