@@ -1,6 +1,8 @@
 //! `oceanmail-ocp station` stops cleanly on SIGTERM (station #130): idle,
 //! and with an inbound session open. Real process against a fake Mercury
 //! TNC on loopback (control port P, data port P+1). No modem, no radio.
+//! Also what a real start does to the spool: the start-up log line (station
+//! #132) and the stale `enqueue` temp file sweep (station #558).
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -460,4 +462,67 @@ fn startup_logs_the_effective_configuration() {
     }
     // Settings only: the message text queued for peerb is not in it.
     assert!(!line.contains("OCEANMAIL-MAIL"), "{line}");
+}
+
+/// Station #558 (gate OCP-12): starting `oceanmail-ocp station` removes an
+/// `enqueue` temp file older than `--stale-tmp-s` and keeps a younger one
+/// (it may be an `enqueue` still running) and every queued item. The sweep
+/// runs before the station opens the TNC, so it is done once the station
+/// listens.
+#[test]
+fn start_removes_only_stale_enqueue_temp_files() {
+    const ITEM: &[u8] = b"OCEANMAIL-MAIL 1\nfrom a@a.test\nto b@b.test\n\nhi\n";
+    let tnc = fake_tnc(true);
+    let mut s = spawn_with(
+        "sweep",
+        tnc.port,
+        &["--sendmail", "/bin/false", "--stale-tmp-s", "3600"],
+        |root| {
+            let out = root.join("out").join("peerb");
+            std::fs::create_dir_all(&out).unwrap();
+            // What a crash between `enqueue`'s write and its rename leaves.
+            let stale = out.join(".0000000000001-00112233aabbccdd.tmp");
+            std::fs::write(&stale, b"half an item").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&stale)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+                .unwrap();
+            std::fs::write(
+                out.join(".0000000000002-44556677eeff0011.tmp"),
+                b"an enqueue still writing",
+            )
+            .unwrap();
+        },
+    );
+    assert!(
+        tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
+        "station listening"
+    );
+    let out = s.root.join("out").join("peerb");
+    let mut names: Vec<String> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [".0000000000002-44556677eeff0011.tmp", "m1"],
+        "only the stale temp file is gone"
+    );
+    assert_eq!(
+        std::fs::read(out.join("m1")).unwrap(),
+        ITEM,
+        "queued item untouched"
+    );
+    sigterm(&s);
+    let (status, _, err) = wait_exit(&mut s, Duration::from_secs(10));
+    assert!(status.success(), "{status}\n{err}");
+    assert_eq!(
+        err.matches("peerb: removed 1 stale enqueue temp file(s)")
+            .count(),
+        1,
+        "{err}"
+    );
 }
