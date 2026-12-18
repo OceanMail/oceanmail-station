@@ -89,9 +89,11 @@
 //!   or by the window, gets `route_setup_not_before_ms`: the first instant
 //!   in a transmit span at or after both its backoff and now. The later of
 //!   the two wins.
-//! - A deferred tick stops an active lease turn without renewing or
+//! - A granted turn ends with its transmit span. At the next tick the
+//!   lease's turn is stopped at the span's end, without renewing or
 //!   releasing the lease: the radio is not the Station's to use, as in an
-//!   Emergency handoff, so control time stops counting at the deferral.
+//!   Emergency handoff. So control time stops counting where the span
+//!   ended, whether or not a tick was scripted in between.
 //!
 //! Window timing comes from a scripted clock. A trace is SIMULATOR
 //! bookkeeping, never evidence that a window was heard or transmitted in.
@@ -626,6 +628,9 @@ pub struct Harness {
     ocp: OcpModel,
     tiers: Option<(TierEstimator, TierWeights)>,
     windows: Option<RendezvousWindows>,
+    /// Under windows: the `elapsed` time the granted turn's transmit span
+    /// ends, where the lease's turn is stopped (see `hand_off`).
+    turn_ends_at: Option<Duration>,
 }
 
 impl Harness {
@@ -644,6 +649,7 @@ impl Harness {
             ocp: OcpModel::new(),
             tiers: None,
             windows: None,
+            turn_ends_at: None,
         }
     }
 
@@ -688,6 +694,20 @@ impl Harness {
 
     pub fn control_used(&self) -> Duration {
         self.lease.control_used()
+    }
+
+    /// Outside a transmit span the radio is not the Station's to use. The
+    /// lease treats that like an Emergency handoff: the active turn stops
+    /// at `at` and control time stops counting, and the lease is neither
+    /// renewed nor released. Nothing runs.
+    fn hand_off(&mut self, at: Duration) {
+        let _ = self.lease.decide(
+            at,
+            EligibleWork {
+                emergency: true,
+                ..Default::default()
+            },
+        );
     }
 
     /// Run a fixed, caller-scripted scenario to completion and return its
@@ -778,28 +798,29 @@ impl Harness {
             }
             let eligible = classify::eligible_work(&candidates);
 
+            // A turn granted in an earlier transmit span ended with it, even
+            // when no tick was scripted then (Codex P2 on #572).
+            if let Some(end) = self.turn_ends_at.take() {
+                if end < elapsed {
+                    self.hand_off(end);
+                }
+            }
             let decision = if transmit_deferred {
-                // Outside a transmit span the radio is not the Station's to
-                // use. The lease treats that like an Emergency handoff: the
-                // active turn stops and control time stops counting, and
-                // the lease is neither renewed nor released. Nothing runs.
-                let _ = self.lease.decide(
-                    elapsed,
-                    EligibleWork {
-                        emergency: true,
-                        ..Default::default()
-                    },
-                );
+                self.hand_off(elapsed);
                 None
             } else {
-                Some(self.lease.decide(elapsed, eligible).map(|d| match d {
+                let decision = self.lease.decide(elapsed, eligible).map(|d| match d {
                     // No turn runs past the transmit span.
                     Decision::Run { work, max_duration } => Decision::Run {
                         work,
                         max_duration: transmit_left.map_or(max_duration, |t| max_duration.min(t)),
                     },
                     other => other,
-                }))
+                });
+                if let (Ok(Decision::Run { .. }), Some(left)) = (&decision, transmit_left) {
+                    self.turn_ends_at = Some(elapsed + left);
+                }
+                Some(decision)
             };
             let (plan_name, plan_window) = plan.map(plan_parts).unzip();
             let next_transmit_at_ms = match (self.windows.as_ref(), now_ms) {
@@ -1861,8 +1882,34 @@ mod tests {
         assert_eq!(trace.events[0].decision, "Control");
         assert_eq!(trace.events[1].decision, "Deferred");
         assert_eq!(trace.events[2].decision, "Control");
-        // 100..400 counts; the wait from 400 to 1100 does not.
-        assert_eq!(h.control_used(), Duration::from_millis(300));
+        // 100..350, the end of the transmit span, counts; the rest does not.
+        assert_eq!(h.control_used(), Duration::from_millis(250));
+    }
+
+    // Codex P2 on #572: with no tick between two windows, the first turn
+    // still ends with its span, so the wait is not charged as control time.
+    #[test]
+    fn a_turn_ends_with_its_span_when_no_tick_falls_between_windows() {
+        let mut h = harness(100_000, 500, 10).with_rendezvous_windows(RendezvousWindows {
+            policy: WindowPolicy::new(EPOCH, 1_000, 400, 50).unwrap(),
+            origin_unix_ms: EPOCH,
+            every: 1,
+            can_listen_continuously: false,
+            time: TimeSource::Valid,
+        });
+        let mixed = |at| {
+            let mut t = control_tick(at);
+            t.work_kinds.push((WorkKind::AccountMailPayload, None));
+            t
+        };
+        let trace = h.run("windows", vec![mixed(100), mixed(1_100)]);
+        assert_eq!(trace.events[0].decision, "Control");
+        assert_eq!(trace.events[0].max_duration_ms, Some(250));
+        // 250 ms used of 500: Control again, capped by the window.
+        assert_eq!(trace.events[1].decision, "Control");
+        assert_eq!(trace.events[1].control_used_ms, 250);
+        assert_eq!(trace.events[1].max_duration_ms, Some(250));
+        assert_eq!(h.control_used(), Duration::from_millis(250));
     }
 
     #[test]
