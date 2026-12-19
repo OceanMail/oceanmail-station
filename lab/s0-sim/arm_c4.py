@@ -38,6 +38,7 @@ def fp(data):
 
 # Station #295 (CMP-4): compressed mail items in S0. The envelope addresses
 # are fixed lab names; the Station's item reader accepts them (addr_ok).
+MAIL_V1_MAGIC = b"OCEANMAIL-MAIL 1"
 MAIL_V2_MAGIC = b"OCEANMAIL-MAIL 2"
 MAIL_V2_FROM = b"n0@s0.test"
 MAIL_V2_RCPT = b"n1@s0.test"
@@ -53,17 +54,40 @@ def mail_v2_item(msg):
                                 preset=9 | lzma.PRESET_EXTREME)
 
 
-def mail_v2_message(item):
-    """The message in an `OCEANMAIL-MAIL 2` item, or None if the item is not
-    one. Same header rules as the Station's reader (parse_mail_item): exact
-    version line, one `from`, at least one `rcpt`, then one xz stream."""
+def mail_v1_item(msg):
+    """An `OCEANMAIL-MAIL 1` item holding `msg`: the same header as
+    mail_v2_item, then the message as it is. The baseline for CMP-7, v2
+    against v1 item bytes on the link (station #567)."""
+    head = b"%s\nfrom %s\nrcpt %s\n\n" % (MAIL_V1_MAGIC, MAIL_V2_FROM, MAIL_V2_RCPT)
+    return head + msg
+
+
+def _mail_body(item, magic):
+    """The body after a valid item header with version line `magic`, or
+    None. Same header rules as the Station's reader (parse_mail_item): exact
+    version line, one `from`, at least one `rcpt`, nothing else."""
     head, sep, body = item.partition(b"\n\n")
     lines = head.split(b"\n")
-    if not sep or lines[0] != MAIL_V2_MAGIC:
+    if not sep or lines[0] != magic:
         return None
     senders = [x for x in lines[1:] if x.startswith(b"from ")]
     rcpts = [x for x in lines[1:] if x.startswith(b"rcpt ")]
     if len(senders) != 1 or not rcpts or len(senders) + len(rcpts) != len(lines) - 1:
+        return None
+    return body
+
+
+def mail_v1_message(item):
+    """The message in an `OCEANMAIL-MAIL 1` item, or None if the item is not
+    one."""
+    return _mail_body(item, MAIL_V1_MAGIC)
+
+
+def mail_v2_message(item):
+    """The message in an `OCEANMAIL-MAIL 2` item, or None if the item is not
+    one: a valid header (see _mail_body), then one xz stream."""
+    body = _mail_body(item, MAIL_V2_MAGIC)
+    if body is None:
         return None
     try:
         d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
@@ -73,6 +97,11 @@ def mail_v2_message(item):
     if not d.eof or d.unused_data:
         return None
     return msg
+
+
+# --item-format values that are OCP mail items: (make item, read message back)
+MAIL_FORMATS = {"mail-v1": (mail_v1_item, mail_v1_message),
+                "mail-v2": (mail_v2_item, mail_v2_message)}
 
 
 def _offer_entries(body):
@@ -835,11 +864,12 @@ def main():
     p.add_argument("--return-workload", default=None, choices=sorted(corpus.WORKLOADS),
                    help="OCP 0.2 two-way test (--impl rust, one hop): N1 also holds this workload "
                         "for N0 and offers it back in the same calls")
-    p.add_argument("--item-format", default="uuxcomp-like", choices=["uuxcomp-like", "mail-v2"],
+    p.add_argument("--item-format", default="uuxcomp-like", choices=["uuxcomp-like", "mail-v1", "mail-v2"],
                    help="uuxcomp-like: the size model shared with M0. mail-v2: OCEANMAIL-MAIL 2 items "
                         "(xz, station #111) for the CMP-4 resume check (station #295), always version 2 "
                         "even where enqueue would keep version 1 (xz not smaller), so its byte counts "
-                        "are not typical compression")
+                        "are not typical compression. mail-v1: OCEANMAIL-MAIL 1 items (no compression), the same "
+                        "header as mail-v2, for CMP-7 (v2 against v1 item bytes, station #567)")
     p.add_argument("--check-out", default=None,
                    help="also write the run's deterministic CMP-4 check (no times or byte counts "
                         "that depend on timing) to this file, for comparing two runs of one seed")
@@ -910,7 +940,7 @@ def main():
     names = ["N%d" % i for i in range(a.hops + 1)]
     links = [(names[i], names[i + 1]) for i in range(a.hops)]
     msgs = corpus.workload(a.workload, a.seed)
-    make_obj = mail_v2_item if a.item_format == "mail-v2" else corpus.uuxcomp_like
+    make_obj = MAIL_FORMATS[a.item_format][0] if a.item_format in MAIL_FORMATS else corpus.uuxcomp_like
     objs = [make_obj(m) for m in msgs]
     msg_by_fp = {fp(o): m for o, m in zip(objs, msgs)}
     obj_bytes_by_fp = {fp(o): len(o) for o in objs}
@@ -1258,8 +1288,8 @@ def main():
         check_items = []
         for f in sorted(expected):
             matches = None
-            if f in got and a.item_format == "mail-v2":
-                matches = mail_v2_message(open(os.path.join(final, f), "rb").read()) == msg_by_fp[f]
+            if f in got and a.item_format in MAIL_FORMATS:
+                matches = MAIL_FORMATS[a.item_format][1](open(os.path.join(final, f), "rb").read()) == msg_by_fp[f]
             check_items.append({"fp": f, "object_bytes": obj_bytes_by_fp[f],
                                 "delivered": f in got, "message_matches": matches,
                                 "mid_item_resumed": f in resumed,
@@ -1267,12 +1297,12 @@ def main():
         result["cmp4_check"] = {
             "schema": "oceanmail-s0-cmp4-1", "evidence_level": "SIMULATOR", "not_on_air": True,
             "run_id": run_id, "item_format": a.item_format, "seed": a.seed, "drop_at": a.drop_at,
-            "item_version": "forced-2" if a.item_format == "mail-v2" else None,
+            "item_version": {"mail-v1": "forced-1", "mail-v2": "forced-2"}.get(a.item_format),
             "items": check_items,
             "all_delivered_once": all(x["delivered"] and x["custody_records"] == 1 for x in check_items),
             "all_resumed_mid_item": bool(check_items) and all(x["mid_item_resumed"] for x in check_items),
             "all_messages_match": (all(x["message_matches"] for x in check_items)
-                                   if a.item_format == "mail-v2" else None),
+                                   if a.item_format in MAIL_FORMATS else None),
             "parse_errors": rp["parse_errors"],
         }
         result["evidence"] = {
