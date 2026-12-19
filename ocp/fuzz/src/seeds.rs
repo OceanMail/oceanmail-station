@@ -274,6 +274,17 @@ fn main() {
         "v2-bomb",
         &mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &rcpts, &bomb),
     );
+    // Station #577: a valid version 1 item whose message is over
+    // MAX_MAIL_BYTES. The cap bounds decompression only, so this parses and
+    // the target accepts it. libFuzzer cuts a seed to its -max_len (1 MiB
+    // unless set), so run this one whole: `./mail_item corpus/mail_item/v1-over-max`.
+    let mut big = b"From: a@x.test\r\n\r\n".to_vec();
+    big.resize(mail_item::MAX_MAIL_BYTES + 1, b'a');
+    put(
+        &dir,
+        "v1-over-max",
+        &mail_item::mail_item("a@x.test", &rcpts, &big),
+    );
     // Broadcast FEC shard frames (station #372): an original and a repair
     // frame at T = 36 (DATAC4), a one-shard item, the last (padded)
     // original, a DATAC3 frame, and a frame whose check is wrong.
