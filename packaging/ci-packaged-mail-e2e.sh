@@ -359,8 +359,15 @@ k_connected() { [ "$(connects "$A")" -gt "$CONNECTS_BEFORE" ]; }
 wait_for 120 "A's call to B connected" k_connected
 sleep "$KILL_AFTER_S"
 # The kill must land inside the session, or this section proves nothing.
-if inb grep -qsF "$K_ID" /var/mail/bob && ina grep -qsF "$K_REPLY_ID" /var/mail/alice; then
-    fail "the two-way call finished within ${KILL_AFTER_S}s of CONNECTED; lower KILL_AFTER_S"
+# A's call logs "call testb: rc=" when the OCP session is over (mail may
+# still be on its way to the mailbox then), so no such line since the unit
+# started means the session is still running (Codex P2 on #562).
+call_over() {
+    docker exec "$A" sh -c 'journalctl -b -u oceanmail-ocp --no-pager -o cat' |
+        awk '/Starting oceanmail-ocp.service/ { n = 0 } /call testb: rc=/ { n++ } END { exit !(n > 0) }'
+}
+if call_over; then
+    fail "the call's OCP session ended within ${KILL_AFTER_S}s of CONNECTED; lower KILL_AFTER_S"
 fi
 docker exec "$A" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service "$PF_A"
 docker exec "$B" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service "$PF_B"
