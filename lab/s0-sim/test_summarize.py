@@ -420,6 +420,10 @@ class PeerAuth(unittest.TestCase):
         self.assertNotIn("+60.0%", md)
         self.assertIn("Not paired (no single run with the other policy on identical settings", md)
         self.assertIn("c4-bo240-pa-off (off, good/small+ret-small h1 drop50% bo240s)", md)
+        # station #598: the sentence names every setting a pair must share
+        sentence = md.split("Not paired (")[1].split("station #576")[0]
+        for k in ("arm",) + summarize.PAIR_SETTINGS:
+            self.assertIn(k, sentence, k)
         self.assertIn("c4-bo900-pa-require (require, good/small+ret-small h1 drop50% bo900s)", md)
         # the same blackout on both sides pairs again
         req["blackout_s"] = 240

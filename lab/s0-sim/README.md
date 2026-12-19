@@ -117,7 +117,8 @@ each resume and a per-profile median and max. Measurement only: no wire change.
 
 Result (S0, `attach`, one hop, 2 blackouts of 900 s, seeds 1-3, Rust;
 [run 50337171108](https://github.com/OceanMail/oceanmail-station/actions/runs/50337171108),
-moderate rerun [50391013670](https://github.com/OceanMail/oceanmail-station/actions/runs/50391013670); SIMULATOR):
+moderate rerun [50391013670](https://github.com/OceanMail/oceanmail-station/actions/runs/50391013670), because
+all three moderate runs of the first were discarded under SIM-5 (late_blocks 10, 4 and 24); SIMULATOR):
 every resume waited 2 turnarounds for WANT. A speculative resume could save at most
 21.5 s median / 21.9 s max on `good` (6 resumes), 20.6 / 36.3 s on `moderate` (4; seed 3 discarded, SIM-5), and 25.9 / 39.8 s on `poor` (6).
 

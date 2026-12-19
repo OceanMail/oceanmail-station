@@ -810,8 +810,8 @@ def peer_auth_tables(rows, settings=None):
                 v(o["attempts"]), v(q["attempts"])))
     unpaired = [r for r in unpaired if r["peer_auth"] in ("off", "require")]
     if unpaired:
-        out += ["", "Not paired (no single run with the other policy on identical settings: profile, workload, "
-                "seed, hops, drop, blackouts, profile changes, delay, item format; station #576): "
+        out += ["", "Not paired (no single run with the other policy on identical settings: arm, "
+                + ", ".join(PAIR_SETTINGS) + "; station #576): "
                 + ", ".join("%s (%s, %s)" % (r["run_id"], r["peer_auth"], scen(r))
                             for r in sorted(unpaired, key=lambda x: x["run_id"]))]
     return out
