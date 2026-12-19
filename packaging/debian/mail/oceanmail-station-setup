@@ -217,7 +217,7 @@ DOVECOT
         'smtpd_sender_restrictions = reject_sender_login_mismatch' \
         'smtpd_end_of_data_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }'
     postconf -M 'submission/inet=127.0.0.1:submission inet n - n - - smtpd'
-    postconf -P 'submission/inet/syslog_name=postfix/submission'
+    postconf -P '127.0.0.1:submission/inet/syslog_name=postfix/submission'
 fi
 postfix check
 

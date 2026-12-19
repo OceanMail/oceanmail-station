@@ -431,8 +431,22 @@ ina sh -c "journalctl --no-pager -o cat -t postfix/submission/smtpd 2>/dev/null 
 alice_sent() {
     ina curl -fsS -H "Authorization: Bearer $ALICE_TOKEN" http://127.0.0.1:8080/api/v1/accounts/alice/sent
 }
-alice_lists() { alice_sent | grep -qF "${SUB_ID//[<>]/}"; }
-wait_for 30 "alice's Sent evidence lists $SUB_ID" alice_lists
+alice_lists() { alice_sent | grep -F "${SUB_ID//[<>]/}" >/dev/null; }
+listed=0
+for _ in $(seq 1 30); do
+    if alice_lists >/dev/null 2>&1; then listed=1; break; fi
+    sleep 1
+done
+if [ "$listed" != 1 ]; then
+    # What the route answered, and whether the observer saw the job.
+    ina curl -sS -H "Authorization: Bearer $ALICE_TOKEN" -w '\nHTTP %{http_code}\n' \
+        http://127.0.0.1:8080/api/v1/accounts/alice/sent | tee "$EV/submission-alice-sent-failed.txt"
+    ina curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/queues/outbound/history \
+        >"$EV/submission-history.json" || true
+    ina sh -c 'ls -la /var/spool/postfix/oceanmail; journalctl -b -u oceanmail-station --no-pager -o cat | tail -n 20' \
+        | tee "$EV/submission-station.txt"
+    fail "alice's Sent evidence does not list $SUB_ID"
+fi
 alice_sent >"$EV/submission-alice-sent.json"
 python3 - "$EV/submission-alice-sent.json" "$SUB_ID" "$MSG_ID" <<'PY' || fail "alice's Sent evidence is wrong"
 import json, sys
