@@ -30,6 +30,8 @@ table: completion, guard timeouts, PROGRESS sent and re-sent bytes per run.
 Runs with a `turnarounds` block get a per-session radio turnaround table
 with one line against five (gate OCP-5, station #331): PASS only when every
 checked session's count is established and none is over five (station #139).
+Runs in the OCP-3 (a) scenario (`poor`, `attach`, two seeded blackouts)
+get a per-seed table with a PASS/FAIL/INSUFFICIENT line (station #328).
 Runs with a `resume_wait` block get the wait before each mid-item resume's
 first ITEM turn, per run and per profile (ocp-draft 7.5, station #330).
 
@@ -540,6 +542,109 @@ def turnaround_table(runs):
     return out
 
 
+# Gate OCP-3 (a) (station #328): S0 `poor`, `attach`, 2 seeded blackouts per
+# run, 10 seeds. Every item reaches CUSTODY 0 within 3 sessions, its
+# fingerprint unchanged, with 0 re-sent bytes. Each item must also have
+# resumed mid-item at least once: a run whose blackouts did not end a
+# session (240 s ones, which Mercury's ARQ rides out) tests no resume.
+OCP3A_PROFILE, OCP3A_WORKLOAD, OCP3A_BLACKOUTS = "poor", "attach", 2
+OCP3A_SEEDS, OCP3A_MAX_SESSIONS = 10, 3
+
+
+def ocp3a_scenario(r):
+    """True for a one-hop OCP run in the OCP-3 (a) scenario."""
+    return (r.get("arm", "").startswith("C4-OCP") and r.get("profile") == OCP3A_PROFILE
+            and r.get("workload") == OCP3A_WORKLOAD and r.get("hops", 1) == 1
+            and len(r.get("blackout_schedule") or []) == OCP3A_BLACKOUTS)
+
+
+def ocp3a_check(r):
+    """One run's OCP-3 (a) numbers and verdict: `sessions` (sessions until
+    nothing was left to send, None if the item never got through),
+    `custody` (CUSTODY 0 records per item), `fired` (blackouts that
+    fired; both planned ones must, the schedule alone is not enough), `fingerprint_ok` (every item
+    in the final store under its own fingerprint, and the decoded message
+    the same for mail-v2 items), `resumed` (every item resumed mid-item
+    in a later session), `resent` (item bytes the receiver got twice, None
+    if a capture did not parse) and `fails`, the reasons it fails (empty
+    for a pass)."""
+    hops = r.get("hop_results") or []
+    attempts = hops[0].get("attempts", []) if hops else []
+    sessions = next((i for i, a in enumerate(attempts, 1) if a.get("items_left") == 0), None)
+    items = (r.get("cmp4_check") or {}).get("items") or []
+    custody = [x.get("custody_records") for x in items]
+    fingerprint_ok = bool(items) and all(x.get("delivered") and x.get("message_matches") is not False
+                                         for x in items)
+    resumed = bool(items) and all(x.get("mid_item_resumed") for x in items)
+    fired = len((r.get("drop") or {}).get("blackouts") or [])
+    resent = r.get("resent_item_bytes_received")
+    fails = []
+    if r.get("completion") != 1.0:
+        fails.append("completion %s" % fmt(None if r.get("completion") is None else 100 * r["completion"], 0) + "%")
+    if sessions is None or sessions > OCP3A_MAX_SESSIONS:
+        fails.append("not through within %d sessions" % OCP3A_MAX_SESSIONS)
+    if not custody or any(c != 1 for c in custody):
+        fails.append("CUSTODY 0 records %s, not one per item" % custody)
+    if not fingerprint_ok:
+        fails.append("fingerprint or message changed")
+    if fired < OCP3A_BLACKOUTS:
+        fails.append("%d of %d blackouts fired" % (fired, OCP3A_BLACKOUTS))
+    if not resumed and sessions is not None:
+        # (a run that never got through already fails above)
+        fails.append("no mid-item resume (no blackout ended a session: use --blackout-s 900)")
+    if resent is None:
+        fails.append("re-sent bytes unknown (capture did not parse)")
+    elif resent:
+        fails.append("%d bytes re-sent" % resent)
+    return {"sessions": sessions, "custody": custody, "fingerprint_ok": fingerprint_ok,
+            "resumed": resumed, "fired": fired, "resent": resent, "fails": fails}
+
+
+def ocp3a_table(runs, late):
+    """Markdown lines for gate OCP-3 (a), one row per seed with the numbers
+    behind it and a PASS/FAIL line, or [] when no run is in the scenario.
+    A failing run is listed with its run directory (where its logs are),
+    and a discarded (SIM-5) run in the scenario is named: the gate cannot
+    pass without a kept run for each of its seeds."""
+    rs = [r for r in runs if ocp3a_scenario(r)]
+    dropped = [r for r in late if ocp3a_scenario(r)]
+    if not rs and not dropped:
+        return []
+    out = ["", "Gate OCP-3 (a) (station #328): `%s`, `%s`, %d seeded blackouts, %d seeds; every item at "
+           "CUSTODY 0 within %d sessions, resumed mid-item, fingerprint unchanged, 0 re-sent bytes:" % (
+               OCP3A_PROFILE, OCP3A_WORKLOAD, OCP3A_BLACKOUTS, OCP3A_SEEDS, OCP3A_MAX_SESSIONS), "",
+           "| Seed | Run | Blackouts (planned; fired) | Sessions | Resumed mid-item | CUSTODY 0 per item | "
+           "Fingerprint | Re-sent bytes | Check |", "|---|---|---|---|---|---|---|---|---|"]
+    passed, failed = set(), []
+    for r in sorted(rs, key=lambda x: (x["seed"], x["run_id"])):
+        c = ocp3a_check(r)
+        ok = not c["fails"]
+        (passed.add(r["seed"]) if ok else failed.append(r))
+        out.append("| %d | %s | %s; %d | %s | %s | %s | %s | %s | %s |" % (
+            r["seed"], r["run_id"], blackout_plan(r), c["fired"],
+            "–" if c["sessions"] is None else c["sessions"], "yes" if c["resumed"] else "**no**", ", ".join(map(str, c["custody"])) or "–",
+            "unchanged" if c["fingerprint_ok"] else "**changed or missing**",
+            "–" if c["resent"] is None else c["resent"],
+            "PASS" if ok else "**FAIL**: " + "; ".join(c["fails"])))
+    for r in failed:
+        out.append("")
+        out.append("Failed: seed %d, logs in `/tmp/s0runs/%s/` (OCP logs under `ocp-N*/`, TNC "
+                   "transcripts `tnc-*-ctl.log`)." % (r["seed"], r["run_id"]))
+    for r in sorted(dropped, key=lambda x: x["run_id"]):
+        out.append("")
+        out.append("Discarded (SIM-5, late_blocks %d): seed %d, `%s`. Run it again." % (
+            late_blocks(r), r["seed"], r["run_id"]))
+    missing = sorted(set(range(1, OCP3A_SEEDS + 1)) - passed - {r["seed"] for r in failed})
+    if failed:
+        verdict = "FAIL"
+    elif missing:
+        verdict = "INSUFFICIENT: no kept run for seed(s) %s" % ", ".join(map(str, missing))
+    else:
+        verdict = "PASS"
+    out += ["", "OCP-3 (a) in S0: %d seed(s) pass, %d fail: **%s**." % (len(passed), len(failed), verdict)]
+    return out
+
+
 def resume_wait_table(runs):
     """Markdown lines for ocp-draft 7.5 (speculative resume, station #330):
     per mid-item resume, seconds from CONNECTED to the caller's ITEM turn,
@@ -930,6 +1035,7 @@ def main():
     out += delay_table(rows)
     out += progress_table(rows)
     out += turnaround_table(runs)
+    out += ocp3a_table(runs, late)
     out += resume_wait_table(runs)
     out += peer_auth_tables(rows, {r["run_id"]: pair_settings(r) for r in runs})
     out += calls_tables(calls)
