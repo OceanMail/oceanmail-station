@@ -114,6 +114,12 @@ with no wait. A missed report in a call that carries more items after the
 resumed one can still go unnoticed. `summarize.py` lists
 each resume and a per-profile median and max. Measurement only: no wire change.
 
+Result (S0, `attach`, one hop, 2 blackouts of 900 s, seeds 1-3, Rust;
+[run 50337171108](https://github.com/OceanMail/oceanmail-station/actions/runs/50337171108),
+moderate rerun [50391013670](https://github.com/OceanMail/oceanmail-station/actions/runs/50391013670); SIMULATOR):
+every resume waited 2 turnarounds for WANT. A speculative resume could save at most
+21.5 s median / 21.9 s max on `good` (6 resumes), 20.6 / 36.3 s on `moderate` (4; seed 3 discarded, SIM-5), and 25.9 / 39.8 s on `poor` (6).
+
 Multi-hop two-way (station #203, gate G-6, pre-RF gate row GRID-1): with
 `--hops N` and `--return-workload W`, the return mail starts at the far end
 and comes back one hop per call. Every call is made by the node nearer N0
