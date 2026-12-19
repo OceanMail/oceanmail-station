@@ -409,6 +409,46 @@ class PeerAuth(unittest.TestCase):
                       "1 / 1 |", md)
         self.assertNotIn("c4-old", md.split("Peer authentication cost per run")[1])
 
+    def test_runs_with_other_blackouts_are_not_paired(self):
+        # station #576: a forced drop with a 240 s blackout against one with
+        # 900 s, same seed: not a pair, and both are listed as unpaired
+        off, req = self.pa("c4-bo240-pa-off", "off", 10.0, 0), self.pa("c4-bo900-pa-require", "require", 16.0, 7)
+        for r, bo in ((off, 240), (req, 900)):
+            r.update(drop_at=0.5, drop_hop=0, blackout_s=bo)
+        md, _ = self.run_summarize([off, req])
+        self.assertNotIn("Peer authentication off vs require", md)
+        self.assertNotIn("+60.0%", md)
+        self.assertIn("Not paired (no single run with the other policy on identical settings", md)
+        self.assertIn("c4-bo240-pa-off (off, good/small+ret-small h1 drop50% bo240s)", md)
+        # station #598: the sentence names every setting a pair must share
+        sentence = md.split("Not paired (")[1].split("station #576")[0]
+        for k in ("arm",) + summarize.PAIR_SETTINGS:
+            self.assertIn(k, sentence, k)
+        self.assertIn("c4-bo900-pa-require (require, good/small+ret-small h1 drop50% bo900s)", md)
+        # the same blackout on both sides pairs again
+        req["blackout_s"] = 240
+        md, _ = self.run_summarize([off, req])
+        self.assertIn("| good/small+ret-small h1 drop50% bo240s | 1 | 100% / 100% | 100% / 100% | 10.0 / 16.0 | "
+                      "+60.0% |", md)
+        self.assertNotIn("Not paired", md)
+
+    def test_pairing_needs_every_setting_and_one_run_per_policy(self):
+        base = lambda rid, pol: self.pa(rid, pol, 10.0, 7 if pol == "require" else 0)
+        cases = {"drop_hop": (0, 1), "start_jitter_s": (0, 5), "compression": ("uuxcomp-like", "mail-v2"),
+                 "one_way_delay_s": (0, 2), "implementation": ("rust-station", "rust-caller+python-responder"),
+                 "blackout_schedule": ([{"at": 0.3, "blackout_s": 240}], [{"at": 0.3, "blackout_s": 900}])}
+        for k, (a, b) in cases.items():
+            off, req = base("off-" + k, "off"), base("req-" + k, "require")
+            off[k], req[k] = a, b
+            md, _ = self.run_summarize([off, req])
+            self.assertNotIn("Peer authentication off vs require", md, k)
+            self.assertIn("Not paired", md, k)
+        # two off runs on the same settings: which one pairs is not decided
+        md, _ = self.run_summarize([base("off-a", "off"), base("off-b", "off"), base("req", "require")])
+        self.assertNotIn("Peer authentication off vs require", md)
+        self.assertIn("off-a (off,", md)
+        self.assertIn("req (require,", md)
+
     def test_no_peer_auth_tables_without_policy(self):
         md, rows = self.run_summarize([result("x", 0)])
         self.assertNotIn("Peer authentication", md)
