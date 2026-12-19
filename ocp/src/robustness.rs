@@ -29,6 +29,13 @@
 //! only the bytes not held. A cut before the caller's first tagged message
 //! leaves the responder with no custody and no authenticated record.
 //!
+//! Damaged authenticated sessions (issue #589): the same kinds of damage,
+//! applied in flight to either direction of a 0.3 session with lab link
+//! keys and `peer_auth = require` (a 0.3 stream cannot be replayed: each
+//! session draws fresh ephemeral keys). Every run must end without a panic,
+//! with no false custody and no unverified complete item, and a flipped bit
+//! in a tagged ITEM body must end the session with `ERR_AUTH_FAILED`.
+//!
 //! Small reads (issue #185): a link may hand over bytes in arbitrary small
 //! pieces, splitting frame headers and bodies anywhere. A two-way 0.2
 //! session is run with each side's reader returning 1..=N bytes per read
@@ -1379,5 +1386,345 @@ async fn link_delivers_bytes_in_small_pieces_v03() {
         }
     }
     assert!(tags_split > 0, "no read split a tag");
+    let _ = std::fs::remove_dir_all(&keys);
+}
+
+// --- Damaged authenticated 0.3 sessions (issue #589) -------------------------
+
+/// Length of the whole frame at the start of `b`, tag included, once all of
+/// it is there. Frame `index` of its direction carries a tag unless it is
+/// one of the first `untagged` (HELLO, and the caller's OFFER) or ERROR.
+fn whole_frame_len(b: &[u8], index: usize, untagged: usize) -> Option<usize> {
+    if b.len() < 2 {
+        return None;
+    }
+    let mut r = wire::Reader::new(&b[1..]);
+    let len = r.varint().ok()? as usize;
+    let hdr = b.len() - r.rest().len();
+    let tag = if index >= untagged && b[0] != wire::ERROR {
+        wire::TAG_LEN
+    } else {
+        0
+    };
+    let total = hdr + len + tag;
+    (b.len() >= total).then_some(total)
+}
+
+/// One of `damage()`'s kinds, chosen against the shape of a clean stream
+/// (its length and frame count) and applied in flight by [`damage_relay`]:
+/// a 0.3 stream cannot be replayed, because every session draws fresh
+/// ephemeral keys, so the frames are damaged as the sender writes them.
+#[derive(Clone, Debug)]
+enum Hit {
+    /// Flip these bits, at these offsets of the stream.
+    Flip(Vec<(usize, u8)>),
+    /// Forward this many bytes, then close the direction.
+    Truncate(usize),
+    /// Send this raw frame before frame `.0` (after the last when `.0` is
+    /// the frame count).
+    Insert(usize, Vec<u8>),
+    /// Send frame `.0` twice.
+    Repeat(usize),
+    /// Leave frame `.0` out.
+    Drop(usize),
+    /// Send frame `.1` before frame `.0` (`.0 < .1`).
+    Swap(usize, usize),
+}
+
+impl Hit {
+    fn draw(rng: &mut Rng, len: usize, frames: usize) -> Hit {
+        match rng.below(6) {
+            0 => Hit::Flip(
+                (0..1 + rng.below(4))
+                    .map(|_| (rng.below(len), 1u8 << rng.below(8)))
+                    .collect(),
+            ),
+            1 => Hit::Truncate(rng.below(len)),
+            2 => {
+                let t = [1u8, 2, 3, 4, 5, 6, 7, 0x0F, 0x09][rng.below(9)];
+                let n = rng.below(40);
+                let body = rng.bytes(n);
+                Hit::Insert(rng.below(frames + 1), wire::frame(t, &body))
+            }
+            3 => Hit::Repeat(rng.below(frames)),
+            4 => Hit::Drop(rng.below(frames)),
+            _ => {
+                let (i, j) = (rng.below(frames), rng.below(frames));
+                Hit::Swap(i.min(j), i.max(j))
+            }
+        }
+    }
+}
+
+/// Forward `r` to `w` frame by frame, damaged by `hit`; `untagged` as for
+/// [`whole_frame_len`]. Stops when either side closes. Returns the
+/// (stream offset, length) of every ITEM frame body the sender wrote that
+/// went through with a flipped bit: the receiver must refuse it.
+async fn damage_relay<R, W>(mut r: R, mut w: W, untagged: usize, hit: Hit) -> Vec<(usize, usize)>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut flipped_items = Vec::new();
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 4096];
+    let (mut at, mut index) = (0usize, 0usize);
+    let mut held: Option<Vec<u8>> = None;
+    let mut inserted = false;
+    'link: loop {
+        while let Some(n) = whole_frame_len(&buf, index, untagged) {
+            let mut f: Vec<u8> = buf.drain(..n).collect();
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            match &hit {
+                Hit::Flip(bits) => {
+                    let mut hit_body = false;
+                    let mut rd = wire::Reader::new(&f[1..]);
+                    let len = rd.varint().unwrap() as usize;
+                    let hdr = f.len() - rd.rest().len();
+                    for &(pos, bit) in bits {
+                        if (at..at + n).contains(&pos) {
+                            f[pos - at] ^= bit;
+                            hit_body |= (hdr..hdr + len).contains(&(pos - at));
+                        }
+                    }
+                    if hit_body && f[0] == wire::ITEM && index >= untagged {
+                        flipped_items.push((at, n));
+                    }
+                    out.push(f);
+                }
+                Hit::Truncate(k) if at + n > *k => {
+                    let _ = w.write_all(&f[..k - at]).await;
+                    break 'link;
+                }
+                Hit::Insert(k, g) if *k == index => {
+                    inserted = true;
+                    out.push(g.clone());
+                    out.push(f);
+                }
+                Hit::Repeat(i) if *i == index => {
+                    out.push(f.clone());
+                    out.push(f);
+                }
+                Hit::Drop(i) if *i == index => {}
+                Hit::Swap(i, j) if *i != *j && *i == index => held = Some(f),
+                Hit::Swap(i, j) if *i != *j && *j == index => {
+                    out.push(f);
+                    out.extend(held.take());
+                }
+                _ => out.push(f),
+            }
+            at += n;
+            index += 1;
+            for f in out {
+                if w.write_all(&f).await.is_err() {
+                    break 'link;
+                }
+            }
+        }
+        let n = r.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            // The sender is done. A frame still held, or a frame to insert
+            // after the last one, goes out now.
+            let mut tail: Vec<u8> = buf.split_off(0);
+            if let Hit::Insert(_, g) = &hit {
+                if !inserted {
+                    tail.extend_from_slice(g);
+                }
+            }
+            if let Some(f) = held.take() {
+                tail.extend(f);
+            }
+            let _ = w.write_all(&tail).await;
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let _ = w.shutdown().await;
+    flipped_items
+}
+
+/// How a damaged 0.3 session ended on the side that read the damage.
+#[derive(Debug, Default)]
+struct Ends {
+    complete: u64,
+    auth_failed: u64,
+    malformed: u64,
+    /// Handshake refusals a damaged HELLO can cause (no common version,
+    /// sealing, band, unknown key).
+    refused: u64,
+    peer_error: u64,
+    closed_or_guard: u64,
+    /// Runs with a flipped bit in a tagged ITEM body.
+    flipped_items: u64,
+}
+
+/// One two-way 0.3 session with `hit` applied to `dir`. Checks every
+/// property of issue #589 and records how the reading side ended.
+async fn damaged_auth_run(
+    run: u64,
+    cfgs: &Cfgs,
+    up: &[OutItem],
+    down: &[OutItem],
+    dir: Dir,
+    hit: Hit,
+    ends: &mut Ends,
+) {
+    let (cd, rd) = (temp_dir("dmg3-c"), temp_dir("dmg3-r"));
+    let (cs, rs) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let (caller_end, mid_a) = duplex(1 << 20);
+    let (mid_b, resp_end) = duplex(1 << 20);
+    let (ar, aw) = split(caller_end);
+    let (ma_r, ma_w) = split(mid_a);
+    let (mb_r, mb_w) = split(mid_b);
+    let (br, bw) = split(resp_end);
+    let what = format!("run {run}: {dir:?} {hit:?}");
+    let (up_hit, down_hit) = match dir {
+        Dir::Up => (hit, Hit::Flip(vec![])),
+        Dir::Down => (Hit::Flip(vec![]), hit),
+    };
+    let session = async {
+        tokio::join!(
+            call_exchange(
+                &cfgs.c,
+                up,
+                Some(Inbox::all(&cs)),
+                LinkSignals::default(),
+                ar,
+                aw
+            ),
+            respond_exchange(
+                &cfgs.r,
+                Inbox::all(&rs),
+                down,
+                LinkSignals::default(),
+                br,
+                bw
+            ),
+            damage_relay(ma_r, mb_w, 2, up_hit),
+            damage_relay(mb_r, ma_w, 1, down_hit),
+        )
+    };
+    let (c, r, flip_up, flip_down) = tokio::time::timeout(CUT_BOUND * 400, session)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: session did not end"));
+    let c = c.expect("items accepted");
+
+    // How the side that read the damage ended.
+    let (end, flipped) = match dir {
+        Dir::Up => (&r.end, flip_up),
+        Dir::Down => (&c.end, flip_down),
+    };
+    match end {
+        SessionEnd::Complete => ends.complete += 1,
+        SessionEnd::SentError { code, .. } if *code == wire::ERR_AUTH_FAILED => {
+            ends.auth_failed += 1
+        }
+        SessionEnd::SentError { code, .. } if *code == wire::ERR_MALFORMED => ends.malformed += 1,
+        SessionEnd::SentError { code, .. }
+            if [
+                wire::ERR_NO_COMMON_VERSION,
+                wire::ERR_SEALING_MISMATCH,
+                wire::ERR_BAND_REFUSED,
+                wire::ERR_UNKNOWN_PEER_KEY,
+            ]
+            .contains(code) =>
+        {
+            ends.refused += 1
+        }
+        SessionEnd::PeerError { .. } => ends.peer_error += 1,
+        SessionEnd::LinkClosed { .. } | SessionEnd::GuardTimeout { .. } => {
+            ends.closed_or_guard += 1
+        }
+        other => panic!("{what}: ended {other:?}"),
+    }
+    // A flipped bit in a tagged ITEM body is caught by its tag, before any
+    // of it is stored.
+    if !flipped.is_empty() {
+        ends.flipped_items += 1;
+        assert!(
+            matches!(end, SessionEnd::SentError { code, .. } if *code == wire::ERR_AUTH_FAILED),
+            "{what}: ITEM {flipped:?} with a flipped bit not refused: {end:?}"
+        );
+    }
+
+    // No false custody: every Stored claim, given or received, is for an
+    // item the claimant's store holds complete.
+    for (ev, store) in r
+        .custody_given
+        .iter()
+        .map(|e| (e, &rs))
+        .chain(c.custody_given.iter().map(|e| (e, &cs)))
+    {
+        if ev.status == CustodyStatus::Stored {
+            let fp = parse_hex_fp(&ev.fp).unwrap();
+            assert!(store.is_complete(&fp), "{what}: custody given {ev:?}");
+        }
+    }
+    for (i, s) in c.custody.iter().enumerate() {
+        if *s == Some(CustodyStatus::Stored) {
+            assert!(complete(&rs, &up[i]), "{what}: caller custody {i}");
+        }
+    }
+    for (i, s) in r.outbound_custody.iter().enumerate() {
+        if *s == Some(CustodyStatus::Stored) {
+            assert!(complete(&cs, &down[i]), "{what}: responder custody {i}");
+        }
+    }
+    // Neither store holds a complete item under a wrong fingerprint.
+    for store in [&cs, &rs] {
+        let (_, bad) = store.complete_items().unwrap();
+        assert!(bad.is_empty(), "{what}: unverified complete file {bad:?}");
+    }
+    let _ = std::fs::remove_dir_all(&cd);
+    let _ = std::fs::remove_dir_all(&rd);
+}
+
+/// Station #589 (gate AUTH-3, OCP-8): the damage of the 0.1/0.2 tests above
+/// (flipped bits, truncation, inserted, repeated, dropped and swapped
+/// frames), applied to each direction of authenticated 0.3 sessions. Each
+/// run draws items and a damage against the shape of a clean session with
+/// the same items, then runs a damaged one.
+#[tokio::test(start_paused = true)]
+async fn damaged_authenticated_sessions_end_without_false_custody() {
+    let keys = temp_dir("dmg3-keys");
+    let cfgs = Cfgs::v03(&keys);
+    let mut rng = Rng(0x0CEA_11A1_5EED_0589);
+    let mut ends = [Ends::default(), Ends::default()];
+    for run in 0..RUNS {
+        let up = items(&mut rng);
+        let down = items(&mut rng);
+
+        // The clean session's shape: stream length and frame count each way.
+        let (cd, rd) = (temp_dir("dmg3-c0"), temp_dir("dmg3-r0"));
+        let (cs, rs) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+        let clean = cut_session(&cfgs, &up, &down, &cs, &rs, None).await;
+        assert_eq!(clean.c.version, Some((0, 3)), "run {run}");
+        assert_eq!(clean.c.end, SessionEnd::Complete, "run {run}");
+        let _ = std::fs::remove_dir_all(&cd);
+        let _ = std::fs::remove_dir_all(&rd);
+        let count = |b: &[u8], u: usize| {
+            let fs = tagged_frames(b, u);
+            assert_eq!(
+                fs.last().map_or(0, |f| f.2),
+                b.len(),
+                "run {run}: stream ends mid-frame"
+            );
+            fs.len()
+        };
+
+        let (dir, stream, u, k) = if run % 2 == 0 {
+            (Dir::Up, &clean.up, 2, 0)
+        } else {
+            (Dir::Down, &clean.down, 1, 1)
+        };
+        let hit = Hit::draw(&mut rng, stream.len(), count(stream, u));
+        damaged_auth_run(run, &cfgs, &up, &down, dir, hit, &mut ends[k]).await;
+    }
+    // The damage was read: many sessions end on a failed tag, on each side,
+    // and some flipped bits land in ITEM bodies.
+    eprintln!("ends {ends:?}");
+    for (side, e) in ["responder", "caller"].iter().zip(&ends) {
+        assert!(e.auth_failed > RUNS / 2 / 3, "{side} reading damage: {e:?}");
+    }
     let _ = std::fs::remove_dir_all(&keys);
 }
