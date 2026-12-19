@@ -343,6 +343,122 @@ tail -n 2 "$EV/two-way-call.txt" | grep -q "pulled 1" || fail "A's call did not 
 wait_for 120 "B moved the reply to sent after A's custody" queue_empty "$B" testa
 printf 'PASS (two-way): one call from A delivered %s to bob and pulled %s to alice\n' "$MSG2_ID" "$REPLY_ID"
 
+section "SMTP AUTH submission (station #200)"
+# ADR-013 section 5: with --submission, every SMTP client must log in
+# (Dovecot, system accounts through PAM), may send only as its own address,
+# and the Station records the login of each message at end of data. The
+# client is curl's SMTP support; its responses are read with -w, never -v,
+# so no AUTH exchange reaches the evidence.
+link_idle
+if ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission \
+    >"$EV/submission-no-dovecot.txt" 2>&1; then
+    fail "setup --submission succeeded without Dovecot"
+fi
+grep -q 'needs Dovecot' "$EV/submission-no-dovecot.txt" || fail "setup --submission without Dovecot: wrong error"
+ina sh -ec 'export DEBIAN_FRONTEND=noninteractive; apt-get install -y -q --no-install-recommends dovecot-core' \
+    >"$EV/apt-install-dovecot.log" 2>&1 || { tail -n 40 "$EV/apt-install-dovecot.log"; fail "apt install dovecot-core"; }
+ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission | tee "$EV/submission-setup.txt"
+ina grep -qx 'submission=yes' /etc/oceanmail/station.conf || fail "--submission not kept in station.conf"
+ina postconf -n | grep -E '^smtpd_(sasl|client|relay|sender|end_of_data)' | tee "$EV/submission-postconf.txt"
+wait_for 30 "Postfix submission listening on 127.0.0.1:587" docker exec "$A" sh -c 'ss -ltn | grep -q "127.0.0.1:587 "'
+wait_for 30 "Dovecot auth socket for Postfix" docker exec "$A" test -S /var/spool/postfix/private/auth
+wait_for 30 "Station policy socket" docker exec "$A" test -S /var/spool/postfix/oceanmail/policy
+# alice's lab password and the Station credential holding her account grant:
+# made for this run, written into the container only, never printed.
+SUB_PW="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+printf 'alice:%s\n' "$SUB_PW" | docker exec -i "$A" chpasswd
+printf 'user = "alice:%s"\n' "$SUB_PW" | docker exec -i "$A" install -m 0600 /dev/stdin /root/alice.curlrc
+printf 'user = "alice:not-%s"\n' "$SUB_PW" | docker exec -i "$A" install -m 0600 /dev/stdin /root/alice-wrong.curlrc
+ALICE_TOKEN="$(lab_auth_new_token)"
+python3 - "$LAB_TOKEN" "$ALICE_TOKEN" <<'PY' | docker exec -i "$A" install -o oceanmail -g oceanmail -m 0600 /dev/stdin /etc/oceanmail/lab-auth.json
+import json, sys, time
+exp = int(time.time()) + 6 * 3600
+cred = lambda token, user, perms, grants: {
+    "token": token, "user_id": user, "role": "operator", "permissions": perms,
+    "device_id": user, "device_trusted": True, "account_grants": grants, "expires_at_unix": exp}
+print(json.dumps({"laboratory_only": True, "credentials": [
+    cred(sys.argv[1], "lab-status", ["station_status_read", "outbound_evidence_read"], []),
+    cred(sys.argv[2], "lab-alice", [], [{"account_id": "alice", "permissions": ["sent_evidence_read"]}]),
+]}))
+PY
+ina systemctl restart oceanmail-station.service
+wait_for 30 "station API in $A" docker exec "$A" curl -fsS http://127.0.0.1:8080/api/v1/health
+wait_for 30 "Station policy socket after restart" docker exec "$A" test -S /var/spool/postfix/oceanmail/policy
+
+SUB_ID="<packaged-e2e-submission-$RUN_ID@stationa.test>"
+smtp() { # port from auth(none|alice|wrong) msgid: prints the last SMTP reply code
+    local auth=()
+    case "$3" in
+        alice) auth=(-K /root/alice.curlrc) ;;
+        wrong) auth=(-K /root/alice-wrong.curlrc) ;;
+    esac
+    docker exec -i "$A" curl -sS "${auth[@]}" --url "smtp://127.0.0.1:$1/stationa.test" \
+        --mail-from "$2" --mail-rcpt bob@stationb.test -T - -o /dev/null -w '%{response_code}' \
+        2>>"$EV/submission-curl-errors.txt" <<EOF || true
+From: <$2>
+To: <bob@stationb.test>
+Date: $(date -Ru)
+Message-ID: $4
+Subject: SMTP AUTH submission ($3)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+OceanMail packaged-Station INTEGRATION test $RUN_ID (submission, $3).
+Lab channel only. Not on air.
+EOF
+}
+smtp_refused() { # description port from auth msgid
+    local code
+    code="$(smtp "$2" "$3" "$4" "$5")"
+    printf '%s: %s\n' "$1" "$code" | tee -a "$EV/submission-replies.txt"
+    case "$code" in 5*) ;; *) fail "$1: expected a 5xx refusal, got '$code'" ;; esac
+}
+# Hold the ocp transport, so the Station observer sees the accepted message
+# in Postfix before it leaves (as in the forward section, station #583).
+ina sh -ec 'postconf -e "defer_transports = ocp"; postfix reload' >/dev/null
+smtp_refused "587 without AUTH" 587 alice@stationa.test none "<sub-noauth-$RUN_ID@stationa.test>"
+smtp_refused "25 without AUTH" 25 alice@stationa.test none "<sub-noauth25-$RUN_ID@stationa.test>"
+smtp_refused "587 wrong password" 587 alice@stationa.test wrong "<sub-wrongpw-$RUN_ID@stationa.test>"
+smtp_refused "587 AUTH alice, MAIL FROM bob@stationa.test" 587 bob@stationa.test alice "<sub-mismatch-$RUN_ID@stationa.test>"
+CODE="$(smtp 587 alice@stationa.test alice "$SUB_ID")"
+printf '587 AUTH alice, MAIL FROM alice@stationa.test: %s\n' "$CODE" | tee -a "$EV/submission-replies.txt"
+[ "$CODE" = 250 ] || fail "AUTH alice sending as alice@stationa.test was not accepted ($CODE)"
+ina sh -c "journalctl --no-pager -o cat -t postfix/submission/smtpd 2>/dev/null | tail -n 40" \
+    >"$EV/submission-postfix-log.txt" || true
+
+# The binding: alice's Sent evidence lists the message she submitted, and
+# no message sent with sendmail; her grant does not reach bob's.
+alice_sent() {
+    ina curl -fsS -H "Authorization: Bearer $ALICE_TOKEN" http://127.0.0.1:8080/api/v1/accounts/alice/sent
+}
+alice_lists() { alice_sent | grep -qF "${SUB_ID//[<>]/}"; }
+wait_for 30 "alice's Sent evidence lists $SUB_ID" alice_lists
+alice_sent >"$EV/submission-alice-sent.json"
+python3 - "$EV/submission-alice-sent.json" "$SUB_ID" "$MSG_ID" <<'PY' || fail "alice's Sent evidence is wrong"
+import json, sys
+d = json.load(open(sys.argv[1]))
+ids = [m["message_id"].strip("<>") for m in d["messages"]]
+assert d["account_id"] == "alice", d["account_id"]
+assert ids.count(sys.argv[2].strip("<>")) == 1, ids
+assert sys.argv[3].strip("<>") not in ids, ids
+print("alice sent:", d["binding_source"], ids)
+PY
+if ina curl -fsS -H "Authorization: Bearer $ALICE_TOKEN" http://127.0.0.1:8080/api/v1/accounts/bob/sent >/dev/null 2>&1; then
+    fail "alice's credential read bob's Sent evidence"
+fi
+if ina curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/accounts/alice/sent >/dev/null 2>&1; then
+    fail "a credential without alice's account grant read her Sent evidence"
+fi
+ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
+wait_for "$SESSION_TIMEOUT" "far-side mailbox has $SUB_ID (submission)" inb grep -q "$SUB_ID" /var/mail/bob
+for id in sub-noauth sub-noauth25 sub-wrongpw sub-mismatch; do
+    if inb grep -q "$id-$RUN_ID" /var/mail/bob || ina grep -qs "$id-$RUN_ID" -r /var/spool/postfix; then
+        fail "refused message $id was queued or delivered"
+    fi
+done
+wait_for 120 "A recorded custody and moved the item to sent (submission)" queue_empty "$A" testb
+printf 'PASS (submission): SMTP AUTH required on 587 and 25, sender bound to the login, alice'"'"'s Sent evidence lists %s, delivered to bob over OCP\n' "$SUB_ID"
+
 section "Refusals"
 if ina /usr/bin/oceanmail-ocp enqueue "$SPOOL" nopeer alice@stationa.test bob@stationb.test </dev/null 2>"$EV/enqueue-refused.txt"; then
     fail "enqueue accepted mail for an unknown peer"
