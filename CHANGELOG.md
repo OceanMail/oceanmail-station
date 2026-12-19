@@ -115,6 +115,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- S0 summary: the peer-auth off-vs-require table pairs runs only when every scenario setting matches (station #576). Before, it keyed on a label that left out a forced drop's blackout length, its hop, the item format and the implementation, so a 240 s and a 900 s blackout run were compared and the difference was reported as the cost of authentication. Runs with no single counterpart are now listed as not paired.
 - OCP fuzz harness (`mail_item` target): the 32 MiB `MAX_MAIL_BYTES` check now applies only to version 2 (xz) items, where it bounds decompression (station #577). A valid version 1 item whose message is longer than that is accepted by the parser, and the harness no longer reports it as a crash. A seed with such an item (`v1-over-max`) is added.
 - `oceanmail-ocp station`: `delivered/<fp>.offered` records no longer pile up. Each delivery pass, the one at start included, removes the record of an item handed to Postfix or no longer in `SPOOL/in`, and keeps it for a resumable partial and for a complete item not yet handed over. (station #574)
 - `oceanmail-ocp station` inbound admission no longer overflows on a huge offered size (station #573): the held-byte sums saturate and the limit check uses a checked addition, so an OFFER of `u64::MAX` bytes is refused with CUSTODY 2 against a byte limit instead of wrapping (release) or panicking (debug).
