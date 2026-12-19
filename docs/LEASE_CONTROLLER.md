@@ -174,7 +174,7 @@ files; `cargo clippy --all-targets --locked` reported no new warnings from
 them. The existing Phase 4J workflow runs the full suite and checks each new
 file's format alongside `auth.rs`/`lease.rs`.
 
-## Restart-durable ledgers (`scheduler_store.rs`)
+## Restart-durable ledgers (`scheduler_store.rs`, `repair_store.rs`)
 
 `RouteAttemptTracker::snapshot`/`restore` and `FairnessLedger::snapshot`/
 `restore` detach both trackers from the process's monotonic clock;
@@ -191,17 +191,68 @@ stopped. A boat's wall clock can be wrong or jump at boot; crediting downtime
 from it would end backoff early or forgive usage, which is the fresh
 allowance a restart must not mint. Owed backoff is capped at the current
 policy's cap on restore. Numbers are stored as decimal text so u64 progress
-markers and u128 usage totals round-trip exactly. Nothing in the daemon
-calls this yet.
+markers and u128 usage totals round-trip exactly.
 
-Remaining follow-on work: wiring the stored ledgers into a real dispatcher
-(save after each recorded outcome or turn, restore at start);
-feeding measured throughput into `capacity_tier` and its cost into Band 2
-selection, plus ADR-007's per-message survival relay rule; authenticated Server-promotion and Emergency-authorization
-implementations, which `classify.rs` deliberately stops short of (it only
-keeps a client flag from forging them); real channel coordination and
-bounded single-radio Emergency discovery across channels; and actual
-transport-safe dispatch/resume wiring a real adapter would need beyond this
-harness's synthetic ticks. Do not recreate any of these trackers'/ledgers'
-state on reconnect to mint a fresh allowance — none of the four new modules
-do, and their tests assert it.
+**Save on every change (`scheduler_store::DurableScheduler`, #158).** The
+wrapper a dispatcher is meant to use. `open` creates the tables if missing,
+loads them and restores both trackers; a corrupt store fails with
+`Corrupt` instead of starting empty. Every call that changes state saves
+before it returns: `record_outcome` after an accepted outcome, and
+`select_band2` when a turn selected an item (the only case that charges
+usage). `admit` and `used` only read. A call that changes nothing writes
+nothing. A failed save is returned as `SchedulerError::Store`, never
+dropped: the in-memory state keeps the change (more backoff, more usage
+charged, the stricter side), `has_unsaved_changes` reports it, and
+`persist` retries. After a failed save `select_band2` returns no selection,
+so the caller serves nothing that turn. A refused outcome
+(`SchedulerError::Attempt`) changes and saves nothing.
+
+**Delivery-repair store (`repair_store.rs`, #159).** ADR-005 delivery
+repair state, one row per logical message: an opaque message identity, a
+state name, an epoch, a time and a counter, with no content or addresses.
+`DurableRepairs::apply` reads the stored row, applies one `RepairEvent`
+and saves the result in one immediate transaction before it returns, so a
+restart resumes at the last applied event; an event that changes nothing
+writes nothing. Nothing is cached: every read comes from the store. A
+failed load or save is returned (`DurableRepairError::Store`) and the store
+keeps the previous state, so applying the same event again is safe. A row
+that can't be read back exactly is `Corrupt`: that message's state is
+unknown, which keeps the source copy and makes no automatic traffic for it,
+never a new repair that would re-send. `Delivered` rows are tombstones and
+are never deleted; how long they are kept is not decided. The repair policy
+is not stored: it comes from the caller at load time.
+
+**At daemon start (`scheduling_state.rs`).** `oceanmail-station` creates
+both stores' tables if they are missing and loads each once, then logs one
+line: `scheduling_state=readable routes=N fairness_scopes=N repairs=N`, or
+`scheduling_state=unknown reason=...` when a load fails. Unknown is never
+read as empty. The daemon still starts then, because nothing dispatches
+today, and the Postfix observer and status API don't depend on this state.
+Failing to create the tables stops the daemon, like any other
+state-database error at start. **Nothing in the daemon acts on the loaded
+state yet:** no dispatcher calls `DurableScheduler` or `DurableRepairs`
+(#21), and a future dispatcher must refuse automatic traffic while the
+state is unknown. `oceanmail-ocp station` (the link) does not read these
+stores either.
+
+Remaining follow-on work, with the open issues:
+- Wiring the stores into a real dispatcher in `oceanmail-ocp station`:
+  restore at start, save through the durable wrappers after each outcome,
+  turn and repair event, and transport-safe dispatch, interruption and
+  resume beyond the harness's synthetic ticks (#21; brief #182; tracking
+  #7).
+- A harness scenario that restarts through the durable stores and proves
+  no allowance is minted (#180, Q26; the stores themselves are #18).
+- Measured throughput for `capacity_tier` in the daemon, its cost in Band 2
+  selection, and ADR-007's per-message survival relay rule (#19). The
+  harness models tiers from scripted throughput (#178).
+- Real channel coordination and bounded single-radio Emergency discovery
+  across channels (#20). The harness gates calls on ADR-012 windows in
+  simulation only (#179, Q25).
+- Authenticated Server-promotion and Emergency-authorization
+  implementations, which `classify.rs` deliberately stops short of (it only
+  keeps a client flag from forging them). No Station issue tracks these
+  yet.
+
+Do not recreate any of these trackers'/ledgers' state on reconnect to mint
+a fresh allowance. None of the modules do, and their tests assert it.

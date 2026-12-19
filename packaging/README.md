@@ -135,17 +135,45 @@ pinned Mercury over a PulseAudio loop (the radio units are masked there); the
 reply is pulled inside the caller's session.
 INTEGRATION evidence, not RF.
 
+## SMTP AUTH submission (`--submission`)
+
+`oceanmail-station-setup --submission` (station #200, ADR-013 section 5)
+makes SMTP AUTH required for every SMTP client, on the submission port
+(127.0.0.1:587) and port 25 alike:
+
+- Dovecot checks the login (`smtpd_sasl_type=dovecot`, socket
+  `/var/spool/postfix/private/auth`, written to
+  `/etc/dovecot/conf.d/90-oceanmail-submission.conf`). The accounts are
+  Dovecot's passdb: the system accounts through PAM by default. It needs
+  `dovecot-core`, which `oceanmail-station-mail` recommends; setup stops if it
+  is missing.
+- `smtpd_client_restrictions` and `smtpd_relay_restrictions` are
+  `permit_sasl_authenticated, reject`: no `permit_mynetworks`.
+- A login sends only as itself (`login@DOMAIN` or `login+tag@DOMAIN`):
+  `reject_sender_login_mismatch` with `/etc/postfix/oceanmail-sender-logins`.
+- The Station's policy service records the login of each message at end of
+  data (`OCEANMAIL_SUBMISSION_POLICY_SOCKET`), and the per-account Sent routes
+  read that binding. If the Station service is down, mail still flows
+  (`default_action=DUNNO`) but is not bound to an account.
+- Programs that use `sendmail(1)` are not SMTP clients and are not affected;
+  their mail is not listed as any account's Sent mail.
+
+The choice is kept in `/etc/oceanmail/station.conf` (`submission=yes`), so a
+later run of setup keeps it. CI (`packaged-mail`) installs `dovecot-core` on
+Station A, runs `--submission`, and checks with curl's SMTP client that mail
+without AUTH, with a wrong password, or from another login's address is
+refused on 587 and 25, and that an accepted message is listed in the
+sender's Sent evidence and reaches the far Station over OCP. INTEGRATION
+evidence.
+
 ## Not yet packaged
 
 - Scheduling calls by band, link state or Station policy; the OCP link is a
   plain poll.
-- Postfix submission. When it is packaged, submission must require SMTP AUTH
-  for every client (`smtpd_sasl_auth_enable=yes`,
-  `smtpd_relay_restrictions=permit_sasl_authenticated,reject`, no
-  `permit_mynetworks`), because per-account Sent evidence relies on the
-  authenticated sender account Postfix records in the queue file. The lab
-  images accept unauthenticated mail from `mynetworks` and are not a template
-  for the boat.
+- Postfix submission on the LAN. `oceanmail-station-setup --submission`
+  (below) listens on loopback only; a LAN listener needs TLS first. Without
+  `--submission`, Postfix accepts unauthenticated mail from `mynetworks`
+  (loopback), as the lab images do; that is not a template for the boat.
 - Compression of OCP mail items.
 - Hard power-cut, thermal and real-radio qualification. CI proves build,
   install and loopback process wiring only; it is not RF or product evidence.
