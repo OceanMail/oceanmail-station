@@ -114,6 +114,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 
+- OCP fuzz harness (`mail_item` target): the 32 MiB `MAX_MAIL_BYTES` check now applies only to version 2 (xz) items, where it bounds decompression (station #577). A valid version 1 item whose message is longer than that is accepted by the parser, and the harness no longer reports it as a crash. A seed with such an item (`v1-over-max`) is added.
 - `oceanmail-ocp station`: `delivered/<fp>.offered` records no longer pile up. Each delivery pass, the one at start included, removes the record of an item handed to Postfix or no longer in `SPOOL/in`, and keeps it for a resumable partial and for a complete item not yet handed over. (station #574)
 - `oceanmail-ocp station` inbound admission no longer overflows on a huge offered size (station #573): the held-byte sums saturate and the limit check uses a checked addition, so an OFFER of `u64::MAX` bytes is refused with CUSTODY 2 against a byte limit instead of wrapping (release) or panicking (debug).
 - S0 sim: the OCP-5 turnaround check (`arm_c4.turnarounds`, `summarize.py`) no longer reports PASS when the transcripts cannot establish the count: a missing or unmatched responder transcript, a side whose turns are not seen, a Rust session with no call in the caller transcript, or a session over five with PROGRESS frames (whose turn is not identified) is `INSUFFICIENT`, with the reason, and the run's OCP-5 line then reads `INSUFFICIENT EVIDENCE`. The PROGRESS allowance is gone. SIMULATOR evidence only. (station #139)
