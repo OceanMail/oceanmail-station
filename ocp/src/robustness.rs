@@ -1368,8 +1368,16 @@ async fn link_delivers_bytes_in_small_pieces_v03() {
                 }
                 tags_split += c_tags + r_tags;
                 if max == 1 {
-                    // Byte-at-a-time reads split every tag.
-                    assert!(c_tags > 0 && r_tags > 0, "{what}: {c_tags}/{r_tags}");
+                    // Byte-at-a-time reads split every tag that was read.
+                    let tagged = |shape: &[(u8, usize)], untagged: usize| {
+                        shape
+                            .iter()
+                            .skip(untagged)
+                            .filter(|f| f.0 != wire::ERROR)
+                            .count()
+                    };
+                    assert_eq!(c_tags, tagged(&got_down, td), "{what}: tags down");
+                    assert_eq!(r_tags, tagged(&got_up, tu), "{what}: tags up");
                 }
                 for (on, count) in [(cs, &cc), (rs, &rc)] {
                     let reads = count.reads.load(Ordering::Relaxed);
