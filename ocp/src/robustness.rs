@@ -21,14 +21,23 @@
 //! an ITEM body keeps the body bytes that got through, and the second
 //! session resumes from exactly there.
 //!
+//! Link cuts in an authenticated 0.3 session (issue #588): the frame
+//! boundary cuts again, with lab link keys on both sides and `peer_auth =
+//! require`. A tagged frame is one frame, tag included. A 0.3 ITEM is
+//! checked whole before its bytes reach the store, so only whole ITEM
+//! frames count as delivered. The second session authenticates and moves
+//! only the bytes not held. A cut before the caller's first tagged message
+//! leaves the responder with no custody and no authenticated record.
+//!
 //! Small reads (issue #185): a link may hand over bytes in arbitrary small
 //! pieces, splitting frame headers and bodies anywhere. A two-way 0.2
 //! session is run with each side's reader returning 1..=N bytes per read
 //! (seeded), and must end exactly as the unsplit session does.
 
+use super::keydir::{LabKeys, LabMode};
 use super::session::{
     call, call_exchange, respond, respond_exchange, CallerConfig, CallerReport, Inbox, LinkSignals,
-    OutItem, ResponderConfig, ResponderReport, SessionEnd,
+    OutItem, PeerAuth, PeerAuthStatus, ResponderConfig, ResponderReport, SessionEnd,
 };
 use super::store::{parse_hex_fp, temp_dir, ItemStore};
 use super::wire::{self, CustodyStatus, Hello, Range, WantEntry};
@@ -388,17 +397,75 @@ async fn a_hung_session_still_fails_naming_the_cut() {
     .await;
 }
 
+/// The two sides' settings for a link-cut session, and the version it runs
+/// at.
+struct Cfgs {
+    c: CallerConfig,
+    r: ResponderConfig,
+    /// 0.3: lab link keys on both sides (issue #588).
+    auth: bool,
+}
+
+impl Cfgs {
+    /// Defaults, no link keys: the session runs at 0.2.
+    fn v02() -> Self {
+        Cfgs {
+            c: CallerConfig::new("BOAT", 1, false),
+            r: ResponderConfig::new("SHORE", 1, false),
+            auth: false,
+        }
+    }
+
+    /// Lab link keys for N0 (caller) and N1 (responder), each knowing the
+    /// other's published key, and `peer_auth = require` on both sides: the
+    /// session runs at 0.3 or not at all. Keys are made in `dir`.
+    fn v03(dir: &std::path::Path) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        LabKeys::open(dir, "N0", LabMode::Lab, now).unwrap();
+        let n1 = LabKeys::open(dir, "N1", LabMode::Lab, now).unwrap();
+        let n0 = LabKeys::open(dir, "N0", LabMode::Lab, now).unwrap();
+        let mut c = CallerConfig::new("N0", 1, false);
+        c.link_keys = Some(n0);
+        c.peer = Some("N1".into());
+        c.peer_auth = PeerAuth::Require;
+        let mut r = ResponderConfig::new("N1", 1, false);
+        r.link_keys = Some(n1);
+        r.peer_auth = PeerAuth::Require;
+        Cfgs { c, r, auth: true }
+    }
+
+    fn version(&self) -> (u8, u8) {
+        if self.auth {
+            (0, 3)
+        } else {
+            (0, 2)
+        }
+    }
+
+    /// 0.3: how many frames of `dir` carry no tag (the caller's HELLO and
+    /// OFFER, the responder's HELLO). `None` at 0.2: no frame has one.
+    fn untagged(&self, dir: Dir) -> Option<usize> {
+        self.auth.then_some(match dir {
+            Dir::Up => 2,
+            Dir::Down => 1,
+        })
+    }
+}
+
 /// One two-way session through a pair of relays. `cut`: stop the link once
 /// that many bytes of that direction have been forwarded.
 async fn cut_session(
+    cfgs: &Cfgs,
     up_items: &[OutItem],
     down_items: &[OutItem],
     cstore: &ItemStore,
     rstore: &ItemStore,
     cut: Option<(Dir, usize)>,
 ) -> Run {
-    let ccfg = CallerConfig::new("BOAT", 1, false);
-    let rcfg = ResponderConfig::new("SHORE", 1, false);
+    let (ccfg, rcfg) = (&cfgs.c, &cfgs.r);
     let (caller_end, mid_a) = duplex(1 << 20);
     let (mid_b, resp_end) = duplex(1 << 20);
     let (ar, aw) = split(caller_end);
@@ -415,7 +482,7 @@ async fn cut_session(
     let run = async {
         tokio::join!(
             call_exchange(
-                &ccfg,
+                ccfg,
                 up_items,
                 Some(Inbox::all(cstore)),
                 LinkSignals::default(),
@@ -423,7 +490,7 @@ async fn cut_session(
                 aw
             ),
             respond_exchange(
-                &rcfg,
+                rcfg,
                 Inbox::all(rstore),
                 down_items,
                 LinkSignals::default(),
@@ -443,8 +510,42 @@ async fn cut_session(
     }
 }
 
+/// Whole frames of a 0.3 stream (issue #588): (type, body, end offset).
+/// The first `untagged` frames and ERROR carry no tag; every other frame is
+/// followed by a [`wire::TAG_LEN`]-byte tag, counted in the frame. A frame
+/// cut short, tag included, is left out.
+fn tagged_frames(stream: &[u8], untagged: usize) -> Vec<(u8, Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < stream.len() {
+        let b = &stream[at..];
+        let mut r = wire::Reader::new(&b[1..]);
+        let Ok(len) = r.varint() else { break };
+        let hdr = b.len() - r.rest().len();
+        let tag = if out.len() >= untagged && b[0] != wire::ERROR {
+            wire::TAG_LEN
+        } else {
+            0
+        };
+        let total = hdr + len as usize + tag;
+        if total > b.len() {
+            break;
+        }
+        at += total;
+        out.push((b[0], b[hdr..hdr + len as usize].to_vec(), at));
+    }
+    out
+}
+
 /// Byte offsets of every frame boundary in a clean stream, 0 included.
-fn boundaries(stream: &[u8]) -> Vec<usize> {
+/// `untagged`: as for [`tagged_frames`], `None` at 0.2.
+fn boundaries(stream: &[u8], untagged: Option<usize>) -> Vec<usize> {
+    if let Some(u) = untagged {
+        let mut at = vec![0];
+        at.extend(tagged_frames(stream, u).iter().map(|f| f.2));
+        assert_eq!(at.last(), Some(&stream.len()), "stream ends mid-frame");
+        return at;
+    }
     let fs = split_frames(stream);
     assert_eq!(fs.concat(), stream);
     let mut at = vec![0];
@@ -457,9 +558,20 @@ fn boundaries(stream: &[u8]) -> Vec<usize> {
 /// Highest ITEM byte delivered per offered index in `stream`. In 0.2 the
 /// receiver writes an ITEM body to the store as it arrives, so a frame cut
 /// short counts with the body bytes that got through, once its header,
-/// index and offset have.
-async fn delivered(stream: &[u8], n: usize) -> Vec<u64> {
+/// index and offset have. At 0.3 (`untagged` set) an ITEM is checked whole,
+/// tag included, before any of it is stored: only whole frames count.
+async fn delivered(stream: &[u8], n: usize, untagged: Option<usize>) -> Vec<u64> {
     let mut got = vec![0u64; n];
+    if let Some(u) = untagged {
+        for (t, body, _) in tagged_frames(stream, u) {
+            if t == wire::ITEM {
+                let c = wire::decode_item(&body).unwrap();
+                let g = &mut got[c.index as usize];
+                *g = (*g).max(c.offset + c.data.len() as u64);
+            }
+        }
+        return got;
+    }
     for f in split_frames(stream) {
         if f[0] != wire::ITEM {
             continue;
@@ -475,10 +587,18 @@ async fn delivered(stream: &[u8], n: usize) -> Vec<u64> {
     got
 }
 
-/// Indices a stream's CUSTODY frames report as stored.
-async fn stored_claims(stream: &[u8]) -> Vec<u64> {
+/// Indices a stream's CUSTODY frames report as stored. `untagged`: as for
+/// [`tagged_frames`], `None` at 0.2.
+async fn stored_claims(stream: &[u8], untagged: Option<usize>) -> Vec<u64> {
     let mut v = Vec::new();
-    for (t, body) in frames(stream).await {
+    let fs = match untagged {
+        Some(u) => tagged_frames(stream, u)
+            .into_iter()
+            .map(|(t, b, _)| (t, b))
+            .collect(),
+        None => frames(stream).await,
+    };
+    for (t, body) in fs {
         if t == wire::CUSTODY {
             for (i, s) in wire::decode_custody(&body).unwrap() {
                 if s == CustodyStatus::Stored {
@@ -505,11 +625,12 @@ fn complete(store: &ItemStore, it: &OutItem) -> bool {
 }
 
 /// A clean reference session for `up` and `down`: both streams.
-async fn clean_streams(up: &[OutItem], down: &[OutItem]) -> (Vec<u8>, Vec<u8>) {
+async fn clean_streams(cfgs: &Cfgs, up: &[OutItem], down: &[OutItem]) -> (Vec<u8>, Vec<u8>) {
     let (cd, rd) = (temp_dir("cut0-c"), temp_dir("cut0-r"));
     let (cs, rs) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
-    let clean = cut_session(up, down, &cs, &rs, None).await;
-    assert_eq!(clean.c.version, Some((0, 2)));
+    let clean = cut_session(cfgs, up, down, &cs, &rs, None).await;
+    assert_eq!(clean.c.version, Some(cfgs.version()));
+    assert_eq!(clean.r.version, Some(cfgs.version()));
     assert_eq!(clean.c.end, SessionEnd::Complete);
     assert_eq!(clean.r.end, SessionEnd::Complete);
     assert!(clean.c.all_stored());
@@ -520,37 +641,58 @@ async fn clean_streams(up: &[OutItem], down: &[OutItem]) -> (Vec<u8>, Vec<u8>) {
 
 /// Cut a fresh two-way session at `cut`, check what the cut left, then run
 /// a second session on the same stores and check that it completes from
-/// the partials. Returns how many items the cut left partial.
+/// the partials. Returns how many items the cut left partial, and whether
+/// the cut came before the caller's first tagged message (0.3 only).
 async fn check_cut(
+    cfgs: &Cfgs,
     up: &[OutItem],
     down: &[OutItem],
     clean: &(Vec<u8>, Vec<u8>),
     cut: (Dir, usize),
-) -> usize {
+) -> (usize, bool) {
+    let (tu, td) = (cfgs.untagged(Dir::Up), cfgs.untagged(Dir::Down));
+    let mut first_flight = false;
     let total = |its: &[OutItem]| its.iter().map(|i| i.data.len() as u64).sum::<u64>();
     let mut partials = 0;
     let (cd, rd) = (temp_dir("cut-c"), temp_dir("cut-r"));
     let (cs, rs) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
-    let run = cut_session(up, down, &cs, &rs, Some(cut)).await;
+    let run = cut_session(cfgs, up, down, &cs, &rs, Some(cut)).await;
     let (stream, sent) = match cut.0 {
         Dir::Up => (&clean.0, &run.up),
         Dir::Down => (&clean.1, &run.down),
     };
-    assert_eq!(
-        sent,
-        &stream[..cut.1],
-        "cut {cut:?}: relay forwarded other bytes than the clean prefix"
-    );
+    match cfgs.untagged(cut.0) {
+        None => assert_eq!(
+            sent,
+            &stream[..cut.1],
+            "cut {cut:?}: relay forwarded other bytes than the clean prefix"
+        ),
+        // 0.3: each session draws fresh ephemeral keys, so the bytes differ
+        // from the clean session's; the frames (type and length) do not.
+        Some(u) => {
+            assert_eq!(sent.len(), cut.1, "cut {cut:?}: relay forwarded");
+            let shape = |b: &[u8]| -> Vec<(u8, usize)> {
+                tagged_frames(b, u).iter().map(|f| (f.0, f.2)).collect()
+            };
+            let (got, want) = (shape(sent), shape(stream));
+            assert_eq!(
+                got[..],
+                want[..got.len()],
+                "cut {cut:?}: frames differ from the clean session's"
+            );
+            assert_eq!(got.last().map_or(0, |f| f.1), cut.1, "cut {cut:?}");
+        }
+    }
 
     // No false custody: every Stored claim, on the wire or in a report,
     // is for an item the claimant's store holds complete.
-    for i in stored_claims(&run.down).await {
+    for i in stored_claims(&run.down, td).await {
         assert!(
             complete(&rs, &up[i as usize]),
             "cut {cut:?}: CUSTODY up {i}"
         );
     }
-    for i in stored_claims(&run.up).await {
+    for i in stored_claims(&run.up, tu).await {
         assert!(
             complete(&cs, &down[i as usize]),
             "cut {cut:?}: CUSTODY down {i}"
@@ -585,8 +727,8 @@ async fn check_cut(
     // Partial bytes kept: exactly the ITEM bytes that got through, including
     // the body bytes of a frame cut short (the receiver stores each piece as
     // it arrives).
-    let got_up = delivered(&run.up, up.len()).await;
-    let got_down = delivered(&run.down, down.len()).await;
+    let got_up = delivered(&run.up, up.len(), tu).await;
+    let got_down = delivered(&run.down, down.len(), td).await;
     for (its, got, store) in [(up, &got_up, &rs), (down, &got_down, &cs)] {
         for (it, g) in its.iter().zip(got.iter()) {
             let k = kept(store, it);
@@ -601,9 +743,55 @@ async fn check_cut(
 
     // A second session on the same stores completes, resuming from the
     // partials: only the missing bytes move, so no kept byte is re-sent.
-    let again = cut_session(up, down, &cs, &rs, None).await;
+    // 0.3 (issue #588): a cut before the caller's first tagged message (the
+    // third frame up, after HELLO and OFFER) leaves the OFFER
+    // unauthenticated: the responder has no authenticated record and gives
+    // no custody, on the wire or in its report.
+    if let Some(u) = tu {
+        if tagged_frames(&run.up, u).len() <= u {
+            first_flight = true;
+            assert_eq!(
+                run.r.peer_auth,
+                PeerAuthStatus::Unauthenticated,
+                "cut {cut:?}: first flight"
+            );
+            assert!(
+                run.r.custody_given.is_empty(),
+                "cut {cut:?}: first flight: {:?}",
+                run.r.custody_given
+            );
+            assert!(
+                stored_claims(&run.down, td).await.is_empty(),
+                "cut {cut:?}: first flight: CUSTODY on the wire"
+            );
+            assert!(
+                up.iter().all(|it| kept(&rs, it) == 0),
+                "cut {cut:?}: first flight: bytes stored"
+            );
+        }
+    }
+
+    let again = cut_session(cfgs, up, down, &cs, &rs, None).await;
     assert_eq!(again.c.end, SessionEnd::Complete, "cut {cut:?}");
     assert_eq!(again.r.end, SessionEnd::Complete, "cut {cut:?}");
+    assert_eq!(again.c.version, Some(cfgs.version()), "cut {cut:?}");
+    if let (Some(ck), Some(rk)) = (&cfgs.c.link_keys, &cfgs.r.link_keys) {
+        // Each side authenticated the other's key.
+        assert_eq!(
+            again.c.peer_auth,
+            PeerAuthStatus::Authenticated {
+                key_id: rk.key_id().to_string()
+            },
+            "cut {cut:?}"
+        );
+        assert_eq!(
+            again.r.peer_auth,
+            PeerAuthStatus::Authenticated {
+                key_id: ck.key_id().to_string()
+            },
+            "cut {cut:?}"
+        );
+    }
     assert!(again.c.all_stored(), "cut {cut:?}: {:?}", again.c.custody);
     assert!(
         again
@@ -634,7 +822,7 @@ async fn check_cut(
     }
     let _ = std::fs::remove_dir_all(&cd);
     let _ = std::fs::remove_dir_all(&rd);
-    partials
+    (partials, first_flight)
 }
 
 // Paused tokio time (station #540): the session runs over in-memory pipes,
@@ -658,21 +846,63 @@ async fn link_cut_at_every_frame_boundary() {
     }
 
     // Clean reference session: learn the frame boundaries of each direction.
-    let clean = clean_streams(&up, &down).await;
+    let cfgs = Cfgs::v02();
+    let clean = clean_streams(&cfgs, &up, &down).await;
     let mut cuts = Vec::new();
-    for at in boundaries(&clean.0) {
+    for at in boundaries(&clean.0, None) {
         cuts.push((Dir::Up, at));
     }
-    for at in boundaries(&clean.1) {
+    for at in boundaries(&clean.1, None) {
         cuts.push((Dir::Down, at));
     }
     assert!(cuts.len() >= 20, "{} cut points", cuts.len());
 
     let mut partials = 0;
     for cut in cuts {
-        partials += check_cut(&up, &down, &clean, cut).await;
+        partials += check_cut(&cfgs, &up, &down, &clean, cut).await.0;
     }
     assert!(partials > 0, "no cut left a partial item");
+}
+
+// Issue #588 (gate AUTH-3): the frame boundary cuts in an authenticated 0.3
+// session. Paused tokio time, as above.
+#[tokio::test(start_paused = true)]
+async fn link_cut_at_every_frame_boundary_v03() {
+    let mut rng = Rng(0x0CEA_11A1_5EED_0588);
+    let mk = |rng: &mut Rng, n| OutItem {
+        data: rng.bytes(n),
+        band: 1,
+        sealed: false,
+    };
+    // As in the 0.2 test: two items each way, each more than one ITEM chunk.
+    let up = vec![mk(&mut rng, 20_000), mk(&mut rng, 9_000)];
+    let down = vec![mk(&mut rng, 17_000), mk(&mut rng, 9_000)];
+    for it in up.iter().chain(&down) {
+        assert!(it.data.len() > wire::ITEM_CHUNK, "{} B item", it.data.len());
+    }
+    let keys = temp_dir("cut03-keys");
+    let cfgs = Cfgs::v03(&keys);
+
+    let clean = clean_streams(&cfgs, &up, &down).await;
+    let mut cuts = Vec::new();
+    for at in boundaries(&clean.0, cfgs.untagged(Dir::Up)) {
+        cuts.push((Dir::Up, at));
+    }
+    for at in boundaries(&clean.1, cfgs.untagged(Dir::Down)) {
+        cuts.push((Dir::Down, at));
+    }
+    assert!(cuts.len() >= 20, "{} cut points", cuts.len());
+
+    let (mut partials, mut first_flight) = (0, 0);
+    for cut in cuts {
+        let (p, f) = check_cut(&cfgs, &up, &down, &clean, cut).await;
+        partials += p;
+        first_flight += usize::from(f);
+    }
+    assert!(partials > 0, "no cut left a partial item");
+    // At least the up cuts at 0, after HELLO and after OFFER.
+    assert!(first_flight >= 3, "{first_flight} first-flight cuts");
+    let _ = std::fs::remove_dir_all(&keys);
 }
 
 // --- Link cut at every byte inside a frame (issue #325) ----------------------
@@ -699,14 +929,15 @@ async fn link_cut_at_every_byte() {
     // header, varint and body byte of HELLO, OFFER, WANT, ITEM, PROGRESS,
     // CUSTODY and END. With these items that is 709 cut points, each a cut
     // session and a resumed one.
-    let clean = clean_streams(&up, &down).await;
+    let cfgs = Cfgs::v02();
+    let clean = clean_streams(&cfgs, &up, &down).await;
     let mut cuts: Vec<(Dir, usize)> = (0..=clean.0.len()).map(|at| (Dir::Up, at)).collect();
     cuts.extend((0..=clean.1.len()).map(|at| (Dir::Down, at)));
     assert_eq!(cuts.len(), 709, "cut points");
 
     let mut partials = 0;
     for cut in cuts {
-        partials += check_cut(&up, &down, &clean, cut).await;
+        partials += check_cut(&cfgs, &up, &down, &clean, cut).await.0;
     }
     // Every cut inside a multi-byte body but after its last byte leaves a
     // partial: 299 in the 300 B item up, 199 in the 200 B item down.
