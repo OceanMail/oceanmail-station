@@ -431,7 +431,17 @@ ina sh -c "journalctl --no-pager -o cat -t postfix/submission/smtpd 2>/dev/null 
 alice_sent() {
     ina curl -fsS -H "Authorization: Bearer $ALICE_TOKEN" http://127.0.0.1:8080/api/v1/accounts/alice/sent
 }
-alice_lists() { alice_sent | grep -F "${SUB_ID//[<>]/}" >/dev/null; }
+# The observer records no Message-ID (postqueue -j has none), so the message
+# is found by its Postfix queue ID, as in the power-cut section.
+sub_qid() {
+    { ina sh -c 'journalctl --no-pager -o cat 2>/dev/null' | grep -F "message-id=$SUB_ID" \
+        | sed -n 's/^\(.*[: ]\)\{0,1\}\([0-9A-Za-z]\{5,\}\): message-id=.*/\2/p' | head -n 1; } || true
+}
+sub_qid_known() { [ -n "$(sub_qid)" ]; }
+wait_for 30 "Postfix logged the submitted mail's queue ID" sub_qid_known
+SUB_QID="$(sub_qid)"
+printf '%s\n' "$SUB_QID" >"$EV/submission-queue-id.txt"
+alice_lists() { alice_sent | grep -F ":postfix:$SUB_QID:" >/dev/null; }
 listed=0
 for _ in $(seq 1 30); do
     if alice_lists >/dev/null 2>&1; then listed=1; break; fi
@@ -448,14 +458,16 @@ if [ "$listed" != 1 ]; then
     fail "alice's Sent evidence does not list $SUB_ID"
 fi
 alice_sent >"$EV/submission-alice-sent.json"
-python3 - "$EV/submission-alice-sent.json" "$SUB_ID" "$MSG_ID" <<'PY' || fail "alice's Sent evidence is wrong"
+# Exactly one listed message is the submitted one; the forward message,
+# sent with sendmail, is not listed.
+python3 - "$EV/submission-alice-sent.json" "$SUB_QID" "$FWD_QID" <<'PY' || fail "alice's Sent evidence is wrong"
 import json, sys
 d = json.load(open(sys.argv[1]))
-ids = [m["message_id"].strip("<>") for m in d["messages"]]
+obs = [m["observation_id"] for m in d["messages"]]
 assert d["account_id"] == "alice", d["account_id"]
-assert ids.count(sys.argv[2].strip("<>")) == 1, ids
-assert sys.argv[3].strip("<>") not in ids, ids
-print("alice sent:", d["binding_source"], ids)
+assert sum((":postfix:%s:" % sys.argv[2]) in o for o in obs) == 1, obs
+assert not any((":postfix:%s:" % sys.argv[3]) in o for o in obs), obs
+print("alice sent:", d["binding_source"], obs)
 PY
 if ina curl -fsS -H "Authorization: Bearer $ALICE_TOKEN" http://127.0.0.1:8080/api/v1/accounts/bob/sent >/dev/null 2>&1; then
     fail "alice's credential read bob's Sent evidence"
