@@ -273,8 +273,11 @@ section "forward: alice@stationa.test -> bob@stationb.test"
 ina systemctl stop oceanmail-ocp.service
 ina sh -ec 'postconf -e "defer_transports = ocp"; postfix reload' >/dev/null
 submit "$A" alice@stationa.test bob@stationb.test "$MSG_ID" "Packaged Station e2e" forward
-wait_for 30 "Station observer saw the message in Postfix (forward)" ina sh -c \
-    "curl -fsS -H '$LAB_AUTH' http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q bob@stationb.test"
+# Wait for the job after pickup, not just any job for bob: the maildrop job
+# can be seen first, and once the hold is lifted the pickup job may leave
+# Postfix before the observer's next poll (station #583).
+wait_for 30 "Station observer saw the message in Postfix after pickup (forward)" \
+    forward_job "$A" bob@stationb.test
 ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
 wait_for 60 "Postfix handed the message to the OCP queue (forward)" queued "$A" testb 1
 ina sh -c "ls -la $SPOOL/out/testb" | tee "$EV/ocp-queued-forward.txt"

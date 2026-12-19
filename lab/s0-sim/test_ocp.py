@@ -588,7 +588,7 @@ class ProgressCost(unittest.TestCase):
             "timeline: hello@0.0s end@99.0s\n")
     RECV = ("[ocp-rs recv 01:02:03] peer Some(\"N0\") (unauthenticated) version Some((0, 2)) offer=3 want=3 "
             "declined=0 custody=3 progress_tx=4 | back_offer=0 back_custody=0 back_bytes=0 progress_rx=1 "
-            "end: completed timeline: hello@0.0s end@99.0s\n")
+            "end: completed timeline: hello@0.0s offer@0.0s want@1.0s items@2.0s custody@98.0s end@99.0s\n")
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -668,7 +668,86 @@ class ProgressCost(unittest.TestCase):
         r = self.put("listener.log", self.RECV.replace("progress_tx=4", "progress_tx=0"))
         cost = arm_c4.progress_cost([s1, s2], [r], [])
         self.assertIsNone(cost["extra_reverse_turns_max"])
-        self.assertEqual(cost["missing_summaries"], ["caller received 8 PROGRESS, responder summaries sent 0"])
+        self.assertEqual(cost["missing_summaries"], ["caller received 8 PROGRESS, responder summaries sent 0",
+                                                     "caller logged 2 sessions with the HELLO reply, responder 1 with "
+                                                     "the caller's HELLO"])
+
+    def test_session_count_mismatch_is_unknown(self):
+        # station #543 (#514 review N1): the second session's PROGRESS was all
+        # lost in a drop and the responder's summary for it is missing; the
+        # PROGRESS counts agree, the session counts do not
+        quiet = self.SEND.replace("progress_rx=4", "progress_rx=0")
+        s1 = self.put("sender-0-0.log", quiet)
+        s2 = self.put("sender-0-1.log", quiet.replace("completed:", "io error:"))
+        r = self.put("listener.log", self.RECV.replace("progress_rx=1", "progress_rx=2"))
+        cost = arm_c4.progress_cost([s1, s2], [r], [])
+        self.assertEqual((cost["caller_hello_sessions"], cost["responder_hello_sessions"]), (2, 1))
+        self.assertIsNone(cost["extra_reverse_turns_max"])
+        self.assertEqual(cost["missing_summaries"],
+                         ["caller logged 2 sessions with the HELLO reply, responder 1 with the caller's HELLO"])
+        # a Python responder (rust-caller run) is not compared
+        one = arm_c4.progress_cost([s1, s2], [r], [], required=("caller",))
+        self.assertEqual(one["missing_summaries"], [])
+        self.assertIsNone(one["caller_hello_sessions"])
+
+    def test_sessions_before_hello_are_not_compared(self):
+        # a connect only the responder saw: its summary has version None and
+        # nothing else; a clean two-session run stays known
+        s1 = self.put("sender-0-0.log", self.SEND)
+        s2 = self.put("sender-0-1.log", self.SEND)
+        early = ("[ocp-rs recv 01:02:04] peer None (unauthenticated) version None offer=0 want=0 declined=0 "
+                 "custody=0 progress_tx=0 | back_offer=0 back_custody=0 back_bytes=0 progress_rx=0 "
+                 "end: io error timeline: end@1.0s\n")
+        r = self.put("listener.log", self.RECV + early + self.RECV)
+        cost = arm_c4.progress_cost([s1, s2], [r], [])
+        self.assertEqual((cost["caller_hello_sessions"], cost["responder_hello_sessions"]), (2, 2))
+        self.assertEqual(cost["missing_summaries"], [])
+        self.assertEqual(cost["extra_reverse_turns_max"], 10)
+
+    def test_hello_reply_lost_is_not_a_missing_summary(self):
+        # #554 Codex P2: the drop came after the responder got the caller's
+        # HELLO and before the caller got the reply. Both summaries are
+        # there: the responder's says Some, the caller's None, and the
+        # responder never got an OFFER. The bound stays known.
+        lost = ("[ocp-rs send 01:05:00] io error: version None custody 0/3 item_bytes=0 progress_rx=0 | "
+                "peer_offer=0 want=0 declined=0 pulled_custody=0 progress_tx=0 rc=4 timeline: hello@0.0s end@30.0s\n")
+        s1 = self.put("sender-0-0.log", self.SEND)
+        s2 = self.put("sender-0-1.log", lost)
+        half = self.RECV.replace("progress_tx=4", "progress_tx=0").replace("progress_rx=1", "progress_rx=0").replace(
+            "timeline: hello@0.0s offer@0.0s want@1.0s items@2.0s custody@98.0s end@99.0s",
+            "timeline: hello@0.0s offer@0.0s want@0.1s end@30.0s")
+        r = self.put("listener.log", self.RECV + half)
+        cost = arm_c4.progress_cost([s1, s2], [r], [])
+        self.assertEqual((cost["caller_hello_sessions"], cost["responder_hello_sessions"],
+                          cost["responder_want_sessions"]), (1, 2, 1))
+        self.assertEqual(cost["missing_summaries"], [])
+        self.assertEqual(cost["extra_reverse_turns_max"], 5)
+
+    def test_missing_caller_summary_after_offer_is_unknown(self):
+        # the responder got the caller's WANT in two sessions, the caller
+        # logged one
+        s = self.put("sender-0-0.log", self.SEND)
+        quiet = self.RECV.replace("progress_tx=4", "progress_tx=0").replace("progress_rx=1", "progress_rx=0")
+        r = self.put("listener.log", self.RECV + quiet)
+        cost = arm_c4.progress_cost([s], [r], [])
+        self.assertIsNone(cost["extra_reverse_turns_max"])
+        self.assertEqual(cost["missing_summaries"],
+                         ["responder logged 2 sessions with the caller's WANT, caller 1 with the HELLO reply"])
+
+    def test_01_sessions_are_not_counted_past_want(self):
+        # 0.1 marks items@ right after the responder's own send, so it says
+        # nothing about the caller; a lost HELLO reply at 0.1 stays known
+        v01 = self.RECV.replace("Some((0, 2))", "Some((0, 1))").replace("progress_tx=4", "progress_tx=0") \
+            .replace("progress_rx=1", "progress_rx=0").replace("want@1.0s ", "")
+        s = self.put("sender-0-0.log", self.SEND.replace("progress_rx=4", "progress_rx=0").replace(
+            "progress_tx=1", "progress_tx=0").replace("Some((0, 2))", "Some((0, 1))"))
+        lost = ("[ocp-rs send 01:05:00] io error: version None custody 0/3 item_bytes=0 progress_rx=0 | "
+                "peer_offer=0 want=0 declined=0 pulled_custody=0 progress_tx=0 rc=4 timeline: hello@0.0s end@30.0s\n")
+        s2 = self.put("sender-0-1.log", lost)
+        r = self.put("listener.log", v01 + v01)
+        cost = arm_c4.progress_cost([s, s2], [r], [])
+        self.assertEqual(cost["responder_want_sessions"], 0)
+        self.assertEqual(cost["missing_summaries"], [])
 
 
 class Turnarounds(unittest.TestCase):
@@ -719,18 +798,75 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual((s["turnarounds"], s["end"], s["version"], s["progress"], s["check"]),
                          (5, "complete", "0.2", 0, "PASS"))
         self.assertTrue(s["caller_disconnected"])
-        self.assertEqual((r["checked"], r["failed"], r["max_checked"]), (1, 0, 5))
+        self.assertEqual((r["checked"], r["failed"], r["insufficient"], r["max_checked"]), (1, 0, 0, 5))
+        self.assertIsNone(s["reason"])
 
-    def test_progress_in_a_turn_of_its_own_does_not_fail(self):
-        # the caller sends PROGRESS between two of the responder's writes:
-        # the responder's turn is split, two extra turnarounds
+    def test_over_five_with_progress_is_insufficient_not_pass(self):
+        # station #139: six or more turns and a PROGRESS frame whose turn the
+        # transcripts do not show. It may explain the extra turns or not, so
+        # the session is neither PASS nor FAIL.
         caller = sorted(self.CALLER + [(40.0, "down", "BUFFER 5"), (44.0, "down", "BUFFER 0")])
         responder = sorted(self.RESPONDER + [(39.0, "down", "BUFFER 0"), (45.0, "down", "BUFFER 300")])
         r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", responder),
                                [self.sender("sender-0-0.log", 0.45, progress_tx=1)])
         s = r["sessions"][0]
-        self.assertEqual((s["turnarounds"], s["progress"], s["turnarounds_without_progress"], s["check"]),
-                         (7, 1, 5, "PASS"))
+        self.assertEqual((s["turnarounds"], s["progress"], s["check"]), (7, 1, "INSUFFICIENT"))
+        self.assertIn("PROGRESS", s["reason"])
+        self.assertEqual((r["checked"], r["failed"], r["insufficient"], r["max_checked"]), (1, 0, 1, None))
+
+    def test_six_turns_and_one_progress_is_insufficient(self):
+        # the second case reproduced on #492: one extra run (the responder
+        # writes again after the caller's last turn), one PROGRESS received
+        responder = sorted(self.RESPONDER + [(39.0, "down", "BUFFER 0"), (50.0, "down", "BUFFER 20")])
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45, progress_rx=1)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["check"]), (6, "INSUFFICIENT"))
+
+    def test_missing_responder_transcript_is_insufficient(self):
+        # the first case reproduced on #492: caller turns alone are one run
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), os.path.join(self.tmp, "none.log"),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["check"], s["reason"]), (1, "INSUFFICIENT", "no responder transcript"))
+        self.assertEqual((r["checked"], r["failed"], r["insufficient"]), (1, 0, 1))
+
+    def test_responder_transcript_without_the_session_is_insufficient(self):
+        # a responder transcript from another run, or one cut short
+        other = [(t + 600, d, ln) for t, d, ln in self.RESPONDER]
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", other),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["check"], s["reason"]), ("INSUFFICIENT", "no session in the responder transcript"))
+
+    def test_responder_turns_not_seen_is_insufficient(self):
+        # connected, but no BUFFER reports from the responder's TNC
+        responder = [x for x in self.RESPONDER if not x[2].startswith("BUFFER")]
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        self.assertEqual((r["sessions"][0]["check"], r["sessions"][0]["reason"]),
+                         ("INSUFFICIENT", "no responder turn seen"))
+
+    def test_rust_session_without_a_call_in_the_caller_transcript_is_insufficient(self):
+        r = arm_c4.turnarounds(os.path.join(self.tmp, "none.log"), self.ctl("r.log", self.RESPONDER),
+                               [self.sender("sender-0-0.log", 0.45)])
+        self.assertEqual([(s["turnarounds"], s["check"], s["reason"]) for s in r["sessions"]],
+                         [(None, "INSUFFICIENT", "no call in the caller transcript")])
+
+    def test_rust_session_without_a_call_keeps_its_place(self):
+        # station #513 review (Codex): two Rust calls, and the caller's
+        # transcript shows only the second. The first call's placeholder
+        # comes first, so resume_wait() gives session 2 the second call's
+        # times and session 1 none.
+        senders = [self.sender("sender-0-0.log", -99.55), self.sender("sender-0-1.log", 0.45)]
+        caller = [(-100, "down", "BUFFER 0")] + self.CALLER
+        r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", self.RESPONDER), senders)
+        self.assertEqual([(s["turnarounds"], s["check"]) for s in r["sessions"]], [(None, "INSUFFICIENT"), (5, "PASS")])
+        w = arm_c4.resume_wait({"sessions": 2, "mid_item_resumes": [
+            {"fp": "ab" * 16, "session": 1, "offset": 1, "size": 9},
+            {"fp": "cd" * 16, "session": 2, "offset": 1, "size": 9}]}, r)
+        self.assertTrue(w["matched"])
+        self.assertEqual([(x["session"], x["connect_to_item_s"]) for x in w["sessions"]], [(1, None), (2, 21.35)])
 
     def test_progress_while_the_other_buffer_is_full_adds_no_turn(self):
         # Mercury turns the link round inside the responder's write: no
