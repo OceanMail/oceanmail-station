@@ -60,7 +60,7 @@ Implementation of the full scheduler/Grid/gateway behavior remains future work; 
 
 ## Packaging and target architectures
 
-- **Boat Debian packages and systemd units** (ADR-010: the mounted Station runs Debian packages under systemd; containers are lab only) merged in #38 (`6b1ffd8`): today `oceanmail-station`, `oceanmail-station-radio`, `oceanmail-station-mail` (setup/peer/doctor tools and the OCP link unit) and unmodified Mercury v1.9.27 built from source. [`station-debs.yml`](../.github/workflows/station-debs.yml) builds them on native amd64 and arm64 runners and install-smoke-tests them in a fresh Debian 13 container, then run two packaged Stations exchanging mail over OCP. Postfix submission with SMTP AUTH is not packaged yet. See [`packaging/README.md`](../packaging/README.md).
+- **Boat Debian packages and systemd units** (ADR-010: the mounted Station runs Debian packages under systemd; containers are lab only) merged in #38 (`6b1ffd8`): today `oceanmail-station`, `oceanmail-station-radio`, `oceanmail-station-mail` (setup/peer/doctor tools and the OCP link unit) and unmodified Mercury v1.9.27 built from source. [`station-debs.yml`](../.github/workflows/station-debs.yml) builds them on native amd64 and arm64 runners and install-smoke-tests them in a fresh Debian 13 container, then run two packaged Stations exchanging mail over OCP. `oceanmail-station-setup --submission` makes SMTP AUTH (Dovecot) required for every SMTP client on loopback and binds each message to its login (#200); LAN submission needs TLS and is not configured. See [`packaging/README.md`](../packaging/README.md).
 - **arm64 (aarch64)**: [`rust-cross-arch.yml`](../.github/workflows/rust-cross-arch.yml) builds and tests the Rust crate on native x86_64 and arm64 runners since #32 (`c26d114`); the packaged two-Station OCP mail test runs on native arm64. See [`ARCHITECTURE_SUPPORT.md`](ARCHITECTURE_SUPPORT.md). This is CI evidence on hosted runners, not qualification of any boat hardware.
 - **Upstream pins**: Mercury release v1.9.27 since #36 (`814aa14`). The HERMES and UUCP fork pins were removed with UUCP.
 
@@ -87,7 +87,7 @@ RF/transport validation remain open.
 
 Remaining scheduler work needs public tracking and separately scoped implementation.
 
-1. production authentication work — ADR-013 slices 1–3b (pairing, device tokens, TLS listener, account grants, submission-account binding) are merged (#42, #43, #44, #52); packaging Postfix submission with required SMTP AUTH remains;
+1. production authentication work — ADR-013 slices 1–3b (pairing, device tokens, TLS listener, account grants, submission-account binding) are merged (#42, #43, #44, #52); Postfix submission with required SMTP AUTH is packaged on loopback (#200), and a LAN listener with TLS remains;
 2. Available API work — account-scoped Available manifest, retrieval intent, and working-ledger API after production authentication;
 3. [ADR-008](https://github.com/OceanMail/oceanmail-project/blob/main/docs/decisions/ADR-008-four-band-scheduling-and-channel-use.md) follow-on (remaining scope above): classification, admission/backoff, Band 2 fairness, and a composed no-radio harness are implemented and unit-tested, with restart-durable snapshot storage that credits no downtime; daemon use of that storage, wiring of ADR-007 capacity classification and cost, real single-radio channel/check-in behavior, and daemon transport dispatch remain outstanding;
 4. production storage encryption and per-user key separation;
