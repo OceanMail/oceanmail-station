@@ -639,17 +639,28 @@ async fn clean_streams(cfgs: &Cfgs, up: &[OutItem], down: &[OutItem]) -> (Vec<u8
     (clean.up, clean.down)
 }
 
+/// What [`check_cut`] saw a cut leave.
+struct CutResult {
+    /// Items the cut left partial.
+    partials: usize,
+    /// The cut came before the caller's first tagged message (0.3 only).
+    first_flight: bool,
+    /// Bytes of each up item the responder kept after the cut.
+    kept_up: Vec<u64>,
+    /// Bytes of each down item the caller kept after the cut.
+    kept_down: Vec<u64>,
+}
+
 /// Cut a fresh two-way session at `cut`, check what the cut left, then run
 /// a second session on the same stores and check that it completes from
-/// the partials. Returns how many items the cut left partial, and whether
-/// the cut came before the caller's first tagged message (0.3 only).
+/// the partials.
 async fn check_cut(
     cfgs: &Cfgs,
     up: &[OutItem],
     down: &[OutItem],
     clean: &(Vec<u8>, Vec<u8>),
     cut: (Dir, usize),
-) -> (usize, bool) {
+) -> CutResult {
     let (tu, td) = (cfgs.untagged(Dir::Up), cfgs.untagged(Dir::Down));
     let mut first_flight = false;
     let total = |its: &[OutItem]| its.iter().map(|i| i.data.len() as u64).sum::<u64>();
@@ -680,7 +691,13 @@ async fn check_cut(
                 want[..got.len()],
                 "cut {cut:?}: frames differ from the clean session's"
             );
-            assert_eq!(got.last().map_or(0, |f| f.1), cut.1, "cut {cut:?}");
+            // The cut may fall inside a frame (issue #593): the frames that
+            // got through end at or before it, and the next one after it.
+            let last = got.last().map_or(0, |f| f.1);
+            assert!(last <= cut.1, "cut {cut:?}: frame ends at {last}");
+            if let Some(next) = want.get(got.len()) {
+                assert!(next.1 > cut.1, "cut {cut:?}: whole frame not parsed");
+            }
         }
     }
 
@@ -738,8 +755,8 @@ async fn check_cut(
             }
         }
     }
-    let kept_up: u64 = up.iter().map(|i| kept(&rs, i)).sum();
-    let kept_down: u64 = down.iter().map(|i| kept(&cs, i)).sum();
+    let kept_up: Vec<u64> = up.iter().map(|i| kept(&rs, i)).collect();
+    let kept_down: Vec<u64> = down.iter().map(|i| kept(&cs, i)).collect();
 
     // A second session on the same stores completes, resuming from the
     // partials: only the missing bytes move, so no kept byte is re-sent.
@@ -802,10 +819,14 @@ async fn check_cut(
         "cut {cut:?}: {:?}",
         again.r.outbound_custody
     );
-    assert_eq!(again.c.item_bytes_sent, total(up) - kept_up, "cut {cut:?}");
+    assert_eq!(
+        again.c.item_bytes_sent,
+        total(up) - kept_up.iter().sum::<u64>(),
+        "cut {cut:?}"
+    );
     assert_eq!(
         again.r.item_bytes_sent,
-        total(down) - kept_down,
+        total(down) - kept_down.iter().sum::<u64>(),
         "cut {cut:?}"
     );
     for it in up {
@@ -822,7 +843,12 @@ async fn check_cut(
     }
     let _ = std::fs::remove_dir_all(&cd);
     let _ = std::fs::remove_dir_all(&rd);
-    (partials, first_flight)
+    CutResult {
+        partials,
+        first_flight,
+        kept_up,
+        kept_down,
+    }
 }
 
 // Paused tokio time (station #540): the session runs over in-memory pipes,
@@ -859,7 +885,7 @@ async fn link_cut_at_every_frame_boundary() {
 
     let mut partials = 0;
     for cut in cuts {
-        partials += check_cut(&cfgs, &up, &down, &clean, cut).await.0;
+        partials += check_cut(&cfgs, &up, &down, &clean, cut).await.partials;
     }
     assert!(partials > 0, "no cut left a partial item");
 }
@@ -895,9 +921,9 @@ async fn link_cut_at_every_frame_boundary_v03() {
 
     let (mut partials, mut first_flight) = (0, 0);
     for cut in cuts {
-        let (p, f) = check_cut(&cfgs, &up, &down, &clean, cut).await;
-        partials += p;
-        first_flight += usize::from(f);
+        let r = check_cut(&cfgs, &up, &down, &clean, cut).await;
+        partials += r.partials;
+        first_flight += usize::from(r.first_flight);
     }
     assert!(partials > 0, "no cut left a partial item");
     // At least the up cuts at 0, after HELLO and after OFFER.
@@ -937,11 +963,82 @@ async fn link_cut_at_every_byte() {
 
     let mut partials = 0;
     for cut in cuts {
-        partials += check_cut(&cfgs, &up, &down, &clean, cut).await.0;
+        partials += check_cut(&cfgs, &up, &down, &clean, cut).await.partials;
     }
     // Every cut inside a multi-byte body but after its last byte leaves a
     // partial: 299 in the 300 B item up, 199 in the 200 B item down.
     assert!(partials >= 299 + 199, "{partials} partial items");
+}
+
+// Issue #593 (gate AUTH-3): the same cuts in an authenticated 0.3 session.
+// An ITEM is read whole and its tag checked before any byte is stored, so a
+// cut inside a frame, its tag included, keeps nothing of that frame: the
+// opposite of 0.2. Paused tokio time, as above.
+#[tokio::test(start_paused = true)]
+async fn link_cut_at_every_byte_v03() {
+    let mut rng = Rng(0x0CEA_11A1_5EED_0593);
+    let mk = |rng: &mut Rng, n| OutItem {
+        data: rng.bytes(n),
+        band: 1,
+        sealed: false,
+    };
+    // The items of the 0.2 test.
+    let up = vec![mk(&mut rng, 300), mk(&mut rng, 1)];
+    let down = vec![mk(&mut rng, 0), mk(&mut rng, 1), mk(&mut rng, 200)];
+    let keys = temp_dir("cutb03-keys");
+    let cfgs = Cfgs::v03(&keys);
+
+    let clean = clean_streams(&cfgs, &up, &down).await;
+    let mut cuts: Vec<(Dir, usize)> = (0..=clean.0.len()).map(|at| (Dir::Up, at)).collect();
+    cuts.extend((0..=clean.1.len()).map(|at| (Dir::Down, at)));
+
+    // ITEM frames of the clean session, each way: (item index, offset of its
+    // first byte, frame end). A cut in `end - TAG_LEN..end` has the whole
+    // body but not the whole tag.
+    let items = |dir: Dir| -> Vec<(usize, u64, usize)> {
+        let stream = match dir {
+            Dir::Up => &clean.0,
+            Dir::Down => &clean.1,
+        };
+        tagged_frames(stream, cfgs.untagged(dir).unwrap())
+            .into_iter()
+            .filter(|f| f.0 == wire::ITEM)
+            .map(|(_, body, end)| {
+                let c = wire::decode_item(&body).unwrap();
+                (c.index as usize, c.offset, end)
+            })
+            .collect()
+    };
+    let (items_up, items_down) = (items(Dir::Up), items(Dir::Down));
+    assert!(!items_up.is_empty() && !items_down.is_empty());
+
+    let (mut first_flight, mut in_tag) = (0, 0);
+    for cut in cuts {
+        let r = check_cut(&cfgs, &up, &down, &clean, cut).await;
+        first_flight += usize::from(r.first_flight);
+        // No partials at 0.3: whole frames only, and each item here fits
+        // in one.
+        assert_eq!(r.partials, 0, "cut {cut:?}");
+        let (frames, kept) = match cut.0 {
+            Dir::Up => (&items_up, &r.kept_up),
+            Dir::Down => (&items_down, &r.kept_down),
+        };
+        for &(index, offset, end) in frames {
+            if (end - wire::TAG_LEN..end).contains(&cut.1) {
+                in_tag += 1;
+                assert!(
+                    kept[index] <= offset,
+                    "cut {cut:?} in the tag of item {index}: kept {}",
+                    kept[index]
+                );
+            }
+        }
+    }
+    // Two ITEM frames each way (the empty item sends none), each with a
+    // 16-byte tag.
+    assert_eq!(in_tag, 4 * wire::TAG_LEN, "cuts inside an ITEM tag");
+    assert!(first_flight >= 3, "{first_flight} first-flight cuts");
+    let _ = std::fs::remove_dir_all(&keys);
 }
 
 // --- Link delivers bytes in arbitrary small pieces (issue #185) -------------
