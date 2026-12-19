@@ -336,6 +336,72 @@ def profile_change_table(runs):
     return out
 
 
+CMP7_FORMATS = ("mail-v1", "mail-v2")
+CMP7_MIN_DROP = 0.30
+MIXED_WORKLOADS = ["attach", "burst20", "medium", "small"]
+
+
+def arm_label(arm, item_format):
+    """The arm as the clean-run and mixed-workload tables show it: mail-item
+    runs (arm_c4 --item-format mail-v1/mail-v2) apart from the size-model
+    runs, so the two are never averaged or summed together (station #567)."""
+    return arm + (" " + item_format if item_format in CMP7_FORMATS else "")
+
+
+def delivered_items(r):
+    """How many items a run delivered and their bytes, from its per-item
+    check (cmp4_check, station #567); both None in a run without one."""
+    check = r.get("cmp4_check")
+    if not check:
+        return {"delivered_items": None, "delivered_item_bytes": None}
+    got = [x["object_bytes"] for x in check.get("items") or [] if x.get("delivered")]
+    return {"delivered_items": len(got), "delivered_item_bytes": sum(got)}
+
+
+def cmp7_table(rows):
+    """CMP-7 (station #567): mean ITEM bytes delivered, `OCEANMAIL-MAIL 2`
+    against `OCEANMAIL-MAIL 1` (arm_c4 --item-format mail-v1 / mail-v2),
+    per arm, profile and workload, over clean runs only (no drop,
+    blackouts, profile change or delay). PASS when v2 is at least 30% smaller. The mean is
+    over every delivered item of every run, so a run that delivered fewer
+    items counts for less; completion shows that."""
+    rs = [r for r in rows if r["item_format"] in CMP7_FORMATS and not r["drop_at"]
+          and not r["blackouts"] and not r["profile_plan"] and not r["one_way_delay_s"]]
+    if not rs:
+        return []
+    out = ["", "CMP-7 mean item bytes delivered, v2 against v1 (clean runs; PASS when v2 is at least "
+           "%d%% smaller; SIMULATOR evidence only):" % round(100 * CMP7_MIN_DROP), "",
+           "| Arm | Profile | Workload | v1 runs | v1 completion | v1 mean item bytes | v2 runs | "
+           "v2 completion | v2 mean item bytes | drop | CMP-7 |",
+           "|---|---|---|---|---|---|---|---|---|---|---|"]
+    groups = defaultdict(lambda: {f: [] for f in CMP7_FORMATS})
+    for r in rs:
+        groups[(r["arm"], r["profile"], r["workload"])][r["item_format"]].append(r)
+    order = {"good": 0, "moderate": 1, "poor": 2}
+    partial = []
+    for (arm, prof, wl), by in sorted(groups.items(), key=lambda kv: (kv[0][0], order.get(kv[0][1], 9), kv[0][2])):
+        cells, means = [], {}
+        for f in CMP7_FORMATS:
+            runs = by[f]
+            # every delivered item weighs the same, whichever run it is in
+            count = sum(r["delivered_items"] or 0 for r in runs)
+            means[f] = sum(r["delivered_item_bytes"] or 0 for r in runs) / count if count else None
+            comp = sum(r["completion"] or 0 for r in runs) / len(runs) if runs else None
+            cells += [str(len(runs)), "–" if comp is None else "%.0f%%" % (100 * comp),
+                      "–" if means[f] is None else "%.0f" % means[f]]
+            if comp is not None and comp < 1:
+                partial.append("%s %s %s %s" % (arm, prof, wl, f))
+        v1, v2 = means["mail-v1"], means["mail-v2"]
+        drop = 1 - v2 / v1 if v1 and v2 is not None else None
+        out.append("| %s | %s | %s | %s | %s | %s |" % (
+            arm, prof, wl, " | ".join(cells), "–" if drop is None else "%.1f%%" % (100 * drop),
+            "–" if drop is None else ("PASS" if drop >= CMP7_MIN_DROP else "FAIL")))
+    if partial:
+        out += ["", "Completion below 100%%: %s. Those means cover only the items delivered, so a "
+                "format that lost its larger items reads smaller than it is." % "; ".join(partial)]
+    return out
+
+
 def delay_table(rows):
     """Runs with an added one-way delay (station #326, gate OCP-5), one row
     per run, kept out of the clean-run tables: completion both ways, the
@@ -754,6 +820,10 @@ def main():
             "profile_changes_fired": len(r.get("profile_changes") or []),
             "mails": r["mail_count"],
             "payload_bytes": r["payload_bytes"], "object_bytes": r["object_bytes"],
+            # station #567: what the objects are (arm_c4 --item-format) and
+            # the items delivered, for CMP-7 (None without a per-item check)
+            "item_format": r.get("compression"),
+            **delivered_items(r),
             "completion": r.get("completion"), "duplicates": r.get("duplicates"),
             "airtime_total_s": (r.get("total") or {}).get("airtime_total_s"),
             "occupancy_s": r.get("occupancy_s"),
@@ -792,7 +862,8 @@ def main():
     for r in rows:
         if r["drop_at"] or r["blackouts"] or r["profile_plan"] or r["one_way_delay_s"]:
             continue
-        groups[(r["arm"], r["profile"], r["workload"])].append(r)
+        # mail-item runs apart from the size-model ones (station #567)
+        groups[(arm_label(r["arm"], r["item_format"]), r["profile"], r["workload"])].append(r)
     out = ["**SIMULATOR RESULTS (S0, no radio). Not on-air evidence.**", "",
            "| Arm | Profile | Workload | n | Completion | Airtime s/KB median | p90 | Channel-occupancy s/KB median | TNC bytes / object bytes |",
            "|---|---|---|---|---|---|---|---|---|"]
@@ -806,23 +877,27 @@ def main():
             arm, prof, wl, len(rs), 100 * comp, fmt(pct(air, .5)), fmt(pct(air, .9)), fmt(pct(occ, .5)),
             fmt(pct(ovh, .5), 3) if ovh else "–"))
     # mixed workload: per (arm, profile, seed) sum airtime / sum delivered KB over all four workloads
-    mixed = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, 0]))
+    mixed = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, []]))
     for r in runs:
         if (r.get("drop_at") or r.get("blackout_schedule") or r.get("profile_schedule")
                 or r.get("one_way_delay_s") or r.get("completion") is None):
             continue
-        key = (r["arm"], r["profile"])
+        # the clean-run table's arm label, so mail-v1 and mail-v2 runs of
+        # one seed are never summed together (station #567)
+        key = (arm_label(r["arm"], r.get("compression")), r["profile"])
         m = mixed[key][r["seed"]]
         air = (r.get("total") or {}).get("airtime_total_s")
         if air is None:
             continue
         m[0] += air
         m[1] += (r.get("delivered_payload_bytes") or (r["payload_bytes"] if r.get("completion") == 1.0 else 0)) / 1024.0
-        m[2] += 1
+        m[2].append(r["workload"])
     out += ["", "Mixed workload (small + medium + attach + burst20 per seed; airtime summed over all four, divided by delivered KB):", "",
             "| Arm | Profile | seeds with all 4 workloads | Mixed airtime s/KB median | min | max |", "|---|---|---|---|---|---|"]
     for (arm, prof), seeds in sorted(mixed.items(), key=lambda kv: (kv[0][0], order.get(kv[0][1], 9))):
-        vals = [v[0] / v[1] for v in seeds.values() if v[2] == 4 and v[1] > 0]
+        # each of the four workloads exactly once: a seed with fewer, more or
+        # repeated runs is not a mixed-workload seed (station #567 review)
+        vals = [v[0] / v[1] for v in seeds.values() if sorted(v[2]) == MIXED_WORKLOADS and v[1] > 0]
         out.append("| %s | %s | %d | %s | %s | %s |" % (arm, prof, len(vals), fmt(pct(vals, .5), 2),
                                                         fmt(min(vals), 2) if vals else "–",
                                                         fmt(max(vals), 2) if vals else "–"))
@@ -851,6 +926,7 @@ def main():
                 r["attempts"], r["duplicates"]))
     out += blackout_table(runs)
     out += profile_change_table(runs)
+    out += cmp7_table(rows)
     out += delay_table(rows)
     out += progress_table(rows)
     out += turnaround_table(runs)
