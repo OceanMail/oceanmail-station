@@ -5204,6 +5204,9 @@ mod handoff_evidence_tests {
     }
 
     impl Fixture {
+        /// The fixture's `sendmail` limit, as in `oceanmail-ocp station`.
+        const SENDMAIL_TIMEOUT: Duration = Duration::from_secs(120);
+
         /// The fake sendmail reads the message, appends its arguments to
         /// `calls`, and exits with the number in `exit` (0 when absent).
         /// With a `sleep` file it sleeps that many seconds instead.
@@ -5244,7 +5247,7 @@ mod handoff_evidence_tests {
                 policy,
                 limits: InboundLimits::OFF,
                 held_logged: Default::default(),
-                sendmail_timeout: Duration::from_secs(120),
+                sendmail_timeout: Self::SENDMAIL_TIMEOUT,
                 approval: None,
                 stop: None,
             };
@@ -6250,6 +6253,10 @@ mod handoff_evidence_tests {
         assert!(!f.marker(&format!("{fp}.pending")).exists());
         assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
         fs::remove_file(f.spool.root.join("sleep")).unwrap();
+        // Station #592: the 300 ms limit is only for the sleeping attempts.
+        // The retry must not time out too: on a loaded runner the fake
+        // `sendmail` (a shell and its children) can take longer than that.
+        f.spool.sendmail_timeout = Fixture::SENDMAIL_TIMEOUT;
         f.pass().await;
         assert_eq!(f.exceptions().len(), 1);
         assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
@@ -6269,15 +6276,26 @@ mod handoff_evidence_tests {
         fs::create_dir(&log_path).unwrap();
         f.pass().await;
         assert!(f.marker(&format!("{fp}.pending")).is_file());
+        // Station #592: the killed attempt logs its call only if the fake
+        // `sendmail` got that far within 300 ms, which a loaded runner may
+        // not allow, so later counts are taken against this one.
+        let first = f.calls();
+        assert!(first <= 1);
         fs::remove_file(f.spool.root.join("sleep")).unwrap();
+        // As above, the retry gets the normal limit.
+        f.spool.sendmail_timeout = Fixture::SENDMAIL_TIMEOUT;
         f.pass().await;
-        assert_eq!(f.calls(), 1, "waits for the in-doubt record");
+        assert_eq!(f.calls(), first, "waits for the in-doubt record");
         fs::remove_dir(&log_path).unwrap();
         f.pass().await;
         let recs = f.exceptions();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
-        assert_eq!(f.calls(), 2);
+        assert_eq!(
+            f.calls(),
+            first + 1,
+            "one retry, once the record is written"
+        );
         assert!(f.marker(&fp).is_file());
     }
 
