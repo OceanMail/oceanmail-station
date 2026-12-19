@@ -154,7 +154,8 @@ setup_station() { # container grid domain peer peer-domain tnc-port user
     # The lab channel replaces the radio: rigctld and the packaged Mercury
     # unit stay masked, and OCP is pointed at this Station's lab modem.
     docker exec "$c" systemctl mask oceanmail-mercury.service oceanmail-rigctld.service
-    lab_auth_json "$LAB_TOKEN" | docker exec -i "$c" \
+    # outbound_evidence_read: the forward trail check (station #113).
+    lab_auth_json "$LAB_TOKEN" station_status_read outbound_evidence_read | docker exec -i "$c" \
         install -o oceanmail -g oceanmail -m 0600 /dev/stdin /etc/oceanmail/lab-auth.json
     docker exec "$c" sh -ec "
         printf 'OCP_TNC_PORT=$port\nOCEANMAIL_TNC_HOST=$GATEWAY\nOCP_OPTS=\"--poll-s 5 --pull-s 0\"\nOCEANMAIL_LAB_MODE=1\nOCP_PEER_AUTH=prefer\n' >>/etc/default/oceanmail-ocp
@@ -250,6 +251,21 @@ print("Station evidence:", [(j["queue_id"], j["evidence_state"]) for j in jobs])
 PY
 }
 
+# Station #113: the forward job's observation, as the Station recorded it from
+# postqueue -j (observation id and queue id), one line each. A message sent
+# with sendmail first sits in maildrop under one queue id, and pickup queues
+# it again under a new one. The observer may see both. The maildrop id never
+# reaches a transport, so a job last seen in maildrop is not the forward job.
+forward_job() { # container recipient
+    docker exec "$1" curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/queues/outbound/history \
+        | python3 -c '
+import json, sys
+jobs = [j for j in json.load(sys.stdin)["jobs"] if any(r.get("address") == sys.argv[1] for r in j["recipients"])
+        and j.get("last_queue_name") != "maildrop"]
+assert len(jobs) == 1, jobs
+print(jobs[0]["observation_id"]); print(jobs[0]["queue_id"])' "$2"
+}
+
 calls_by() { # container: completed caller sessions
     docker exec "$1" sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep -c "call [a-z0-9-]*: rc="' || true
 }
@@ -260,11 +276,24 @@ section "forward: alice@stationa.test -> bob@stationb.test"
 ina systemctl stop oceanmail-ocp.service
 ina sh -ec 'postconf -e "defer_transports = ocp"; postfix reload' >/dev/null
 submit "$A" alice@stationa.test bob@stationb.test "$MSG_ID" "Packaged Station e2e" forward
-wait_for 30 "Station observer saw the message in Postfix (forward)" ina sh -c \
-    "curl -fsS -H '$LAB_AUTH' http://127.0.0.1:8080/api/v1/queues/outbound/history | grep -q bob@stationb.test"
+# Wait for the job after pickup, not just any job for bob: the maildrop job
+# can be seen first, and once the hold is lifted the pickup job may leave
+# Postfix before the observer's next poll (station #583).
+wait_for 30 "Station observer saw the message in Postfix after pickup (forward)" \
+    forward_job "$A" bob@stationb.test
 ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
 wait_for 60 "Postfix handed the message to the OCP queue (forward)" queued "$A" testb 1
-ina sh -c "ls -l $SPOOL/out/testb" | tee "$EV/ocp-queued-forward.txt"
+ina sh -c "ls -la $SPOOL/out/testb" | tee "$EV/ocp-queued-forward.txt"
+# Station #113 AC 1: the queue id Postfix's pipe passed (${queue_id}, kept in
+# .NAME.qid) is the queue id of the postqueue -j observation. If not, stop.
+FWD_OBS="$(forward_job "$A" bob@stationb.test | sed -n 1p)"
+FWD_QID="$(forward_job "$A" bob@stationb.test | sed -n 2p)"
+PIPE_QID="$(ina sh -c "cat $SPOOL/out/testb/.*.qid")"
+printf 'observation %s\npostqueue -j queue_id %s\npipe queue_id %s\n' "$FWD_OBS" "$FWD_QID" "$PIPE_QID" \
+    | tee "$EV/queue-id-forward.txt"
+if [ -z "$PIPE_QID" ] || [ "$PIPE_QID" != "$FWD_QID" ]; then
+    fail "pipe queue_id ($PIPE_QID) is not the observed postqueue -j queue_id ($FWD_QID)"
+fi
 if inb grep -qs "$MSG_ID" /var/mail/bob; then fail "mail delivered before any OCP call (forward)"; fi
 link_idle
 t0=$SECONDS
@@ -273,7 +302,19 @@ wait_for "$SESSION_TIMEOUT" "far-side mailbox has $MSG_ID (forward)" inb grep -q
 printf 'OCP call and hand-off took %ss\n' "$((SECONDS - t0))" | tee "$EV/session-seconds-forward.txt"
 wait_for 120 "A recorded custody and moved the item to sent (forward)" queue_empty "$A" testb
 evidence_left_postfix "$A" bob@stationb.test forward
-printf 'PASS (forward): far-side mailbox holds %s; sender Station recorded only left_postfix_queue\n' "$MSG_ID"
+# Station #113: the observation's trail now has the OCP custody step, joined
+# on that queue id (no Message-ID is recorded for the observation).
+ina curl -fsS -H "$LAB_AUTH" "http://127.0.0.1:8080/api/v1/messages/$FWD_OBS/evidence" >"$EV/trail-forward.json"
+python3 - "$EV/trail-forward.json" "$FWD_QID" <<'PY' || fail "trail has no OCP custody step joined by queue id (forward)"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t["postfix_queue_id"] == sys.argv[2], t["postfix_queue_id"]
+s = next(s for s in t["steps"] if s["step"] == "ocp_custody_received_by_next_hop")
+assert s["recorded"], s
+assert any(r["joined_by"] == "queue_id" and r["status"] == 0 for r in s["records"]), s["records"]
+print("trail:", t["strongest_recorded_step"], [(r["joined_by"], r["status"]) for r in s["records"]])
+PY
+printf 'PASS (forward): far-side mailbox holds %s; trail joins the OCP custody by Postfix queue id %s\n' "$MSG_ID" "$FWD_QID"
 
 section "two-way: one call from A sends a second message and pulls B's reply"
 link_idle
@@ -430,6 +471,148 @@ grep -qFf "$EV/kill-queued-a.txt" "$EV/kill-sent-a.txt" || fail "A's queued item
 grep -qFf "$EV/kill-queued-b.txt" "$EV/kill-sent-b.txt" || fail "B's queued item changed or was lost across the kill"
 printf 'PASS: kill -9 of every Station service mid-session: no item lost, none handed to Postfix twice,\n'
 printf '      no false custody, and both queues drained after the services restarted\n'
+
+section "SMTP AUTH submission (station #200)"
+# ADR-013 section 5: with --submission, every SMTP client must log in
+# (Dovecot, system accounts through PAM), may send only as its own address,
+# and the Station records the login of each message at end of data. The
+# client is curl's SMTP support; its responses are read with -w, never -v,
+# so no AUTH exchange reaches the evidence.
+link_idle
+if ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission \
+    >"$EV/submission-no-dovecot.txt" 2>&1; then
+    fail "setup --submission succeeded without Dovecot"
+fi
+grep -q 'needs Dovecot' "$EV/submission-no-dovecot.txt" || fail "setup --submission without Dovecot: wrong error"
+ina sh -ec 'export DEBIAN_FRONTEND=noninteractive; apt-get install -y -q --no-install-recommends dovecot-core' \
+    >"$EV/apt-install-dovecot.log" 2>&1 || { tail -n 40 "$EV/apt-install-dovecot.log"; fail "apt install dovecot-core"; }
+ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission | tee "$EV/submission-setup.txt"
+ina grep -qx 'submission=yes' /etc/oceanmail/station.conf || fail "--submission not kept in station.conf"
+ina postconf -n | grep -E '^smtpd_(sasl|client|relay|sender|end_of_data)' | tee "$EV/submission-postconf.txt"
+wait_for 30 "Postfix submission listening on 127.0.0.1:587" docker exec "$A" sh -c 'ss -ltn | grep -q "127.0.0.1:587 "'
+wait_for 30 "Dovecot auth socket for Postfix" docker exec "$A" test -S /var/spool/postfix/private/auth
+wait_for 30 "Station policy socket" docker exec "$A" test -S /var/spool/postfix/oceanmail/policy
+# alice's lab password and the Station credential holding her account grant:
+# made for this run, written into the container only, never printed.
+SUB_PW="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+printf 'alice:%s\n' "$SUB_PW" | docker exec -i "$A" chpasswd
+printf 'user = "alice:%s"\n' "$SUB_PW" | docker exec -i "$A" install -m 0600 /dev/stdin /root/alice.curlrc
+printf 'user = "alice:not-%s"\n' "$SUB_PW" | docker exec -i "$A" install -m 0600 /dev/stdin /root/alice-wrong.curlrc
+ALICE_TOKEN="$(lab_auth_new_token)"
+python3 - "$LAB_TOKEN" "$ALICE_TOKEN" <<'PY' | docker exec -i "$A" install -o oceanmail -g oceanmail -m 0600 /dev/stdin /etc/oceanmail/lab-auth.json
+import json, sys, time
+exp = int(time.time()) + 6 * 3600
+cred = lambda token, user, perms, grants: {
+    "token": token, "user_id": user, "role": "operator", "permissions": perms,
+    "device_id": user, "device_trusted": True, "account_grants": grants, "expires_at_unix": exp}
+print(json.dumps({"laboratory_only": True, "credentials": [
+    cred(sys.argv[1], "lab-status", ["station_status_read", "outbound_evidence_read"], []),
+    cred(sys.argv[2], "lab-alice", [], [{"account_id": "alice", "permissions": ["sent_evidence_read"]}]),
+]}))
+PY
+ina systemctl restart oceanmail-station.service
+wait_for 30 "station API in $A" docker exec "$A" curl -fsS http://127.0.0.1:8080/api/v1/health
+wait_for 30 "Station policy socket after restart" docker exec "$A" test -S /var/spool/postfix/oceanmail/policy
+
+SUB_ID="<packaged-e2e-submission-$RUN_ID@stationa.test>"
+smtp() { # port from auth(none|alice|wrong) msgid: prints the last SMTP reply code
+    local auth=()
+    case "$3" in
+        alice) auth=(-K /root/alice.curlrc) ;;
+        wrong) auth=(-K /root/alice-wrong.curlrc) ;;
+    esac
+    docker exec -i "$A" curl -sS "${auth[@]}" --url "smtp://127.0.0.1:$1/stationa.test" \
+        --mail-from "$2" --mail-rcpt bob@stationb.test -T - -o /dev/null -w '%{response_code}' \
+        2>>"$EV/submission-curl-errors.txt" <<EOF || true
+From: <$2>
+To: <bob@stationb.test>
+Date: $(date -Ru)
+Message-ID: $4
+Subject: SMTP AUTH submission ($3)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+OceanMail packaged-Station INTEGRATION test $RUN_ID (submission, $3).
+Lab channel only. Not on air.
+EOF
+}
+smtp_refused() { # description port from auth msgid
+    local code
+    code="$(smtp "$2" "$3" "$4" "$5")"
+    printf '%s: %s\n' "$1" "$code" | tee -a "$EV/submission-replies.txt"
+    case "$code" in 5*) ;; *) fail "$1: expected a 5xx refusal, got '$code'" ;; esac
+}
+# Hold the ocp transport, so the Station observer sees the accepted message
+# in Postfix before it leaves (as in the forward section, station #583).
+ina sh -ec 'postconf -e "defer_transports = ocp"; postfix reload' >/dev/null
+smtp_refused "587 without AUTH" 587 alice@stationa.test none "<sub-noauth-$RUN_ID@stationa.test>"
+smtp_refused "25 without AUTH" 25 alice@stationa.test none "<sub-noauth25-$RUN_ID@stationa.test>"
+smtp_refused "587 wrong password" 587 alice@stationa.test wrong "<sub-wrongpw-$RUN_ID@stationa.test>"
+smtp_refused "587 AUTH alice, MAIL FROM bob@stationa.test" 587 bob@stationa.test alice "<sub-mismatch-$RUN_ID@stationa.test>"
+CODE="$(smtp 587 alice@stationa.test alice "$SUB_ID")"
+printf '587 AUTH alice, MAIL FROM alice@stationa.test: %s\n' "$CODE" | tee -a "$EV/submission-replies.txt"
+[ "$CODE" = 250 ] || fail "AUTH alice sending as alice@stationa.test was not accepted ($CODE)"
+ina sh -c "journalctl --no-pager -o cat -t postfix/submission/smtpd 2>/dev/null | tail -n 40" \
+    >"$EV/submission-postfix-log.txt" || true
+
+# The binding: alice's Sent evidence lists the message she submitted, and
+# no message sent with sendmail; her grant does not reach bob's.
+alice_sent() {
+    ina curl -fsS -H "Authorization: Bearer $ALICE_TOKEN" http://127.0.0.1:8080/api/v1/accounts/alice/sent
+}
+# The observer records no Message-ID (postqueue -j has none), so the message
+# is found by its Postfix queue ID, as in the power-cut section.
+sub_qid() {
+    { ina sh -c 'journalctl --no-pager -o cat 2>/dev/null' | grep -F "message-id=$SUB_ID" \
+        | sed -n 's/^\(.*[: ]\)\{0,1\}\([0-9A-Za-z]\{5,\}\): message-id=.*/\2/p' | head -n 1; } || true
+}
+sub_qid_known() { [ -n "$(sub_qid)" ]; }
+wait_for 30 "Postfix logged the submitted mail's queue ID" sub_qid_known
+SUB_QID="$(sub_qid)"
+printf '%s\n' "$SUB_QID" >"$EV/submission-queue-id.txt"
+alice_lists() { alice_sent | grep -F ":postfix:$SUB_QID:" >/dev/null; }
+listed=0
+for _ in $(seq 1 30); do
+    if alice_lists >/dev/null 2>&1; then listed=1; break; fi
+    sleep 1
+done
+if [ "$listed" != 1 ]; then
+    # What the route answered, and whether the observer saw the job.
+    ina curl -sS -H "Authorization: Bearer $ALICE_TOKEN" -w '\nHTTP %{http_code}\n' \
+        http://127.0.0.1:8080/api/v1/accounts/alice/sent | tee "$EV/submission-alice-sent-failed.txt"
+    ina curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/queues/outbound/history \
+        >"$EV/submission-history.json" || true
+    ina sh -c 'ls -la /var/spool/postfix/oceanmail; journalctl -b -u oceanmail-station --no-pager -o cat | tail -n 20' \
+        | tee "$EV/submission-station.txt"
+    fail "alice's Sent evidence does not list $SUB_ID"
+fi
+alice_sent >"$EV/submission-alice-sent.json"
+# Exactly one listed message is the submitted one; the forward message,
+# sent with sendmail, is not listed.
+python3 - "$EV/submission-alice-sent.json" "$SUB_QID" "$FWD_QID" <<'PY' || fail "alice's Sent evidence is wrong"
+import json, sys
+d = json.load(open(sys.argv[1]))
+obs = [m["observation_id"] for m in d["messages"]]
+assert d["account_id"] == "alice", d["account_id"]
+assert sum((":postfix:%s:" % sys.argv[2]) in o for o in obs) == 1, obs
+assert not any((":postfix:%s:" % sys.argv[3]) in o for o in obs), obs
+print("alice sent:", d["binding_source"], obs)
+PY
+if ina curl -fsS -H "Authorization: Bearer $ALICE_TOKEN" http://127.0.0.1:8080/api/v1/accounts/bob/sent >/dev/null 2>&1; then
+    fail "alice's credential read bob's Sent evidence"
+fi
+if ina curl -fsS -H "$LAB_AUTH" http://127.0.0.1:8080/api/v1/accounts/alice/sent >/dev/null 2>&1; then
+    fail "a credential without alice's account grant read her Sent evidence"
+fi
+ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
+wait_for "$SESSION_TIMEOUT" "far-side mailbox has $SUB_ID (submission)" inb grep -q "$SUB_ID" /var/mail/bob
+for id in sub-noauth sub-noauth25 sub-wrongpw sub-mismatch; do
+    if inb grep -q "$id-$RUN_ID" /var/mail/bob || ina grep -qs "$id-$RUN_ID" -r /var/spool/postfix; then
+        fail "refused message $id was queued or delivered"
+    fi
+done
+wait_for 120 "A recorded custody and moved the item to sent (submission)" queue_empty "$A" testb
+printf 'PASS (submission): SMTP AUTH required on 587 and 25, sender bound to the login, alice'"'"'s Sent evidence lists %s, delivered to bob over OCP\n' "$SUB_ID"
 
 section "Refusals"
 if ina /usr/bin/oceanmail-ocp enqueue "$SPOOL" nopeer alice@stationa.test bob@stationb.test </dev/null 2>"$EV/enqueue-refused.txt"; then

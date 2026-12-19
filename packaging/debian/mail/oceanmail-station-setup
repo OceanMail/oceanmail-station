@@ -2,8 +2,8 @@
 # oceanmail-station-setup: give this Station its Grid name and mail domain
 # and wire Postfix to OCP (oceanmail-ocp.service, the Station's mail path).
 #
-#   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--force]
-#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--force]
+#   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--submission] [--force]
+#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--submission] [--force]
 #   oceanmail-station-setup --suggest-name "BOAT"
 #   oceanmail-station-setup --show
 #
@@ -24,11 +24,24 @@
 #   /etc/oceanmail/station.conf        grid name + mail domain (this tool's record)
 #   /etc/postfix/main.cf               myhostname, mydestination, loopback-only
 #                                      listener, transport_maps
-#   /etc/postfix/master.cf             the ocp pipe transport, if missing
+#   /etc/postfix/master.cf             the ocp pipe transport (rewritten on every
+#                                      run, so an older entry gains ${queue_id})
 #   /etc/default/oceanmail-station     OCEANMAIL_STATION_NAME
 #
-# Postfix listens on loopback only. LAN submission needs SMTP AUTH and is
-# deliberately not configured here (see packaging/README.md).
+# Postfix listens on loopback only.
+#
+# --submission (station #200, ADR-013 section 5) makes SMTP AUTH required for
+# every SMTP client: the submission port (127.0.0.1:587) and port 25 alike
+# accept mail only after AUTH, checked by Dovecot (dovecot-core; its accounts
+# are Dovecot's passdb, the system accounts through PAM by default), and only
+# from the login's own address (local part = login, at DOMAIN). The Station's
+# policy service records the AUTH account of each message at end of data
+# (OCEANMAIL_SUBMISSION_POLICY_SOCKET); the per-account Sent routes read it.
+# It also writes:
+#   /etc/dovecot/conf.d/90-oceanmail-submission.conf  Postfix's auth socket
+#   /etc/postfix/oceanmail-sender-logins              address -> login
+# Programs that use sendmail(1) are not SMTP clients and are not affected.
+# LAN submission needs TLS and is not configured yet.
 set -eu
 
 CONF_DIR=/etc/oceanmail
@@ -36,6 +49,9 @@ CONF="$CONF_DIR/station.conf"
 POSTFIX_DIR=/etc/postfix
 STATION_DEFAULT=/etc/default/oceanmail-station
 TRANSPORT="$POSTFIX_DIR/oceanmail-transport"
+SENDER_LOGINS="$POSTFIX_DIR/oceanmail-sender-logins"
+DOVECOT_SUBMISSION=/etc/dovecot/conf.d/90-oceanmail-submission.conf
+POLICY_SOCKET=/var/spool/postfix/oceanmail/policy
 
 die() { printf 'oceanmail-station-setup: %s\n' "$1" >&2; exit 1; }
 
@@ -54,7 +70,7 @@ valid_domain() {
 }
 
 interim_name() { # ADR-011 section 2 interim rule: boat name + 4 characters
-    base="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-27)"
+    base="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-27)"
     [ -n "$base" ] || die "boat name has no letters or digits"
     # 31 characters with no look-alikes; reject bytes >= 248 so the draw is uniform.
     alphabet=abcdefghjkmnpqrstuvwxyz23456789
@@ -78,6 +94,7 @@ BOAT_NAME=""
 MAIL_DOMAIN=""
 FORCE=0
 SHOW=0
+SUBMISSION=
 while [ $# -gt 0 ]; do
     case "$1" in
         --grid-name) GRID_NAME="${2:-}"; shift 2 ;;
@@ -86,6 +103,7 @@ while [ $# -gt 0 ]; do
         --suggest-name) interim_name "${2:-}"; exit 0 ;;
         --mail-domain) MAIL_DOMAIN="${2:-}"; shift 2 ;;
         --mail-domain=*) MAIL_DOMAIN="${1#*=}"; shift ;;
+        --submission) SUBMISSION=yes; shift ;;
         --force) FORCE=1; shift ;;
         --show) SHOW=1; shift ;;
         -h|--help) usage 0 ;;
@@ -109,15 +127,25 @@ if [ -n "$BOAT_NAME" ]; then
         GRID_NAME="$(interim_name "$BOAT_NAME")"
     fi
 fi
-GRID_NAME="$(printf '%s' "$GRID_NAME" | tr 'A-Z' 'a-z')"
-MAIL_DOMAIN="$(printf '%s' "$MAIL_DOMAIN" | tr 'A-Z' 'a-z')"
-[ -n "$GRID_NAME" ] && [ -n "$MAIL_DOMAIN" ] || usage
+GRID_NAME="$(printf '%s' "$GRID_NAME" | tr '[:upper:]' '[:lower:]')"
+MAIL_DOMAIN="$(printf '%s' "$MAIL_DOMAIN" | tr '[:upper:]' '[:lower:]')"
+if [ -z "$GRID_NAME" ] || [ -z "$MAIL_DOMAIN" ]; then
+    usage
+fi
 valid_grid_name "$GRID_NAME" || die "grid name must be [a-z0-9-], 1-32 characters, no leading/trailing hyphen (ADR-011)"
 valid_domain "$MAIL_DOMAIN" || die "mail domain is not a valid domain name"
 
 OLD_NAME="$(conf_get grid_name)"
 if [ -n "$OLD_NAME" ] && [ "$OLD_NAME" != "$GRID_NAME" ] && [ "$FORCE" != 1 ]; then
     die "this Station is already '$OLD_NAME'; the Grid name is fixed after setup (ADR-011). Use --force only when re-commissioning."
+fi
+
+# A Station set up with --submission keeps it on later runs.
+[ -n "$SUBMISSION" ] || SUBMISSION="$(conf_get submission)"
+if [ "$SUBMISSION" = yes ]; then
+    if ! command -v dovecot >/dev/null 2>&1 || [ ! -d /etc/dovecot/conf.d ]; then
+        die "--submission needs Dovecot for SMTP AUTH: apt install dovecot-core"
+    fi
 fi
 
 install -d -m 0755 "$CONF_DIR"
@@ -127,11 +155,13 @@ cat >"$TMP" <<EOF
 grid_name=$GRID_NAME
 mail_domain=$MAIL_DOMAIN
 EOF
+if [ "$SUBMISSION" = yes ]; then printf 'submission=yes\n' >>"$TMP"; fi
 chmod 0644 "$TMP"
 mv "$TMP" "$CONF"
 
 # ------------------------------------------------------------------ Postfix
 # Postfix listens on the IPv4 loopback address only.
+# shellcheck disable=SC2016 # $myhostname is Postfix's, not the shell's
 postconf -e \
     "myhostname = $MAIL_DOMAIN" \
     "mydomain = $MAIL_DOMAIN" \
@@ -144,18 +174,65 @@ postconf -e \
 [ -f "$TRANSPORT" ] || printf '# Managed by oceanmail-peer.\n' >"$TRANSPORT"
 postmap "$TRANSPORT"
 # OCP: queue each message for the peer named by the transport next hop;
-# oceanmail-ocp.service carries it.
-if [ -z "$(postconf -M ocp/unix 2>/dev/null)" ]; then
-    postconf -M 'ocp/unix=ocp unix - n n - - pipe flags=q user=oceanmail argv=/usr/bin/oceanmail-ocp enqueue /var/spool/oceanmail/ocp $nexthop $sender $recipient'
+# oceanmail-ocp.service carries it. ${queue_id} lets the status API join the
+# Postfix observation to the OCP item (station #113). Written on every run,
+# so a Station set up before #113 gets it too.
+# shellcheck disable=SC2016 # pipe(8) expands ${queue_id}, $nexthop etc., not the shell
+postconf -M 'ocp/unix=ocp unix - n n - - pipe flags=q user=oceanmail argv=/usr/bin/oceanmail-ocp enqueue --queue-id ${queue_id} /var/spool/oceanmail/ocp $nexthop $sender $recipient'
+
+# ------------------------------------------------------- SMTP AUTH (#200)
+if [ "$SUBMISSION" = yes ]; then
+    # Dovecot answers Postfix's SASL questions on a socket inside the Postfix
+    # queue directory, which a chrooted smtpd reaches too.
+    TMP="$(mktemp "$DOVECOT_SUBMISSION.XXXXXX")"
+    cat >"$TMP" <<'DOVECOT'
+# Written by oceanmail-station-setup --submission (station #200): the socket
+# Postfix checks SMTP AUTH on. The accounts are Dovecot's passdb.
+service auth {
+  unix_listener /var/spool/postfix/private/auth {
+    mode = 0660
+    user = postfix
+    group = postfix
+  }
+}
+DOVECOT
+    chmod 0644 "$TMP"
+    mv "$TMP" "$DOVECOT_SUBMISSION"
+    # A login sends only as itself: login@DOMAIN or login+tag@DOMAIN.
+    dom_re="$(printf '%s' "$MAIL_DOMAIN" | sed 's/\./\\./g')"
+    # shellcheck disable=SC2016 # ${1} is the regexp table's, not the shell's
+    printf '# Managed by oceanmail-station-setup --submission: address -> SMTP AUTH login.\n/^([^@+]+)(\\+[^@]*)?@%s$/ ${1}\n' \
+        "$dom_re" >"$SENDER_LOGINS"
+    # Every SMTP client must authenticate (packaging/README.md): no
+    # permit_mynetworks anywhere. The policy service records the account
+    # (ADR-013 section 5); default_action=DUNNO keeps mail flowing while the
+    # Station service is down.
+    postconf -e \
+        'smtpd_sasl_type = dovecot' \
+        'smtpd_sasl_path = private/auth' \
+        'smtpd_sasl_auth_enable = yes' \
+        'smtpd_client_restrictions = permit_sasl_authenticated, reject' \
+        'smtpd_relay_restrictions = permit_sasl_authenticated, reject' \
+        "smtpd_sender_login_maps = regexp:$SENDER_LOGINS" \
+        'smtpd_sender_restrictions = reject_sender_login_mismatch' \
+        'smtpd_end_of_data_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }'
+    postconf -M 'submission/inet=127.0.0.1:submission inet n - n - - smtpd'
+    postconf -P '127.0.0.1:submission/inet/syslog_name=postfix/submission'
 fi
 postfix check
 
 # ------------------------------------------------------------------ Station
-if [ -f "$STATION_DEFAULT" ]; then
-    if grep -q '^OCEANMAIL_STATION_NAME=' "$STATION_DEFAULT"; then
-        sed -i "s/^OCEANMAIL_STATION_NAME=.*/OCEANMAIL_STATION_NAME=$GRID_NAME/" "$STATION_DEFAULT"
+set_default() { # KEY VALUE in /etc/default/oceanmail-station
+    if grep -q "^$1=" "$STATION_DEFAULT"; then
+        sed -i "s|^$1=.*|$1=$2|" "$STATION_DEFAULT"
     else
-        printf 'OCEANMAIL_STATION_NAME=%s\n' "$GRID_NAME" >>"$STATION_DEFAULT"
+        printf '%s=%s\n' "$1" "$2" >>"$STATION_DEFAULT"
+    fi
+}
+if [ -f "$STATION_DEFAULT" ]; then
+    set_default OCEANMAIL_STATION_NAME "$GRID_NAME"
+    if [ "$SUBMISSION" = yes ]; then
+        set_default OCEANMAIL_SUBMISSION_POLICY_SOCKET "$POLICY_SOCKET"
     fi
 fi
 
@@ -163,6 +240,9 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     # inet_interfaces only takes effect on stop/start, not reload (Postfix
     # BASIC_CONFIGURATION_README), so restart to close non-loopback listeners.
     systemctl restart postfix.service >/dev/null 2>&1 || true
+    if [ "$SUBMISSION" = yes ]; then
+        systemctl restart dovecot.service >/dev/null 2>&1 || true
+    fi
     systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
     # OCP's unit needs station.conf, which may only exist now: start it if
     # the admin enabled it (radio-setup --enable), restart it if running.
@@ -174,6 +254,9 @@ elif postfix status >/dev/null 2>&1; then
     postfix start >/dev/null 2>&1 || true
 fi
 
-printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRID_NAME" | tr 'a-z' 'A-Z')"
+printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRID_NAME" | tr '[:lower:]' '[:upper:]')"
 printf 'Local mail domain: %s\n' "$MAIL_DOMAIN"
+if [ "$SUBMISSION" = yes ]; then
+    printf 'SMTP: 127.0.0.1:587 and :25, SMTP AUTH required (Dovecot accounts), sender = login\n'
+fi
 printf 'Next: oceanmail-peer add PEER --mail-domain DOMAIN, then set up the radio with oceanmail-radio-setup (man 8 oceanmail-radio-setup).\n'

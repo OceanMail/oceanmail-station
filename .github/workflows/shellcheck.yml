@@ -5,8 +5,6 @@ name: Shell scripts (shellcheck)
 # becomes one is the owner's branch-protection decision. Fix a finding, or
 # suppress it on the line with a reason:
 #   # shellcheck disable=SCnnnn # why
-#
-# packaging/debian/mail/oceanmail-station-setup is left out until #113 merges.
 
 on:
   pull_request:
@@ -61,8 +59,6 @@ jobs:
           shopt -s globstar nullglob
           files=()
           for f in packaging/**/*.sh packaging/debian/mail/* packaging/debian/radio/* scripts/*.sh; do
-            # Owned by #113 until it merges.
-            [ "$f" = packaging/debian/mail/oceanmail-station-setup ] && continue
             files+=("$f")
           done
           printf 'Checking %s files\n' "${#files[@]}"

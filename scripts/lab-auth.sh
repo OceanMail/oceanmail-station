@@ -16,9 +16,10 @@ lab_auth_new_token() {
     python3 -c 'import secrets; print(secrets.token_hex(32))'
 }
 
-# Print the Station laboratory auth file for one status-read token.
-lab_auth_json() { # token
-    python3 - "$1" <<'PY'
+# Print the Station laboratory auth file for one token. Permissions default
+# to station_status_read; give others after the token to replace them.
+lab_auth_json() { # token [permission...]
+    python3 - "$@" <<'PY'
 import json, sys, time
 print(json.dumps({
     "laboratory_only": True,
@@ -26,7 +27,7 @@ print(json.dumps({
         "token": sys.argv[1],
         "user_id": "lab-status",
         "role": "operator",
-        "permissions": ["station_status_read"],
+        "permissions": sys.argv[2:] or ["station_status_read"],
         "device_id": "lab-script",
         "device_trusted": True,
         "account_grants": [],

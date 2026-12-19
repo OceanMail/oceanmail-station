@@ -157,13 +157,24 @@ never writes to the spool.
   in `malformed_lines`. A `message_id` that is not a string, empty or over
   998 bytes is ignored and the record joins by fingerprint only.
 - **Join.** A record belongs to a message when its `message_id` equals the
-  observation's recorded Message-ID, or when its fingerprint `fp` equals the
-  fingerprint of such a record (so `custody-given.jsonl`, which carries no
-  Message-ID, joins through the matching `handed-to-postfix.jsonl` record).
-  `joined_by` says which key matched that record: `message_id` only when the
-  record itself carries the Message-ID asked for, otherwise `fingerprint`.
-  Without a recorded Message-ID for the observation, no OCP record is joined. `message_id` in spool records is optional
-  (station #95 adds it); records without it join only by fingerprint.
+  observation's recorded Message-ID; or (station #113) when it is a
+  `custody-received.jsonl` record whose `queue_id` equals the observation's
+  Postfix queue id and whose `enqueued_at_unix` lies in the observation's
+  arrival window (300 s before to 3600 s after `arrival_time_unix`, the window
+  submission binding uses, since Postfix reuses queue ids) and in no other
+  observed job's window with the same queue id (a record two jobs could own
+  joins neither, as in submission binding); or when its
+  fingerprint `fp` equals the fingerprint of such a record (so
+  `custody-given.jsonl`, which carries no Message-ID, joins through the
+  matching `handed-to-postfix.jsonl` record). `joined_by` says which key
+  matched that record: `message_id` when the record itself carries the
+  Message-ID asked for, `queue_id` when it carries the observation's queue id
+  inside the window, otherwise `fingerprint`. A record without `queue_id` or
+  without `enqueued_at_unix` never joins by queue id: with neither key, no OCP
+  record is joined (no guessing from times alone). `message_id` in spool
+  records is optional (station #95 adds it); records without it join only by
+  fingerprint or queue id. The spool-only lookup by Message-ID has no
+  observation, so it joins on the Message-ID only.
 - **Peer authentication (ADR-026 §6, station #277).** Each record in the two
   OCP custody steps carries `peer_auth`: `authenticated` with `peer_key_id`
   (the link key id the session verified), or `unauthenticated`. A record
@@ -218,10 +229,15 @@ never writes to the spool.
 Limits:
 
 - `observed_message_identities` has no recorder since the UUCP removal, so
-  on a current Station an observation has no recorded Message-ID and the OCP
-  steps of an observation's trail stay empty; the vessel-wide Message-ID
-  lookup then answers from the spool alone. Per-account trails fill once the
-  spool can be joined to an observation (station #113, queue-id join).
+  on a current Station an observation has no recorded Message-ID; its OCP
+  steps fill through the queue-id join (station #113), on the vessel-wide and
+  the per-account routes alike. The vessel-wide Message-ID lookup still
+  answers from the spool alone.
+- The queue-id join needs the `ocp` transport with `--queue-id ${queue_id}`
+  (`oceanmail-station-setup` since #113): items queued before that have no
+  queue id and join nothing. Mail that Postfix hands to the `ocp` transport
+  more than an hour after its arrival (deferred, for example while the peer
+  is unknown) falls outside the window and joins nothing.
 - Message-ID is not unique proof of identity. Spool records of a different
   item that carries the same Message-ID would be joined too.
 - A fingerprint join is only as good as the record that anchors it. The

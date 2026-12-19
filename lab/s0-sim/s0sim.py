@@ -101,20 +101,39 @@ class DelayLine:
 
 class Channel:
     def __init__(self, wbin, src, dst, preset, no_dbhz, seed, logdir):
-        args = [wbin, "-", "-", "--No", "%.2f" % no_dbhz]
-        if preset:
-            args.append(preset)
-        env = dict(os.environ)
-        env["MERCURY_WATTERSON_SEED"] = str(seed)
+        self.wbin = wbin
         self.name = "%s->%s" % (src, dst)
         self.src, self.dst = src, dst
         self.errpath = os.path.join(logdir, "chan-%s-%s.log" % (src, dst))
         self.err = open(self.errpath, "wb")
-        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=self.err, env=env, bufsize=0,
-                                  cwd=os.path.dirname(wbin))
+        self.p = self._spawn(preset, no_dbhz, seed)
         self.blackout_until = 0
         self.last_out = np.zeros(BLOCK, dtype=np.int16)
+
+    def _spawn(self, preset, no_dbhz, seed):
+        args = [self.wbin, "-", "-", "--No", "%.2f" % no_dbhz]
+        if preset:
+            args.append(preset)
+        env = dict(os.environ)
+        env["MERCURY_WATTERSON_SEED"] = str(seed)
+        return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self.err, env=env, bufsize=0,
+                                cwd=os.path.dirname(self.wbin))
+
+    def retune(self, preset, no_dbhz, seed):
+        """Station #216 (gate SIM-4): carry on with another fading preset and
+        noise density. watterson_test takes both on its command line, so this
+        starts a new one and stops the old one between two blocks: the fading
+        state starts again at the change (seeded, so the same each run). A
+        blackout in progress carries on."""
+        new = self._spawn(preset, no_dbhz, seed)
+        old, self.p = self.p, new
+        try:
+            old.stdin.close()
+            old.wait(timeout=3)
+        except Exception:
+            old.kill()
+        old.stdout.close()
 
     def process(self, samples):
         self.p.stdin.write(samples.astype("<i2").tobytes())
@@ -134,6 +153,7 @@ class Channel:
             self.p.wait(timeout=3)
         except Exception:
             self.p.kill()
+        self.p.stdout.close()
         self.err.close()
 
 
@@ -203,6 +223,7 @@ class Sim:
         self.profile = a.profile
         self.no = no
         self.preset = preset
+        self.profile_changes = []  # station #216: [{block, profile, No_dBHz}, ...]
 
     # ---- control ----
     def control_loop(self, path):
@@ -238,12 +259,36 @@ class Sim:
                         ch.blackout_until = until
                         hit += 1
                 return "OK blackout %d channels until block %d" % (hit, until)
+            if parts[0] == "profile" and len(parts) in (2, 3):
+                return self.change_profile(parts[1], parts[2] if len(parts) == 3 else None)
             if parts[0] == "stats":
                 return json.dumps(self.stats())
             if parts[0] == "stop":
                 self.stop = True
                 return "OK"
         return "ERR unknown"
+
+    def change_profile(self, name, no=None):
+        """`profile NAME [No]` (station #216, gate SIM-4): every channel takes
+        NAME's preset, and NAME's No (or the one given) from the next block.
+        Called with the lock held, so no block is half one and half the other."""
+        if name not in PROFILES:
+            return "ERR unknown profile %s" % name
+        preset, dflt = PROFILES[name]
+        try:
+            no = dflt if no is None else float(no)
+        except ValueError:
+            return "ERR bad No %s" % no
+        if not math.isfinite(no):
+            return "ERR bad No %s" % no
+        n = len(self.profile_changes) + 1
+        for i, ch in enumerate(self.chans.values()):
+            # a fresh fading seed per change and channel, the same every run
+            ch.retune(preset, no, self.a.seed + 1000 * n + i + 1)
+        self.profile, self.preset, self.no = name, preset, no
+        self.profile_changes.append({"block": self.block, "virtual_s": self.block * BLOCK_MS / 1000.0,
+                                     "profile": name, "No_dBHz": no})
+        return "OK profile %s No %.2f on %d channels from block %d" % (name, no, len(self.chans), self.block)
 
     def stats(self):
         return {
@@ -254,6 +299,7 @@ class Sim:
             "added_one_way_delay_s": self.delay * BLOCK_MS / 1000.0,
             "late_blocks": self.late_blocks, "max_late_ms": round(self.max_late_ms, 1),
             "airtime_s": {n: s.keyed_blocks * BLOCK_MS / 1000.0 for n, s in self.stations.items()},
+            "profile_changes": list(self.profile_changes),
         }
 
     # ---- main loop ----
