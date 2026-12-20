@@ -557,6 +557,11 @@ OCP3A_SEEDS, OCP3A_MAX_SESSIONS = 10, 3
 # guard. The run has no blackout, so nothing has to resume; a session the
 # profile change did end must resume without re-sending.
 OCP3B_PROFILES, OCP3B_SEEDS = ("good", "poor", "good"), 5
+# The sides whose guard timeouts arm_c4 counts: only the Rust session
+# summary logs one (`guard_timeouts`); a Python side's count is 0 whatever
+# happened, so it is unknown here (#619 review).
+OCP3B_RUST_SIDES = {"rust-station": (True, True), "rust-caller+python-responder": (True, False),
+                    "python-caller+rust-responder": (False, True)}
 
 
 def ocp3a_scenario(r):
@@ -636,19 +641,22 @@ def ocp3b_check(r):
     """One run's OCP-3 (b) numbers ([`ocp3_numbers`]), `fired` (profile
     changes that fired; both planned ones must, since the watcher stops
     once the call is over), `guard` (sessions that ended on the idle guard,
-    caller and responder; None for a side whose logs were not read) and
+    caller and responder; None for a side whose logs were not read or that
+    is not the Rust implementation, whose count would be 0 regardless) and
     `fails`. Any guard timeout fails: with no blackout planned, frames
     never stop for the whole guard unless the link broke."""
     c = ocp3_numbers(r)
     c["fired"] = len(r.get("profile_changes") or [])
     g = r.get("guard_timeouts") or {}
-    c["guard"] = (g.get("caller"), g.get("responder"))
+    rust = OCP3B_RUST_SIDES.get(r.get("implementation"), (False, False))
+    c["guard"] = tuple(g.get(side) if is_rust else None
+                       for side, is_rust in zip(("caller", "responder"), rust))
     fails = ocp3_through_fails(r, c)
     planned = len(r.get("profile_schedule") or [])
     if c["fired"] < planned:
         fails.append("%d of %d profile changes fired" % (c["fired"], planned))
     if None in c["guard"]:
-        fails.append("guard timeouts unknown (no Rust session log)")
+        fails.append("guard timeouts unknown (a side is not Rust, or its log was not read)")
     elif any(c["guard"]):
         fails.append("%d session(s) ended on the idle guard" % sum(c["guard"]))
     c["fails"] = fails + ocp3_resent_fails(c)

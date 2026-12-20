@@ -547,6 +547,7 @@ def ocp3b_run(seed, sessions=1, resent=0, fired=2, guard=(0, 0), late=0):
               "profile_schedule": [{"at": 0.3, "profile": "poor", "No_dBHz": 39.0},
                                    {"at": 0.7, "profile": "good", "No_dBHz": 32.0}],
               "profile_changes": [{"at": 0.3 + 0.4 * i, "profile": p} for i, p in enumerate(["poor", "good"][:fired])],
+              "implementation": "rust-station",
               "guard_timeouts": None if guard is None else {"caller": guard[0], "responder": guard[1]}})
     return r
 
@@ -577,13 +578,29 @@ class Ocp3b(unittest.TestCase):
         md, _ = self.run_summarize(runs)
         self.assertIn("| 1, 0 | 1 | unchanged | 0 | **FAIL**: 1 session(s) ended on the idle guard |", md)
         self.assertIn("| 0, 2 | 1 | unchanged | 0 | **FAIL**: 2 session(s) ended on the idle guard |", md)
-        self.assertIn("| –, – | 1 | unchanged | 0 | **FAIL**: guard timeouts unknown (no Rust session log) |", md)
+        self.assertIn("| –, – | 1 | unchanged | 0 | **FAIL**: guard timeouts unknown (a side is not Rust, or its "
+                      "log was not read) |", md)
         self.assertIn("good, poor at 30%, good at 70%; 1 | 1 | 0, 0 | 1 | unchanged | 0 | **FAIL**: 1 of 2 "
                       "profile changes fired |", md)
         self.assertIn("**FAIL**: 512 bytes re-sent |", md)
         self.assertIn("**FAIL**: not through within 3 sessions |", md)
         self.assertIn("Failed: seed 4, logs in `/tmp/s0runs/%s/`" % runs[3]["run_id"], md)
         self.assertIn("OCP-3 (b) in S0: 0 seed(s) pass, 6 fail: **FAIL**.", md)
+
+    def test_a_python_side_is_no_guard_evidence(self):
+        # arm_c4 counts only Rust session summaries, so a Python side's 0
+        # proves nothing (#619 review, Codex P2)
+        runs = []
+        for s, impl in ((1, "rust-caller+python-responder"), (2, "python-caller+rust-responder"),
+                        (3, "python-prototype"), (4, None)):
+            r = ocp3b_run(s)
+            r["implementation"] = impl
+            runs.append(r)
+        md, _ = self.run_summarize(runs)
+        for r, cells in zip(runs, ("0, –", "–, 0", "–, –", "–, –")):
+            self.assertIn("| %s | 1 | unchanged | 0 | **FAIL**: guard timeouts unknown" % cells, md)
+            self.assertIn("Failed: seed %d," % r["seed"], md)
+        self.assertIn("OCP-3 (b) in S0: 0 seed(s) pass, 4 fail: **FAIL**.", md)
 
     def test_missing_and_discarded_seeds_are_insufficient(self):
         runs = [ocp3b_run(s) for s in (1, 2, 3)] + [ocp3b_run(4, late=2)]
