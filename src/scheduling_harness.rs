@@ -100,6 +100,45 @@
 //! Not modelled: reading a real clock or deciding its validity (GNSS, NTP),
 //! listening, channel rotation, and daemon wiring.
 //!
+//! ## Restart through the durable stores (station #180)
+//!
+//! A scenario may keep its scheduler and repair state in a SQLite file with
+//! [`Harness::with_state_store`], and script a Station restart before any
+//! tick with [`Tick::restart`]. A restart:
+//! - stops the Station at [`Restart::stopped_at`] and saves the route
+//!   backoff and Band 2 fairness ledgers as of that instant with
+//!   `scheduler_store::save`. Repair state needs no save at the stop:
+//!   [`Tick::repair_events`] go through `repair_store::DurableRepairs`,
+//!   which saves every transition before returning it.
+//! - drops every connection, runs [`Restart::while_stopped`] on the file
+//!   (a test can damage it there), then reopens it at the tick's `elapsed`
+//!   the way the daemon does: `scheduling_state::open` first, then
+//!   `scheduler_store::DurableScheduler::open` and
+//!   `repair_store::DurableRepairs::open`. The trackers are restored from
+//!   the stored snapshots anchored at the resume time, so time spent
+//!   stopped is credited to no one: owed backoff is owed again in full and
+//!   fairness usage does not decay while stopped.
+//! - starts a new lease at the resume time (the radio opportunity ended
+//!   with the process; lease time counts from the resume) and keeps
+//!   the tier estimator, windows and OCP model, which have no store. A
+//!   restart while an OCP session is open is a scenario bug: script the
+//!   `LinkDrop` first.
+//! - is marked in the trace by [`TraceEvent::restart`] on the first tick
+//!   after it, with the start-time summary of the stored state.
+//!
+//! If a store cannot be read back (at the first open or at a restart), the
+//! state is **unknown**, never empty: an empty history would admit every
+//! route, give every scope a clean share and re-send every message. From
+//! then on every tick is decided `StateUnknown`: no lease turn (Emergency
+//! included: the harness fails closed), no route outcome, no Band 2
+//! selection, no repair event and no repair action. The
+//! scenario stays there; nothing here repairs a store.
+//!
+//! Repair times are Unix seconds: `StateStore::origin_unix_secs` plus the
+//! whole seconds of `elapsed`. A scripted stop always saves first, so a
+//! power cut between two saves is not modelled, nor is daemon wiring. A
+//! trace is SIMULATOR bookkeeping, never evidence that a Station restarted.
+//!
 //! ## OCP session interrupt and resume (station #160, a slice of #21)
 //!
 //! A tick may also script one [`OcpEvent`]: a session start, a link drop,
@@ -156,15 +195,21 @@ use crate::capacity_tier::{
     TierWeights,
 };
 use crate::classify::{self, AuthorizedEmergency, Candidate, ServerPromotion, WorkKind};
+use crate::delivery_repair::{RepairEvent, RepairPolicy};
 use crate::lease::{Decision, EligibleWork, LeaseController, LeasePolicy, Work};
 use crate::ocp::session::SessionEnd;
 use crate::ocp::wire::{CustodyStatus, Range, WantEntry};
 use crate::rendezvous::{radio_plan, RadioPlan, TimeSource, Window, WindowPolicy};
+use crate::repair_store::DurableRepairs;
 use crate::route_admission::{
     Admission, AttemptOutcome, AttemptPolicy, RouteAttemptTracker, RouteId,
 };
+use crate::scheduler_store::{self, DurableScheduler};
+use crate::scheduling_state::{self, StoredState};
+use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// One synthetic tick's demand. Entirely caller-scripted.
@@ -202,6 +247,47 @@ pub struct Tick {
     /// the current one. Ignored unless the harness was built
     /// [`Harness::with_rendezvous_windows`].
     pub time_source: Option<TimeSource>,
+    /// Restart the Station before this tick (station #180). Needs
+    /// [`Harness::with_state_store`].
+    pub restart: Option<Restart>,
+    /// Delivery repair events for logical messages, applied in order
+    /// through the durable repair store this tick. Needs
+    /// [`Harness::with_state_store`].
+    pub repair_events: Vec<(String, RepairEvent)>,
+}
+
+/// Where a scenario keeps its scheduler and repair state (station #180).
+#[derive(Debug, Clone)]
+pub struct StateStore {
+    /// The SQLite file. Created if missing.
+    pub path: PathBuf,
+    /// Applied to every stored repair when it is read, as the daemon does.
+    pub repair_policy: RepairPolicy,
+    /// Unix seconds that `Tick::elapsed` zero stands for, for repair times.
+    pub origin_unix_secs: u64,
+}
+
+/// A scripted Station restart (station #180). See the module docs.
+pub struct Restart {
+    /// When the Station stopped, in `elapsed` terms: after the previous
+    /// tick and at or before the tick that carries this restart. The
+    /// scheduler state is saved as of this instant.
+    pub stopped_at: Duration,
+    /// What happens to the state file while the Station is stopped, for
+    /// example damage from a power cut.
+    #[allow(clippy::type_complexity)]
+    pub while_stopped: Option<Box<dyn FnOnce(&Path)>>,
+}
+
+/// The restart point, as the trace marks it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RestartMark {
+    pub stopped_at_ms: u64,
+    pub resumed_at_ms: u64,
+    /// Whether the stored state was read back exactly.
+    pub state_known: bool,
+    /// `scheduling_state::StoredState::summary` at the reopen.
+    pub stored_state: String,
 }
 
 /// ADR-012 rendezvous windows for a scenario (station #179).
@@ -595,6 +681,12 @@ pub struct TraceEvent {
     /// `elapsed` ms in a transmit span at or after its backoff. With no
     /// windows, the backoff alone; `None` while the clock is invalid.
     pub route_setup_not_before_ms: Option<u64>,
+    /// Set on the first tick after a restart (station #180).
+    pub restart: Option<RestartMark>,
+    /// After this tick's repair events: every stored repair's next action
+    /// at this tick, by message. Empty without a store or while the state
+    /// is unknown.
+    pub repairs: Vec<(String, String)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -621,9 +713,11 @@ fn ms(duration: Duration) -> u64 {
 /// any daemon or transport, and produces no production dispatch.
 pub struct Harness {
     lease: LeaseController,
+    lease_policy: LeasePolicy,
     band2_ledger: FairnessLedger,
     band2_policy: SelectionPolicy,
     routes: RouteAttemptTracker,
+    route_policy: AttemptPolicy,
     teardown_reserve: Duration,
     ocp: OcpModel,
     tiers: Option<(TierEstimator, TierWeights)>,
@@ -631,7 +725,31 @@ pub struct Harness {
     /// Under windows: the `elapsed` time the granted turn's transmit span
     /// ends, where the lease's turn is stopped (see `hand_off`).
     turn_ends_at: Option<Duration>,
+    store: Option<OpenStore>,
+    /// The `elapsed` time the current lease started: zero, or the last
+    /// restart. The lease counts its own time from there.
+    lease_started_at: Duration,
 }
+
+/// A configured state store and what the last open found.
+struct OpenStore {
+    config: StateStore,
+    /// The scheduler store's connection; `None` while the state is unknown.
+    scheduler: Option<Connection>,
+    /// `None` while the state is unknown.
+    repairs: Option<DurableRepairs>,
+    summary: String,
+}
+
+impl OpenStore {
+    fn known(&self) -> bool {
+        self.scheduler.is_some() && self.repairs.is_some()
+    }
+}
+
+/// The state file could not be opened or its tables created.
+#[derive(Debug)]
+pub struct StateStoreError(pub String);
 
 impl Harness {
     pub fn new(
@@ -642,15 +760,156 @@ impl Harness {
     ) -> Self {
         Self {
             lease: LeaseController::new(lease_policy),
+            lease_policy,
             band2_ledger: FairnessLedger::new(),
             band2_policy,
             routes: RouteAttemptTracker::new(route_policy),
+            route_policy,
             teardown_reserve,
             ocp: OcpModel::new(),
             tiers: None,
             windows: None,
             turn_ends_at: None,
+            store: None,
+            lease_started_at: Duration::ZERO,
         }
+    }
+
+    /// Keep scheduler and repair state in a SQLite file (station #180). The
+    /// stored state is loaded now and restored at `elapsed` zero, as a
+    /// restart would. A store that cannot be read back leaves the scenario
+    /// in "state unknown" (see the module docs); one that cannot be opened
+    /// at all is an error.
+    pub fn with_state_store(mut self, config: StateStore) -> Result<Self, StateStoreError> {
+        self.reopen(config, Duration::ZERO)?;
+        Ok(self)
+    }
+
+    /// Whether the stored state was read back exactly. `None` without a
+    /// store.
+    pub fn state_known(&self) -> Option<bool> {
+        self.store.as_ref().map(OpenStore::known)
+    }
+
+    /// Open the state file the way the daemon does at start and restore the
+    /// trackers from it, anchored at `now`.
+    fn reopen(&mut self, config: StateStore, now: Duration) -> Result<(), StateStoreError> {
+        let err = |e: &dyn std::fmt::Display| StateStoreError(e.to_string());
+        let stored =
+            scheduling_state::open(&config.path, config.repair_policy).map_err(|e| err(&e))?;
+        let mut summary = stored.summary();
+        let mut scheduler = None;
+        let mut repairs = None;
+        // A fresh process: nothing in memory survives the restart.
+        self.routes = RouteAttemptTracker::new(self.route_policy);
+        self.band2_ledger = FairnessLedger::new();
+        if let StoredState::Readable { .. } = stored {
+            let open = || Connection::open(&config.path).map_err(|e| err(&e));
+            match DurableScheduler::open(open()?, self.route_policy, now) {
+                Ok(durable) => {
+                    let (routes, fairness) = durable.snapshot(now);
+                    self.routes = RouteAttemptTracker::restore(self.route_policy, &routes, now);
+                    self.band2_ledger = FairnessLedger::restore(&fairness, now);
+                    scheduler = Some(open()?);
+                    repairs = Some(
+                        DurableRepairs::open(open()?, config.repair_policy).map_err(|e| err(&e))?,
+                    );
+                }
+                // Changed between the check and the open: still unknown.
+                Err(e) => {
+                    summary = StoredState::Unknown {
+                        reason: e.to_string(),
+                    }
+                    .summary()
+                }
+            }
+        }
+        self.store = Some(OpenStore {
+            config,
+            scheduler,
+            repairs,
+            summary,
+        });
+        Ok(())
+    }
+
+    /// Stop the Station at `stopped_at`, save, let `while_stopped` touch
+    /// the file, and reopen at `resumed_at`.
+    fn restart(&mut self, restart: Restart, resumed_at: Duration) -> RestartMark {
+        assert!(
+            restart.stopped_at <= resumed_at,
+            "scenario restart must stop at or before the tick it resumes on"
+        );
+        assert!(
+            !matches!(self.ocp.session, SessionState::Open),
+            "scenario restart while an OCP session is open: script a LinkDrop first"
+        );
+        let store = self
+            .store
+            .take()
+            .expect("scenario restart needs Harness::with_state_store");
+        if let Some(mut connection) = store.scheduler {
+            scheduler_store::save(
+                &mut connection,
+                &self.routes.snapshot(restart.stopped_at),
+                &self.band2_ledger.snapshot(restart.stopped_at),
+            )
+            .expect("harness state store must accept the save at a stop");
+        }
+        // Every connection closes with the process.
+        drop(store.repairs);
+        if let Some(while_stopped) = restart.while_stopped {
+            while_stopped(&store.config.path);
+        }
+        self.lease = LeaseController::new(self.lease_policy);
+        self.lease_started_at = resumed_at;
+        self.turn_ends_at = None;
+        self.reopen(store.config, resumed_at)
+            .expect("harness state store must reopen after a restart");
+        let store = self.store.as_ref().expect("reopened above");
+        RestartMark {
+            stopped_at_ms: ms(restart.stopped_at),
+            resumed_at_ms: ms(resumed_at),
+            state_known: store.known(),
+            stored_state: store.summary.clone(),
+        }
+    }
+
+    /// Apply this tick's repair events through the durable store, then
+    /// report every stored repair's next action at `elapsed`.
+    fn repairs(
+        &mut self,
+        events: Vec<(String, RepairEvent)>,
+        elapsed: Duration,
+    ) -> Vec<(String, String)> {
+        let Some(store) = self.store.as_mut() else {
+            assert!(
+                events.is_empty(),
+                "scenario repair events need Harness::with_state_store"
+            );
+            return Vec::new();
+        };
+        let Some(repairs) = store.repairs.as_mut() else {
+            return Vec::new();
+        };
+        for (message, event) in events {
+            repairs
+                .apply(&message, event)
+                .expect("scenario repair event must fit the stored state");
+        }
+        let now = store
+            .config
+            .origin_unix_secs
+            .saturating_add(elapsed.as_secs());
+        repairs
+            .all()
+            .expect("harness repair store must read back what it saved")
+            .into_iter()
+            .map(|(message, repair)| {
+                let action = format!("{:?}", repair.next_action(now));
+                (message, action)
+            })
+            .collect()
     }
 
     /// Gate call attempts on ADR-012 rendezvous windows (station #179).
@@ -687,7 +946,10 @@ impl Harness {
     /// Whether a necessary-route-setup attempt for `route` may be presented
     /// as eligible this tick. A scenario should gate its own
     /// `WorkKind::NecessaryRouteSetup` entries on this, exactly as a real
-    /// caller must (see `route_admission` module docs).
+    /// caller must (see `route_admission` module docs). While the stored
+    /// state is unknown (station #180) this answers from an empty history
+    /// and means nothing: `run` admits no route then; check
+    /// [`Self::state_known`] first.
     pub fn admit_route(&self, route: &str, now: Duration) -> Admission {
         self.routes.admit(route, now)
     }
@@ -702,7 +964,7 @@ impl Harness {
     /// renewed nor released. Nothing runs.
     fn hand_off(&mut self, at: Duration) {
         let _ = self.lease.decide(
-            at,
+            at.saturating_sub(self.lease_started_at),
             EligibleWork {
                 emergency: true,
                 ..Default::default()
@@ -710,13 +972,55 @@ impl Harness {
         );
     }
 
+    /// A tick with the stored state unknown: nothing is decided, admitted,
+    /// recorded or selected, and the radio is not used.
+    fn state_unknown_event(
+        &mut self,
+        index: usize,
+        elapsed: Duration,
+        restart: Option<RestartMark>,
+    ) -> TraceEvent {
+        self.hand_off(elapsed);
+        TraceEvent {
+            tick: index,
+            elapsed_ms: ms(elapsed),
+            decision: "StateUnknown".to_string(),
+            max_duration_ms: None,
+            teardown_reserved_ms: 0,
+            band2_selected: Vec::new(),
+            band2_used_ms: 0,
+            band2_any_estimated: false,
+            control_used_ms: ms(self.lease.control_used()),
+            route_outcome_note: None,
+            ocp: None,
+            capacity_tier: None,
+            capacity_tier_applied: None,
+            delivered_bps: None,
+            background_deferred: false,
+            band2_costs_ms: Vec::new(),
+            radio_plan: None,
+            window_index: None,
+            transmit_deferred: false,
+            next_transmit_at_ms: None,
+            route_setup_not_before_ms: None,
+            restart,
+            repairs: Vec::new(),
+        }
+    }
+
     /// Run a fixed, caller-scripted scenario to completion and return its
     /// machine-readable trace. Nothing here reads real time or real state.
     pub fn run(&mut self, capacity_tier_label: &'static str, ticks: Vec<Tick>) -> Trace {
         let mut events = Vec::with_capacity(ticks.len());
 
-        for (index, tick) in ticks.into_iter().enumerate() {
+        for (index, mut tick) in ticks.into_iter().enumerate() {
             let elapsed = tick.elapsed;
+            let restart = tick.restart.take().map(|r| self.restart(r, elapsed));
+            // Unknown stored state: no automatic traffic of any kind.
+            if self.state_known() == Some(false) {
+                events.push(self.state_unknown_event(index, elapsed, restart));
+                continue;
+            }
 
             // ADR-007: derive this tick's tier from the scripted samples.
             // An unknown tier is reported as unknown and applied as
@@ -813,14 +1117,18 @@ impl Harness {
                 self.hand_off(elapsed);
                 None
             } else {
-                let decision = self.lease.decide(elapsed, eligible).map(|d| match d {
-                    // No turn runs past the transmit span.
-                    Decision::Run { work, max_duration } => Decision::Run {
-                        work,
-                        max_duration: transmit_left.map_or(max_duration, |t| max_duration.min(t)),
-                    },
-                    other => other,
-                });
+                let decision = self
+                    .lease
+                    .decide(elapsed.saturating_sub(self.lease_started_at), eligible)
+                    .map(|d| match d {
+                        // No turn runs past the transmit span.
+                        Decision::Run { work, max_duration } => Decision::Run {
+                            work,
+                            max_duration: transmit_left
+                                .map_or(max_duration, |t| max_duration.min(t)),
+                        },
+                        other => other,
+                    });
                 // The turn ends where the grant ends: the span's end or
                 // sooner (Adama's N1 on #572).
                 if let (Ok(Decision::Run { max_duration, .. }), Some(_)) =
@@ -860,6 +1168,8 @@ impl Harness {
                 transmit_deferred,
                 next_transmit_at_ms,
                 route_setup_not_before_ms,
+                restart,
+                repairs: Vec::new(),
             };
             let payload_granted = matches!(
                 decision,
@@ -936,6 +1246,8 @@ impl Harness {
             if let Some(ocp_event) = tick.ocp {
                 event.ocp = Some(self.ocp.apply(ocp_event, payload_granted));
             }
+
+            event.repairs = self.repairs(tick.repair_events, elapsed);
 
             events.push(event);
         }
@@ -2049,5 +2361,305 @@ mod tests {
         assert_eq!(e["decision"], "Control");
         assert!(e["radio_plan"].is_null());
         assert_eq!(e["transmit_deferred"], false);
+    }
+
+    // ---- Restart through the durable stores (station #180) ----
+
+    const ORIGIN_SECS: u64 = 1_800_000_000;
+
+    fn temp_store() -> StateStore {
+        StateStore {
+            path: std::env::temp_dir().join(format!(
+                "oceanmail-harness-restart-{}.sqlite",
+                uuid::Uuid::new_v4()
+            )),
+            repair_policy: RepairPolicy::new(3_600, 600, 7_200, 3, 2).unwrap(),
+            origin_unix_secs: ORIGIN_SECS,
+        }
+    }
+
+    fn stored(lease_ms: u64, cap_ms: u64) -> (Harness, PathBuf) {
+        let config = temp_store();
+        let path = config.path.clone();
+        let h = harness(lease_ms, cap_ms, 0)
+            .with_state_store(config)
+            .unwrap();
+        assert_eq!(h.state_known(), Some(true));
+        (h, path)
+    }
+
+    fn restart_at(stopped_ms: u64, resumed_ms: u64) -> Tick {
+        Tick {
+            restart: Some(Restart {
+                stopped_at: Duration::from_millis(stopped_ms),
+                while_stopped: None,
+            }),
+            ..tick(resumed_ms)
+        }
+    }
+
+    fn damaged_at(stopped_ms: u64, resumed_ms: u64, sql: &'static str) -> Tick {
+        Tick {
+            restart: Some(Restart {
+                stopped_at: Duration::from_millis(stopped_ms),
+                while_stopped: Some(Box::new(move |path: &Path| {
+                    Connection::open(path).unwrap().execute_batch(sql).unwrap();
+                })),
+            }),
+            ..tick(resumed_ms)
+        }
+    }
+
+    fn failed_route_setup(route: &str) -> Tick {
+        let mut t = tick(0);
+        t.route_setup_candidate = Some(route.to_string());
+        t.route_outcome = Some((route.to_string(), AttemptOutcome::NoProgress));
+        t
+    }
+
+    #[test]
+    fn owed_backoff_is_still_owed_after_restart() {
+        let (mut h, path) = stored(1_000, 400);
+        // NoProgress at 0: 50 ms of backoff owed. Stopped at 20 (30 owed),
+        // down for ten seconds. Downtime is credited to no one.
+        // Control work keeps the new lease from releasing meanwhile.
+        let mut resumed = restart_at(20, 10_000);
+        resumed.route_setup_candidate = Some("dest-a".to_string());
+        resumed.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut still_owed = tick(10_029);
+        still_owed.route_setup_candidate = Some("dest-a".to_string());
+        still_owed.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut paid = tick(10_030);
+        paid.route_setup_candidate = Some("dest-a".to_string());
+
+        let trace = h.run(
+            "normal-tier3",
+            vec![failed_route_setup("dest-a"), resumed, still_owed, paid],
+        );
+        assert_eq!(trace.events[0].decision, "RouteSetup");
+        assert_eq!(trace.events[1].decision, "Control");
+        assert_eq!(trace.events[1].route_setup_not_before_ms, Some(10_030));
+        assert_eq!(trace.events[2].decision, "Control");
+        assert_eq!(trace.events[3].decision, "RouteSetup");
+        let mark = trace.events[1].restart.as_ref().unwrap();
+        assert!(mark.state_known);
+        assert!(
+            mark.stored_state.contains("routes=1"),
+            "{}",
+            mark.stored_state
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn fairness_usage_is_not_forgiven_by_a_restart() {
+        let scoped = |id: &str, account: &str| {
+            let mut item = body_item(id, 600);
+            item.scope.identity = account.to_string();
+            item
+        };
+        let payload = |elapsed_ms: u64, items: Vec<Item>| {
+            let mut t = tick(elapsed_ms);
+            t.work_kinds.push((WorkKind::AccountMailPayload, None));
+            t.band2_items = items;
+            t
+        };
+        // Usage decays one ms per ms. Stopped at 100 with 500 ms still
+        // charged to acct-a, down for about 17 minutes: the restart restores
+        // the 500 ms in full, so acct-b is served first. Forgiven usage (a
+        // fresh ledger, or decay while stopped) would tie, and the tie goes
+        // to acct-a.
+        let (mut h, path) = stored(1_000, 400);
+        let mut resumed = payload(
+            1_000_000,
+            vec![scoped("a2", "acct-a"), scoped("b1", "acct-b")],
+        );
+        resumed.restart = restart_at(100, 1_000_000).restart;
+        let trace = h.run(
+            "normal-tier3",
+            vec![payload(0, vec![scoped("a1", "acct-a")]), resumed],
+        );
+        assert_eq!(trace.events[0].band2_selected, vec!["a1"]);
+        assert_eq!(trace.events[1].decision, "Payload");
+        assert_eq!(trace.events[1].band2_selected, vec!["b1"]);
+        let mark = trace.events[1].restart.as_ref().unwrap();
+        assert!(
+            mark.stored_state.contains("fairness_scopes=1"),
+            "{}",
+            mark.stored_state
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_repair_in_backoff_resumes_in_backoff() {
+        let (mut h, path) = stored(1_000, 400);
+        let message = "msg-1".to_string();
+        let at = |secs: u64| ORIGIN_SECS + secs;
+        // Handed off at 0, stale after 3_600 s, probe unanswered at 4_200 s:
+        // backing off until 4_800 s.
+        let mut t0 = tick(0);
+        t0.repair_events = vec![
+            (
+                message.clone(),
+                RepairEvent::HandedOff {
+                    epoch: 1,
+                    at: at(0),
+                },
+            ),
+            (message.clone(), RepairEvent::ProbeSent { at: at(3_600) }),
+            (
+                message.clone(),
+                RepairEvent::ProbeUnanswered { at: at(4_200) },
+            ),
+        ];
+        let secs = |s: u64| s * 1_000;
+        let resumed = restart_at(secs(4_300), secs(4_500));
+        let due = tick(secs(4_800));
+
+        let trace = h.run("normal-tier3", vec![t0, resumed, due]);
+        let waiting = vec![(
+            message.clone(),
+            format!("WaitUntil {{ until: {} }}", at(4_800)),
+        )];
+        assert_eq!(trace.events[0].repairs, waiting);
+        assert_eq!(trace.events[1].repairs, waiting);
+        assert!(trace.events[1]
+            .restart
+            .as_ref()
+            .unwrap()
+            .stored_state
+            .contains("repairs=1"));
+        assert_eq!(
+            trace.events[2].repairs,
+            vec![(message, "Probe { epoch: 1 }".to_string())]
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn assert_unknown_from(trace: &Trace, from: usize) {
+        let mark = trace.events[from].restart.as_ref().unwrap();
+        assert!(!mark.state_known);
+        assert!(
+            mark.stored_state.starts_with("scheduling_state=unknown"),
+            "{}",
+            mark.stored_state
+        );
+        for event in &trace.events[from..] {
+            assert_eq!(event.decision, "StateUnknown");
+            assert_eq!(event.max_duration_ms, None);
+            assert!(event.band2_selected.is_empty());
+            assert!(event.repairs.is_empty());
+            assert_eq!(event.route_outcome_note, None);
+        }
+    }
+
+    fn after_damage(t: Tick) -> Vec<Tick> {
+        let mut resumed = t;
+        resumed.route_setup_candidate = Some("dest-a".to_string());
+        resumed
+            .work_kinds
+            .push((WorkKind::AccountMailPayload, None));
+        resumed.band2_items = vec![body_item("m1", 10)];
+        resumed.emergency = Some(AuthorizedEmergency::already_authorized_elsewhere());
+        let mut later = tick(20_000);
+        later.route_setup_candidate = Some("dest-a".to_string());
+        later.route_outcome = Some(("dest-a".to_string(), AttemptOutcome::RouteEstablished));
+        later.repair_events = vec![("msg-1".to_string(), RepairEvent::UserCancel)];
+        vec![resumed, later]
+    }
+
+    #[test]
+    fn a_corrupt_scheduler_store_is_state_unknown_never_empty() {
+        let (mut h, path) = stored(1_000, 400);
+        let mut ticks = vec![failed_route_setup("dest-a")];
+        ticks.extend(after_damage(damaged_at(
+            10,
+            10_000,
+            "UPDATE scheduler_route_backoff SET backoff_remaining_nanos = '-1';",
+        )));
+        let trace = h.run("normal-tier3", ticks);
+        assert_unknown_from(&trace, 1);
+        assert_eq!(h.state_known(), Some(false));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_corrupt_repair_store_is_state_unknown_never_empty() {
+        let (mut h, path) = stored(1_000, 400);
+        let mut t0 = tick(0);
+        t0.repair_events = vec![(
+            "msg-1".to_string(),
+            RepairEvent::HandedOff {
+                epoch: 1,
+                at: ORIGIN_SECS,
+            },
+        )];
+        let mut ticks = vec![t0];
+        ticks.extend(after_damage(damaged_at(
+            10,
+            10_000,
+            "UPDATE delivery_repair SET at = 'soon';",
+        )));
+        let trace = h.run("normal-tier3", ticks);
+        assert_unknown_from(&trace, 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_store_corrupt_at_the_first_open_is_state_unknown() {
+        let config = temp_store();
+        let connection = Connection::open(&config.path).unwrap();
+        scheduler_store::initialize(&connection).unwrap();
+        connection
+            .execute_batch("INSERT INTO scheduler_fairness_usage VALUES ('local', 'acct-a', '01');")
+            .unwrap();
+        drop(connection);
+        let path = config.path.clone();
+        let mut h = harness(1_000, 400, 0).with_state_store(config).unwrap();
+        assert_eq!(h.state_known(), Some(false));
+        let mut t0 = tick(0);
+        t0.work_kinds.push((WorkKind::AccountMailPayload, None));
+        t0.band2_items = vec![body_item("m1", 10)];
+        let trace = h.run("normal-tier3", vec![t0]);
+        assert_eq!(trace.events[0].decision, "StateUnknown");
+        assert!(trace.events[0].restart.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_trace_marks_the_restart_point() {
+        let (mut h, path) = stored(1_000, 400);
+        let trace = h.run("normal-tier3", vec![tick(0), restart_at(5, 50), tick(60)]);
+        let json: serde_json::Value = serde_json::from_str(&trace.to_json()).unwrap();
+        let events = json["events"].as_array().unwrap();
+        assert!(events[0]["restart"].is_null());
+        assert!(events[2]["restart"].is_null());
+        let mark = &events[1]["restart"];
+        assert_eq!(mark["stopped_at_ms"], 5);
+        assert_eq!(mark["resumed_at_ms"], 50);
+        assert_eq!(mark["state_known"], true);
+        assert_eq!(
+            mark["stored_state"],
+            "scheduling_state=readable routes=0 fairness_scopes=0 repairs=0"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    #[should_panic(expected = "needs Harness::with_state_store")]
+    fn a_restart_without_a_store_is_a_scenario_bug() {
+        harness(1_000, 400, 0).run("normal-tier3", vec![restart_at(0, 10)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "script a LinkDrop first")]
+    fn a_restart_during_an_ocp_session_is_a_scenario_bug() {
+        let (mut h, _path) = stored(1_000, 400);
+        h.enqueue_ocp("m1", 100);
+        let mut t0 = tick(0);
+        t0.work_kinds.push((WorkKind::AccountMailPayload, None));
+        t0.ocp = Some(OcpEvent::Start { bytes: 10 });
+        h.run("normal-tier3", vec![t0, restart_at(5, 10)]);
     }
 }
