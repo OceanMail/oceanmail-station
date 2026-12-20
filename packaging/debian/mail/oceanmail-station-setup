@@ -2,8 +2,8 @@
 # oceanmail-station-setup: give this Station its Grid name and mail domain
 # and wire Postfix to OCP (oceanmail-ocp.service, the Station's mail path).
 #
-#   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--submission] [--force]
-#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--submission] [--force]
+#   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--submission|--no-submission] [--force]
+#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--submission|--no-submission] [--force]
 #   oceanmail-station-setup --suggest-name "BOAT"
 #   oceanmail-station-setup --show
 #
@@ -42,6 +42,13 @@
 #   /etc/postfix/oceanmail-sender-logins              address -> login
 # Programs that use sendmail(1) are not SMTP clients and are not affected.
 # LAN submission needs TLS and is not configured yet.
+#
+# --no-submission (station #607) turns it off again: it removes
+# submission=yes, puts the Postfix SASL settings and the client, relay,
+# sender and end-of-data restrictions back to Postfix's defaults (loopback
+# clients send without AUTH), removes the 127.0.0.1:submission service, the
+# two files above and OCEANMAIL_SUBMISSION_POLICY_SOCKET. A run with neither
+# flag keeps the stored choice.
 set -eu
 
 CONF_DIR=/etc/oceanmail
@@ -103,7 +110,12 @@ while [ $# -gt 0 ]; do
         --suggest-name) interim_name "${2:-}"; exit 0 ;;
         --mail-domain) MAIL_DOMAIN="${2:-}"; shift 2 ;;
         --mail-domain=*) MAIL_DOMAIN="${1#*=}"; shift ;;
-        --submission) SUBMISSION=yes; shift ;;
+        --submission)
+            [ "$SUBMISSION" != no ] || die "give --submission or --no-submission, not both"
+            SUBMISSION=yes; shift ;;
+        --no-submission)
+            [ "$SUBMISSION" != yes ] || die "give --submission or --no-submission, not both"
+            SUBMISSION=no; shift ;;
         --force) FORCE=1; shift ;;
         --show) SHOW=1; shift ;;
         -h|--help) usage 0 ;;
@@ -218,6 +230,14 @@ DOVECOT
         'smtpd_end_of_data_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }'
     postconf -M 'submission/inet=127.0.0.1:submission inet n - n - - smtpd'
     postconf -P '127.0.0.1:submission/inet/syslog_name=postfix/submission'
+elif [ "$SUBMISSION" = no ]; then
+    # --no-submission (#607): back to Postfix's defaults, which on this
+    # loopback-only listener let local clients send without AUTH.
+    postconf -X         smtpd_sasl_type         smtpd_sasl_path         smtpd_sasl_auth_enable         smtpd_client_restrictions         smtpd_relay_restrictions         smtpd_sender_login_maps         smtpd_sender_restrictions         smtpd_end_of_data_restrictions
+    if [ -n "$(postconf -M submission/inet 2>/dev/null)" ]; then
+        postconf -MX submission/inet
+    fi
+    rm -f "$DOVECOT_SUBMISSION" "$SENDER_LOGINS"
 fi
 postfix check
 
@@ -233,6 +253,8 @@ if [ -f "$STATION_DEFAULT" ]; then
     set_default OCEANMAIL_STATION_NAME "$GRID_NAME"
     if [ "$SUBMISSION" = yes ]; then
         set_default OCEANMAIL_SUBMISSION_POLICY_SOCKET "$POLICY_SOCKET"
+    elif [ "$SUBMISSION" = no ]; then
+        sed -i '/^OCEANMAIL_SUBMISSION_POLICY_SOCKET=/d' "$STATION_DEFAULT"
     fi
 fi
 
@@ -241,7 +263,16 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     # BASIC_CONFIGURATION_README), so restart to close non-loopback listeners.
     systemctl restart postfix.service >/dev/null 2>&1 || true
     if [ "$SUBMISSION" = yes ]; then
-        systemctl restart dovecot.service >/dev/null 2>&1 || true
+        # Without Dovecot every SMTP login fails (closed, but silent): say so.
+        if ! systemctl restart dovecot.service >/dev/null 2>&1; then
+            printf 'oceanmail-station-setup: WARNING: Dovecot did not start, so every SMTP login fails until it does.
+' >&2
+            printf '  See: systemctl status dovecot; oceanmail-station-doctor checks this too.
+' >&2
+        fi
+    elif [ "$SUBMISSION" = no ]; then
+        # Drop the auth socket the removed Dovecot snippet asked for.
+        systemctl try-restart dovecot.service >/dev/null 2>&1 || true
     fi
     systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
     # OCP's unit needs station.conf, which may only exist now: start it if
@@ -258,5 +289,7 @@ printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRI
 printf 'Local mail domain: %s\n' "$MAIL_DOMAIN"
 if [ "$SUBMISSION" = yes ]; then
     printf 'SMTP: 127.0.0.1:587 and :25, SMTP AUTH required (Dovecot accounts), sender = login\n'
+elif [ "$SUBMISSION" = no ]; then
+    printf 'SMTP: SMTP AUTH turned off; loopback clients send on :25 without AUTH\n'
 fi
 printf 'Next: oceanmail-peer add PEER --mail-domain DOMAIN, then set up the radio with oceanmail-radio-setup (man 8 oceanmail-radio-setup).\n'

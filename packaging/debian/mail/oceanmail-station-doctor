@@ -18,6 +18,7 @@ RADIO_FLAG=/etc/oceanmail/radio.configured
 TRANSPORT=/etc/postfix/oceanmail-transport
 OCP_SPOOL=/var/spool/oceanmail/ocp
 OCP_DEFAULTS=/etc/default/oceanmail-ocp
+SASL_SOCKET=/var/spool/postfix/private/auth
 QUIET=0
 FAILS=0
 WARNS=0
@@ -201,6 +202,27 @@ if command -v postqueue >/dev/null 2>&1; then
             warn "Postfix holds $TOTAL message(s) ($DEFERRED deferred, $HOLD on hold)"
             hint "postqueue -p shows why; mail for peers normally leaves within seconds"
         fi
+    fi
+fi
+
+# SMTP AUTH (station #200, #607): with submission=yes Postfix refuses every
+# SMTP client that has not logged in, and Dovecot checks the logins. If
+# Dovecot or its socket is missing, every login fails and nothing says why.
+if [ -f "$CONF" ] && grep -qx 'submission=yes' "$CONF"; then
+    off_hint="or turn SMTP AUTH off: oceanmail-station-setup --grid-name ${GRID:-NAME} --mail-domain ${DOMAIN:-DOMAIN} --no-submission"
+    if [ "$(unit_state dovecot.service)" = active ]; then
+        ok "Dovecot running (checks SMTP AUTH logins)"
+    else
+        bad "SMTP AUTH is required (submission=yes) but Dovecot is not running: every SMTP login fails"
+        hint "systemctl restart dovecot; journalctl -u dovecot -n 50"
+        hint "$off_hint"
+    fi
+    if [ -S "$SASL_SOCKET" ]; then
+        ok "Postfix SMTP AUTH socket present ($SASL_SOCKET)"
+    else
+        bad "SMTP AUTH is required (submission=yes) but $SASL_SOCKET is not a socket: every SMTP login fails"
+        hint "re-run oceanmail-station-setup with your --grid-name and --mail-domain (it writes Dovecot's socket settings), then systemctl restart dovecot"
+        hint "$off_hint"
     fi
 fi
 
