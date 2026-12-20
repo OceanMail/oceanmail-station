@@ -480,6 +480,7 @@ async fn crew_device_on_lan_reaches_no_management_route() {
         ),
         ("POST", format!("/api/v1/devices/{admin_id}/revoke"), None),
         ("GET", "/api/v1/accounts/departure-policy".to_string(), None),
+        ("GET", "/api/v1/accounts/purge-warnings".to_string(), None),
         (
             "PUT",
             "/api/v1/accounts/departure-policy".to_string(),
@@ -588,6 +589,19 @@ async fn crew_device_on_lan_reaches_no_management_route() {
     .unwrap();
     assert_eq!(status, 200, "admin control: departure routes are on LAN");
     assert_eq!(policy["default_grace_days"], 30);
+    // Station #139: a device reads its own pre-purge warnings on LAN.
+    let (status, warnings) = https(
+        &s,
+        &ca,
+        "GET",
+        "/api/v1/devices/self/purge-warnings",
+        Some(&crew),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(warnings["accounts"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

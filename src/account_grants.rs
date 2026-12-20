@@ -888,6 +888,82 @@ pub fn run_due_purges(db: &Path, now: i64) -> rusqlite::Result<Vec<PurgeRecord>>
     }
 }
 
+// ------------------------------------------------------- pre-purge warning
+
+/// How far ahead of an account's purge it is listed (ADR-015 owner answer
+/// 2: warn from 7 days before purge).
+pub const PURGE_WARNING_DAYS: i64 = 7;
+
+/// An account whose purge is due within [`PURGE_WARNING_DAYS`] (station
+/// #139). The purge is due when its grace ends; a purge that is already
+/// due but has not finished yet stays listed until it has. A finished purge
+/// keeps its departure row (#551) but is no longer listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PurgeWarning {
+    pub departure: Departure,
+}
+
+impl PurgeWarning {
+    fn json(&self, now: i64) -> serde_json::Value {
+        let d = &self.departure;
+        json!({
+            "account_id": d.account_id,
+            "departure_at_unix": d.departure_at_unix,
+            "grace_days": d.grace_days,
+            "purge_at_unix": d.grace_ends_at_unix(),
+            "departed": d.departed(now),
+            // No sync model yet: the Station cannot tell what a device has
+            // not synced, so the count is unknown, never 0 (station #139).
+            "unsynced_items": "unknown",
+        })
+    }
+}
+
+/// Accounts whose purge is due by `now` + [`PURGE_WARNING_DAYS`], soonest
+/// purge first. With `device_id`, only accounts that device holds a grant
+/// row for, departed or not: a departed account's grants authorize nothing,
+/// but they are how a device knows the account was its own.
+pub fn purge_warnings(
+    db: &Path,
+    device_id: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Vec<PurgeWarning>> {
+    let connection = open(db)?;
+    initialize_purge_schema(&connection)?;
+    let mut statement = connection.prepare(
+        "SELECT d.account_id, d.departure_at_unix, d.grace_days,\n\
+                d.short_grace_confirmed_at_unix\n\
+         FROM account_departures d\n\
+         WHERE NOT EXISTS (\n\
+             SELECT 1 FROM account_purges p WHERE p.account_id = d.account_id\n\
+             AND p.departure_at_unix = d.departure_at_unix AND p.stage = 'purged')\n\
+         AND (?1 IS NULL OR EXISTS (\n\
+             SELECT 1 FROM device_account_grants g\n\
+             WHERE g.account_id = d.account_id AND g.device_id = ?1))",
+    )?;
+    let rows = statement.query_map(params![device_id], |row| {
+        Ok(Departure {
+            account_id: row.get(0)?,
+            departure_at_unix: row.get(1)?,
+            grace_days: row.get(2)?,
+            short_grace_confirmed: row.get::<_, Option<i64>>(3)?.is_some(),
+        })
+    })?;
+    let horizon = now.saturating_add(PURGE_WARNING_DAYS * DAY_SECONDS);
+    let mut warnings = Vec::new();
+    for row in rows {
+        let departure = row?;
+        if departure.grace_ends_at_unix() <= horizon {
+            warnings.push(PurgeWarning { departure });
+        }
+    }
+    warnings.sort_by(|a, b| {
+        (a.departure.grace_ends_at_unix(), &a.departure.account_id)
+            .cmp(&(b.departure.grace_ends_at_unix(), &b.departure.account_id))
+    });
+    Ok(warnings)
+}
+
 /// Station #173 (owner answer Q21, 2026-12-09): give a departed account its
 /// access back before purge. The departure is removed, so the account's
 /// grants, which stay until purge, authorize again; nothing else changes.
@@ -1143,6 +1219,11 @@ pub fn build_account_grant_router(state: AccountGrantState) -> Router {
             "/api/v1/devices/self/accounts/{account_id}/departure/confirm-short-grace",
             post(confirm_own_short_grace),
         )
+        .route(
+            "/api/v1/devices/self/purge-warnings",
+            get(own_purge_warnings),
+        )
+        .route("/api/v1/accounts/purge-warnings", get(all_purge_warnings))
         .route(
             "/api/v1/devices/self/accounts/{account_id}/departure/restore",
             post(restore_own_departure),
@@ -1534,6 +1615,51 @@ async fn delete_departure(
             StatusCode::OK,
         ),
         Err(err) => departure_error(err),
+    }
+}
+
+// ------------------------------------------------- pre-purge warning HTTP
+
+fn purge_warnings_response(
+    state: &AccountGrantState,
+    device_id: Option<&str>,
+    now: i64,
+) -> Response {
+    match purge_warnings(&state.db_path, device_id, now) {
+        Ok(warnings) => private_response(
+            json!({
+                "warning_days": PURGE_WARNING_DAYS,
+                "accounts": warnings.iter().map(|w| w.json(now)).collect::<Vec<_>>(),
+            }),
+            StatusCode::OK,
+        ),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+    }
+}
+
+/// Station #139: every account whose purge is due within 7 days, for a
+/// `station_admin`.
+async fn all_purge_warnings(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+) -> Response {
+    match admin(&state, &headers) {
+        Ok((_, now)) => purge_warnings_response(&state, None, now),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// Station #139: the same list for a paired device, limited to accounts it
+/// was granted. It stays readable after departure, when the account's
+/// grants no longer authorize anything else, since that is when the
+/// warning matters.
+async fn own_purge_warnings(
+    State(state): State<AccountGrantState>,
+    headers: HeaderMap,
+) -> Response {
+    match device(&state, &headers) {
+        Ok(device_id) => purge_warnings_response(&state, Some(&device_id), state.now()),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -3012,6 +3138,155 @@ mod tests {
         // Nothing was guessed: alice's grants are still there.
         assert_eq!(load_account_devices(&db, "alice").unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ------------------------------------------------- pre-purge warning
+
+    fn warned(db: &Path, device: Option<&str>, now: i64) -> Vec<String> {
+        purge_warnings(db, device, now)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.departure.account_id)
+            .collect()
+    }
+
+    /// Station #139: an account is listed from 7 days before its purge (the
+    /// end of its grace) until the purge, soonest first; a device sees only
+    /// accounts it was granted.
+    #[test]
+    fn purge_warning_lists_accounts_from_seven_days_before_purge() {
+        let (root, db) = temp_db();
+        let perms = [AccountPermission::ContextRead];
+        store_grant(&db, "dev-1", "alice", &perms, 1_000).unwrap();
+        store_grant(&db, "dev-2", "bob", &perms, 1_000).unwrap();
+        store_grant(&db, "dev-2", "carol", &perms, 1_000).unwrap();
+        // alice: purge at 2_000 + 30 days; bob: 3_000 + 7 days (sooner).
+        set_departure(&db, "alice", 2_000, Some(30), "admin", 1_000).unwrap();
+        set_departure(&db, "bob", 3_000, Some(7), "admin", 1_000).unwrap();
+        let alice_purge = 2_000 + 30 * DAY;
+        let bob_purge = 3_000 + 7 * DAY;
+
+        // bob's warning starts before departure: 7 days of grace is all
+        // the warning there is.
+        assert!(warned(&db, None, bob_purge - 7 * DAY - 1).is_empty());
+        assert_eq!(warned(&db, None, bob_purge - 7 * DAY), ["bob"]);
+        assert_eq!(warned(&db, None, alice_purge - 7 * DAY - 1), ["bob"]);
+        assert_eq!(warned(&db, None, alice_purge - 7 * DAY), ["bob", "alice"]);
+        // A purge that is due but has not run yet stays listed.
+        assert_eq!(warned(&db, None, alice_purge + DAY), ["bob", "alice"]);
+
+        // Per device: only accounts with a grant row there, departed or not.
+        let now = alice_purge - DAY;
+        assert_eq!(warned(&db, Some("dev-1"), now), ["alice"]);
+        assert_eq!(warned(&db, Some("dev-2"), now), ["bob"]);
+        assert!(warned(&db, Some("dev-3"), now).is_empty());
+
+        let w = purge_warnings(&db, Some("dev-1"), now).unwrap();
+        assert_eq!(
+            w[0].json(now),
+            json!({
+                "account_id": "alice",
+                "departure_at_unix": 2_000,
+                "grace_days": 30,
+                "purge_at_unix": alice_purge,
+                "departed": true,
+                "unsynced_items": "unknown",
+            })
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #551 keeps a purged account's departure row as a tombstone: the
+    /// warning drops the account once its purge has finished, and keeps it
+    /// while a purge is only part done.
+    #[test]
+    fn a_finished_purge_is_no_longer_listed() {
+        let (root, db) = temp_db();
+        let perms = [AccountPermission::ContextRead];
+        store_grant(&db, "dev-1", "alice", &perms, 1_000).unwrap();
+        store_grant(&db, "dev-1", "bob", &perms, 1_000).unwrap();
+        set_departure(&db, "alice", 2_000, Some(7), "admin", 1_000).unwrap();
+        set_departure(&db, "bob", 2_000, Some(7), "admin", 1_000).unwrap();
+        let due = 2_000 + 7 * DAY;
+        // bob's purge stops after its first stage; alice's runs to the end.
+        assert_eq!(
+            advance_purge(&db, "bob", due).unwrap(),
+            Some(PurgeStage::Started)
+        );
+        while let Some(stage) = advance_purge(&db, "alice", due).unwrap() {
+            if stage == PurgeStage::Purged {
+                break;
+            }
+        }
+        assert!(load_departure(&db, "alice").unwrap().is_some(), "tombstone");
+        assert_eq!(warned(&db, None, due + 1), ["bob"]);
+        assert_eq!(warned(&db, Some("dev-1"), due + 1), ["bob"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn purge_warning_routes_admin_sees_all_a_device_its_own() {
+        let lab = lab(None, 1_000);
+        let (admin_id, admin_key) = lab.pair(20, &[StationPermission::StationAdmin]);
+        let (crew_id, crew_key) = lab.pair(21, &[StationPermission::StationStatusRead]);
+        let (other_id, other_key) = lab.pair(22, &[]);
+        let perms = [AccountPermission::ContextRead];
+        store_grant(&lab.db, &crew_id, "alice", &perms, 1_000).unwrap();
+        store_grant(&lab.db, &other_id, "bob", &perms, 1_000).unwrap();
+        set_departure(&lab.db, "alice", 2_000, Some(7), "admin", 1_000).unwrap();
+        set_departure(&lab.db, "bob", 2_000, Some(7), "admin", 1_000).unwrap();
+
+        // After departure, inside the warning: alice's grants authorize
+        // nothing, but her device still gets the warning.
+        let now = 2_000 + DAY;
+        lab.clock.store(now, Ordering::SeqCst);
+        let admin = lab.login(&admin_id, &admin_key);
+        let crew = lab.login(&crew_id, &crew_key);
+        let other = lab.login(&other_id, &other_key);
+        assert!(lab
+            .state
+            .auth
+            .authenticate(&crew, now)
+            .unwrap()
+            .require_account("alice", AccountPermission::ContextRead)
+            .is_err());
+
+        let accounts = |v: &serde_json::Value| -> Vec<String> {
+            v["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["account_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let all = |h: HeaderMap| all_purge_warnings(State(lab.state.clone()), h);
+        let own = |h: HeaderMap| own_purge_warnings(State(lab.state.clone()), h);
+
+        let (status, v) = body(all(admin.clone()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["warning_days"], 7);
+        assert_eq!(accounts(&v), ["alice", "bob"]);
+        assert_eq!(v["accounts"][0]["unsynced_items"], "unknown");
+        assert_eq!(v["accounts"][0]["purge_at_unix"], 2_000 + 7 * DAY);
+        // A device without station_admin cannot read the full list.
+        assert_eq!(all(crew.clone()).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            all(HeaderMap::new()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let (status, v) = body(own(crew).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(accounts(&v), ["alice"]);
+        let (_, v) = body(own(other).await).await;
+        assert_eq!(accounts(&v), ["bob"]);
+        // The admin's device holds no grant: its own list is empty.
+        let (_, v) = body(own(admin).await).await;
+        assert!(accounts(&v).is_empty());
+        assert_eq!(
+            own(HeaderMap::new()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     // ------------------------------------------------------------ restore
