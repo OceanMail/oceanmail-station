@@ -209,6 +209,12 @@ approval.
 
 Each newly approved item's trail records the rule and the caller as `actor`.
 
+Stored rules that no longer decode make `GET` answer `503`, but a valid `PUT`
+still replaces them (station #578). The store records the change with the
+old value as
+`{"unreadable": "<decode error>", "bytes": N, "sha256": "<hex>"}`. That
+describes the stored text without copying it.
+
 **Known gap:** a rule change that approves nothing leaves no evidence entry,
 because the store's trail is per item. Recording rule changes themselves
 needs a store change (#169's files; #317).
