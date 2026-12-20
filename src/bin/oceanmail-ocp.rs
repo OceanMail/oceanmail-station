@@ -2615,6 +2615,10 @@ struct AdmitState {
     /// session checks and raised by each relay item it takes; `Err` when
     /// the store could not be read.
     relay_held: Option<Result<u64, String>>,
+    /// Station #525: the relay items refused for the relay share before
+    /// (`state/relay-refused.json`), read on the first offer this session
+    /// checks while the share is on.
+    remembered: Option<BTreeSet<String>>,
 }
 
 /// Bytes of relay mail the Station holds (station #211), where it sits:
@@ -2722,6 +2726,7 @@ impl<'a> Admission<'a> {
                 offered: Vec::new(),
                 refused: Vec::new(),
                 relay_held: None,
+                remembered: None,
             }),
         }
     }
@@ -2789,6 +2794,10 @@ impl<'a> Admission<'a> {
         }
         let fp = hex(&e.fp);
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(why) = self.still_no_room(&mut st, e, &fp) {
+            st.refused.push((fp, e.size, why));
+            return false;
+        }
         let view = st.view.get_or_insert_with(|| {
             let held = held_inbound(self.spool, self.store)
                 .map_err(|e| format!("cannot read the inbound store ({e})"))?;
@@ -2866,6 +2875,36 @@ impl<'a> Admission<'a> {
         }
     }
 
+    /// Station #525: the relay share reason for an item refused for it
+    /// before, while the share still has no room for its size, so the
+    /// sender is refused before WANT and does not send it again only for
+    /// [`Self::check`] to drop it. Once the share has room, `None`: the item
+    /// is wanted and checked again when it arrives. The item is not counted
+    /// here; [`Self::check`] counts it once it is complete. When the share
+    /// can't be read, `None` too: the check after arrival decides.
+    fn still_no_room(&self, st: &mut AdmitState, e: &wire::OfferEntry, fp: &str) -> Option<String> {
+        let cap = self.spool.limits.relay_bytes;
+        if cap == 0 {
+            return None;
+        }
+        let mem = st
+            .remembered
+            .get_or_insert_with(|| read_relay_refused(self.spool).into_iter().collect());
+        if !mem.contains(fp) {
+            return None;
+        }
+        let held = st.relay_held.get_or_insert_with(|| {
+            held_relay_bytes(self.spool, self.store, fp)
+                .map_err(|e| format!("cannot read the inbound store ({e})"))
+        });
+        match held {
+            Ok(n) if n.checked_add(e.size).is_none_or(|sum| sum > cap) => {
+                Some(format!("relay share ({cap} bytes)"))
+            }
+            _ => None,
+        }
+    }
+
     /// The line `finish` logs when it drops this session's admission
     /// records, or `None` when there is nothing to drop: a 0.3 session that
     /// ended before its OFFER admitted nothing (station #395).
@@ -2900,6 +2939,33 @@ impl<'a> Admission<'a> {
             }
         }
         self.record_refusals(direction);
+        self.remember_relay_refusals();
+    }
+
+    /// Station #525: remember this session's relay share refusals in
+    /// `state/relay-refused.json`, and forget the remembered items it
+    /// wanted (they are checked again when they arrive).
+    fn remember_relay_refusals(&self) {
+        if self.spool.limits.relay_bytes == 0 {
+            return;
+        }
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let add: Vec<String> = st
+            .refused
+            .iter()
+            .filter(|(_, _, why)| why.starts_with("relay share ("))
+            .map(|(fp, _, _)| fp.clone())
+            .collect();
+        let forget: Vec<String> = match &st.remembered {
+            Some(mem) => st
+                .offered
+                .iter()
+                .filter(|(fp, _)| mem.contains(fp))
+                .map(|(fp, _)| fp.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        update_relay_refused(self.spool, &add, &forget);
     }
 
     /// Log each refusal with its reason and append it to
@@ -2918,6 +2984,86 @@ impl<'a> Admission<'a> {
                     "status": 2, "reason": why, "direction": direction}),
             );
         }
+    }
+}
+
+/// Most relay items remembered as refused for the relay share (station
+/// #525); the oldest are forgotten first. A forgotten item is wanted again
+/// and refused once more after it arrives, as before #525.
+const RELAY_REFUSED_MAX: usize = 512;
+
+/// Serializes the read-change-write of `state/relay-refused.json` between
+/// this process's sessions.
+static RELAY_REFUSED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn relay_refused_path(spool: &Spool) -> PathBuf {
+    spool.state().join("relay-refused.json")
+}
+
+/// The remembered relay share refusals, oldest first (station #525). Empty
+/// when there is no record, it can't be read, or it was written for other
+/// local domains: whether an item is relay mail depends on them.
+fn read_relay_refused(spool: &Spool) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(relay_refused_path(spool)) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    if v["local"] != serde_json::json!(spool.policy.local) {
+        return Vec::new();
+    }
+    v["fps"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Add `add` (as the newest) and drop `forget` from the remembered relay
+/// share refusals, keeping at most [`RELAY_REFUSED_MAX`]. The record is
+/// replaced whole (write and rename), so a crash leaves the old one or the
+/// new one. A failed write is logged: the memory only saves transfers.
+fn update_relay_refused(spool: &Spool, add: &[String], forget: &[String]) {
+    if add.is_empty() && forget.is_empty() {
+        return;
+    }
+    let _guard = RELAY_REFUSED_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let before = read_relay_refused(spool);
+    let mut fps: Vec<String> = before
+        .iter()
+        .filter(|f| !forget.contains(f) && !add.contains(f))
+        .cloned()
+        .collect();
+    for f in add {
+        if !fps.contains(f) {
+            fps.push(f.clone());
+        }
+    }
+    if fps.len() > RELAY_REFUSED_MAX {
+        fps.drain(..fps.len() - RELAY_REFUSED_MAX);
+    }
+    if fps == before {
+        return;
+    }
+    let path = relay_refused_path(spool);
+    let rec = serde_json::json!({"local": spool.policy.local, "fps": fps});
+    let tmp = spool
+        .state()
+        .join(format!(".relay-refused.{}.tmp", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        fs::create_dir_all(spool.state())?;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(format!("{rec}\n").as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        log("station", &format!("cannot write {} ({e})", path.display()));
     }
 }
 
@@ -6692,6 +6838,106 @@ mod inbound_limits_tests {
         let offered = |d: &[u8]| !sp.offers(&hex(&fingerprint(d))).is_empty();
         assert!(!offered(&big) && !offered(&s2), "refused: no offer kept");
         assert!(offered(&local) && offered(&s1));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #525 AC 1-3: an item refused for the relay share is
+    /// remembered and refused before WANT while the share has no room for
+    /// it, with the same reason; once there is room it is wanted again and
+    /// forgotten. The memory is a file, so a new session (or a restarted
+    /// Station) uses it.
+    #[test]
+    fn relay_share_refusal_is_remembered_until_there_is_room() {
+        let held = mail(&["x@far.test"], 400);
+        let cap = held.len() as u64 + 300;
+        let (mut sp, store) = local_spool("relay-mem", only(|l| l.relay_bytes = cap));
+        hold(&sp, &store, &held, "P");
+        let big = mail(&["y@far.test"], 400);
+        let local = mail(&["carol@here.test"], 400);
+        let fp = hex(&fingerprint(&big));
+
+        // Refused after arrival, as before #525, and remembered.
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&big)));
+        assert!(!adm.check(&entry(&big), &big));
+        adm.finish("answered", true);
+        assert_eq!(read_relay_refused(&sp), vec![fp.clone()]);
+
+        // Offered again: refused before WANT, same reason; local mail
+        // and other relay items that fit are not affected.
+        let small = mail(&["z@far.test"], 10);
+        assert!((held.len() + small.len()) as u64 <= cap);
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(!adm.admit(&entry(&big)), "remembered: refused before WANT");
+        assert!(adm.admit(&entry(&local)));
+        assert!(adm.admit(&entry(&small)));
+        adm.finish("answered", true);
+        let r = refused(&sp);
+        assert_eq!(r.len(), 2, "{r:?}");
+        for x in &r {
+            assert_eq!(x["fp"], fp);
+            assert_eq!(x["reason"], format!("relay share ({cap} bytes)"));
+        }
+        assert_eq!(read_relay_refused(&sp), vec![fp.clone()]);
+
+        // Not committed (0.3 OFFER never authenticated): nothing changes.
+        sp.limits.relay_bytes = cap + big.len() as u64;
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&big)), "the share has room now");
+        adm.finish("answered", false);
+        assert_eq!(read_relay_refused(&sp), vec![fp.clone()]);
+
+        // Room: wanted again, and forgotten once the session commits.
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&big)));
+        assert!(adm.check(&entry(&big), &big));
+        adm.finish("answered", true);
+        assert!(read_relay_refused(&sp).is_empty());
+        assert_eq!(refused(&sp).len(), 2);
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #525 AC 3: the memory is bounded (oldest forgotten first),
+    /// and a record written for other local domains is not used.
+    #[test]
+    fn relay_share_memory_is_bounded_and_tied_to_local_domains() {
+        let (mut sp, _store) = local_spool("relay-mem-bound", only(|l| l.relay_bytes = 1000));
+        let fps: Vec<String> = (0..RELAY_REFUSED_MAX + 10)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        update_relay_refused(&sp, &fps[..RELAY_REFUSED_MAX], &[]);
+        assert_eq!(read_relay_refused(&sp).len(), RELAY_REFUSED_MAX);
+        update_relay_refused(&sp, &fps[RELAY_REFUSED_MAX..], &[]);
+        let kept = read_relay_refused(&sp);
+        assert_eq!(kept.len(), RELAY_REFUSED_MAX);
+        assert_eq!(kept[0], fps[10], "the oldest go first");
+        assert_eq!(kept.last(), fps.last());
+        // Refused again: moves to the newest, not kept twice.
+        update_relay_refused(&sp, &[fps[10].clone()], &[]);
+        let kept = read_relay_refused(&sp);
+        assert_eq!(
+            (kept.len(), kept.last()),
+            (RELAY_REFUSED_MAX, Some(&fps[10]))
+        );
+        update_relay_refused(&sp, &[], &[fps[10].clone()]);
+        assert_eq!(read_relay_refused(&sp).len(), RELAY_REFUSED_MAX - 1);
+        assert!(!sp.state().read_dir().unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+
+        // Other local domains: an item may be local mail now.
+        let argv: Vec<String> = ["--local-domains", "here.test,far.test"]
+            .map(String::from)
+            .to_vec();
+        sp.policy = DeliveryPolicy::from_args(&Args::parse(&argv).unwrap()).unwrap();
+        assert!(read_relay_refused(&sp).is_empty());
+        // A broken record is no memory, not an error.
+        fs::write(relay_refused_path(&sp), "{not json").unwrap();
+        assert!(read_relay_refused(&sp).is_empty());
+        update_relay_refused(&sp, &[fps[0].clone()], &[]);
+        assert_eq!(read_relay_refused(&sp), vec![fps[0].clone()]);
         let _ = fs::remove_dir_all(&sp.root);
     }
 
