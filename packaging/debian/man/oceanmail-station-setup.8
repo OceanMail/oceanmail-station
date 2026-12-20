@@ -7,7 +7,10 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .I NAME
 .B \-\-mail-domain
 .I DOMAIN
-.RB [ \-\-submission ]
+.RB [ \-\-submission
+.RB [ \-\-submission-lan
+.IR IP " |"
+.BR \-\-no-submission-lan ]]
 .RB [ \-\-force ]
 .br
 .B oceanmail-station-setup
@@ -15,7 +18,10 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .I BOAT
 .B \-\-mail-domain
 .I DOMAIN
-.RB [ \-\-submission ]
+.RB [ \-\-submission
+.RB [ \-\-submission-lan
+.IR IP " |"
+.BR \-\-no-submission-lan ]]
 .RB [ \-\-force ]
 .br
 .B oceanmail-station-setup \-\-suggest-name
@@ -31,7 +37,9 @@ path through
 .BR oceanmail-ocp.service .
 .PP
 Run it as root.
-Postfix listens on loopback only; LAN submission is not configured.
+Postfix listens on loopback only, unless
+.B \-\-submission-lan
+adds a submission listener on the vessel network.
 .SH OPTIONS
 .TP
 .BI \-\-grid-name " NAME"
@@ -71,6 +79,33 @@ for later runs.
 Programs that use
 .BR sendmail (1)
 are not affected.
+.TP
+.BI \-\-submission-lan " IP"
+With
+.BR \-\-submission :
+also listen for submission on
+.IR IP :587,
+the Station's IPv4 address on the vessel network, for crew devices.
+0.0.0.0, loopback, broadcast and an address this host does not have are
+refused.
+STARTTLS is required before anything else and AUTH is offered only after
+it, TLS 1.2 or later.
+The certificate is issued by the Station CA that crew devices pin for
+pairing, for
+.I IP
+and the
+.B OCEANMAIL_TLS_SANS
+names, and is re-issued on every run.
+That CA exists once the Station service has started with
+.B OCEANMAIL_LAN_TLS_BIND
+set; until then setup stops and changes nothing.
+Kept in
+.I station.conf
+for later runs.
+.TP
+.B \-\-no-submission-lan
+Remove the LAN submission listener and its certificate.
+SMTP AUTH on loopback stays as it is.
 .TP
 .B \-\-force
 The Grid name is meant to stay fixed after setup.
@@ -113,10 +148,16 @@ the Dovecot auth socket Postfix uses.
 With
 .BR \-\-submission :
 which login may send from which address.
+.TP
+.I /etc/postfix/oceanmail-submission-lan.pem
+With
+.BR \-\-submission-lan :
+the listener's key and certificate chain, readable by root only.
 .SH EXAMPLES
 .nf
 oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example
 oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example \-\-submission
+oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example \-\-submission \-\-submission-lan 192.168.4.1
 oceanmail-station-setup \-\-suggest-name "Sea Witch"
 .fi
 .SH SEE ALSO
