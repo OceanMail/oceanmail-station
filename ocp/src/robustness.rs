@@ -53,7 +53,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     task::{Context, Poll},
     time::Duration,
@@ -1055,6 +1055,9 @@ async fn link_cut_at_every_byte_v03() {
 struct ReadCount {
     reads: AtomicU64,
     bytes: AtomicU64,
+    /// The bytes read, in order, and the stream offset after each read
+    /// (issue #594: frame shapes and tag splits at 0.3).
+    seen: Mutex<(Vec<u8>, Vec<usize>)>,
 }
 
 /// A reader that hands over at most 1..=`max` bytes per read, the limit
@@ -1095,12 +1098,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for Chunky<R> {
         let res = Pin::new(&mut this.inner).poll_read(cx, &mut part);
         if let Poll::Ready(r) = res {
             let got = part.filled().len();
-            buf.advance(got);
-            this.limit = 0;
             if got > 0 {
                 this.count.reads.fetch_add(1, Ordering::Relaxed);
                 this.count.bytes.fetch_add(got as u64, Ordering::Relaxed);
+                let mut seen = this.count.seen.lock().unwrap();
+                seen.0.extend_from_slice(part.filled());
+                let at = seen.0.len();
+                seen.1.push(at);
             }
+            buf.advance(got);
+            this.limit = 0;
             return Poll::Ready(r);
         }
         Poll::Pending
@@ -1122,8 +1129,10 @@ struct Outcome {
     c_item_bytes_sent: u64,
     c_peer_offered: usize,
     c_wanted: usize,
+    c_peer_auth: PeerAuthStatus,
     r_version: Option<(u8, u8)>,
     r_end: SessionEnd,
+    r_peer_auth: PeerAuthStatus,
     r_custody_given: Vec<super::session::CustodyEvent>,
     r_outbound_custody: Vec<Option<CustodyStatus>>,
     r_item_bytes_sent: u64,
@@ -1142,12 +1151,13 @@ fn stored(store: &ItemStore) -> Vec<(wire::Fingerprint, Vec<u8>)> {
     v
 }
 
-/// One two-way 0.2 session over an in-memory link, each side's reader
-/// split as given. Returns the outcome, the PROGRESS frames each side sent
+/// One two-way session over an in-memory link (0.2 or 0.3 as `cfgs` says),
+/// each side's reader split as given. Returns the outcome, the PROGRESS frames each side sent
 /// (caller, responder) and the per-side read counts. How many PROGRESS
 /// frames go out depends on how often a receiver gets to look at its link,
 /// so they are not part of the outcome.
 async fn split_session(
+    cfgs: &Cfgs,
     up_items: &[OutItem],
     down_items: &[OutItem],
     caller_split: Split,
@@ -1161,9 +1171,9 @@ async fn split_session(
         ItemStore::open_unsynced(&cd).unwrap(),
         ItemStore::open_unsynced(&rd).unwrap(),
     );
-    let mut ccfg = CallerConfig::new("BOAT", 1, false);
+    let mut ccfg = cfgs.c.clone();
     ccfg.progress_every = progress;
-    let mut rcfg = ResponderConfig::new("SHORE", 1, false);
+    let mut rcfg = cfgs.r.clone();
     rcfg.progress_every = progress;
     let (a, b) = duplex(1 << 16);
     let (ar, aw) = split(a);
@@ -1235,8 +1245,10 @@ async fn split_session(
         c_item_bytes_sent: c.item_bytes_sent,
         c_peer_offered: c.peer_offered,
         c_wanted: c.wanted_from_peer,
+        c_peer_auth: c.peer_auth,
         r_version: r.version,
         r_end: r.end,
+        r_peer_auth: r.peer_auth,
         r_custody_given: r.custody_given,
         r_outbound_custody: r.outbound_custody,
         r_item_bytes_sent: r.item_bytes_sent,
@@ -1273,8 +1285,9 @@ async fn link_delivers_bytes_in_small_pieces() {
 
     // PROGRESS off (the default interval) and on every ITEM, so small
     // PROGRESS frames are split too while ITEMs flow the other way.
+    let cfgs = Cfgs::v02();
     for progress in [super::session::DEFAULT_PROGRESS_EVERY, Duration::ZERO] {
-        let (clean, _, _, _) = split_session(&up, &down, None, None, progress).await;
+        let (clean, _, _, _) = split_session(&cfgs, &up, &down, None, None, progress).await;
         assert_eq!(clean.c_version, Some((0, 2)));
         assert_eq!(clean.r_version, Some((0, 2)));
         assert_eq!(clean.c_end, SessionEnd::Complete);
@@ -1306,7 +1319,7 @@ async fn link_delivers_bytes_in_small_pieces() {
                 let c_split = cs.then_some((seed, max));
                 let r_split = rs.then_some((seed ^ 0xFFFF, max));
                 let (got, sent, cc, rc) =
-                    split_session(&up, &down, c_split, r_split, progress).await;
+                    split_session(&cfgs, &up, &down, c_split, r_split, progress).await;
                 let what = format!("max {max}, caller {c_split:?}, responder {r_split:?}");
                 assert_eq!(got, clean, "{what}");
                 if progress == Duration::ZERO {
@@ -1330,6 +1343,155 @@ async fn link_delivers_bytes_in_small_pieces() {
             }
         }
     }
+}
+
+/// Tags in what one side read (`seen`: bytes and the offset after each
+/// read) that a read boundary falls inside, and the frame shapes (type,
+/// end) of those bytes. `untagged`: as for [`tagged_frames`].
+fn tag_splits(seen: &(Vec<u8>, Vec<usize>), untagged: usize) -> (usize, Vec<(u8, usize)>) {
+    let frames = tagged_frames(&seen.0, untagged);
+    assert_eq!(
+        frames.last().map_or(0, |f| f.2),
+        seen.0.len(),
+        "read stream ends mid-frame"
+    );
+    let mut split = 0;
+    for (i, f) in frames.iter().enumerate() {
+        if i < untagged || f.0 == wire::ERROR {
+            continue;
+        }
+        let tag = f.2 - wire::TAG_LEN..f.2;
+        if seen.1.iter().any(|&e| e > tag.start && e < tag.end) {
+            split += 1;
+        }
+    }
+    (split, frames.iter().map(|f| (f.0, f.2)).collect())
+}
+
+// Issue #594 (gate AUTH-3 / OCP-2): the small-reads test in an
+// authenticated 0.3 session. A tag, a HELLO with its handshake fields and a
+// whole-read ITEM can each arrive split across reads; the session must end
+// as the unsplit one does.
+#[tokio::test]
+async fn link_delivers_bytes_in_small_pieces_v03() {
+    let mut rng = Rng(0x0CEA_11A1_5EED_0594);
+    let mk = |rng: &mut Rng, n| OutItem {
+        data: rng.bytes(n),
+        band: 1,
+        sealed: false,
+    };
+    // As in the 0.2 test: more than one ITEM chunk, a short one and a
+    // 1-byte one, each way.
+    let up = vec![mk(&mut rng, 8_500), mk(&mut rng, 300), mk(&mut rng, 1)];
+    let down = vec![mk(&mut rng, 8_300), mk(&mut rng, 9), mk(&mut rng, 1_000)];
+    let fps = |its: &[OutItem]| {
+        let mut v: Vec<_> = its
+            .iter()
+            .map(|i| (wire::fingerprint(&i.data), i.data.clone()))
+            .collect();
+        v.sort();
+        v
+    };
+    let keys = temp_dir("split03-keys");
+    let cfgs = Cfgs::v03(&keys);
+    let (Some(ck), Some(rk)) = (&cfgs.c.link_keys, &cfgs.r.link_keys) else {
+        unreachable!()
+    };
+    let (c_auth, r_auth) = (
+        PeerAuthStatus::Authenticated {
+            key_id: rk.key_id().to_string(),
+        },
+        PeerAuthStatus::Authenticated {
+            key_id: ck.key_id().to_string(),
+        },
+    );
+    // What the caller reads is the down stream, the responder the up one.
+    let (td, tu) = (
+        cfgs.untagged(Dir::Down).unwrap(),
+        cfgs.untagged(Dir::Up).unwrap(),
+    );
+
+    let mut tags_split = 0;
+    for progress in [super::session::DEFAULT_PROGRESS_EVERY, Duration::ZERO] {
+        let (clean, _, ccc, rcc) = split_session(&cfgs, &up, &down, None, None, progress).await;
+        assert_eq!(clean.c_version, Some((0, 3)));
+        assert_eq!(clean.r_version, Some((0, 3)));
+        assert_eq!(clean.c_end, SessionEnd::Complete);
+        assert_eq!(clean.r_end, SessionEnd::Complete);
+        assert_eq!(clean.c_peer_auth, c_auth);
+        assert_eq!(clean.r_peer_auth, r_auth);
+        assert!(clean
+            .c_custody
+            .iter()
+            .all(|s| *s == Some(CustodyStatus::Stored)));
+        assert!(clean
+            .r_outbound_custody
+            .iter()
+            .all(|s| *s == Some(CustodyStatus::Stored)));
+        assert_eq!(clean.r_store, fps(&up));
+        assert_eq!(clean.c_store, fps(&down));
+        let shape_down = tag_splits(&ccc.seen.lock().unwrap(), td).1;
+        let shape_up = tag_splits(&rcc.seen.lock().unwrap(), tu).1;
+
+        let mut seed = 0x594_0000_u64;
+        for max in [1usize, 3, 7, 17, 64, 1000] {
+            // As in the 0.2 test: one side split, then both, except max 1
+            // and the PROGRESS-on pass, which run both sides split only.
+            let one_side = max > 1 && progress != Duration::ZERO;
+            let sides: &[(bool, bool)] = if one_side {
+                &[(true, false), (false, true), (true, true)]
+            } else {
+                &[(true, true)]
+            };
+            for &(cs, rs) in sides {
+                seed += 1;
+                let c_split = cs.then_some((seed, max));
+                let r_split = rs.then_some((seed ^ 0xFFFF, max));
+                let (got, sent, cc, rc) =
+                    split_session(&cfgs, &up, &down, c_split, r_split, progress).await;
+                let what = format!("max {max}, caller {c_split:?}, responder {r_split:?}");
+                assert_eq!(got, clean, "{what}");
+                let (c_tags, got_down) = tag_splits(&cc.seen.lock().unwrap(), td);
+                let (r_tags, got_up) = tag_splits(&rc.seen.lock().unwrap(), tu);
+                if progress == Duration::ZERO {
+                    assert!(sent.0 > 0 && sent.1 > 0, "{what}: PROGRESS sent {sent:?}");
+                } else {
+                    // Fresh ephemeral keys each session: the bytes differ,
+                    // the frames do not. (With PROGRESS on, how many go out
+                    // depends on the reads, so only this pass compares.)
+                    assert_eq!(sent, (0, 0), "{what}");
+                    assert_eq!(got_down, shape_down, "{what}: frames down");
+                    assert_eq!(got_up, shape_up, "{what}: frames up");
+                }
+                tags_split += c_tags + r_tags;
+                if max == 1 {
+                    // Byte-at-a-time reads split every tag that was read.
+                    let tagged = |shape: &[(u8, usize)], untagged: usize| {
+                        shape
+                            .iter()
+                            .skip(untagged)
+                            .filter(|f| f.0 != wire::ERROR)
+                            .count()
+                    };
+                    assert_eq!(c_tags, tagged(&got_down, td), "{what}: tags down");
+                    assert_eq!(r_tags, tagged(&got_up, tu), "{what}: tags up");
+                }
+                for (on, count) in [(cs, &cc), (rs, &rc)] {
+                    let reads = count.reads.load(Ordering::Relaxed);
+                    let bytes = count.bytes.load(Ordering::Relaxed);
+                    assert!(bytes > 8_300, "{what}: {bytes} bytes read");
+                    if on {
+                        assert!(reads * max as u64 >= bytes, "{what}");
+                        if max == 1 {
+                            assert_eq!(reads, bytes, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(tags_split > 0, "no read split a tag");
+    let _ = std::fs::remove_dir_all(&keys);
 }
 
 // --- Damaged authenticated 0.3 sessions (issue #589) -------------------------
