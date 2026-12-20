@@ -3115,7 +3115,9 @@ impl<'a> Admission<'a> {
 const RELAY_REFUSED_MAX: usize = 512;
 
 /// Serializes the read-change-write of `state/relay-refused.json` between
-/// this process's sessions.
+/// this process's sessions. Another process on the same spool (a manual
+/// `call` beside the daemon) is not covered: one of two racing updates can
+/// be lost, which costs only a re-send (station #612).
 static RELAY_REFUSED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn relay_refused_path(spool: &Spool) -> PathBuf {
@@ -3148,7 +3150,9 @@ fn read_relay_refused(spool: &Spool) -> Vec<String> {
 /// Add `add` (as the newest) and drop `forget` from the remembered relay
 /// share refusals, keeping at most [`RELAY_REFUSED_MAX`]. The record is
 /// replaced whole (write and rename), so a crash leaves the old one or the
-/// new one. A failed write is logged: the memory only saves transfers.
+/// new one, and `state/` is fsynced after the rename so the new one
+/// survives a power cut (station #612). A failed write or directory sync is
+/// logged: the memory only saves transfers.
 fn update_relay_refused(spool: &Spool, add: &[String], forget: &[String]) {
     if add.is_empty() && forget.is_empty() {
         return;
@@ -3186,7 +3190,26 @@ fn update_relay_refused(spool: &Spool, add: &[String], forget: &[String]) {
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         log("station", &format!("cannot write {} ({e})", path.display()));
+        return;
     }
+    // The rename is in place; without this a power cut can bring the old
+    // record back.
+    if let Err(e) = sync_relay_refused_dir(&spool.state()) {
+        log(
+            "station",
+            &format!(
+                "cannot sync {} after writing {} ({e})",
+                spool.state().display(),
+                path.display()
+            ),
+        );
+    }
+}
+
+/// fsync the directory that holds `relay-refused.json`, so its rename is
+/// durable (station #612).
+fn sync_relay_refused_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
 }
 
 /// Whether a session's admission records may be written (station #377): at
@@ -7060,6 +7083,17 @@ mod inbound_limits_tests {
         assert!(read_relay_refused(&sp).is_empty());
         update_relay_refused(&sp, &[fps[0].clone()], &[]);
         assert_eq!(read_relay_refused(&sp), vec![fps[0].clone()]);
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #612: after the rename, `state/` itself is synced; a
+    /// directory that can't be opened is an error for the caller to log.
+    #[test]
+    fn relay_share_memory_syncs_its_directory() {
+        let (sp, _store) = local_spool("relay-mem-sync", only(|l| l.relay_bytes = 1000));
+        update_relay_refused(&sp, &[format!("{:064x}", 1)], &[]);
+        assert!(sync_relay_refused_dir(&sp.state()).is_ok());
+        assert!(sync_relay_refused_dir(&sp.root.join("no-such-dir")).is_err());
         let _ = fs::remove_dir_all(&sp.root);
     }
 
