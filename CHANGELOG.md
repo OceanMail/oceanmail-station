@@ -85,6 +85,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - `scheduling_harness`: scripted OCP session start, link drop with partial custody, and resume from the stored offset, reported as OCP custody outcomes; enqueue is idempotent so a resume never queues a duplicate payload (station #160). Simulation only, not wired into the daemon (#21).
 - Device pairing: `oceanmail-device-pairing list` shows each device's `key_fingerprint` (SHA-256 of the public key, grouped hex), and the `device_paired` event records that fingerprint, where the request arrived (`loopback` or `lan_tls`, with the peer address) and who created the code. (#141)
 - Device pairing: `GET /api/v1/devices` returns each device's `key_fingerprint` and its recorded pairing source (`pairing`: `source`, `peer`, `code_created_by`, or `null` for devices paired before #141), like the console `list`. Both list a device whose stored permissions do not parse, with `permissions: null`; it stays unusable. (#192)
+- The queue observer route says when the observer has gone stale (station #174): `GET /api/v1/queues/outbound/observer` gains `last_success_age_seconds` (null before the first successful poll) and `stale`, true after more than 3 poll intervals with no successful poll, counted from start when none has succeeded. Both are worked out when the route is read. The other fields are unchanged.
 
 ### Removed
 
