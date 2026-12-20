@@ -1083,6 +1083,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_rules_replaces_unreadable_stored_rules() {
+        // Station #578: bad stored rules made GET and PUT answer 503; a
+        // valid PUT now replaces them, and GET works again.
+        let lab = lab().await;
+        lab.connection()
+            .execute(
+                "INSERT INTO delivery_approval_rules (account_id, rules_json) \
+                 VALUES ('alice', 'not json')",
+                [],
+            )
+            .unwrap();
+        let path = "/api/v1/accounts/alice/approval-rules";
+        let (status, _) = lab.call("GET", path, Some(TOKEN_ALICE), None).await;
+        assert_eq!(status, 503);
+        let (status, _) = lab
+            .call("PUT", path, Some(TOKEN_ALICE), Some(RULES_SIZE))
+            .await;
+        assert_eq!(status, 200);
+        let (status, v) = lab.call("GET", path, Some(TOKEN_ALICE), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(v["rules"]["message_under_size_limit"], true);
+        let changes = store::policy_changes(&lab.connection(), "alice").unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].old["bytes"], 8);
+    }
+
+    #[tokio::test]
     async fn rules_round_trip_and_put_lists_newly_approved_items() {
         let lab = lab().await;
         lab.register("alice", FP1, "x@y.test", 500); // under the 10 000 limit
