@@ -77,6 +77,7 @@
 //!                       [--local-domains D[,D...]] [--accept-rcpt-domains D[,D...]|*]
 //!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
 //!                       [--approval-db PATH]
+//!                       [--relay-retry-s 43200] [--relay-unconfirmed-s 259200]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
@@ -120,6 +121,13 @@
 //!     logs a count per peer: a crash between the write and the rename
 //!     leaves one behind (station #131). A younger one is left alone, as
 //!     `enqueue` may still be writing it.
+//!     Relay retention (station #117): at start and every 10 minutes while
+//!     idle, a relay copy (in SPOOL/sent/PEER after custody went onward, or
+//!     still queued in SPOOL/out/PEER) older than --relay-unconfirmed-s
+//!     (default 3 days) is deleted and logged in
+//!     SPOOL/state/relay-retention.jsonl. Only mail this Station received
+//!     over OCP and handed to Postfix, with no local recipient or sender, is
+//!     ever deleted; see docs/OCP_RUST.md.
 //!
 //! oceanmail-ocp mercury-check [MERCURY]   (default /usr/bin/mercury)
 //!     Station #205: compare the Mercury binary with the Station's pin
@@ -139,15 +147,20 @@
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::ocp::keydir::LabMode;
 use oceanmail_station::ocp::{
+    relay_retention::{
+        Action as RetentionAction, Event as RetentionEvent, LogEntry, Origin, RelayRetention,
+        RetentionPolicy, Timestamp, WharfConfirmations,
+    },
     session::{
         self, CallerConfig, CallerReport, Inbox, LinkSignals, OutItem, ResponderConfig,
         ResponderReport, SessionEnd,
     },
     store::ItemStore,
-    tnc, wire,
+    tnc,
+    wire::{self, Fingerprint},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -3300,6 +3313,299 @@ fn sweep_stale_enqueue_tmp(spool: &Spool, max_age: Duration) -> Vec<(String, usi
     swept
 }
 
+/// Station #117: how often the Station applies relay retention while idle.
+const RELAY_RETENTION_EVERY: Duration = Duration::from_secs(600);
+
+/// Station #117: the relay retention policy from `--relay-retry-s` and
+/// `--relay-unconfirmed-s` (defaults 12 h and 3 d, OMail object spec §7,
+/// gate STO-4). Refused at start when the limit is not longer than one
+/// retry interval (`RetentionPolicy::validate`).
+fn relay_retention_policy(a: &Args) -> Result<RetentionPolicy, String> {
+    let d = RetentionPolicy::default();
+    let policy = RetentionPolicy {
+        retry_interval: Duration::from_secs(a.num("relay-retry-s", d.retry_interval.as_secs())?),
+        unconfirmed_limit: Duration::from_secs(
+            a.num("relay-unconfirmed-s", d.unconfirmed_limit.as_secs())?,
+        ),
+        young_mail: d.young_mail,
+    };
+    policy
+        .validate()
+        .map_err(|e| format!("--relay-retry-s / --relay-unconfirmed-s: {e}"))?;
+    Ok(policy)
+}
+
+/// Wharf confirmations as the Station receives them today: none. Their
+/// format is GRID-6, still open (station #117 criterion 2), so nothing in
+/// the Station produces one yet and every relay copy runs to the
+/// unconfirmed limit.
+struct NoWharfConfirmations;
+
+impl WharfConfirmations for NoWharfConfirmations {
+    fn take_confirmed(&mut self) -> Vec<Fingerprint> {
+        Vec::new()
+    }
+}
+
+/// One relay copy found by [`relay_retention_sweep`].
+struct RelayCopy {
+    peer: String,
+    /// `sent`: custody given onward, kept for Wharf confirmation. `out`:
+    /// still queued, never handed off.
+    place: &'static str,
+    name: String,
+    path: PathBuf,
+    bytes: u64,
+    enqueued_at: u64,
+    message_id: Option<String>,
+}
+
+/// The Message-IDs of the items this Station handed to Postfix
+/// (`state/handed-to-postfix.jsonl`): mail that came in over OCP. Only an
+/// onward item whose Message-ID is here counts as relayed for deletion.
+fn handed_message_ids(spool: &Spool) -> std::io::Result<HashSet<String>> {
+    let text = match fs::read_to_string(spool.state().join("handed-to-postfix.jsonl")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    Ok(text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| v["message_id"].as_str().map(str::to_string))
+        .collect())
+}
+
+/// Station #117 (gate STO-4, OMail object spec §7): apply relay retention to
+/// the relay copies this Station holds for someone else, at time `now`
+/// (Unix seconds; tests inject it).
+///
+/// A relay copy is an item in `SPOOL/sent/PEER` (custody given onward: the
+/// hand-off is its `custody-received.jsonl` record, and the copy is kept
+/// for Wharf confirmation) or still queued in `SPOOL/out/PEER`. Its 3-day
+/// clock starts when Postfix queued it onward (the time in its name). A copy
+/// the Wharf confirms is deleted at once and logged `confirmed_at_wharf`;
+/// one past the unconfirmed limit is deleted and logged
+/// `deleted_unconfirmed`. Each deletion is logged in
+/// `state/relay-retention.jsonl` before the file goes, and the log stays.
+///
+/// Never local mail (criterion 6, a hard rule). An item is deleted only when
+/// all of these hold:
+/// - the Station knows its local domains (otherwise nothing is swept);
+/// - it has no local recipient and its envelope sender is outside the local
+///   domains (the relay share's test, #211);
+/// - its Message-ID is one this Station handed to Postfix after receiving
+///   it over OCP (`handed-to-postfix.jsonl`), so mail written here is never
+///   taken for relay mail, whatever its sender. An item with no Message-ID
+///   is kept.
+///
+/// Retries need nothing from here: the Station offers every queued item at
+/// each call, and a peer pulls them at each of its own calls.
+fn relay_retention_sweep(
+    spool: &Spool,
+    policy: &RetentionPolicy,
+    wharf: &mut impl WharfConfirmations,
+    now: u64,
+) -> std::io::Result<Vec<LogEntry>> {
+    if spool.policy.local.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut confirmed = wharf.take_confirmed();
+    let limit = policy.unconfirmed_limit.as_secs();
+    // Only a copy old enough to expire, or any copy when the Wharf has
+    // confirmed something, is read.
+    let mut candidates = Vec::new();
+    // Peers under out/ and under sent/: a peer removed from out/ may still
+    // have relay copies in sent/.
+    let mut peers: BTreeSet<String> = spool.peers().into_iter().collect();
+    if let Ok(d) = fs::read_dir(spool.root.join("sent")) {
+        for e in d.filter_map(|e| e.ok()) {
+            if let Ok(n) = e.file_name().into_string() {
+                if valid_peer(&n) && e.file_type().is_ok_and(|t| t.is_dir()) {
+                    peers.insert(n);
+                }
+            }
+        }
+    }
+    for peer in peers {
+        for (place, dir) in [("sent", spool.sent(&peer)), ("out", spool.out(&peer))] {
+            let entries = match fs::read_dir(&dir) {
+                Ok(d) => d,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let Some(enqueued_at) = enqueued_at_unix(&name) else {
+                    continue;
+                };
+                if confirmed.is_empty() && now.saturating_sub(enqueued_at) < limit {
+                    continue;
+                }
+                candidates.push((peer.clone(), place, name, entry.path(), enqueued_at));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let handed = handed_message_ids(spool)?;
+    let mut copies: BTreeMap<Fingerprint, Vec<RelayCopy>> = BTreeMap::new();
+    let mut retention = RelayRetention::new(*policy).map_err(std::io::Error::other)?;
+    for (peer, place, name, path, enqueued_at) in candidates {
+        let data = match fs::read(&path) {
+            Ok(d) => d,
+            // Sent and moved, or deleted, since the listing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let Some((sender, rcpts, msg)) = (match parse_mail_item(&data) {
+            Ok(m) => Some(m),
+            Err(MailItemError::Bad(_)) => None,
+            Err(MailItemError::Retry(e)) => {
+                return Err(std::io::Error::other(format!(
+                    "cannot classify {} now ({e})",
+                    path.display()
+                )))
+            }
+        }) else {
+            continue;
+        };
+        let local_sender = addr_domain(&sender).is_some_and(|d| spool.policy.local.contains(&d));
+        let message_id = message_id(&msg);
+        let relayed = !local_sender
+            && !spool.policy.has_local_rcpt(&rcpts)
+            && message_id.as_ref().is_some_and(|id| handed.contains(id));
+        if !relayed {
+            continue;
+        }
+        let fp = oceanmail_station::ocp::wire::fingerprint(&data);
+        let received = Timestamp(enqueued_at);
+        retention.admit(fp, Origin::Relayed, received);
+        if place == "sent" {
+            retention.handed_off(fp, &peer, received);
+        }
+        copies.entry(fp).or_default().push(RelayCopy {
+            peer,
+            place,
+            name,
+            path,
+            bytes: data.len() as u64,
+            enqueued_at,
+            message_id,
+        });
+    }
+    // Confirmations for items not held here (or local mail) do nothing.
+    confirmed.retain(|fp| copies.contains_key(fp));
+    let mut source = FixedConfirmations(confirmed);
+    let mut actions = retention.apply_confirmations(&mut source, Timestamp(now));
+    actions.extend(
+        retention
+            .tick(Timestamp(now))
+            .into_iter()
+            .filter(|a| matches!(a, RetentionAction::Delete(_))),
+    );
+    let mut done = Vec::new();
+    for action in actions {
+        let RetentionAction::Delete(fp) = action else {
+            continue;
+        };
+        let Some(entry) = retention
+            .log()
+            .iter()
+            .rev()
+            .find(|e| e.mail_fp == fp)
+            .cloned()
+        else {
+            continue;
+        };
+        let event = match entry.event {
+            RetentionEvent::ConfirmedAtWharf => "confirmed_at_wharf",
+            RetentionEvent::DeletedUnconfirmed => "deleted_unconfirmed",
+            _ => continue,
+        };
+        for copy in copies.remove(&fp).unwrap_or_default() {
+            let rec = with_message_id(
+                serde_json::json!({
+                    "event": event,
+                    "peer": copy.peer,
+                    "place": copy.place,
+                    "name": copy.name,
+                    "fp": hex(&fp),
+                    "bytes": copy.bytes,
+                    "enqueued_at_unix": copy.enqueued_at,
+                    "at_unix": now,
+                    "handed_off": copy.place == "sent",
+                }),
+                copy.message_id.clone(),
+            );
+            // The record first: a copy is never deleted without it. A crash
+            // between the two records it again at the next sweep.
+            try_jlog(&spool.state().join("relay-retention.jsonl"), rec)?;
+            match fs::remove_file(&copy.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            if copy.place == "out" {
+                let dir = spool.out(&copy.peer);
+                let _ = fs::remove_file(queue_id_file(&dir, &copy.name));
+            }
+            if let Some(dir) = copy.path.parent() {
+                fs::File::open(dir)?.sync_all()?;
+            }
+            log(
+                "station",
+                &format!(
+                    "relay retention: {} {} {}/{} ({} bytes, queued {}s ago)",
+                    event,
+                    copy.peer,
+                    copy.place,
+                    copy.name,
+                    copy.bytes,
+                    now.saturating_sub(copy.enqueued_at)
+                ),
+            );
+        }
+        done.push(entry);
+    }
+    Ok(done)
+}
+
+/// [`relay_retention_sweep`] now, with its outcome logged. A sweep that
+/// fails deletes nothing more and is tried again at the next idle pass
+/// after [`RELAY_RETENTION_EVERY`].
+fn run_relay_retention(
+    spool: &Spool,
+    policy: &RetentionPolicy,
+    wharf: &mut impl WharfConfirmations,
+) {
+    if spool.policy.local.is_empty() {
+        return; // no local domains: nothing can be told apart from local mail
+    }
+    let now = oceanmail_station::ocp::unix_now();
+    if let Err(e) = relay_retention_sweep(spool, policy, wharf, now) {
+        log(
+            "station",
+            &format!("relay retention: not applied now ({e})"),
+        );
+    }
+}
+
+/// Confirmations already taken from the real source, handed to
+/// [`RelayRetention::apply_confirmations`].
+struct FixedConfirmations(Vec<Fingerprint>);
+
+impl WharfConfirmations for FixedConfirmations {
+    fn take_confirmed(&mut self) -> Vec<Fingerprint> {
+        std::mem::take(&mut self.0)
+    }
+}
+
 async fn do_station(a: &Args) -> Result<u8, String> {
     // Before any work, so a stop during start-up is not the default kill.
     let grace = Duration::from_secs(a.num("stop-grace-s", 30u64)?);
@@ -3359,6 +3665,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let pull_s: u64 = a.num("pull-s", 3600u64)?;
     let attempts: u32 = a.num("connect-attempts", 3u32)?;
     let stale_tmp = Duration::from_secs(a.num("stale-tmp-s", 3600u64)?);
+    let retention = relay_retention_policy(a)?;
     let (rcfg, ccfg) = station_configs(a, &mycall)?;
     for d in [
         spool.root.join("out"),
@@ -3386,6 +3693,9 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         }),
     );
     sweep_stale_enqueue_tmp(&spool, stale_tmp);
+    let mut wharf = NoWharfConfirmations;
+    let mut retention_at = Instant::now();
+    run_relay_retention(&spool, &retention, &mut wharf);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
     spool.replay_transit();
     spool.deliver_pending(&store).await;
@@ -3448,6 +3758,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     // the next start does it.
                     if stop.reason().is_none() {
                         spool.deliver_pending(&store).await;
+                    }
+                    if retention_at.elapsed() >= RELAY_RETENTION_EVERY {
+                        retention_at = Instant::now();
+                        run_relay_retention(&spool, &retention, &mut wharf);
                     }
                     for peer in spool.peers() {
                         if stop.reason().is_some() {
@@ -7985,5 +8299,259 @@ mod effective_config_tests {
         assert!(line.contains(" peers=none "), "{line}");
         assert!(line.contains(" max_item_bytes=off "), "{line}");
         assert!(line.ends_with(" peer_auth=prefer lab_mode=on"), "{line}");
+    }
+}
+
+/// Station #117: relay retention wired to the store, with an injected clock.
+#[cfg(test)]
+mod relay_retention_store_tests {
+    use super::*;
+    use oceanmail_station::ocp::wire::fingerprint;
+
+    const DAY: u64 = 86_400;
+    /// "Now" for every test: far from zero, so ages are easy to read.
+    const NOW: u64 = 1_800_000_000;
+
+    fn spool(tag: &str, local: Option<&str>) -> Spool {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-retention-{}-{nanos}-{tag}",
+            std::process::id()
+        ));
+        let policy = match local {
+            Some(d) => {
+                let argv: Vec<String> = ["--local-domains", d].map(String::from).to_vec();
+                DeliveryPolicy::from_args(&Args::parse(&argv).unwrap()).unwrap()
+            }
+            None => DeliveryPolicy::accept_all(),
+        };
+        let spool = Spool {
+            root,
+            sendmail: "/bin/false".into(),
+            policy,
+            limits: InboundLimits::OFF,
+            held_logged: Default::default(),
+            sendmail_timeout: Duration::from_secs(120),
+            approval: None,
+            stop: None,
+        };
+        for d in [spool.state(), spool.out("testb"), spool.sent("testb")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        spool
+    }
+
+    fn item(sender: &str, rcpt: &str, msgid: Option<&str>) -> Vec<u8> {
+        let mut msg = String::new();
+        if let Some(id) = msgid {
+            msg.push_str(&format!("Message-ID: {id}\r\n"));
+        }
+        msg.push_str("Subject: relay\r\n\r\nbody\r\n");
+        mail_item(sender, &[rcpt.to_string()], msg.as_bytes())
+    }
+
+    /// Put `data` in `dir` as if `enqueue` queued it `age` seconds before NOW.
+    fn put(dir: &Path, data: &[u8], age: u64) -> String {
+        let name = format!(
+            "{:013}-{}",
+            (NOW - age) * 1000,
+            &hex(&fingerprint(data))[..16]
+        );
+        fs::write(dir.join(&name), data).unwrap();
+        name
+    }
+
+    /// The Station handed an item with this Message-ID to Postfix: it came
+    /// in over OCP.
+    fn handed(sp: &Spool, msgid: &str) {
+        jlog(
+            &sp.state().join("handed-to-postfix.jsonl"),
+            serde_json::json!({"fp": "00", "message_id": msgid, "evidence": "handed_to_postfix"}),
+        );
+    }
+
+    fn records(sp: &Spool) -> Vec<serde_json::Value> {
+        fs::read_to_string(sp.state().join("relay-retention.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    struct Wharf(Vec<Fingerprint>);
+    impl WharfConfirmations for Wharf {
+        fn take_confirmed(&mut self) -> Vec<Fingerprint> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    fn sweep(sp: &Spool, wharf: &mut impl WharfConfirmations) -> Vec<LogEntry> {
+        relay_retention_sweep(sp, &RetentionPolicy::default(), wharf, NOW).unwrap()
+    }
+
+    /// Criteria 1 and 3: a copy handed off onward (in sent/) is kept until
+    /// the 3-day limit, then deleted and logged `deleted_unconfirmed`; the
+    /// log stays. A queued item that never got custody is treated the same.
+    #[test]
+    fn relay_copies_are_deleted_after_three_days_unconfirmed() {
+        let sp = spool("expiry", Some("here.test"));
+        let old_sent = item("a@away.test", "x@far.test", Some("<s1@away.test>"));
+        let young_sent = item("a@away.test", "x@far.test", Some("<s2@away.test>"));
+        let old_out = item("a@away.test", "y@far.test", Some("<o1@away.test>"));
+        for id in ["<s1@away.test>", "<s2@away.test>", "<o1@away.test>"] {
+            handed(&sp, id);
+        }
+        let s1 = put(&sp.sent("testb"), &old_sent, 3 * DAY);
+        let s2 = put(&sp.sent("testb"), &young_sent, 3 * DAY - 1);
+        let o1 = put(&sp.out("testb"), &old_out, 4 * DAY);
+        let qid = queue_id_file(&sp.out("testb"), &o1);
+        fs::write(&qid, "ABC123\n").unwrap();
+
+        let done = sweep(&sp, &mut NoWharfConfirmations);
+        assert_eq!(done.len(), 2, "{done:?}");
+        assert!(!sp.sent("testb").join(&s1).exists());
+        assert!(
+            sp.sent("testb").join(&s2).exists(),
+            "younger than 3 days: kept"
+        );
+        assert!(!sp.out("testb").join(&o1).exists());
+        assert!(!qid.exists(), "the queue id sidecar goes with it");
+        let r = records(&sp);
+        assert_eq!(r.len(), 2, "{r:?}");
+        let by_name = |n: &str| r.iter().find(|x| x["name"] == n).unwrap().clone();
+        let a = by_name(&s1);
+        assert_eq!(a["event"], "deleted_unconfirmed");
+        assert_eq!(a["place"], "sent");
+        assert_eq!(a["handed_off"], true);
+        assert_eq!(a["peer"], "testb");
+        assert_eq!(a["fp"], hex(&fingerprint(&old_sent)));
+        assert_eq!(a["message_id"], "<s1@away.test>");
+        assert_eq!(a["enqueued_at_unix"], NOW - 3 * DAY);
+        assert_eq!(a["at_unix"], NOW);
+        let b = by_name(&o1);
+        assert_eq!(b["event"], "deleted_unconfirmed");
+        assert_eq!(b["place"], "out");
+        assert_eq!(b["handed_off"], false);
+
+        // Nothing more to do; the log is kept.
+        assert!(sweep(&sp, &mut NoWharfConfirmations).is_empty());
+        assert_eq!(records(&sp).len(), 2);
+
+        // A peer removed from out/ still has its relay copies swept.
+        let gone = item("a@away.test", "z@far.test", Some("<g1@away.test>"));
+        handed(&sp, "<g1@away.test>");
+        fs::create_dir_all(sp.sent("gone")).unwrap();
+        let g = put(&sp.sent("gone"), &gone, 3 * DAY);
+        assert_eq!(sweep(&sp, &mut NoWharfConfirmations).len(), 1);
+        assert!(!sp.sent("gone").join(&g).exists());
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Criterion 6, a hard rule: local mail is never deleted, however old.
+    /// That covers a local recipient, a local sender, an item with no
+    /// Message-ID, one whose Message-ID this Station never handed to Postfix
+    /// (written here with an outside sender), and an item that is not a
+    /// mail item. With no local domains nothing is swept at all.
+    #[test]
+    fn local_mail_is_never_deleted() {
+        let sp = spool("scope", Some("here.test"));
+        let old = 30 * DAY;
+        let cases = [
+            item("a@away.test", "bob@here.test", Some("<l1@away.test>")),
+            item("alice@here.test", "x@far.test", Some("<l2@here.test>")),
+            item("a@away.test", "x@far.test", None),
+            item("crew@gmail.test", "x@far.test", Some("<l4@gmail.test>")),
+            b"not a mail item".to_vec(),
+        ];
+        handed(&sp, "<l1@away.test>");
+        handed(&sp, "<l2@here.test>");
+        let mut names = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            let dir = if i % 2 == 0 {
+                sp.sent("testb")
+            } else {
+                sp.out("testb")
+            };
+            names.push((dir.clone(), put(&dir, c, old)));
+        }
+        assert!(sweep(&sp, &mut NoWharfConfirmations).is_empty());
+        for (dir, n) in &names {
+            assert!(dir.join(n).exists(), "{n} must stay");
+        }
+        assert!(records(&sp).is_empty());
+
+        // A relayed copy, but the Station knows no local domains: kept.
+        let blind = spool("blind", None);
+        let relayed = item("a@away.test", "x@far.test", Some("<r@away.test>"));
+        handed(&blind, "<r@away.test>");
+        let n = put(&blind.sent("testb"), &relayed, old);
+        assert!(sweep(&blind, &mut NoWharfConfirmations).is_empty());
+        assert!(blind.sent("testb").join(&n).exists());
+        let _ = fs::remove_dir_all(&sp.root);
+        let _ = fs::remove_dir_all(&blind.root);
+    }
+
+    /// Criterion 2: a Wharf confirmation deletes the copy at once, even
+    /// mid-retry (1 day old), and is logged `confirmed_at_wharf`. A
+    /// confirmation for local mail or an unknown item deletes nothing.
+    #[test]
+    fn wharf_confirmation_deletes_at_once_and_only_relay_copies() {
+        let sp = spool("wharf", Some("here.test"));
+        let relayed = item("a@away.test", "x@far.test", Some("<w1@away.test>"));
+        let local = item("a@away.test", "bob@here.test", Some("<w2@away.test>"));
+        handed(&sp, "<w1@away.test>");
+        handed(&sp, "<w2@away.test>");
+        let n1 = put(&sp.sent("testb"), &relayed, DAY);
+        let n2 = put(&sp.sent("testb"), &local, DAY);
+        let mut wharf = Wharf(vec![fingerprint(&relayed), fingerprint(&local), [9; 16]]);
+        let done = sweep(&sp, &mut wharf);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].event, RetentionEvent::ConfirmedAtWharf);
+        assert!(!sp.sent("testb").join(&n1).exists());
+        assert!(
+            sp.sent("testb").join(&n2).exists(),
+            "local mail is never confirmed away"
+        );
+        let r = records(&sp);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["event"], "confirmed_at_wharf");
+        assert_eq!(r[0]["name"], n1);
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Criterion 7: the periods are policy values with the STO-4 defaults,
+    /// set with --relay-retry-s and --relay-unconfirmed-s; a limit not
+    /// longer than one retry is refused at start.
+    #[test]
+    fn retention_periods_are_policy_values() {
+        let args =
+            |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let d = relay_retention_policy(&args(&[])).unwrap();
+        assert_eq!(d.retry_interval, Duration::from_secs(12 * 3600));
+        assert_eq!(d.unconfirmed_limit, Duration::from_secs(3 * DAY));
+        let p = relay_retention_policy(&args(&["--relay-unconfirmed-s", "86400"])).unwrap();
+        assert_eq!(p.unconfirmed_limit, Duration::from_secs(DAY));
+        assert!(relay_retention_policy(&args(&["--relay-unconfirmed-s", "43200"])).is_err());
+        assert!(relay_retention_policy(&args(&["--relay-retry-s", "0"])).is_err());
+
+        // A shorter limit applies to the sweep.
+        let sp = spool("policy", Some("here.test"));
+        let relayed = item("a@away.test", "x@far.test", Some("<p1@away.test>"));
+        handed(&sp, "<p1@away.test>");
+        let n = put(&sp.sent("testb"), &relayed, DAY);
+        relay_retention_sweep(
+            &sp,
+            &RetentionPolicy::default(),
+            &mut NoWharfConfirmations,
+            NOW,
+        )
+        .unwrap();
+        assert!(sp.sent("testb").join(&n).exists());
+        relay_retention_sweep(&sp, &p, &mut NoWharfConfirmations, NOW).unwrap();
+        assert!(!sp.sent("testb").join(&n).exists());
+        let _ = fs::remove_dir_all(&sp.root);
     }
 }
