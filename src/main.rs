@@ -14,7 +14,7 @@ use oceanmail_station::radio_observer::{
 };
 use oceanmail_station::status_api::{build_status_router, StatusApiState};
 use oceanmail_station::status_summary::{
-    build_status_summary_router, QueueObserverStatus, StatusSummaryState,
+    build_status_summary_router, QueueObserverReport, QueueObserverStatus, StatusSummaryState,
 };
 use oceanmail_station::{
     build_health_router, build_router, default_state_db_path, default_station_name,
@@ -483,8 +483,8 @@ async fn observe_postfix_once(
 
 async fn queue_observer_status(
     Extension(status): Extension<Arc<RwLock<QueueObserverStatus>>>,
-) -> Json<QueueObserverStatus> {
-    Json(status.read().await.clone())
+) -> Json<QueueObserverReport> {
+    Json(status.read().await.at(now_unix()))
 }
 
 async fn storage_security() -> Json<StorageSecurityStatus> {
