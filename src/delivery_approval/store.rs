@@ -537,6 +537,41 @@ fn policy_json(tx: &Connection, account: &str, kind: PolicyKind) -> Result<Strin
     .map_err(|e| corrupt("policy", e))
 }
 
+/// The stored rules as [`set_rules`] audits them before replacing them: as
+/// [`policy_json`] when they decode. When they don't (station #578), the
+/// old value is recorded as unreadable, with the decode error and the stored
+/// text's length and SHA-256, and the replacement is still written: a valid
+/// update must be able to repair bad rules, not fail on them.
+fn old_rules_json(tx: &Connection, account: &str) -> Result<String, ApprovalError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT rules_json FROM delivery_approval_rules WHERE account_id = ?1",
+            params![account],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return policy_json(tx, account, PolicyKind::Rules);
+    };
+    match serde_json::from_str::<AutoApproveRules>(&raw) {
+        Ok(rules) => serde_json::to_string(&rules),
+        Err(e) => serde_json::to_string(&serde_json::json!({
+            "unreadable": e.to_string(),
+            "bytes": raw.len(),
+            "sha256": sha256_hex(raw.as_bytes()),
+        })),
+    }
+    .map_err(|e| corrupt("policy", e))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Append one [`PolicyChange`] in the caller's transaction, after the new
 /// policy is written: `old_json` is [`policy_json`] from before the write.
 fn record_policy_change(
@@ -580,7 +615,7 @@ pub fn set_rules(
     now_unix: i64,
 ) -> Result<Vec<Fingerprint>, ApprovalError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let old = policy_json(&tx, account, PolicyKind::Rules)?;
+    let old = old_rules_json(&tx, account)?;
     let json = serde_json::to_string(rules).map_err(|e| corrupt("rules", e))?;
     tx.execute(
         "INSERT INTO delivery_approval_rules (account_id, rules_json) VALUES (?1, ?2) \
@@ -1146,6 +1181,58 @@ mod tests {
         ));
         assert!(policy_changes(&c, "ann").unwrap().is_empty());
         assert_eq!(rules(&c, "ann").unwrap(), AutoApproveRules::default());
+    }
+
+    /// Station #578: stored rules that no longer decode are audited as
+    /// unreadable (decode error, length and SHA-256 of the stored text) and
+    /// a valid update replaces them, instead of failing as corrupt.
+    #[test]
+    fn unreadable_rules_are_audited_and_replaced() {
+        let mut c = db();
+        let bad = "{\"sender_in_address_book\": \"yes\"";
+        c.execute(
+            "INSERT INTO delivery_approval_rules (account_id, rules_json) VALUES ('ann', ?1)",
+            params![bad],
+        )
+        .unwrap();
+        assert!(matches!(rules(&c, "ann"), Err(ApprovalError::Corrupt(_))));
+        let size = AutoApproveRules {
+            message_under_size_limit: true,
+            ..Default::default()
+        };
+        set_rules(&mut c, "ann", &size, &LIMITS, WaitReason::Queued, "ann", 7).unwrap();
+        assert_eq!(rules(&c, "ann").unwrap(), size);
+        let changes = policy_changes(&c, "ann").unwrap();
+        assert_eq!(changes.len(), 1);
+        let old = &changes[0].old;
+        assert!(
+            old["unreadable"].as_str().is_some_and(|e| !e.is_empty()),
+            "{old}"
+        );
+        assert_eq!(old["bytes"], bad.len());
+        // Known vector: SHA-256 of the empty string.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(old["sha256"], sha256_hex(bad.as_bytes()));
+        assert_eq!(changes[0].new, serde_json::to_value(size).unwrap());
+        assert_eq!(changes[0].actor, "ann");
+        // Readable rules are still audited as the rules themselves.
+        set_rules(
+            &mut c,
+            "ann",
+            &AutoApproveRules::default(),
+            &LIMITS,
+            WaitReason::Queued,
+            "ann",
+            8,
+        )
+        .unwrap();
+        assert_eq!(
+            policy_changes(&c, "ann").unwrap()[1].old,
+            serde_json::to_value(size).unwrap()
+        );
     }
 
     #[test]
