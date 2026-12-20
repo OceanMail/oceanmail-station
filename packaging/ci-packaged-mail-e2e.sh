@@ -410,11 +410,27 @@ call_over() {
 if call_over; then
     fail "the call's OCP session ended within ${KILL_AFTER_S}s of CONNECTED; lower KILL_AFTER_S"
 fi
-docker exec "$A" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service "$PF_A"
+# Station #611: the session can still end between that check and the kill.
+# The run of A's link that is killed is named by its systemd invocation ID,
+# which journald attaches to every line the run logged, even one it reads
+# after the kill; Restart=always starts a new run with a new ID.
+K_INVOCATION="$(docker exec "$A" systemctl show -p InvocationID --value oceanmail-ocp.service)"
+[ -n "$K_INVOCATION" ] || fail "no invocation ID for A's oceanmail-ocp.service"
+K_KILLED_AT="$(docker exec "$A" sh -c "systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service $PF_A && date -u +%Y-%m-%dT%H:%M:%S.%6NZ")"
 docker exec "$B" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service "$PF_B"
-printf 'killed (SIGKILL) oceanmail-ocp, oceanmail-station and %s on both Stations %ss after CONNECTED\n' \
-    "$PF_A" "$KILL_AFTER_S" | tee "$EV/kill-moment.txt"
+printf 'killed (SIGKILL) oceanmail-ocp, oceanmail-station and %s on both Stations %ss after CONNECTED, A at %s\n' \
+    "$PF_A" "$KILL_AFTER_S" "$K_KILLED_AT" | tee "$EV/kill-moment.txt"
 sleep 1
+docker exec "$A" journalctl --no-pager -o short-precise "_SYSTEMD_INVOCATION_ID=$K_INVOCATION" >"$EV/kill-killed-run-a.txt"
+# The killed run logged its CONNECTED (k_connected above), so none here
+# means the filter matched nothing and the check below would prove nothing.
+grep -q "CONNECTED " "$EV/kill-killed-run-a.txt" || fail "no journal lines found for A's killed run ($K_INVOCATION)"
+K_RC_LINES="$(grep -c 'call testb: rc=' "$EV/kill-killed-run-a.txt" || true)"
+printf 'killed run of A'"'"'s link: invocation %s; "call testb: rc=" lines from it: %s\n' \
+    "$K_INVOCATION" "$K_RC_LINES" | tee -a "$EV/kill-moment.txt"
+if [ "$K_RC_LINES" != 0 ]; then
+    fail "A's OCP session ended before the kill landed (the killed run logged \"call testb: rc=\"); lower KILL_AFTER_S"
+fi
 for c in "$A" "$B"; do
     if docker exec "$c" pgrep -x master >/dev/null; then fail "Postfix master still running in $c after SIGKILL"; fi
 done
