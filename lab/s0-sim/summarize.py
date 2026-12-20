@@ -30,6 +30,8 @@ table: completion, guard timeouts, PROGRESS sent and re-sent bytes per run.
 Runs with a `turnarounds` block get a per-session radio turnaround table
 with one line against five (gate OCP-5, station #331): PASS only when every
 checked session's count is established and none is over five (station #139).
+Runs in the OCP-3 (a) scenario (`poor`, `attach`, two seeded blackouts)
+get a per-seed table with a PASS/FAIL/INSUFFICIENT line (station #328).
 Runs with a `resume_wait` block get the wait before each mid-item resume's
 first ITEM turn, per run and per profile (ocp-draft 7.5, station #330).
 
@@ -540,6 +542,109 @@ def turnaround_table(runs):
     return out
 
 
+# Gate OCP-3 (a) (station #328): S0 `poor`, `attach`, 2 seeded blackouts per
+# run, 10 seeds. Every item reaches CUSTODY 0 within 3 sessions, its
+# fingerprint unchanged, with 0 re-sent bytes. Each item must also have
+# resumed mid-item at least once: a run whose blackouts did not end a
+# session (240 s ones, which Mercury's ARQ rides out) tests no resume.
+OCP3A_PROFILE, OCP3A_WORKLOAD, OCP3A_BLACKOUTS = "poor", "attach", 2
+OCP3A_SEEDS, OCP3A_MAX_SESSIONS = 10, 3
+
+
+def ocp3a_scenario(r):
+    """True for a one-hop OCP run in the OCP-3 (a) scenario."""
+    return (r.get("arm", "").startswith("C4-OCP") and r.get("profile") == OCP3A_PROFILE
+            and r.get("workload") == OCP3A_WORKLOAD and r.get("hops", 1) == 1
+            and len(r.get("blackout_schedule") or []) == OCP3A_BLACKOUTS)
+
+
+def ocp3a_check(r):
+    """One run's OCP-3 (a) numbers and verdict: `sessions` (sessions until
+    nothing was left to send, None if the item never got through),
+    `custody` (CUSTODY 0 records per item), `fired` (blackouts that
+    fired; both planned ones must, the schedule alone is not enough), `fingerprint_ok` (every item
+    in the final store under its own fingerprint, and the decoded message
+    the same for mail-v2 items), `resumed` (every item resumed mid-item
+    in a later session), `resent` (item bytes the receiver got twice, None
+    if a capture did not parse) and `fails`, the reasons it fails (empty
+    for a pass)."""
+    hops = r.get("hop_results") or []
+    attempts = hops[0].get("attempts", []) if hops else []
+    sessions = next((i for i, a in enumerate(attempts, 1) if a.get("items_left") == 0), None)
+    items = (r.get("cmp4_check") or {}).get("items") or []
+    custody = [x.get("custody_records") for x in items]
+    fingerprint_ok = bool(items) and all(x.get("delivered") and x.get("message_matches") is not False
+                                         for x in items)
+    resumed = bool(items) and all(x.get("mid_item_resumed") for x in items)
+    fired = len((r.get("drop") or {}).get("blackouts") or [])
+    resent = r.get("resent_item_bytes_received")
+    fails = []
+    if r.get("completion") != 1.0:
+        fails.append("completion %s" % fmt(None if r.get("completion") is None else 100 * r["completion"], 0) + "%")
+    if sessions is None or sessions > OCP3A_MAX_SESSIONS:
+        fails.append("not through within %d sessions" % OCP3A_MAX_SESSIONS)
+    if not custody or any(c != 1 for c in custody):
+        fails.append("CUSTODY 0 records %s, not one per item" % custody)
+    if not fingerprint_ok:
+        fails.append("fingerprint or message changed")
+    if fired < OCP3A_BLACKOUTS:
+        fails.append("%d of %d blackouts fired" % (fired, OCP3A_BLACKOUTS))
+    if not resumed and sessions is not None:
+        # (a run that never got through already fails above)
+        fails.append("no mid-item resume (no blackout ended a session: use --blackout-s 900)")
+    if resent is None:
+        fails.append("re-sent bytes unknown (capture did not parse)")
+    elif resent:
+        fails.append("%d bytes re-sent" % resent)
+    return {"sessions": sessions, "custody": custody, "fingerprint_ok": fingerprint_ok,
+            "resumed": resumed, "fired": fired, "resent": resent, "fails": fails}
+
+
+def ocp3a_table(runs, late):
+    """Markdown lines for gate OCP-3 (a), one row per seed with the numbers
+    behind it and a PASS/FAIL line, or [] when no run is in the scenario.
+    A failing run is listed with its run directory (where its logs are),
+    and a discarded (SIM-5) run in the scenario is named: the gate cannot
+    pass without a kept run for each of its seeds."""
+    rs = [r for r in runs if ocp3a_scenario(r)]
+    dropped = [r for r in late if ocp3a_scenario(r)]
+    if not rs and not dropped:
+        return []
+    out = ["", "Gate OCP-3 (a) (station #328): `%s`, `%s`, %d seeded blackouts, %d seeds; every item at "
+           "CUSTODY 0 within %d sessions, resumed mid-item, fingerprint unchanged, 0 re-sent bytes:" % (
+               OCP3A_PROFILE, OCP3A_WORKLOAD, OCP3A_BLACKOUTS, OCP3A_SEEDS, OCP3A_MAX_SESSIONS), "",
+           "| Seed | Run | Blackouts (planned; fired) | Sessions | Resumed mid-item | CUSTODY 0 per item | "
+           "Fingerprint | Re-sent bytes | Check |", "|---|---|---|---|---|---|---|---|---|"]
+    passed, failed = set(), []
+    for r in sorted(rs, key=lambda x: (x["seed"], x["run_id"])):
+        c = ocp3a_check(r)
+        ok = not c["fails"]
+        (passed.add(r["seed"]) if ok else failed.append(r))
+        out.append("| %d | %s | %s; %d | %s | %s | %s | %s | %s | %s |" % (
+            r["seed"], r["run_id"], blackout_plan(r), c["fired"],
+            "–" if c["sessions"] is None else c["sessions"], "yes" if c["resumed"] else "**no**", ", ".join(map(str, c["custody"])) or "–",
+            "unchanged" if c["fingerprint_ok"] else "**changed or missing**",
+            "–" if c["resent"] is None else c["resent"],
+            "PASS" if ok else "**FAIL**: " + "; ".join(c["fails"])))
+    for r in failed:
+        out.append("")
+        out.append("Failed: seed %d, logs in `/tmp/s0runs/%s/` (OCP logs under `ocp-N*/`, TNC "
+                   "transcripts `tnc-*-ctl.log`)." % (r["seed"], r["run_id"]))
+    for r in sorted(dropped, key=lambda x: x["run_id"]):
+        out.append("")
+        out.append("Discarded (SIM-5, late_blocks %d): seed %d, `%s`. Run it again." % (
+            late_blocks(r), r["seed"], r["run_id"]))
+    missing = sorted(set(range(1, OCP3A_SEEDS + 1)) - passed - {r["seed"] for r in failed})
+    if failed:
+        verdict = "FAIL"
+    elif missing:
+        verdict = "INSUFFICIENT: no kept run for seed(s) %s" % ", ".join(map(str, missing))
+    else:
+        verdict = "PASS"
+    out += ["", "OCP-3 (a) in S0: %d seed(s) pass, %d fail: **%s**." % (len(passed), len(failed), verdict)]
+    return out
+
+
 def resume_wait_table(runs):
     """Markdown lines for ocp-draft 7.5 (speculative resume, station #330):
     per mid-item resume, seconds from CONNECTED to the caller's ITEM turn,
@@ -613,22 +718,46 @@ def peer_auth_fields(r):
     return out
 
 
-def peer_auth_tables(rows):
+# Station #576: the run inputs that must be identical for an off and a
+# require run to be compared. Everything arm_c4 records about the scenario,
+# not the outcome; the arm is compared without its "-auth-<policy>" suffix.
+PAIR_SETTINGS = ("implementation", "profile", "profile_def", "workload", "corpus", "compression", "hops",
+                 "seed", "drop_at", "drop_hop", "start_jitter_s", "blackout_s", "blackout_schedule",
+                 "profile_schedule", "one_way_delay_s", "return_workload")
+
+
+def pair_settings(r):
+    """The settings an off / require pair must share (station #576), as a
+    hashable key built from a run result."""
+    arm = r.get("arm") or ""
+    policy = r.get("peer_auth_policy")
+    if policy and arm.endswith("-auth-" + policy):
+        arm = arm[:-len("-auth-" + policy)]
+    return json.dumps([arm] + [r.get(k) for k in PAIR_SETTINGS], sort_keys=True)
+
+
+def peer_auth_tables(rows, settings=None):
     """Markdown lines for OCP 0.3 peer authentication (station #312): the
-    cost per run, then off against require on the same scenario and seed.
-    None when no run set a peer-auth policy."""
+    cost per run, then off against require on identical scenario settings.
+    `settings` maps run id to `pair_settings` (station #576): runs pair only
+    when those match, and a run with no single counterpart is listed as
+    unpaired. None when no run set a peer-auth policy."""
     rs = [r for r in rows if r.get("peer_auth")]
     if not rs:
         return []
+    settings = settings or {}
 
     def v(x, d=None):
         return "–" if x is None else (fmt(x, d) if d is not None else str(x))
 
     def scen(r):
-        return "%s/%s%s h%s%s%s%s%s" % (r["profile"], r["workload"],
+        return "%s/%s%s h%s%s%s%s%s%s%s" % (r["profile"], r["workload"],
                                   "+ret-" + r["return_workload"] if r.get("return_workload") else "",
                                   r.get("hops", "–"),
                                   " drop%d%%" % int(r["drop_at"] * 100) if r["drop_at"] else "",
+                                  # station #576: a forced drop's blackout and hop
+                                  " bo%gs" % r["blackout_s"] if r["drop_at"] and r.get("blackout_s") else "",
+                                  " dh%d" % r["drop_hop"] if r.get("drop_hop") else "",
                                   " blackouts " + r["blackout_plan"] if r.get("blackout_plan") else "",
                                   " profiles " + r["profile_plan"] if r.get("profile_plan") else "",
                                   " delay %gs" % r["one_way_delay_s"] if r.get("one_way_delay_s") else "")
@@ -648,10 +777,18 @@ def peer_auth_tables(rows):
             v(r["pa_caller_item_tag_overhead_pct"], 2), v(r["pa_responder_item_tag_overhead_pct"], 2),
             v(r["pa_caller_auth_pct_of_link"], 2), v(r["pa_responder_auth_pct_of_link"], 2),
             v(r["pa_parse_errors"])))
-    pairs = defaultdict(dict)
+    # station #576: pair only on identical settings, one run per policy
+    groups = defaultdict(lambda: defaultdict(list))
     for r in rs:
-        pairs[(scen(r), r["seed"])][r["peer_auth"]] = r
-    both = [(k, p) for k, p in sorted(pairs.items()) if "off" in p and "require" in p]
+        groups[settings.get(r["run_id"], r["run_id"])][r["peer_auth"]].append(r)
+    both, unpaired = [], []
+    for p in groups.values():
+        if len(p.get("off", [])) == 1 and len(p.get("require", [])) == 1:
+            o, q = p["off"][0], p["require"][0]
+            both.append(((scen(o), o["seed"]), {"off": o, "require": q}))
+        else:
+            unpaired += [x for xs in p.values() for x in xs]
+    both.sort(key=lambda kp: (kp[0][0], kp[0][1], kp[1]["off"]["run_id"]))
     if both:
         out += ["", "Peer authentication off vs require, same scenario and seed (completion and resumes should "
                 "match; airtime is the cost):", "",
@@ -671,6 +808,12 @@ def peer_auth_tables(rows):
                 v(o["airtime_total_s"], 1), v(q["airtime_total_s"], 1), ch,
                 v(o.get("mid_item_resumes")), v(q.get("mid_item_resumes")),
                 v(o["attempts"]), v(q["attempts"])))
+    unpaired = [r for r in unpaired if r["peer_auth"] in ("off", "require")]
+    if unpaired:
+        out += ["", "Not paired (no single run with the other policy on identical settings: arm, "
+                + ", ".join(PAIR_SETTINGS) + "; station #576): "
+                + ", ".join("%s (%s, %s)" % (r["run_id"], r["peer_auth"], scen(r))
+                            for r in sorted(unpaired, key=lambda x: x["run_id"]))]
     return out
 
 
@@ -770,6 +913,8 @@ def main():
         rows.append({
             "run_id": r["run_id"], "arm": r["arm"], "profile": r["profile"], "workload": r["workload"],
             "seed": r["seed"], "drop_at": r.get("drop_at"),
+            # station #576: a forced drop's blackout length and hop
+            "blackout_s": r.get("blackout_s"), "drop_hop": r.get("drop_hop"),
             # station #215: blackouts planned by a seeded schedule (0 = none)
             "blackouts": len(r.get("blackout_schedule") or []),
             "blackouts_fired": len((r.get("drop") or {}).get("blackouts") or []),
@@ -890,8 +1035,9 @@ def main():
     out += delay_table(rows)
     out += progress_table(rows)
     out += turnaround_table(runs)
+    out += ocp3a_table(runs, late)
     out += resume_wait_table(runs)
-    out += peer_auth_tables(rows)
+    out += peer_auth_tables(rows, {r["run_id"]: pair_settings(r) for r in runs})
     out += calls_tables(calls)
     out += discarded_md(late)
     md = "\n".join(out) + "\n"

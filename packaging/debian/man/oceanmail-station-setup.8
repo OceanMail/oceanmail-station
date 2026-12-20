@@ -7,6 +7,7 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .I NAME
 .B \-\-mail-domain
 .I DOMAIN
+.RB [ \-\-submission ]
 .RB [ \-\-force ]
 .br
 .B oceanmail-station-setup
@@ -14,6 +15,7 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .I BOAT
 .B \-\-mail-domain
 .I DOMAIN
+.RB [ \-\-submission ]
 .RB [ \-\-force ]
 .br
 .B oceanmail-station-setup \-\-suggest-name
@@ -50,6 +52,26 @@ not both.
 The mail domain this Station delivers locally.
 The tool does not invent one; the administrator supplies it.
 .TP
+.B \-\-submission
+Require SMTP AUTH for every SMTP client, on the submission port
+(127.0.0.1:587) and port 25 alike.
+Dovecot checks the login; its accounts are the system accounts through
+PAM by default.
+A login may send only as its own address
+.RI ( login @ DOMAIN
+or
+.RI login +tag@ DOMAIN ),
+and the Station records the login of each message for the
+per-account Sent routes.
+Needs
+.BR dovecot-core .
+Kept in
+.I station.conf
+for later runs.
+Programs that use
+.BR sendmail (1)
+are not affected.
+.TP
 .B \-\-force
 The Grid name is meant to stay fixed after setup.
 A second run with a different name is refused unless this is given.
@@ -78,10 +100,23 @@ Peers are added with
 .BR oceanmail-peer (8).
 .TP
 .I /etc/default/oceanmail-station
-The Station name for the Station service.
+The Station name for the Station service, and with
+.B \-\-submission
+the policy socket it records logins on.
+.TP
+.I /etc/dovecot/conf.d/90-oceanmail-submission.conf
+With
+.BR \-\-submission :
+the Dovecot auth socket Postfix uses.
+.TP
+.I /etc/postfix/oceanmail-sender-logins
+With
+.BR \-\-submission :
+which login may send from which address.
 .SH EXAMPLES
 .nf
 oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example
+oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example \-\-submission
 oceanmail-station-setup \-\-suggest-name "Sea Witch"
 .fi
 .SH SEE ALSO

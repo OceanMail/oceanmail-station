@@ -2,10 +2,12 @@
 
 Authority: project ADR-013 (accepted 2026-12-05). This slice implements
 pairing, device-key access tokens, admin device management and the optional
-TLS LAN listener (see the end of this document). The plain-HTTP listener stays
-loopback-only and `parse_loopback_bind` is unchanged. Account grants through
-the account holder's mail credential (§4) and the submission-account binding
-(§5) are later slices.
+TLS LAN listener (see below). The plain-HTTP listener stays loopback-only and
+`parse_loopback_bind` is unchanged. Later slices, also described here, add
+account grants through the account holder's mail credential (§4, "Account
+grants" below) and account departure (ADR-015). The submission-account binding
+(§5) and its per-account Sent routes are in
+[STATION_STATUS_API.md](STATION_STATUS_API.md#per-account-sent-evidence-adr-013-5).
 
 ## Flow
 
@@ -130,8 +132,9 @@ crew device, default no permissions, grant then access, console revocation
 without restart, no token in SQLite/WAL, tokens lost on restart while the
 device stays paired.
 
-LIVE / PRODUCT: none. No LAN, Desktop or mobile client yet (the SW-01 web
-pairing screen is tested in CI and a local browser only).
+LIVE / PRODUCT: none. The LAN listener is the optional TLS listener below; no
+Desktop or mobile client yet (the SW-01 web pairing screen is tested in CI and
+a local browser only).
 
 ## TLS LAN listener (ADR-013 §1, slice 2)
 
@@ -248,8 +251,13 @@ DELETE /api/v1/devices/self/accounts/{account}
   `POST /api/v1/devices/self/accounts/{account}/grants/{device_id}/remove`,
   each with `{"password": ...}` checked like adding a grant (same lockout).
   Removal by the holder is logged with actor `account_holder`.
-- `sent_evidence_read` is granted but no account-scoped evidence route exists
-  yet: that needs the SMTP submission account recorded per message (slice 3b).
+- `sent_evidence_read` reads the account's own Sent evidence:
+  `GET /api/v1/accounts/{account_id}/sent`,
+  `/accounts/{account_id}/messages/{observation_id}/evidence` and
+  `/accounts/{account_id}/messages/evidence?message_id=`
+  ([STATION_STATUS_API.md](STATION_STATUS_API.md#per-account-sent-evidence-adr-013-5)).
+  A message is the account's only when Postfix recorded its SMTP AUTH login
+  (slice 3b).
 - A grant for an account whose departure time has passed authorizes nothing
   and is not listed (see "Account departure" below).
 
