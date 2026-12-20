@@ -13,8 +13,9 @@
 //! database (/var/lib/oceanmail-station/station.db) when that exists. It never
 //! creates a database: a code minted into a fresh one would look valid but be
 //! rejected by the running Station. Run it as the database's owner (the
-//! `oceanmail` service user on a packaged Station), e.g.
-//! `runuser -u oceanmail -- oceanmail-device-pairing start`.
+//! `oceanmail` service user on a packaged Station), e.g. for the first
+//! administrator device
+//! `runuser -u oceanmail -- oceanmail-device-pairing start --permission station_admin`.
 use oceanmail_station::lan_tls::default_tls_dir;
 use oceanmail_station::{
     auth::StationPermission,

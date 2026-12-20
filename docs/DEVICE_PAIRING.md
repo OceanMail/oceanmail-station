@@ -201,7 +201,9 @@ IPAddressAllow=localhost 192.168.4.0/24
 
 Set `OCEANMAIL_LAN_TLS_BIND` and `OCEANMAIL_TLS_SANS` in
 `/etc/default/oceanmail-station`. Pairing codes come from
-`runuser -u oceanmail -- oceanmail-device-pairing start`; the tool finds the
+`runuser -u oceanmail -- oceanmail-device-pairing start --permission P`
+(`--permission station_admin` for the first administrator device; without
+`--permission` the code grants no Station permission); the tool finds the
 packaged database, never creates one, and refuses to run as a user who does
 not own it.
 - Storage gate: `ca.key` is a Station secret at rest, protected by file
