@@ -147,7 +147,7 @@ use oceanmail_station::ocp::{
     tnc, wire,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -2635,22 +2635,85 @@ struct AdmitState {
 /// An item that cannot be parsed is not relay mail: it can never be passed
 /// on. Copies in `SPOOL/sent` (custody given onward) are not counted: they
 /// are the relay retention's to delete (#117), which is not wired yet.
+///
+/// Station #520: each item is read and parsed once per process. Its class
+/// is kept in [`RELAY_CLASSES`], so a later check lists the directories but
+/// reads only items it has not seen.
 fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Result<u64> {
+    held_relay_scan(spool, store, skip).map(|(sum, _)| sum)
+}
+
+/// An item's size and whether it is relay mail, for the relay share.
+type RelayClass = (u64, bool);
+
+/// The classes of the items each spool held at its last relay share scan,
+/// with the local domains they were judged under (station #520). An item
+/// does not change once it is complete: `SPOOL/in/<fp>` is named by its
+/// fingerprint, and `SPOOL/out/PEER/NAME` appears only by rename when it is
+/// written in full. So a class never goes stale while the local domains stay
+/// the same. Each scan keeps only the items it saw, so the cache never holds
+/// more than the store.
+type RelayClasses = BTreeMap<PathBuf, (BTreeSet<String>, HashMap<PathBuf, RelayClass>)>;
+static RELAY_CLASSES: std::sync::Mutex<RelayClasses> = std::sync::Mutex::new(BTreeMap::new());
+
+/// As [`held_relay_bytes`], with the number of items read and parsed (not
+/// known from an earlier scan).
+fn held_relay_scan(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Result<(u64, usize)> {
+    // A copy, so concurrent sessions don't wait on each other's scan.
+    let known = RELAY_CLASSES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&spool.root)
+        .filter(|(local, _)| *local == spool.policy.local)
+        .map(|(_, m)| m.clone())
+        .unwrap_or_default();
+    let mut seen = HashMap::new();
+    let mut parsed = 0;
+    let sum = scan_relay(spool, store, skip, &known, &mut seen, &mut parsed)?;
+    RELAY_CLASSES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(spool.root.clone(), (spool.policy.local.clone(), seen));
+    Ok((sum, parsed))
+}
+
+fn scan_relay(
+    spool: &Spool,
+    store: &ItemStore,
+    skip: &str,
+    known: &HashMap<PathBuf, RelayClass>,
+    seen: &mut HashMap<PathBuf, RelayClass>,
+    parsed: &mut usize,
+) -> std::io::Result<u64> {
     let mut sum = 0;
     for (fp, it) in held_inbound(spool, store)? {
-        if !it.complete || fp == skip {
+        if !it.complete {
             continue;
         }
-        let data = match fs::read(store.dir().join(&fp)) {
-            Ok(d) => d,
-            // Handed over and removed since the listing.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if let Some((_, rcpts)) = accounted_envelope(parse_mail_item(&data))? {
-            if !spool.policy.has_local_rcpt(&rcpts) {
-                sum += it.bytes;
+        let path = store.dir().join(&fp);
+        if fp == skip {
+            if let Some(c) = known.get(&path) {
+                seen.insert(path, *c);
             }
+            continue;
+        }
+        let relay = match known.get(&path) {
+            Some(&(_, relay)) => relay,
+            None => {
+                let data = match fs::read(&path) {
+                    Ok(d) => d,
+                    // Handed over and removed since the listing.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                *parsed += 1;
+                accounted_envelope(parse_mail_item(&data))?
+                    .is_some_and(|(_, rcpts)| !spool.policy.has_local_rcpt(&rcpts))
+            }
+        };
+        seen.insert(path, (it.bytes, relay));
+        if relay {
+            sum += it.bytes;
         }
     }
     // Not `Spool::peers`, which skips what it cannot read: an unreadable
@@ -2671,18 +2734,30 @@ fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Re
             {
                 continue;
             }
-            let data = match fs::read(entry.path()) {
-                Ok(d) => d,
-                // Sent and moved since the listing.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            if let Some((sender, rcpts)) = accounted_envelope(parse_mail_item(&data))? {
-                let local_sender =
-                    addr_domain(&sender).is_some_and(|d| spool.policy.local.contains(&d));
-                if !local_sender && !spool.policy.has_local_rcpt(&rcpts) {
-                    sum += data.len() as u64;
+            let path = entry.path();
+            let (len, relay) = match known.get(&path) {
+                Some(&c) => c,
+                None => {
+                    let data = match fs::read(&path) {
+                        Ok(d) => d,
+                        // Sent and moved since the listing.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    *parsed += 1;
+                    let relay = accounted_envelope(parse_mail_item(&data))?.is_some_and(
+                        |(sender, rcpts)| {
+                            let local_sender = addr_domain(&sender)
+                                .is_some_and(|d| spool.policy.local.contains(&d));
+                            !local_sender && !spool.policy.has_local_rcpt(&rcpts)
+                        },
+                    );
+                    (data.len() as u64, relay)
                 }
+            };
+            seen.insert(path, (len, relay));
+            if relay {
+                sum += len;
             }
         }
     }
@@ -7056,6 +7131,64 @@ mod inbound_limits_tests {
 
     /// Six's B1 on #118: relay mail queued onward in `SPOOL/out/PEER`
     /// counts too; mail written here (local sender) and temp files don't.
+    /// Station #520 AC 1: the relay share reads and parses each item once.
+    /// A later check lists the store but reads only items it has not seen,
+    /// so its cost doesn't grow with the number of items held. The class
+    /// follows the local domains, and items that leave are forgotten.
+    #[test]
+    fn relay_share_reads_each_item_once() {
+        let (mut sp, store) = local_spool("relay-once", only(|l| l.relay_bytes = 1 << 30));
+        let mut relay = 0;
+        let mut first = Vec::new();
+        for i in 0..40 {
+            let d = mail(&[&format!("x{i}@far.test")], 100 + i);
+            relay += d.len() as u64;
+            hold(&sp, &store, &d, "P");
+            first.push(d);
+        }
+        for i in 0..10 {
+            hold(
+                &sp,
+                &store,
+                &mail(&[&format!("b{i}@here.test")], 100 + i),
+                "P",
+            );
+        }
+        let out = sp.out("next");
+        fs::create_dir_all(&out).unwrap();
+        let onward = mail_item("x@away.test", &["y@far.test".to_string()], &[b'x'; 300]);
+        fs::write(out.join("1"), &onward).unwrap();
+        let mine = mail_item("bob@here.test", &["y@far.test".to_string()], &[b'x'; 300]);
+        fs::write(out.join("2"), &mine).unwrap();
+        relay += onward.len() as u64;
+
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 52));
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 0));
+        // One new item: one read.
+        let more = mail(&["z@far.test"], 77);
+        hold(&sp, &store, &more, "P");
+        relay += more.len() as u64;
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 1));
+        // Handed to Postfix and sent onward: out of the sum, no read.
+        let fp0 = hex(&fingerprint(&first[0]));
+        fs::write(sp.delivered().join(&fp0), "").unwrap();
+        fs::remove_file(out.join("1")).unwrap();
+        relay -= (first[0].len() + onward.len()) as u64;
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 0));
+        // `skip` is not counted, and stays known.
+        let fp1 = hex(&fingerprint(&first[1]));
+        let (skipped, n) = held_relay_scan(&sp, &store, &fp1).unwrap();
+        assert_eq!((skipped, n), (relay - first[1].len() as u64, 0));
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 0));
+        // Other local domains: every item is judged again.
+        let argv: Vec<String> = ["--local-domains", "here.test,far.test"]
+            .map(String::from)
+            .to_vec();
+        sp.policy = DeliveryPolicy::from_args(&Args::parse(&argv).unwrap()).unwrap();
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (0, 51));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
     #[test]
     fn relay_share_counts_relay_mail_queued_onward() {
         let onward = mail_item("x@away.test", &["y@far.test".to_string()], &[b'x'; 400]);
