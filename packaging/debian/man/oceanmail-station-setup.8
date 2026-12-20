@@ -10,7 +10,8 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .RB [ \-\-submission
 .RB [ \-\-submission-lan
 .IR IP " |"
-.BR \-\-no-submission-lan ]]
+.BR \-\-no-submission-lan ]
+.RB | " \-\-no\-submission" ]
 .RB [ \-\-force ]
 .br
 .B oceanmail-station-setup
@@ -21,7 +22,8 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .RB [ \-\-submission
 .RB [ \-\-submission-lan
 .IR IP " |"
-.BR \-\-no-submission-lan ]]
+.BR \-\-no-submission-lan ]
+.RB | " \-\-no\-submission" ]
 .RB [ \-\-force ]
 .br
 .B oceanmail-station-setup \-\-suggest-name
@@ -79,6 +81,32 @@ for later runs.
 Programs that use
 .BR sendmail (1)
 are not affected.
+If Dovecot does not start, setup prints a warning, and
+.BR oceanmail-station-doctor (8)
+reports it.
+.TP
+.B \-\-no\-submission
+Turn
+.B \-\-submission
+off again.
+Removes
+.B submission=yes
+from
+.IR station.conf ,
+puts the Postfix SASL settings and the client, relay, sender and
+end\-of\-data restrictions back to Postfix's defaults (loopback clients
+send on port 25 without AUTH), removes the 127.0.0.1:submission service,
+.I 90-oceanmail-submission.conf
+and
+.IR oceanmail-sender-logins ,
+and removes
+.B OCEANMAIL_SUBMISSION_POLICY_SOCKET
+from
+.IR /etc/default/oceanmail-station .
+A LAN submission listener
+.RB ( \-\-submission-lan )
+goes too.
+A later run with neither option keeps the stored choice.
 .TP
 .BI \-\-submission-lan " IP"
 With
@@ -158,6 +186,7 @@ the listener's key and certificate chain, readable by root only.
 oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example
 oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example \-\-submission
 oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example \-\-submission \-\-submission-lan 192.168.4.1
+oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example \-\-no\-submission
 oceanmail-station-setup \-\-suggest-name "Sea Witch"
 .fi
 .SH SEE ALSO

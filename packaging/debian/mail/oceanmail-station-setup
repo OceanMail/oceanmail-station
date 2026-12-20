@@ -2,8 +2,8 @@
 # oceanmail-station-setup: give this Station its Grid name and mail domain
 # and wire Postfix to OCP (oceanmail-ocp.service, the Station's mail path).
 #
-#   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--submission [--submission-lan IP|--no-submission-lan]] [--force]
-#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--submission [--submission-lan IP|--no-submission-lan]] [--force]
+#   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--submission [--submission-lan IP|--no-submission-lan]|--no-submission] [--force]
+#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--submission [--submission-lan IP|--no-submission-lan]|--no-submission] [--force]
 #   oceanmail-station-setup --suggest-name "BOAT"
 #   oceanmail-station-setup --show
 #
@@ -41,6 +41,13 @@
 #   /etc/dovecot/conf.d/90-oceanmail-submission.conf  Postfix's auth socket
 #   /etc/postfix/oceanmail-sender-logins              address -> login
 # Programs that use sendmail(1) are not SMTP clients and are not affected.
+#
+# --no-submission (station #607) turns it off again: it removes
+# submission=yes, puts the Postfix SASL settings and the client, relay,
+# sender and end-of-data restrictions back to Postfix's defaults (loopback
+# clients send without AUTH), removes the 127.0.0.1:submission service, the
+# two files above, OCEANMAIL_SUBMISSION_POLICY_SOCKET and any LAN listener
+# (--submission-lan, below). A run with neither flag keeps the stored choice.
 #
 # --submission-lan IP (station #616) adds a submission listener on IP:587,
 # the Station's vessel-network address (never 0.0.0.0 or loopback), for crew
@@ -103,6 +110,13 @@ conf_get() { # key
     sed -n "s/^$1=//p" "$CONF" | tail -n 1
 }
 
+env_get() { # KEY FILE: the last KEY= line, one pair of matching quotes
+    # stripped, as systemd's EnvironmentFile reads simple values.
+    [ -f "$2" ] || return 0
+    sed -n "s/^[[:space:]]*$1=//p" "$2" | tail -n 1 \
+        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/"
+}
+
 valid_lan_ip() { # dotted IPv4, each part 0-255, not 0.0.0.0, 127/8 or 255.255.255.255
     printf '%s' "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
     old_ifs="$IFS"; IFS=.
@@ -118,7 +132,7 @@ lan_sans() { # IP "OCEANMAIL_TLS_SANS": openssl subjectAltName list, IP first
     old_ifs="$IFS"; IFS=,
     for name in $2; do
         name="$(printf '%s' "$name" | tr -d ' ')"
-        [ -n "$name" ] && [ "$name" != "$1" ] || continue
+        if [ -z "$name" ] || [ "$name" = "$1" ]; then continue; fi
         if printf '%s' "$name" | grep -Eq '^[0-9.]+$|:'; then
             printf '%s' "$name" | grep -Eq '^[0-9a-fA-F.:]+$' || { IFS="$old_ifs"; return 1; }
             printf ',IP:%s' "$name"
@@ -145,14 +159,19 @@ while [ $# -gt 0 ]; do
         --suggest-name) interim_name "${2:-}"; exit 0 ;;
         --mail-domain) MAIL_DOMAIN="${2:-}"; shift 2 ;;
         --mail-domain=*) MAIL_DOMAIN="${1#*=}"; shift ;;
-        --submission) SUBMISSION=yes; shift ;;
+        --submission)
+            [ "$SUBMISSION" != no ] || die "give --submission or --no-submission, not both"
+            SUBMISSION=yes; shift ;;
+        --no-submission)
+            [ "$SUBMISSION" != yes ] || die "give --submission or --no-submission, not both"
+            SUBMISSION=no; shift ;;
         --submission-lan|--submission-lan=*)
             [ "$SUBMISSION_LAN" != none ] || die "give --submission-lan or --no-submission-lan, not both"
             case "$1" in
                 *=*) SUBMISSION_LAN="${1#*=}"; shift ;;
                 *) SUBMISSION_LAN="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
             esac
-            [ -n "$SUBMISSION_LAN" ] && [ "$SUBMISSION_LAN" != none ] || usage ;;
+            if [ -z "$SUBMISSION_LAN" ] || [ "$SUBMISSION_LAN" = none ]; then usage; fi ;;
         --no-submission-lan)
             [ -z "$SUBMISSION_LAN" ] || die "give --submission-lan or --no-submission-lan, not both"
             SUBMISSION_LAN=none; shift ;;
@@ -202,6 +221,10 @@ fi
 
 # LAN submission (#616): kept like --submission; "none" turns it off.
 OLD_LAN="$(conf_get submission_lan)"
+if [ "$SUBMISSION" = no ]; then
+    # --no-submission takes the LAN listener with it.
+    case "$SUBMISSION_LAN" in ""|none) SUBMISSION_LAN=none ;; *) die "--submission-lan needs SMTP AUTH; it cannot go with --no-submission" ;; esac
+fi
 [ -n "$SUBMISSION_LAN" ] || SUBMISSION_LAN="$OLD_LAN"
 [ "$SUBMISSION_LAN" != none ] || SUBMISSION_LAN=""
 if [ -n "$SUBMISSION_LAN" ]; then
@@ -212,12 +235,12 @@ if [ -n "$SUBMISSION_LAN" ]; then
         die "$SUBMISSION_LAN is not an address of this host (ip -4 addr); Postfix could not listen on it"
     fi
     command -v openssl >/dev/null 2>&1 || die "--submission-lan needs openssl to issue the certificate: apt install openssl"
-    TLS_DIR="$(sed -n 's/^OCEANMAIL_TLS_DIR=//p' "$STATION_DEFAULT" 2>/dev/null | tail -n 1)"
+    TLS_DIR="$(env_get OCEANMAIL_TLS_DIR "$STATION_DEFAULT")"
     [ -n "$TLS_DIR" ] || TLS_DIR=/var/lib/oceanmail-station/tls
     if [ ! -s "$TLS_DIR/ca.pem" ] || [ ! -s "$TLS_DIR/ca.key" ]; then
         die "--submission-lan uses the Station CA that crew devices pin ($TLS_DIR/ca.pem and ca.key), which does not exist yet. Set OCEANMAIL_LAN_TLS_BIND=$SUBMISSION_LAN:8443 and OCEANMAIL_TLS_SANS (docs/DEVICE_PAIRING.md) in $STATION_DEFAULT, systemctl restart oceanmail-station, then run this again. Nothing was changed."
     fi
-    LAN_SANS="$(lan_sans "$SUBMISSION_LAN" "$(sed -n 's/^OCEANMAIL_TLS_SANS=//p' "$STATION_DEFAULT" 2>/dev/null | tail -n 1)")" \
+    LAN_SANS="$(lan_sans "$SUBMISSION_LAN" "$(env_get OCEANMAIL_TLS_SANS "$STATION_DEFAULT")")" \
         || die "OCEANMAIL_TLS_SANS in $STATION_DEFAULT has a name that is not a DNS name or IP address"
 fi
 
@@ -292,6 +315,14 @@ DOVECOT
         'smtpd_end_of_data_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }'
     postconf -M 'submission/inet=127.0.0.1:submission inet n - n - - smtpd'
     postconf -P '127.0.0.1:submission/inet/syslog_name=postfix/submission'
+elif [ "$SUBMISSION" = no ]; then
+    # --no-submission (#607): back to Postfix's defaults, which on this
+    # loopback-only listener let local clients send without AUTH.
+    postconf -X         smtpd_sasl_type         smtpd_sasl_path         smtpd_sasl_auth_enable         smtpd_client_restrictions         smtpd_relay_restrictions         smtpd_sender_login_maps         smtpd_sender_restrictions         smtpd_end_of_data_restrictions
+    if [ -n "$(postconf -M 127.0.0.1:submission/inet 2>/dev/null)" ]; then
+        postconf -MX 127.0.0.1:submission/inet
+    fi
+    rm -f "$DOVECOT_SUBMISSION" "$SENDER_LOGINS"
 fi
 
 # ------------------------------------------------ LAN submission (#616)
@@ -348,6 +379,8 @@ if [ -f "$STATION_DEFAULT" ]; then
     set_default OCEANMAIL_STATION_NAME "$GRID_NAME"
     if [ "$SUBMISSION" = yes ]; then
         set_default OCEANMAIL_SUBMISSION_POLICY_SOCKET "$POLICY_SOCKET"
+    elif [ "$SUBMISSION" = no ]; then
+        sed -i '/^OCEANMAIL_SUBMISSION_POLICY_SOCKET=/d' "$STATION_DEFAULT"
     fi
 fi
 
@@ -356,7 +389,16 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     # BASIC_CONFIGURATION_README), so restart to close non-loopback listeners.
     systemctl restart postfix.service >/dev/null 2>&1 || true
     if [ "$SUBMISSION" = yes ]; then
-        systemctl restart dovecot.service >/dev/null 2>&1 || true
+        # Without Dovecot every SMTP login fails (closed, but silent): say so.
+        if ! systemctl restart dovecot.service >/dev/null 2>&1; then
+            printf 'oceanmail-station-setup: WARNING: Dovecot did not start, so every SMTP login fails until it does.
+' >&2
+            printf '  See: systemctl status dovecot; oceanmail-station-doctor checks this too.
+' >&2
+        fi
+    elif [ "$SUBMISSION" = no ]; then
+        # Drop the auth socket the removed Dovecot snippet asked for.
+        systemctl try-restart dovecot.service >/dev/null 2>&1 || true
     fi
     systemctl try-restart oceanmail-station.service >/dev/null 2>&1 || true
     # OCP's unit needs station.conf, which may only exist now: start it if
@@ -373,6 +415,8 @@ printf 'Station Grid name: %s (shown as %s)\n' "$GRID_NAME" "$(printf '%s' "$GRI
 printf 'Local mail domain: %s\n' "$MAIL_DOMAIN"
 if [ "$SUBMISSION" = yes ]; then
     printf 'SMTP: 127.0.0.1:587 and :25, SMTP AUTH required (Dovecot accounts), sender = login\n'
+elif [ "$SUBMISSION" = no ]; then
+    printf 'SMTP: SMTP AUTH turned off; loopback clients send on :25 without AUTH\n'
 fi
 if [ -n "$SUBMISSION_LAN" ]; then
     printf 'SMTP on the LAN: %s:587, STARTTLS required (TLS 1.2+), AUTH only after it; certificate from the Station CA (%s)\n' \

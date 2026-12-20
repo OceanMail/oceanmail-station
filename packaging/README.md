@@ -159,12 +159,27 @@ makes SMTP AUTH required for every SMTP client, on the submission port
   their mail is not listed as any account's Sent mail.
 
 The choice is kept in `/etc/oceanmail/station.conf` (`submission=yes`), so a
-later run of setup keeps it. CI (`packaged-mail`) installs `dovecot-core` on
+later run of setup keeps it. `oceanmail-station-setup --no-submission`
+(station #607) turns it off again. It removes `submission=yes`, puts the
+SASL settings and the client, relay, sender and end-of-data restrictions back
+to Postfix's defaults (`postconf -X`; loopback clients send on port 25
+without AUTH), removes the `127.0.0.1:submission` service, the Dovecot
+snippet, the sender-login map and `OCEANMAIL_SUBMISSION_POLICY_SOCKET`. A
+later run with neither flag keeps that choice too.
+
+If Dovecot does not start, every SMTP login fails. That fails closed, but
+quietly. Setup prints a warning, and `oceanmail-station-doctor` reports a
+FAIL when `submission=yes` and Dovecot is not active or
+`/var/spool/postfix/private/auth` is not a socket, with the fix (or the
+`--no-submission` command) as its hint. CI (`packaged-mail`) installs `dovecot-core` on
 Station A, runs `--submission`, and checks with curl's SMTP client that mail
 without AUTH, with a wrong password, or from another login's address is
 refused on 587 and 25, and that an accepted message is listed in the
-sender's Sent evidence and reaches the far Station over OCP. INTEGRATION
-evidence.
+sender's Sent evidence and reaches the far Station over OCP. It then stops
+Dovecot and checks that the doctor fails naming it, and runs
+`--no-submission`. It checks that 587 no longer listens, the SMTP AUTH
+settings and files are gone, and sendmail delivery to the far Station still
+works. INTEGRATION evidence.
 
 ## LAN submission with STARTTLS (`--submission-lan IP`)
 
