@@ -634,7 +634,7 @@ if ina postconf -n | grep -E '^smtpd_(sasl|client|relay|sender|end_of_data)' >"$
     cat "$EV/submission-off-postconf.txt"
     fail "--no-submission left SMTP AUTH settings in main.cf"
 fi
-[ -z "$(ina postconf -M submission/inet 2>/dev/null)" ] || fail "--no-submission left the submission service in master.cf"
+[ -z "$(ina postconf -M 127.0.0.1:submission/inet 2>/dev/null)" ] || fail "--no-submission left the submission service in master.cf"
 for f in /etc/dovecot/conf.d/90-oceanmail-submission.conf /etc/postfix/oceanmail-sender-logins; do
     if ina test -e "$f"; then fail "--no-submission left $f"; fi
 done

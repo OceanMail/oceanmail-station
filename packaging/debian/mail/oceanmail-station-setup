@@ -234,8 +234,8 @@ elif [ "$SUBMISSION" = no ]; then
     # --no-submission (#607): back to Postfix's defaults, which on this
     # loopback-only listener let local clients send without AUTH.
     postconf -X         smtpd_sasl_type         smtpd_sasl_path         smtpd_sasl_auth_enable         smtpd_client_restrictions         smtpd_relay_restrictions         smtpd_sender_login_maps         smtpd_sender_restrictions         smtpd_end_of_data_restrictions
-    if [ -n "$(postconf -M submission/inet 2>/dev/null)" ]; then
-        postconf -MX submission/inet
+    if [ -n "$(postconf -M 127.0.0.1:submission/inet 2>/dev/null)" ]; then
+        postconf -MX 127.0.0.1:submission/inet
     fi
     rm -f "$DOVECOT_SUBMISSION" "$SENDER_LOGINS"
 fi
