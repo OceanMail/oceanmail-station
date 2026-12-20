@@ -32,13 +32,19 @@ stored.
 .PP
 Run it as the owner of the state database: the
 .B oceanmail
-service user on a packaged Station, for example
+service user on a packaged Station.
+For example, a code for the first administrator device:
 .PP
 .RS
 .nf
-runuser \-u oceanmail \-\- oceanmail-device-pairing start
+runuser \-u oceanmail \-\- oceanmail-device-pairing start \-\-permission station_admin
 .fi
 .RE
+.PP
+Without
+.BR \-\-permission ,
+the code grants no Station permission, and the device it pairs cannot
+administer the Station.
 .PP
 It refuses a database owned by another user (running as root would leave
 root-owned
