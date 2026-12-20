@@ -7,7 +7,7 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .I NAME
 .B \-\-mail-domain
 .I DOMAIN
-.RB [ \-\-submission ]
+.RB [ \-\-submission | \-\-no\-submission ]
 .RB [ \-\-force ]
 .br
 .B oceanmail-station-setup
@@ -15,7 +15,7 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .I BOAT
 .B \-\-mail-domain
 .I DOMAIN
-.RB [ \-\-submission ]
+.RB [ \-\-submission | \-\-no\-submission ]
 .RB [ \-\-force ]
 .br
 .B oceanmail-station-setup \-\-suggest-name
@@ -71,6 +71,29 @@ for later runs.
 Programs that use
 .BR sendmail (1)
 are not affected.
+If Dovecot does not start, setup prints a warning, and
+.BR oceanmail-station-doctor (8)
+reports it.
+.TP
+.B \-\-no\-submission
+Turn
+.B \-\-submission
+off again.
+Removes
+.B submission=yes
+from
+.IR station.conf ,
+puts the Postfix SASL settings and the client, relay, sender and
+end\-of\-data restrictions back to Postfix's defaults (loopback clients
+send on port 25 without AUTH), removes the 127.0.0.1:submission service,
+.I 90-oceanmail-submission.conf
+and
+.IR oceanmail-sender-logins ,
+and removes
+.B OCEANMAIL_SUBMISSION_POLICY_SOCKET
+from
+.IR /etc/default/oceanmail-station .
+A later run with neither option keeps the stored choice.
 .TP
 .B \-\-force
 The Grid name is meant to stay fixed after setup.
@@ -117,6 +140,7 @@ which login may send from which address.
 .nf
 oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example
 oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example \-\-submission
+oceanmail-station-setup \-\-grid-name kl7abc \-\-mail-domain kl7abc.example \-\-no\-submission
 oceanmail-station-setup \-\-suggest-name "Sea Witch"
 .fi
 .SH SEE ALSO
