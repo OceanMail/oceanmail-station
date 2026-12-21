@@ -114,6 +114,10 @@ pub enum IndicatorState {
     NotConfigured,
     /// The source's last attempt failed; any value is from before that.
     Failing,
+    /// The source has gone longer than it should without a reading, and
+    /// has not reported a failure either (it may be stuck); any value is
+    /// old (station #627).
+    Stale,
     /// No Station source exists yet.
     NotYet,
 }
@@ -171,6 +175,10 @@ poll. Queued means Postfix still holds the message; leaving the queue is not del
 const QUEUED_WAITING_NOTE: &str = "The background queue observer has not completed a poll yet.";
 
 const QUEUED_FAILING_NOTE: &str = "The background queue observer's last poll failed. The count, \
+if any, is from the last successful poll.";
+
+const QUEUED_STALE_NOTE: &str = "The background queue observer has had no successful poll for \
+more than three poll intervals and has not reported a failure, so it may be stuck. The count, \
 if any, is from the last successful poll.";
 
 const RADIO_WAITING_NOTE: &str = "The rigctld observer is configured but has no reading yet.";
@@ -269,6 +277,10 @@ fn queued(now: i64, queue: &QueueObserverStatus) -> QueuedIndicator {
     let count = queue.last_observed_entry_count;
     let (state, note) = if queue.consecutive_failures > 0 {
         (IndicatorState::Failing, QUEUED_FAILING_NOTE)
+    } else if queue.at(now).stale {
+        // A stuck observer neither succeeds nor fails: without this its
+        // last count would read as current (station #627).
+        (IndicatorState::Stale, QUEUED_STALE_NOTE)
     } else if count.is_none() {
         (IndicatorState::NoRecord, QUEUED_WAITING_NOTE)
     } else {
@@ -524,6 +536,53 @@ mod tests {
         );
         assert_eq!(s.queued.indicator.state, IndicatorState::Failing);
         assert_eq!(s.queued.count, Some(0));
+    }
+
+    /// Station #627: an observer that stops polling without recording a
+    /// failure makes the count stale, not current; a failure still wins,
+    /// and a new success makes it observed again.
+    #[test]
+    fn a_stuck_observer_makes_queued_stale() {
+        let summary = |queue: &QueueObserverStatus, now| {
+            summarize(
+                now,
+                &RadioObservation::not_configured(),
+                &OcpSpoolScan::absent(),
+                queue,
+            )
+        };
+        let mut queue = QueueObserverStatus::started_at(5, 900);
+        queue.last_success_at_unix = Some(1_000);
+        queue.last_observed_entry_count = Some(3);
+        let s = summary(&queue, 1_015);
+        assert_eq!(s.queued.indicator.state, IndicatorState::Observed);
+
+        let s = summary(&queue, 1_016);
+        assert_eq!(s.queued.indicator.state, IndicatorState::Stale);
+        assert_eq!(s.queued.indicator.note, QUEUED_STALE_NOTE);
+        assert_eq!(s.queued.count, Some(3));
+        assert_eq!(s.queued.indicator.age_seconds, Some(16));
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["queued"]["state"], "stale");
+
+        queue.consecutive_failures = 1;
+        assert_eq!(
+            summary(&queue, 1_016).queued.indicator.state,
+            IndicatorState::Failing
+        );
+
+        queue.consecutive_failures = 0;
+        queue.last_success_at_unix = Some(1_016);
+        assert_eq!(
+            summary(&queue, 1_016).queued.indicator.state,
+            IndicatorState::Observed
+        );
+
+        // Never polled successfully, long after the start: stale with no count.
+        let never = QueueObserverStatus::started_at(5, 900);
+        let s = summary(&never, 1_000);
+        assert_eq!(s.queued.indicator.state, IndicatorState::Stale);
+        assert_eq!(s.queued.count, None);
     }
 
     #[test]
