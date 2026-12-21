@@ -130,8 +130,9 @@
 //!     leaves one behind (station #131). A younger one is left alone, as
 //!     `enqueue` may still be writing it.
 //!     Relay retention (station #117): at start and every 10 minutes while
-//!     idle, a relay copy (in SPOOL/sent/PEER after custody went onward, or
-//!     still queued in SPOOL/out/PEER) older than --relay-unconfirmed-s
+//!     idle or waiting to reconnect to the TNC, a relay copy (in
+//!     SPOOL/sent/PEER after custody went onward, or still queued in
+//!     SPOOL/out/PEER) older than --relay-unconfirmed-s
 //!     (default 3 days) is deleted and logged in
 //!     SPOOL/state/relay-retention.jsonl. Only the onward copy of a relay
 //!     hand-off this Station recorded (same Message-ID, sender and
@@ -3955,6 +3956,12 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     _ = stop.requested() => break 'tnc,
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(60));
+                // Relay retention does not wait for the radio: copies expire
+                // on time during a modem outage too (Codex P2 on #624).
+                if retention_at.elapsed() >= RELAY_RETENTION_EVERY {
+                    retention_at = Instant::now();
+                    run_relay_retention(&spool, &retention, &mut wharf);
+                }
                 continue;
             }
         };
