@@ -8861,9 +8861,17 @@ mod relay_retention_store_tests {
             &["x@far.test", "y@other.test"],
             NOW - 20 * DAY,
         );
+        // One recipient inside the hand-off and one outside it (Helios'
+        // nit 1): every recipient must be in the hand-off.
+        let mixed = mail_item(
+            "a@away.test",
+            &["x@far.test".to_string(), "z@nowhere.test".to_string()],
+            format!("Message-ID: {id}\r\nSubject: relay\r\n\r\nbody\r\n").as_bytes(),
+        );
         let kept = [
             item("a@away.test", "someone@else.test", Some(id)),
             item("crew@gmail.test", "x@far.test", Some(id)),
+            mixed,
         ];
         let mut names = Vec::new();
         for k in &kept {
