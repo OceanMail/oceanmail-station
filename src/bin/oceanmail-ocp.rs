@@ -147,7 +147,7 @@ use oceanmail_station::ocp::{
     tnc, wire,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -1913,6 +1913,60 @@ impl Spool {
         }
     }
 
+    /// Station #574: remove `delivered/<fp>.offered` records that no
+    /// longer count for anything. `held_inbound` reads them only for an item
+    /// still held in `SPOOL/in` and not handed to Postfix, so a record goes
+    /// once its item has a `delivered/<fp>` marker, or once `SPOOL/in` holds
+    /// neither `<fp>.part` nor `<fp>`. A resumable partial and a complete
+    /// item not yet handed over keep theirs. Returns how many were removed;
+    /// the count and each failure are logged.
+    fn sweep_offer_metadata(&self, store: &ItemStore) -> usize {
+        let Ok(entries) = fs::read_dir(self.delivered()) else {
+            return 0; // nothing recorded yet
+        };
+        let mut removed = 0usize;
+        for e in entries.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(fp) = name.strip_suffix(".offered") else {
+                continue;
+            };
+            if fp.len() != 32 || !fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                continue;
+            }
+            // The `.part` first: the store renames `.part` to `<fp>` when the
+            // item completes, so checked in this order an item mid-rename is
+            // always seen in one of the two places. Only "not found" counts
+            // as gone: if `SPOOL/in` cannot be read, the record stays (#582
+            // review), since losing it would undercount a surviving partial.
+            let in_store = |n: &str| match fs::symlink_metadata(store.dir().join(n)) {
+                Ok(m) => Some(m.is_file()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+                Err(_) => None,
+            };
+            let delivered = self.delivered().join(fp).exists();
+            if !delivered {
+                match (in_store(&format!("{fp}.part")), in_store(fp)) {
+                    (Some(false), Some(false)) => {}
+                    _ => continue, // held, or the store cannot be read
+                }
+            }
+            match fs::remove_file(e.path()) {
+                Ok(()) => removed += 1,
+                Err(err) => log(
+                    "station",
+                    &format!("offer record {}: {err}", e.path().display()),
+                ),
+            }
+        }
+        if removed > 0 {
+            log(
+                "station",
+                &format!("removed {removed} offer record(s) of items no longer held"),
+            );
+        }
+        removed
+    }
+
     /// The (peer, offered size) pairs recorded by `note_offer`.
     fn offers(&self, fp: &str) -> Vec<(String, u64)> {
         fs::read_to_string(self.delivered().join(format!("{fp}.offered")))
@@ -2055,6 +2109,9 @@ impl Spool {
     /// are left out of the hand-off and recorded.
     async fn deliver_pending(&self, store: &ItemStore) {
         use std::sync::atomic::Ordering;
+        // Station #574: on every pass, the start-up one included, so offer
+        // records of items handed over or gone do not pile up.
+        self.sweep_offer_metadata(store);
         if self.policy.accepts_nothing() {
             // Nothing could be handed over, and setting every item aside
             // for what is most likely a missing setting would be hard to
@@ -2558,6 +2615,10 @@ struct AdmitState {
     /// session checks and raised by each relay item it takes; `Err` when
     /// the store could not be read.
     relay_held: Option<Result<u64, String>>,
+    /// Station #525: the relay items refused for the relay share before
+    /// (`state/relay-refused.json`), read on the first offer this session
+    /// checks while the share is on.
+    remembered: Option<BTreeSet<String>>,
 }
 
 /// Bytes of relay mail the Station holds (station #211), where it sits:
@@ -2572,24 +2633,99 @@ struct AdmitState {
 ///   sender) is local mail, never relay.
 ///
 /// An item that cannot be parsed is not relay mail: it can never be passed
-/// on. Copies in `SPOOL/sent` (custody given onward) are not counted: they
-/// are the relay retention's to delete (#117), which is not wired yet.
+/// on. An item that can't be classified now (the decoder ran out of memory)
+/// counts as relay mail until a later pass reads it (station #561), so the
+/// cap holds whatever it turns out to be; it is not kept in
+/// [`RELAY_CLASSES`]. Copies in `SPOOL/sent` (custody given onward) are not
+/// counted: they are the relay retention's to delete (#117), which is not
+/// wired yet.
+///
+/// Station #520: each item is read and parsed once per process. Its class
+/// is kept in [`RELAY_CLASSES`], so a later check lists the directories but
+/// reads only items it has not seen.
 fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Result<u64> {
+    held_relay_scan(spool, store, skip).map(|(sum, _)| sum)
+}
+
+/// An item's size and whether it is relay mail, for the relay share.
+type RelayClass = (u64, bool);
+
+/// The classes of the items each spool held at its last relay share scan,
+/// with the local domains they were judged under (station #520). An item
+/// does not change once it is complete: `SPOOL/in/<fp>` is named by its
+/// fingerprint, and `SPOOL/out/PEER/NAME` appears only by rename when it is
+/// written in full. So a class never goes stale while the local domains stay
+/// the same. Each scan keeps only the items it saw, so the cache never holds
+/// more than the store.
+type RelayClasses = BTreeMap<PathBuf, (BTreeSet<String>, HashMap<PathBuf, RelayClass>)>;
+static RELAY_CLASSES: std::sync::Mutex<RelayClasses> = std::sync::Mutex::new(BTreeMap::new());
+
+/// As [`held_relay_bytes`], with the number of items read and parsed (not
+/// known from an earlier scan).
+fn held_relay_scan(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Result<(u64, usize)> {
+    // A copy, so concurrent sessions don't wait on each other's scan.
+    let known = RELAY_CLASSES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&spool.root)
+        .filter(|(local, _)| *local == spool.policy.local)
+        .map(|(_, m)| m.clone())
+        .unwrap_or_default();
+    let mut seen = HashMap::new();
+    let mut parsed = 0;
+    let sum = scan_relay(spool, store, skip, &known, &mut seen, &mut parsed)?;
+    RELAY_CLASSES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(spool.root.clone(), (spool.policy.local.clone(), seen));
+    Ok((sum, parsed))
+}
+
+fn scan_relay(
+    spool: &Spool,
+    store: &ItemStore,
+    skip: &str,
+    known: &HashMap<PathBuf, RelayClass>,
+    seen: &mut HashMap<PathBuf, RelayClass>,
+    parsed: &mut usize,
+) -> std::io::Result<u64> {
     let mut sum = 0;
     for (fp, it) in held_inbound(spool, store)? {
-        if !it.complete || fp == skip {
+        if !it.complete {
             continue;
         }
-        let data = match fs::read(store.dir().join(&fp)) {
-            Ok(d) => d,
-            // Handed over and removed since the listing.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if let Some((_, rcpts)) = accounted_envelope(parse_mail_item(&data))? {
-            if !spool.policy.has_local_rcpt(&rcpts) {
-                sum += it.bytes;
+        let path = store.dir().join(&fp);
+        if fp == skip {
+            if let Some(c) = known.get(&path) {
+                seen.insert(path, *c);
             }
+            continue;
+        }
+        let relay = match known.get(&path) {
+            Some(&(_, relay)) => relay,
+            None => {
+                let data = match fs::read(&path) {
+                    Ok(d) => d,
+                    // Handed over and removed since the listing.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                *parsed += 1;
+                match accounted_envelope(parse_mail_item(&data)) {
+                    Envelope::Known(_, rcpts) => !spool.policy.has_local_rcpt(&rcpts),
+                    Envelope::NotMail => false,
+                    // Counted as relay mail on this pass, and not kept, so
+                    // a later pass reads it again (station #561).
+                    Envelope::Unclassified => {
+                        sum += it.bytes;
+                        continue;
+                    }
+                }
+            }
+        };
+        seen.insert(path, (it.bytes, relay));
+        if relay {
+            sum += it.bytes;
         }
     }
     // Not `Spool::peers`, which skips what it cannot read: an unreadable
@@ -2610,38 +2746,64 @@ fn held_relay_bytes(spool: &Spool, store: &ItemStore, skip: &str) -> std::io::Re
             {
                 continue;
             }
-            let data = match fs::read(entry.path()) {
-                Ok(d) => d,
-                // Sent and moved since the listing.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            if let Some((sender, rcpts)) = accounted_envelope(parse_mail_item(&data))? {
-                let local_sender =
-                    addr_domain(&sender).is_some_and(|d| spool.policy.local.contains(&d));
-                if !local_sender && !spool.policy.has_local_rcpt(&rcpts) {
-                    sum += data.len() as u64;
+            let path = entry.path();
+            let (len, relay) = match known.get(&path) {
+                Some(&c) => c,
+                None => {
+                    let data = match fs::read(&path) {
+                        Ok(d) => d,
+                        // Sent and moved since the listing.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    *parsed += 1;
+                    let relay = match accounted_envelope(parse_mail_item(&data)) {
+                        Envelope::Known(sender, rcpts) => {
+                            let local_sender = addr_domain(&sender)
+                                .is_some_and(|d| spool.policy.local.contains(&d));
+                            !local_sender && !spool.policy.has_local_rcpt(&rcpts)
+                        }
+                        Envelope::NotMail => false,
+                        // As above: counted, not kept (station #561).
+                        Envelope::Unclassified => {
+                            sum += data.len() as u64;
+                            continue;
+                        }
+                    };
+                    (data.len() as u64, relay)
                 }
+            };
+            seen.insert(path, (len, relay));
+            if relay {
+                sum += len;
             }
         }
     }
     Ok(sum)
 }
 
-/// The envelope of a stored item, for the relay share: `None` for an item
-/// that is not a valid mail item (it can never be passed on, so it is not
-/// relay mail). A retryable failure (out of memory) is an error: the item
-/// stays and may be relay mail, so the share can't be counted without it
-/// (Codex P2 on #509).
+/// What the relay share knows of an item's envelope.
+#[derive(Debug, PartialEq)]
+enum Envelope {
+    /// Sender and recipients.
+    Known(String, Vec<String>),
+    /// Not a valid mail item: it can never be passed on, so it is not
+    /// relay mail.
+    NotMail,
+    /// Can't be read now (the decoder ran out of memory, a retryable
+    /// failure): it may be relay mail, so the share counts it as relay mail
+    /// until a later pass can read it (station #561, Codex P2 on #509).
+    Unclassified,
+}
+
+/// The envelope of an item, for the relay share.
 fn accounted_envelope(
     parsed: Result<oceanmail_station::ocp::mail_item::MailItem<'_>, MailItemError>,
-) -> std::io::Result<Option<(String, Vec<String>)>> {
+) -> Envelope {
     match parsed {
-        Ok((sender, rcpts, _)) => Ok(Some((sender, rcpts))),
-        Err(MailItemError::Bad(_)) => Ok(None),
-        Err(MailItemError::Retry(e)) => Err(std::io::Error::other(format!(
-            "cannot classify a stored item now ({e})"
-        ))),
+        Ok((sender, rcpts, _)) => Envelope::Known(sender, rcpts),
+        Err(MailItemError::Bad(_)) => Envelope::NotMail,
+        Err(MailItemError::Retry(_)) => Envelope::Unclassified,
     }
 }
 
@@ -2665,6 +2827,7 @@ impl<'a> Admission<'a> {
                 offered: Vec::new(),
                 refused: Vec::new(),
                 relay_held: None,
+                remembered: None,
             }),
         }
     }
@@ -2682,9 +2845,30 @@ impl<'a> Admission<'a> {
     /// would take the relay mail held past `--max-relay-bytes` is refused
     /// the same way, so relay mail cannot crowd out local mail. Local mail
     /// is never refused for the relay share.
+    ///
+    /// Station #561: while the share is on, an item that can't be
+    /// classified for lack of memory counts as relay mail: it is taken if
+    /// the share has room for it, and refused otherwise with its own reason
+    /// (so #525 does not remember it as relay mail). The cap stays a hard
+    /// limit; local mail is refused only when the decoder runs out of memory
+    /// while the share is full.
     fn check(&self, e: &wire::OfferEntry, data: &[u8]) -> bool {
-        let why = match parse_mail_item(data) {
-            Err(MailItemError::Retry(_)) => return true,
+        self.check_parsed(e, parse_mail_item(data))
+    }
+
+    /// [`Self::check`] on an item already parsed: the seam the tests use to
+    /// reach the out-of-memory path.
+    fn check_parsed(
+        &self,
+        e: &wire::OfferEntry,
+        parsed: Result<oceanmail_station::ocp::mail_item::MailItem<'_>, MailItemError>,
+    ) -> bool {
+        let why = match parsed {
+            Err(MailItemError::Retry(_)) if self.spool.limits.relay_bytes == 0 => return true,
+            Err(MailItemError::Retry(oom)) => match self.relay_share(e, &[]) {
+                Ok(()) => return true,
+                Err(why) => format!("not classified now ({oom}), counted as relay mail: {why}"),
+            },
             Err(MailItemError::Bad(why)) => format!("not a mail item ({why})"),
             Ok((_, rcpts, _)) => match self.relay_share(e, &rcpts) {
                 Ok(()) => return true,
@@ -2732,6 +2916,10 @@ impl<'a> Admission<'a> {
         }
         let fp = hex(&e.fp);
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(why) = self.still_no_room(&mut st, e, &fp) {
+            st.refused.push((fp, e.size, why));
+            return false;
+        }
         let view = st.view.get_or_insert_with(|| {
             let held = held_inbound(self.spool, self.store)
                 .map_err(|e| format!("cannot read the inbound store ({e})"))?;
@@ -2747,13 +2935,15 @@ impl<'a> Admission<'a> {
             Err(why) => Err(why.clone()),
             Ok((held, free)) => {
                 let peer = &self.peer;
+                // Sizes come from OFFERs (u64, any value): the sums saturate,
+                // and a saturated sum is over any byte limit (station #573).
                 let (mut pi, mut pb, mut ti, mut tb) = (0u64, 0u64, 0u64, 0u64);
                 for it in held.values() {
                     ti += 1;
-                    tb += it.bytes;
+                    tb = tb.saturating_add(it.bytes);
                     if it.peers.contains(peer) {
                         pi += 1;
-                        pb += it.bytes;
+                        pb = pb.saturating_add(it.bytes);
                     }
                 }
                 let prior = held.get(&fp);
@@ -2765,8 +2955,11 @@ impl<'a> Admission<'a> {
                 let add_pb = if mine { add_b } else { e.size };
                 // Bytes still to arrive, against free space.
                 let to_write = e.size.saturating_sub(self.store.have(&e.fp));
-                let over =
-                    |limit: u64, now: u64, add: u64| limit > 0 && add > 0 && now + add > limit;
+                // A sum past u64::MAX is over any limit: refused, never a
+                // wrap or a panic (station #573).
+                let over = |limit: u64, now: u64, add: u64| {
+                    limit > 0 && add > 0 && now.checked_add(add).is_none_or(|sum| sum > limit)
+                };
                 if over(lim.peer_items, pi, add_pi) {
                     Err(format!("peer item limit ({} items)", lim.peer_items))
                 } else if over(lim.peer_bytes, pb, add_pb) {
@@ -2804,6 +2997,36 @@ impl<'a> Admission<'a> {
         }
     }
 
+    /// Station #525: the relay share reason for an item refused for it
+    /// before, while the share still has no room for its size, so the
+    /// sender is refused before WANT and does not send it again only for
+    /// [`Self::check`] to drop it. Once the share has room, `None`: the item
+    /// is wanted and checked again when it arrives. The item is not counted
+    /// here; [`Self::check`] counts it once it is complete. When the share
+    /// can't be read, `None` too: the check after arrival decides.
+    fn still_no_room(&self, st: &mut AdmitState, e: &wire::OfferEntry, fp: &str) -> Option<String> {
+        let cap = self.spool.limits.relay_bytes;
+        if cap == 0 {
+            return None;
+        }
+        let mem = st
+            .remembered
+            .get_or_insert_with(|| read_relay_refused(self.spool).into_iter().collect());
+        if !mem.contains(fp) {
+            return None;
+        }
+        let held = st.relay_held.get_or_insert_with(|| {
+            held_relay_bytes(self.spool, self.store, fp)
+                .map_err(|e| format!("cannot read the inbound store ({e})"))
+        });
+        match held {
+            Ok(n) if n.checked_add(e.size).is_none_or(|sum| sum > cap) => {
+                Some(format!("relay share ({cap} bytes)"))
+            }
+            _ => None,
+        }
+    }
+
     /// The line `finish` logs when it drops this session's admission
     /// records, or `None` when there is nothing to drop: a 0.3 session that
     /// ended before its OFFER admitted nothing (station #395).
@@ -2838,6 +3061,33 @@ impl<'a> Admission<'a> {
             }
         }
         self.record_refusals(direction);
+        self.remember_relay_refusals();
+    }
+
+    /// Station #525: remember this session's relay share refusals in
+    /// `state/relay-refused.json`, and forget the remembered items it
+    /// wanted (they are checked again when they arrive).
+    fn remember_relay_refusals(&self) {
+        if self.spool.limits.relay_bytes == 0 {
+            return;
+        }
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let add: Vec<String> = st
+            .refused
+            .iter()
+            .filter(|(_, _, why)| why.starts_with("relay share ("))
+            .map(|(fp, _, _)| fp.clone())
+            .collect();
+        let forget: Vec<String> = match &st.remembered {
+            Some(mem) => st
+                .offered
+                .iter()
+                .filter(|(fp, _)| mem.contains(fp))
+                .map(|(fp, _)| fp.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        update_relay_refused(self.spool, &add, &forget);
     }
 
     /// Log each refusal with its reason and append it to
@@ -2857,6 +3107,109 @@ impl<'a> Admission<'a> {
             );
         }
     }
+}
+
+/// Most relay items remembered as refused for the relay share (station
+/// #525); the oldest are forgotten first. A forgotten item is wanted again
+/// and refused once more after it arrives, as before #525.
+const RELAY_REFUSED_MAX: usize = 512;
+
+/// Serializes the read-change-write of `state/relay-refused.json` between
+/// this process's sessions. Another process on the same spool (a manual
+/// `call` beside the daemon) is not covered: one of two racing updates can
+/// be lost, which costs only a re-send (station #612).
+static RELAY_REFUSED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn relay_refused_path(spool: &Spool) -> PathBuf {
+    spool.state().join("relay-refused.json")
+}
+
+/// The remembered relay share refusals, oldest first (station #525). Empty
+/// when there is no record, it can't be read, or it was written for other
+/// local domains: whether an item is relay mail depends on them.
+fn read_relay_refused(spool: &Spool) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(relay_refused_path(spool)) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    if v["local"] != serde_json::json!(spool.policy.local) {
+        return Vec::new();
+    }
+    v["fps"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Add `add` (as the newest) and drop `forget` from the remembered relay
+/// share refusals, keeping at most [`RELAY_REFUSED_MAX`]. The record is
+/// replaced whole (write and rename), so a crash leaves the old one or the
+/// new one, and `state/` is fsynced after the rename so the new one
+/// survives a power cut (station #612). A failed write or directory sync is
+/// logged: the memory only saves transfers.
+fn update_relay_refused(spool: &Spool, add: &[String], forget: &[String]) {
+    if add.is_empty() && forget.is_empty() {
+        return;
+    }
+    let _guard = RELAY_REFUSED_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let before = read_relay_refused(spool);
+    let mut fps: Vec<String> = before
+        .iter()
+        .filter(|f| !forget.contains(f) && !add.contains(f))
+        .cloned()
+        .collect();
+    for f in add {
+        if !fps.contains(f) {
+            fps.push(f.clone());
+        }
+    }
+    if fps.len() > RELAY_REFUSED_MAX {
+        fps.drain(..fps.len() - RELAY_REFUSED_MAX);
+    }
+    if fps == before {
+        return;
+    }
+    let path = relay_refused_path(spool);
+    let rec = serde_json::json!({"local": spool.policy.local, "fps": fps});
+    let tmp = spool
+        .state()
+        .join(format!(".relay-refused.{}.tmp", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        fs::create_dir_all(spool.state())?;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(format!("{rec}\n").as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        log("station", &format!("cannot write {} ({e})", path.display()));
+        return;
+    }
+    // The rename is in place; without this a power cut can bring the old
+    // record back.
+    if let Err(e) = sync_relay_refused_dir(&spool.state()) {
+        log(
+            "station",
+            &format!(
+                "cannot sync {} after writing {} ({e})",
+                spool.state().display(),
+                path.display()
+            ),
+        );
+    }
+}
+
+/// fsync the directory that holds `relay-refused.json`, so its rename is
+/// durable (station #612).
+fn sync_relay_refused_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
 }
 
 /// Whether a session's admission records may be written (station #377): at
@@ -5142,6 +5495,9 @@ mod handoff_evidence_tests {
     }
 
     impl Fixture {
+        /// The fixture's `sendmail` limit, as in `oceanmail-ocp station`.
+        const SENDMAIL_TIMEOUT: Duration = Duration::from_secs(120);
+
         /// The fake sendmail reads the message, appends its arguments to
         /// `calls`, and exits with the number in `exit` (0 when absent).
         /// With a `sleep` file it sleeps that many seconds instead.
@@ -5182,7 +5538,7 @@ mod handoff_evidence_tests {
                 policy,
                 limits: InboundLimits::OFF,
                 held_logged: Default::default(),
-                sendmail_timeout: Duration::from_secs(120),
+                sendmail_timeout: Self::SENDMAIL_TIMEOUT,
                 approval: None,
                 stop: None,
             };
@@ -6188,6 +6544,10 @@ mod handoff_evidence_tests {
         assert!(!f.marker(&format!("{fp}.pending")).exists());
         assert!(f.jsonl("handed-to-postfix.jsonl").is_empty());
         fs::remove_file(f.spool.root.join("sleep")).unwrap();
+        // Station #592: the 300 ms limit is only for the sleeping attempts.
+        // The retry must not time out too: on a loaded runner the fake
+        // `sendmail` (a shell and its children) can take longer than that.
+        f.spool.sendmail_timeout = Fixture::SENDMAIL_TIMEOUT;
         f.pass().await;
         assert_eq!(f.exceptions().len(), 1);
         assert_eq!(f.jsonl("handed-to-postfix.jsonl").len(), 1);
@@ -6207,15 +6567,26 @@ mod handoff_evidence_tests {
         fs::create_dir(&log_path).unwrap();
         f.pass().await;
         assert!(f.marker(&format!("{fp}.pending")).is_file());
+        // Station #592: the killed attempt logs its call only if the fake
+        // `sendmail` got that far within 300 ms, which a loaded runner may
+        // not allow, so later counts are taken against this one.
+        let first = f.calls();
+        assert!(first <= 1);
         fs::remove_file(f.spool.root.join("sleep")).unwrap();
+        // As above, the retry gets the normal limit.
+        f.spool.sendmail_timeout = Fixture::SENDMAIL_TIMEOUT;
         f.pass().await;
-        assert_eq!(f.calls(), 1, "waits for the in-doubt record");
+        assert_eq!(f.calls(), first, "waits for the in-doubt record");
         fs::remove_dir(&log_path).unwrap();
         f.pass().await;
         let recs = f.exceptions();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0]["evidence"], "handoff_in_doubt");
-        assert_eq!(f.calls(), 2);
+        assert_eq!(
+            f.calls(),
+            first + 1,
+            "one retry, once the record is written"
+        );
         assert!(f.marker(&fp).is_file());
     }
 
@@ -6615,6 +6986,117 @@ mod inbound_limits_tests {
         let _ = fs::remove_dir_all(&sp.root);
     }
 
+    /// Station #525 AC 1-3: an item refused for the relay share is
+    /// remembered and refused before WANT while the share has no room for
+    /// it, with the same reason; once there is room it is wanted again and
+    /// forgotten. The memory is a file, so a new session (or a restarted
+    /// Station) uses it.
+    #[test]
+    fn relay_share_refusal_is_remembered_until_there_is_room() {
+        let held = mail(&["x@far.test"], 400);
+        let cap = held.len() as u64 + 300;
+        let (mut sp, store) = local_spool("relay-mem", only(|l| l.relay_bytes = cap));
+        hold(&sp, &store, &held, "P");
+        let big = mail(&["y@far.test"], 400);
+        let local = mail(&["carol@here.test"], 400);
+        let fp = hex(&fingerprint(&big));
+
+        // Refused after arrival, as before #525, and remembered.
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&big)));
+        assert!(!adm.check(&entry(&big), &big));
+        adm.finish("answered", true);
+        assert_eq!(read_relay_refused(&sp), vec![fp.clone()]);
+
+        // Offered again: refused before WANT, same reason; local mail
+        // and other relay items that fit are not affected.
+        let small = mail(&["z@far.test"], 10);
+        assert!((held.len() + small.len()) as u64 <= cap);
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(!adm.admit(&entry(&big)), "remembered: refused before WANT");
+        assert!(adm.admit(&entry(&local)));
+        assert!(adm.admit(&entry(&small)));
+        adm.finish("answered", true);
+        let r = refused(&sp);
+        assert_eq!(r.len(), 2, "{r:?}");
+        for x in &r {
+            assert_eq!(x["fp"], fp);
+            assert_eq!(x["reason"], format!("relay share ({cap} bytes)"));
+        }
+        assert_eq!(read_relay_refused(&sp), vec![fp.clone()]);
+
+        // Not committed (0.3 OFFER never authenticated): nothing changes.
+        sp.limits.relay_bytes = cap + big.len() as u64;
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&big)), "the share has room now");
+        adm.finish("answered", false);
+        assert_eq!(read_relay_refused(&sp), vec![fp.clone()]);
+
+        // Room: wanted again, and forgotten once the session commits.
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&big)));
+        assert!(adm.check(&entry(&big), &big));
+        adm.finish("answered", true);
+        assert!(read_relay_refused(&sp).is_empty());
+        assert_eq!(refused(&sp).len(), 2);
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #525 AC 3: the memory is bounded (oldest forgotten first),
+    /// and a record written for other local domains is not used.
+    #[test]
+    fn relay_share_memory_is_bounded_and_tied_to_local_domains() {
+        let (mut sp, _store) = local_spool("relay-mem-bound", only(|l| l.relay_bytes = 1000));
+        let fps: Vec<String> = (0..RELAY_REFUSED_MAX + 10)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        update_relay_refused(&sp, &fps[..RELAY_REFUSED_MAX], &[]);
+        assert_eq!(read_relay_refused(&sp).len(), RELAY_REFUSED_MAX);
+        update_relay_refused(&sp, &fps[RELAY_REFUSED_MAX..], &[]);
+        let kept = read_relay_refused(&sp);
+        assert_eq!(kept.len(), RELAY_REFUSED_MAX);
+        assert_eq!(kept[0], fps[10], "the oldest go first");
+        assert_eq!(kept.last(), fps.last());
+        // Refused again: moves to the newest, not kept twice.
+        update_relay_refused(&sp, &[fps[10].clone()], &[]);
+        let kept = read_relay_refused(&sp);
+        assert_eq!(
+            (kept.len(), kept.last()),
+            (RELAY_REFUSED_MAX, Some(&fps[10]))
+        );
+        update_relay_refused(&sp, &[], &[fps[10].clone()]);
+        assert_eq!(read_relay_refused(&sp).len(), RELAY_REFUSED_MAX - 1);
+        assert!(!sp.state().read_dir().unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+
+        // Other local domains: an item may be local mail now.
+        let argv: Vec<String> = ["--local-domains", "here.test,far.test"]
+            .map(String::from)
+            .to_vec();
+        sp.policy = DeliveryPolicy::from_args(&Args::parse(&argv).unwrap()).unwrap();
+        assert!(read_relay_refused(&sp).is_empty());
+        // A broken record is no memory, not an error.
+        fs::write(relay_refused_path(&sp), "{not json").unwrap();
+        assert!(read_relay_refused(&sp).is_empty());
+        update_relay_refused(&sp, &[fps[0].clone()], &[]);
+        assert_eq!(read_relay_refused(&sp), vec![fps[0].clone()]);
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #612: after the rename, `state/` itself is synced; a
+    /// directory that can't be opened is an error for the caller to log.
+    #[test]
+    fn relay_share_memory_syncs_its_directory() {
+        let (sp, _store) = local_spool("relay-mem-sync", only(|l| l.relay_bytes = 1000));
+        update_relay_refused(&sp, &[format!("{:064x}", 1)], &[]);
+        assert!(sync_relay_refused_dir(&sp.state()).is_ok());
+        assert!(sync_relay_refused_dir(&sp.root.join("no-such-dir")).is_err());
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
     /// What the share counts: complete relay items not yet handed over.
     /// Handed items, partials and unparseable items don't count; with no
     /// local domain known, every item is relay mail.
@@ -6676,22 +7158,81 @@ mod inbound_limits_tests {
         }
     }
 
-    /// Codex P2 on #509 (`a1cca8a`): an item that can't be classified now
-    /// (out of memory) fails the count; a bad item is just not relay mail.
+    /// Station #561 (Codex P2 on #509): an item that can't be classified now
+    /// (out of memory) counts as relay mail; a bad item is just not relay
+    /// mail.
     #[test]
-    fn retryable_parse_failure_fails_the_relay_count() {
-        let e = accounted_envelope(Err(MailItemError::Retry("no memory".into()))).unwrap_err();
-        assert!(e.to_string().contains("cannot classify"), "{e}");
+    fn unclassified_item_counts_as_relay_mail() {
         assert_eq!(
-            accounted_envelope(Err(MailItemError::Bad("x".into()))).unwrap(),
-            None
+            accounted_envelope(Err(MailItemError::Retry("no memory".into()))),
+            Envelope::Unclassified
+        );
+        assert_eq!(
+            accounted_envelope(Err(MailItemError::Bad("x".into()))),
+            Envelope::NotMail
         );
         let item = mail(&["a@far.test"], 1);
-        let (sender, rcpts) = accounted_envelope(parse_mail_item(&item)).unwrap().unwrap();
         assert_eq!(
-            (sender.as_str(), rcpts),
-            ("alice@away.test", vec!["a@far.test".to_string()])
+            accounted_envelope(parse_mail_item(&item)),
+            Envelope::Known(
+                "alice@away.test".to_string(),
+                vec!["a@far.test".to_string()]
+            )
         );
+    }
+
+    /// Station #561 AC 1-3: an arriving item the decoder can't read for
+    /// lack of memory never takes the relay share past its cap. With room,
+    /// it is taken and counted as relay mail; without, it is refused with
+    /// its own reason (not remembered as relay mail, #525). With the share
+    /// off it is taken, as before (#226 N2).
+    #[test]
+    fn out_of_memory_item_never_takes_the_share_past_its_cap() {
+        let oom = || Err(MailItemError::Retry("no memory".into()));
+        let held = mail(&["x@far.test"], 400);
+        let cap = held.len() as u64 + 300;
+        let (mut sp, store) = local_spool("relay-oom", only(|l| l.relay_bytes = cap));
+        hold(&sp, &store, &held, "P");
+
+        // Room: taken, and it counts for the next relay item.
+        let fits = mail(&["y@far.test"], 150);
+        let next = mail(&["z@far.test"], 151);
+        assert!((fits.len() + next.len()) as u64 > 300 && fits.len() as u64 <= 300);
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&fits)) && adm.admit(&entry(&next)));
+        assert!(adm.check_parsed(&entry(&fits), oom()), "room: taken");
+        assert!(!adm.check(&entry(&next), &next), "it counted as relay mail");
+        adm.finish("answered", true);
+
+        // No room: refused, even if it is local mail, with its own reason.
+        let local = mail(&["carol@here.test"], 400);
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&local)));
+        assert!(!adm.check_parsed(&entry(&local), oom()), "no room: refused");
+        assert!(
+            adm.check(&entry(&local), &local),
+            "read normally: local mail"
+        );
+        adm.finish("answered", true);
+        let r = refused(&sp);
+        assert_eq!(r.len(), 2, "{r:?}");
+        let why = r[1]["reason"].as_str().unwrap();
+        assert_eq!(r[1]["fp"], hex(&fingerprint(&local)));
+        assert!(
+            why.starts_with("not classified now (no memory), counted as relay mail: relay share ("),
+            "{why}"
+        );
+        assert_eq!(
+            read_relay_refused(&sp),
+            vec![hex(&fingerprint(&next))],
+            "only the relay item is remembered"
+        );
+
+        // Share off: taken, as before.
+        sp.limits.relay_bytes = 0;
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.check_parsed(&entry(&local), oom()));
+        let _ = fs::remove_dir_all(&sp.root);
     }
 
     /// Codex P2 on #509: an unreadable `SPOOL/out` fails the share check
@@ -6730,6 +7271,64 @@ mod inbound_limits_tests {
 
     /// Six's B1 on #118: relay mail queued onward in `SPOOL/out/PEER`
     /// counts too; mail written here (local sender) and temp files don't.
+    /// Station #520 AC 1: the relay share reads and parses each item once.
+    /// A later check lists the store but reads only items it has not seen,
+    /// so its cost doesn't grow with the number of items held. The class
+    /// follows the local domains, and items that leave are forgotten.
+    #[test]
+    fn relay_share_reads_each_item_once() {
+        let (mut sp, store) = local_spool("relay-once", only(|l| l.relay_bytes = 1 << 30));
+        let mut relay = 0;
+        let mut first = Vec::new();
+        for i in 0..40 {
+            let d = mail(&[&format!("x{i}@far.test")], 100 + i);
+            relay += d.len() as u64;
+            hold(&sp, &store, &d, "P");
+            first.push(d);
+        }
+        for i in 0..10 {
+            hold(
+                &sp,
+                &store,
+                &mail(&[&format!("b{i}@here.test")], 100 + i),
+                "P",
+            );
+        }
+        let out = sp.out("next");
+        fs::create_dir_all(&out).unwrap();
+        let onward = mail_item("x@away.test", &["y@far.test".to_string()], &[b'x'; 300]);
+        fs::write(out.join("1"), &onward).unwrap();
+        let mine = mail_item("bob@here.test", &["y@far.test".to_string()], &[b'x'; 300]);
+        fs::write(out.join("2"), &mine).unwrap();
+        relay += onward.len() as u64;
+
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 52));
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 0));
+        // One new item: one read.
+        let more = mail(&["z@far.test"], 77);
+        hold(&sp, &store, &more, "P");
+        relay += more.len() as u64;
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 1));
+        // Handed to Postfix and sent onward: out of the sum, no read.
+        let fp0 = hex(&fingerprint(&first[0]));
+        fs::write(sp.delivered().join(&fp0), "").unwrap();
+        fs::remove_file(out.join("1")).unwrap();
+        relay -= (first[0].len() + onward.len()) as u64;
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 0));
+        // `skip` is not counted, and stays known.
+        let fp1 = hex(&fingerprint(&first[1]));
+        let (skipped, n) = held_relay_scan(&sp, &store, &fp1).unwrap();
+        assert_eq!((skipped, n), (relay - first[1].len() as u64, 0));
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (relay, 0));
+        // Other local domains: every item is judged again.
+        let argv: Vec<String> = ["--local-domains", "here.test,far.test"]
+            .map(String::from)
+            .to_vec();
+        sp.policy = DeliveryPolicy::from_args(&Args::parse(&argv).unwrap()).unwrap();
+        assert_eq!(held_relay_scan(&sp, &store, "").unwrap(), (0, 51));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
     #[test]
     fn relay_share_counts_relay_mail_queued_onward() {
         let onward = mail_item("x@away.test", &["y@far.test".to_string()], &[b'x'; 400]);
@@ -6831,6 +7430,44 @@ mod inbound_limits_tests {
     }
 
     #[test]
+    fn an_offer_of_u64_max_bytes_is_refused_without_overflow() {
+        // Station #573: the held bytes plus a huge offered size must not wrap
+        // (or panic in a debug build); the sum is over the limit.
+        let huge = |seed: u8| OfferEntry {
+            size: u64::MAX,
+            ..entry(&data(8, seed))
+        };
+        for (name, lim) in [
+            ("ovf-total", only(|l| l.total_bytes = 100)),
+            ("ovf-peer", only(|l| l.peer_bytes = 100)),
+        ] {
+            let (sp, store) = spool(name, lim);
+            hold(&sp, &store, &data(60, 1), "P");
+            let adm = Admission::new(&sp, &store, "P");
+            assert!(!adm.admit(&huge(2)), "{name}: u64::MAX bytes on top of 60");
+            assert!(
+                adm.admit(&entry(&data(40, 3))),
+                "{name}: the limit still works"
+            );
+            adm.record_refusals("answered");
+            let r = refused(&sp);
+            assert_eq!(r.len(), 1, "{name}");
+            assert_eq!(r[0]["status"], 2);
+            assert!(r[0]["reason"].as_str().unwrap().contains("byte limit"));
+            let _ = fs::remove_dir_all(&sp.root);
+        }
+        // With the byte limits off, huge offers are counted, not summed past
+        // u64::MAX: a third one takes the held sum over the top.
+        let (sp, store) = spool("ovf-items", only(|l| l.total_items = 10));
+        let adm = Admission::new(&sp, &store, "P");
+        for seed in 1..=3 {
+            assert!(adm.admit(&huge(seed)), "item limit only");
+        }
+        assert!(adm.admit(&entry(&data(1, 9))), "still under 10 items");
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    #[test]
     fn items_in_one_offer_add_up() {
         let (sp, store) = spool("addup", only(|l| l.total_items = 2));
         let adm = Admission::new(&sp, &store, "P");
@@ -6872,6 +7509,117 @@ mod inbound_limits_tests {
         assert!(adm.admit(&entry(&data(500, 3))), "1000 + 500 = 1500");
         // The resume of the partial adds nothing, even with the store full.
         assert!(Admission::new(&sp, &store, "P").admit(&entry(&big)));
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #574: an offer record goes once its item is handed to
+    /// Postfix or no longer in `SPOOL/in`; a resumable partial and a complete
+    /// item not yet handed over keep theirs, so limits still count them.
+    #[test]
+    fn offer_records_of_items_no_longer_held_are_swept() {
+        let (sp, store) = spool("offersweep", only(|l| l.total_items = 100));
+        let (partial, held, handed, gone) = (data(1000, 1), data(10, 2), data(10, 3), data(10, 4));
+        let adm = Admission::new(&sp, &store, "P");
+        for d in [&partial, &held, &handed, &gone] {
+            assert!(adm.admit(&entry(d)));
+        }
+        adm.finish("answered", true);
+        let rec = |d: &[u8]| {
+            sp.delivered()
+                .join(format!("{}.offered", hex(&fingerprint(d))))
+        };
+        for d in [&partial, &held, &handed, &gone] {
+            assert!(rec(d).exists(), "finish wrote one record per admitted item");
+        }
+        store
+            .write(&fingerprint(&partial), 0, &partial[..10])
+            .unwrap(); // the link broke
+        for d in [&held, &handed] {
+            store.write(&fingerprint(d), 0, d).unwrap();
+            store.finish(&fingerprint(d), d.len() as u64).unwrap();
+        }
+        fs::write(sp.delivered().join(hex(&fingerprint(&handed))), "").unwrap();
+        // `gone` never got a byte: nothing of it is in SPOOL/in.
+        // Neither a name that is not a fingerprint nor another record kind goes.
+        let other = [
+            sp.delivered().join("notes.offered"),
+            sp.delivered()
+                .join(format!("{}.from", hex(&fingerprint(&gone)))),
+        ];
+        for f in &other {
+            fs::write(f, "P\n").unwrap();
+        }
+
+        assert_eq!(sp.sweep_offer_metadata(&store), 2);
+        assert!(
+            rec(&partial).exists(),
+            "a resumable partial keeps its record"
+        );
+        assert!(
+            rec(&held).exists(),
+            "an item not yet handed over keeps its record"
+        );
+        assert!(!rec(&handed).exists(), "handed to Postfix");
+        assert!(!rec(&gone).exists(), "no longer in SPOOL/in");
+        for f in &other {
+            assert!(f.exists(), "{}", f.display());
+        }
+        // The partial still counts at its offered size, for its peer.
+        let held_items = held_inbound(&sp, &store).unwrap();
+        let p = &held_items[&hex(&fingerprint(&partial))];
+        assert_eq!(p.bytes, 1000);
+        assert!(p.peers.contains("P"));
+        assert_eq!(
+            sp.sweep_offer_metadata(&store),
+            0,
+            "a second pass removes nothing"
+        );
+
+        // While SPOOL/in cannot be read, nothing more goes, even for an item
+        // whose record would go once it can be (#582 review). Here `in` is
+        // a plain file for a moment, so every lookup under it fails, and not
+        // with "not found".
+        let aside = sp.root.join("in-aside");
+        fs::rename(store.dir(), &aside).unwrap();
+        fs::write(store.dir(), "").unwrap();
+        fs::write(rec(&gone), "P 10\n").unwrap();
+        assert_eq!(sp.sweep_offer_metadata(&store), 0);
+        assert!(rec(&partial).exists() && rec(&gone).exists());
+        fs::remove_file(store.dir()).unwrap();
+        fs::rename(&aside, store.dir()).unwrap();
+        assert_eq!(
+            sp.sweep_offer_metadata(&store),
+            1,
+            "once readable, the orphan goes"
+        );
+        assert!(rec(&partial).exists());
+
+        // Once the partial is gone too, its record goes.
+        fs::remove_file(
+            store
+                .dir()
+                .join(format!("{}.part", hex(&fingerprint(&partial)))),
+        )
+        .unwrap();
+        assert_eq!(sp.sweep_offer_metadata(&store), 1);
+        assert!(!rec(&partial).exists());
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #574: every delivery pass sweeps, the start-up one included.
+    #[tokio::test]
+    async fn a_delivery_pass_sweeps_offer_records() {
+        let (sp, store) = spool("offerpass", only(|l| l.total_items = 100));
+        let gone = data(10, 5);
+        let adm = Admission::new(&sp, &store, "P");
+        assert!(adm.admit(&entry(&gone)));
+        adm.finish("answered", true);
+        let rec = sp
+            .delivered()
+            .join(format!("{}.offered", hex(&fingerprint(&gone))));
+        assert!(rec.exists());
+        sp.deliver_pending(&store).await;
+        assert!(!rec.exists());
         let _ = fs::remove_dir_all(&sp.root);
     }
 

@@ -65,6 +65,86 @@
 //! `teardown_reserve`, and never hands `band2_fairness` more than
 //! `max_duration - teardown_reserve` as spendable budget.
 //!
+//! ## ADR-012 rendezvous windows (station #179)
+//!
+//! A scenario may also gate call attempts on rendezvous windows with
+//! [`Harness::with_rendezvous_windows`]: a real `rendezvous::WindowPolicy`,
+//! the Unix time (UTC, ms) that `elapsed` zero stands for, the attended
+//! subset (`every`), whether the Station can listen without borrowing the
+//! radio, and whether its clock is valid. [`Tick::time_source`] changes the
+//! clock's validity from that tick on. Each tick asks the real
+//! `rendezvous::radio_plan` what the radio may do at that instant:
+//! - Only `ListenAndTransmit` admits a call attempt. The lease then decides
+//!   as before, and a granted turn is cut to what is left of the window's
+//!   transmit span, so no turn runs past it. The teardown reserve comes out
+//!   of that shorter turn.
+//! - Any other plan defers every candidate, Emergency included: nothing is
+//!   transmitted, and the trace says `Deferred` with the plan, the window
+//!   and the `elapsed` time of the next transmit span. Band 0's relation
+//!   to windows is undecided (SCH-6), so the harness fails closed.
+//! - With an invalid clock `radio_plan` never transmits. The trace records
+//!   the wait (`WaitForValidTime` or `ListenContinuously`) with no next
+//!   transmit time, since none can be known.
+//! - A named route-setup candidate that is not admitted, by route backoff
+//!   or by the window, gets `route_setup_not_before_ms`: the first instant
+//!   in a transmit span at or after both its backoff and now. The later of
+//!   the two wins.
+//! - A granted turn ends with its transmit span. At the next tick the
+//!   lease's turn is stopped at the span's end, without renewing or
+//!   releasing the lease: the radio is not the Station's to use, as in an
+//!   Emergency handoff. So control time stops counting where the span
+//!   ended, whether or not a tick was scripted in between.
+//!
+//! Window timing comes from a scripted clock. A trace is SIMULATOR
+//! bookkeeping, never evidence that a window was heard or transmitted in.
+//! Not modelled: reading a real clock or deciding its validity (GNSS, NTP),
+//! listening, channel rotation, and daemon wiring.
+//!
+//! ## Restart through the durable stores (station #180)
+//!
+//! A scenario may keep its scheduler and repair state in a SQLite file with
+//! [`Harness::with_state_store`], and script a Station restart before any
+//! tick with [`Tick::restart`]. A restart:
+//! - stops the Station at [`Restart::stopped_at`]. With a store, route
+//!   outcomes and Band 2 charges go through
+//!   `scheduler_store::DurableScheduler`, which saves every change before
+//!   returning, as the daemon's does (station #615). A clean stop also
+//!   saves as of that instant; a [`Restart::power_cut`] does not, so what
+//!   is read back is the last per-change save. Repair state needs no save
+//!   at the stop: [`Tick::repair_events`] go through
+//!   `repair_store::DurableRepairs`, which saves every transition before
+//!   returning it.
+//! - drops every connection, runs [`Restart::while_stopped`] on the file
+//!   (a test can damage it there), then reopens it at the tick's `elapsed`
+//!   the way the daemon does: `scheduling_state::open` first, then
+//!   `scheduler_store::DurableScheduler::open` and
+//!   `repair_store::DurableRepairs::open`. The trackers are restored from
+//!   the stored snapshots anchored at the resume time, so time spent
+//!   stopped is credited to no one: owed backoff is owed again in full and
+//!   fairness usage does not decay while stopped.
+//! - starts a new lease at the resume time (the radio opportunity ended
+//!   with the process; lease time counts from the resume) and keeps
+//!   the tier estimator, windows and OCP model, which have no store. A
+//!   restart while an OCP session is open is a scenario bug: script the
+//!   `LinkDrop` first.
+//! - is marked in the trace by [`TraceEvent::restart`] on the first tick
+//!   after it, with the start-time summary of the stored state.
+//!
+//! If a store cannot be read back (at the first open or at a restart), the
+//! state is **unknown**, never empty: an empty history would admit every
+//! route, give every scope a clean share and re-send every message. From
+//! then on every tick is decided `StateUnknown`: no lease turn (Emergency
+//! included: the harness fails closed), no route outcome, no Band 2
+//! selection, no repair event and no repair action. The
+//! scenario stays there; nothing here repairs a store.
+//!
+//! Repair times are Unix seconds: `StateStore::origin_unix_secs` plus the
+//! whole seconds of `elapsed`. A power cut happens between two saves, never
+//! inside one: a torn write is the store's business (`scheduling_state`),
+//! and a test can model one with [`Restart::while_stopped`]. Daemon wiring
+//! is not modelled. A trace is SIMULATOR bookkeeping, never evidence that a
+//! Station restarted.
+//!
 //! ## OCP session interrupt and resume (station #160, a slice of #21)
 //!
 //! A tick may also script one [`OcpEvent`]: a session start, a link drop,
@@ -121,14 +201,21 @@ use crate::capacity_tier::{
     TierWeights,
 };
 use crate::classify::{self, AuthorizedEmergency, Candidate, ServerPromotion, WorkKind};
-use crate::lease::{Decision, LeaseController, LeasePolicy, Work};
+use crate::delivery_repair::{RepairEvent, RepairPolicy};
+use crate::lease::{Decision, EligibleWork, LeaseController, LeasePolicy, Work};
 use crate::ocp::session::SessionEnd;
 use crate::ocp::wire::{CustodyStatus, Range, WantEntry};
+use crate::rendezvous::{radio_plan, RadioPlan, TimeSource, Window, WindowPolicy};
+use crate::repair_store::DurableRepairs;
 use crate::route_admission::{
     Admission, AttemptOutcome, AttemptPolicy, RouteAttemptTracker, RouteId,
 };
+use crate::scheduler_store::DurableScheduler;
+use crate::scheduling_state::{self, StoredState};
+use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// One synthetic tick's demand. Entirely caller-scripted.
@@ -162,6 +249,119 @@ pub struct Tick {
     /// estimator at the start of this tick. Ignored unless the harness was
     /// built [`Harness::with_capacity_tiers`].
     pub throughput: Vec<ThroughputSample>,
+    /// The clock's validity from this tick on (station #179). `None` keeps
+    /// the current one. Ignored unless the harness was built
+    /// [`Harness::with_rendezvous_windows`].
+    pub time_source: Option<TimeSource>,
+    /// Restart the Station before this tick (station #180). Needs
+    /// [`Harness::with_state_store`].
+    pub restart: Option<Restart>,
+    /// Delivery repair events for logical messages, applied in order
+    /// through the durable repair store this tick. Needs
+    /// [`Harness::with_state_store`].
+    pub repair_events: Vec<(String, RepairEvent)>,
+}
+
+/// Where a scenario keeps its scheduler and repair state (station #180).
+#[derive(Debug, Clone)]
+pub struct StateStore {
+    /// The SQLite file. Created if missing.
+    pub path: PathBuf,
+    /// Applied to every stored repair when it is read, as the daemon does.
+    pub repair_policy: RepairPolicy,
+    /// Unix seconds that `Tick::elapsed` zero stands for, for repair times.
+    pub origin_unix_secs: u64,
+}
+
+/// A scripted Station restart (station #180). See the module docs.
+pub struct Restart {
+    /// When the Station stopped, in `elapsed` terms: after the previous
+    /// tick and at or before the tick that carries this restart. On a clean
+    /// stop the scheduler state is saved as of this instant.
+    pub stopped_at: Duration,
+    /// A power cut (station #615): the Station stops with no final save,
+    /// so what is read back is the last save made by a change (route
+    /// outcome or Band 2 charge) through `DurableScheduler`.
+    pub power_cut: bool,
+    /// What happens to the state file while the Station is stopped, for
+    /// example damage from a power cut.
+    #[allow(clippy::type_complexity)]
+    pub while_stopped: Option<Box<dyn FnOnce(&Path)>>,
+}
+
+/// The restart point, as the trace marks it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RestartMark {
+    pub stopped_at_ms: u64,
+    pub resumed_at_ms: u64,
+    /// The stop had no final save (station #615).
+    pub power_cut: bool,
+    /// Whether the stored state was read back exactly.
+    pub state_known: bool,
+    /// `scheduling_state::StoredState::summary` at the reopen.
+    pub stored_state: String,
+}
+
+/// ADR-012 rendezvous windows for a scenario (station #179).
+#[derive(Debug, Clone, Copy)]
+pub struct RendezvousWindows {
+    pub policy: WindowPolicy,
+    /// Unix time (UTC, ms) that `Tick::elapsed` zero stands for.
+    pub origin_unix_ms: i64,
+    /// Attended subset: every `every`-th window (`WindowPolicy::next_attended`).
+    pub every: u32,
+    /// The Station hears without borrowing the radio (R2, R3, R4).
+    pub can_listen_continuously: bool,
+    /// The clock's validity at the start; `Tick::time_source` changes it.
+    pub time: TimeSource,
+}
+
+impl RendezvousWindows {
+    fn unix_ms(&self, elapsed: Duration) -> i64 {
+        self.origin_unix_ms
+            .saturating_add(i64::try_from(ms(elapsed)).unwrap_or(i64::MAX))
+    }
+
+    fn elapsed_ms(&self, unix_ms: i64) -> u64 {
+        u64::try_from(unix_ms.saturating_sub(self.origin_unix_ms)).unwrap_or(0)
+    }
+
+    fn plan(&self, at_ms: i64) -> RadioPlan {
+        radio_plan(
+            &self.policy,
+            at_ms,
+            self.every,
+            self.time,
+            self.can_listen_continuously,
+        )
+    }
+
+    /// The first instant at or after `at_ms` inside an attended window's
+    /// transmit span. Meaningful only with a valid clock.
+    fn earliest_transmit_ms(&self, at_ms: i64) -> i64 {
+        let w = self.policy.next_attended(at_ms, self.every);
+        if at_ms < w.transmit_start_ms() {
+            w.transmit_start_ms()
+        } else if at_ms < w.transmit_end_ms() {
+            at_ms
+        } else {
+            // In the window's trailing guard: its transmit span is over.
+            self.policy
+                .next_attended(w.listen_end_ms(), self.every)
+                .transmit_start_ms()
+        }
+    }
+}
+
+/// `RadioPlan` as the trace names it, with the window it refers to.
+fn plan_parts(plan: RadioPlan) -> (&'static str, Option<Window>) {
+    match plan {
+        RadioPlan::ListenAndTransmit(w) => ("ListenAndTransmit", Some(w)),
+        RadioPlan::Listen(w) => ("Listen", Some(w)),
+        RadioPlan::WaitFor(w) => ("WaitFor", Some(w)),
+        RadioPlan::ListenContinuously => ("ListenContinuously", None),
+        RadioPlan::WaitForValidTime => ("WaitForValidTime", None),
+    }
 }
 
 /// A scripted OCP session event (station #160). Byte budgets are
@@ -479,6 +679,26 @@ pub struct TraceEvent {
     /// Band 2 cost per item offered to selection, in ms (tier-scaled when
     /// tiers are configured).
     pub band2_costs_ms: Vec<(String, u64)>,
+    /// ADR-012 radio plan this tick (station #179); `None` without windows.
+    pub radio_plan: Option<&'static str>,
+    /// The window the plan refers to, by number; `None` without windows or
+    /// without a valid clock.
+    pub window_index: Option<i64>,
+    /// Whether the window rules deferred every call attempt this tick.
+    pub transmit_deferred: bool,
+    /// When deferred with a valid clock: the `elapsed` ms at which the next
+    /// attended transmit span starts. `None` while the clock is invalid.
+    pub next_transmit_at_ms: Option<u64>,
+    /// A named route-setup candidate not admitted this tick: the first
+    /// `elapsed` ms in a transmit span at or after its backoff. With no
+    /// windows, the backoff alone; `None` while the clock is invalid.
+    pub route_setup_not_before_ms: Option<u64>,
+    /// Set on the first tick after a restart (station #180).
+    pub restart: Option<RestartMark>,
+    /// After this tick's repair events: every stored repair's next action
+    /// at this tick, by message. Empty without a store or while the state
+    /// is unknown.
+    pub repairs: Vec<(String, String)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -505,13 +725,45 @@ fn ms(duration: Duration) -> u64 {
 /// any daemon or transport, and produces no production dispatch.
 pub struct Harness {
     lease: LeaseController,
+    lease_policy: LeasePolicy,
     band2_ledger: FairnessLedger,
     band2_policy: SelectionPolicy,
     routes: RouteAttemptTracker,
+    route_policy: AttemptPolicy,
     teardown_reserve: Duration,
     ocp: OcpModel,
     tiers: Option<(TierEstimator, TierWeights)>,
+    windows: Option<RendezvousWindows>,
+    /// Under windows: the `elapsed` time the granted turn's transmit span
+    /// ends, where the lease's turn is stopped (see `hand_off`).
+    turn_ends_at: Option<Duration>,
+    store: Option<OpenStore>,
+    /// The `elapsed` time the current lease started: zero, or the last
+    /// restart. The lease counts its own time from there.
+    lease_started_at: Duration,
 }
+
+/// A configured state store and what the last open found.
+struct OpenStore {
+    config: StateStore,
+    /// Route backoff and Band 2 fairness, saved on every change as the
+    /// daemon's are (station #615); `None` while the state is unknown. With
+    /// a store this replaces the harness's in-memory trackers.
+    scheduler: Option<DurableScheduler>,
+    /// `None` while the state is unknown.
+    repairs: Option<DurableRepairs>,
+    summary: String,
+}
+
+impl OpenStore {
+    fn known(&self) -> bool {
+        self.scheduler.is_some() && self.repairs.is_some()
+    }
+}
+
+/// The state file could not be opened or its tables created.
+#[derive(Debug)]
+pub struct StateStoreError(pub String);
 
 impl Harness {
     pub fn new(
@@ -522,13 +774,162 @@ impl Harness {
     ) -> Self {
         Self {
             lease: LeaseController::new(lease_policy),
+            lease_policy,
             band2_ledger: FairnessLedger::new(),
             band2_policy,
             routes: RouteAttemptTracker::new(route_policy),
+            route_policy,
             teardown_reserve,
             ocp: OcpModel::new(),
             tiers: None,
+            windows: None,
+            turn_ends_at: None,
+            store: None,
+            lease_started_at: Duration::ZERO,
         }
+    }
+
+    /// Keep scheduler and repair state in a SQLite file (station #180). The
+    /// stored state is loaded now and restored at `elapsed` zero, as a
+    /// restart would. A store that cannot be read back leaves the scenario
+    /// in "state unknown" (see the module docs); one that cannot be opened
+    /// at all is an error.
+    pub fn with_state_store(mut self, config: StateStore) -> Result<Self, StateStoreError> {
+        self.reopen(config, Duration::ZERO)?;
+        Ok(self)
+    }
+
+    /// Whether the stored state was read back exactly. `None` without a
+    /// store.
+    pub fn state_known(&self) -> Option<bool> {
+        self.store.as_ref().map(OpenStore::known)
+    }
+
+    /// Open the state file the way the daemon does at start and restore the
+    /// trackers from it, anchored at `now`.
+    fn reopen(&mut self, config: StateStore, now: Duration) -> Result<(), StateStoreError> {
+        let err = |e: &dyn std::fmt::Display| StateStoreError(e.to_string());
+        let stored =
+            scheduling_state::open(&config.path, config.repair_policy).map_err(|e| err(&e))?;
+        let mut summary = stored.summary();
+        let mut scheduler = None;
+        let mut repairs = None;
+        // A fresh process: nothing in memory survives the restart. With a
+        // store the in-memory trackers are not used (station #615).
+        self.routes = RouteAttemptTracker::new(self.route_policy);
+        self.band2_ledger = FairnessLedger::new();
+        if let StoredState::Readable { .. } = stored {
+            let open = || Connection::open(&config.path).map_err(|e| err(&e));
+            match DurableScheduler::open(open()?, self.route_policy, now) {
+                Ok(durable) => {
+                    scheduler = Some(durable);
+                    repairs = Some(
+                        DurableRepairs::open(open()?, config.repair_policy).map_err(|e| err(&e))?,
+                    );
+                }
+                // Changed between the check and the open: still unknown.
+                Err(e) => {
+                    summary = StoredState::Unknown {
+                        reason: e.to_string(),
+                    }
+                    .summary()
+                }
+            }
+        }
+        self.store = Some(OpenStore {
+            config,
+            scheduler,
+            repairs,
+            summary,
+        });
+        Ok(())
+    }
+
+    /// Stop the Station at `stopped_at`, save, let `while_stopped` touch
+    /// the file, and reopen at `resumed_at`.
+    fn restart(&mut self, restart: Restart, resumed_at: Duration) -> RestartMark {
+        assert!(
+            restart.stopped_at <= resumed_at,
+            "scenario restart must stop at or before the tick it resumes on"
+        );
+        assert!(
+            !matches!(self.ocp.session, SessionState::Open),
+            "scenario restart while an OCP session is open: script a LinkDrop first"
+        );
+        let store = self
+            .store
+            .take()
+            .expect("scenario restart needs Harness::with_state_store");
+        if let Some(mut durable) = store.scheduler {
+            // A clean stop saves as of the stop; a power cut leaves the
+            // last per-change save.
+            if !restart.power_cut {
+                durable
+                    .persist(restart.stopped_at)
+                    .expect("harness state store must accept the save at a stop");
+            }
+        }
+        // Every connection closes with the process.
+        drop(store.repairs);
+        if let Some(while_stopped) = restart.while_stopped {
+            while_stopped(&store.config.path);
+        }
+        self.lease = LeaseController::new(self.lease_policy);
+        self.lease_started_at = resumed_at;
+        self.turn_ends_at = None;
+        self.reopen(store.config, resumed_at)
+            .expect("harness state store must reopen after a restart");
+        let store = self.store.as_ref().expect("reopened above");
+        RestartMark {
+            stopped_at_ms: ms(restart.stopped_at),
+            resumed_at_ms: ms(resumed_at),
+            power_cut: restart.power_cut,
+            state_known: store.known(),
+            stored_state: store.summary.clone(),
+        }
+    }
+
+    /// Apply this tick's repair events through the durable store, then
+    /// report every stored repair's next action at `elapsed`.
+    fn repairs(
+        &mut self,
+        events: Vec<(String, RepairEvent)>,
+        elapsed: Duration,
+    ) -> Vec<(String, String)> {
+        let Some(store) = self.store.as_mut() else {
+            assert!(
+                events.is_empty(),
+                "scenario repair events need Harness::with_state_store"
+            );
+            return Vec::new();
+        };
+        let Some(repairs) = store.repairs.as_mut() else {
+            return Vec::new();
+        };
+        for (message, event) in events {
+            repairs
+                .apply(&message, event)
+                .expect("scenario repair event must fit the stored state");
+        }
+        let now = store
+            .config
+            .origin_unix_secs
+            .saturating_add(elapsed.as_secs());
+        repairs
+            .all()
+            .expect("harness repair store must read back what it saved")
+            .into_iter()
+            .map(|(message, repair)| {
+                let action = format!("{:?}", repair.next_action(now));
+                (message, action)
+            })
+            .collect()
+    }
+
+    /// Gate call attempts on ADR-012 rendezvous windows (station #179).
+    pub fn with_rendezvous_windows(mut self, windows: RendezvousWindows) -> Self {
+        self.windows = Some(windows);
+        self
     }
 
     /// Apply ADR-007 capacity tiers from scripted throughput (station #178).
@@ -559,13 +960,69 @@ impl Harness {
     /// Whether a necessary-route-setup attempt for `route` may be presented
     /// as eligible this tick. A scenario should gate its own
     /// `WorkKind::NecessaryRouteSetup` entries on this, exactly as a real
-    /// caller must (see `route_admission` module docs).
+    /// caller must (see `route_admission` module docs). While the stored
+    /// state is unknown (station #180) this answers from an empty history
+    /// and means nothing: `run` admits no route then; check
+    /// [`Self::state_known`] first.
     pub fn admit_route(&self, route: &str, now: Duration) -> Admission {
-        self.routes.admit(route, now)
+        match self.store.as_ref().and_then(|s| s.scheduler.as_ref()) {
+            Some(durable) => durable.admit(route, now),
+            None => self.routes.admit(route, now),
+        }
     }
 
     pub fn control_used(&self) -> Duration {
         self.lease.control_used()
+    }
+
+    /// Outside a transmit span the radio is not the Station's to use. The
+    /// lease treats that like an Emergency handoff: the active turn stops
+    /// at `at` and control time stops counting, and the lease is neither
+    /// renewed nor released. Nothing runs.
+    fn hand_off(&mut self, at: Duration) {
+        let _ = self.lease.decide(
+            at.saturating_sub(self.lease_started_at),
+            EligibleWork {
+                emergency: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// A tick with the stored state unknown: nothing is decided, admitted,
+    /// recorded or selected, and the radio is not used.
+    fn state_unknown_event(
+        &mut self,
+        index: usize,
+        elapsed: Duration,
+        restart: Option<RestartMark>,
+    ) -> TraceEvent {
+        self.hand_off(elapsed);
+        TraceEvent {
+            tick: index,
+            elapsed_ms: ms(elapsed),
+            decision: "StateUnknown".to_string(),
+            max_duration_ms: None,
+            teardown_reserved_ms: 0,
+            band2_selected: Vec::new(),
+            band2_used_ms: 0,
+            band2_any_estimated: false,
+            control_used_ms: ms(self.lease.control_used()),
+            route_outcome_note: None,
+            ocp: None,
+            capacity_tier: None,
+            capacity_tier_applied: None,
+            delivered_bps: None,
+            background_deferred: false,
+            band2_costs_ms: Vec::new(),
+            radio_plan: None,
+            window_index: None,
+            transmit_deferred: false,
+            next_transmit_at_ms: None,
+            route_setup_not_before_ms: None,
+            restart,
+            repairs: Vec::new(),
+        }
     }
 
     /// Run a fixed, caller-scripted scenario to completion and return its
@@ -573,8 +1030,14 @@ impl Harness {
     pub fn run(&mut self, capacity_tier_label: &'static str, ticks: Vec<Tick>) -> Trace {
         let mut events = Vec::with_capacity(ticks.len());
 
-        for (index, tick) in ticks.into_iter().enumerate() {
+        for (index, mut tick) in ticks.into_iter().enumerate() {
             let elapsed = tick.elapsed;
+            let restart = tick.restart.take().map(|r| self.restart(r, elapsed));
+            // Unknown stored state: no automatic traffic of any kind.
+            if self.state_known() == Some(false) {
+                events.push(self.state_unknown_event(index, elapsed, restart));
+                continue;
+            }
 
             // ADR-007: derive this tick's tier from the scripted samples.
             // An unknown tier is reported as unknown and applied as
@@ -594,6 +1057,26 @@ impl Harness {
                 .map(|_| derived.unwrap_or(CapacityTier::Survival));
             let mut background_deferred = false;
 
+            // ADR-012: only a transmit span admits a call attempt.
+            if let (Some(w), Some(time)) = (self.windows.as_mut(), tick.time_source) {
+                w.time = time;
+            }
+            let now_ms = self.windows.as_ref().map(|w| w.unix_ms(elapsed));
+            let plan = self.windows.as_ref().zip(now_ms).map(|(w, at)| w.plan(at));
+            let transmit_deferred =
+                plan.is_some_and(|p| !matches!(p, RadioPlan::ListenAndTransmit(_)));
+            // What is left of the transmit span, if windows gate this tick.
+            // Taken from the span's end in `elapsed` terms, not from `now_ms`,
+            // so a sub-millisecond `elapsed` cannot stretch the turn past it
+            // (Codex P2 on #572).
+            let transmit_left = match (plan, self.windows.as_ref()) {
+                (Some(RadioPlan::ListenAndTransmit(w)), Some(windows)) => Some(
+                    Duration::from_millis(windows.elapsed_ms(w.transmit_end_ms()))
+                        .saturating_sub(elapsed),
+                ),
+                _ => None,
+            };
+
             let mut candidates: Vec<Candidate> = tick
                 .work_kinds
                 .iter()
@@ -608,8 +1091,24 @@ impl Harness {
                 })
                 .map(Candidate::Classified)
                 .collect();
+            let mut route_setup_not_before_ms = None;
             if let Some(route) = &tick.route_setup_candidate {
-                if matches!(self.admit_route(route, elapsed), Admission::Admit) {
+                let admission = self.admit_route(route, elapsed);
+                if admission != Admission::Admit || transmit_deferred {
+                    // The later of the backoff and the next transmit span.
+                    let backoff = match admission {
+                        Admission::Deny { retry_not_before } => retry_not_before.max(elapsed),
+                        Admission::Admit => elapsed,
+                    };
+                    route_setup_not_before_ms = match self.windows.as_ref() {
+                        None => Some(ms(backoff)),
+                        Some(w) if w.time == TimeSource::Valid => {
+                            Some(w.elapsed_ms(w.earliest_transmit_ms(w.unix_ms(backoff))))
+                        }
+                        Some(_) => None,
+                    };
+                }
+                if matches!(admission, Admission::Admit) {
                     if let Ok(class) = classify::classify(&WorkKind::NecessaryRouteSetup, None) {
                         // tier_allows never defers route setup; checked
                         // anyway so the rule lives in one place.
@@ -624,7 +1123,45 @@ impl Harness {
             }
             let eligible = classify::eligible_work(&candidates);
 
-            let decision = self.lease.decide(elapsed, eligible);
+            // A turn granted in an earlier transmit span ended with it, even
+            // when no tick was scripted then (Codex P2 on #572).
+            if let Some(end) = self.turn_ends_at.take() {
+                if end < elapsed {
+                    self.hand_off(end);
+                }
+            }
+            let decision = if transmit_deferred {
+                self.hand_off(elapsed);
+                None
+            } else {
+                let decision = self
+                    .lease
+                    .decide(elapsed.saturating_sub(self.lease_started_at), eligible)
+                    .map(|d| match d {
+                        // No turn runs past the transmit span.
+                        Decision::Run { work, max_duration } => Decision::Run {
+                            work,
+                            max_duration: transmit_left
+                                .map_or(max_duration, |t| max_duration.min(t)),
+                        },
+                        other => other,
+                    });
+                // The turn ends where the grant ends: the span's end or
+                // sooner (Adama's N1 on #572).
+                if let (Ok(Decision::Run { max_duration, .. }), Some(_)) =
+                    (&decision, transmit_left)
+                {
+                    self.turn_ends_at = Some(elapsed + *max_duration);
+                }
+                Some(decision)
+            };
+            let (plan_name, plan_window) = plan.map(plan_parts).unzip();
+            let next_transmit_at_ms = match (self.windows.as_ref(), now_ms) {
+                (Some(w), Some(at)) if transmit_deferred && w.time == TimeSource::Valid => {
+                    Some(w.elapsed_ms(w.earliest_transmit_ms(at)))
+                }
+                _ => None,
+            };
 
             let mut event = TraceEvent {
                 tick: index,
@@ -643,17 +1180,25 @@ impl Harness {
                 delivered_bps,
                 background_deferred,
                 band2_costs_ms: Vec::new(),
+                radio_plan: plan_name,
+                window_index: plan_window.flatten().map(|w| w.index),
+                transmit_deferred,
+                next_transmit_at_ms,
+                route_setup_not_before_ms,
+                restart,
+                repairs: Vec::new(),
             };
             let payload_granted = matches!(
                 decision,
-                Ok(Decision::Run {
+                Some(Ok(Decision::Run {
                     work: Work::Payload,
                     ..
-                })
+                }))
             );
 
             match decision {
-                Ok(Decision::Run { work, max_duration }) => {
+                None => event.decision = "Deferred".to_string(),
+                Some(Ok(Decision::Run { work, max_duration })) => {
                     event.decision = format!("{work:?}");
                     event.max_duration_ms = Some(ms(max_duration));
 
@@ -685,22 +1230,28 @@ impl Harness {
                             selected,
                             used,
                             any_estimated,
-                        } = band2_fairness::select_band2(
-                            &mut self.band2_ledger,
-                            &self.band2_policy,
-                            elapsed,
-                            items,
-                            usable,
-                        );
+                        } = match self.store.as_mut().and_then(|s| s.scheduler.as_mut()) {
+                            // Saved before it returns (station #615).
+                            Some(durable) => durable
+                                .select_band2(&self.band2_policy, elapsed, items, usable)
+                                .expect("harness state store must accept a Band 2 save"),
+                            None => band2_fairness::select_band2(
+                                &mut self.band2_ledger,
+                                &self.band2_policy,
+                                elapsed,
+                                items,
+                                usable,
+                            ),
+                        };
                         event.band2_selected = selected;
                         event.band2_used_ms = ms(used);
                         event.band2_any_estimated = any_estimated;
                     }
                 }
-                Ok(Decision::Emergency) => event.decision = "Emergency".to_string(),
-                Ok(Decision::Release) => event.decision = "Release".to_string(),
-                Ok(Decision::Expired) => event.decision = "Expired".to_string(),
-                Err(err) => event.decision = format!("Error({err:?})"),
+                Some(Ok(Decision::Emergency)) => event.decision = "Emergency".to_string(),
+                Some(Ok(Decision::Release)) => event.decision = "Release".to_string(),
+                Some(Ok(Decision::Expired)) => event.decision = "Expired".to_string(),
+                Some(Err(err)) => event.decision = format!("Error({err:?})"),
             }
 
             if let Some((route, outcome)) = tick.route_outcome {
@@ -710,14 +1261,23 @@ impl Harness {
                 // authoring bug; recording is unconditional so the trace
                 // still shows exactly what was asserted, and the result is
                 // still checked here so a broken scenario fails loudly.
-                self.routes
-                    .record_outcome(route, elapsed, outcome)
-                    .expect("scenario route outcome must be chronologically valid");
+                match self.store.as_mut().and_then(|s| s.scheduler.as_mut()) {
+                    // Saved before it returns (station #615).
+                    Some(durable) => durable
+                        .record_outcome(route, elapsed, outcome)
+                        .expect("scenario route outcome must be chronologically valid"),
+                    None => self
+                        .routes
+                        .record_outcome(route, elapsed, outcome)
+                        .expect("scenario route outcome must be chronologically valid"),
+                }
             }
 
             if let Some(ocp_event) = tick.ocp {
                 event.ocp = Some(self.ocp.apply(ocp_event, payload_granted));
             }
+
+            event.repairs = self.repairs(tick.repair_events, elapsed);
 
             events.push(event);
         }
@@ -1584,5 +2144,641 @@ mod tests {
         assert_eq!(e["capacity_tier_applied"], 1);
         assert_eq!(e["delivered_bps"], 200);
         assert_eq!(e["band2_costs_ms"][0], serde_json::json!(["r1", 160]));
+    }
+
+    // ---------------------------------------- rendezvous windows (#179)
+
+    // Windows every 1000 ms, 400 ms long, 50 ms guard, window 0 starting at
+    // `elapsed` zero: listen [i*1000-50, i*1000+450), transmit
+    // [i*1000+50, i*1000+350). Illustration only; ADR-012 sets no values.
+    const EPOCH: i64 = 1_767_225_600_000;
+
+    fn windowed(every: u32, time: TimeSource, listen: bool) -> Harness {
+        harness(100_000, 50_000, 10).with_rendezvous_windows(RendezvousWindows {
+            policy: WindowPolicy::new(EPOCH, 1_000, 400, 50).unwrap(),
+            origin_unix_ms: EPOCH,
+            every,
+            can_listen_continuously: listen,
+            time,
+        })
+    }
+
+    fn control_tick(elapsed_ms: u64) -> Tick {
+        let mut t = tick(elapsed_ms);
+        t.work_kinds.push((WorkKind::GridDiscovery, None));
+        t
+    }
+
+    #[test]
+    fn attempts_outside_windows_are_deferred_to_the_next_attended_window() {
+        let mut h = windowed(2, TimeSource::Valid, false);
+        let mut payload = tick(2_100);
+        payload
+            .work_kinds
+            .push((WorkKind::AccountMailPayload, None));
+        payload.band2_items.push(body_item("m1", 100));
+        payload.band2_items.push(body_item("m2", 200));
+        let trace = h.run(
+            "windows",
+            vec![
+                control_tick(0),     // window 0, leading guard: listen only
+                control_tick(100),   // window 0 transmit span
+                control_tick(400),   // window 0 trailing guard
+                control_tick(1_100), // window 1: not attended (every 2)
+                payload,             // window 2 transmit span
+            ],
+        );
+        let e = &trace.events;
+
+        assert_eq!(e[0].decision, "Deferred");
+        assert_eq!(e[0].radio_plan, Some("Listen"));
+        assert_eq!(e[0].window_index, Some(0));
+        assert!(e[0].transmit_deferred);
+        assert_eq!(e[0].next_transmit_at_ms, Some(50));
+
+        assert_eq!(e[1].decision, "Control");
+        assert_eq!(e[1].radio_plan, Some("ListenAndTransmit"));
+        assert!(!e[1].transmit_deferred);
+        assert_eq!(e[1].next_transmit_at_ms, None);
+        // Cut to what is left of the transmit span (350 - 100).
+        assert_eq!(e[1].max_duration_ms, Some(250));
+
+        // In the trailing guard the next span is window 2's, not window 1's.
+        assert_eq!(e[2].decision, "Deferred");
+        assert_eq!(e[2].radio_plan, Some("Listen"));
+        assert_eq!(e[2].next_transmit_at_ms, Some(2_050));
+        assert_eq!(e[3].decision, "Deferred");
+        assert_eq!(e[3].radio_plan, Some("WaitFor"));
+        assert_eq!(e[3].window_index, Some(2));
+        assert_eq!(e[3].next_transmit_at_ms, Some(2_050));
+
+        // Deferrals neither released nor expired the lease.
+        assert_eq!(e[4].decision, "Payload");
+        assert_eq!(e[4].window_index, Some(2));
+        assert_eq!(e[4].max_duration_ms, Some(250));
+        // The teardown reserve comes out of the cut turn: 240 ms usable.
+        assert_eq!(e[4].teardown_reserved_ms, 10);
+        assert_eq!(e[4].band2_used_ms, 100);
+        assert_eq!(e[4].band2_selected, vec!["m1".to_string()]);
+    }
+
+    #[test]
+    fn a_deferral_stops_control_time_without_ending_the_lease() {
+        let mut h = windowed(1, TimeSource::Valid, false);
+        let trace = h.run(
+            "windows",
+            vec![control_tick(100), control_tick(400), control_tick(1_100)],
+        );
+        assert_eq!(trace.events[0].decision, "Control");
+        assert_eq!(trace.events[1].decision, "Deferred");
+        assert_eq!(trace.events[2].decision, "Control");
+        // 100..350, the end of the transmit span, counts; the rest does not.
+        assert_eq!(h.control_used(), Duration::from_millis(250));
+    }
+
+    // Codex P2 on #572: a sub-millisecond `elapsed` must not stretch a turn
+    // past the span (it ends at 350 ms here).
+    #[test]
+    fn a_fractional_elapsed_never_grants_past_the_span() {
+        let mut h = windowed(1, TimeSource::Valid, false);
+        let mut t = control_tick(0);
+        t.elapsed = Duration::from_micros(349_500);
+        let trace = h.run("windows", vec![t, control_tick(1_100)]);
+        assert_eq!(trace.events[0].decision, "Control");
+        // 0.5 ms left, which the trace shows rounded down to 0 ms.
+        assert_eq!(trace.events[0].max_duration_ms, Some(0));
+        assert_eq!(h.control_used(), Duration::from_micros(500));
+    }
+
+    // Adama's N1 on #572: a grant shorter than the span ends where the
+    // grant ends, so control time never passes the cap.
+    #[test]
+    fn a_turn_shorter_than_the_span_ends_with_its_grant() {
+        let mut h = harness(100_000, 100, 10).with_rendezvous_windows(RendezvousWindows {
+            policy: WindowPolicy::new(EPOCH, 1_000, 400, 50).unwrap(),
+            origin_unix_ms: EPOCH,
+            every: 1,
+            can_listen_continuously: false,
+            time: TimeSource::Valid,
+        });
+        let trace = h.run("windows", vec![control_tick(100), control_tick(1_100)]);
+        assert_eq!(trace.events[0].max_duration_ms, Some(100));
+        assert_eq!(h.control_used(), Duration::from_millis(100));
+    }
+
+    // Codex P2 on #572: with no tick between two windows, the first turn
+    // still ends with its span, so the wait is not charged as control time.
+    #[test]
+    fn a_turn_ends_with_its_span_when_no_tick_falls_between_windows() {
+        let mut h = harness(100_000, 500, 10).with_rendezvous_windows(RendezvousWindows {
+            policy: WindowPolicy::new(EPOCH, 1_000, 400, 50).unwrap(),
+            origin_unix_ms: EPOCH,
+            every: 1,
+            can_listen_continuously: false,
+            time: TimeSource::Valid,
+        });
+        let mixed = |at| {
+            let mut t = control_tick(at);
+            t.work_kinds.push((WorkKind::AccountMailPayload, None));
+            t
+        };
+        let trace = h.run("windows", vec![mixed(100), mixed(1_100)]);
+        assert_eq!(trace.events[0].decision, "Control");
+        assert_eq!(trace.events[0].max_duration_ms, Some(250));
+        // 250 ms used of 500: Control again, capped by the window.
+        assert_eq!(trace.events[1].decision, "Control");
+        assert_eq!(trace.events[1].control_used_ms, 250);
+        assert_eq!(trace.events[1].max_duration_ms, Some(250));
+        assert_eq!(h.control_used(), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn invalid_clock_never_admits_a_transmit_and_records_the_wait() {
+        let mut h = windowed(1, TimeSource::Invalid, false);
+        let mut emergency = control_tick(1_100);
+        emergency.emergency = Some(AuthorizedEmergency::already_authorized_elsewhere());
+        let mut valid = control_tick(2_100);
+        valid.time_source = Some(TimeSource::Valid);
+        let mut invalid = control_tick(3_100);
+        invalid.time_source = Some(TimeSource::Invalid);
+        let trace = h.run(
+            "windows",
+            vec![control_tick(100), emergency, valid, invalid],
+        );
+        let e = &trace.events;
+        for i in [0, 1, 3] {
+            assert_eq!(e[i].decision, "Deferred", "tick {i}");
+            assert_eq!(e[i].radio_plan, Some("WaitForValidTime"), "tick {i}");
+            assert_eq!(e[i].window_index, None);
+            assert_eq!(e[i].next_transmit_at_ms, None, "no time can be known");
+            assert!(e[i].transmit_deferred);
+        }
+        // A valid clock from tick 2 on, then invalid again from tick 3.
+        assert_eq!(e[2].decision, "Control");
+        assert_eq!(e[2].radio_plan, Some("ListenAndTransmit"));
+
+        let mut listening = windowed(1, TimeSource::Invalid, true);
+        let trace = listening.run("windows", vec![control_tick(100)]);
+        assert_eq!(trace.events[0].decision, "Deferred");
+        assert_eq!(trace.events[0].radio_plan, Some("ListenContinuously"));
+    }
+
+    /// Fails a route at `fail_ms`, then names it again at `retry_ms`.
+    fn route_retry(h: &mut Harness, fail_ms: u64, retry_ms: u64) -> (TraceEvent, Duration) {
+        let route: RouteId = "dest-a".to_string();
+        let mut setup = tick(fail_ms.saturating_sub(20));
+        setup.route_setup_candidate = Some(route.clone());
+        let mut fail = tick(fail_ms);
+        fail.route_outcome = Some((route.clone(), AttemptOutcome::NoProgress));
+        fail.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut retry = control_tick(retry_ms);
+        retry.route_setup_candidate = Some(route.clone());
+        let mut trace = h.run("windows", vec![setup, fail, retry]);
+        assert_eq!(trace.events[0].decision, "RouteSetup");
+        let Admission::Deny { retry_not_before } =
+            h.admit_route(&route, Duration::from_millis(retry_ms))
+        else {
+            panic!("the route should be backed off");
+        };
+        (trace.events.pop().unwrap(), retry_not_before)
+    }
+
+    #[test]
+    fn route_backoff_and_window_gating_combine_and_the_later_wins() {
+        // Backoff ends inside the transmit span: the backoff wins.
+        let (e, backoff) = route_retry(&mut windowed(1, TimeSource::Valid, false), 120, 130);
+        assert_eq!(e.decision, "Control", "the route is not classified");
+        assert!(ms(backoff) > 130 && ms(backoff) < 350, "{backoff:?}");
+        assert_eq!(e.route_setup_not_before_ms, Some(ms(backoff)));
+
+        // Backoff ends after the transmit span: the next window wins.
+        let (e, backoff) = route_retry(&mut windowed(1, TimeSource::Valid, false), 330, 340);
+        assert!(ms(backoff) > 350, "{backoff:?}");
+        assert_eq!(e.route_setup_not_before_ms, Some(1_050));
+
+        // Backoff over but the window closed: the window alone defers it.
+        let mut h = windowed(1, TimeSource::Valid, false);
+        let mut t = tick(500);
+        t.route_setup_candidate = Some("dest-b".to_string());
+        let trace = h.run("windows", vec![t]);
+        assert_eq!(trace.events[0].decision, "Deferred");
+        assert_eq!(trace.events[0].route_setup_not_before_ms, Some(1_050));
+
+        // Without windows the backoff alone is reported.
+        let (e, backoff) = route_retry(&mut harness(100_000, 50_000, 10), 120, 130);
+        assert_eq!(e.route_setup_not_before_ms, Some(ms(backoff)));
+        assert_eq!(e.radio_plan, None);
+        assert!(!e.transmit_deferred);
+    }
+
+    #[test]
+    fn window_fields_serialize_into_the_trace() {
+        let mut h = windowed(1, TimeSource::Valid, false);
+        let json = h.run("windows", vec![control_tick(0)]).to_json();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let e = &v["events"][0];
+        assert_eq!(e["decision"], "Deferred");
+        assert_eq!(e["radio_plan"], "Listen");
+        assert_eq!(e["window_index"], 0);
+        assert_eq!(e["transmit_deferred"], true);
+        assert_eq!(e["next_transmit_at_ms"], 50);
+
+        let json = harness(1_000, 400, 0)
+            .run("plain", vec![control_tick(0)])
+            .to_json();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let e = &v["events"][0];
+        assert_eq!(e["decision"], "Control");
+        assert!(e["radio_plan"].is_null());
+        assert_eq!(e["transmit_deferred"], false);
+    }
+
+    // ---- Restart through the durable stores (station #180) ----
+
+    const ORIGIN_SECS: u64 = 1_800_000_000;
+
+    /// Removes a test's state file (and SQLite's side files) when dropped,
+    /// also when the test panics (station #615).
+    struct TempFile(PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            for suffix in ["", "-journal", "-wal", "-shm"] {
+                let mut name = self.0.clone().into_os_string();
+                name.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(name));
+            }
+        }
+    }
+
+    fn temp_store() -> (StateStore, TempFile) {
+        let path = std::env::temp_dir().join(format!(
+            "oceanmail-harness-restart-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let config = StateStore {
+            path: path.clone(),
+            repair_policy: RepairPolicy::new(3_600, 600, 7_200, 3, 2).unwrap(),
+            origin_unix_secs: ORIGIN_SECS,
+        };
+        (config, TempFile(path))
+    }
+
+    fn stored(lease_ms: u64, cap_ms: u64) -> (Harness, TempFile) {
+        let (config, file) = temp_store();
+        let h = harness(lease_ms, cap_ms, 0)
+            .with_state_store(config)
+            .unwrap();
+        assert_eq!(h.state_known(), Some(true));
+        (h, file)
+    }
+
+    fn restart_at(stopped_ms: u64, resumed_ms: u64) -> Tick {
+        Tick {
+            restart: Some(Restart {
+                stopped_at: Duration::from_millis(stopped_ms),
+                power_cut: false,
+                while_stopped: None,
+            }),
+            ..tick(resumed_ms)
+        }
+    }
+
+    fn damaged_at(stopped_ms: u64, resumed_ms: u64, sql: &'static str) -> Tick {
+        Tick {
+            restart: Some(Restart {
+                stopped_at: Duration::from_millis(stopped_ms),
+                power_cut: false,
+                while_stopped: Some(Box::new(move |path: &Path| {
+                    Connection::open(path).unwrap().execute_batch(sql).unwrap();
+                })),
+            }),
+            ..tick(resumed_ms)
+        }
+    }
+
+    fn failed_route_setup(route: &str) -> Tick {
+        let mut t = tick(0);
+        t.route_setup_candidate = Some(route.to_string());
+        t.route_outcome = Some((route.to_string(), AttemptOutcome::NoProgress));
+        t
+    }
+
+    #[test]
+    fn owed_backoff_is_still_owed_after_restart() {
+        let (mut h, _file) = stored(1_000, 400);
+        // NoProgress at 0: 50 ms of backoff owed. Stopped at 20 (30 owed),
+        // down for ten seconds. Downtime is credited to no one.
+        // Control work keeps the new lease from releasing meanwhile.
+        let mut resumed = restart_at(20, 10_000);
+        resumed.route_setup_candidate = Some("dest-a".to_string());
+        resumed.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut still_owed = tick(10_029);
+        still_owed.route_setup_candidate = Some("dest-a".to_string());
+        still_owed.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut paid = tick(10_030);
+        paid.route_setup_candidate = Some("dest-a".to_string());
+
+        let trace = h.run(
+            "normal-tier3",
+            vec![failed_route_setup("dest-a"), resumed, still_owed, paid],
+        );
+        assert_eq!(trace.events[0].decision, "RouteSetup");
+        assert_eq!(trace.events[1].decision, "Control");
+        assert_eq!(trace.events[1].route_setup_not_before_ms, Some(10_030));
+        assert_eq!(trace.events[2].decision, "Control");
+        assert_eq!(trace.events[3].decision, "RouteSetup");
+        let mark = trace.events[1].restart.as_ref().unwrap();
+        assert!(mark.state_known);
+        assert!(
+            mark.stored_state.contains("routes=1"),
+            "{}",
+            mark.stored_state
+        );
+    }
+
+    /// Station #615: route outcomes are saved through `DurableScheduler`
+    /// when they happen. A power cut at 20 ms saves nothing more, so the
+    /// store holds the state as of the outcome at 0: the full 50 ms of
+    /// backoff, owed again from the resume. (A clean stop at 20 leaves 30.)
+    #[test]
+    fn a_power_cut_reads_back_the_last_per_change_save() {
+        let (mut h, _file) = stored(1_000, 400);
+        let mut resumed = restart_at(20, 10_000);
+        if let Some(r) = resumed.restart.as_mut() {
+            r.power_cut = true;
+        }
+        resumed.route_setup_candidate = Some("dest-a".to_string());
+        resumed.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut still_owed = tick(10_049);
+        still_owed.route_setup_candidate = Some("dest-a".to_string());
+        still_owed.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut paid = tick(10_050);
+        paid.route_setup_candidate = Some("dest-a".to_string());
+
+        let trace = h.run(
+            "normal-tier3",
+            vec![failed_route_setup("dest-a"), resumed, still_owed, paid],
+        );
+        let mark = trace.events[1].restart.as_ref().unwrap();
+        assert!(mark.power_cut && mark.state_known);
+        assert!(
+            mark.stored_state.contains("routes=1"),
+            "{}",
+            mark.stored_state
+        );
+        assert_eq!(trace.events[1].route_setup_not_before_ms, Some(10_050));
+        assert_eq!(trace.events[2].decision, "Control");
+        assert_eq!(trace.events[3].decision, "RouteSetup");
+    }
+
+    /// Station #615: a Band 2 charge is saved when it is made. With a power
+    /// cut and no outcome recorded, the usage read back is the charge, not
+    /// an empty ledger.
+    #[test]
+    fn a_band2_charge_survives_a_power_cut() {
+        let (mut h, file) = stored(1_000, 400);
+        let mut t0 = tick(0);
+        t0.work_kinds.push((WorkKind::AccountMailPayload, None));
+        t0.band2_items = vec![body_item("m1", 300)];
+        let mut cut = restart_at(5, 50);
+        if let Some(r) = cut.restart.as_mut() {
+            r.power_cut = true;
+        }
+        let trace = h.run("normal-tier3", vec![t0, cut]);
+        assert_eq!(trace.events[0].band2_selected, vec!["m1".to_string()]);
+        let mark = trace.events[1].restart.as_ref().unwrap();
+        assert!(mark.power_cut && mark.state_known);
+        assert!(
+            mark.stored_state.contains("fairness_scopes=1"),
+            "{}",
+            mark.stored_state
+        );
+        drop(h);
+        let connection = Connection::open(&file.0).unwrap();
+        let (_, fairness) = crate::scheduler_store::load(&connection).unwrap();
+        assert_eq!(fairness.entries.len(), 1);
+        assert!(fairness.entries[0].usage_nanos > 0);
+    }
+
+    /// Station #615: the temp file guard removes a test's state file, also
+    /// after the test panicked while holding it.
+    #[test]
+    fn the_test_state_file_is_removed_after_a_panic() {
+        let (config, file) = temp_store();
+        let path = config.path.clone();
+        let h = harness(1_000, 400, 0).with_state_store(config).unwrap();
+        assert!(path.exists());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _keep = (h, file);
+            panic!("scenario bug");
+        }));
+        assert!(panicked.is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn fairness_usage_is_not_forgiven_by_a_restart() {
+        let scoped = |id: &str, account: &str| {
+            let mut item = body_item(id, 600);
+            item.scope.identity = account.to_string();
+            item
+        };
+        let payload = |elapsed_ms: u64, items: Vec<Item>| {
+            let mut t = tick(elapsed_ms);
+            t.work_kinds.push((WorkKind::AccountMailPayload, None));
+            t.band2_items = items;
+            t
+        };
+        // Usage decays one ms per ms. Stopped at 100 with 500 ms still
+        // charged to acct-a, down for about 17 minutes: the restart restores
+        // the 500 ms in full, so acct-b is served first. Forgiven usage (a
+        // fresh ledger, or decay while stopped) would tie, and the tie goes
+        // to acct-a.
+        let (mut h, _file) = stored(1_000, 400);
+        let mut resumed = payload(
+            1_000_000,
+            vec![scoped("a2", "acct-a"), scoped("b1", "acct-b")],
+        );
+        resumed.restart = restart_at(100, 1_000_000).restart;
+        let trace = h.run(
+            "normal-tier3",
+            vec![payload(0, vec![scoped("a1", "acct-a")]), resumed],
+        );
+        assert_eq!(trace.events[0].band2_selected, vec!["a1"]);
+        assert_eq!(trace.events[1].decision, "Payload");
+        assert_eq!(trace.events[1].band2_selected, vec!["b1"]);
+        let mark = trace.events[1].restart.as_ref().unwrap();
+        assert!(
+            mark.stored_state.contains("fairness_scopes=1"),
+            "{}",
+            mark.stored_state
+        );
+    }
+
+    #[test]
+    fn a_repair_in_backoff_resumes_in_backoff() {
+        let (mut h, _file) = stored(1_000, 400);
+        let message = "msg-1".to_string();
+        let at = |secs: u64| ORIGIN_SECS + secs;
+        // Handed off at 0, stale after 3_600 s, probe unanswered at 4_200 s:
+        // backing off until 4_800 s.
+        let mut t0 = tick(0);
+        t0.repair_events = vec![
+            (
+                message.clone(),
+                RepairEvent::HandedOff {
+                    epoch: 1,
+                    at: at(0),
+                },
+            ),
+            (message.clone(), RepairEvent::ProbeSent { at: at(3_600) }),
+            (
+                message.clone(),
+                RepairEvent::ProbeUnanswered { at: at(4_200) },
+            ),
+        ];
+        let secs = |s: u64| s * 1_000;
+        let resumed = restart_at(secs(4_300), secs(4_500));
+        let due = tick(secs(4_800));
+
+        let trace = h.run("normal-tier3", vec![t0, resumed, due]);
+        let waiting = vec![(
+            message.clone(),
+            format!("WaitUntil {{ until: {} }}", at(4_800)),
+        )];
+        assert_eq!(trace.events[0].repairs, waiting);
+        assert_eq!(trace.events[1].repairs, waiting);
+        assert!(trace.events[1]
+            .restart
+            .as_ref()
+            .unwrap()
+            .stored_state
+            .contains("repairs=1"));
+        assert_eq!(
+            trace.events[2].repairs,
+            vec![(message, "Probe { epoch: 1 }".to_string())]
+        );
+    }
+
+    fn assert_unknown_from(trace: &Trace, from: usize) {
+        let mark = trace.events[from].restart.as_ref().unwrap();
+        assert!(!mark.state_known);
+        assert!(
+            mark.stored_state.starts_with("scheduling_state=unknown"),
+            "{}",
+            mark.stored_state
+        );
+        for event in &trace.events[from..] {
+            assert_eq!(event.decision, "StateUnknown");
+            assert_eq!(event.max_duration_ms, None);
+            assert!(event.band2_selected.is_empty());
+            assert!(event.repairs.is_empty());
+            assert_eq!(event.route_outcome_note, None);
+        }
+    }
+
+    fn after_damage(t: Tick) -> Vec<Tick> {
+        let mut resumed = t;
+        resumed.route_setup_candidate = Some("dest-a".to_string());
+        resumed
+            .work_kinds
+            .push((WorkKind::AccountMailPayload, None));
+        resumed.band2_items = vec![body_item("m1", 10)];
+        resumed.emergency = Some(AuthorizedEmergency::already_authorized_elsewhere());
+        let mut later = tick(20_000);
+        later.route_setup_candidate = Some("dest-a".to_string());
+        later.route_outcome = Some(("dest-a".to_string(), AttemptOutcome::RouteEstablished));
+        later.repair_events = vec![("msg-1".to_string(), RepairEvent::UserCancel)];
+        vec![resumed, later]
+    }
+
+    #[test]
+    fn a_corrupt_scheduler_store_is_state_unknown_never_empty() {
+        let (mut h, _file) = stored(1_000, 400);
+        let mut ticks = vec![failed_route_setup("dest-a")];
+        ticks.extend(after_damage(damaged_at(
+            10,
+            10_000,
+            "UPDATE scheduler_route_backoff SET backoff_remaining_nanos = '-1';",
+        )));
+        let trace = h.run("normal-tier3", ticks);
+        assert_unknown_from(&trace, 1);
+        assert_eq!(h.state_known(), Some(false));
+    }
+
+    #[test]
+    fn a_corrupt_repair_store_is_state_unknown_never_empty() {
+        let (mut h, _file) = stored(1_000, 400);
+        let mut t0 = tick(0);
+        t0.repair_events = vec![(
+            "msg-1".to_string(),
+            RepairEvent::HandedOff {
+                epoch: 1,
+                at: ORIGIN_SECS,
+            },
+        )];
+        let mut ticks = vec![t0];
+        ticks.extend(after_damage(damaged_at(
+            10,
+            10_000,
+            "UPDATE delivery_repair SET at = 'soon';",
+        )));
+        let trace = h.run("normal-tier3", ticks);
+        assert_unknown_from(&trace, 1);
+    }
+
+    #[test]
+    fn a_store_corrupt_at_the_first_open_is_state_unknown() {
+        let (config, _file) = temp_store();
+        let connection = Connection::open(&config.path).unwrap();
+        crate::scheduler_store::initialize(&connection).unwrap();
+        connection
+            .execute_batch("INSERT INTO scheduler_fairness_usage VALUES ('local', 'acct-a', '01');")
+            .unwrap();
+        drop(connection);
+        let mut h = harness(1_000, 400, 0).with_state_store(config).unwrap();
+        assert_eq!(h.state_known(), Some(false));
+        let mut t0 = tick(0);
+        t0.work_kinds.push((WorkKind::AccountMailPayload, None));
+        t0.band2_items = vec![body_item("m1", 10)];
+        let trace = h.run("normal-tier3", vec![t0]);
+        assert_eq!(trace.events[0].decision, "StateUnknown");
+        assert!(trace.events[0].restart.is_none());
+    }
+
+    #[test]
+    fn the_trace_marks_the_restart_point() {
+        let (mut h, _file) = stored(1_000, 400);
+        let trace = h.run("normal-tier3", vec![tick(0), restart_at(5, 50), tick(60)]);
+        let json: serde_json::Value = serde_json::from_str(&trace.to_json()).unwrap();
+        let events = json["events"].as_array().unwrap();
+        assert!(events[0]["restart"].is_null());
+        assert!(events[2]["restart"].is_null());
+        let mark = &events[1]["restart"];
+        assert_eq!(mark["stopped_at_ms"], 5);
+        assert_eq!(mark["resumed_at_ms"], 50);
+        assert_eq!(mark["state_known"], true);
+        assert_eq!(
+            mark["stored_state"],
+            "scheduling_state=readable routes=0 fairness_scopes=0 repairs=0"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "needs Harness::with_state_store")]
+    fn a_restart_without_a_store_is_a_scenario_bug() {
+        harness(1_000, 400, 0).run("normal-tier3", vec![restart_at(0, 10)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "script a LinkDrop first")]
+    fn a_restart_during_an_ocp_session_is_a_scenario_bug() {
+        let (mut h, _file) = stored(1_000, 400);
+        h.enqueue_ocp("m1", 100);
+        let mut t0 = tick(0);
+        t0.work_kinds.push((WorkKind::AccountMailPayload, None));
+        t0.ocp = Some(OcpEvent::Start { bytes: 10 });
+        h.run("normal-tier3", vec![t0, restart_at(5, 10)]);
     }
 }
