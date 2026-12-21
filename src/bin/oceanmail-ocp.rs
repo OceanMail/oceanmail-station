@@ -2633,8 +2633,12 @@ struct AdmitState {
 ///   sender) is local mail, never relay.
 ///
 /// An item that cannot be parsed is not relay mail: it can never be passed
-/// on. Copies in `SPOOL/sent` (custody given onward) are not counted: they
-/// are the relay retention's to delete (#117), which is not wired yet.
+/// on. An item that can't be classified now (the decoder ran out of memory)
+/// counts as relay mail until a later pass reads it (station #561), so the
+/// cap holds whatever it turns out to be; it is not kept in
+/// [`RELAY_CLASSES`]. Copies in `SPOOL/sent` (custody given onward) are not
+/// counted: they are the relay retention's to delete (#117), which is not
+/// wired yet.
 ///
 /// Station #520: each item is read and parsed once per process. Its class
 /// is kept in [`RELAY_CLASSES`], so a later check lists the directories but
@@ -2707,8 +2711,16 @@ fn scan_relay(
                     Err(e) => return Err(e),
                 };
                 *parsed += 1;
-                accounted_envelope(parse_mail_item(&data))?
-                    .is_some_and(|(_, rcpts)| !spool.policy.has_local_rcpt(&rcpts))
+                match accounted_envelope(parse_mail_item(&data)) {
+                    Envelope::Known(_, rcpts) => !spool.policy.has_local_rcpt(&rcpts),
+                    Envelope::NotMail => false,
+                    // Counted as relay mail on this pass, and not kept, so
+                    // a later pass reads it again (station #561).
+                    Envelope::Unclassified => {
+                        sum += it.bytes;
+                        continue;
+                    }
+                }
             }
         };
         seen.insert(path, (it.bytes, relay));
@@ -2745,13 +2757,19 @@ fn scan_relay(
                         Err(e) => return Err(e),
                     };
                     *parsed += 1;
-                    let relay = accounted_envelope(parse_mail_item(&data))?.is_some_and(
-                        |(sender, rcpts)| {
+                    let relay = match accounted_envelope(parse_mail_item(&data)) {
+                        Envelope::Known(sender, rcpts) => {
                             let local_sender = addr_domain(&sender)
                                 .is_some_and(|d| spool.policy.local.contains(&d));
                             !local_sender && !spool.policy.has_local_rcpt(&rcpts)
-                        },
-                    );
+                        }
+                        Envelope::NotMail => false,
+                        // As above: counted, not kept (station #561).
+                        Envelope::Unclassified => {
+                            sum += data.len() as u64;
+                            continue;
+                        }
+                    };
                     (data.len() as u64, relay)
                 }
             };
@@ -2764,20 +2782,28 @@ fn scan_relay(
     Ok(sum)
 }
 
-/// The envelope of a stored item, for the relay share: `None` for an item
-/// that is not a valid mail item (it can never be passed on, so it is not
-/// relay mail). A retryable failure (out of memory) is an error: the item
-/// stays and may be relay mail, so the share can't be counted without it
-/// (Codex P2 on #509).
+/// What the relay share knows of an item's envelope.
+#[derive(Debug, PartialEq)]
+enum Envelope {
+    /// Sender and recipients.
+    Known(String, Vec<String>),
+    /// Not a valid mail item: it can never be passed on, so it is not
+    /// relay mail.
+    NotMail,
+    /// Can't be read now (the decoder ran out of memory, a retryable
+    /// failure): it may be relay mail, so the share counts it as relay mail
+    /// until a later pass can read it (station #561, Codex P2 on #509).
+    Unclassified,
+}
+
+/// The envelope of an item, for the relay share.
 fn accounted_envelope(
     parsed: Result<oceanmail_station::ocp::mail_item::MailItem<'_>, MailItemError>,
-) -> std::io::Result<Option<(String, Vec<String>)>> {
+) -> Envelope {
     match parsed {
-        Ok((sender, rcpts, _)) => Ok(Some((sender, rcpts))),
-        Err(MailItemError::Bad(_)) => Ok(None),
-        Err(MailItemError::Retry(e)) => Err(std::io::Error::other(format!(
-            "cannot classify a stored item now ({e})"
-        ))),
+        Ok((sender, rcpts, _)) => Envelope::Known(sender, rcpts),
+        Err(MailItemError::Bad(_)) => Envelope::NotMail,
+        Err(MailItemError::Retry(_)) => Envelope::Unclassified,
     }
 }
 
@@ -2819,9 +2845,30 @@ impl<'a> Admission<'a> {
     /// would take the relay mail held past `--max-relay-bytes` is refused
     /// the same way, so relay mail cannot crowd out local mail. Local mail
     /// is never refused for the relay share.
+    ///
+    /// Station #561: while the share is on, an item that can't be
+    /// classified for lack of memory counts as relay mail: it is taken if
+    /// the share has room for it, and refused otherwise with its own reason
+    /// (so #525 does not remember it as relay mail). The cap stays a hard
+    /// limit; local mail is refused only when the decoder runs out of memory
+    /// while the share is full.
     fn check(&self, e: &wire::OfferEntry, data: &[u8]) -> bool {
-        let why = match parse_mail_item(data) {
-            Err(MailItemError::Retry(_)) => return true,
+        self.check_parsed(e, parse_mail_item(data))
+    }
+
+    /// [`Self::check`] on an item already parsed: the seam the tests use to
+    /// reach the out-of-memory path.
+    fn check_parsed(
+        &self,
+        e: &wire::OfferEntry,
+        parsed: Result<oceanmail_station::ocp::mail_item::MailItem<'_>, MailItemError>,
+    ) -> bool {
+        let why = match parsed {
+            Err(MailItemError::Retry(_)) if self.spool.limits.relay_bytes == 0 => return true,
+            Err(MailItemError::Retry(oom)) => match self.relay_share(e, &[]) {
+                Ok(()) => return true,
+                Err(why) => format!("not classified now ({oom}), counted as relay mail: {why}"),
+            },
             Err(MailItemError::Bad(why)) => format!("not a mail item ({why})"),
             Ok((_, rcpts, _)) => match self.relay_share(e, &rcpts) {
                 Ok(()) => return true,
@@ -3068,7 +3115,9 @@ impl<'a> Admission<'a> {
 const RELAY_REFUSED_MAX: usize = 512;
 
 /// Serializes the read-change-write of `state/relay-refused.json` between
-/// this process's sessions.
+/// this process's sessions. Another process on the same spool (a manual
+/// `call` beside the daemon) is not covered: one of two racing updates can
+/// be lost, which costs only a re-send (station #612).
 static RELAY_REFUSED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn relay_refused_path(spool: &Spool) -> PathBuf {
@@ -3101,7 +3150,9 @@ fn read_relay_refused(spool: &Spool) -> Vec<String> {
 /// Add `add` (as the newest) and drop `forget` from the remembered relay
 /// share refusals, keeping at most [`RELAY_REFUSED_MAX`]. The record is
 /// replaced whole (write and rename), so a crash leaves the old one or the
-/// new one. A failed write is logged: the memory only saves transfers.
+/// new one, and `state/` is fsynced after the rename so the new one
+/// survives a power cut (station #612). A failed write or directory sync is
+/// logged: the memory only saves transfers.
 fn update_relay_refused(spool: &Spool, add: &[String], forget: &[String]) {
     if add.is_empty() && forget.is_empty() {
         return;
@@ -3139,7 +3190,26 @@ fn update_relay_refused(spool: &Spool, add: &[String], forget: &[String]) {
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         log("station", &format!("cannot write {} ({e})", path.display()));
+        return;
     }
+    // The rename is in place; without this a power cut can bring the old
+    // record back.
+    if let Err(e) = sync_relay_refused_dir(&spool.state()) {
+        log(
+            "station",
+            &format!(
+                "cannot sync {} after writing {} ({e})",
+                spool.state().display(),
+                path.display()
+            ),
+        );
+    }
+}
+
+/// fsync the directory that holds `relay-refused.json`, so its rename is
+/// durable (station #612).
+fn sync_relay_refused_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
 }
 
 /// Whether a session's admission records may be written (station #377): at
@@ -7016,6 +7086,17 @@ mod inbound_limits_tests {
         let _ = fs::remove_dir_all(&sp.root);
     }
 
+    /// Station #612: after the rename, `state/` itself is synced; a
+    /// directory that can't be opened is an error for the caller to log.
+    #[test]
+    fn relay_share_memory_syncs_its_directory() {
+        let (sp, _store) = local_spool("relay-mem-sync", only(|l| l.relay_bytes = 1000));
+        update_relay_refused(&sp, &[format!("{:064x}", 1)], &[]);
+        assert!(sync_relay_refused_dir(&sp.state()).is_ok());
+        assert!(sync_relay_refused_dir(&sp.root.join("no-such-dir")).is_err());
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
     /// What the share counts: complete relay items not yet handed over.
     /// Handed items, partials and unparseable items don't count; with no
     /// local domain known, every item is relay mail.
@@ -7077,22 +7158,81 @@ mod inbound_limits_tests {
         }
     }
 
-    /// Codex P2 on #509 (`a1cca8a`): an item that can't be classified now
-    /// (out of memory) fails the count; a bad item is just not relay mail.
+    /// Station #561 (Codex P2 on #509): an item that can't be classified now
+    /// (out of memory) counts as relay mail; a bad item is just not relay
+    /// mail.
     #[test]
-    fn retryable_parse_failure_fails_the_relay_count() {
-        let e = accounted_envelope(Err(MailItemError::Retry("no memory".into()))).unwrap_err();
-        assert!(e.to_string().contains("cannot classify"), "{e}");
+    fn unclassified_item_counts_as_relay_mail() {
         assert_eq!(
-            accounted_envelope(Err(MailItemError::Bad("x".into()))).unwrap(),
-            None
+            accounted_envelope(Err(MailItemError::Retry("no memory".into()))),
+            Envelope::Unclassified
+        );
+        assert_eq!(
+            accounted_envelope(Err(MailItemError::Bad("x".into()))),
+            Envelope::NotMail
         );
         let item = mail(&["a@far.test"], 1);
-        let (sender, rcpts) = accounted_envelope(parse_mail_item(&item)).unwrap().unwrap();
         assert_eq!(
-            (sender.as_str(), rcpts),
-            ("alice@away.test", vec!["a@far.test".to_string()])
+            accounted_envelope(parse_mail_item(&item)),
+            Envelope::Known(
+                "alice@away.test".to_string(),
+                vec!["a@far.test".to_string()]
+            )
         );
+    }
+
+    /// Station #561 AC 1-3: an arriving item the decoder can't read for
+    /// lack of memory never takes the relay share past its cap. With room,
+    /// it is taken and counted as relay mail; without, it is refused with
+    /// its own reason (not remembered as relay mail, #525). With the share
+    /// off it is taken, as before (#226 N2).
+    #[test]
+    fn out_of_memory_item_never_takes_the_share_past_its_cap() {
+        let oom = || Err(MailItemError::Retry("no memory".into()));
+        let held = mail(&["x@far.test"], 400);
+        let cap = held.len() as u64 + 300;
+        let (mut sp, store) = local_spool("relay-oom", only(|l| l.relay_bytes = cap));
+        hold(&sp, &store, &held, "P");
+
+        // Room: taken, and it counts for the next relay item.
+        let fits = mail(&["y@far.test"], 150);
+        let next = mail(&["z@far.test"], 151);
+        assert!((fits.len() + next.len()) as u64 > 300 && fits.len() as u64 <= 300);
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&fits)) && adm.admit(&entry(&next)));
+        assert!(adm.check_parsed(&entry(&fits), oom()), "room: taken");
+        assert!(!adm.check(&entry(&next), &next), "it counted as relay mail");
+        adm.finish("answered", true);
+
+        // No room: refused, even if it is local mail, with its own reason.
+        let local = mail(&["carol@here.test"], 400);
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.admit(&entry(&local)));
+        assert!(!adm.check_parsed(&entry(&local), oom()), "no room: refused");
+        assert!(
+            adm.check(&entry(&local), &local),
+            "read normally: local mail"
+        );
+        adm.finish("answered", true);
+        let r = refused(&sp);
+        assert_eq!(r.len(), 2, "{r:?}");
+        let why = r[1]["reason"].as_str().unwrap();
+        assert_eq!(r[1]["fp"], hex(&fingerprint(&local)));
+        assert!(
+            why.starts_with("not classified now (no memory), counted as relay mail: relay share ("),
+            "{why}"
+        );
+        assert_eq!(
+            read_relay_refused(&sp),
+            vec![hex(&fingerprint(&next))],
+            "only the relay item is remembered"
+        );
+
+        // Share off: taken, as before.
+        sp.limits.relay_bytes = 0;
+        let adm = Admission::new(&sp, &store, "Q");
+        assert!(adm.check_parsed(&entry(&local), oom()));
+        let _ = fs::remove_dir_all(&sp.root);
     }
 
     /// Codex P2 on #509: an unreadable `SPOOL/out` fails the share check
