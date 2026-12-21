@@ -410,11 +410,27 @@ call_over() {
 if call_over; then
     fail "the call's OCP session ended within ${KILL_AFTER_S}s of CONNECTED; lower KILL_AFTER_S"
 fi
-docker exec "$A" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service "$PF_A"
+# Station #611: the session can still end between that check and the kill.
+# The run of A's link that is killed is named by its systemd invocation ID,
+# which journald attaches to every line the run logged, even one it reads
+# after the kill; Restart=always starts a new run with a new ID.
+K_INVOCATION="$(docker exec "$A" systemctl show -p InvocationID --value oceanmail-ocp.service)"
+[ -n "$K_INVOCATION" ] || fail "no invocation ID for A's oceanmail-ocp.service"
+K_KILLED_AT="$(docker exec "$A" sh -c "systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service $PF_A && date -u +%Y-%m-%dT%H:%M:%S.%6NZ")"
 docker exec "$B" systemctl kill --signal=SIGKILL oceanmail-ocp.service oceanmail-station.service "$PF_B"
-printf 'killed (SIGKILL) oceanmail-ocp, oceanmail-station and %s on both Stations %ss after CONNECTED\n' \
-    "$PF_A" "$KILL_AFTER_S" | tee "$EV/kill-moment.txt"
+printf 'killed (SIGKILL) oceanmail-ocp, oceanmail-station and %s on both Stations %ss after CONNECTED, A at %s\n' \
+    "$PF_A" "$KILL_AFTER_S" "$K_KILLED_AT" | tee "$EV/kill-moment.txt"
 sleep 1
+docker exec "$A" journalctl --no-pager -o short-precise "_SYSTEMD_INVOCATION_ID=$K_INVOCATION" >"$EV/kill-killed-run-a.txt"
+# The killed run logged its CONNECTED (k_connected above), so none here
+# means the filter matched nothing and the check below would prove nothing.
+grep -q "CONNECTED " "$EV/kill-killed-run-a.txt" || fail "no journal lines found for A's killed run ($K_INVOCATION)"
+K_RC_LINES="$(grep -c 'call testb: rc=' "$EV/kill-killed-run-a.txt" || true)"
+printf 'killed run of A'"'"'s link: invocation %s; "call testb: rc=" lines from it: %s\n' \
+    "$K_INVOCATION" "$K_RC_LINES" | tee -a "$EV/kill-moment.txt"
+if [ "$K_RC_LINES" != 0 ]; then
+    fail "A's OCP session ended before the kill landed (the killed run logged \"call testb: rc=\"); lower KILL_AFTER_S"
+fi
 for c in "$A" "$B"; do
     if docker exec "$c" pgrep -x master >/dev/null; then fail "Postfix master still running in $c after SIGKILL"; fi
 done
@@ -613,6 +629,48 @@ for id in sub-noauth sub-noauth25 sub-wrongpw sub-mismatch; do
 done
 wait_for 120 "A recorded custody and moved the item to sent (submission)" queue_empty "$A" testb
 printf 'PASS (submission): SMTP AUTH required on 587 and 25, sender bound to the login, alice'"'"'s Sent evidence lists %s, delivered to bob over OCP\n' "$SUB_ID"
+
+section "SMTP AUTH turned off (station #607)"
+# With submission=yes, a stopped Dovecot makes every SMTP login fail; the
+# doctor must say so and name the fix.
+ina systemctl stop dovecot.service
+if ina oceanmail-station-doctor >"$EV/doctor-no-dovecot.txt" 2>&1; then
+    fail "doctor passed with submission=yes and Dovecot stopped"
+fi
+grep -q '^FAIL  SMTP AUTH is required (submission=yes) but Dovecot is not running' "$EV/doctor-no-dovecot.txt" \
+    || fail "doctor did not report the stopped Dovecot"
+grep -q -- '--no-submission' "$EV/doctor-no-dovecot.txt" || fail "doctor did not name --no-submission"
+ina systemctl start dovecot.service
+ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --no-submission \
+    | tee "$EV/submission-off-setup.txt"
+if ina grep -q '^submission=' /etc/oceanmail/station.conf; then
+    fail "--no-submission left submission in station.conf"
+fi
+if ina postconf -n | grep -E '^smtpd_(sasl|client|relay|sender|end_of_data)' >"$EV/submission-off-postconf.txt"; then
+    cat "$EV/submission-off-postconf.txt"
+    fail "--no-submission left SMTP AUTH settings in main.cf"
+fi
+[ -z "$(ina postconf -M 127.0.0.1:submission/inet 2>/dev/null)" ] || fail "--no-submission left the submission service in master.cf"
+for f in /etc/dovecot/conf.d/90-oceanmail-submission.conf /etc/postfix/oceanmail-sender-logins; do
+    if ina test -e "$f"; then fail "--no-submission left $f"; fi
+done
+if ina grep -q '^OCEANMAIL_SUBMISSION_POLICY_SOCKET=' /etc/default/oceanmail-station; then
+    fail "--no-submission left OCEANMAIL_SUBMISSION_POLICY_SOCKET"
+fi
+not_on_587() { ! docker exec "$A" sh -c 'ss -ltn | grep -q ":587 "'; }
+wait_for 30 "nothing listening on 587 after --no-submission" not_on_587
+# A later run with neither flag keeps it off.
+ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test >/dev/null
+if ina grep -q '^submission=' /etc/oceanmail/station.conf; then
+    fail "a run without either flag turned submission back on"
+fi
+wait_for 30 "nothing listening on 587 after a plain re-run" not_on_587
+wait_for 60 "Station service back after setup" docker exec "$A" curl -fsS http://127.0.0.1:8080/api/v1/health
+OFF_ID="<packaged-e2e-submission-off-$RUN_ID@stationa.test>"
+submit "$A" alice@stationa.test bob@stationb.test "$OFF_ID" "Submission off" "sendmail after --no-submission"
+wait_for "$SESSION_TIMEOUT" "far-side mailbox has $OFF_ID (submission off)" inb grep -qF "$OFF_ID" /var/mail/bob
+wait_for 120 "A's queue for B drained (submission off)" queue_empty "$A" testb
+printf 'PASS (submission off): doctor fails on a stopped Dovecot, --no-submission removes SMTP AUTH and 587, the choice is kept, sendmail mail reaches bob over OCP\n'
 
 section "Refusals"
 if ina /usr/bin/oceanmail-ocp enqueue "$SPOOL" nopeer alice@stationa.test bob@stationb.test </dev/null 2>"$EV/enqueue-refused.txt"; then
