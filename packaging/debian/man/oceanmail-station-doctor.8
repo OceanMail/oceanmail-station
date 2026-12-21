@@ -54,6 +54,11 @@ a file with any byte that is not UTF\-8, comments included: enqueue then
 defers every message for peers, which would otherwise show only as a
 growing deferred queue.
 .PP
+With LAN submission
+.RB ( "oceanmail\-station\-setup \-\-submission\-lan" ),
+it checks that Postfix listens on that address, and that the listener's
+certificate chains to the Station CA devices pin and has not expired.
+Thirty days before it expires is a WARN; setup re-issues it.
 When
 .B submission=yes
 is set in
