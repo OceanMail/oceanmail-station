@@ -3949,7 +3949,7 @@ fn route_admission(db: Option<&str>, now: Duration) -> Result<Option<OcpSchedule
         );
         return Ok(None);
     };
-    let policy = StationPolicy::from_env().map_err(|e| format!("--state-db {db}: {e}"))?;
+    let policy = StationPolicy::from_env().map_err(|e| format!("station policy: {e}"))?;
     let routes = OcpScheduler::open(Path::new(db), policy.route_attempts, now)
         .map_err(|e| format!("--state-db {db}: {e}"))?;
     log("station", &format!("{} ({db})", routes.summary(now)));
