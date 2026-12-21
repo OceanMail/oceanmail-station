@@ -1047,20 +1047,15 @@ class Turnarounds(unittest.TestCase):
                                [self.sender("sender-0-0.log", 0.45)])
         self.assertEqual(r["sessions"][0]["turnarounds"], 6)
 
-    def test_a_blip_is_one_logged_millisecond_whatever_the_epoch(self):
-        # #685 review (Codex): reports 1 ms apart are two milliseconds, at
-        # any epoch (float error made .699 -> .700 differ from .698 -> .699)
-        for at in (58.698, 58.699):
-            responder = sorted(self.RESPONDER + [(at, "down", "BUFFER 1"), (at + 0.001, "down", "BUFFER 0")])
+    def test_a_blip_spans_at_most_one_logged_millisecond_whatever_the_epoch(self):
+        # #685 review (Codex): the gap is counted in logged milliseconds, so
+        # .698 -> .699 and .699 -> .700 are the same; the #676 CI runs had
+        # blips 0 ms and 1 ms apart, so both are blips, and 2 ms is not
+        for at, gap, turns in ((58.698, 0.001, 5), (58.699, 0.001, 5), (58.699, 0.002, 6)):
+            responder = sorted(self.RESPONDER + [(at, "down", "BUFFER 1"), (at + gap, "down", "BUFFER 0")])
             r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
                                    [self.sender("sender-0-0.log", 0.45)])
-            self.assertEqual(r["sessions"][0]["turnarounds"], 6, at)
-        # one time for both, in log order (a stable sort on the time alone)
-        responder = sorted(self.RESPONDER + [(58.699, "down", "BUFFER 1"), (58.699, "down", "BUFFER 0")],
-                           key=lambda x: x[0])
-        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
-                               [self.sender("sender-0-0.log", 0.45)])
-        self.assertEqual((r["sessions"][0]["turnarounds"], r["sessions"][0]["blips"]), (5, 1))
+            self.assertEqual(r["sessions"][0]["turnarounds"], turns, (at, gap))
 
     def test_a_blip_inside_a_run_does_not_split_it(self):
         # the responder answers in two writes (8 s, 12 s) with a caller blip
