@@ -478,15 +478,15 @@ Tests: `tests/ocp_station_routes.rs` runs the real `station` process against a f
 
 With `--state-db PATH`, each call the Station places also holds one lease (slice 2 of #21, Primary's D5 ruling), and the Station meters its airtime in the same database.
 
-- The lease is `OCEANMAIL_LEASE_SECS` (default 600) long and starts with the dial. Each dial attempt waits at most the smaller of 120 s and the lease.
-- If the dial used up the lease by the time it connects, no session starts: the link is disconnected, the log says `call PEER: dial took Ns and used up the lease; no session, disconnecting`, and the peer backs off as for a dial with no session.
+- The lease is `OCEANMAIL_LEASE_SECS` (default 600) long and starts with the dial. The lease bounds the whole dial: each attempt waits at most the smaller of 120 s and the lease left, and no attempt starts once it is spent. Such a dial ends with no `CONNECTED` and nothing on air is thrown away; the log says `call PEER: no session (the dial used up the lease)` and the peer backs off as for any dial with no session.
+- If a `CONNECTED` still arrives after the lease is gone (at the very edge of it), no session starts: the link is disconnected, the log says `call PEER: dial took Ns and used up the lease; no session, disconnecting`, and the peer backs off as for a dial with no session.
 - A session is never cut for the lease. One that runs past it is logged (`call PEER: ran Ns past its lease (metered, not cut)`) and metered.
 - Calls the Station answers are metered and never refused.
 - Every placed call (dial, session and teardown, failed dials included) and every answered session (session and teardown, not the local hand-off after it) is added to the `ocp_airtime` table: one row per UTC day with placed and answered milliseconds. A call across UTC midnight is split at it. The log gives each one and the day's totals (`airtime: placed call PEER Ns; today placed Ns, answered Ns`), and the start-up line gives today's totals: `lease per call: on, 600s per placed call, dial attempts up to 120s; airtime today placed Ns, answered Ns (PATH)`. A restart keeps them. A failed save is logged and never stops a call.
 
 **Default: off.** Without `--state-db` there is no lease, each dial attempt waits 120 s as before, and nothing is metered (`lease per call: off (no --state-db)`).
 
-Tests: `tests/ocp_station_routes.rs` (real process, fake TNC): a failed dial and an answered session are metered and a restart starts from the day's totals; with a 1 s lease, a dial that connects on its second attempt starts no session and the peer backs off; without `--state-db` nothing is metered. `ocp_airtime`'s unit tests cover the lease grants, the overrun and the ledger.
+Tests: `tests/ocp_station_routes.rs` (real process, fake TNC): a failed dial and an answered session are metered and a restart starts from the day's totals; with a 1 s lease and 3 attempts, the dial stops after the first attempt, no session runs and the peer backs off; without `--state-db` nothing is metered. `ocp_airtime`'s unit tests cover the lease grants, the overrun and the ledger.
 
 ## Forward error correction crate (station #371)
 

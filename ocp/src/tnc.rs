@@ -532,11 +532,35 @@ impl StationTnc {
     /// Place a call to `peer`. A `CONNECTED` that names another station is
     /// an inbound call that won the race, and is reported as such.
     pub async fn dial(&mut self, peer: &str, attempts: u32, limit: Duration) -> io::Result<Dial> {
+        self.dial_within(peer, attempts, limit, None).await
+    }
+
+    /// [`Self::dial`] within an overall `budget` from its start (station
+    /// #643, the call's lease): each attempt waits at most the smaller of
+    /// `limit` and the budget left, and no attempt starts once the budget
+    /// is spent, so a dial never connects after it.
+    pub async fn dial_within(
+        &mut self,
+        peer: &str,
+        attempts: u32,
+        limit: Duration,
+        budget: Option<Duration>,
+    ) -> io::Result<Dial> {
+        let started = Instant::now();
         if let Some(p) = self.pending_inbound() {
             return Ok(Dial::Inbound(p));
         }
         self.ctl.send("LISTEN OFF").await?;
         for attempt in 1..=attempts.max(1) {
+            let left = budget.map(|b| b.saturating_sub(started.elapsed()));
+            if left.is_some_and(|l| l.is_zero()) {
+                eprintln!(
+                    "[ocp tnc {}] connect {peer}: dial budget spent before attempt {attempt}",
+                    ts()
+                );
+                break;
+            }
+            let limit = left.map_or(limit, |l| limit.min(l));
             self.ctl
                 .send(&format!("CONNECT {} {peer}", self.mycall))
                 .await?;
@@ -910,6 +934,38 @@ mod tests {
         assert_eq!(got, Dial::Failed);
         assert!(took >= limit * 2, "returned early: {took:?}");
         assert!(took < Duration::from_secs(5), "ignored limit: {took:?}");
+        drop(tnc);
+        let log = fake.await.unwrap();
+        assert_eq!(connects(&log), 2);
+        assert_eq!(log.last().map(String::as_str), Some("LISTEN ON"));
+    }
+
+    /// Station #643: an overall budget shorter than the attempts. The
+    /// second attempt waits only the budget left, and no third starts.
+    #[tokio::test]
+    async fn dial_within_stops_when_the_budget_is_spent() {
+        let (port, fake) = fake_station(vec![]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let t0 = Instant::now();
+        let got = tnc
+            .dial_within(
+                "TESTB",
+                3,
+                Duration::from_millis(300),
+                Some(Duration::from_millis(450)),
+            )
+            .await
+            .unwrap();
+        let took = t0.elapsed();
+        assert_eq!(got, Dial::Failed);
+        assert!(
+            took >= Duration::from_millis(450),
+            "returned early: {took:?}"
+        );
+        assert!(
+            took < Duration::from_millis(850),
+            "outran the budget: {took:?}"
+        );
         drop(tnc);
         let log = fake.await.unwrap();
         assert_eq!(connects(&log), 2);

@@ -3567,9 +3567,11 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             continue;
                         }
                         last_call.insert(peer.clone(), std::time::Instant::now());
-                        // The call's lease starts with the dial; without
-                        // --state-db there is none and each attempt waits
-                        // DIAL_ATTEMPT_LIMIT, as before.
+                        // The call's lease starts with the dial, which it
+                        // bounds overall: no attempt starts once the grant
+                        // is spent (#643). Without --state-db there is none
+                        // and each attempt waits DIAL_ATTEMPT_LIMIT, as
+                        // before.
                         let placed = Instant::now();
                         let (mut lease, attempt_limit) = match &airtime {
                             Some(m) => {
@@ -3579,7 +3581,12 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             None => (None, DIAL_ATTEMPT_LIMIT),
                         };
                         let dialled = tokio::select! {
-                            d = t.dial(&peer, attempts, attempt_limit) => d,
+                            d = t.dial_within(
+                                &peer,
+                                attempts,
+                                attempt_limit,
+                                lease.as_ref().map(CallLease::dial_budget),
+                            ) => d,
                             _ = stop.requested() => {
                                 // A CONNECT may be in flight: take it down.
                                 stop.disconnect(&mut t, Duration::ZERO).await;
@@ -3612,7 +3619,20 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 continue;
                             }
                             Ok(tnc::Dial::Failed) => {
-                                log("station", &format!("call {peer}: no session"));
+                                let spent = lease
+                                    .as_ref()
+                                    .is_some_and(|l| placed.elapsed() >= l.dial_budget());
+                                log(
+                                    "station",
+                                    &format!(
+                                        "call {peer}: no session{}",
+                                        if spent {
+                                            " (the dial used up the lease)"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                );
                                 record_call_outcome(
                                     routes.as_mut(),
                                     &peer,
@@ -3633,12 +3653,13 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             break 'tnc;
                         }
                         // D5 on #21: a dial that used up the lease starts
-                        // no session. The route connected but carried
-                        // nothing, so it backs off as a dial that got no
-                        // session.
+                        // no session. The dial's budget makes this rare (a
+                        // CONNECTED at the very edge of the grant). The
+                        // route connected but carried nothing, so it backs
+                        // off as a dial that got no session.
                         let expired = lease
                             .as_mut()
-                            .is_some_and(|l| l.session(placed.elapsed()).is_none());
+                            .is_some_and(|l| !l.may_start_session(placed.elapsed()));
                         let ended = if expired {
                             log(
                                 "station",

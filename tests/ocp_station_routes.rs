@@ -463,41 +463,43 @@ fn without_state_db_nothing_is_metered() {
 }
 
 #[test]
-fn a_dial_that_uses_up_the_lease_starts_no_session() {
+fn a_dial_stops_when_it_has_used_up_the_lease() {
     let root = spool("lease");
     let db = root.join("station.db");
     let tnc = fake_tnc_with(true);
-    // A 1 s lease: each dial attempt waits 1 s, so the first attempt times
-    // out and the second connects after the lease is gone.
+    // A 1 s lease and 3 attempts: the first attempt waits the whole 1 s
+    // and no second CONNECT is sent, so the peer that would answer the
+    // second is never connected and then dropped (#677 review C2).
     let s = spawn_with(
         &root,
         tnc.port,
         Some(&db),
-        2,
+        3,
         &[
             ("OCEANMAIL_LEASE_SECS", "1"),
             ("OCEANMAIL_LEASE_CONTROL_CAP_SECS", "1"),
         ],
     );
+    assert!(tnc.first_connect(Duration::from_secs(10)), "{}", s.log());
     assert!(
-        s.wait_log("used up the lease; no session", Duration::from_secs(15)),
+        s.wait_log(
+            "call peerb: no session (the dial used up the lease)",
+            Duration::from_secs(10)
+        ),
         "{}",
         s.log()
     );
-    assert!(
-        s.wait_log("airtime: placed call peerb 1s", Duration::from_secs(10)),
-        "{}",
+    assert_eq!(
+        tnc.connects_within(Duration::from_secs(3)),
+        0,
+        "no second attempt, then backing off\n{}",
         s.log()
     );
     let log = s.log();
     assert!(log.contains("dial attempts up to 1s"), "{log}");
+    assert!(log.contains("airtime: placed call peerb 1s"), "{log}");
     assert!(!log.contains("call peerb: rc="), "a session ran\n{log}");
-    // The route backs off as a dial that got no session.
-    assert!(
-        s.wait_log("call peerb: backing off", Duration::from_secs(5)),
-        "{}",
-        s.log()
-    );
+    assert!(log.contains("call peerb: backing off"), "{log}");
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }

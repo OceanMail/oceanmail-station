@@ -272,10 +272,12 @@ on `StationPolicy.lease` (`OCEANMAIL_LEASE_SECS`,
 `OCEANMAIL_LEASE_CONTROL_CAP_SECS`), started with the dial and never
 rebuilt. Primary's D5 ruling: our calls are metered and enforced, answered
 sessions are metered and never refused, and no session is cut
-mid-exchange. The dial is `RouteSetup`: each attempt waits at most the
-smaller of 120 s and the grant. After `CONNECTED` the link asks for
-`Payload` on the time since the dial began; `Expired` means the dial used
-up the lease, so no session starts, the link is disconnected, and the
+mid-exchange. The dial is `RouteSetup`, bounded overall by the grant
+(`StationTnc::dial_within`): each attempt waits at most the smaller of
+120 s and the grant left, and no attempt starts once it is spent, so a
+dial that runs out of lease never connects. After `CONNECTED` the link
+asks for `Payload` on the time since the dial began; `Expired` (a
+`CONNECTED` at the very edge of the grant) means no session starts, the link is disconnected, and the
 route records `NoProgress` as for a dial with no session. A session that
 runs past the lease is logged (`ran Ns past its lease (metered, not
 cut)`); the 7200 s after the exchange is the drain bound, not a lease.
