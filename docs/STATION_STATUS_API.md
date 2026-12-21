@@ -406,6 +406,11 @@ failing to read Postfix, or never has, is stale after three intervals, even
 though `last_observed_entry_count` still holds the old count. A clock that
 went back counts as no time passed. The start time is not in the answer.
 
+The status summary's `queued` indicator uses the same test: an observer that is
+stale with no recorded failure gives `state: "stale"`, with its last count and
+age, instead of `observed`. A recorded failure still gives `failing`
+(station #627).
+
 ## Validation
 
 ```bash
