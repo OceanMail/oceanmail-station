@@ -231,7 +231,11 @@ if [ -n "$SUBMISSION_LAN" ]; then
     [ "$SUBMISSION" = yes ] || die "--submission-lan needs --submission (SMTP AUTH)"
     valid_lan_ip "$SUBMISSION_LAN" \
         || die "--submission-lan needs the Station's IPv4 address on the vessel network (not 0.0.0.0, loopback or broadcast), got '$SUBMISSION_LAN'"
-    if command -v ip >/dev/null 2>&1 && ! ip -o -4 addr show | grep -q " inet $SUBMISSION_LAN/"; then
+    # Postfix's master fails to start when a listener's address is not up,
+    # taking loopback 25 and 587 down with it, so the address is checked
+    # here and setup stops when it cannot be.
+    command -v ip >/dev/null 2>&1 || die "--submission-lan needs ip(8) to check the address: apt install iproute2"
+    if ! ip -o -4 addr show | grep -qF " inet $SUBMISSION_LAN/"; then
         die "$SUBMISSION_LAN is not an address of this host (ip -4 addr); Postfix could not listen on it"
     fi
     command -v openssl >/dev/null 2>&1 || die "--submission-lan needs openssl to issue the certificate: apt install openssl"

@@ -208,6 +208,13 @@ listen on the WAN side.
   `OCEANMAIL_LAN_TLS_BIND` and `OCEANMAIL_TLS_SANS` set in
   `/etc/default/oceanmail-station`. Until then setup stops, says exactly that,
   and changes nothing.
+- **Use a static address.** Postfix's master process stops at start when
+  a listener's address is not up, and the loopback listeners and the OCP
+  hand-off stop with it. So IP must be the Station's fixed vessel-network
+  address, up before Postfix starts at boot, not one handed out by DHCP
+  later. Setup checks the address with `ip -4 addr` when it runs (it needs
+  `iproute2`), and `oceanmail-station-doctor` FAILs when Postfix is not
+  listening on it.
 - The choice is kept in `station.conf` (`submission_lan=IP`).
   `--no-submission-lan` removes the listener and the certificate file and
   keeps SMTP AUTH on loopback.

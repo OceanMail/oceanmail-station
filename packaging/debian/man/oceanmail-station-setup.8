@@ -116,6 +116,9 @@ also listen for submission on
 the Station's IPv4 address on the vessel network, for crew devices.
 0.0.0.0, loopback, broadcast and an address this host does not have are
 refused.
+Use a static address that is up before Postfix starts: Postfix does not
+start while a listener's address is missing, and its loopback listeners
+stop with it.
 STARTTLS is required before anything else and AUTH is offered only after
 it, TLS 1.2 or later.
 The certificate is issued by the Station CA that crew devices pin for
