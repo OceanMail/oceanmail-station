@@ -52,6 +52,7 @@ impl Timestamp {
 
 /// Source of the current time.
 pub trait Clock {
+    /// The current time in Unix seconds.
     fn now(&self) -> Timestamp;
 }
 
@@ -141,17 +142,38 @@ pub enum Origin {
 /// One retention log event. The log outlives the stored copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// A relayed item was stored and is now tracked
+    /// ([`RelayRetention::admit`]); the unconfirmed-delete clock starts.
     Received,
-    HandedOff { next_hop: String },
-    Retried { attempt: u32 },
+    /// A full OCP hand-off to another relay was confirmed
+    /// ([`RelayRetention::handed_off`]). The copy is kept: per-hop custody
+    /// is not Wharf confirmation.
+    HandedOff {
+        /// The Station that took custody.
+        next_hop: String,
+    },
+    /// A retry fell due ([`RelayRetention::tick`]).
+    Retried {
+        /// Retries so far for this item, counting from 1. A hand-off resets
+        /// the retry timer but is not counted here.
+        attempt: u32,
+    },
+    /// The Wharf confirmed the item, and the copy is to be deleted
+    /// ([`RelayRetention::confirmed_at_wharf`]).
     ConfirmedAtWharf,
+    /// The unconfirmed limit passed with no Wharf confirmation, and the copy
+    /// is to be deleted ([`RelayRetention::tick`]).
     DeletedUnconfirmed,
 }
 
+/// One line of the retention log ([`RelayRetention::log`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
+    /// The item's content fingerprint.
     pub mail_fp: Fingerprint,
+    /// When it happened, from the caller's [`Clock`].
     pub at: Timestamp,
+    /// What happened.
     pub event: Event,
 }
 
@@ -187,6 +209,8 @@ pub struct RelayRetention {
 }
 
 impl RelayRetention {
+    /// Empty state under `policy`, tracking nothing yet. A policy that fails
+    /// [`RetentionPolicy::validate`] is refused with its [`PolicyError`].
     pub fn new(policy: RetentionPolicy) -> Result<Self, PolicyError> {
         policy.validate()?;
         Ok(Self {
@@ -196,6 +220,7 @@ impl RelayRetention {
         })
     }
 
+    /// The policy this state was made with.
     pub fn policy(&self) -> &RetentionPolicy {
         &self.policy
     }
@@ -223,8 +248,10 @@ impl RelayRetention {
     }
 
     /// A full OCP hand-off to another relay was confirmed (criterion 1). The
-    /// copy is kept; the hand-off counts as an attempt. Returns `false` for an
-    /// item that is not tracked (local mail or unknown).
+    /// copy is kept; the hand-off counts as an attempt for the retry timer
+    /// (the next retry is one interval from `now`), but not in
+    /// [`Event::Retried`]'s count. Returns `false` for an item that is not
+    /// tracked (local mail or unknown).
     pub fn handed_off(&mut self, mail_fp: Fingerprint, next_hop: &str, now: Timestamp) -> bool {
         let Some(t) = self.active.get_mut(&mail_fp) else {
             return false;
