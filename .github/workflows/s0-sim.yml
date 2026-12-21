@@ -422,22 +422,44 @@ jobs:
                         name, mh["check"], r.get("hops"), r.get("drop_hop"), r.get("completion"),
                         r.get("return_completion"), json.dumps(r.get("relay_copies"), sort_keys=True),
                         ", ".join(calls)))
-          # station #392: PROGRESS cost (OCP 0.2, Rust sides), also as an annotation
-          # Printed only when a Rust side reported counts: a Python-only run
-          # speaks OCP 0.1 (no PROGRESS) and would print None everywhere.
-          pr = r.get("progress")
-          if pr and any(pr.get(k) is not None for k in ("caller_sent", "responder_sent")):
-              print("::notice title=s0 progress %s::%s; PROGRESS sent caller %s responder %s; received caller %s "
+          PY
+          done
+      - name: PROGRESS cost as check-run annotations (station #392)
+        # A step of its own: the C4 runs step already prints hop rates and the
+        # G-6 line, and GitHub keeps only 10 notices per step (#663 review).
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP"/s0res/c4-*.json <<'PY'
+          import json, sys
+          CAP = 10
+          lines = []
+          for path in sys.argv[1:]:
+              try:
+                  r = json.load(open(path))
+              except (OSError, ValueError):
+                  continue
+              name = path.rsplit("/", 1)[-1][:-5]
+              # Only when a Rust side reported counts: a Python-only run speaks
+              # OCP 0.1 (no PROGRESS) and would print None everywhere.
+              pr = r.get("progress")
+              if not (pr and any(pr.get(k) is not None for k in ("caller_sent", "responder_sent"))):
+                  continue
+              lines.append((name, "%s; PROGRESS sent caller %s responder %s; received caller %s "
                     "responder %s; sessions caller %s responder %s; on link %s frames = %s B; extra reverse "
                     "turns <= %s; parse_errors %s; virtual_s %s" % (
-                        name, r["evidence_level"], *[pr.get(k) for k in (
+                        r["evidence_level"], *[pr.get(k) for k in (
                             "caller_sent", "responder_sent", "caller_received", "responder_received",
                             "caller_sessions", "responder_sessions", "frames_on_link", "bytes_on_link")],
                         "unknown" if pr.get("extra_reverse_turns_max") is None else pr["extra_reverse_turns_max"],
                         pr.get("parse_errors"),
-                        "/".join("%.0f" % (h.get("virtual_s") or 0) for h in r.get("hop_results", [])) or None))
+                        "/".join("%.0f" % (h.get("virtual_s") or 0) for h in r.get("hop_results", [])) or None)))
+          shown = lines if len(lines) <= CAP else lines[:CAP - 1]
+          for name, msg in shown:
+              print("::notice title=s0 progress %s::%s" % (name, msg))
+          if len(lines) > len(shown):
+              print("::notice title=s0 progress summary::%d more runs not annotated (per-step cap): %s" % (
+                  len(lines) - len(shown), ", ".join(n for n, _ in lines[len(shown):])))
           PY
-          done
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
