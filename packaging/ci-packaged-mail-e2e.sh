@@ -656,7 +656,7 @@ for bad_ip in 0.0.0.0 127.0.0.1; do
     fi
 done
 ina cp -p /etc/default/oceanmail-station /etc/default/oceanmail-station.e2e-saved
-ina sh -ec "printf 'OCEANMAIL_LAN_TLS_BIND=%s:8443\nOCEANMAIL_TLS_SANS=stationa.test,%s\n' '$A_IP' '$A_IP' >>/etc/default/oceanmail-station"
+ina sh -ec "printf 'OCEANMAIL_LAN_TLS_BIND=%s:8443\nOCEANMAIL_TLS_SANS=stationa.local,%s\n' '$A_IP' '$A_IP' >>/etc/default/oceanmail-station"
 ina systemctl restart oceanmail-station.service
 wait_for 30 "station API in $A (LAN TLS on)" docker exec "$A" curl -fsS http://127.0.0.1:8080/api/v1/health
 wait_for 30 "Station CA made" docker exec "$A" test -s /var/lib/oceanmail-station/tls/ca.pem

@@ -7,7 +7,10 @@ use oceanmail_station::delivery_approval::api as approval_api;
 use oceanmail_station::devices::{
     build_device_router, DeviceApiState, DeviceRegistry, ListenerKind,
 };
-use oceanmail_station::lan_tls::{default_tls_dir, ensure_tls_material, parse_sans, TlsListener};
+use oceanmail_station::lan_tls::{
+    default_tls_dir, ensure_tls_material, parse_sans, station_dns_name, TlsListener,
+    DEFAULT_STATION_DOMAIN,
+};
 use oceanmail_station::ocp::{OcpConfig, OcpMode};
 use oceanmail_station::radio_observer::{
     parse_rigctld_addr, radio_observer_loop, RadioObservation, SharedRadioObservation,
@@ -149,8 +152,21 @@ async fn main() -> Result<(), AnyError> {
         Ok(value) => {
             let address: std::net::SocketAddr = value.parse()?;
             let sans = parse_sans(&env::var("OCEANMAIL_TLS_SANS").unwrap_or_default())?;
-            let material =
-                ensure_tls_material(&default_tls_dir(&db_path), &station.station_id, sans)?;
+            let domain = env::var("OCEANMAIL_STATION_DOMAIN")
+                .unwrap_or_else(|_| DEFAULT_STATION_DOMAIN.to_string());
+            let station_dns = station_dns_name(&station.station_name, &domain);
+            let material = ensure_tls_material(
+                &default_tls_dir(&db_path),
+                &station.station_id,
+                station_dns.as_deref(),
+                sans,
+            )?;
+            if !material.ca_name_constrained {
+                eprintln!(
+                    "lan_tls: the Station CA predates name constraints (station #53) and can \
+                     vouch for any name; a new CA (and re-pairing) is needed to constrain it"
+                );
+            }
             Some((address, material))
         }
         Err(_) => None,
