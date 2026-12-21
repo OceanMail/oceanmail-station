@@ -623,6 +623,73 @@ class Ocp3b(unittest.TestCase):
         self.assertNotIn("OCP-3 (b)", md)
 
 
+
+class Ocp3Gate(unittest.TestCase):
+    """Station #623: with --gate-ocp3 the job fails on an OCP-3 FAIL, and
+    only on a FAIL. A missing seed is not a failure of the code under test."""
+
+    def gate(self, results, *extra):
+        with tempfile.TemporaryDirectory() as d:
+            for r in results:
+                with open(os.path.join(d, r["run_id"] + ".json"), "w") as f:
+                    json.dump(r, f)
+            return subprocess.run([sys.executable, os.path.join(HERE, "summarize.py"), d, "--gate-ocp3"]
+                                  + list(extra), capture_output=True, text=True)
+
+    def test_an_ocp3a_fail_exits_1_naming_the_seed_and_run(self):
+        runs = [ocp3a_run(s) for s in range(1, 10)] + [ocp3a_run(10, resent=512)]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("OCP-3 (a) in S0: 9 seed(s) pass, 1 fail: **FAIL**.", p.stderr)
+        self.assertIn("Failed: seed 10, logs in `/tmp/s0runs/%s/`" % runs[9]["run_id"], p.stderr)
+        self.assertIn("Gate OCP-3: **FAIL** (OCP-3 (a)). The job fails.", p.stderr)
+        # the Markdown on stdout is the same as without the flag
+        self.assertIn("**FAIL**: 512 bytes re-sent |", p.stdout)
+
+    def test_an_ocp3b_fail_exits_1(self):
+        runs = [ocp3b_run(s) for s in range(1, 5)] + [ocp3b_run(5, guard=(1, 0))]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("Failed: seed 5, logs in `/tmp/s0runs/%s/`" % runs[4]["run_id"], p.stderr)
+        self.assertIn("Gate OCP-3: **FAIL** (OCP-3 (b)). The job fails.", p.stderr)
+
+    def test_a_fail_with_a_pass_still_exits_1(self):
+        runs = [ocp3a_run(s) for s in range(1, 11)] + [ocp3b_run(1, fired=1)]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("OCP-3 (a) in S0: 10 seed(s) pass, 0 fail: **PASS**.", p.stderr)
+        self.assertIn("Gate OCP-3: **FAIL** (OCP-3 (b)).", p.stderr)
+
+    def test_insufficient_exits_0_with_its_line(self):
+        runs = [ocp3b_run(s) for s in (1, 2, 3)] + [ocp3b_run(4, late=2)]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("**INSUFFICIENT: no kept run for seed(s) 4, 5**.", p.stderr)
+        self.assertIn("Gate OCP-3: no FAIL (OCP-3 (b) INSUFFICIENT: no kept run for seed(s) 4, 5).", p.stderr)
+
+    def test_pass_exits_0(self):
+        runs = [ocp3a_run(s) for s in range(1, 11)] + [ocp3b_run(s) for s in range(1, 6)]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Gate OCP-3: no FAIL (OCP-3 (a) PASS; OCP-3 (b) PASS).", p.stderr)
+
+    def test_no_run_in_the_scenario_exits_0(self):
+        p = self.gate([result("x", 0)])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Gate OCP-3: no run in the OCP-3 (a) or (b) scenario.", p.stderr)
+        self.assertNotIn("OCP-3 (a) in S0", p.stdout)
+
+    def test_without_the_flag_a_fail_exits_0(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = ocp3b_run(1, guard=(1, 0))
+            with open(os.path.join(d, r["run_id"] + ".json"), "w") as f:
+                json.dump(r, f)
+            p = subprocess.run([sys.executable, os.path.join(HERE, "summarize.py"), d],
+                               capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("**FAIL**.", p.stdout)
+        self.assertNotIn("Gate OCP-3:", p.stderr)
+
 class ItemsFromBinary(unittest.TestCase):
     """station #128: with --ocp-bin, a row says where its v2 bytes came from,
     the report labels modeled rows, and the round trip parses the queued item.

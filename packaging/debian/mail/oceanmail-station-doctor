@@ -205,6 +205,51 @@ if command -v postqueue >/dev/null 2>&1; then
     fi
 fi
 
+# ------------------------------------------------- LAN submission (#616)
+# oceanmail-station-setup --submission-lan IP: Postfix listens on IP:587,
+# STARTTLS required, with a certificate issued by the Station CA that crew
+# devices pin. A CA made again, or a certificate past its date, fails every
+# device's TLS check.
+LAN_IP=""
+[ -f "$CONF" ] && LAN_IP="$(sed -n 's/^submission_lan=//p' "$CONF" | tail -n 1)"
+if [ -n "$LAN_IP" ]; then
+    LAN_CHAIN=/etc/postfix/oceanmail-submission-lan.pem
+    LAN_FIX="re-run oceanmail-station-setup with your --grid-name and --mail-domain: it re-issues the certificate and rewrites the listener"
+    if [ -n "$(postconf -M "$LAN_IP:submission/inet" 2>/dev/null)" ]; then
+        if command -v ss >/dev/null 2>&1 && ! ss -ltn 2>/dev/null | grep -q " $LAN_IP:587 "; then
+            bad "LAN submission: Postfix is not listening on $LAN_IP:587"
+            hint "is $LAN_IP still this Station's address? ip -4 addr; journalctl -u postfix -n 50"
+        else
+            ok "LAN submission listener on $LAN_IP:587 (STARTTLS required)"
+        fi
+    else
+        bad "LAN submission is set up for $LAN_IP but master.cf has no $LAN_IP:submission service"
+        hint "$LAN_FIX"
+    fi
+    # The last assignment, one pair of matching quotes stripped, as systemd reads it.
+    LAN_TLS_DIR="$(sed -n 's/^[[:space:]]*OCEANMAIL_TLS_DIR=//p' /etc/default/oceanmail-station 2>/dev/null | tail -n 1 \
+        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
+    [ -n "$LAN_TLS_DIR" ] || LAN_TLS_DIR=/var/lib/oceanmail-station/tls
+    if ! command -v openssl >/dev/null 2>&1; then
+        warn "openssl is not installed: cannot check the LAN submission certificate"
+    elif [ ! -r "$LAN_CHAIN" ] || [ ! -r "$LAN_TLS_DIR/ca.pem" ]; then
+        bad "LAN submission: cannot read $LAN_CHAIN or $LAN_TLS_DIR/ca.pem (run as root)"
+        hint "$LAN_FIX"
+    elif ! openssl verify -CAfile "$LAN_TLS_DIR/ca.pem" "$LAN_CHAIN" >/dev/null 2>&1; then
+        if ! openssl x509 -in "$LAN_CHAIN" -noout -checkend 0 >/dev/null 2>&1; then
+            bad "LAN submission certificate has expired: devices refuse the connection"
+        else
+            bad "LAN submission certificate was not issued by the Station CA devices pin ($LAN_TLS_DIR/ca.pem)"
+        fi
+        hint "$LAN_FIX"
+    elif ! openssl x509 -in "$LAN_CHAIN" -noout -checkend 2592000 >/dev/null 2>&1; then
+        warn "LAN submission certificate expires within 30 days ($(openssl x509 -in "$LAN_CHAIN" -noout -enddate | cut -d= -f2))"
+        hint "$LAN_FIX"
+    else
+        ok "LAN submission certificate from the Station CA, valid until $(openssl x509 -in "$LAN_CHAIN" -noout -enddate | cut -d= -f2)"
+    fi
+fi
+
 # SMTP AUTH (station #200, #607): with submission=yes Postfix refuses every
 # SMTP client that has not logged in, and Dovecot checks the logins. If
 # Dovecot or its socket is missing, every login fails and nothing says why.

@@ -181,14 +181,64 @@ Dovecot and checks that the doctor fails naming it, and runs
 settings and files are gone, and sendmail delivery to the far Station still
 works. INTEGRATION evidence.
 
+## LAN submission with STARTTLS (`--submission-lan IP`)
+
+`oceanmail-station-setup --submission --submission-lan IP` (station #616)
+adds a submission listener on `IP:587` for crew devices on the vessel
+network. IP is the Station's own IPv4 address there; setup refuses
+`0.0.0.0`, loopback, broadcast and an address the host does not have, as
+`OCEANMAIL_LAN_TLS_BIND` does, because in gateway mode a wildcard would also
+listen on the WAN side.
+
+- STARTTLS is required before any other command
+  (`smtpd_tls_security_level = encrypt`) and AUTH is offered only after it
+  (`smtpd_tls_auth_only = yes`), TLS 1.2 or later. Everything from the
+  section above holds on this listener too: AUTH required, sender = login,
+  the login recorded for the Sent evidence.
+- **Certificate: the pairing CA.** The listener's certificate is issued by
+  the Station CA that crew devices already pin for pairing
+  (`docs/DEVICE_PAIRING.md`, `ca.pem` in the Station's TLS directory,
+  `OCEANMAIL_TLS_DIR` or `/var/lib/oceanmail-station/tls`). It names IP and
+  the `OCEANMAIL_TLS_SANS` names, is valid for 730 days and is re-issued on
+  every run of setup. Key and chain are in
+  `/etc/postfix/oceanmail-submission-lan.pem` (root only). A device's mail
+  client trusts the same `ca.pem` (its `ca_sha256` comes with every pairing
+  code); no second CA to manage.
+- The CA exists once the Station service has started with
+  `OCEANMAIL_LAN_TLS_BIND` and `OCEANMAIL_TLS_SANS` set in
+  `/etc/default/oceanmail-station`. Until then setup stops, says exactly that,
+  and changes nothing.
+- **Use a static address.** Postfix's master process stops at start when
+  a listener's address is not up, and the loopback listeners and the OCP
+  hand-off stop with it. So IP must be the Station's fixed vessel-network
+  address, up before Postfix starts at boot, not one handed out by DHCP
+  later. Setup checks the address with `ip -4 addr` when it runs (it needs
+  `iproute2`), and `oceanmail-station-doctor` FAILs when Postfix is not
+  listening on it.
+- The choice is kept in `station.conf` (`submission_lan=IP`).
+  `--no-submission-lan` removes the listener and the certificate file and
+  keeps SMTP AUTH on loopback.
+- `oceanmail-station-doctor` fails when the listener is missing or not
+  listening, or when the certificate does not chain to the current `ca.pem`
+  or has expired, and warns 30 days before it expires.
+
+CI (`packaged-mail`) checks it from Station B's container against Station A's
+container address: setup without the CA stops and names
+`OCEANMAIL_LAN_TLS_BIND`; before STARTTLS, EHLO offers no AUTH and AUTH and
+MAIL are refused; a client without the Station CA refuses the certificate;
+with the pinned CA (checked against the address) alice logs in, cannot send
+as bob, and her message is listed in her Sent evidence and reaches the far
+Station over OCP. Then `--no-submission-lan` removes it. INTEGRATION
+evidence.
+
 ## Not yet packaged
 
 - Scheduling calls by band, link state or Station policy; the OCP link is a
   plain poll.
-- Postfix submission on the LAN. `oceanmail-station-setup --submission`
-  (below) listens on loopback only; a LAN listener needs TLS first. Without
-  `--submission`, Postfix accepts unauthenticated mail from `mynetworks`
-  (loopback), as the lab images do; that is not a template for the boat.
+- Without `--submission`, Postfix accepts unauthenticated mail from
+  `mynetworks` (loopback), as the lab images do; that is not a template for
+  the boat. LAN submission is above (`--submission-lan`); IPv6 LAN addresses
+  are not supported yet.
 - Compression of OCP mail items.
 - Hard power-cut, thermal and real-radio qualification. CI proves build,
   install and loopback process wiring only; it is not RF or product evidence.

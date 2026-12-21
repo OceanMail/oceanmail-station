@@ -7088,10 +7088,16 @@ mod inbound_limits_tests {
 
     /// Station #612: after the rename, `state/` itself is synced; a
     /// directory that can't be opened is an error for the caller to log.
+    /// The sync itself can't be observed from here, so the test also shows
+    /// that the update it follows ran: the record is in place and reads
+    /// back (Athena's nit 1 on #620, station #630).
     #[test]
     fn relay_share_memory_syncs_its_directory() {
         let (sp, _store) = local_spool("relay-mem-sync", only(|l| l.relay_bytes = 1000));
-        update_relay_refused(&sp, &[format!("{:064x}", 1)], &[]);
+        let fp = format!("{:064x}", 1);
+        update_relay_refused(&sp, std::slice::from_ref(&fp), &[]);
+        assert!(relay_refused_path(&sp).is_file());
+        assert_eq!(read_relay_refused(&sp), vec![fp]);
         assert!(sync_relay_refused_dir(&sp.state()).is_ok());
         assert!(sync_relay_refused_dir(&sp.root.join("no-such-dir")).is_err());
         let _ = fs::remove_dir_all(&sp.root);
@@ -7269,8 +7275,6 @@ mod inbound_limits_tests {
         let _ = fs::remove_dir_all(&sp.root);
     }
 
-    /// Six's B1 on #118: relay mail queued onward in `SPOOL/out/PEER`
-    /// counts too; mail written here (local sender) and temp files don't.
     /// Station #520 AC 1: the relay share reads and parses each item once.
     /// A later check lists the store but reads only items it has not seen,
     /// so its cost doesn't grow with the number of items held. The class
@@ -7329,6 +7333,8 @@ mod inbound_limits_tests {
         let _ = fs::remove_dir_all(&sp.root);
     }
 
+    /// Six's B1 on #118: relay mail queued onward in `SPOOL/out/PEER`
+    /// counts too; mail written here (local sender) and temp files don't.
     #[test]
     fn relay_share_counts_relay_mail_queued_onward() {
         let onward = mail_item("x@away.test", &["y@far.test".to_string()], &[b'x'; 400]);
