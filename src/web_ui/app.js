@@ -320,10 +320,11 @@ function renderOverview(d, now) {
 
   if (d.observer.data) {
     const o = d.observer.data;
-    out.push(panel(t("Queue observer"), o.consecutive_failures ? "error" : "real", ROUTES.observer, rows([
+    out.push(panel(t("Queue observer"), observerKind(o), ROUTES.observer, rows([
       [t("Mode"), o.mode],
       [t("Poll every"), t("{0} s", o.poll_interval_seconds)],
       [t("Last success"), age(o.last_success_at_unix, now)],
+      [t("Stale"), o.stale ? t("yes") : t("no")],
       [t("Failures in a row"), String(o.consecutive_failures)],
       [t("Last error"), o.last_error || t("none")],
     ])));
@@ -357,6 +358,13 @@ function tile(title, value, kind, href, detail) {
     detail ? el("span", { class: "tile-detail" }, detail) : null);
 }
 
+// The queue observer's display kind. A failure wins; an observer that has
+// neither succeeded nor failed for over three intervals is STALE, so a stuck
+// one never shows its last count as current (station #627).
+function observerKind(o) {
+  return o.consecutive_failures ? "error" : o.stale ? "stale" : "real";
+}
+
 // What needs the operator, from the same reads as the detail views. Each
 // item says where to look; an empty list says only that these checks found
 // nothing, not that all is well.
@@ -367,6 +375,8 @@ function attention(d, summary) {
   if (!d.health.data) items.push([t("Station health route is not answering."), "#overview", "health"]);
   if (d.observer.data && d.observer.data.consecutive_failures) {
     items.push([t("Queue observer failing ({0} in a row).", d.observer.data.consecutive_failures), "#overview", "observer"]);
+  } else if (d.observer.data && d.observer.data.stale) {
+    items.push([t("Queue observer stale: no successful poll in over {0} s.", 3 * d.observer.data.poll_interval_seconds), "#overview", "observer"]);
   }
   const radio = d.link.data && d.link.data.radio;
   if (radio && radio.last_error) items.push([t("Radio poll error: {0}", radio.last_error), "#radio", "radio-error"]);
@@ -383,6 +393,7 @@ function attention(d, summary) {
   }
   for (const [key, title] of INDICATORS) {
     if (summary && summary[key] && summary[key].state === "failing") items.push([t("{0} indicator is failing.", t(title)), "#status", "indicator-" + key]);
+    if (summary && summary[key] && summary[key].state === "stale") items.push([t("{0} indicator is stale.", t(title)), "#status", "indicator-" + key]);
   }
   for (const res of [d.station, d.link, d.queue, d.observer, d.storage]) {
     if (!res.data) items.push([t("Could not read {0}.", res.route), "#overview", "read-" + res.route]);
@@ -445,7 +456,9 @@ function renderWatch(d, now) {
   }
   if (d.observer.data) {
     const o = d.observer.data;
-    cells.push(watchCell(t("Observer"), o.consecutive_failures ? t("FAILING") : age(o.last_success_at_unix, now), o.consecutive_failures ? "error" : "real"));
+    const kind = observerKind(o);
+    const last = age(o.last_success_at_unix, now);
+    cells.push(watchCell(t("Observer"), kind === "error" ? t("FAILING") : kind === "stale" ? t("STALE, last {0}", last) : last, kind));
   }
   if (d.link.data) {
     const given = (d.link.data.ocp_spool || {}).custody_given || {};
@@ -526,6 +539,7 @@ const STATE_KIND = {
   no_record: "empty",
   not_configured: "empty",
   failing: "error",
+  stale: "stale",
   not_yet: "notyet",
 };
 
@@ -534,6 +548,7 @@ const STATE_TEXT = {
   no_record: msg("No record yet"),
   not_configured: msg("Not configured"),
   failing: msg("Failing"),
+  stale: msg("Stale"),
   not_yet: msg("NOT YET"),
 };
 
@@ -564,7 +579,8 @@ function barText(key, ind, now) {
   if (ind.state === "not_configured") return t("not configured");
   if (key === "queued") {
     const n = ind.count === null || ind.count === undefined ? "?" : String(ind.count);
-    return ind.state === "failing" ? t("{0} (observer failing)", n) : n;
+    if (ind.state === "failing") return t("{0} (observer failing)", n);
+    return ind.state === "stale" ? t("{0} (observer stale)", n) : n;
   }
   if (ind.state === "failing") return t("not answering");
   return ind.value || (STATE_TEXT[ind.state] ? t(STATE_TEXT[ind.state]) : "—");
