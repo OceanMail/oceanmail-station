@@ -1628,6 +1628,10 @@ async fn frequent_progress_on_small_buffers_does_not_deadlock() {
     assert!(c.all_stored());
     assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
     assert!(c.progress_received > 10 && r.progress_received > 10);
+    // Each PROGRESS sent is on the timeline, for the S0 turn count (#646).
+    let marks = |t: &[(&str, u64)]| t.iter().filter(|(p, _)| *p == "progress").count() as u64;
+    assert_eq!(marks(&c.timeline), c.progress_sent);
+    assert_eq!(marks(&r.timeline), r.progress_sent);
     cleanup(&cd);
     cleanup(&rd);
 }

@@ -1237,6 +1237,9 @@ async fn split_session(
     };
     let c = c.expect("items accepted");
     let progress = (c.progress_sent, r.progress_sent);
+    // Each PROGRESS sent is on the timeline (station #646), 0.3 included.
+    let marks = |t: &[(&str, u64)]| t.iter().filter(|(p, _)| *p == "progress").count() as u64;
+    assert_eq!((marks(&c.timeline), marks(&r.timeline)), progress);
     let out = Outcome {
         c_version: c.version,
         c_end: c.end,
