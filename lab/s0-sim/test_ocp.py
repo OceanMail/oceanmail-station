@@ -344,17 +344,57 @@ class ReceiverAccounting(unittest.TestCase):
         return p
 
     def test_resume_from_held_offset_counts_nothing_twice(self):
+        # 0.2: the receiver stores a cut ITEM's bytes as they arrive and the
+        # resume starts after them, so nothing comes twice
         d = os.urandom(20000)
         head = hello("N0", 1, 0) + offer([d])
         cut = item(0, 8192, d[8192:16384])
+        got = 100 - (len(cut) - 8192)  # item data in the first 100 bytes
         s1 = self.cap(head + item(0, 0, d[:8192]) + cut[:100])  # link lost mid-frame
-        s2 = self.cap(head + item(0, 8192, d[8192:16384]) + item(0, 16384, d[16384:]) + msg(END))
+        s2 = self.cap(head + item(0, 8192 + got, d[8192 + got:16384]) + item(0, 16384, d[16384:]) + msg(END))
         r = ocp_rx.resent_item_bytes([s1, self.cap(b""), s2])
         self.assertEqual(r["sessions"], 2)
         self.assertEqual(r["resent_item_bytes_received"], 0)
+        self.assertEqual(r["resent_after_cut_bytes"], 0)
+        self.assertEqual(r["cut_item_bytes_received"], got)
         self.assertEqual(r["unique_item_bytes_received"], 20000)
+        self.assertEqual(r["item_bytes_received"], 20000)
         self.assertEqual(r["partial_frame_bytes"], 100)
         self.assertEqual(r["parse_errors"], 0)
+
+    def test_cut_tail_received_again_is_resent(self):
+        # station #556: a resume from the last whole ITEM re-sends the item
+        # data the cut frame carried; those bytes reached the receiver twice
+        d = os.urandom(20000)
+        head = hello("N0", 1, 0) + offer([d])
+        cut = item(0, 8192, d[8192:16384])
+        got = 100 - (len(cut) - 8192)
+        s1 = self.cap(head + item(0, 0, d[:8192]) + cut[:100])
+        s2 = self.cap(head + cut + item(0, 16384, d[16384:]) + msg(END))
+        r = ocp_rx.resent_item_bytes([s1, s2])
+        self.assertEqual(r["resent_item_bytes_received"], got)
+        self.assertEqual(r["resent_after_cut_bytes"], got)
+        self.assertEqual(r["unique_item_bytes_received"], 20000)
+        self.assertEqual(r["item_bytes_received"], 20000 + got)
+        # a cut before the ITEM's offset carries no item data
+        s1 = self.cap(head + item(0, 0, d[:8192]) + cut[:4])
+        r = ocp_rx.resent_item_bytes([s1, self.cap(head + cut + item(0, 16384, d[16384:]))])
+        self.assertEqual((r["resent_item_bytes_received"], r["cut_item_bytes_received"]), (0, 0))
+        self.assertEqual(r["partial_frame_bytes"], 4)
+
+    def test_cut_tail_and_whole_resend_are_told_apart(self):
+        # bytes first held from a whole ITEM count as re-sent but not as
+        # after a cut; bytes held only from a cut tail count as both
+        d = os.urandom(3000)
+        head = hello("N0", 1, 0) + offer([d])
+        cut = item(0, 1000, d[1000:3000])
+        got = 500 - (len(cut) - 2000)
+        s1 = self.cap(head + item(0, 0, d[:1000]) + cut[:500])
+        s2 = self.cap(head + item(0, 0, d) + msg(END))
+        r = ocp_rx.resent_item_bytes([s1, s2])
+        self.assertEqual(r["resent_item_bytes_received"], 1000 + got)
+        self.assertEqual(r["resent_after_cut_bytes"], got)
+        self.assertEqual(r["unique_item_bytes_received"], 3000)
 
     def test_bytes_received_again_are_counted(self):
         d, e = os.urandom(10000), os.urandom(300)
@@ -1103,6 +1143,30 @@ class PeerAuthCost(unittest.TestCase):
         self.assertEqual([t for t, _ in fs], [HELLO, OFFER])
         self.assertEqual(tail, len(item(0, 0, d)) + 5)
         self.assertTrue(info["ok"])
+
+    def test_03_resume_resends_the_cut_item(self):
+        # station #556: under 0.3 the receiver checks an ITEM's tag before
+        # storing it, so a resume starts at the last whole ITEM and the cut
+        # frame's data comes again; a frame cut in its tag counts its data,
+        # never the tag bytes
+        d = os.urandom(20000)
+        whole = item(0, 0, d[:8192]) + TAG
+        second = item(0, 8192, d[8192:16384])
+        for cut_at, got in ((600, 600 - (len(second) - 8192)), (len(second) + 5, 8192)):
+            s1 = self.put("s1.down", hello03("N0") + offer([d]) + whole + (second + TAG)[:cut_at])
+            s2 = self.put("s2.down", hello03("N0") + offer([d]) + second + TAG
+                          + item(0, 16384, d[16384:]) + TAG + msg(END) + TAG)
+            with open(s1, "rb") as f:
+                fs, tail, info = ocp_rx.split(f.read())
+            self.assertEqual((tail, info["version_03"]), (cut_at, True))
+            r = ocp_rx.resent_item_bytes([s1, s2])
+            self.assertEqual(r["parse_errors"], 0)
+            self.assertEqual(r["cut_item_bytes_received"], got, cut_at)
+            self.assertEqual(r["resent_item_bytes_received"], got, cut_at)
+            self.assertEqual(r["resent_after_cut_bytes"], got, cut_at)
+            self.assertEqual(r["unique_item_bytes_received"], 20000)
+            # resume_points sees the same data as held, never the tag
+            self.assertEqual(arm_c4._cut_item((second + TAG)[:cut_at])[1][-got:], d[8192:8192 + got])
 
     def test_lone_hello_has_no_role(self):
         # a caller capture cut before its OFFER is whole (#446 review N1)
