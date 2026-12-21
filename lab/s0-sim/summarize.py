@@ -534,7 +534,14 @@ def turnaround_fields(r):
     return {"checked": len(checked),
             "failed": sum(1 for s in checked if s["check"] == "FAIL"),
             "insufficient": len(checked) - len(decided),
-            "max": max((s["turnarounds"] for s in decided), default=None)}
+            "max": max((_gated(s) for s in decided), default=None)}
+
+
+def _gated(s):
+    """The turnarounds OCP-5 counts: without PROGRESS-only turns (station
+    #646), or all of them in results written before that."""
+    x = s.get("turnarounds_without_progress")
+    return s["turnarounds"] if x is None else x
 
 
 def turnaround_verdict(n_checked, n_failed, n_insufficient):
@@ -545,6 +552,15 @@ def turnaround_verdict(n_checked, n_failed, n_insufficient):
     if n_failed:
         return "FAIL"
     return "INSUFFICIENT EVIDENCE" if n_insufficient else "PASS"
+
+
+def _turns_cell(s):
+    """The turnaround count, with the count without PROGRESS-only turns
+    next to it when they differ (station #646)."""
+    n, x = s.get("turnarounds"), s.get("turnarounds_without_progress")
+    if n is None:
+        return "–"
+    return str(n) if x is None or x == n else "%d (%d without PROGRESS-only turns)" % (n, x)
 
 
 def turnaround_table(runs):
@@ -567,7 +583,7 @@ def turnaround_table(runs):
     for r in sorted(rs, key=lambda x: x["run_id"]):
         for hop, i, s in turnaround_sessions(r):
             out.append("| %s | %s | %d | %s | %s | %s | %s | %s | %s |" % (
-                r["run_id"], hop, i, v(s.get("version")), v(s.get("end")), v(s.get("turnarounds")),
+                r["run_id"], hop, i, v(s.get("version")), v(s.get("end")), _turns_cell(s),
                 v(s.get("progress")), s.get("check") or "not checked", v(s.get("reason"))))
             if s.get("check"):
                 n_checked += 1
