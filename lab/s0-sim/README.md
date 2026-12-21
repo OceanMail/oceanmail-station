@@ -167,6 +167,18 @@ their own table, with `profile_plan` and `profile_changes_fired` in the CSV.
 Gate OCP-3 (b), 5 seeds: `job=c4-rust` with
 `c4_scenarios=["good attach 1 -"]`, `c4_seeds=1 2 3 4 5` and
 `c4_args=--profile-change poor@0.3,good@0.7`. SIMULATOR evidence only.
+`summarize.py` gives these runs (one hop, `attach`, no blackout, profile
+`good` → `poor` → `good`) a per-seed table of their own (station #275), with
+the OCP-3 (a) thresholds: every item at CUSTODY 0 within three sessions,
+one CUSTODY 0 record per item, fingerprint unchanged and 0 item bytes the
+receiver got twice. Both planned changes must have fired, and no session
+may end on the idle guard on either side (`guard_timeouts`). With no
+blackout planned, the frames only stop for the whole guard if the link
+broke, so any guard timeout fails. A mid-item resume is not required:
+nothing is planned to end a session. The table ends with one line:
+`PASS` when seeds 1 to 5 each have a passing kept run, `FAIL` when any run
+fails (named with its run directory), and `INSUFFICIENT` when a seed has no
+kept run (a SIM-5 discard is named: run it again).
 
 CMP-7, v2 against v1 item bytes (station #567): `arm_c4.py --item-format
 mail-v1` sends `OCEANMAIL-MAIL 1` items (the message as it is) with the same
