@@ -209,19 +209,42 @@ pub fn check_store(path: &Path) -> Result<StoreCheck, String> {
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
-    let tables: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
-             AND name IN ('scheduler_route_backoff', 'scheduler_fairness_usage')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if tables == 0 {
+    let present = |table: &str| -> Result<bool, String> {
+        connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .map_err(|e| e.to_string())
+    };
+    let routes_table = present("scheduler_route_backoff")?;
+    let fairness_table = present("scheduler_fairness_usage")?;
+    if !routes_table && !fairness_table {
         return Ok(StoreCheck::NoState);
     }
-    // One table without the other is damage too: `load` refuses it, as the
-    // link's start does.
+    // The link's start creates a missing table (`initialize`) before it
+    // loads, so one table without the other is not a refusal. Stand in an
+    // empty TEMP table for the missing one: it is private to this
+    // connection, and the database file is not written.
+    if !routes_table {
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE scheduler_route_backoff (route TEXT, \
+                 consecutive_failures INTEGER, backoff_remaining_nanos TEXT, \
+                 last_progress_marker TEXT)",
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    if !fairness_table {
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE scheduler_fairness_usage (scope_group TEXT, \
+                 scope_identity TEXT, usage_nanos TEXT)",
+            )
+            .map_err(|e| e.to_string())?;
+    }
     Ok(match scheduler_store::load(&connection) {
         Ok((routes, _)) => StoreCheck::Readable {
             routes: routes.entries.len(),
@@ -492,5 +515,44 @@ mod tests {
         std::fs::write(&path, b"not a database, just text that is long enough").unwrap();
         assert!(check_store(&path).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Codex P2 on #678: a store with only one of the two tables loads at
+    /// the link's start (it creates the missing one), so the check reads
+    /// it as the link would, and still writes nothing.
+    #[test]
+    fn a_store_missing_one_table_reads_as_the_link_would() {
+        for drop_table in ["scheduler_fairness_usage", "scheduler_route_backoff"] {
+            let path = db(&format!("one-{drop_table}"));
+            let mut s = OcpScheduler::open(&path, policy(), secs(0)).unwrap();
+            s.record("peerb", secs(0), CallOutcome::DialFailed).unwrap();
+            drop(s);
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!("DROP TABLE {drop_table}"))
+                .unwrap();
+            let routes = usize::from(drop_table != "scheduler_route_backoff");
+            assert_eq!(
+                check_store(&path),
+                Ok(StoreCheck::Readable {
+                    routes,
+                    backing_off: routes
+                }),
+                "{drop_table} missing"
+            );
+            let tables: i64 = Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 1, "the check created nothing");
+            assert!(OcpScheduler::open(&path, policy(), secs(0))
+                .unwrap()
+                .state_known());
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
