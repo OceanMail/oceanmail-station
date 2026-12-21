@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Summarize S0 per-run JSON results into a CSV and Markdown tables.
 
-  summarize.py RESULTS_DIR [--csv out.csv] [--md out.md]
+  summarize.py RESULTS_DIR [--csv out.csv] [--md out.md] [--gate-ocp3]
   summarize.py --items [--ocp-bin PATH] [--seeds 1-5] [--json out.json] [--md out.md]
 
 --items reports mean OCP mail-item bytes, v1 (raw) against v2 (xz), over
@@ -34,6 +34,10 @@ Runs in the OCP-3 (a) scenario (`poor`, `attach`, two seeded blackouts)
 get a per-seed table with a PASS/FAIL/INSUFFICIENT line (station #328),
 and so do runs in the OCP-3 (b) scenario (`attach`, no blackout, profile
 `good` -> `poor` -> `good` by `--profile-change`; station #275).
+With `--gate-ocp3` the exit status is 1 when either OCP-3 line reads FAIL,
+and the OCP-3 tables go to stderr as the gate report (station #623).
+INSUFFICIENT, PASS and no run in either scenario exit 0: a missing seed is
+not a failure of the code under test.
 Runs with a `resume_wait` block get the wait before each mid-item resume's
 first ITEM turn, per run and per profile (ocp-draft 7.5, station #330).
 
@@ -665,7 +669,8 @@ def ocp3b_check(r):
 
 def ocp3_verdict(label, seeds, rs, dropped, check):
     """The rows' verdicts and the closing lines shared by both OCP-3 tables:
-    returns ({run_id: check}, lines). A failing run is listed with its run
+    returns ({run_id: check}, lines, verdict), where verdict is "PASS",
+    "FAIL" or "INSUFFICIENT: ...". A failing run is listed with its run
     directory (where its logs are), and a discarded (SIM-5) run in the
     scenario is named: the gate cannot pass without a kept, passing run for
     each of its seeds."""
@@ -689,7 +694,7 @@ def ocp3_verdict(label, seeds, rs, dropped, check):
     else:
         verdict = "PASS"
     out += ["", "%s in S0: %d seed(s) pass, %d fail: **%s**." % (label, len(passed), len(failed), verdict)]
-    return checks, out
+    return checks, out, verdict
 
 
 def ocp3_cells(c):
@@ -701,9 +706,11 @@ def ocp3_cells(c):
             "PASS" if not c["fails"] else "**FAIL**: " + "; ".join(c["fails"]))
 
 
-def ocp3a_table(runs, late):
+def ocp3a_table(runs, late, verdicts=None):
     """Markdown lines for gate OCP-3 (a), one row per seed with the numbers
-    behind it and a PASS/FAIL line, or [] when no run is in the scenario."""
+    behind it and a PASS/FAIL line, or [] when no run is in the scenario.
+    With `verdicts` (a dict), the verdict and these lines are also stored
+    there under "OCP-3 (a)" (see [`ocp3_gate`])."""
     rs = sorted([r for r in runs if ocp3a_scenario(r)], key=lambda x: (x["seed"], x["run_id"]))
     dropped = [r for r in late if ocp3a_scenario(r)]
     if not rs and not dropped:
@@ -713,19 +720,24 @@ def ocp3a_table(runs, late):
                OCP3A_PROFILE, OCP3A_WORKLOAD, OCP3A_BLACKOUTS, OCP3A_SEEDS, OCP3A_MAX_SESSIONS), "",
            "| Seed | Run | Blackouts (planned; fired) | Sessions | Resumed mid-item | CUSTODY 0 per item | "
            "Fingerprint | Re-sent bytes | Check |", "|---|---|---|---|---|---|---|---|---|"]
-    checks, tail = ocp3_verdict("OCP-3 (a)", OCP3A_SEEDS, rs, dropped, ocp3a_check)
+    checks, tail, gate_verdict = ocp3_verdict("OCP-3 (a)", OCP3A_SEEDS, rs, dropped, ocp3a_check)
     for r in rs:
         c = checks[r["run_id"]]
         sessions, custody, fp, resent, verdict = ocp3_cells(c)
         out.append("| %d | %s | %s; %d | %s | %s | %s | %s | %s | %s |" % (
             r["seed"], r["run_id"], blackout_plan(r), c["fired"], sessions,
             "yes" if c["resumed"] else "**no**", custody, fp, resent, verdict))
-    return out + tail
+    out += tail
+    if verdicts is not None:
+        verdicts["OCP-3 (a)"] = (gate_verdict, out)
+    return out
 
 
-def ocp3b_table(runs, late):
+def ocp3b_table(runs, late, verdicts=None):
     """Markdown lines for gate OCP-3 (b), one row per seed with the numbers
-    behind it and a PASS/FAIL line, or [] when no run is in the scenario."""
+    behind it and a PASS/FAIL line, or [] when no run is in the scenario.
+    With `verdicts` (a dict), the verdict and these lines are also stored
+    there under "OCP-3 (b)" (see [`ocp3_gate`])."""
     rs = sorted([r for r in runs if ocp3b_scenario(r)], key=lambda x: (x["seed"], x["run_id"]))
     dropped = [r for r in late if ocp3b_scenario(r)]
     if not rs and not dropped:
@@ -736,14 +748,37 @@ def ocp3b_table(runs, late):
                             OCP3A_MAX_SESSIONS), "",
            "| Seed | Run | Profiles (planned; fired) | Sessions | Guard timeouts (caller, responder) | "
            "CUSTODY 0 per item | Fingerprint | Re-sent bytes | Check |", "|---|---|---|---|---|---|---|---|---|"]
-    checks, tail = ocp3_verdict("OCP-3 (b)", OCP3B_SEEDS, rs, dropped, ocp3b_check)
+    checks, tail, gate_verdict = ocp3_verdict("OCP-3 (b)", OCP3B_SEEDS, rs, dropped, ocp3b_check)
     for r in rs:
         c = checks[r["run_id"]]
         sessions, custody, fp, resent, verdict = ocp3_cells(c)
         out.append("| %d | %s | %s; %d | %s | %s | %s | %s | %s | %s |" % (
             r["seed"], r["run_id"], profile_plan(r), c["fired"], sessions,
             ", ".join("–" if g is None else str(g) for g in c["guard"]), custody, fp, resent, verdict))
-    return out + tail
+    out += tail
+    if verdicts is not None:
+        verdicts["OCP-3 (b)"] = (gate_verdict, out)
+    return out
+
+
+def ocp3_gate(verdicts):
+    """The OCP-3 gate's exit status and report (station #623): 1 when an
+    OCP-3 line reads FAIL, else 0, with the report lines (the OCP-3 tables,
+    which name each failing seed and its run directory, and one closing
+    line). INSUFFICIENT and no run in the scenario are not failures: a
+    missing seed is not a failure of the code under test."""
+    failed = [label for label, (verdict, _) in sorted(verdicts.items()) if verdict == "FAIL"]
+    out = ["## Gate OCP-3 (SIMULATOR)"]
+    for _, (_, lines) in sorted(verdicts.items()):
+        out += lines
+    if failed:
+        out += ["", "Gate OCP-3: **FAIL** (%s). The job fails." % ", ".join(failed)]
+    elif verdicts:
+        out += ["", "Gate OCP-3: no FAIL (%s)." % "; ".join(
+            "%s %s" % (label, verdict) for label, (verdict, _) in sorted(verdicts.items()))]
+    else:
+        out += ["", "Gate OCP-3: no run in the OCP-3 (a) or (b) scenario."]
+    return (1 if failed else 0), out
 
 
 def resume_wait_table(runs):
@@ -981,6 +1016,9 @@ def main():
     p.add_argument("--ocp-bin", help="with --items: measure this oceanmail-ocp binary's enqueue")
     p.add_argument("--seeds", default="1-5", help="with --items: seed range, default 1-5")
     p.add_argument("--json", help="with --items: write every per-item row and the summary here")
+    p.add_argument("--gate-ocp3", action="store_true",
+                   help="exit 1 when the OCP-3 (a) or (b) verdict is FAIL, with the OCP-3 tables on stderr "
+                        "(INSUFFICIENT and no run in the scenario exit 0)")
     a = p.parse_args()
     if a.items:
         rows, summary, md = items_report(_seeds(a.seeds), a.ocp_bin)
@@ -1136,8 +1174,9 @@ def main():
     out += delay_table(rows)
     out += progress_table(rows)
     out += turnaround_table(runs)
-    out += ocp3a_table(runs, late)
-    out += ocp3b_table(runs, late)
+    verdicts = {}
+    out += ocp3a_table(runs, late, verdicts)
+    out += ocp3b_table(runs, late, verdicts)
     out += resume_wait_table(runs)
     out += peer_auth_tables(rows, {r["run_id"]: pair_settings(r) for r in runs})
     out += calls_tables(calls)
@@ -1147,6 +1186,10 @@ def main():
         with open(a.md, "w") as f:
             f.write(md)
     print(md)
+    if a.gate_ocp3:
+        status, report = ocp3_gate(verdicts)
+        print("\n".join(report), file=sys.stderr)
+        sys.exit(status)
 
 
 if __name__ == "__main__":
