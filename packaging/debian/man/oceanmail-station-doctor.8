@@ -54,6 +54,25 @@ a file with any byte that is not UTF\-8, comments included: enqueue then
 defers every message for peers, which would otherwise show only as a
 growing deferred queue.
 .PP
+With LAN submission
+.RB ( "oceanmail\-station\-setup \-\-submission\-lan" ),
+it checks that Postfix listens on that address, and that the listener's
+certificate chains to the Station CA devices pin and has not expired.
+Thirty days before it expires is a WARN; setup re-issues it.
+When
+.B submission=yes
+is set in
+.I /etc/oceanmail/station.conf
+(SMTP AUTH required, see
+.BR oceanmail-station-setup (8)),
+it also checks that Dovecot is running and that
+.I /var/spool/postfix/private/auth
+is a socket.
+Either one missing is a FAIL: Postfix then refuses every SMTP login, which
+fails closed but would otherwise say nothing.
+The hint names the fix, or how to turn SMTP AUTH off with
+.BR \-\-no\-submission .
+.PP
 Words follow the Station's evidence rules: a message that left the
 Postfix queue for OCP is reported as queued for OCP, not as sent or
 delivered.

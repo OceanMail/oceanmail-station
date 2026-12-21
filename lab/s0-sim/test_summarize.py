@@ -194,20 +194,22 @@ class Calls(unittest.TestCase):
         self.assertIn("| contention-late | 5 | 900.0 |", md)
 
 
-def session(turns, version="0.2", end="complete", progress=0):
+def session(turns, version="0.2", end="complete", progress=0, reason=None):
     """One arm_c4.turnarounds() session record, checked the way it does."""
     s = {"turnarounds": turns, "caller_disconnected": True, "end": end, "version": version,
-         "progress": progress, "progress_turns": None, "turnarounds_without_progress": None, "check": None}
+         "progress": progress, "check": None, "reason": None}
     if end == "complete" and version not in (None, "0.1"):
-        s["progress_turns"] = min(2 * progress, max(0, turns - 5))
-        s["turnarounds_without_progress"] = turns - s["progress_turns"]
-        s["check"] = "PASS" if s["turnarounds_without_progress"] <= 5 else "FAIL"
+        if reason is None and turns > 5 and progress:
+            reason = "over 5 with PROGRESS, whose turn is not identified"
+        s["reason"] = reason
+        s["check"] = "INSUFFICIENT" if reason else ("PASS" if turns <= 5 else "FAIL")
     return s
 
 
 class Turnarounds(unittest.TestCase):
     """Station #331 (gate OCP-5): turnarounds per session, PASS/FAIL against
-    five for whole OCP 0.2 sessions; PROGRESS turns listed apart."""
+    five for whole OCP 0.2 sessions; INSUFFICIENT when the transcripts cannot
+    decide (station #139), and then the run's line is not PASS."""
 
     def run_summarize(self, results):
         return Main.run_summarize(self, results)
@@ -219,41 +221,54 @@ class Turnarounds(unittest.TestCase):
         by = {x["run_id"]: x for x in rows}
         self.assertEqual(by["c4-good-small-rs"]["turnarounds_checked"], "1")
         self.assertEqual(by["c4-good-small-rs"]["turnarounds_failed"], "0")
+        self.assertEqual(by["c4-good-small-rs"]["turnarounds_insufficient"], "0")
         self.assertEqual(by["c4-good-small-rs"]["turnarounds_max"], "5")
         self.assertEqual(by["c4-old"]["turnarounds_checked"], "")
-        self.assertIn("| c4-good-small-rs | N0-N1 | 1 | 0.2 | complete | 5 | 0 | 0 | 5 | PASS |", md)
-        self.assertIn("OCP-5 in S0: 1 checked session(s), 0 over 5 turnarounds: **PASS**.", md)
+        self.assertIn("| c4-good-small-rs | N0-N1 | 1 | 0.2 | complete | 5 | 0 | PASS | – |", md)
+        self.assertIn("OCP-5 in S0: 1 checked session(s), 0 over 5 turnarounds, 0 not decided: **PASS**.", md)
 
-    def test_progress_turns_are_listed_apart_and_do_not_fail(self):
+    def test_an_undecided_session_keeps_the_line_off_pass(self):
         r = result("c4-moderate-medium-rs", 0)
-        r["turnarounds"] = {"N0-N1": {"sessions": [session(9, progress=2), session(5, progress=7)]}}
+        r["turnarounds"] = {"N0-N1": {"sessions": [session(5, progress=7), session(9, progress=2),
+                                                    session(1, reason="no responder transcript")]}}
         md, rows = self.run_summarize([r])
-        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 1 | 0.2 | complete | 9 | 2 | 4 | 5 | PASS |", md)
-        # PROGRESS that cost no turn (as in S0 so far) takes nothing off
-        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 2 | 0.2 | complete | 5 | 7 | 0 | 5 | PASS |", md)
-        self.assertEqual(rows[0]["turnarounds_failed"], "0")
-        self.assertEqual(rows[0]["turnarounds_progress_turns_max"], "4")
-        self.assertIn("**PASS**", md)
+        # PROGRESS that cost no turn (as in S0 so far) changes nothing
+        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 1 | 0.2 | complete | 5 | 7 | PASS | – |", md)
+        self.assertIn("| c4-moderate-medium-rs | N0-N1 | 2 | 0.2 | complete | 9 | 2 | INSUFFICIENT | "
+                      "over 5 with PROGRESS, whose turn is not identified |", md)
+        self.assertIn("| 3 | 0.2 | complete | 1 | 0 | INSUFFICIENT | no responder transcript |", md)
+        self.assertEqual((rows[0]["turnarounds_failed"], rows[0]["turnarounds_insufficient"]), ("0", "2"))
+        self.assertEqual(rows[0]["turnarounds_max"], "5")
+        self.assertIn("3 checked session(s), 0 over 5 turnarounds, 2 not decided: **INSUFFICIENT EVIDENCE**.", md)
+        self.assertNotIn("**PASS**", md)
 
     def test_extra_turn_without_progress_fails(self):
         r = result("c4-bad-rs", 0)
         r["turnarounds"] = {"N0-N1": {"sessions": [session(7, progress=0), session(6, progress=1)]}}
         md, rows = self.run_summarize([r])
-        self.assertIn("| c4-bad-rs | N0-N1 | 1 | 0.2 | complete | 7 | 0 | 0 | 7 | FAIL |", md)
-        self.assertIn("| c4-bad-rs | N0-N1 | 2 | 0.2 | complete | 6 | 1 | 1 | 5 | PASS |", md)
+        self.assertIn("| c4-bad-rs | N0-N1 | 1 | 0.2 | complete | 7 | 0 | FAIL | – |", md)
+        self.assertIn("| c4-bad-rs | N0-N1 | 2 | 0.2 | complete | 6 | 1 | INSUFFICIENT |", md)
         self.assertEqual(rows[0]["turnarounds_failed"], "1")
         self.assertEqual(rows[0]["turnarounds_max"], "7")
-        self.assertIn("2 checked session(s), 1 over 5 turnarounds: **FAIL**.", md)
+        self.assertIn("2 checked session(s), 1 over 5 turnarounds, 1 not decided: **FAIL**.", md)
 
     def test_dropped_and_0_1_sessions_are_not_checked(self):
         r = result("c4-drop-rs", 0)
         r["turnarounds"] = {"N0-N1": {"sessions": [session(3, end="link closed in phase items"),
                                                     session(8, version="0.1"), session(5)]}}
         md, rows = self.run_summarize([r])
-        self.assertIn("| c4-drop-rs | N0-N1 | 1 | 0.2 | link closed in phase items | 3 | 0 | – | – | not checked |", md)
-        self.assertIn("| c4-drop-rs | N0-N1 | 2 | 0.1 | complete | 8 | 0 | – | – | not checked |", md)
+        self.assertIn("| c4-drop-rs | N0-N1 | 1 | 0.2 | link closed in phase items | 3 | 0 | not checked | – |", md)
+        self.assertIn("| c4-drop-rs | N0-N1 | 2 | 0.1 | complete | 8 | 0 | not checked | – |", md)
         self.assertEqual(rows[0]["turnarounds_checked"], "1")
         self.assertIn("**PASS**", md)
+
+    def test_session_without_a_count_is_listed(self):
+        r = result("c4-nocaller-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [session(None, reason="no call in the caller transcript")]}}
+        md, rows = self.run_summarize([r])
+        self.assertIn("| c4-nocaller-rs | N0-N1 | 1 | 0.2 | complete | – | 0 | INSUFFICIENT | "
+                      "no call in the caller transcript |", md)
+        self.assertEqual(rows[0]["turnarounds_max"], "")
 
     def test_no_table_without_turnarounds(self):
         md, rows = self.run_summarize([result("x", 0)])
@@ -394,10 +409,218 @@ class PeerAuth(unittest.TestCase):
                       "1 / 1 |", md)
         self.assertNotIn("c4-old", md.split("Peer authentication cost per run")[1])
 
+    def test_runs_with_other_blackouts_are_not_paired(self):
+        # station #576: a forced drop with a 240 s blackout against one with
+        # 900 s, same seed: not a pair, and both are listed as unpaired
+        off, req = self.pa("c4-bo240-pa-off", "off", 10.0, 0), self.pa("c4-bo900-pa-require", "require", 16.0, 7)
+        for r, bo in ((off, 240), (req, 900)):
+            r.update(drop_at=0.5, drop_hop=0, blackout_s=bo)
+        md, _ = self.run_summarize([off, req])
+        self.assertNotIn("Peer authentication off vs require", md)
+        self.assertNotIn("+60.0%", md)
+        self.assertIn("Not paired (no single run with the other policy on identical settings", md)
+        self.assertIn("c4-bo240-pa-off (off, good/small+ret-small h1 drop50% bo240s)", md)
+        # station #598: the sentence names every setting a pair must share
+        sentence = md.split("Not paired (")[1].split("station #576")[0]
+        for k in ("arm",) + summarize.PAIR_SETTINGS:
+            self.assertIn(k, sentence, k)
+        self.assertIn("c4-bo900-pa-require (require, good/small+ret-small h1 drop50% bo900s)", md)
+        # the same blackout on both sides pairs again
+        req["blackout_s"] = 240
+        md, _ = self.run_summarize([off, req])
+        self.assertIn("| good/small+ret-small h1 drop50% bo240s | 1 | 100% / 100% | 100% / 100% | 10.0 / 16.0 | "
+                      "+60.0% |", md)
+        self.assertNotIn("Not paired", md)
+
+    def test_pairing_needs_every_setting_and_one_run_per_policy(self):
+        base = lambda rid, pol: self.pa(rid, pol, 10.0, 7 if pol == "require" else 0)
+        cases = {"drop_hop": (0, 1), "start_jitter_s": (0, 5), "compression": ("uuxcomp-like", "mail-v2"),
+                 "one_way_delay_s": (0, 2), "implementation": ("rust-station", "rust-caller+python-responder"),
+                 "blackout_schedule": ([{"at": 0.3, "blackout_s": 240}], [{"at": 0.3, "blackout_s": 900}])}
+        for k, (a, b) in cases.items():
+            off, req = base("off-" + k, "off"), base("req-" + k, "require")
+            off[k], req[k] = a, b
+            md, _ = self.run_summarize([off, req])
+            self.assertNotIn("Peer authentication off vs require", md, k)
+            self.assertIn("Not paired", md, k)
+        # two off runs on the same settings: which one pairs is not decided
+        md, _ = self.run_summarize([base("off-a", "off"), base("off-b", "off"), base("req", "require")])
+        self.assertNotIn("Peer authentication off vs require", md)
+        self.assertIn("off-a (off,", md)
+        self.assertIn("req (require,", md)
+
     def test_no_peer_auth_tables_without_policy(self):
         md, rows = self.run_summarize([result("x", 0)])
         self.assertNotIn("Peer authentication", md)
         self.assertIn("pa_caller_tags", rows[0])
+
+
+def ocp3a_run(seed, sessions=2, resent=0, custody=1, completion=1.0, late=0, delivered=True, resumed=None):
+    """An arm_c4 result in the OCP-3 (a) scenario: poor, attach, two seeded
+    900 s blackouts; the item got through in session `sessions`, resumed
+    mid-item when a later session carried it (unless `resumed` says)."""
+    if resumed is None:
+        resumed = sessions > 1
+    r = result("c4-poor-attach-uuxcomp-like-h1-s%d-rb2-bo900-rs" % seed, late, seed=seed)
+    left = [1] * (sessions - 1) + [0] if sessions else [1, 1, 1]
+    r.update({"arm": "C4-OCP-0.2", "profile": "poor", "workload": "attach", "hops": 1, "mail_count": 1,
+              "completion": completion, "resent_item_bytes_received": resent,
+              "blackout_schedule": [{"at": 0.3, "blackout_s": 900}, {"at": 0.7, "blackout_s": 900}],
+              "drop": {"blackouts": [{"wall": 1.0}, {"wall": 2.0}]},
+              "hop_results": [{"attempts": [{"rc": 0, "items_left": n} for n in left]}],
+              "cmp4_check": {"items": [{"fp": "ab" * 32, "object_bytes": 77332,
+                                        "delivered": delivered, "message_matches": None,
+                                        "custody_records": custody, "mid_item_resumed": resumed}]}})
+    return r
+
+
+class Ocp3a(unittest.TestCase):
+    """Station #328 (gate OCP-3 (a)): per-seed check for poor, attach, two
+    blackouts, ten seeds; PASS only with a kept, passing run for every seed."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    def test_ten_passing_seeds_pass(self):
+        md, _ = self.run_summarize([ocp3a_run(s, sessions=2 + s % 2) for s in range(1, 11)])
+        self.assertIn("| 3 | c4-poor-attach-uuxcomp-like-h1-s3-rb2-bo900-rs | 30% 900s, 70% 900s; 2 | 3 | yes | 1 | "
+                      "unchanged | 0 | PASS |", md)
+        self.assertIn("OCP-3 (a) in S0: 10 seed(s) pass, 0 fail: **PASS**.", md)
+
+    def test_each_failure_is_named_with_its_logs(self):
+        runs = [ocp3a_run(s) for s in range(1, 7)]
+        runs += [ocp3a_run(7, resent=512), ocp3a_run(8, sessions=0, completion=0.0),
+                 ocp3a_run(9, custody=2), ocp3a_run(10, resent=None)]
+        md, _ = self.run_summarize(runs)
+        self.assertIn("**FAIL**: 512 bytes re-sent |", md)
+        self.assertIn("**FAIL**: completion 0%; not through within 3 sessions |", md)
+        self.assertIn("**FAIL**: CUSTODY 0 records [2], not one per item |", md)
+        self.assertIn("**FAIL**: re-sent bytes unknown (capture did not parse) |", md)
+        self.assertIn("Failed: seed 8, logs in `/tmp/s0runs/c4-poor-attach-uuxcomp-like-h1-s8-rb2-bo900-rs/`", md)
+        self.assertIn("6 seed(s) pass, 4 fail: **FAIL**.", md)
+
+    def test_a_fourth_session_fails(self):
+        r = ocp3a_run(1, sessions=4)
+        md, _ = self.run_summarize([r])
+        self.assertIn("| 1 | %s | 30%% 900s, 70%% 900s; 2 | 4 | yes | 1 | unchanged | 0 | **FAIL**: not through "
+                      "within 3 sessions |" % r["run_id"], md)
+
+    def test_a_blackout_that_did_not_fire_fails(self):
+        # planned is not fired: the watcher stops once the call is over
+        # (station #555 review)
+        r = ocp3a_run(1)
+        r["drop"]["blackouts"] = r["drop"]["blackouts"][:1]
+        md, _ = self.run_summarize([r])
+        self.assertIn("| 1 | %s | 30%% 900s, 70%% 900s; 1 | 2 | yes | 1 | unchanged | 0 | **FAIL**: 1 of 2 "
+                      "blackouts fired |" % r["run_id"], md)
+
+    def test_a_run_with_no_resume_fails(self):
+        # both blackouts ridden out inside one session (ARQ): nothing resumed,
+        # so the run is no evidence for the gate (station #555 review)
+        r = ocp3a_run(1, sessions=1)
+        md, _ = self.run_summarize([r])
+        self.assertIn("| 1 | %s | 30%% 900s, 70%% 900s; 2 | 1 | **no** | 1 | unchanged | 0 | **FAIL**: no mid-item "
+                      "resume (no blackout ended a session: use --blackout-s 900) |" % r["run_id"], md)
+        self.assertIn("0 seed(s) pass, 1 fail: **FAIL**.", md)
+
+    def test_missing_and_discarded_seeds_are_insufficient(self):
+        runs = [ocp3a_run(s) for s in range(1, 9)] + [ocp3a_run(9, late=3)]
+        md, _ = self.run_summarize(runs)
+        self.assertIn("Discarded (SIM-5, late_blocks 3): seed 9, `c4-poor-attach-uuxcomp-like-h1-s9-rb2-bo900-rs`", md)
+        self.assertIn("8 seed(s) pass, 0 fail: **INSUFFICIENT: no kept run for seed(s) 9, 10**.", md)
+
+    def test_other_scenarios_have_no_table(self):
+        one_blackout = ocp3a_run(1)
+        one_blackout["blackout_schedule"] = one_blackout["blackout_schedule"][:1]
+        good = ocp3a_run(2)
+        good["profile"] = "good"
+        md, _ = self.run_summarize([one_blackout, good, result("x", 0)])
+        self.assertNotIn("OCP-3 (a)", md)
+
+
+def ocp3b_run(seed, sessions=1, resent=0, fired=2, guard=(0, 0), late=0):
+    """An arm_c4 result in the OCP-3 (b) scenario (station #275): attach on
+    `good`, changing to `poor` at 30% and back to `good` at 70%."""
+    r = ocp3a_run(seed, sessions=sessions, resent=resent, late=late, resumed=sessions > 1)
+    r.update({"run_id": "c4-good-attach-uuxcomp-like-h1-s%d-pc-poor30-good70-rs" % seed, "profile": "good",
+              "blackout_schedule": None, "drop": None,
+              "profile_schedule": [{"at": 0.3, "profile": "poor", "No_dBHz": 39.0},
+                                   {"at": 0.7, "profile": "good", "No_dBHz": 32.0}],
+              "profile_changes": [{"at": 0.3 + 0.4 * i, "profile": p} for i, p in enumerate(["poor", "good"][:fired])],
+              "implementation": "rust-station",
+              "guard_timeouts": None if guard is None else {"caller": guard[0], "responder": guard[1]}})
+    return r
+
+
+class Ocp3b(unittest.TestCase):
+    """Station #275 (gate OCP-3 (b)): per-seed check for attach with the
+    profile changing good -> poor -> good, five seeds; the (a) thresholds,
+    and no session ended on the idle guard."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    def test_five_passing_seeds_pass(self):
+        runs = [ocp3b_run(s, sessions=1 + s % 2) for s in range(1, 6)]
+        md, _ = self.run_summarize(runs)
+        self.assertIn("Gate OCP-3 (b) (station #275): `attach`, profile `good` → `poor` → `good` during each run, "
+                      "5 seeds;", md)
+        self.assertIn("| 2 | %s | good, poor at 30%%, good at 70%%; 2 | 1 | 0, 0 | 1 | unchanged | 0 | PASS |"
+                      % runs[1]["run_id"], md)
+        self.assertIn("| 1 | %s | good, poor at 30%%, good at 70%%; 2 | 2 | 0, 0 | 1 | unchanged | 0 | PASS |"
+                      % runs[0]["run_id"], md)
+        self.assertIn("OCP-3 (b) in S0: 5 seed(s) pass, 0 fail: **PASS**.", md)
+        self.assertNotIn("OCP-3 (a)", md)
+
+    def test_each_failure_is_named(self):
+        runs = [ocp3b_run(1, guard=(1, 0)), ocp3b_run(2, guard=(0, 2)), ocp3b_run(3, guard=None),
+                ocp3b_run(4, fired=1), ocp3b_run(5, resent=512), ocp3b_run(6, sessions=4)]
+        md, _ = self.run_summarize(runs)
+        self.assertIn("| 1, 0 | 1 | unchanged | 0 | **FAIL**: 1 session(s) ended on the idle guard |", md)
+        self.assertIn("| 0, 2 | 1 | unchanged | 0 | **FAIL**: 2 session(s) ended on the idle guard |", md)
+        self.assertIn("| –, – | 1 | unchanged | 0 | **FAIL**: guard timeouts unknown (a side is not Rust, or its "
+                      "log was not read) |", md)
+        self.assertIn("good, poor at 30%, good at 70%; 1 | 1 | 0, 0 | 1 | unchanged | 0 | **FAIL**: 1 of 2 "
+                      "profile changes fired |", md)
+        self.assertIn("**FAIL**: 512 bytes re-sent |", md)
+        self.assertIn("**FAIL**: not through within 3 sessions |", md)
+        self.assertIn("Failed: seed 4, logs in `/tmp/s0runs/%s/`" % runs[3]["run_id"], md)
+        self.assertIn("OCP-3 (b) in S0: 0 seed(s) pass, 6 fail: **FAIL**.", md)
+
+    def test_a_python_side_is_no_guard_evidence(self):
+        # arm_c4 counts only Rust session summaries, so a Python side's 0
+        # proves nothing (#619 review, Codex P2)
+        runs = []
+        for s, impl in ((1, "rust-caller+python-responder"), (2, "python-caller+rust-responder"),
+                        (3, "python-prototype"), (4, None)):
+            r = ocp3b_run(s)
+            r["implementation"] = impl
+            runs.append(r)
+        md, _ = self.run_summarize(runs)
+        for r, cells in zip(runs, ("0, –", "–, 0", "–, –", "–, –")):
+            self.assertIn("| %s | 1 | unchanged | 0 | **FAIL**: guard timeouts unknown" % cells, md)
+            self.assertIn("Failed: seed %d," % r["seed"], md)
+        self.assertIn("OCP-3 (b) in S0: 0 seed(s) pass, 4 fail: **FAIL**.", md)
+
+    def test_missing_and_discarded_seeds_are_insufficient(self):
+        runs = [ocp3b_run(s) for s in (1, 2, 3)] + [ocp3b_run(4, late=2)]
+        md, _ = self.run_summarize(runs)
+        self.assertIn("Discarded (SIM-5, late_blocks 2): seed 4, `%s`. Run it again." % runs[3]["run_id"], md)
+        self.assertIn("OCP-3 (b) in S0: 3 seed(s) pass, 0 fail: **INSUFFICIENT: no kept run for seed(s) 4, 5**.", md)
+
+    def test_other_scenarios_have_no_table(self):
+        # a blackout as well, the profile back to something else, another
+        # workload, or no change at all: not the (b) scenario
+        blackout = ocp3b_run(1)
+        blackout["blackout_schedule"] = [{"at": 0.5, "blackout_s": 900}]
+        other_end = ocp3b_run(2)
+        other_end["profile_schedule"][1]["profile"] = "moderate"
+        small = ocp3b_run(3)
+        small["workload"] = "small"
+        flat = ocp3b_run(4)
+        flat["profile_schedule"] = None
+        md, _ = self.run_summarize([blackout, other_end, small, flat])
+        self.assertNotIn("OCP-3 (b)", md)
 
 
 class ItemsFromBinary(unittest.TestCase):

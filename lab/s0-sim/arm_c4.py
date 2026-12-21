@@ -38,6 +38,7 @@ def fp(data):
 
 # Station #295 (CMP-4): compressed mail items in S0. The envelope addresses
 # are fixed lab names; the Station's item reader accepts them (addr_ok).
+MAIL_V1_MAGIC = b"OCEANMAIL-MAIL 1"
 MAIL_V2_MAGIC = b"OCEANMAIL-MAIL 2"
 MAIL_V2_FROM = b"n0@s0.test"
 MAIL_V2_RCPT = b"n1@s0.test"
@@ -53,17 +54,40 @@ def mail_v2_item(msg):
                                 preset=9 | lzma.PRESET_EXTREME)
 
 
-def mail_v2_message(item):
-    """The message in an `OCEANMAIL-MAIL 2` item, or None if the item is not
-    one. Same header rules as the Station's reader (parse_mail_item): exact
-    version line, one `from`, at least one `rcpt`, then one xz stream."""
+def mail_v1_item(msg):
+    """An `OCEANMAIL-MAIL 1` item holding `msg`: the same header as
+    mail_v2_item, then the message as it is. The baseline for CMP-7, v2
+    against v1 item bytes on the link (station #567)."""
+    head = b"%s\nfrom %s\nrcpt %s\n\n" % (MAIL_V1_MAGIC, MAIL_V2_FROM, MAIL_V2_RCPT)
+    return head + msg
+
+
+def _mail_body(item, magic):
+    """The body after a valid item header with version line `magic`, or
+    None. Same header rules as the Station's reader (parse_mail_item): exact
+    version line, one `from`, at least one `rcpt`, nothing else."""
     head, sep, body = item.partition(b"\n\n")
     lines = head.split(b"\n")
-    if not sep or lines[0] != MAIL_V2_MAGIC:
+    if not sep or lines[0] != magic:
         return None
     senders = [x for x in lines[1:] if x.startswith(b"from ")]
     rcpts = [x for x in lines[1:] if x.startswith(b"rcpt ")]
     if len(senders) != 1 or not rcpts or len(senders) + len(rcpts) != len(lines) - 1:
+        return None
+    return body
+
+
+def mail_v1_message(item):
+    """The message in an `OCEANMAIL-MAIL 1` item, or None if the item is not
+    one."""
+    return _mail_body(item, MAIL_V1_MAGIC)
+
+
+def mail_v2_message(item):
+    """The message in an `OCEANMAIL-MAIL 2` item, or None if the item is not
+    one: a valid header (see _mail_body), then one xz stream."""
+    body = _mail_body(item, MAIL_V2_MAGIC)
+    if body is None:
         return None
     try:
         d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
@@ -73,6 +97,11 @@ def mail_v2_message(item):
     if not d.eof or d.unused_data:
         return None
     return msg
+
+
+# --item-format values that are OCP mail items: (make item, read message back)
+MAIL_FORMATS = {"mail-v1": (mail_v1_item, mail_v1_message),
+                "mail-v2": (mail_v2_item, mail_v2_message)}
 
 
 def _offer_entries(body):
@@ -193,6 +222,53 @@ def progress_counts(paths, role):
     return (sent, received, sessions) if sessions else (None, None, 0)
 
 
+# Station #543: session summaries by how far HELLO got. The caller logs
+# "<end>: version Some((0, 2)) ..." once it has the responder's HELLO; the
+# responder logs "... version Some((0, 2)) offer=..." once it has the caller's
+# HELLO, before its own reply is known to have arrived (ocp/src/session.rs
+# respond_inner). The caller sends its OFFER with its HELLO, so a responder
+# "want@" mark proves nothing about the reply. In 0.2 and later the
+# responder marks "items@" only after the caller's WANT arrived, and the
+# caller sends WANT only after it has the HELLO reply. 0.1 has no such mark
+# (and no PROGRESS), so 0.1 sessions are not counted there (#554 review).
+# "version None" ended before HELLO.
+_HELLO_DONE = {"send": re.compile(r"\[ocp-rs send [^]]*\].*: version Some\(.* progress_tx=\d+ rc="),
+               "recv": re.compile(r"\[ocp-rs recv [^]]*\] peer .* version Some\(.* progress_tx=\d+ \| .* end: ")}
+_PAST_WANT = re.compile(r"version Some\(\(0, (?:[2-9]|\d\d+)\)\).* timeline: .*\b(items|custody|return-items|return-custody|bye)@")
+
+
+def hello_sessions(paths, role):
+    """(hello, past_want): how many session summaries of one role ("send" =
+    caller, "recv" = responder) in these logs got the peer's HELLO (version
+    not None), and, for the responder, how many 0.2+ sessions also got the
+    caller's WANT (None for the caller).
+
+    From the Rust binary (station #543): the caller logs one summary per
+    session that reached the data link, including one that ended before
+    HELLO, and none when the TNC connect failed ("no session (connect
+    failed)"). The responder logs one per session the TNC accepted, again
+    before HELLO too. A connect one side saw and the other did not leaves a
+    summary on one side only, so sessions before HELLO are never compared.
+
+    With every summary present, a caller session with the HELLO reply has a
+    responder session that got the caller's HELLO (caller hello <= responder
+    hello), and a responder session that got the WANT has a caller session
+    with the HELLO reply (responder past_want <= caller hello). A drop
+    between those points makes the counts differ legitimately, so only these
+    two inequalities are checked. PROGRESS needs HELLO, so a session without
+    it never carries PROGRESS."""
+    n = past = 0
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                if _HELLO_DONE[role].search(line):
+                    n += 1
+                    past += bool(_PAST_WANT.search(line))
+    return n, (past if role == "recv" else None)
+
+
 def progress_frames(paths):
     """{"frames", "bytes", "parse_errors"}: PROGRESS frames in one node's
     captured sessions (what Mercury handed it, see ocp_rx.py) and their bytes
@@ -244,7 +320,14 @@ def progress_cost(caller_logs, responder_logs, captures, required=("caller", "re
     session summary. The bound is unknown (None), not a sum that reads a
     missing side as 0, when a required side logged no summary, or when one
     side received more PROGRESS than the other side's summaries say it sent
-    (a summary is missing). `missing_summaries` lists why (station #135)."""
+    (a summary is missing), or, when both sides are required, when the
+    session counts show a missing summary: more caller sessions with the
+    HELLO reply than responder sessions with the caller's HELLO, or more
+    responder 0.2+ sessions that got the caller's WANT than caller sessions
+    with the HELLO reply (station #543, see hello_sessions: catches a missing summary for a
+    session whose PROGRESS was all lost). The counts are per run: summed over
+    every hop. `missing_summaries`
+    lists why (station #135)."""
     c_tx, c_rx, c_n = progress_counts(caller_logs, "send")
     r_tx, r_rx, r_n = progress_counts(responder_logs, "recv")
     missing = [side + ": no session summary" for side, n in (("caller", c_n), ("responder", r_n))
@@ -253,6 +336,17 @@ def progress_cost(caller_logs, responder_logs, captures, required=("caller", "re
         missing.append("caller received %d PROGRESS, responder summaries sent %d" % (c_rx, r_tx))
     if r_rx is not None and c_tx is not None and r_rx > c_tx:
         missing.append("responder received %d PROGRESS, caller summaries sent %d" % (r_rx, c_tx))
+    c_hello = r_hello = r_want = None
+    if "caller" in required and "responder" in required:
+        c_hello, _ = hello_sessions(caller_logs, "send")
+        r_hello, r_want = hello_sessions(responder_logs, "recv")
+        if c_n and r_n:   # no summary at all is reported above
+            if c_hello > r_hello:
+                missing.append("caller logged %d sessions with the HELLO reply, responder %d with "
+                               "the caller's HELLO" % (c_hello, r_hello))
+            if r_want > c_hello:
+                missing.append("responder logged %d sessions with the caller's WANT, caller %d with "
+                               "the HELLO reply" % (r_want, c_hello))
     fr = {"frames": 0, "bytes": 0, "parse_errors": 0}
     for paths in captures:
         one = progress_frames(paths)
@@ -261,6 +355,8 @@ def progress_cost(caller_logs, responder_logs, captures, required=("caller", "re
     sent = [x for x in (c_tx, r_tx) if x is not None]
     return {"caller_sent": c_tx, "caller_received": c_rx, "caller_sessions": c_n,
             "responder_sent": r_tx, "responder_received": r_rx, "responder_sessions": r_n,
+            "caller_hello_sessions": c_hello, "responder_hello_sessions": r_hello,
+            "responder_want_sessions": r_want,
             "frames_on_link": None if fr["parse_errors"] else fr["frames"],
             "bytes_on_link": None if fr["parse_errors"] else fr["bytes"],
             "parse_errors": fr["parse_errors"], "missing_summaries": missing,
@@ -364,6 +460,24 @@ def _caller_sessions(sender_logs):
     return out
 
 
+def _connected_windows(events):
+    """[(connected_epoch, end_epoch)] for every session in one transcript,
+    placed or answered: "down CONNECTED" up to "down DISCONNECTED" (or the
+    transcript's end)."""
+    out, start = [], None
+    for t, d, ln in events:
+        if d != "down":
+            continue
+        if ln.startswith("CONNECTED"):
+            start = t
+        elif ln == "DISCONNECTED" and start is not None:
+            out.append((start, t))
+            start = None
+    if start is not None:
+        out.append((start, events[-1][0]))
+    return out
+
+
 # The session-summary lines (src/bin/oceanmail-ocp.rs): the caller's starts
 # with its end, the responder's ends with "end: <end> timeline:".
 _GUARD = {"caller": re.compile(r"\[ocp-rs send [^]]*\] guard timeout in phase "),
@@ -397,16 +511,21 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
     caller's summary line for it is found, its `end`, `version` and
     `progress` (PROGRESS frames sent and received by the caller). A session
     is checked when it ran OCP 0.2 or later and ended `complete` (no drop).
-    `progress_turns` are the turns over five put down to PROGRESS, at most
-    two per PROGRESS frame (one sent in a turn of its own splits the other
-    side's turn in two); `turnarounds_without_progress` is the rest, so
-    PROGRESS never fails the check, and `check` is PASS when that is at most
-    five, else FAIL. In S0 runs so far PROGRESS has ridden inside Mercury's
-    ARQ turns and cost no turn here (progress_turns 0)."""
+    `check` is PASS at five turnarounds or fewer and FAIL above five, but
+    only when the transcripts can establish the count (station #139):
+    otherwise it is INSUFFICIENT, with the `reason`, never PASS. That is the
+    case when the responder's transcript is missing or shows no session
+    during the call, when one side's turns are not seen in it, when a Rust
+    caller session has no call in the caller's transcript, and when a
+    session is over five with PROGRESS frames: the transcripts do not say
+    which turn a PROGRESS went out in, so neither PASS nor FAIL is shown.
+    In S0 runs so far PROGRESS has ridden inside Mercury's ARQ turns."""
     c_ev, r_ev = _ctl_events(caller_ctl), _ctl_events(responder_ctl)
-    starts = sorted([(t, "caller") for t in _turn_starts(c_ev)] + [(t, "responder") for t in _turn_starts(r_ev)])
+    c_starts, r_starts = _turn_starts(c_ev), _turn_starts(r_ev)
+    starts = sorted([(t, "caller") for t in c_starts] + [(t, "responder") for t in r_starts])
+    r_windows = _connected_windows(r_ev)
     rust = _caller_sessions(sender_logs)
-    sessions = []
+    sessions, sods = [], []
     for start, end, bye in _caller_windows(c_ev):
         runs, last, run_starts = 0, None, []
         for t, side in starts:
@@ -416,8 +535,7 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
                 run_starts.append([round(t - start, 2), side])
         # turn_starts: [seconds after CONNECTED, side] of each run (station #330)
         s = {"turnarounds": runs, "turn_starts": run_starts, "caller_disconnected": bye, "end": None,
-             "version": None, "progress": None, "progress_turns": None, "turnarounds_without_progress": None,
-             "check": None}
+             "version": None, "progress": None, "check": None, "reason": None}
         sod = time.gmtime(start)
         sod = sod.tm_hour * 3600 + sod.tm_min * 60 + sod.tm_sec + (start % 1)
         for i, (r_sod, r_end, r_ver, r_prog) in enumerate(rust):
@@ -426,15 +544,44 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
                 del rust[i]
                 break
         if s["end"] == "complete" and s["version"] not in (None, "0.1"):
-            s["progress_turns"] = min(2 * s["progress"], max(0, runs - TURNAROUND_LIMIT))
-            s["turnarounds_without_progress"] = runs - s["progress_turns"]
-            s["check"] = "PASS" if s["turnarounds_without_progress"] <= TURNAROUND_LIMIT else "FAIL"
+            # Mercury reports CONNECTED to the two sides a few seconds apart.
+            answered = any(a <= end + 5 and b >= start - 5 for a, b in r_windows)
+            if not r_ev:
+                s["reason"] = "no responder transcript"
+            elif not answered:
+                s["reason"] = "no session in the responder transcript"
+            elif not any(start <= t <= end for t in c_starts):
+                s["reason"] = "no caller turn seen"
+            elif not any(start - 5 <= t <= end for t in r_starts):
+                s["reason"] = "no responder turn seen"
+            elif runs > TURNAROUND_LIMIT and s["progress"]:
+                s["reason"] = "over %d with PROGRESS, whose turn is not identified" % TURNAROUND_LIMIT
+            if s["reason"]:
+                s["check"] = "INSUFFICIENT"
+            else:
+                s["check"] = "PASS" if runs <= TURNAROUND_LIMIT else "FAIL"
         sessions.append(s)
+        sods.append(sod)
+    # A whole Rust session with no call in the caller's transcript. It goes
+    # in its place by time of day, not at the end: resume_wait() matches
+    # captures to these sessions by position.
+    for r_sod, r_end, r_ver, r_prog in rust:
+        if r_end == "complete" and r_ver not in (None, "0.1"):
+            sessions.append({"turnarounds": None, "turn_starts": [], "caller_disconnected": None, "end": r_end,
+                             "version": r_ver,
+                             "progress": r_prog, "check": "INSUFFICIENT",
+                             "reason": "no call in the caller transcript"})
+            sods.append(r_sod)
+    if sods:
+        # seconds from the first session, across midnight (runs are short)
+        order = sorted(range(len(sessions)), key=lambda i: (sods[i] - sods[0] + 43200) % 86400)
+        sessions = [sessions[i] for i in order]
     checked = [s for s in sessions if s["check"]]
+    decided = [s for s in checked if s["check"] != "INSUFFICIENT"]
     return {"limit": TURNAROUND_LIMIT, "sessions": sessions, "checked": len(checked),
             "failed": sum(1 for s in checked if s["check"] == "FAIL"),
-            "max_checked": max((s["turnarounds"] for s in checked), default=None),
-            "progress_turns_max": max((s["progress_turns"] for s in checked), default=None)}
+            "insufficient": sum(1 for s in checked if s["check"] == "INSUFFICIENT"),
+            "max_checked": max((s["turnarounds"] for s in decided), default=None)}
 
 
 def pc_share(f):
@@ -717,11 +864,12 @@ def main():
     p.add_argument("--return-workload", default=None, choices=sorted(corpus.WORKLOADS),
                    help="OCP 0.2 two-way test (--impl rust, one hop): N1 also holds this workload "
                         "for N0 and offers it back in the same calls")
-    p.add_argument("--item-format", default="uuxcomp-like", choices=["uuxcomp-like", "mail-v2"],
+    p.add_argument("--item-format", default="uuxcomp-like", choices=["uuxcomp-like", "mail-v1", "mail-v2"],
                    help="uuxcomp-like: the size model shared with M0. mail-v2: OCEANMAIL-MAIL 2 items "
                         "(xz, station #111) for the CMP-4 resume check (station #295), always version 2 "
                         "even where enqueue would keep version 1 (xz not smaller), so its byte counts "
-                        "are not typical compression")
+                        "are not typical compression. mail-v1: OCEANMAIL-MAIL 1 items (no compression), the same "
+                        "header as mail-v2, for CMP-7 (v2 against v1 item bytes, station #567)")
     p.add_argument("--check-out", default=None,
                    help="also write the run's deterministic CMP-4 check (no times or byte counts "
                         "that depend on timing) to this file, for comparing two runs of one seed")
@@ -792,7 +940,7 @@ def main():
     names = ["N%d" % i for i in range(a.hops + 1)]
     links = [(names[i], names[i + 1]) for i in range(a.hops)]
     msgs = corpus.workload(a.workload, a.seed)
-    make_obj = mail_v2_item if a.item_format == "mail-v2" else corpus.uuxcomp_like
+    make_obj = MAIL_FORMATS[a.item_format][0] if a.item_format in MAIL_FORMATS else corpus.uuxcomp_like
     objs = [make_obj(m) for m in msgs]
     msg_by_fp = {fp(o): m for o, m in zip(objs, msgs)}
     obj_bytes_by_fp = {fp(o): len(o) for o in objs}
@@ -1140,8 +1288,8 @@ def main():
         check_items = []
         for f in sorted(expected):
             matches = None
-            if f in got and a.item_format == "mail-v2":
-                matches = mail_v2_message(open(os.path.join(final, f), "rb").read()) == msg_by_fp[f]
+            if f in got and a.item_format in MAIL_FORMATS:
+                matches = MAIL_FORMATS[a.item_format][1](open(os.path.join(final, f), "rb").read()) == msg_by_fp[f]
             check_items.append({"fp": f, "object_bytes": obj_bytes_by_fp[f],
                                 "delivered": f in got, "message_matches": matches,
                                 "mid_item_resumed": f in resumed,
@@ -1149,12 +1297,12 @@ def main():
         result["cmp4_check"] = {
             "schema": "oceanmail-s0-cmp4-1", "evidence_level": "SIMULATOR", "not_on_air": True,
             "run_id": run_id, "item_format": a.item_format, "seed": a.seed, "drop_at": a.drop_at,
-            "item_version": "forced-2" if a.item_format == "mail-v2" else None,
+            "item_version": {"mail-v1": "forced-1", "mail-v2": "forced-2"}.get(a.item_format),
             "items": check_items,
             "all_delivered_once": all(x["delivered"] and x["custody_records"] == 1 for x in check_items),
             "all_resumed_mid_item": bool(check_items) and all(x["mid_item_resumed"] for x in check_items),
             "all_messages_match": (all(x["message_matches"] for x in check_items)
-                                   if a.item_format == "mail-v2" else None),
+                                   if a.item_format in MAIL_FORMATS else None),
             "parse_errors": rp["parse_errors"],
         }
         result["evidence"] = {

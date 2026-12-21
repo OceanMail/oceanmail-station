@@ -2,10 +2,12 @@
 
 Authority: project ADR-013 (accepted 2026-12-05). This slice implements
 pairing, device-key access tokens, admin device management and the optional
-TLS LAN listener (see the end of this document). The plain-HTTP listener stays
-loopback-only and `parse_loopback_bind` is unchanged. Account grants through
-the account holder's mail credential (§4) and the submission-account binding
-(§5) are later slices.
+TLS LAN listener (see below). The plain-HTTP listener stays loopback-only and
+`parse_loopback_bind` is unchanged. Later slices, also described here, add
+account grants through the account holder's mail credential (§4, "Account
+grants" below) and account departure (ADR-015). The submission-account binding
+(§5) and its per-account Sent routes are in
+[STATION_STATUS_API.md](STATION_STATUS_API.md#per-account-sent-evidence-adr-013-5).
 
 ## Flow
 
@@ -130,8 +132,9 @@ crew device, default no permissions, grant then access, console revocation
 without restart, no token in SQLite/WAL, tokens lost on restart while the
 device stays paired.
 
-LIVE / PRODUCT: none. No LAN, Desktop or mobile client yet (the SW-01 web
-pairing screen is tested in CI and a local browser only).
+LIVE / PRODUCT: none. The LAN listener is the optional TLS listener below; no
+Desktop or mobile client yet (the SW-01 web pairing screen is tested in CI and
+a local browser only).
 
 ## TLS LAN listener (ADR-013 §1, slice 2)
 
@@ -198,7 +201,9 @@ IPAddressAllow=localhost 192.168.4.0/24
 
 Set `OCEANMAIL_LAN_TLS_BIND` and `OCEANMAIL_TLS_SANS` in
 `/etc/default/oceanmail-station`. Pairing codes come from
-`runuser -u oceanmail -- oceanmail-device-pairing start`; the tool finds the
+`runuser -u oceanmail -- oceanmail-device-pairing start --permission P`
+(`--permission station_admin` for the first administrator device; without
+`--permission` the code grants no Station permission); the tool finds the
 packaged database, never creates one, and refuses to run as a user who does
 not own it.
 - Storage gate: `ca.key` is a Station secret at rest, protected by file
@@ -248,8 +253,13 @@ DELETE /api/v1/devices/self/accounts/{account}
   `POST /api/v1/devices/self/accounts/{account}/grants/{device_id}/remove`,
   each with `{"password": ...}` checked like adding a grant (same lockout).
   Removal by the holder is logged with actor `account_holder`.
-- `sent_evidence_read` is granted but no account-scoped evidence route exists
-  yet: that needs the SMTP submission account recorded per message (slice 3b).
+- `sent_evidence_read` reads the account's own Sent evidence:
+  `GET /api/v1/accounts/{account_id}/sent`,
+  `/accounts/{account_id}/messages/{observation_id}/evidence` and
+  `/accounts/{account_id}/messages/evidence?message_id=`
+  ([STATION_STATUS_API.md](STATION_STATUS_API.md#per-account-sent-evidence-adr-013-5)).
+  A message is the account's only when Postfix recorded its SMTP AUTH login
+  (slice 3b).
 - A grant for an account whose departure time has passed authorizes nothing
   and is not listed (see "Account departure" below).
 
@@ -309,9 +319,9 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
   `device_events` with the acting principal (`account_departure_set`,
   `account_departure_changed`, `account_departure_cancelled`,
   `departure_default_grace_changed`).
-- Not in this slice: the pre-purge warning (#139), refusing new outbound
-  mail after departure (#140), and the departure notice to the Server
-  (Server frozen). Purge at `grace_ends_at_unix` is below.
+- Not in this slice: refusing new outbound mail after departure (#140),
+  and the departure notice to the Server (Server frozen). Purge at
+  `grace_ends_at_unix` and the pre-purge warning are below.
 
 ### Purge at the end of grace (station #138)
 
@@ -345,6 +355,33 @@ No admin action starts or reads anything.
   (encryption-at-rest gate, #12), and so the unsynced-item count the ADR
   asks the record to hold; relay copies, the Server copy, and stripping the
   account binding from transport evidence.
+
+### Pre-purge warning (station #139)
+
+ADR-015 owner answer 2: warn from 7 days before purge. An account is listed
+from 7 days before its purge time (`grace_ends_at_unix`) until its purge
+has finished, soonest purge first. A purge that is due but has not finished
+yet stays listed; a finished one is not, although its departure row stays.
+
+| Route | Who | Lists |
+| --- | --- | --- |
+| `GET /api/v1/accounts/purge-warnings` | `station_admin` (as the departure routes) | Every such account. |
+| `GET /api/v1/devices/self/purge-warnings` | Any paired device, acting for itself | Only accounts this device holds a grant for. |
+
+Answer: `{"warning_days": 7, "accounts": [...]}`. Each account has
+`account_id`, `departure_at_unix`, `grace_days`, `purge_at_unix`, `departed`
+and `unsynced_items`.
+
+- `unsynced_items` is always `"unknown"`: there is no sync model yet, so the
+  Station can't tell what a device hasn't synced. It is never 0 by default.
+- The device route reads the device's grant rows directly. After departure
+  those grants authorize nothing else, but they still show which accounts
+  were this device's. That is when the warning matters. A device whose grant
+  was removed no longer sees the account. A device route shows only
+  departure and purge times, never mail or other devices.
+- Nothing is pushed: a device or Desktop reads the list when it checks in.
+- A restore (station #173, below) removes the departure, so the account
+  leaves the list at once.
 
 ### Restoring a departed account before purge (station #173)
 

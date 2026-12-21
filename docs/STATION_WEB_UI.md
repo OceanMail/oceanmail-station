@@ -16,20 +16,44 @@ traceability matrix in `OceanMail/oceanmail-project`
 | Dashboard (`/#dashboard`, the landing view) | Four tiles (Station, Radio, Outbound queue, Grid), each a link to the detail view behind it, and a "Needs attention" list | same as Overview, plus `/api/v1/status/summary` |
 | Details (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
 | Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
+| Radio (`/#radio`) | The radio observer in full (State, rigctld address, frequency, mode, passband, PTT, reading age, last successful poll, last attempt, poll interval, failures in a row, last error, Hamlib command errors), Mercury modem (TNC) as NOT YET, and Radio controls (none) | `/api/v1/link` |
 | Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
 
 ### Landing dashboard
 
 The page opens on the dashboard: only the key items, with drill-down into
 the detail views (owner feedback 2026-12-11 17:43Z). Each tile is one link:
-Station, Radio and Outbound queue open Details; Grid opens Status. Tiles
+Station and Outbound queue open Details, Radio opens the Radio view, and
+Grid opens Status. Tiles
 carry the same REAL / EMPTY / NOT YET / UNAVAILABLE marks and the same
 wording as the detail views, so the Grid tile reads `last custody record
 HH:MMZ` with "Not proof of contact". **Needs attention** lists what the same
-reads flag: a route that did not answer, a failing queue observer, a radio
-poll error, OCP link warnings, storage that is not production-ready and any
-status indicator in the `failing` state, each linking to where to look.
+reads flag: a route that did not answer, a failing or stale queue observer,
+a radio poll error, OCP link warnings, storage that is not production-ready
+and any status indicator in the `failing` or `stale` state, each linking to
+where to look.
 An empty list means only that these checks found nothing.
+
+### Radio view (station #323)
+
+`/#radio` shows the read-only rigctld observer from `/api/v1/link`, the
+same read as the other views, so it needs `station_status_read` and adds no
+route. Its values are one `<dl>` named "Radio readings". "Radio not
+configured" (no `OCEANMAIL_RIGCTLD_ADDR`), "Waiting for first radio poll"
+and "Radio not answering" are said in words, with "—" for every reading
+the Station does not have; after a failed poll the kept reading is STALE
+with its age, as on the other views. The Mercury modem (TNC) panel is NOT
+YET and lists the link route's own `mercury_modem_state` gap: Station has
+no read path to the modem. The Radio controls panel says there are none.
+The page never keys, tunes or sets the radio (the Station sends Hamlib
+`get_*` commands only), and Phase 5 control needs owner authorization.
+
+A polite live region (`#radio-live`, visible to screen readers only, and
+only while the Radio view is shown) says the radio state and, while it is
+current, frequency, mode and PTT. It holds no ages, so a refresh alone
+announces nothing; a change of state, frequency, mode or PTT does
+(A11Y-06). Matrix rows: UI-61, UI-03, UI-70, A11Y-06; ADR-017. If Q13
+places the Radio section elsewhere, the view moves.
 
 ### Watch mode and navigation collapse (SW-17)
 
@@ -172,14 +196,14 @@ custody record is not proof of contact) and
 link, so it is keyboard-focusable, and it opens `#status`. It reads
 `GET /api/v1/status/summary` (`station_status_read`, loopback only). Each
 indicator has a `state`: `observed`, `no_record`, `not_configured`,
-`failing` or `not_yet`. There is no "connected" state.
+`failing`, `stale` or `not_yet`. There is no "connected" state.
 
 | Indicator | Source | Notes |
 |---|---|---|
 | Internet | none | No reachability observer exists. The Station contacts no outside host; the bar shows NOT YET. |
 | Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. After a failed poll the views show the kept reading as STALE with its age (below). |
 | Grid | newest record in the OCP spool's `custody-received.jsonl` / `custody-given.jsonl` | A named **proxy** (`ocp_spool_latest_custody_proxy`), any custody status; shown as `last custody record HH:MMZ`, or `not reported`. Not proof of contact. Hand-off to Postfix is local and does not count. GRID/CONTROL peer observation is not implemented. |
-| Queued | background Postfix queue observer | Count at the last successful poll; the route never runs `postqueue` itself. |
+| Queued | background Postfix queue observer | Count at the last successful poll; the route never runs `postqueue` itself. `failing` after a failed poll (`N (observer failing)`); `stale` when the observer has had no successful poll for over three poll intervals and has not reported a failure, so it may be stuck (`N (observer stale)`, station #627). The Overview's Queue observer panel and the Watch cell show the same case as STALE. |
 
 Source: `0.1-prototype@5761fdf:docs/USER-INTERFACE-DESIGN.md`, "Persistent
 network/status bar" and "Background communications UX". Out of scope here:

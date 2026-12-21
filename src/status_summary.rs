@@ -40,10 +40,36 @@ pub struct QueueObserverStatus {
     pub last_observed_entry_count: Option<usize>,
     pub consecutive_failures: u64,
     pub last_error: Option<String>,
+    /// When the observer started: the reference for staleness until the
+    /// first successful poll. Not part of the route's answer.
+    #[serde(skip)]
+    pub started_at_unix: i64,
+}
+
+/// More than this many poll intervals without a successful poll makes the
+/// observer stale (station #174).
+pub const QUEUE_OBSERVER_STALE_INTERVALS: u64 = 3;
+
+/// `GET /api/v1/queues/outbound/observer`: the observer's state plus its
+/// staleness, computed when the route is read (station #174).
+#[derive(Clone, Debug, Serialize)]
+pub struct QueueObserverReport {
+    #[serde(flatten)]
+    pub status: QueueObserverStatus,
+    /// Seconds since the last successful poll; null before the first.
+    pub last_success_age_seconds: Option<i64>,
+    /// True when the time since the last successful poll, or since the
+    /// observer started if none has succeeded, is more than
+    /// `QUEUE_OBSERVER_STALE_INTERVALS` poll intervals.
+    pub stale: bool,
 }
 
 impl QueueObserverStatus {
     pub fn new(poll_interval_seconds: u64) -> Self {
+        Self::started_at(poll_interval_seconds, crate::now_unix())
+    }
+
+    pub fn started_at(poll_interval_seconds: u64, started_at_unix: i64) -> Self {
         Self {
             mode: "autonomous_postfix_polling",
             poll_interval_seconds,
@@ -52,6 +78,23 @@ impl QueueObserverStatus {
             last_observed_entry_count: None,
             consecutive_failures: 0,
             last_error: None,
+            started_at_unix,
+        }
+    }
+
+    /// The report at `now`. A clock that went back counts as no time passed.
+    pub fn at(&self, now: i64) -> QueueObserverReport {
+        let since = self.last_success_at_unix.unwrap_or(self.started_at_unix);
+        let age = now.saturating_sub(since).max(0);
+        let limit = self
+            .poll_interval_seconds
+            .saturating_mul(QUEUE_OBSERVER_STALE_INTERVALS);
+        QueueObserverReport {
+            status: self.clone(),
+            last_success_age_seconds: self
+                .last_success_at_unix
+                .map(|at| now.saturating_sub(at).max(0)),
+            stale: u64::try_from(age).unwrap_or(0) > limit,
         }
     }
 }
@@ -71,6 +114,10 @@ pub enum IndicatorState {
     NotConfigured,
     /// The source's last attempt failed; any value is from before that.
     Failing,
+    /// The source has gone longer than it should without a reading, and
+    /// has not reported a failure either (it may be stuck); any value is
+    /// old (station #627).
+    Stale,
     /// No Station source exists yet.
     NotYet,
 }
@@ -128,6 +175,10 @@ poll. Queued means Postfix still holds the message; leaving the queue is not del
 const QUEUED_WAITING_NOTE: &str = "The background queue observer has not completed a poll yet.";
 
 const QUEUED_FAILING_NOTE: &str = "The background queue observer's last poll failed. The count, \
+if any, is from the last successful poll.";
+
+const QUEUED_STALE_NOTE: &str = "The background queue observer has had no successful poll for \
+more than three poll intervals and has not reported a failure, so it may be stuck. The count, \
 if any, is from the last successful poll.";
 
 const RADIO_WAITING_NOTE: &str = "The rigctld observer is configured but has no reading yet.";
@@ -226,6 +277,10 @@ fn queued(now: i64, queue: &QueueObserverStatus) -> QueuedIndicator {
     let count = queue.last_observed_entry_count;
     let (state, note) = if queue.consecutive_failures > 0 {
         (IndicatorState::Failing, QUEUED_FAILING_NOTE)
+    } else if queue.at(now).stale {
+        // A stuck observer neither succeeds nor fails: without this its
+        // last count would read as current (station #627).
+        (IndicatorState::Stale, QUEUED_STALE_NOTE)
     } else if count.is_none() {
         (IndicatorState::NoRecord, QUEUED_WAITING_NOTE)
     } else {
@@ -483,6 +538,53 @@ mod tests {
         assert_eq!(s.queued.count, Some(0));
     }
 
+    /// Station #627: an observer that stops polling without recording a
+    /// failure makes the count stale, not current; a failure still wins,
+    /// and a new success makes it observed again.
+    #[test]
+    fn a_stuck_observer_makes_queued_stale() {
+        let summary = |queue: &QueueObserverStatus, now| {
+            summarize(
+                now,
+                &RadioObservation::not_configured(),
+                &OcpSpoolScan::absent(),
+                queue,
+            )
+        };
+        let mut queue = QueueObserverStatus::started_at(5, 900);
+        queue.last_success_at_unix = Some(1_000);
+        queue.last_observed_entry_count = Some(3);
+        let s = summary(&queue, 1_015);
+        assert_eq!(s.queued.indicator.state, IndicatorState::Observed);
+
+        let s = summary(&queue, 1_016);
+        assert_eq!(s.queued.indicator.state, IndicatorState::Stale);
+        assert_eq!(s.queued.indicator.note, QUEUED_STALE_NOTE);
+        assert_eq!(s.queued.count, Some(3));
+        assert_eq!(s.queued.indicator.age_seconds, Some(16));
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["queued"]["state"], "stale");
+
+        queue.consecutive_failures = 1;
+        assert_eq!(
+            summary(&queue, 1_016).queued.indicator.state,
+            IndicatorState::Failing
+        );
+
+        queue.consecutive_failures = 0;
+        queue.last_success_at_unix = Some(1_016);
+        assert_eq!(
+            summary(&queue, 1_016).queued.indicator.state,
+            IndicatorState::Observed
+        );
+
+        // Never polled successfully, long after the start: stale with no count.
+        let never = QueueObserverStatus::started_at(5, 900);
+        let s = summary(&never, 1_000);
+        assert_eq!(s.queued.indicator.state, IndicatorState::Stale);
+        assert_eq!(s.queued.count, None);
+    }
+
     #[test]
     fn future_timestamps_never_give_negative_age() {
         let mut queue = QueueObserverStatus::new(5);
@@ -495,5 +597,43 @@ mod tests {
             &queue,
         );
         assert_eq!(s.queued.indicator.age_seconds, Some(0));
+    }
+
+    /// Station #174: stale past three poll intervals without a success.
+    #[test]
+    fn queue_observer_goes_stale_past_three_intervals_and_a_success_clears_it() {
+        let start = 1_000;
+        let mut queue = QueueObserverStatus::started_at(5, start);
+
+        let fresh = queue.at(start);
+        assert!(!fresh.stale);
+        assert_eq!(fresh.last_success_age_seconds, None);
+        assert!(
+            !queue.at(start + 15).stale,
+            "exactly 3 intervals is not stale"
+        );
+        assert!(
+            queue.at(start + 16).stale,
+            "past 3 intervals with no success"
+        );
+
+        queue.consecutive_failures = 7;
+        queue.last_success_at_unix = Some(start + 100);
+        let recent = queue.at(start + 101);
+        assert!(!recent.stale, "a recent success clears it");
+        assert_eq!(recent.last_success_age_seconds, Some(1));
+        assert!(!queue.at(start + 115).stale);
+        assert!(queue.at(start + 116).stale);
+        assert!(
+            !queue.at(start).stale,
+            "a clock that went back is not stale"
+        );
+
+        let json = serde_json::to_value(queue.at(start + 116)).unwrap();
+        assert_eq!(json["stale"], true);
+        assert_eq!(json["last_success_age_seconds"], 16);
+        assert_eq!(json["consecutive_failures"], 7);
+        assert_eq!(json["mode"], "autonomous_postfix_polling");
+        assert!(json.get("started_at_unix").is_none(), "{json}");
     }
 }
