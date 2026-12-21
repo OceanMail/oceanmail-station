@@ -3,7 +3,11 @@
 # Optional ADR-013 TLS listener for crew devices on the vessel network. Use
 # the Station's vessel-LAN address, never 0.0.0.0 (gateway mode WAN side).
 #OCEANMAIL_LAN_TLS_BIND=192.168.4.1:8443
-#OCEANMAIL_TLS_SANS=oceanmail-station.boat,192.168.4.1
+# A new Station CA vouches only for private/loopback addresses, .local,
+# home.arpa and <station name>.<OCEANMAIL_STATION_DOMAIN>; every SAN must
+# be one of those (docs/DEVICE_PAIRING.md).
+#OCEANMAIL_TLS_SANS=oceanmail-station.local,192.168.4.1
+#OCEANMAIL_STATION_DOMAIN=oceanmail.fyi
 #OCEANMAIL_STATION_NAME=
 #OCEANMAIL_QUEUE_POLL_SECONDS=5
 # Kill a hung `postqueue -j` after this many seconds (failed observation).
