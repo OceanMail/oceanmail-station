@@ -1,0 +1,385 @@
+//! Route admission for `oceanmail-ocp station` (station #21, slice 1:
+//! #625): the daemon asks the durable route-backoff store before each call
+//! it places and records how the call ended.
+//!
+//! [`OcpScheduler`] wraps [`DurableScheduler`] on the Station state database
+//! (`--state-db PATH`, the same file and tables as the `oceanmail-station`
+//! start check in [`crate::scheduling_state`]). Every recorded outcome is
+//! saved before [`OcpScheduler::record`] returns, so a restart keeps a
+//! peer's backoff; time spent stopped is credited to no one
+//! ([`crate::scheduler_store`]).
+//!
+//! What is recorded (Primary's D3 ruling on #21, option (b): no `Progress`
+//! marker in this slice):
+//!
+//! - a dial that got no session: `NoProgress`;
+//! - a session that ran to `Complete`, or in which any item got custody
+//!   `Stored` in either direction: `RouteEstablished`;
+//! - any other session end: `NoProgress`, except a local I/O failure
+//!   (`SessionEnd::Io`), which says nothing about the route and records
+//!   nothing ([`CallOutcome::Local`]).
+//!
+//! When the stored state can't be read back, the scheduler is
+//! [`OcpScheduler::Unknown`]: the daemon places no calls of its own (sends
+//! and pulls), still answers inbound calls, and says so at start (D2). An
+//! empty history would admit every peer, so an unreadable one is never
+//! treated as empty. A database that can't be opened, or whose tables can't
+//! be made, is an error at start instead, as with `--approval-db`.
+//!
+//! The clock is the caller's monotonic `now` (time since the process
+//! started), as in [`crate::route_admission`].
+
+use crate::ocp::session::{CallerReport, SessionEnd};
+use crate::ocp::wire::CustodyStatus;
+use crate::route_admission::{Admission, AttemptOutcome, AttemptPolicy};
+use crate::scheduler_store::{self, DurableScheduler};
+use rusqlite::Connection;
+use std::path::Path;
+use std::time::Duration;
+
+/// Route admission for the calls this Station places.
+#[derive(Debug)]
+pub enum OcpScheduler {
+    /// The stored state was read back; calls are admitted per peer.
+    Known(Box<DurableScheduler>),
+    /// The stored state can't be read back. No automatic calls.
+    Unknown { reason: String },
+}
+
+/// Whether a call to a peer may start now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallGate {
+    Admit,
+    /// The peer is backing off; `retry_not_before` is on the caller's clock.
+    Deny {
+        retry_not_before: Duration,
+    },
+    /// The stored state is unknown: no automatic calls at all.
+    StateUnknown,
+}
+
+/// How a call this Station placed ended, for the route's backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// The dial got no session.
+    DialFailed,
+    /// A session ran; `established` when it completed or any item got
+    /// custody `Stored`.
+    Session { established: bool },
+    /// A local failure (queue, store or data port). Nothing is recorded.
+    Local,
+}
+
+impl CallOutcome {
+    /// Classify a finished caller session (see the module doc).
+    pub fn of_session(rep: &CallerReport) -> Self {
+        if matches!(rep.end, SessionEnd::Io { .. }) {
+            return CallOutcome::Local;
+        }
+        let stored = rep.custody.contains(&Some(CustodyStatus::Stored))
+            || rep
+                .custody_given
+                .iter()
+                .any(|c| c.status == CustodyStatus::Stored);
+        CallOutcome::Session {
+            established: rep.end == SessionEnd::Complete || stored,
+        }
+    }
+
+    fn attempt(self) -> Option<AttemptOutcome> {
+        match self {
+            CallOutcome::DialFailed => Some(AttemptOutcome::NoProgress),
+            CallOutcome::Session { established: true } => Some(AttemptOutcome::RouteEstablished),
+            CallOutcome::Session { established: false } => Some(AttemptOutcome::NoProgress),
+            CallOutcome::Local => None,
+        }
+    }
+}
+
+impl OcpScheduler {
+    /// Open the scheduler store in the Station state database at `path`.
+    /// An error means the database can't be opened or its tables can't be
+    /// made; a store that can't be read back gives [`OcpScheduler::Unknown`].
+    pub fn open(path: &Path, policy: AttemptPolicy, now: Duration) -> Result<Self, String> {
+        let connection = Connection::open(path).map_err(|e| e.to_string())?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        scheduler_store::initialize(&connection).map_err(|e| e.to_string())?;
+        Ok(Self::with_connection(connection, policy, now))
+    }
+
+    /// [`Self::open`] on a connection whose tables exist.
+    pub fn with_connection(connection: Connection, policy: AttemptPolicy, now: Duration) -> Self {
+        match DurableScheduler::open(connection, policy, now) {
+            Ok(s) => OcpScheduler::Known(Box::new(s)),
+            Err(e) => OcpScheduler::Unknown {
+                reason: e.to_string(),
+            },
+        }
+    }
+
+    pub fn state_known(&self) -> bool {
+        matches!(self, OcpScheduler::Known(_))
+    }
+
+    /// One line for the start-up log.
+    pub fn summary(&self, now: Duration) -> String {
+        match self {
+            OcpScheduler::Known(s) => {
+                let (routes, _) = s.snapshot(now);
+                let backing_off = routes
+                    .entries
+                    .iter()
+                    .filter(|e| !e.backoff_remaining.is_zero())
+                    .count();
+                format!(
+                    "route admission: on, {} peer(s) on record, {backing_off} backing off",
+                    routes.entries.len()
+                )
+            }
+            OcpScheduler::Unknown { reason } => format!(
+                "route admission: state unknown ({reason}): no automatic calls; inbound calls are still answered"
+            ),
+        }
+    }
+
+    /// Whether a call to `peer` may start at `now`. Reads only.
+    pub fn gate(&self, peer: &str, now: Duration) -> CallGate {
+        match self {
+            OcpScheduler::Unknown { .. } => CallGate::StateUnknown,
+            OcpScheduler::Known(s) => match s.admit(peer, now) {
+                Admission::Admit => CallGate::Admit,
+                Admission::Deny { retry_not_before } => CallGate::Deny { retry_not_before },
+            },
+        }
+    }
+
+    /// Record how a call to `peer` ended and save it. An error is a failed
+    /// save (or a refused outcome); the in-memory state keeps the outcome,
+    /// which is the stricter one, and [`Self::retry_save`] tries again.
+    pub fn record(
+        &mut self,
+        peer: &str,
+        now: Duration,
+        outcome: CallOutcome,
+    ) -> Result<(), String> {
+        let OcpScheduler::Known(s) = self else {
+            return Ok(());
+        };
+        let Some(outcome) = outcome.attempt() else {
+            return Ok(());
+        };
+        s.record_outcome(peer.to_string(), now, outcome)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Save again after a failed save; nothing to do otherwise.
+    pub fn retry_save(&mut self, now: Duration) -> Result<(), String> {
+        match self {
+            OcpScheduler::Known(s) if s.has_unsaved_changes() => {
+                s.persist(now).map_err(|e| e.to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ocp::session::CustodyEvent;
+    use crate::ocp::session::PeerAuthStatus;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn policy() -> AttemptPolicy {
+        AttemptPolicy::new(secs(60), secs(3600)).unwrap()
+    }
+
+    fn db(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-scheduler-{}-{tag}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn report(end: SessionEnd) -> CallerReport {
+        CallerReport {
+            peer_station: Some("peerb".into()),
+            version: Some((0, 2)),
+            peer_auth: PeerAuthStatus::Unauthenticated,
+            custody: vec![],
+            item_bytes_sent: 0,
+            peer_progress: vec![],
+            peer_offered: 0,
+            wanted_from_peer: 0,
+            declined: 0,
+            custody_given: vec![],
+            progress_received: 0,
+            progress_sent: 0,
+            timeline: vec![],
+            end,
+        }
+    }
+
+    #[test]
+    fn session_ends_map_to_the_recorded_outcome() {
+        let closed = || SessionEnd::LinkClosed { phase: "offer" };
+        assert_eq!(
+            CallOutcome::of_session(&report(SessionEnd::Complete)),
+            CallOutcome::Session { established: true }
+        );
+        assert_eq!(
+            CallOutcome::of_session(&report(closed())),
+            CallOutcome::Session { established: false }
+        );
+        let peer_error = SessionEnd::PeerError {
+            code: 1,
+            reason: "x".into(),
+        };
+        assert_eq!(
+            CallOutcome::of_session(&report(peer_error)),
+            CallOutcome::Session { established: false }
+        );
+        assert_eq!(
+            CallOutcome::of_session(&report(SessionEnd::Io {
+                detail: "disk".into()
+            })),
+            CallOutcome::Local
+        );
+        // Custody Stored in either direction establishes the route even
+        // when the link then drops.
+        let mut ours = report(closed());
+        ours.custody = vec![None, Some(CustodyStatus::Stored)];
+        assert_eq!(
+            CallOutcome::of_session(&ours),
+            CallOutcome::Session { established: true }
+        );
+        let mut theirs = report(closed());
+        theirs.custody_given = vec![CustodyEvent {
+            index: 0,
+            fp: "f".into(),
+            size: 1,
+            status: CustodyStatus::Stored,
+            repeat: false,
+        }];
+        assert_eq!(
+            CallOutcome::of_session(&theirs),
+            CallOutcome::Session { established: true }
+        );
+        // A refusal is not custody.
+        let mut refused = report(closed());
+        refused.custody = vec![Some(CustodyStatus::Refused)];
+        assert_eq!(
+            CallOutcome::of_session(&refused),
+            CallOutcome::Session { established: false }
+        );
+    }
+
+    #[test]
+    fn a_failed_dial_backs_off_and_survives_a_reopen() {
+        let path = db("reopen");
+        let mut s = OcpScheduler::open(&path, policy(), secs(0)).unwrap();
+        assert_eq!(s.gate("peerb", secs(0)), CallGate::Admit);
+        s.record("peerb", secs(10), CallOutcome::DialFailed)
+            .unwrap();
+        assert_eq!(
+            s.gate("peerb", secs(11)),
+            CallGate::Deny {
+                retry_not_before: secs(70)
+            }
+        );
+        assert_eq!(s.gate("peerc", secs(11)), CallGate::Admit);
+        drop(s);
+        // A new process: its clock starts again, and the 59 s still owed
+        // are owed in full.
+        let s = OcpScheduler::open(&path, policy(), secs(0)).unwrap();
+        assert!(
+            s.summary(secs(0)).contains("1 backing off"),
+            "{}",
+            s.summary(secs(0))
+        );
+        assert_eq!(
+            s.gate("peerb", secs(0)),
+            CallGate::Deny {
+                retry_not_before: secs(60)
+            }
+        );
+        assert_eq!(s.gate("peerb", secs(60)), CallGate::Admit);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_established_session_clears_the_backoff_and_a_local_failure_records_nothing() {
+        let path = db("clear");
+        let mut s = OcpScheduler::open(&path, policy(), secs(0)).unwrap();
+        s.record("peerb", secs(0), CallOutcome::Local).unwrap();
+        assert_eq!(s.gate("peerb", secs(0)), CallGate::Admit);
+        s.record("peerb", secs(0), CallOutcome::DialFailed).unwrap();
+        s.record(
+            "peerb",
+            secs(60),
+            CallOutcome::Session { established: false },
+        )
+        .unwrap();
+        // Two failures in a row: 120 s from the second.
+        assert_eq!(
+            s.gate("peerb", secs(61)),
+            CallGate::Deny {
+                retry_not_before: secs(180)
+            }
+        );
+        s.record(
+            "peerb",
+            secs(180),
+            CallOutcome::Session { established: true },
+        )
+        .unwrap();
+        assert_eq!(s.gate("peerb", secs(180)), CallGate::Admit);
+        drop(s);
+        let s = OcpScheduler::open(&path, policy(), secs(0)).unwrap();
+        assert_eq!(s.gate("peerb", secs(0)), CallGate::Admit);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unreadable_store_makes_no_calls() {
+        let path = db("corrupt");
+        drop(OcpScheduler::open(&path, policy(), secs(0)).unwrap());
+        let c = Connection::open(&path).unwrap();
+        c.execute(
+            "INSERT INTO scheduler_route_backoff VALUES ('peerb', 1, 'soon', NULL)",
+            [],
+        )
+        .unwrap();
+        drop(c);
+        let mut s = OcpScheduler::open(&path, policy(), secs(0)).unwrap();
+        assert!(!s.state_known());
+        assert_eq!(s.gate("peerb", secs(0)), CallGate::StateUnknown);
+        assert_eq!(s.gate("peerc", secs(0)), CallGate::StateUnknown);
+        assert!(s.summary(secs(0)).contains("no automatic calls"));
+        // Nothing is recorded or saved over the unreadable state.
+        s.record("peerc", secs(1), CallOutcome::DialFailed).unwrap();
+        s.retry_save(secs(1)).unwrap();
+        let c = Connection::open(&path).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM scheduler_route_backoff", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_opened_is_an_error() {
+        let dir = std::env::temp_dir().join("oceanmail-ocp-scheduler-no-such-dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(OcpScheduler::open(&dir.join("x.db"), policy(), secs(0)).is_err());
+    }
+}

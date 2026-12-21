@@ -31,6 +31,7 @@ pub mod gateway_policy;
 pub mod lan_tls;
 pub mod lease;
 pub mod mercury_pin;
+pub mod ocp_scheduler;
 pub mod pairing_ui;
 pub mod radio_borrow;
 pub use oceanmail_ocp as ocp;
