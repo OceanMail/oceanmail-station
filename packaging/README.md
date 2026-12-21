@@ -100,11 +100,15 @@ Grid addresses open, so neither tool invents a domain: the operator gives it.
 
 `OCP_ENQUEUE_MAX_ITEM_BYTES` in `/etc/default/oceanmail-ocp` caps the size of
 an item `enqueue` queues, in bytes as queued (the unit of `--max-item-bytes`;
-set it to the smallest your peers use). A larger message exits 69, so Postfix
-bounces it to its sender at once instead of the peer refusing it over the air
-on every call. A bad value, including a trailing `# comment` on the same line,
-or an unreadable file exits 75, so Postfix defers the mail until the setting
-is fixed. Unset or `0` means no limit. See `docs/OCP_RUST.md`.
+set it no larger than the smallest your peers use). This is the radio maximum,
+256 KiB when unset (station #640). A larger message is Internet-only: it exits
+69 with status 5.3.4, so Postfix bounces it to its sender at once instead of
+the peer refusing it over the air on every call, and the reason is kept in
+`SPOOL/state/item-size.jsonl`. An item over `OCP_ENQUEUE_WARN_ITEM_BYTES`
+(64 KiB when unset) is queued with a warning in the same file. A bad value,
+including a trailing `# comment` on the same line, or an unreadable file exits
+75, so Postfix defers the mail until the setting is fixed. `0` turns a limit
+off. See `docs/OCP_RUST.md`.
 
 `oceanmail-ocp.service` is the Station's one Mercury TNC client. It answers
 calls from known peers (those with a queue directory) and calls a peer when
