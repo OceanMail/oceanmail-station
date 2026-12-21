@@ -67,10 +67,20 @@ pub fn mail_item_with(magic: &str, sender: &str, rcpts: &[String], body: &[u8]) 
 /// `uuxcomp_like` in `lab/s0-sim/corpus.py` but with every header kept
 /// (DKIM must survive). Deterministic: liblzma is bundled at a pinned
 /// version and runs single-threaded, so the same input gives the same bytes.
+///
+/// The dictionary is capped at the message size ([`xz_dict_size`], station
+/// #647): a dictionary larger than the input finds no more matches, so the
+/// LZMA2 data is the same as preset 9's 64 MiB dictionary would give, while
+/// the encoder reserves a few MiB for a small message instead of about
+/// 674 MiB. Only the dictionary-size byte in the block header (and the
+/// header's CRC32) records the cap.
 pub fn xz_compress(message: &[u8]) -> Result<Vec<u8>, String> {
-    use liblzma::stream::{Action, Check, Status, Stream, PRESET_EXTREME};
-    let mut s =
-        Stream::new_easy_encoder(9 | PRESET_EXTREME, Check::Crc64).map_err(|e| e.to_string())?;
+    use liblzma::stream::{Action, Check, Filters, LzmaOptions, Status, Stream, PRESET_EXTREME};
+    let mut opts = LzmaOptions::new_preset(9 | PRESET_EXTREME).map_err(|e| e.to_string())?;
+    opts.dict_size(xz_dict_size(message.len()));
+    let mut filters = Filters::new();
+    filters.lzma2(&opts);
+    let mut s = Stream::new_stream_encoder(&filters, Check::Crc64).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(message.len() / 2 + 64);
     loop {
         let consumed = s.total_in() as usize;
@@ -86,6 +96,15 @@ pub fn xz_compress(message: &[u8]) -> Result<Vec<u8>, String> {
             Status::Ok | Status::GetCheck => {}
         }
     }
+}
+
+/// LZMA2 dictionary size for a message of `len` bytes: the message size,
+/// at least liblzma's 4 KiB minimum and at most preset 9's 64 MiB (OCP lead's
+/// ruling on station #647, from Baltar's measurements on #226).
+pub fn xz_dict_size(len: usize) -> u32 {
+    const MIN: usize = 4 << 10;
+    const MAX: usize = 64 << 20;
+    len.clamp(MIN, MAX) as u32
 }
 
 /// Why a version 2 body did not decompress.
@@ -353,4 +372,81 @@ fn envelope(item: &[u8], newest: u8) -> Result<(String, Vec<String>, bool, &[u8]
         return Err(format!("bad recipient {r:?}").into());
     }
     Ok((sender, rcpts, compressed, &item[end + 2..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The encoder before station #647: preset 9|extreme with its 64 MiB
+    /// dictionary.
+    fn uncapped(message: &[u8]) -> Vec<u8> {
+        use liblzma::stream::{Action, Check, Status, Stream, PRESET_EXTREME};
+        let mut s = Stream::new_easy_encoder(9 | PRESET_EXTREME, Check::Crc64).unwrap();
+        let mut out = Vec::with_capacity(message.len() + 4096);
+        loop {
+            let consumed = s.total_in() as usize;
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity());
+            }
+            match s
+                .process_vec(&message[consumed..], &mut out, Action::Finish)
+                .unwrap()
+            {
+                Status::StreamEnd => return out,
+                Status::MemNeeded => panic!("no progress"),
+                Status::Ok | Status::GetCheck => {}
+            }
+        }
+    }
+
+    /// Station #647 AC 1-2: the capped stream has the same length and the
+    /// same LZMA2 data as the uncapped one; only the block header's
+    /// dictionary-size byte (offset 16) and the header's CRC32 (20..24)
+    /// differ, and it decodes with the decoder and its memory limit as is.
+    #[test]
+    fn capped_dictionary_changes_only_the_block_header() {
+        let text: Vec<u8> =
+            b"Subject: noon position\r\n\r\nLat 12N Lon 45W, wind NE 15 kn. ".repeat(3);
+        let mut big = Vec::new();
+        let mut x: u32 = 0x0647;
+        while big.len() < 200 << 10 {
+            // Text-like and only partly repetitive, so the matcher works.
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            big.extend_from_slice(&text[..(x >> 16) as usize % text.len()]);
+            big.extend_from_slice(format!("{} ", x >> 8).as_bytes());
+        }
+        let cases: [&[u8]; 5] = [b"", b"x", &text, &big[..5000], &big];
+        for m in cases {
+            let (capped, old) = (xz_compress(m).unwrap(), uncapped(m));
+            assert_eq!(capped.len(), old.len(), "{} bytes", m.len());
+            let differ: Vec<usize> = (0..old.len()).filter(|&i| capped[i] != old[i]).collect();
+            if m.is_empty() {
+                // No block, so no dictionary size is recorded.
+                assert!(differ.is_empty());
+            } else {
+                assert!(
+                    differ.iter().all(|&i| i == 16 || (20..24).contains(&i)),
+                    "{} bytes: {differ:?}",
+                    m.len()
+                );
+                assert_ne!(
+                    capped[16], old[16],
+                    "the dictionary size byte records the cap"
+                );
+                assert_eq!(capped[24..], old[24..], "LZMA2 data and index unchanged");
+            }
+            assert_eq!(xz_decompress(&capped, MAX_MAIL_BYTES).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn dictionary_is_the_message_size_within_the_bounds() {
+        assert_eq!(xz_dict_size(0), 4096);
+        assert_eq!(xz_dict_size(1), 4096);
+        assert_eq!(xz_dict_size(4096), 4096);
+        assert_eq!(xz_dict_size(5000), 5000);
+        assert_eq!(xz_dict_size(64 << 20), 64 << 20);
+        assert_eq!(xz_dict_size(usize::MAX), 64 << 20);
+    }
 }
