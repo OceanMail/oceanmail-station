@@ -523,11 +523,20 @@ uses only these codes.
 .B send
 0 every item got custody; 1 some did not; 2 the link broke, the guard
 expired, or a protocol error; 3 no session; 5 an ERROR exchange (version,
-sealing or band).
+sealing or band); 6 preempted by the Station's scheduler (not a failure:
+partial items are kept and resume on the next call).
+.B send
+itself is never preempted; the
+.B station
+daemon logs the same codes as
+.BR "call PEER: rc=" N.
 .TP
 .B recv
 0 the session completed; 2 the link closed or the guard expired; 4 a
-storage I/O error (or ERROR code 4 sent); 5 any other ERROR exchange.
+storage I/O error (or ERROR code 4 sent); 5 any other ERROR exchange; 6
+preempted by the Station's scheduler (never for
+.B recv
+itself).
 .TP
 .B station
 0 after a clean stop on SIGTERM or SIGINT; 1 on a second signal during the
