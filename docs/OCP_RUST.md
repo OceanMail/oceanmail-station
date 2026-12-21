@@ -474,6 +474,21 @@ The start-up log says which mode is in use: `approve before transit: on (PATH): 
 
 Tests: `tests/ocp_station_approval.rs` runs the real `station` process against a fake TNC, with the test as the calling peer. With approval on, one approved, one waiting and one declined item give custody for the approved item only. After the waiting item is approved, the next session pulls it, and the declined one is still not wanted. Without `--approval-db`, all three are pulled, and a database that cannot be opened stops start-up. `tests/approve_before_transit.rs` covers the same selection over an in-process session.
 
+## Route backoff for the Station's own calls (station #625)
+
+`oceanmail-ocp station --state-db PATH` asks the durable route backoff before each call the Station places, whether it has mail for the peer or a pull is due (slice 1 of #21). `PATH` is the Station state database (the packaged `oceanmail-station` service's `OCEANMAIL_STATE_DB`, `/var/lib/oceanmail-station/station.db`), the same file `--approval-db` names. The backoff is kept per peer in the `scheduler_route_backoff` table, which `oceanmail-station` also checks at its start.
+
+- A dial with no session, or a session that ends without completing and with no item stored in either direction, backs the peer off: `OCEANMAIL_ROUTE_BACKOFF_BASE_SECS` (default 60) after the first failure, doubling up to `OCEANMAIL_ROUTE_BACKOFF_CAP_SECS` (default 3600). These are `StationPolicy` settings ([STATION_POLICY_DEFAULTS.md](STATION_POLICY_DEFAULTS.md)), read from the environment; there is no flag for them.
+- A session that completes, or in which any item got custody `Stored`, clears the peer's backoff. A local failure (store I/O, a queue that can't be read, no TNC data port) changes nothing.
+- A peer that is backing off is skipped, and the log says so once: `call PEER: backing off, retry in Ns`.
+- Each change is saved before the next call. A restart keeps what is owed, and the time the Station was stopped does not count towards it.
+- If the stored state can't be read back, the Station places no calls of its own and still answers calls from its peers. A database that can't be opened stops start-up with an error naming `--state-db`.
+- Calls the Station answers are not recorded.
+
+**Default: off.** Without `--state-db`, every due call is placed, as before. The start-up log says which: `route admission: on, N peer(s) on record, M backing off (PATH)`, `route admission: state unknown (...): no automatic calls; inbound calls are still answered`, or `route admission: off (no --state-db): every due call is placed`. Turning it on in the package (`OCP_OPTS="--state-db /var/lib/oceanmail-station/station.db"`) needs the `oceanmail-ocp` service to have write access to that database.
+
+Tests: `tests/ocp_station_routes.rs` runs the real `station` process against a fake TNC that never connects. With `--state-db`, a peer whose dial failed is not dialled again over several idle passes, a restart on the same database keeps that, and a store with an unreadable row places no call. Without `--state-db`, the same peer is dialled again at every pass. `ocp_scheduler`'s unit tests cover the outcome mapping.
+
 ## Forward error correction crate (station #371)
 
 OCP 0.3 FEC uses Reed-Solomon erasure coding from the `reed-solomon-simd` crate (Leopard-RS algorithm, GF(2^16), O(n log n)), chosen in the squad-ops proposal `situation-room/proposals/fec-raptorq-replacement.md` (owner-approved) instead of RaptorQ, which the patent register bars. The crate is MIT AND BSD-3-Clause and is pinned exactly (`=3.1.0`, ADR-028 rule 2). The OCP encoder and decoder built on it are `ocp::fec` (below).
