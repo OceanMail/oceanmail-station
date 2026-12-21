@@ -2071,14 +2071,25 @@ impl Spool {
     /// cannot be written, the marker stays and the next pass tries again
     /// without handing the item over a second time. A crash between the
     /// record and the done marker writes the record twice.
+    ///
+    /// `handed_at` is when the hand-off began: the time of the durable
+    /// `.pending` marker, written just before sendmail and kept by the rename
+    /// to `.handed`. A record written on a later pass keeps that time, so
+    /// relay retention can still tie Postfix's onward copy to this hand-off
+    /// (Codex P2 on #624). `ts` stays the time the record was written.
     fn record_handed(&self, fp: &str, sender: &str, rcpts: &[String], msg: &[u8]) {
+        let mut rec = serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
+                                         "evidence": "handed_to_postfix"});
+        if let Some(at) = fs::metadata(self.delivered().join(format!("{fp}.handed")))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        {
+            rec["handed_at"] = serde_json::json!((at.as_millis() as f64) / 1000.0);
+        }
         let recorded = try_jlog(
             &self.state().join("handed-to-postfix.jsonl"),
-            with_message_id(
-                serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
-                                   "evidence": "handed_to_postfix"}),
-                message_id(msg),
-            ),
+            with_message_id(rec, message_id(msg)),
         );
         if recorded.is_err() {
             log(
@@ -3438,7 +3449,8 @@ struct RelayHandOff {
     sender: String,
     /// Recipients handed over, lowercase.
     rcpts: BTreeSet<String>,
-    /// When it was handed over (the record's `ts`, Unix seconds).
+    /// When it was handed over (the record's `handed_at`, or its `ts` when
+    /// it has none; Unix seconds).
     at: f64,
 }
 
@@ -3460,7 +3472,7 @@ fn relay_hand_offs(spool: &Spool) -> std::io::Result<HashMap<String, Vec<RelayHa
             v["message_id"].as_str(),
             v["sender"].as_str(),
             v["rcpts"].as_array(),
-            v["ts"].as_f64(),
+            v["handed_at"].as_f64().or_else(|| v["ts"].as_f64()),
         ) else {
             continue;
         };
@@ -3653,6 +3665,7 @@ fn relay_retention_sweep(
             .filter(|a| matches!(a, RetentionAction::Delete(_))),
     );
     let mut done = Vec::new();
+    let mut log_dir_synced = false;
     for action in actions {
         let RetentionAction::Delete(fp) = action else {
             continue;
@@ -3689,6 +3702,14 @@ fn relay_retention_sweep(
             // The record first: a copy is never deleted without it. A crash
             // between the two records it again at the next sweep.
             try_jlog(&spool.state().join("relay-retention.jsonl"), rec)?;
+            // The first record of a sweep may have created the log: its
+            // directory entry is made durable before any copy goes, so a
+            // power cut cannot keep the deletion and lose the log (Codex P2
+            // on #624). Once per sweep is enough.
+            if !log_dir_synced {
+                fs::File::open(spool.state())?.sync_all()?;
+                log_dir_synced = true;
+            }
             match fs::remove_file(&copy.path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -6837,6 +6858,15 @@ mod handoff_evidence_tests {
         assert!(f.marker(&format!("{fp}.handed")).is_file());
         assert!(!f.marker(&fp).exists());
         assert!(!f.marker(&format!("{fp}.pending")).exists());
+        // The record written later keeps the hand-off's own time, the
+        // marker's (Codex P2 on #624): here an hour before the write.
+        let began = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(f.marker(&format!("{fp}.handed")))
+            .unwrap()
+            .set_modified(began)
+            .unwrap();
         fs::remove_dir(&log_path).unwrap();
         f.pass().await;
         f.pass().await;
@@ -6844,6 +6874,10 @@ mod handoff_evidence_tests {
         assert_eq!(handed.len(), 1);
         assert_eq!(handed[0]["fp"], fp);
         assert_eq!(handed[0]["message_id"], "<m1@a.test>");
+        let began = began.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let at = handed[0]["handed_at"].as_f64().unwrap();
+        assert!((at - began).abs() < 0.01, "{at} vs {began}");
+        assert!(handed[0]["ts"].as_f64().unwrap() > at + 3000.0);
         assert_eq!(f.calls(), 1);
         assert!(f.marker(&fp).is_file());
         assert!(!f.marker(&format!("{fp}.handed")).exists());
@@ -8815,10 +8849,34 @@ mod relay_retention_store_tests {
         ));
         let copy = item("A@Away.test", "X@FAR.test", Some(id));
         let c = put(&sp.sent("testb"), &copy, old);
+        // A record written on a later pass (its `ts` after the copy was
+        // queued) still matches by the hand-off's own time, `handed_at`.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(sp.state().join("handed-to-postfix.jsonl"))
+            .unwrap()
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::json!({"fp": "01", "sender": "a@away.test",
+                        "rcpts": ["x@far.test"], "evidence": "handed_to_postfix",
+                        "message_id": "<retry@away.test>",
+                        "handed_at": (NOW - old - 2) as f64 + 0.5,
+                        "ts": (NOW - old + 3600) as f64})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let r = put(
+            &sp.sent("testb"),
+            &item("a@away.test", "x@far.test", Some("<retry@away.test>")),
+            old,
+        );
 
         let done = sweep(&sp, &mut NoWharfConfirmations);
-        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(done.len(), 2, "{done:?}");
         assert!(!sp.sent("testb").join(&c).exists());
+        assert!(!sp.sent("testb").join(&r).exists());
         for n in &names {
             assert!(sp.out("testb").join(n).exists(), "{n} must stay");
         }
