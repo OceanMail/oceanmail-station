@@ -623,6 +623,73 @@ class Ocp3b(unittest.TestCase):
         self.assertNotIn("OCP-3 (b)", md)
 
 
+
+class Ocp3Gate(unittest.TestCase):
+    """Station #623: with --gate-ocp3 the job fails on an OCP-3 FAIL, and
+    only on a FAIL. A missing seed is not a failure of the code under test."""
+
+    def gate(self, results, *extra):
+        with tempfile.TemporaryDirectory() as d:
+            for r in results:
+                with open(os.path.join(d, r["run_id"] + ".json"), "w") as f:
+                    json.dump(r, f)
+            return subprocess.run([sys.executable, os.path.join(HERE, "summarize.py"), d, "--gate-ocp3"]
+                                  + list(extra), capture_output=True, text=True)
+
+    def test_an_ocp3a_fail_exits_1_naming_the_seed_and_run(self):
+        runs = [ocp3a_run(s) for s in range(1, 10)] + [ocp3a_run(10, resent=512)]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("OCP-3 (a) in S0: 9 seed(s) pass, 1 fail: **FAIL**.", p.stderr)
+        self.assertIn("Failed: seed 10, logs in `/tmp/s0runs/%s/`" % runs[9]["run_id"], p.stderr)
+        self.assertIn("Gate OCP-3: **FAIL** (OCP-3 (a)). The job fails.", p.stderr)
+        # the Markdown on stdout is the same as without the flag
+        self.assertIn("**FAIL**: 512 bytes re-sent |", p.stdout)
+
+    def test_an_ocp3b_fail_exits_1(self):
+        runs = [ocp3b_run(s) for s in range(1, 5)] + [ocp3b_run(5, guard=(1, 0))]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("Failed: seed 5, logs in `/tmp/s0runs/%s/`" % runs[4]["run_id"], p.stderr)
+        self.assertIn("Gate OCP-3: **FAIL** (OCP-3 (b)). The job fails.", p.stderr)
+
+    def test_a_fail_with_a_pass_still_exits_1(self):
+        runs = [ocp3a_run(s) for s in range(1, 11)] + [ocp3b_run(1, fired=1)]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("OCP-3 (a) in S0: 10 seed(s) pass, 0 fail: **PASS**.", p.stderr)
+        self.assertIn("Gate OCP-3: **FAIL** (OCP-3 (b)).", p.stderr)
+
+    def test_insufficient_exits_0_with_its_line(self):
+        runs = [ocp3b_run(s) for s in (1, 2, 3)] + [ocp3b_run(4, late=2)]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("**INSUFFICIENT: no kept run for seed(s) 4, 5**.", p.stderr)
+        self.assertIn("Gate OCP-3: no FAIL (OCP-3 (b) INSUFFICIENT: no kept run for seed(s) 4, 5).", p.stderr)
+
+    def test_pass_exits_0(self):
+        runs = [ocp3a_run(s) for s in range(1, 11)] + [ocp3b_run(s) for s in range(1, 6)]
+        p = self.gate(runs)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Gate OCP-3: no FAIL (OCP-3 (a) PASS; OCP-3 (b) PASS).", p.stderr)
+
+    def test_no_run_in_the_scenario_exits_0(self):
+        p = self.gate([result("x", 0)])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Gate OCP-3: no run in the OCP-3 (a) or (b) scenario.", p.stderr)
+        self.assertNotIn("OCP-3 (a) in S0", p.stdout)
+
+    def test_without_the_flag_a_fail_exits_0(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = ocp3b_run(1, guard=(1, 0))
+            with open(os.path.join(d, r["run_id"] + ".json"), "w") as f:
+                json.dump(r, f)
+            p = subprocess.run([sys.executable, os.path.join(HERE, "summarize.py"), d],
+                               capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("**FAIL**.", p.stdout)
+        self.assertNotIn("Gate OCP-3:", p.stderr)
+
 class ItemsFromBinary(unittest.TestCase):
     """station #128: with --ocp-bin, a row says where its v2 bytes came from,
     the report labels modeled rows, and the round trip parses the queued item.
@@ -662,6 +729,69 @@ class ItemsFromBinary(unittest.TestCase):
         rows, summary, md = summarize.items_report([1])
         self.assertTrue(all(r["v2_source"] == "model" for r in rows))
         self.assertEqual(summary["small"]["v2_modeled"], summary["small"]["items"])
+
+
+class Cmp2Envelope(unittest.TestCase):
+    """station #550 (ruling A): CMP-2 leaves the item's envelope lines out
+    of the v2 side, keeps the magic line, and still reports the ratios with
+    the envelope."""
+
+    def test_envelope_is_the_from_and_rcpt_lines(self):
+        m = corpus.workload("small", 1)[0]
+        for version in (1, 2):
+            item = corpus.mail_item(m, version, "a@b.example", ("c@d.example", "e@f.example"))
+            self.assertEqual(summarize.envelope_bytes(item),
+                             len("from a@b.example\nrcpt c@d.example\nrcpt e@f.example\n"))
+        self.assertEqual(summarize.envelope_bytes(corpus.mail_item(m, 2, None, ("c@d.example",))),
+                         len("from <>\nrcpt c@d.example\n"))
+
+    def test_rows_and_summary_carry_both_ratios(self):
+        rows, summary, md = summarize.items_report([1])
+        env = len("from %s\n" % corpus.ITEM_SENDER) + sum(len("rcpt %s\n" % r) for r in corpus.ITEM_RCPTS)
+        for r in rows:
+            self.assertEqual(r["envelope_bytes"], env)
+            self.assertAlmostEqual(r["v2_less_envelope_over_uuxcomp"],
+                                   (r["v2_item_bytes"] - env) / r["uuxcomp_like_bytes"])
+            self.assertAlmostEqual(r["v2_less_envelope_over_like_for_like"],
+                                   (r["v2_item_bytes"] - env) / r["like_for_like_bytes"])
+            self.assertLess(r["v2_less_envelope_over_uuxcomp"], r["v2_over_uuxcomp"])
+        small = [r for r in rows if r["workload"] == "small"]
+        s = summary["small"]
+        self.assertEqual(s["max_v2_less_envelope_over_uuxcomp"],
+                         max(r["v2_less_envelope_over_uuxcomp"] for r in small))
+        self.assertEqual(s["max_v2_over_uuxcomp"], max(r["v2_over_uuxcomp"] for r in small))
+        self.assertEqual(s["mean_envelope_bytes"], env)
+        self.assertIn("| v2 - envelope / uuxcomp_like max | CMP-2 (<= 105%) |", md)
+        self.assertIn("| with envelope: v2 / uuxcomp_like max | with envelope: v2 / like-for-like max |", md)
+        self.assertIn("| of which envelope |", md)
+
+    def test_the_bar_applies_without_the_envelope(self):
+        # Items 1% over the baseline once their envelope is left out, and far
+        # over it with the envelope: CMP-2 passes, the old ratio is reported.
+        def rows(seeds, ocp_bin=None):
+            out = []
+            for i, w in enumerate(("small", "medium")):
+                v2, env = 400, 80
+                base = (v2 - env) / 1.01
+                out.append({
+                    "workload": w, "seed": 1, "index": i, "message_bytes": 900,
+                    "v1_item_bytes": 1000, "v2_item_bytes": v2, "v2_source": "model",
+                    "queued_item_bytes": v2, "queued_version": 2,
+                    "uuxcomp_like_bytes": base, "v2_over_uuxcomp": v2 / base,
+                    "like_for_like_bytes": base, "v2_over_like_for_like": v2 / base,
+                    "envelope_bytes": env,
+                    "v2_less_envelope_over_uuxcomp": (v2 - env) / base,
+                    "v2_less_envelope_over_like_for_like": (v2 - env) / base,
+                    "item_header_bytes": env + 18, "kept_headers_bytes": 0, "other_bytes": 0,
+                    "xz_container_bytes": 60, "round_trip_ok": True})
+            return out
+
+        with mock.patch.object(summarize, "item_sizes", rows):
+            _, summary, md = summarize.items_report([1])
+        self.assertIn("| small | 1 | 1 | 1000.0 | 400.0 | 400.0 | 60.0% | pass | 1.010 | pass | 1.010 | pass "
+                      "| 1.262 | 1.262 | pass |", md)
+        self.assertNotIn("**MISS**", md)
+        self.assertGreater(summary["small"]["max_v2_over_uuxcomp"], summarize.CMP2_BAR)
 
 
 if __name__ == "__main__":
