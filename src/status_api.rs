@@ -205,7 +205,10 @@ async fn link_summary(
     let ocp_dir = state.ocp_state_dir.clone();
     let ocp = blocking(move || Ok(scan_ocp_spool(&ocp_dir))).await?;
     let radio = state.radio.read().await.clone();
+    let stale = radio.stale_at(now);
     let mut radio = serde_json::to_value(&radio).map_err(|_| StatusError::Unavailable)?;
+    // Station #635: computed when read, so a stopped observer shows.
+    radio["stale"] = json!(stale);
     let age = radio["last_snapshot"]["observed_at_unix"]
         .as_i64()
         .map(|at| now.saturating_sub(at));
@@ -1958,6 +1961,7 @@ mod tests {
         let value = body(response).await;
         assert_eq!(value["radio"]["observer"], "not_configured");
         assert_eq!(value["radio"]["last_snapshot_age_seconds"], Value::Null);
+        assert_eq!(value["radio"]["stale"], false);
         assert_eq!(value["transport_recorder_present"], false);
         assert!(value["remote_systems"].as_array().unwrap().is_empty());
 
