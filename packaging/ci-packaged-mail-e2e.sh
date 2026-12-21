@@ -847,9 +847,13 @@ inb systemctl start oceanmail-station.service
 printf 'PASS: oceanmail-station-doctor passes a working Station and fails a broken one\n'
 
 # The size limit enqueue reads (station #261): unset, a valid limit, and a bad
-# value that makes enqueue defer all mail. The packaged file leaves it unset.
-grep -q '^OK    no size limit for mail queued for OCP' "$EV/doctor-testa.txt" \
-    || fail "doctor did not report the unset OCP_ENQUEUE_MAX_ITEM_BYTES"
+# value that makes enqueue defer all mail. The packaged file leaves it unset,
+# so the named defaults apply (station #640): 256 KiB radio maximum, warning
+# over 64 KiB.
+grep -q '^OK    mail for peers over 262144 bytes (as queued) is bounced to its sender as Internet-only (the default' \
+    "$EV/doctor-testa.txt" || fail "doctor did not report the default OCP_ENQUEUE_MAX_ITEM_BYTES"
+grep -q '^OK    mail for peers over 65536 bytes (as queued) is queued with a warning (the default' \
+    "$EV/doctor-testa.txt" || fail "doctor did not report the default OCP_ENQUEUE_WARN_ITEM_BYTES"
 ina cp -p /etc/default/oceanmail-ocp /etc/default/oceanmail-ocp.e2e-saved
 ina sh -ec 'printf "OCP_ENQUEUE_MAX_ITEM_BYTES=\"65536\"\n" >>/etc/default/oceanmail-ocp'
 ina oceanmail-station-doctor >"$EV/doctor-testa-limit.txt" 2>&1 \
