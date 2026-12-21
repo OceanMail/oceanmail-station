@@ -88,25 +88,18 @@ enqueue_limit() {
 }
 
 # The --state-db PATH in OCP_OPTS of settings file $1, as the link's unit
-# gets it: the last assignment wins, one pair of matching quotes is
-# stripped, and the value is split into words as systemd splits $OCP_OPTS.
-# Prints nothing when --state-db is not given (route admission off).
+# gets it: the last assignment wins and one pair of matching quotes around
+# the value is stripped (EnvironmentFile=), then the value is split into
+# words with quotes respected and removed, as systemd splits $OCP_OPTS on
+# the ExecStart= line (xargs follows the same quoting). The last --state-db
+# wins, as in the link's own option parsing. Prints nothing when
+# --state-db is not given (route admission off).
 state_db() {
     opts="$(sed -n 's/^[[:space:]]*OCP_OPTS=//p' "$1" 2>/dev/null | tail -n 1 \
         | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
-    db=""
-    set -f
-    # shellcheck disable=SC2086 # split into words, as the unit's $OCP_OPTS is.
-    set -- $opts
-    set +f
-    while [ $# -gt 0 ]; do
-        if [ "$1" = --state-db ] && [ $# -ge 2 ]; then
-            db="$2"
-            shift
-        fi
-        shift
-    done
-    printf '%s' "$db"
+    [ -n "$opts" ] || return 0
+    printf '%s\n' "$opts" | xargs -n 1 printf '%s\n' 2>/dev/null \
+        | awk 'prev == "--state-db" { db = $0 } { prev = $0 } END { printf "%s", db }'
 }
 
 # Read-only checks that the radio chain is wired together: rigctld answers,
