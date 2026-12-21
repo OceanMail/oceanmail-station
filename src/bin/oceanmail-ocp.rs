@@ -3492,32 +3492,62 @@ fn relay_hand_offs(spool: &Spool) -> std::io::Result<HashMap<String, Vec<RelayHa
     Ok(map)
 }
 
-/// Whether an onward item is the relay copy of one of this Station's
-/// hand-offs: the same Message-ID, the same envelope sender, recipients that
-/// all were in that hand-off (Postfix may split them by next hop), and
-/// queued onward no earlier than the hand-off. A Message-ID alone is only a
-/// correlation key: a message written or resubmitted here may reuse one.
-fn is_relay_copy(
+/// How an onward item compares with this Station's relay hand-offs. It is
+/// the relay copy of one with the same Message-ID, the same envelope
+/// sender, recipients that all were in that hand-off (Postfix may split
+/// them by next hop), and queued onward no earlier than the hand-off. A
+/// Message-ID alone is only a correlation key: a message written or
+/// resubmitted here may reuse one.
+#[derive(Debug, PartialEq, Eq)]
+enum RelayMatch {
+    /// The relay copy of a hand-off: retention applies.
+    Copy,
+    /// It matches a hand-off by Message-ID, sender and recipients, but was
+    /// queued onward before that hand-off's time, so it is kept (station
+    /// #634). A record with no `handed_at` written on a later pass is one
+    /// way to get here.
+    TooEarly,
+    /// No hand-off matches it.
+    NotACopy,
+}
+
+fn relay_match(
     hand_offs: &HashMap<String, Vec<RelayHandOff>>,
     message_id: Option<&str>,
     sender: &str,
     rcpts: &[String],
     enqueued_at: u64,
-) -> bool {
+) -> RelayMatch {
     let Some(list) = message_id.and_then(|id| hand_offs.get(id)) else {
-        return false;
+        return RelayMatch::NotACopy;
     };
     let sender = sender.to_ascii_lowercase();
-    list.iter().any(|h| {
-        h.sender == sender
-            && !rcpts.is_empty()
-            && rcpts
+    let mut too_early = false;
+    for h in list {
+        if h.sender != sender
+            || rcpts.is_empty()
+            || !rcpts
                 .iter()
                 .all(|r| h.rcpts.contains(&r.to_ascii_lowercase()))
-            // `enqueued_at` is whole seconds; the record's time has millis.
-            && h.at <= enqueued_at as f64 + 1.0
-    })
+        {
+            continue;
+        }
+        // `enqueued_at` is whole seconds; the record's time has millis.
+        if h.at <= enqueued_at as f64 + 1.0 {
+            return RelayMatch::Copy;
+        }
+        too_early = true;
+    }
+    if too_early {
+        RelayMatch::TooEarly
+    } else {
+        RelayMatch::NotACopy
+    }
 }
+
+/// Onward items this process has logged as kept because only the time test
+/// failed (station #634): one line per item, not one per sweep.
+static KEPT_TOO_EARLY: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
 
 /// Station #117 (gate STO-4, OMail object spec §7): apply relay retention to
 /// the relay copies this Station holds for someone else, at time `now`
@@ -3541,7 +3571,7 @@ fn is_relay_copy(
 ///   `handed-to-postfix.jsonl` after receiving it over OCP: same Message-ID,
 ///   same envelope sender, its recipients all in that hand-off (which had
 ///   no local recipient), queued no earlier than the hand-off
-///   ([`is_relay_copy`]). So mail written or resubmitted here is not taken
+///   ([`relay_match`]). So mail written or resubmitted here is not taken
 ///   for relay mail by its Message-ID alone. An item with no Message-ID is
 ///   kept.
 ///
@@ -3626,17 +3656,35 @@ fn relay_retention_sweep(
         };
         let local_sender = addr_domain(&sender).is_some_and(|d| spool.policy.local.contains(&d));
         let message_id = message_id(&msg);
-        let relayed = !local_sender
-            && !spool.policy.has_local_rcpt(&rcpts)
-            && is_relay_copy(
-                &hand_offs,
-                message_id.as_deref(),
-                &sender,
-                &rcpts,
-                enqueued_at,
-            );
-        if !relayed {
+        if local_sender || spool.policy.has_local_rcpt(&rcpts) {
             continue;
+        }
+        match relay_match(
+            &hand_offs,
+            message_id.as_deref(),
+            &sender,
+            &rcpts,
+            enqueued_at,
+        ) {
+            RelayMatch::Copy => {}
+            RelayMatch::NotACopy => continue,
+            RelayMatch::TooEarly => {
+                let first = KEPT_TOO_EARLY
+                    .lock()
+                    .map(|mut k| k.insert(path.clone()))
+                    .unwrap_or(false);
+                if first {
+                    log(
+                        "station",
+                        &format!(
+                            "relay retention: keeping {peer} {place}/{name}: it matches a relay \
+                             hand-off by Message-ID, sender and recipients, but was queued \
+                             before the hand-off's recorded time"
+                        ),
+                    );
+                }
+                continue;
+            }
         }
         let fp = oceanmail_station::ocp::wire::fingerprint(&data);
         let received = Timestamp(enqueued_at);
@@ -8880,6 +8928,53 @@ mod relay_retention_store_tests {
         for n in &names {
             assert!(sp.out("testb").join(n).exists(), "{n} must stay");
         }
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #634: an item that matches a hand-off by Message-ID, sender
+    /// and recipients but was queued before the hand-off's time is kept, and
+    /// noted (logged) once, not at every sweep.
+    #[test]
+    fn a_copy_failing_only_the_time_test_is_kept_and_noted_once() {
+        let sp = spool("too-early", Some("here.test"));
+        let old = 10 * DAY;
+        handed_as(
+            &sp,
+            "<e@away.test>",
+            "a@away.test",
+            &["x@far.test"],
+            NOW - old + 60,
+        );
+        let early = put(
+            &sp.out("testb"),
+            &item("a@away.test", "x@far.test", Some("<e@away.test>")),
+            old,
+        );
+        let other = put(
+            &sp.out("testb"),
+            &item("b@away.test", "x@far.test", Some("<e@away.test>")),
+            old,
+        );
+        let path = sp.out("testb").join(&early);
+        let noted = |p: &Path| KEPT_TOO_EARLY.lock().unwrap().contains(p);
+        assert!(sweep(&sp, &mut NoWharfConfirmations).is_empty());
+        assert!(path.exists());
+        assert!(noted(&path), "kept for the time test only: noted");
+        assert!(
+            !noted(&sp.out("testb").join(&other)),
+            "another sender is not a near match"
+        );
+        assert!(sweep(&sp, &mut NoWharfConfirmations).is_empty());
+        assert!(path.exists());
+        assert_eq!(
+            KEPT_TOO_EARLY
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.starts_with(&sp.root))
+                .count(),
+            1
+        );
         let _ = fs::remove_dir_all(&sp.root);
     }
 
