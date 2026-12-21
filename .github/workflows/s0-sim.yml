@@ -74,7 +74,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: NumPy (s0sim, imported by test_profile_change.py)
@@ -93,7 +93,7 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 120 }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build pinned toolchain (Mercury, channel model)
@@ -146,7 +146,7 @@ jobs:
       - name: Summarize
         if: always()
         run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: s0-smoke-results
@@ -192,7 +192,7 @@ jobs:
         shard: [0, 1]
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build pinned toolchain
@@ -223,7 +223,7 @@ jobs:
           echo "S0RES-BEGIN"
           sudo tar czf - -C "$RUNNER_TEMP/s0res" . | base64 -w 76
           echo "S0RES-END"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: s0-matrix-${{ matrix.profile }}-${{ matrix.shard }}
@@ -240,7 +240,7 @@ jobs:
         seed: [1, 2, 3]
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build pinned toolchain
@@ -271,7 +271,7 @@ jobs:
           echo "S0RES-BEGIN"
           sudo tar czf - -C "$RUNNER_TEMP/s0res" . | base64 -w 76
           echo "S0RES-END"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: s0-c4-guard-poor-attach-s${{ matrix.seed }}
@@ -294,7 +294,7 @@ jobs:
         peer_auth: ${{ fromJSON(inputs.c4_peer_auth != '' && inputs.c4_peer_auth || '["-"]') }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Skip peer-auth cells for non-Rust implementations
@@ -441,7 +441,7 @@ jobs:
           echo "S0RES-BEGIN"
           sudo tar czf - -C "$RUNNER_TEMP/s0res" --exclude='logs-*' . | base64 -w 76
           echo "S0RES-END"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: s0-c4-rust-${{ matrix.impl }}-${{ strategy.job-index }}
