@@ -380,7 +380,16 @@ _CTL_LINE = re.compile(r"^(\d+(?:\.\d+)?) (up|down) (.*)$")
 _TNC_CONNECTED = re.compile(r"^\[ocp tnc (\d\d):(\d\d):(\d\d(?:\.\d+)?)\] CONNECTED ")
 _SEND_LINE = re.compile(r"\[ocp-rs send [^]]*\] (.*?): version (None|Some\(\((\d+), (\d+)\)\)) .*"
                         r" progress_rx=(\d+) .* progress_tx=(\d+) rc=")
+_RECV_LINE = re.compile(r"\[ocp-rs recv [^]]*\] peer .* progress_tx=(\d+) \|")
+_TIMELINE = re.compile(r" timeline: (.*)$")
+_MARK = re.compile(r"(\S+)@(\d+(?:\.\d+)?)s")
 TURNAROUND_LIMIT = 5
+# Station #646: a PROGRESS send (a "progress@" timeline mark, seconds after
+# the side's TNC CONNECTED line, 0.1 s steps) starts the turn of the BUFFER
+# rise that follows it within PROGRESS_RISE_S. PROGRESS_SLACK_S covers the
+# mark's rounding and the gap between the CONNECTED line and session start.
+PROGRESS_RISE_S = 2.0
+PROGRESS_SLACK_S = 0.5
 
 
 def _ctl_events(path):
@@ -394,6 +403,31 @@ def _ctl_events(path):
             if m:
                 out.append((float(m.group(1)), m.group(2), m.group(3).strip()))
     return out
+
+
+def _timeline(line):
+    """[(mark, seconds after session start)] from a session-summary line."""
+    m = _TIMELINE.search(line)
+    return [(k, float(x)) for k, x in _MARK.findall(m.group(1))] if m else []
+
+
+def _buffer_before(events, t):
+    """This side's last BUFFER value reported before epoch t, None when
+    there is none since its last CONNECTED or DISCONNECTED."""
+    v = None
+    for e, d, ln in events:
+        if e >= t:
+            break
+        if d != "down":
+            continue
+        if ln.startswith("CONNECTED") or ln == "DISCONNECTED":
+            v = None
+        elif ln.startswith("BUFFER "):
+            try:
+                v = int(ln.split()[1])
+            except (IndexError, ValueError):
+                continue
+    return v
 
 
 def _turn_starts(events):
@@ -438,9 +472,10 @@ def _caller_windows(events):
 
 
 def _caller_sessions(sender_logs):
-    """[(seconds_of_day_utc, end, version, progress_frames)] per Rust caller
-    session, from the sender logs: the time of its TNC CONNECTED line and its
-    session-summary line. A Python caller logs neither."""
+    """[(seconds_of_day_utc, end, version, progress_frames, progress_received,
+    progress_sent, timeline)] per Rust caller session, from the sender logs:
+    the time of its TNC CONNECTED line and its session-summary line. A
+    Python caller logs neither."""
     out = []
     for p in sender_logs:
         if not os.path.exists(p):
@@ -455,8 +490,86 @@ def _caller_sessions(sender_logs):
                 m = _SEND_LINE.search(ln)
                 if m and sod is not None:
                     ver = "%s.%s" % (m.group(3), m.group(4)) if m.group(3) else None
-                    out.append((sod, m.group(1), ver, int(m.group(5)) + int(m.group(6))))
+                    rx, tx = int(m.group(5)), int(m.group(6))
+                    out.append((sod, m.group(1), ver, rx + tx, rx, tx, _timeline(ln)))
                     sod = None
+    return out
+
+
+def _responder_sessions(listener_logs):
+    """[(seconds_of_day_utc, progress_sent, timeline)] per Rust responder
+    session (station #646), from its listener logs: the time of its TNC
+    CONNECTED line and its session-summary line."""
+    out = []
+    for p in listener_logs:
+        if not os.path.exists(p):
+            continue
+        sod = None
+        with open(p, errors="replace") as f:
+            for ln in f:
+                m = _TNC_CONNECTED.search(ln)
+                if m:
+                    sod = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                    continue
+                m = _RECV_LINE.search(ln)
+                if m and sod is not None:
+                    out.append((sod, int(m.group(1)), _timeline(ln)))
+                    sod = None
+    return out
+
+
+def _progress_turns(start, end, runs, sends, events, starts):
+    """Station #646: the turn each PROGRESS send went out in. `runs` are the
+    session's [(epoch, side)] run starts, `sends` its [(epoch, side,
+    later_marks)] PROGRESS sends (`later_marks`: that side's other timeline
+    marks after the send, as epochs), `events` and `starts` each side's
+    control-transcript events and BUFFER rises.
+
+    A send is in the turn of its side's BUFFER rise from 0 within
+    PROGRESS_RISE_S after it. It opens that turn (`own_turn`) when the rise
+    starts a new run. A send while its side's buffer still holds bytes goes
+    in that side's current turn. Otherwise no turn is found (`turn` None).
+    An opened turn is `progress_only` when the side enters no other phase
+    from the send until the next run starts (or the call ends): while it
+    receives ITEMs a side writes nothing but PROGRESS (ocp session.rs
+    receive_items), so such a turn carries PROGRESS and nothing else."""
+    out = []
+    for p, side, later in sends:
+        lo = p - PROGRESS_SLACK_S
+        rise = next((t for t in starts[side] if lo <= t <= p + PROGRESS_RISE_S and start <= t <= end), None)
+        k = None
+        if rise is not None:
+            k = max(i for i, (t, _) in enumerate(runs) if t <= rise)
+        elif (_buffer_before(events[side], lo) or 0) > 0:
+            k = max((i for i, (t, sd) in enumerate(runs) if t <= p + PROGRESS_SLACK_S and sd == side),
+                    default=None)
+        own = rise is not None and k is not None and runs[k] == (rise, side)
+        nxt = runs[k + 1][0] if k is not None and k + 1 < len(runs) else end
+        only = own and not any(p <= m < nxt - PROGRESS_SLACK_S for m in later)
+        out.append({"at": round(p - start, 1), "side": side, "turn": None if k is None else k + 1,
+                    "own_turn": own, "progress_only": only})
+    return out
+
+
+def _sends(timeline, side, epoch):
+    """[(epoch, side, later_marks)] for each PROGRESS mark on one side's
+    timeline; `later_marks` are the epochs of its other marks after it."""
+    out = []
+    for i, (k, x) in enumerate(timeline):
+        if k == "progress":
+            out.append((epoch(x), side, [epoch(y) for kk, y in timeline[i + 1:] if kk != "progress"]))
+    return out
+
+
+def _runs_without(runs, drop):
+    """How many runs are left when the runs numbered (from 0) in `drop` are
+    taken out and the same side's runs on either side of them join."""
+    out, last = 0, None
+    for i, (_, side) in enumerate(runs):
+        if i in drop or side == last:
+            continue
+        out += 1
+        last = side
     return out
 
 
@@ -503,7 +616,7 @@ def guard_timeouts(caller_logs, responder_logs):
     return out
 
 
-def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
+def turnarounds(caller_ctl, responder_ctl, sender_logs=(), listener_logs=()):
     """Station #331 (gate OCP-5): the radio turnarounds of every call from
     the caller node to the responder node, from both TNC control transcripts.
 
@@ -517,32 +630,66 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
     case when the responder's transcript is missing or shows no session
     during the call, when one side's turns are not seen in it, when a Rust
     caller session has no call in the caller's transcript, and when a
-    session is over five with PROGRESS frames: the transcripts do not say
-    which turn a PROGRESS went out in, so neither PASS nor FAIL is shown.
-    In S0 runs so far PROGRESS has ridden inside Mercury's ARQ turns."""
+    session is over five with a PROGRESS frame whose turn is not found.
+
+    Station #646: each PROGRESS frame is placed in a turn from its send time
+    on the sender's timeline (the caller's sender logs, the responder's
+    `listener_logs`): `progress_turns`, see `_progress_turns`. A turn that
+    carries PROGRESS and nothing else is the reverse turn ocp-draft §7.3
+    prices separately ("each PROGRESS costs a short reverse turn"), not one
+    of §7.2's five, so `turnarounds_without_progress` counts the session
+    without such turns, and a session over five with PROGRESS is decided on
+    that count. A PROGRESS frame with no turn found (no send time logged,
+    no responder summary, no BUFFER rise after it) keeps such a session
+    INSUFFICIENT."""
     c_ev, r_ev = _ctl_events(caller_ctl), _ctl_events(responder_ctl)
     c_starts, r_starts = _turn_starts(c_ev), _turn_starts(r_ev)
     starts = sorted([(t, "caller") for t in c_starts] + [(t, "responder") for t in r_starts])
     r_windows = _connected_windows(r_ev)
     rust = _caller_sessions(sender_logs)
+    r_rust = _responder_sessions(listener_logs)
     sessions, sods = [], []
     for start, end, bye in _caller_windows(c_ev):
-        runs, last, run_starts = 0, None, []
+        runs, last, run_starts, run_abs = 0, None, [], []
         for t, side in starts:
             if start <= t <= end and side != last:
                 runs += 1
                 last = side
                 run_starts.append([round(t - start, 2), side])
+                run_abs.append((t, side))
         # turn_starts: [seconds after CONNECTED, side] of each run (station #330)
         s = {"turnarounds": runs, "turn_starts": run_starts, "caller_disconnected": bye, "end": None,
-             "version": None, "progress": None, "check": None, "reason": None}
+             "version": None, "progress": None, "progress_turns": [], "turnarounds_without_progress": None,
+             "check": None, "reason": None}
         sod = time.gmtime(start)
         sod = sod.tm_hour * 3600 + sod.tm_min * 60 + sod.tm_sec + (start % 1)
-        for i, (r_sod, r_end, r_ver, r_prog) in enumerate(rust):
+
+        def at(x):
+            # a time of day in the logs as an epoch near this call
+            return start + ((x - sod + 43200) % 86400 - 43200)
+        sends, unplaced = [], 0
+        for i, (r_sod, r_end, r_ver, r_prog, c_rx, c_tx, c_tl) in enumerate(rust):
             if abs((r_sod - sod + 43200) % 86400 - 43200) <= 1.0:
                 s.update(end=r_end, version=r_ver, progress=r_prog)
                 del rust[i]
+                sends += _sends(c_tl, "caller", lambda x, r_sod=r_sod: at(r_sod + x))
+                unplaced += max(0, c_tx - sum(1 for k, _ in c_tl if k == "progress"))
+                # the responder's session: its CONNECTED within this call
+                j = next((j for j, x in enumerate(r_rust) if start - 5 <= at(x[0]) <= end + 5), None)
+                if j is None:
+                    unplaced += c_rx
+                else:
+                    x_sod, r_tx, r_tl = r_rust.pop(j)
+                    sends += _sends(r_tl, "responder", lambda x, x_sod=x_sod: at(x_sod + x))
+                    unplaced += max(0, r_tx - sum(1 for k, _ in r_tl if k == "progress"))
                 break
+        sends.sort()
+        pt = _progress_turns(start, end, run_abs, sends, {"caller": c_ev, "responder": r_ev},
+                             {"caller": c_starts, "responder": r_starts})
+        s["progress_turns"] = pt
+        unplaced += sum(1 for x in pt if x["turn"] is None)
+        s["turnarounds_without_progress"] = _runs_without(
+            run_abs, {x["turn"] - 1 for x in pt if x["progress_only"]})
         if s["end"] == "complete" and s["version"] not in (None, "0.1"):
             # Mercury reports CONNECTED to the two sides a few seconds apart.
             answered = any(a <= end + 5 and b >= start - 5 for a, b in r_windows)
@@ -554,22 +701,22 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
                 s["reason"] = "no caller turn seen"
             elif not any(start - 5 <= t <= end for t in r_starts):
                 s["reason"] = "no responder turn seen"
-            elif runs > TURNAROUND_LIMIT and s["progress"]:
-                s["reason"] = "over %d with PROGRESS, whose turn is not identified" % TURNAROUND_LIMIT
+            elif runs > TURNAROUND_LIMIT and s["progress"] and unplaced:
+                s["reason"] = "over %d with %d PROGRESS frame(s) not matched to a turn" % (TURNAROUND_LIMIT, unplaced)
             if s["reason"]:
                 s["check"] = "INSUFFICIENT"
             else:
-                s["check"] = "PASS" if runs <= TURNAROUND_LIMIT else "FAIL"
+                s["check"] = "PASS" if s["turnarounds_without_progress"] <= TURNAROUND_LIMIT else "FAIL"
         sessions.append(s)
         sods.append(sod)
     # A whole Rust session with no call in the caller's transcript. It goes
     # in its place by time of day, not at the end: resume_wait() matches
     # captures to these sessions by position.
-    for r_sod, r_end, r_ver, r_prog in rust:
+    for r_sod, r_end, r_ver, r_prog, _, _, _ in rust:
         if r_end == "complete" and r_ver not in (None, "0.1"):
             sessions.append({"turnarounds": None, "turn_starts": [], "caller_disconnected": None, "end": r_end,
-                             "version": r_ver,
-                             "progress": r_prog, "check": "INSUFFICIENT",
+                             "version": r_ver, "progress": r_prog, "progress_turns": [],
+                             "turnarounds_without_progress": None, "check": "INSUFFICIENT",
                              "reason": "no call in the caller transcript"})
             sods.append(r_sod)
     if sods:
@@ -581,7 +728,7 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=()):
     return {"limit": TURNAROUND_LIMIT, "sessions": sessions, "checked": len(checked),
             "failed": sum(1 for s in checked if s["check"] == "FAIL"),
             "insufficient": sum(1 for s in checked if s["check"] == "INSUFFICIENT"),
-            "max_checked": max((s["turnarounds"] for s in decided), default=None)}
+            "max_checked": max((s["turnarounds_without_progress"] for s in decided), default=None)}
 
 
 def pc_share(f):
@@ -1272,7 +1419,8 @@ def main():
                 os.path.join(run_dir, "tnc-%s-ctl.log" % names[h]),
                 os.path.join(run_dir, "tnc-%s-ctl.log" % names[h + 1]),
                 [os.path.join(dirs[names[h]], f) for f in sorted(os.listdir(dirs[names[h]]))
-                 if f.startswith("sender-%d-" % h) and f.endswith(".log")])
+                 if f.startswith("sender-%d-" % h) and f.endswith(".log")],
+                [os.path.join(dirs[names[h + 1]], "listener.log")])
             for h in range(len(names) - 1)}
         # Station #330: what the watched hop's resumes waited before the ITEM
         # turn (`rp` is that hop's receiver: N1 unless --drop-hop)

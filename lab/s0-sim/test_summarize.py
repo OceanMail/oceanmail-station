@@ -252,6 +252,20 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual(rows[0]["turnarounds_max"], "7")
         self.assertIn("2 checked session(s), 1 over 5 turnarounds, 1 not decided: **FAIL**.", md)
 
+    def test_progress_only_turns_are_not_counted(self):
+        # station #646: seven runs, two of them a PROGRESS-only turn and the
+        # rejoined run after it; the gate counts five
+        s = session(7, progress=1, reason="")
+        s.update(turnarounds_without_progress=5, check="PASS", reason=None)
+        r = result("c4-delay-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [s, session(5)]}}
+        md, rows = self.run_summarize([r])
+        self.assertIn("| c4-delay-rs | N0-N1 | 1 | 0.2 | complete | 7 (5 without PROGRESS-only turns) | 1 | PASS | – |",
+                      md)
+        self.assertIn("| c4-delay-rs | N0-N1 | 2 | 0.2 | complete | 5 | 0 | PASS | – |", md)
+        self.assertEqual(rows[0]["turnarounds_max"], "5")
+        self.assertIn("**PASS**", md)
+
     def test_dropped_and_0_1_sessions_are_not_checked(self):
         r = result("c4-drop-rs", 0)
         r["turnarounds"] = {"N0-N1": {"sessions": [session(3, end="link closed in phase items"),
