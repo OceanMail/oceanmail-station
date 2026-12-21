@@ -432,24 +432,58 @@ def _buffer_before(events, t):
     return v
 
 
-def _turn_starts(events):
-    """Epochs at which this side's BUFFER rose from 0 (or from no report)."""
-    starts, prev = [], None
+# Station #676: with added delay Mercury reports "BUFFER 1" and "BUFFER 0" in
+# the same millisecond with no OCP write behind it: no OCP frame is shorter
+# than 2 bytes (type and length), and the peer's capture parses with no
+# stray byte. Such a blip, a rise below MIN_OCP_FRAME back to 0 within
+# BLIP_S, starts no turn.
+MIN_OCP_FRAME = 2
+BLIP_S = 0.001
+
+
+def _buffer_reports(events):
+    """[(epoch, value or None)] of this side's "down" BUFFER reports, None
+    at a CONNECTED or DISCONNECTED (no report since)."""
+    out = []
     for t, d, ln in events:
         if d != "down":
             continue
         if ln.startswith("CONNECTED") or ln == "DISCONNECTED":
-            prev = None
-            continue
-        if ln.startswith("BUFFER "):
+            out.append((t, None))
+        elif ln.startswith("BUFFER "):
             try:
-                v = int(ln.split()[1])
+                out.append((t, int(ln.split()[1])))
             except (IndexError, ValueError):
                 continue
-            if v > 0 and not prev:
-                starts.append(t)
-            prev = v
+    return out
+
+
+def _turn_starts(events, blips=False):
+    """Epochs at which this side's BUFFER rose from 0 (or from no report).
+    A blip (see MIN_OCP_FRAME) is left out unless `blips`."""
+    starts, prev = [], None
+    rep = _buffer_reports(events)
+    for i, (t, v) in enumerate(rep):
+        if v is None:
+            prev = None
+            continue
+        if v > 0 and not prev:
+            nxt = rep[i + 1] if i + 1 < len(rep) else None
+            if not blips and v < MIN_OCP_FRAME and nxt and nxt[1] == 0 and nxt[0] - t < BLIP_S:
+                continue    # prev stays 0: the next rise is a start
+            starts.append(t)
+        prev = v
     return starts
+
+
+def _runs(starts, start, end):
+    """[(epoch, side)] run starts in [start, end] of time-ordered starts."""
+    out, last = [], None
+    for t, side in starts:
+        if start <= t <= end and side != last:
+            out.append((t, side))
+            last = side
+    return out
 
 
 def _caller_windows(events):
@@ -653,20 +687,21 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=(), listener_logs=()):
     c_ev, r_ev = _ctl_events(caller_ctl), _ctl_events(responder_ctl)
     c_starts, r_starts = _turn_starts(c_ev), _turn_starts(r_ev)
     starts = sorted([(t, "caller") for t in c_starts] + [(t, "responder") for t in r_starts])
+    raw_starts = sorted([(t, "caller") for t in _turn_starts(c_ev, blips=True)]
+                        + [(t, "responder") for t in _turn_starts(r_ev, blips=True)])
     r_windows = _connected_windows(r_ev)
     rust = _caller_sessions(sender_logs)
     r_rust = _responder_sessions(listener_logs)
     sessions, sods = [], []
     for start, end, bye in _caller_windows(c_ev):
-        runs, last, run_starts, run_abs = 0, None, [], []
-        for t, side in starts:
-            if start <= t <= end and side != last:
-                runs += 1
-                last = side
-                run_starts.append([round(t - start, 2), side])
-                run_abs.append((t, side))
+        run_abs = _runs(starts, start, end)
+        runs = len(run_abs)
+        run_starts = [[round(t - start, 2), side] for t, side in run_abs]
         # turn_starts: [seconds after CONNECTED, side] of each run (station #330)
-        s = {"turnarounds": runs, "turn_starts": run_starts, "caller_disconnected": bye, "end": None,
+        # turnarounds_raw: the count with Mercury's BUFFER blips (station #676)
+        s = {"turnarounds": runs, "turnarounds_raw": len(_runs(raw_starts, start, end)),
+             "blips": sum(1 for t, _ in raw_starts if start <= t <= end) - sum(1 for t, _ in starts if start <= t <= end),
+             "turn_starts": run_starts, "caller_disconnected": bye, "end": None,
              "version": None, "progress": None, "progress_turns": [], "turnarounds_without_progress": None,
              "check": None, "reason": None}
         sod = time.gmtime(start)
@@ -723,7 +758,8 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=(), listener_logs=()):
     # captures to these sessions by position.
     for r_sod, r_end, r_ver, r_prog, _, _, _ in rust:
         if r_end == "complete" and r_ver not in (None, "0.1"):
-            sessions.append({"turnarounds": None, "turn_starts": [], "caller_disconnected": None, "end": r_end,
+            sessions.append({"turnarounds": None, "turnarounds_raw": None, "blips": None, "turn_starts": [],
+                             "caller_disconnected": None, "end": r_end,
                              "version": r_ver, "progress": r_prog, "progress_turns": [],
                              "turnarounds_without_progress": None, "check": "INSUFFICIENT",
                              "reason": "no call in the caller transcript"})
