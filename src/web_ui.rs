@@ -821,6 +821,103 @@ process.stdout.write(JSON.stringify(out));
         }
     }
 
+    /// Station #627: a queue observer that has neither succeeded nor failed
+    /// for over three intervals shows as STALE in words and in kind on the
+    /// Overview panel, the Watch cell, the status bar's Queued value and
+    /// the attention list; a failure still reads as FAILING.
+    #[test]
+    fn a_stale_queue_observer_shows_as_stale() {
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+function DomNode() {}
+function make(tag) {
+  return Object.assign(Object.create(DomNode.prototype), { tag, attrs: {}, children: [], className: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    append(...c) { this.children.push(...c); } });
+}
+function text(n) { return n.t !== undefined ? n.t : n.children.map(text).join(""); }
+function find(n, pred, out) { if (n.tag && pred(n)) out.push(n); (n.children || []).forEach((c) => find(c, pred, out)); return out; }
+const ctx = {
+  document: { getElementById() { return make("x"); }, addEventListener() {}, createElement: make,
+    createTextNode(t) { return { t }; }, body: { classList: { toggle() {} } } },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, window: { addEventListener() {} }, setInterval() {},
+  fetch() { return new Promise(() => {}); }, console,
+};
+ctx.Node = DomNode;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const ok = (route, data) => ({ route, status: 200, data });
+const no = (route) => ({ route, status: 503, data: null });
+const now = 1700000600;
+const observer = (extra) => ok("/api/v1/queues/outbound/observer", Object.assign({ mode: "autonomous_postfix_polling",
+  poll_interval_seconds: 5, last_success_at_unix: now - 120, consecutive_failures: 0, last_error: null, stale: true }, extra));
+const reads = (obs) => ({ health: ok("/api/v1/health", { status: "ok" }), station: ok("/api/v1/station", { created_at_unix: now - 86400 }),
+  link: ok("/api/v1/link", { radio: {} }), queue: ok("/api/v1/queues/outbound", { entries: [] }),
+  history: ok("/api/v1/queues/outbound/history", { jobs: [] }), observer: obs,
+  storage: ok("/api/v1/security/storage", { production_storage_ready: true }) });
+const ind = (state, extra) => Object.assign({ state, source: "s", observed_at_unix: null, value: null, note: "n" }, extra);
+const panelOf = (nodes) => {
+  const p = nodes.find((n) => n.attrs && n.attrs["data-key"] === "panel-Queue observer");
+  return { tag: find(p, (n) => /\btag-/.test(n.className), [])[0].className, text: text(p) };
+};
+const cellOf = (nodes) => {
+  const c = [].concat(nodes).flatMap((n) => find(n, (x) => /\bcell-/.test(x.className) && text(x).startsWith("Observer"), []))[0];
+  return { cls: c.className, text: text(c) };
+};
+const out = {};
+for (const [name, obs] of [["stale", observer({})], ["failing", observer({ consecutive_failures: 2 })],
+    ["fresh", observer({ stale: false, last_success_at_unix: now - 3 })]]) {
+  const d = reads(obs);
+  const [, attn] = ctx.renderDashboard(d, { queued: ind(name === "fresh" ? "observed" : name, { count: 4 }) }, now);
+  out[name] = { panel: panelOf(ctx.renderOverview(d, now)), cell: cellOf(ctx.renderWatch(d, now)),
+    bar: ctx.barText("queued", ind(name === "fresh" ? "observed" : name, { count: 4 }), now),
+    attention: find(attn, (n) => n.tag === "a", []).map((a) => [a.attrs.href, text(a)]) };
+}
+process.stdout.write(JSON.stringify(out));
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        let s = &out["stale"];
+        assert_eq!(s["panel"]["tag"], "tag tag-stale", "{s}");
+        let panel = s["panel"]["text"].as_str().unwrap();
+        assert!(panel.starts_with("Queue observer STALE"), "{panel}");
+        assert!(panel.contains("Last success2 min agoStaleyes"), "{panel}");
+        assert_eq!(s["cell"]["cls"], "cell cell-stale");
+        assert_eq!(s["cell"]["text"], "ObserverSTALE, last 2 min ago");
+        assert_eq!(s["bar"], "4 (observer stale)");
+        assert_eq!(
+            s["attention"],
+            serde_json::json!([
+                [
+                    "#overview",
+                    "Queue observer stale: no successful poll in over 15 s."
+                ],
+                ["#status", "Queued indicator is stale."]
+            ])
+        );
+
+        let f = &out["failing"];
+        assert_eq!(f["panel"]["tag"], "tag tag-error", "{f}");
+        assert_eq!(f["cell"]["text"], "ObserverFAILING");
+        assert_eq!(f["bar"], "4 (observer failing)");
+        assert_eq!(
+            f["attention"],
+            serde_json::json!([
+                ["#overview", "Queue observer failing (2 in a row)."],
+                ["#status", "Queued indicator is failing."]
+            ])
+        );
+
+        let ok = &out["fresh"];
+        assert_eq!(ok["panel"]["tag"], "tag tag-real", "{ok}");
+        assert_eq!(ok["cell"]["cls"], "cell cell-real");
+        assert_eq!(ok["bar"], "4");
+        assert_eq!(ok["attention"], serde_json::json!([]));
+    }
+
     /// SW-13: runs replaceView and paint in Node against a small DOM stub.
     /// A refresh puts focus back on the element with the same data-key
     /// (the new node, with preventScroll), keeps open <details>, panel

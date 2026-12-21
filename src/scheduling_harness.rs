@@ -105,11 +105,15 @@
 //! A scenario may keep its scheduler and repair state in a SQLite file with
 //! [`Harness::with_state_store`], and script a Station restart before any
 //! tick with [`Tick::restart`]. A restart:
-//! - stops the Station at [`Restart::stopped_at`] and saves the route
-//!   backoff and Band 2 fairness ledgers as of that instant with
-//!   `scheduler_store::save`. Repair state needs no save at the stop:
-//!   [`Tick::repair_events`] go through `repair_store::DurableRepairs`,
-//!   which saves every transition before returning it.
+//! - stops the Station at [`Restart::stopped_at`]. With a store, route
+//!   outcomes and Band 2 charges go through
+//!   `scheduler_store::DurableScheduler`, which saves every change before
+//!   returning, as the daemon's does (station #615). A clean stop also
+//!   saves as of that instant; a [`Restart::power_cut`] does not, so what
+//!   is read back is the last per-change save. Repair state needs no save
+//!   at the stop: [`Tick::repair_events`] go through
+//!   `repair_store::DurableRepairs`, which saves every transition before
+//!   returning it.
 //! - drops every connection, runs [`Restart::while_stopped`] on the file
 //!   (a test can damage it there), then reopens it at the tick's `elapsed`
 //!   the way the daemon does: `scheduling_state::open` first, then
@@ -135,9 +139,11 @@
 //! scenario stays there; nothing here repairs a store.
 //!
 //! Repair times are Unix seconds: `StateStore::origin_unix_secs` plus the
-//! whole seconds of `elapsed`. A scripted stop always saves first, so a
-//! power cut between two saves is not modelled, nor is daemon wiring. A
-//! trace is SIMULATOR bookkeeping, never evidence that a Station restarted.
+//! whole seconds of `elapsed`. A power cut happens between two saves, never
+//! inside one: a torn write is the store's business (`scheduling_state`),
+//! and a test can model one with [`Restart::while_stopped`]. Daemon wiring
+//! is not modelled. A trace is SIMULATOR bookkeeping, never evidence that a
+//! Station restarted.
 //!
 //! ## OCP session interrupt and resume (station #160, a slice of #21)
 //!
@@ -204,7 +210,7 @@ use crate::repair_store::DurableRepairs;
 use crate::route_admission::{
     Admission, AttemptOutcome, AttemptPolicy, RouteAttemptTracker, RouteId,
 };
-use crate::scheduler_store::{self, DurableScheduler};
+use crate::scheduler_store::DurableScheduler;
 use crate::scheduling_state::{self, StoredState};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -270,9 +276,13 @@ pub struct StateStore {
 /// A scripted Station restart (station #180). See the module docs.
 pub struct Restart {
     /// When the Station stopped, in `elapsed` terms: after the previous
-    /// tick and at or before the tick that carries this restart. The
-    /// scheduler state is saved as of this instant.
+    /// tick and at or before the tick that carries this restart. On a clean
+    /// stop the scheduler state is saved as of this instant.
     pub stopped_at: Duration,
+    /// A power cut (station #615): the Station stops with no final save,
+    /// so what is read back is the last save made by a change (route
+    /// outcome or Band 2 charge) through `DurableScheduler`.
+    pub power_cut: bool,
     /// What happens to the state file while the Station is stopped, for
     /// example damage from a power cut.
     #[allow(clippy::type_complexity)]
@@ -284,6 +294,8 @@ pub struct Restart {
 pub struct RestartMark {
     pub stopped_at_ms: u64,
     pub resumed_at_ms: u64,
+    /// The stop had no final save (station #615).
+    pub power_cut: bool,
     /// Whether the stored state was read back exactly.
     pub state_known: bool,
     /// `scheduling_state::StoredState::summary` at the reopen.
@@ -734,8 +746,10 @@ pub struct Harness {
 /// A configured state store and what the last open found.
 struct OpenStore {
     config: StateStore,
-    /// The scheduler store's connection; `None` while the state is unknown.
-    scheduler: Option<Connection>,
+    /// Route backoff and Band 2 fairness, saved on every change as the
+    /// daemon's are (station #615); `None` while the state is unknown. With
+    /// a store this replaces the harness's in-memory trackers.
+    scheduler: Option<DurableScheduler>,
     /// `None` while the state is unknown.
     repairs: Option<DurableRepairs>,
     summary: String,
@@ -800,17 +814,15 @@ impl Harness {
         let mut summary = stored.summary();
         let mut scheduler = None;
         let mut repairs = None;
-        // A fresh process: nothing in memory survives the restart.
+        // A fresh process: nothing in memory survives the restart. With a
+        // store the in-memory trackers are not used (station #615).
         self.routes = RouteAttemptTracker::new(self.route_policy);
         self.band2_ledger = FairnessLedger::new();
         if let StoredState::Readable { .. } = stored {
             let open = || Connection::open(&config.path).map_err(|e| err(&e));
             match DurableScheduler::open(open()?, self.route_policy, now) {
                 Ok(durable) => {
-                    let (routes, fairness) = durable.snapshot(now);
-                    self.routes = RouteAttemptTracker::restore(self.route_policy, &routes, now);
-                    self.band2_ledger = FairnessLedger::restore(&fairness, now);
-                    scheduler = Some(open()?);
+                    scheduler = Some(durable);
                     repairs = Some(
                         DurableRepairs::open(open()?, config.repair_policy).map_err(|e| err(&e))?,
                     );
@@ -848,13 +860,14 @@ impl Harness {
             .store
             .take()
             .expect("scenario restart needs Harness::with_state_store");
-        if let Some(mut connection) = store.scheduler {
-            scheduler_store::save(
-                &mut connection,
-                &self.routes.snapshot(restart.stopped_at),
-                &self.band2_ledger.snapshot(restart.stopped_at),
-            )
-            .expect("harness state store must accept the save at a stop");
+        if let Some(mut durable) = store.scheduler {
+            // A clean stop saves as of the stop; a power cut leaves the
+            // last per-change save.
+            if !restart.power_cut {
+                durable
+                    .persist(restart.stopped_at)
+                    .expect("harness state store must accept the save at a stop");
+            }
         }
         // Every connection closes with the process.
         drop(store.repairs);
@@ -870,6 +883,7 @@ impl Harness {
         RestartMark {
             stopped_at_ms: ms(restart.stopped_at),
             resumed_at_ms: ms(resumed_at),
+            power_cut: restart.power_cut,
             state_known: store.known(),
             stored_state: store.summary.clone(),
         }
@@ -951,7 +965,10 @@ impl Harness {
     /// and means nothing: `run` admits no route then; check
     /// [`Self::state_known`] first.
     pub fn admit_route(&self, route: &str, now: Duration) -> Admission {
-        self.routes.admit(route, now)
+        match self.store.as_ref().and_then(|s| s.scheduler.as_ref()) {
+            Some(durable) => durable.admit(route, now),
+            None => self.routes.admit(route, now),
+        }
     }
 
     pub fn control_used(&self) -> Duration {
@@ -1213,13 +1230,19 @@ impl Harness {
                             selected,
                             used,
                             any_estimated,
-                        } = band2_fairness::select_band2(
-                            &mut self.band2_ledger,
-                            &self.band2_policy,
-                            elapsed,
-                            items,
-                            usable,
-                        );
+                        } = match self.store.as_mut().and_then(|s| s.scheduler.as_mut()) {
+                            // Saved before it returns (station #615).
+                            Some(durable) => durable
+                                .select_band2(&self.band2_policy, elapsed, items, usable)
+                                .expect("harness state store must accept a Band 2 save"),
+                            None => band2_fairness::select_band2(
+                                &mut self.band2_ledger,
+                                &self.band2_policy,
+                                elapsed,
+                                items,
+                                usable,
+                            ),
+                        };
                         event.band2_selected = selected;
                         event.band2_used_ms = ms(used);
                         event.band2_any_estimated = any_estimated;
@@ -1238,9 +1261,16 @@ impl Harness {
                 // authoring bug; recording is unconditional so the trace
                 // still shows exactly what was asserted, and the result is
                 // still checked here so a broken scenario fails loudly.
-                self.routes
-                    .record_outcome(route, elapsed, outcome)
-                    .expect("scenario route outcome must be chronologically valid");
+                match self.store.as_mut().and_then(|s| s.scheduler.as_mut()) {
+                    // Saved before it returns (station #615).
+                    Some(durable) => durable
+                        .record_outcome(route, elapsed, outcome)
+                        .expect("scenario route outcome must be chronologically valid"),
+                    None => self
+                        .routes
+                        .record_outcome(route, elapsed, outcome)
+                        .expect("scenario route outcome must be chronologically valid"),
+                }
             }
 
             if let Some(ocp_event) = tick.ocp {
@@ -2367,31 +2397,47 @@ mod tests {
 
     const ORIGIN_SECS: u64 = 1_800_000_000;
 
-    fn temp_store() -> StateStore {
-        StateStore {
-            path: std::env::temp_dir().join(format!(
-                "oceanmail-harness-restart-{}.sqlite",
-                uuid::Uuid::new_v4()
-            )),
-            repair_policy: RepairPolicy::new(3_600, 600, 7_200, 3, 2).unwrap(),
-            origin_unix_secs: ORIGIN_SECS,
+    /// Removes a test's state file (and SQLite's side files) when dropped,
+    /// also when the test panics (station #615).
+    struct TempFile(PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            for suffix in ["", "-journal", "-wal", "-shm"] {
+                let mut name = self.0.clone().into_os_string();
+                name.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(name));
+            }
         }
     }
 
-    fn stored(lease_ms: u64, cap_ms: u64) -> (Harness, PathBuf) {
-        let config = temp_store();
-        let path = config.path.clone();
+    fn temp_store() -> (StateStore, TempFile) {
+        let path = std::env::temp_dir().join(format!(
+            "oceanmail-harness-restart-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let config = StateStore {
+            path: path.clone(),
+            repair_policy: RepairPolicy::new(3_600, 600, 7_200, 3, 2).unwrap(),
+            origin_unix_secs: ORIGIN_SECS,
+        };
+        (config, TempFile(path))
+    }
+
+    fn stored(lease_ms: u64, cap_ms: u64) -> (Harness, TempFile) {
+        let (config, file) = temp_store();
         let h = harness(lease_ms, cap_ms, 0)
             .with_state_store(config)
             .unwrap();
         assert_eq!(h.state_known(), Some(true));
-        (h, path)
+        (h, file)
     }
 
     fn restart_at(stopped_ms: u64, resumed_ms: u64) -> Tick {
         Tick {
             restart: Some(Restart {
                 stopped_at: Duration::from_millis(stopped_ms),
+                power_cut: false,
                 while_stopped: None,
             }),
             ..tick(resumed_ms)
@@ -2402,6 +2448,7 @@ mod tests {
         Tick {
             restart: Some(Restart {
                 stopped_at: Duration::from_millis(stopped_ms),
+                power_cut: false,
                 while_stopped: Some(Box::new(move |path: &Path| {
                     Connection::open(path).unwrap().execute_batch(sql).unwrap();
                 })),
@@ -2419,7 +2466,7 @@ mod tests {
 
     #[test]
     fn owed_backoff_is_still_owed_after_restart() {
-        let (mut h, path) = stored(1_000, 400);
+        let (mut h, _file) = stored(1_000, 400);
         // NoProgress at 0: 50 ms of backoff owed. Stopped at 20 (30 owed),
         // down for ten seconds. Downtime is credited to no one.
         // Control work keeps the new lease from releasing meanwhile.
@@ -2448,7 +2495,86 @@ mod tests {
             "{}",
             mark.stored_state
         );
-        let _ = std::fs::remove_file(path);
+    }
+
+    /// Station #615: route outcomes are saved through `DurableScheduler`
+    /// when they happen. A power cut at 20 ms saves nothing more, so the
+    /// store holds the state as of the outcome at 0: the full 50 ms of
+    /// backoff, owed again from the resume. (A clean stop at 20 leaves 30.)
+    #[test]
+    fn a_power_cut_reads_back_the_last_per_change_save() {
+        let (mut h, _file) = stored(1_000, 400);
+        let mut resumed = restart_at(20, 10_000);
+        if let Some(r) = resumed.restart.as_mut() {
+            r.power_cut = true;
+        }
+        resumed.route_setup_candidate = Some("dest-a".to_string());
+        resumed.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut still_owed = tick(10_049);
+        still_owed.route_setup_candidate = Some("dest-a".to_string());
+        still_owed.work_kinds.push((WorkKind::GridDiscovery, None));
+        let mut paid = tick(10_050);
+        paid.route_setup_candidate = Some("dest-a".to_string());
+
+        let trace = h.run(
+            "normal-tier3",
+            vec![failed_route_setup("dest-a"), resumed, still_owed, paid],
+        );
+        let mark = trace.events[1].restart.as_ref().unwrap();
+        assert!(mark.power_cut && mark.state_known);
+        assert!(
+            mark.stored_state.contains("routes=1"),
+            "{}",
+            mark.stored_state
+        );
+        assert_eq!(trace.events[1].route_setup_not_before_ms, Some(10_050));
+        assert_eq!(trace.events[2].decision, "Control");
+        assert_eq!(trace.events[3].decision, "RouteSetup");
+    }
+
+    /// Station #615: a Band 2 charge is saved when it is made. With a power
+    /// cut and no outcome recorded, the usage read back is the charge, not
+    /// an empty ledger.
+    #[test]
+    fn a_band2_charge_survives_a_power_cut() {
+        let (mut h, file) = stored(1_000, 400);
+        let mut t0 = tick(0);
+        t0.work_kinds.push((WorkKind::AccountMailPayload, None));
+        t0.band2_items = vec![body_item("m1", 300)];
+        let mut cut = restart_at(5, 50);
+        if let Some(r) = cut.restart.as_mut() {
+            r.power_cut = true;
+        }
+        let trace = h.run("normal-tier3", vec![t0, cut]);
+        assert_eq!(trace.events[0].band2_selected, vec!["m1".to_string()]);
+        let mark = trace.events[1].restart.as_ref().unwrap();
+        assert!(mark.power_cut && mark.state_known);
+        assert!(
+            mark.stored_state.contains("fairness_scopes=1"),
+            "{}",
+            mark.stored_state
+        );
+        drop(h);
+        let connection = Connection::open(&file.0).unwrap();
+        let (_, fairness) = crate::scheduler_store::load(&connection).unwrap();
+        assert_eq!(fairness.entries.len(), 1);
+        assert!(fairness.entries[0].usage_nanos > 0);
+    }
+
+    /// Station #615: the temp file guard removes a test's state file, also
+    /// after the test panicked while holding it.
+    #[test]
+    fn the_test_state_file_is_removed_after_a_panic() {
+        let (config, file) = temp_store();
+        let path = config.path.clone();
+        let h = harness(1_000, 400, 0).with_state_store(config).unwrap();
+        assert!(path.exists());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _keep = (h, file);
+            panic!("scenario bug");
+        }));
+        assert!(panicked.is_err());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -2469,7 +2595,7 @@ mod tests {
         // the 500 ms in full, so acct-b is served first. Forgiven usage (a
         // fresh ledger, or decay while stopped) would tie, and the tie goes
         // to acct-a.
-        let (mut h, path) = stored(1_000, 400);
+        let (mut h, _file) = stored(1_000, 400);
         let mut resumed = payload(
             1_000_000,
             vec![scoped("a2", "acct-a"), scoped("b1", "acct-b")],
@@ -2488,12 +2614,11 @@ mod tests {
             "{}",
             mark.stored_state
         );
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn a_repair_in_backoff_resumes_in_backoff() {
-        let (mut h, path) = stored(1_000, 400);
+        let (mut h, _file) = stored(1_000, 400);
         let message = "msg-1".to_string();
         let at = |secs: u64| ORIGIN_SECS + secs;
         // Handed off at 0, stale after 3_600 s, probe unanswered at 4_200 s:
@@ -2534,7 +2659,6 @@ mod tests {
             trace.events[2].repairs,
             vec![(message, "Probe { epoch: 1 }".to_string())]
         );
-        let _ = std::fs::remove_file(path);
     }
 
     fn assert_unknown_from(trace: &Trace, from: usize) {
@@ -2571,7 +2695,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_scheduler_store_is_state_unknown_never_empty() {
-        let (mut h, path) = stored(1_000, 400);
+        let (mut h, _file) = stored(1_000, 400);
         let mut ticks = vec![failed_route_setup("dest-a")];
         ticks.extend(after_damage(damaged_at(
             10,
@@ -2581,12 +2705,11 @@ mod tests {
         let trace = h.run("normal-tier3", ticks);
         assert_unknown_from(&trace, 1);
         assert_eq!(h.state_known(), Some(false));
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn a_corrupt_repair_store_is_state_unknown_never_empty() {
-        let (mut h, path) = stored(1_000, 400);
+        let (mut h, _file) = stored(1_000, 400);
         let mut t0 = tick(0);
         t0.repair_events = vec![(
             "msg-1".to_string(),
@@ -2603,19 +2726,17 @@ mod tests {
         )));
         let trace = h.run("normal-tier3", ticks);
         assert_unknown_from(&trace, 1);
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn a_store_corrupt_at_the_first_open_is_state_unknown() {
-        let config = temp_store();
+        let (config, _file) = temp_store();
         let connection = Connection::open(&config.path).unwrap();
-        scheduler_store::initialize(&connection).unwrap();
+        crate::scheduler_store::initialize(&connection).unwrap();
         connection
             .execute_batch("INSERT INTO scheduler_fairness_usage VALUES ('local', 'acct-a', '01');")
             .unwrap();
         drop(connection);
-        let path = config.path.clone();
         let mut h = harness(1_000, 400, 0).with_state_store(config).unwrap();
         assert_eq!(h.state_known(), Some(false));
         let mut t0 = tick(0);
@@ -2624,12 +2745,11 @@ mod tests {
         let trace = h.run("normal-tier3", vec![t0]);
         assert_eq!(trace.events[0].decision, "StateUnknown");
         assert!(trace.events[0].restart.is_none());
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn the_trace_marks_the_restart_point() {
-        let (mut h, path) = stored(1_000, 400);
+        let (mut h, _file) = stored(1_000, 400);
         let trace = h.run("normal-tier3", vec![tick(0), restart_at(5, 50), tick(60)]);
         let json: serde_json::Value = serde_json::from_str(&trace.to_json()).unwrap();
         let events = json["events"].as_array().unwrap();
@@ -2643,7 +2763,6 @@ mod tests {
             mark["stored_state"],
             "scheduling_state=readable routes=0 fairness_scopes=0 repairs=0"
         );
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -2655,7 +2774,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "script a LinkDrop first")]
     fn a_restart_during_an_ocp_session_is_a_scenario_bug() {
-        let (mut h, _path) = stored(1_000, 400);
+        let (mut h, _file) = stored(1_000, 400);
         h.enqueue_ocp("m1", 100);
         let mut t0 = tick(0);
         t0.work_kinds.push((WorkKind::AccountMailPayload, None));

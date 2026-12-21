@@ -538,6 +538,91 @@ class Ocp3a(unittest.TestCase):
         self.assertNotIn("OCP-3 (a)", md)
 
 
+def ocp3b_run(seed, sessions=1, resent=0, fired=2, guard=(0, 0), late=0):
+    """An arm_c4 result in the OCP-3 (b) scenario (station #275): attach on
+    `good`, changing to `poor` at 30% and back to `good` at 70%."""
+    r = ocp3a_run(seed, sessions=sessions, resent=resent, late=late, resumed=sessions > 1)
+    r.update({"run_id": "c4-good-attach-uuxcomp-like-h1-s%d-pc-poor30-good70-rs" % seed, "profile": "good",
+              "blackout_schedule": None, "drop": None,
+              "profile_schedule": [{"at": 0.3, "profile": "poor", "No_dBHz": 39.0},
+                                   {"at": 0.7, "profile": "good", "No_dBHz": 32.0}],
+              "profile_changes": [{"at": 0.3 + 0.4 * i, "profile": p} for i, p in enumerate(["poor", "good"][:fired])],
+              "implementation": "rust-station",
+              "guard_timeouts": None if guard is None else {"caller": guard[0], "responder": guard[1]}})
+    return r
+
+
+class Ocp3b(unittest.TestCase):
+    """Station #275 (gate OCP-3 (b)): per-seed check for attach with the
+    profile changing good -> poor -> good, five seeds; the (a) thresholds,
+    and no session ended on the idle guard."""
+
+    def run_summarize(self, results):
+        return Main.run_summarize(self, results)
+
+    def test_five_passing_seeds_pass(self):
+        runs = [ocp3b_run(s, sessions=1 + s % 2) for s in range(1, 6)]
+        md, _ = self.run_summarize(runs)
+        self.assertIn("Gate OCP-3 (b) (station #275): `attach`, profile `good` → `poor` → `good` during each run, "
+                      "5 seeds;", md)
+        self.assertIn("| 2 | %s | good, poor at 30%%, good at 70%%; 2 | 1 | 0, 0 | 1 | unchanged | 0 | PASS |"
+                      % runs[1]["run_id"], md)
+        self.assertIn("| 1 | %s | good, poor at 30%%, good at 70%%; 2 | 2 | 0, 0 | 1 | unchanged | 0 | PASS |"
+                      % runs[0]["run_id"], md)
+        self.assertIn("OCP-3 (b) in S0: 5 seed(s) pass, 0 fail: **PASS**.", md)
+        self.assertNotIn("OCP-3 (a)", md)
+
+    def test_each_failure_is_named(self):
+        runs = [ocp3b_run(1, guard=(1, 0)), ocp3b_run(2, guard=(0, 2)), ocp3b_run(3, guard=None),
+                ocp3b_run(4, fired=1), ocp3b_run(5, resent=512), ocp3b_run(6, sessions=4)]
+        md, _ = self.run_summarize(runs)
+        self.assertIn("| 1, 0 | 1 | unchanged | 0 | **FAIL**: 1 session(s) ended on the idle guard |", md)
+        self.assertIn("| 0, 2 | 1 | unchanged | 0 | **FAIL**: 2 session(s) ended on the idle guard |", md)
+        self.assertIn("| –, – | 1 | unchanged | 0 | **FAIL**: guard timeouts unknown (a side is not Rust, or its "
+                      "log was not read) |", md)
+        self.assertIn("good, poor at 30%, good at 70%; 1 | 1 | 0, 0 | 1 | unchanged | 0 | **FAIL**: 1 of 2 "
+                      "profile changes fired |", md)
+        self.assertIn("**FAIL**: 512 bytes re-sent |", md)
+        self.assertIn("**FAIL**: not through within 3 sessions |", md)
+        self.assertIn("Failed: seed 4, logs in `/tmp/s0runs/%s/`" % runs[3]["run_id"], md)
+        self.assertIn("OCP-3 (b) in S0: 0 seed(s) pass, 6 fail: **FAIL**.", md)
+
+    def test_a_python_side_is_no_guard_evidence(self):
+        # arm_c4 counts only Rust session summaries, so a Python side's 0
+        # proves nothing (#619 review, Codex P2)
+        runs = []
+        for s, impl in ((1, "rust-caller+python-responder"), (2, "python-caller+rust-responder"),
+                        (3, "python-prototype"), (4, None)):
+            r = ocp3b_run(s)
+            r["implementation"] = impl
+            runs.append(r)
+        md, _ = self.run_summarize(runs)
+        for r, cells in zip(runs, ("0, –", "–, 0", "–, –", "–, –")):
+            self.assertIn("| %s | 1 | unchanged | 0 | **FAIL**: guard timeouts unknown" % cells, md)
+            self.assertIn("Failed: seed %d," % r["seed"], md)
+        self.assertIn("OCP-3 (b) in S0: 0 seed(s) pass, 4 fail: **FAIL**.", md)
+
+    def test_missing_and_discarded_seeds_are_insufficient(self):
+        runs = [ocp3b_run(s) for s in (1, 2, 3)] + [ocp3b_run(4, late=2)]
+        md, _ = self.run_summarize(runs)
+        self.assertIn("Discarded (SIM-5, late_blocks 2): seed 4, `%s`. Run it again." % runs[3]["run_id"], md)
+        self.assertIn("OCP-3 (b) in S0: 3 seed(s) pass, 0 fail: **INSUFFICIENT: no kept run for seed(s) 4, 5**.", md)
+
+    def test_other_scenarios_have_no_table(self):
+        # a blackout as well, the profile back to something else, another
+        # workload, or no change at all: not the (b) scenario
+        blackout = ocp3b_run(1)
+        blackout["blackout_schedule"] = [{"at": 0.5, "blackout_s": 900}]
+        other_end = ocp3b_run(2)
+        other_end["profile_schedule"][1]["profile"] = "moderate"
+        small = ocp3b_run(3)
+        small["workload"] = "small"
+        flat = ocp3b_run(4)
+        flat["profile_schedule"] = None
+        md, _ = self.run_summarize([blackout, other_end, small, flat])
+        self.assertNotIn("OCP-3 (b)", md)
+
+
 class ItemsFromBinary(unittest.TestCase):
     """station #128: with --ocp-bin, a row says where its v2 bytes came from,
     the report labels modeled rows, and the round trip parses the queued item.
