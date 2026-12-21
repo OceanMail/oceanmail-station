@@ -493,6 +493,7 @@ pub fn ocp_spool_only_trail(ocp: &OcpSpoolScan, message_id: &str) -> Option<Valu
     let key = OcpKey {
         message_id,
         queue: None,
+        account_scoped: false,
     };
     let matched = ocp.matches(&key);
     let steps: Vec<TrailStep> = SPECS
@@ -527,6 +528,27 @@ pub fn load_evidence_trail_with_ocp(
     connection: &Connection,
     observation_id: &str,
     ocp: &OcpSpoolScan,
+) -> Result<Option<EvidenceTrail>, StatusError> {
+    load_trail(connection, observation_id, ocp, false)
+}
+
+/// As `load_evidence_trail_with_ocp`, for a per-account route: spool
+/// records join on the Postfix queue id (and fingerprint from those), never
+/// on the Message-ID alone, so a message of another account that carries
+/// the same Message-ID shows nothing here.
+pub fn load_account_evidence_trail_with_ocp(
+    connection: &Connection,
+    observation_id: &str,
+    ocp: &OcpSpoolScan,
+) -> Result<Option<EvidenceTrail>, StatusError> {
+    load_trail(connection, observation_id, ocp, true)
+}
+
+fn load_trail(
+    connection: &Connection,
+    observation_id: &str,
+    ocp: &OcpSpoolScan,
+    account_scoped: bool,
 ) -> Result<Option<EvidenceTrail>, StatusError> {
     if !table_present(connection, "observed_outbound_jobs")? {
         return Ok(None);
@@ -582,6 +604,7 @@ pub fn load_evidence_trail_with_ocp(
             arrival,
             other_arrivals: &other_arrivals,
         }),
+        account_scoped,
     };
     let ocp_matches = ocp.matches(&key);
     let mut steps = Vec::with_capacity(SPECS.len());
@@ -758,7 +781,8 @@ fn account_trail(
     };
     // The spool is read only after the account binding matched.
     let ocp = scan_ocp_spool(ocp_dir);
-    let Some(trail) = load_evidence_trail_with_ocp(connection, observation_id, &ocp)? else {
+    let Some(trail) = load_account_evidence_trail_with_ocp(connection, observation_id, &ocp)?
+    else {
         return Ok(None);
     };
     let mut value = serde_json::to_value(trail).map_err(|_| StatusError::Unavailable)?;
@@ -859,7 +883,9 @@ async fn account_sent(
         };
         let mut messages = Vec::with_capacity(ids.len());
         for observation_id in ids {
-            if let Some(trail) = load_evidence_trail_with_ocp(&connection, &observation_id, &ocp)? {
+            if let Some(trail) =
+                load_account_evidence_trail_with_ocp(&connection, &observation_id, &ocp)?
+            {
                 messages.push(json!({
                     "observation_id": trail.observation_id,
                     "message_id": trail.message_id,
@@ -962,6 +988,10 @@ pub struct OcpRecord {
 struct OcpKey<'a> {
     message_id: &'a str,
     queue: Option<QueueKey<'a>>,
+    /// A per-account route: records are anchored on the queue id only.
+    /// Message-IDs are chosen by senders and need not be unique, so another
+    /// account's message with the same Message-ID would otherwise join.
+    account_scoped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1141,8 +1171,12 @@ impl OcpSpoolScan {
     /// any kind with a fingerprint seen on one of those. Without either key
     /// nothing matches. A fingerprint-joined record may name a different
     /// Message-ID; `ocp_trail_step` keeps such a record from filling a step.
+    ///
+    /// On a per-account route (`key.account_scoped`) only the queue id
+    /// anchors: a Message-ID alone never joins a record there.
     fn matches(&self, key: &OcpKey) -> Vec<&OcpRecord> {
-        let anchor = |r: &OcpRecord| key.message_id_match(r) || key.queue_match(r);
+        let anchor =
+            |r: &OcpRecord| key.queue_match(r) || (!key.account_scoped && key.message_id_match(r));
         let fps: HashSet<&str> = self
             .records
             .iter()
@@ -1643,6 +1677,7 @@ mod tests {
         OcpKey {
             message_id,
             queue: None,
+            account_scoped: false,
         }
     }
     use crate::radio_observer::RadioObservation;
@@ -2522,6 +2557,86 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Per-account routes join spool records on the queue id, never on the
+    /// Message-ID alone: alice and bob both send a message with the same
+    /// Message-ID, and neither account's trail shows the other's records.
+    /// The vessel-wide trail still joins on the Message-ID.
+    #[test]
+    fn accounts_sharing_a_message_id_see_none_of_each_others_records() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        let at = 1_700_000_000_i64;
+        let bob_obs = "station-a:postfix:XYZ789:1700000000";
+        let connection = Connection::open(&db).unwrap();
+        full_schema(&connection);
+        insert_job(&connection, 0);
+        insert_identity(&connection);
+        connection
+            .execute(
+                "INSERT INTO observed_outbound_jobs VALUES (?1, 'XYZ789', ?2, 100, 110,\n\
+                 'deferred', 'deferred', 'bob@a.test', 10, '[{\"address\":\"dan@b.test\"}]', 0, NULL)",
+                params![bob_obs, at],
+            )
+            .unwrap();
+        for (queue_id, account) in [("ABC123", "alice"), ("XYZ789", "bob")] {
+            crate::submission::store_record(
+                &db,
+                &crate::submission::SubmissionRecord {
+                    queue_id: queue_id.into(),
+                    account_id: account.into(),
+                    sasl_method: Some("PLAIN".into()),
+                },
+                at + 4,
+            )
+            .unwrap();
+        }
+        // Each account's item, both carrying alice's Message-ID.
+        let rec = |fp: &str, queue_id: &str| {
+            json!({"peer": "stationb", "name": "q", "fp": fp, "status": 0, "ts": (at + 50) as f64,
+                   "message_id": MID, "queue_id": queue_id, "enqueued_at_unix": at + 5})
+            .to_string()
+        };
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[rec("aa11", "ABC123"), rec("bb22", "XYZ789")],
+        );
+        let fps = |trail: &Value| -> Vec<String> {
+            trail["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|s| s["records"].as_array().unwrap().clone())
+                .filter_map(|r| r["fp"].as_str().map(str::to_string))
+                .collect()
+        };
+        let alice = account_trail(&connection, "alice", OBS, &dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fps(&alice), vec!["aa11"], "{alice}");
+        let bob = account_trail(&connection, "bob", bob_obs, &dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fps(&bob), vec!["bb22"], "{bob}");
+        // Neither account reaches the other's observation at all.
+        assert!(account_trail(&connection, "bob", OBS, &dir)
+            .unwrap()
+            .is_none());
+        assert!(account_trail(&connection, "alice", bob_obs, &dir)
+            .unwrap()
+            .is_none());
+
+        // The vessel-wide trail (station_status_read) joins on the Message-ID.
+        let vessel = load_evidence_trail_with_ocp(&connection, OBS, &scan_ocp_spool(&dir))
+            .unwrap()
+            .unwrap();
+        let vessel = serde_json::to_value(vessel).unwrap();
+        let mut got = fps(&vessel);
+        got.sort();
+        assert_eq!(got, vec!["aa11", "bb22"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Station #113 review (B1): Postfix reused queue id ABC123 for a second
     /// job 1000 s after the first. A record queued inside both arrival
     /// windows could belong to either job, so it joins neither; one inside
@@ -3020,6 +3135,18 @@ mod tests {
         let (root, db) = temp_db();
         let dir = spool_dir(&root);
         write_relay_fixture(&dir);
+        // Per-account routes join on the queue id that `enqueue` recorded,
+        // never on the Message-ID alone.
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[
+                json!({"peer": "stationb", "name": "q1", "fp": FP_OUT, "status": 0,
+                     "message_id": MID, "queue_id": "ABC123",
+                     "enqueued_at_unix": 1_700_000_005, "ts": 150.25})
+                .to_string(),
+            ],
+        );
         {
             let connection = Connection::open(&db).unwrap();
             full_schema(&connection);
