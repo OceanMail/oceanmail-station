@@ -93,7 +93,10 @@
 //!   lease's turn is stopped at the span's end, without renewing or
 //!   releasing the lease: the radio is not the Station's to use, as in an
 //!   Emergency handoff. So control time stops counting where the span
-//!   ended, whether or not a tick was scripted in between.
+//!   ended, whether or not a tick was scripted in between. A later tick in
+//!   the same span drops that end time: its own decision ends the turn
+//!   (a `Run` records a new end, and any other decision leaves no turn
+//!   running), so nothing is lost (station #629).
 //!
 //! Window timing comes from a scripted clock. A trace is SIMULATOR
 //! bookkeeping, never evidence that a window was heard or transmitted in.
@@ -275,9 +278,10 @@ pub struct StateStore {
 
 /// A scripted Station restart (station #180). See the module docs.
 pub struct Restart {
-    /// When the Station stopped, in `elapsed` terms: after the previous
-    /// tick and at or before the tick that carries this restart. On a clean
-    /// stop the scheduler state is saved as of this instant.
+    /// When the Station stopped, in `elapsed` terms: at or after the
+    /// previous tick and at or before the tick that carries this restart.
+    /// Either order broken is a scenario bug and panics (station #629). On
+    /// a clean stop the scheduler state is saved as of this instant.
     pub stopped_at: Duration,
     /// A power cut (station #615): the Station stops with no final save,
     /// so what is read back is the last save made by a change (route
@@ -741,6 +745,9 @@ pub struct Harness {
     /// The `elapsed` time the current lease started: zero, or the last
     /// restart. The lease counts its own time from there.
     lease_started_at: Duration,
+    /// The `elapsed` time of the last tick run, if any: a restart may not
+    /// stop before it (station #629).
+    last_tick_at: Option<Duration>,
 }
 
 /// A configured state store and what the last open found.
@@ -786,6 +793,7 @@ impl Harness {
             turn_ends_at: None,
             store: None,
             lease_started_at: Duration::ZERO,
+            last_tick_at: None,
         }
     }
 
@@ -852,6 +860,14 @@ impl Harness {
             restart.stopped_at <= resumed_at,
             "scenario restart must stop at or before the tick it resumes on"
         );
+        // Stopping before work already recorded would save state from
+        // before it, and the trace would still read as a valid restart.
+        if let Some(previous) = self.last_tick_at {
+            assert!(
+                restart.stopped_at >= previous,
+                "scenario restart must stop at or after the previous tick ({previous:?})"
+            );
+        }
         assert!(
             !matches!(self.ocp.session, SessionState::Open),
             "scenario restart while an OCP session is open: script a LinkDrop first"
@@ -1033,6 +1049,7 @@ impl Harness {
         for (index, mut tick) in ticks.into_iter().enumerate() {
             let elapsed = tick.elapsed;
             let restart = tick.restart.take().map(|r| self.restart(r, elapsed));
+            self.last_tick_at = Some(elapsed);
             // Unknown stored state: no automatic traffic of any kind.
             if self.state_known() == Some(false) {
                 events.push(self.state_unknown_event(index, elapsed, restart));
@@ -2393,6 +2410,32 @@ mod tests {
         assert_eq!(e["transmit_deferred"], false);
     }
 
+    // Station #629 (Gaeta on #572): a tick inside the span of a granted
+    // turn drops that turn's recorded end. A non-Run decision there ends
+    // the turn itself, so control time stops at that tick and the later
+    // span end changes nothing.
+    #[test]
+    fn a_non_run_decision_inside_the_span_ends_the_turn_itself() {
+        let mut h = windowed(1, TimeSource::Valid, false);
+        let mut emergency = control_tick(200);
+        emergency.emergency = Some(AuthorizedEmergency::already_authorized_elsewhere());
+        let trace = h.run(
+            "windows",
+            vec![control_tick(100), emergency, control_tick(1_100)],
+        );
+        let e = &trace.events;
+        assert_eq!(e[0].decision, "Control");
+        assert_eq!(e[0].max_duration_ms, Some(250));
+        // Inside window 0's span (ends at 350), before the turn's end.
+        assert_eq!(e[1].decision, "Emergency");
+        assert_eq!(e[1].radio_plan, Some("ListenAndTransmit"));
+        // 100..200 counted; the handoff at 200 ended the turn, not 350.
+        assert_eq!(e[2].decision, "Control");
+        assert_eq!(e[2].control_used_ms, 100);
+        assert_eq!(e[2].max_duration_ms, Some(250));
+        assert_eq!(h.control_used(), Duration::from_millis(100));
+    }
+
     // ---- Restart through the durable stores (station #180) ----
 
     const ORIGIN_SECS: u64 = 1_800_000_000;
@@ -2769,6 +2812,20 @@ mod tests {
     #[should_panic(expected = "needs Harness::with_state_store")]
     fn a_restart_without_a_store_is_a_scenario_bug() {
         harness(1_000, 400, 0).run("normal-tier3", vec![restart_at(0, 10)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "must stop at or after the previous tick")]
+    fn a_restart_that_stops_before_the_previous_tick_is_a_scenario_bug() {
+        let (mut h, _file) = stored(1_000, 400);
+        h.run("normal-tier3", vec![tick(0), tick(30), restart_at(20, 50)]);
+    }
+
+    #[test]
+    fn a_restart_may_stop_at_the_previous_tick() {
+        let (mut h, _file) = stored(1_000, 400);
+        let trace = h.run("normal-tier3", vec![tick(0), tick(30), restart_at(30, 50)]);
+        assert_eq!(trace.events[2].restart.as_ref().unwrap().stopped_at_ms, 30);
     }
 
     #[test]
