@@ -18,6 +18,10 @@ oceanmail-ocp \- OCP mail link for an OceanMail Station, and OCP session tool
 .B oceanmail-ocp mercury-check
 .RI [ MERCURY ]
 .br
+.B oceanmail-ocp state-check
+.B \-\-state-db
+.I PATH
+.br
 .B oceanmail-ocp send
 .RB ( \-\-tnc-port
 .I P
@@ -124,6 +128,20 @@ difference when it does not.
 .B oceanmail-ocp.service
 runs it before the link starts, so the link does not start with another
 Mercury build.
+.TP
+.BI "state-check \-\-state-db" " PATH"
+Say whether the scheduler state that
+.B station \-\-state-db
+keeps in
+.I PATH
+reads back, in one line on standard output.
+The database is opened read-only and nothing is created or changed.
+Exits 0 when it reads back (or none is stored yet), 1 when it cannot be
+read back, so
+.B station
+places no calls of its own, and 2 when the database cannot be opened.
+.BR oceanmail-station-doctor (8)
+runs it.
 .TP
 .B send
 One caller session.
@@ -302,6 +320,26 @@ is the fallback for peers not listed, and
 .B *
 as the domain list allows any sender.
 Default: any address outside this Station's own domains.
+.TP
+.BI \-\-state-db " PATH"
+The Station state database
+.RI ( /var/lib/oceanmail-station/station.db
+on a packaged Station).
+Before each call it places, to send or to pull,
+.B station
+asks the route backoff kept there.
+A peer whose dial failed, or whose session ended without completing and
+with nothing stored, is not called again until its backoff ends:
+.B OCEANMAIL_ROUTE_BACKOFF_BASE_SECS
+(default 60) after the first failure, doubling up to
+.B OCEANMAIL_ROUTE_BACKOFF_CAP_SECS
+(default 3600).
+A restart keeps it.
+If the state cannot be read back,
+.B station
+places no calls of its own and still answers calls from its peers.
+A database that cannot be opened stops start-up.
+Default: off, and every due call is placed.
 .TP
 .BR \-\-band ", " \-\-progress-s ", " \-\-guard-s ", " \-\-sealing ", " \-\-max-version
 As under

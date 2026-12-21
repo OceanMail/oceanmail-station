@@ -185,6 +185,58 @@ impl OcpScheduler {
     }
 }
 
+/// What a read-only look at the scheduler store found (station #644,
+/// `oceanmail-ocp state-check`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreCheck {
+    /// The stored state reads back: the link admits calls per peer.
+    Readable { routes: usize, backing_off: usize },
+    /// No scheduler tables yet: the link has not run with this database.
+    /// It starts with an empty history, as on a first start.
+    NoState,
+    /// The stored state can't be read back: the link places no automatic
+    /// calls (it still answers inbound ones) until it is repaired.
+    Refused { reason: String },
+}
+
+/// Look at the scheduler store in the database at `path` without changing
+/// it: opened read-only, nothing created. An error means the database
+/// can't be opened or read at all, as when the link fails to start.
+pub fn check_store(path: &Path) -> Result<StoreCheck, String> {
+    use rusqlite::OpenFlags;
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let tables: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('scheduler_route_backoff', 'scheduler_fairness_usage')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if tables == 0 {
+        return Ok(StoreCheck::NoState);
+    }
+    // One table without the other is damage too: `load` refuses it, as the
+    // link's start does.
+    Ok(match scheduler_store::load(&connection) {
+        Ok((routes, _)) => StoreCheck::Readable {
+            routes: routes.entries.len(),
+            backing_off: routes
+                .entries
+                .iter()
+                .filter(|e| !e.backoff_remaining.is_zero())
+                .count(),
+        },
+        Err(e) => StoreCheck::Refused {
+            reason: e.to_string(),
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,5 +433,64 @@ mod tests {
         let dir = std::env::temp_dir().join("oceanmail-ocp-scheduler-no-such-dir");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(OcpScheduler::open(&dir.join("x.db"), policy(), secs(0)).is_err());
+    }
+
+    #[test]
+    fn the_store_check_reads_without_changing_anything() {
+        let path = db("check");
+        // No file: can't be opened (read-only opens create nothing).
+        assert!(check_store(&path).is_err());
+        assert!(!path.exists());
+        // A database without the tables: nothing stored yet.
+        drop(Connection::open(&path).unwrap());
+        assert_eq!(check_store(&path), Ok(StoreCheck::NoState));
+        let tables = |p: &Path| -> i64 {
+            Connection::open(p)
+                .unwrap()
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(tables(&path), 0, "the check made no tables");
+        // peerb backing off; peerd failed but its backoff has run out; peerc
+        // failed, then established (a clean record is not kept).
+        let mut s = OcpScheduler::open(&path, policy(), secs(0)).unwrap();
+        s.record("peerd", secs(0), CallOutcome::DialFailed).unwrap();
+        s.record("peerc", secs(0), CallOutcome::DialFailed).unwrap();
+        s.record("peerb", secs(30), CallOutcome::DialFailed)
+            .unwrap();
+        s.record(
+            "peerc",
+            secs(60),
+            CallOutcome::Session { established: true },
+        )
+        .unwrap();
+        drop(s);
+        assert_eq!(
+            check_store(&path),
+            Ok(StoreCheck::Readable {
+                routes: 2,
+                backing_off: 1
+            })
+        );
+        // A row that can't be read back: refused, and left as it is.
+        let c = Connection::open(&path).unwrap();
+        c.execute(
+            "UPDATE scheduler_route_backoff SET backoff_remaining_nanos = 'soon' \
+             WHERE route = 'peerb'",
+            [],
+        )
+        .unwrap();
+        drop(c);
+        let StoreCheck::Refused { reason } = check_store(&path).unwrap() else {
+            panic!("a damaged store reads as refused");
+        };
+        assert!(reason.contains("corrupt"), "{reason}");
+        assert!(!OcpScheduler::open(&path, policy(), secs(0))
+            .unwrap()
+            .state_known());
+        // A file that is not a database can't be opened at all.
+        std::fs::write(&path, b"not a database, just text that is long enough").unwrap();
+        assert!(check_store(&path).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

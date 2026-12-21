@@ -87,6 +87,28 @@ enqueue_limit() {
     ' "$1"
 }
 
+# The --state-db PATH in OCP_OPTS of settings file $1, as the link's unit
+# gets it: the last assignment wins, one pair of matching quotes is
+# stripped, and the value is split into words as systemd splits $OCP_OPTS.
+# Prints nothing when --state-db is not given (route admission off).
+state_db() {
+    opts="$(sed -n 's/^[[:space:]]*OCP_OPTS=//p' "$1" 2>/dev/null | tail -n 1 \
+        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
+    db=""
+    set -f
+    # shellcheck disable=SC2086 # split into words, as the unit's $OCP_OPTS is.
+    set -- $opts
+    set +f
+    while [ $# -gt 0 ]; do
+        if [ "$1" = --state-db ] && [ $# -ge 2 ]; then
+            db="$2"
+            shift
+        fi
+        shift
+    done
+    printf '%s' "$db"
+}
+
 # Read-only checks that the radio chain is wired together: rigctld answers,
 # Mercury listens, the OCP link holds its TNC connection. Nothing here keys the
 # transmitter or changes the radio's settings.
@@ -306,6 +328,24 @@ else
             bad "$OCP_DEFAULTS line ${AT%% *}: OCP_ENQUEUE_MAX_ITEM_BYTES=${AT#* } is not a whole number of bytes"
             hint "oceanmail-ocp enqueue defers all mail for peers until it is fixed; set a number, or 0 for no limit" ;;
         *) bad "cannot read OCP_ENQUEUE_MAX_ITEM_BYTES from $OCP_DEFAULTS" ;;
+    esac
+fi
+# Route admission (station #625, #644): with --state-db, a scheduler state
+# that can't be read back means the link places no calls of its own. It
+# still answers calls, so from outside it only looks as if nothing is sent.
+STATE_DB="$(state_db "$OCP_DEFAULTS")"
+if [ -n "$STATE_DB" ]; then
+    CHECK="$(oceanmail-ocp state-check --state-db "$STATE_DB" 2>&1)"
+    case $? in
+        0) ok "OCP link scheduler ${CHECK#scheduler } ($STATE_DB)" ;;
+        1) bad "OCP link scheduler state in $STATE_DB cannot be read back: automatic calls are off until it is repaired"
+           hint "${CHECK#scheduler state refused: }; calls from peers are still answered"
+           hint "restore $STATE_DB from a backup, or reset the call backoff (man 8 oceanmail-station-doctor)" ;;
+        2) bad "OCP link cannot open its --state-db $STATE_DB: the link does not start"
+           hint "$CHECK"
+           hint "check the path in OCP_OPTS ($OCP_DEFAULTS) and that the file exists" ;;
+        *) bad "cannot check the OCP link's scheduler state in $STATE_DB"
+           hint "oceanmail-ocp state-check --state-db $STATE_DB: $CHECK" ;;
     esac
 fi
 LAST="$(journalctl -u oceanmail-ocp --no-pager -o cat 2>/dev/null | grep -E 'call [a-z0-9-]+: (rc=|no session)' | tail -n 1)"

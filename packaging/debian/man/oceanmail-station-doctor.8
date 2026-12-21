@@ -22,7 +22,8 @@ FAIL lines are followed by an indented hint saying what to run.
 It checks the Station's Grid name and mail domain, the configured peers,
 the Postfix, Station, radio and OCP link services, the Postfix mail routes
 and the ocp transport, the Postfix queue, mail waiting in OCP, the last
-call, received items set aside, and the Station API's health endpoint.
+call, the OCP link's scheduler state when it keeps one, received items
+set aside, and the Station API's health endpoint.
 Radio services that the administrator masked count as OK.
 .PP
 When the radio services run, it also checks that they are wired together:
@@ -72,6 +73,42 @@ Either one missing is a FAIL: Postfix then refuses every SMTP login, which
 fails closed but would otherwise say nothing.
 The hint names the fix, or how to turn SMTP AUTH off with
 .BR \-\-no\-submission .
+.PP
+When
+.B OCP_OPTS
+in
+.I /etc/default/oceanmail-ocp
+gives the OCP link
+.BI \-\-state\-db " PATH"
+(route backoff for the calls the Station places, see
+.BR oceanmail-ocp (8)),
+it checks with
+.B "oceanmail\-ocp state\-check"
+that the link's scheduler state in
+.I PATH
+reads back.
+It opens the database read-only and changes nothing.
+A state that reads back, or none stored yet, is OK, with how many peers are
+backing off.
+A state that cannot be read back is a FAIL: the link then places no calls
+of its own until it is repaired, while calls from peers are still answered,
+so from outside it only looks as if nothing is sent.
+A database that cannot be opened is a FAIL too, because the link does not
+start.
+Without
+.B \-\-state\-db
+nothing is printed for this check.
+.PP
+To repair a state that cannot be read back, restore the database from a
+backup, or reset the call backoff: stop
+.BR oceanmail-ocp.service ,
+empty the two scheduler tables, for example with
+.B sqlite3
+.I PATH
+.BR "'DELETE FROM scheduler_route_backoff; DELETE FROM scheduler_fairness_usage;'" ,
+and start the service again.
+A reset forgets which peers were failing, so each due call is placed once
+more before any backoff starts again.
 .PP
 Words follow the Station's evidence rules: a message that left the
 Postfix queue for OCP is reported as queued for OCP, not as sent or
