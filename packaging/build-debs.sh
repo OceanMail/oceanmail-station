@@ -290,7 +290,7 @@ Architecture: all
 Maintainer: $MAINTAINER
 Section: mail
 Priority: optional
-Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, systemd
+Depends: oceanmail-station (= $STATION_VERSION-$DEB_REVISION), oceanmail-station-radio (= $RADIO_VERSION), postfix, systemd, openssl, iproute2
 Recommends: dovecot-core
 Description: OceanMail Station mail path (Postfix to OCP over Mercury)
  Wires Postfix to OCP (OceanMail Custody Protocol) over the Mercury TNC,
