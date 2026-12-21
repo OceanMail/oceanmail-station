@@ -67,6 +67,8 @@ Not run, on purpose:
 
 Item bytes over the corpus (gate CMP-1, CMP-2, CMP-7) need no channel and no root: `summarize.py --items --ocp-bin target/release/oceanmail-ocp --seeds 1-5 --md items.md` measures the Station binary's `enqueue`. The S0 workflow's `smoke` job runs it on every pull request and on the daily `main` run, puts the table in the job summary and in `items/` of the `s0-smoke-results` artifact, and fails only if an item does not round-trip (CMP-1). CMP-2 and CMP-7 are reported, not enforced (station #548).
 
+CMP-2 (within 105% of `uuxcomp_like`) is judged on the v2 item less its envelope lines, `from` and each `rcpt`. The magic line and the empty line after the header stay. A UUCP job carries its sender and recipients outside the compressed body too, so counting them on the Station side only would measure the comparison, not the Station (gate owner's ruling A on station #550). The like-for-like column uses the same v2 bytes. Both ratios with the whole item are still reported as "with envelope", and the byte split table shows the envelope in its own column. No item format change.
+
 ## Running
 
 Needs root. On Debian/Ubuntu:
@@ -77,6 +79,8 @@ sudo -E python3 lab/s0-sim/arm_c4.py --profile good --workload small --out /tmp/
 sudo -E python3 lab/s0-sim/run_matrix.py --arms c4,m0 --reps 3 --parallel 4 --out-dir results/
 python3 lab/s0-sim/summarize.py results/ --md summary.md --csv summary.csv
 ```
+
+In CI every S0 job (`smoke`, `matrix`, `c4-poor-attach`, `c4-drops`, `call-cost`, `contention`) also runs `annotate.py RESULTS_DIR --job NAME`, which prints one `::notice` per result row (completion or calls connected, airtime, late_blocks, run id), titled by job, scenario and seed (station #357). Read them without the log or artifacts from `GET /repos/OceanMail/oceanmail-station/check-runs/<id>/annotations`. GitHub keeps 10 notices per step, so past nine rows the tenth is a summary of the rest (count, completion range, late_blocks total, run ids). The `c4-rust` job prints its own notices instead: the delivered rate per hop, the peer-auth cost and, for a run with Rust sides, the PROGRESS cost (`s0 progress <run>`: every `progress` field above, station #392).
 
 Each run lives in `/tmp/s0runs/<run_id>/` (sim keying log, Mercury logs, OCP logs, TNC control transcripts) and writes one JSON result.
 
