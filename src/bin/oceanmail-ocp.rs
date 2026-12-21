@@ -3526,15 +3526,9 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             match event {
                 tnc::TncEvent::Closed => break 'session,
                 tnc::TncEvent::Inbound(peer) => {
-                    let answered = Instant::now();
-                    let r =
+                    let (spent, r) =
                         answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call, &stop).await;
-                    meter(
-                        airtime.as_ref(),
-                        Airtime::Answered,
-                        &peer,
-                        answered.elapsed(),
-                    );
+                    meter(airtime.as_ref(), Airtime::Answered, &peer, spent);
                     if r.is_err() {
                         break 'session;
                     }
@@ -3601,8 +3595,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         match dialled {
                             Ok(tnc::Dial::Connected) => {}
                             Ok(tnc::Dial::Inbound(caller)) => {
-                                let answered = Instant::now();
-                                let r = answer(
+                                let (spent, r) = answer(
                                     &spool,
                                     &rcfg,
                                     &store,
@@ -3612,12 +3605,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                     &stop,
                                 )
                                 .await;
-                                meter(
-                                    airtime.as_ref(),
-                                    Airtime::Answered,
-                                    &caller,
-                                    answered.elapsed(),
-                                );
+                                meter(airtime.as_ref(), Airtime::Answered, &caller, spent);
                                 if r.is_err() {
                                     break 'session;
                                 }
@@ -3869,8 +3857,29 @@ fn record_answer(spool: &Spool, rep: &ResponderReport) {
 }
 
 /// Answer an inbound session from `peer`: responder with its outbox when it
-/// is a known peer, else disconnect at once. `Err` means the TNC is lost.
+/// is a known peer, else disconnect at once; then hand off what it stored.
+/// Gives the time on the link (session and teardown, not the hand-off,
+/// station #643) and `Err` when the TNC is lost.
 async fn answer(
+    spool: &Spool,
+    rcfg: &ResponderConfig,
+    store: &ItemStore,
+    t: &mut tnc::StationTnc,
+    peer: &str,
+    last_call: &mut HashMap<String, std::time::Instant>,
+    stop: &Stop,
+) -> (Duration, Result<(), ()>) {
+    let started = Instant::now();
+    let r = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
+    let spent = started.elapsed();
+    if r.is_ok() {
+        spool.deliver_pending(store).await;
+    }
+    (spent, r)
+}
+
+/// [`answer`] up to the end of the session's teardown.
+async fn answer_link(
     spool: &Spool,
     rcfg: &ResponderConfig,
     store: &ItemStore,
@@ -3934,7 +3943,6 @@ async fn answer(
             return Err(());
         }
     }
-    spool.deliver_pending(store).await;
     Ok(())
 }
 
@@ -4070,17 +4078,22 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
     }))
 }
 
-/// Today's UTC day number, for the airtime ledger.
-fn today_utc() -> i64 {
-    let unix = SystemTime::now()
+/// Now as Unix milliseconds, for the airtime ledger.
+fn now_unix_ms() -> i64 {
+    let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
-    utc_day(i64::try_from(unix).unwrap_or(i64::MAX))
+    i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
-/// Add a placed call or answered session to the airtime ledger, and log
-/// the day's totals. A failed save is logged; airtime is never a reason to
+/// Today's UTC day number, for the airtime ledger.
+fn today_utc() -> i64 {
+    utc_day(now_unix_ms().div_euclid(1000))
+}
+
+/// Add a placed call or answered session that ended just now to the
+/// airtime ledger (split at UTC midnight), and log the day's totals. A failed save is logged; airtime is never a reason to
 /// refuse or cut a call.
 fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Duration) {
     let Some(m) = m else { return };
@@ -4088,7 +4101,7 @@ fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Duration) {
         Airtime::Placed => "placed call",
         Airtime::Answered => "answered",
     };
-    match m.ledger.add(today_utc(), kind, spent) {
+    match m.ledger.add_ending(now_unix_ms(), kind, spent) {
         Ok(day) => log(
             "station",
             &format!(

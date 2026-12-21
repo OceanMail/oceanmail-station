@@ -280,8 +280,9 @@ route records `NoProgress` as for a dial with no session. A session that
 runs past the lease is logged (`ran Ns past its lease (metered, not
 cut)`); the 7200 s after the exchange is the drain bound, not a lease.
 Every placed call (dial, session and teardown, failed dials included) and
-every answered session is added to `ocp_airtime`, one row per UTC day
-with placed and answered milliseconds, saved before the next step; a
+every answered session (to the end of its teardown) is added to
+`ocp_airtime`, one row per UTC day with placed and answered milliseconds,
+split at UTC midnight, saved before the next step; a
 restart keeps the day's totals and logs them at start. Process tests:
 `tests/ocp_station_routes.rs`. Still to come (slices 3 to 5 of the
 brief): Band 2 selection, the doctor's report of a refused store, and

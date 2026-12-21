@@ -18,7 +18,9 @@
 //!
 //! The ledger keeps one row per UTC day (`utc_day = unix / 86400`) with the
 //! placed and answered milliseconds; every addition is saved before
-//! [`AirtimeLedger::add`] returns, so a restart keeps the day's totals.
+//! [`AirtimeLedger::add_ending`] returns, so a restart keeps the day's
+//! totals. A call that spans UTC midnight is split at it, each day getting
+//! its own part.
 //! The clock is the caller's: elapsed time since the call began for the
 //! lease, wall time only to pick the ledger day.
 
@@ -125,6 +127,27 @@ pub fn utc_day(unix: i64) -> i64 {
     unix.div_euclid(86_400)
 }
 
+const DAY_MS: i64 = 86_400_000;
+
+/// Split `spent`, which ended at `end_unix_ms`, into its parts per UTC
+/// day, oldest first. Nothing is lost or added at a midnight; nothing
+/// spent gives one zero part on the end's day.
+pub fn split_by_utc_day(end_unix_ms: i64, spent: Duration) -> Vec<(i64, Duration)> {
+    let end = end_unix_ms;
+    let mut at = end.saturating_sub(millis(spent));
+    if at == end {
+        return vec![(end.div_euclid(DAY_MS), Duration::ZERO)];
+    }
+    let mut parts = Vec::new();
+    while at < end {
+        let day = at.div_euclid(DAY_MS);
+        let next = day.saturating_add(1).saturating_mul(DAY_MS).min(end);
+        parts.push((day, duration(next - at)));
+        at = next;
+    }
+    parts
+}
+
 /// The durable per-UTC-day airtime ledger (`ocp_airtime`) in the Station
 /// state database.
 #[derive(Debug)]
@@ -144,6 +167,24 @@ fn millis(d: Duration) -> i64 {
 
 fn duration(ms: i64) -> Duration {
     Duration::from_millis(u64::try_from(ms).unwrap_or(0))
+}
+
+/// Add `spent` to `day` on the `kind` side.
+fn add_in(c: &Connection, day: i64, kind: Airtime, spent: Duration) -> Result<(), String> {
+    let ms = millis(spent);
+    let (placed, answered) = match kind {
+        Airtime::Placed => (ms, 0),
+        Airtime::Answered => (0, ms),
+    };
+    c.execute(
+        "INSERT INTO ocp_airtime (utc_day, placed_ms, answered_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT(utc_day) DO UPDATE SET
+           placed_ms = placed_ms + excluded.placed_ms,
+           answered_ms = answered_ms + excluded.answered_ms",
+        params![day, placed, answered],
+    )
+    .map(drop)
+    .map_err(|e| e.to_string())
 }
 
 impl AirtimeLedger {
@@ -167,21 +208,29 @@ impl AirtimeLedger {
     /// Add `spent` to `day` on the `kind` side, saved before returning,
     /// and give the day's new totals.
     pub fn add(&self, day: i64, kind: Airtime, spent: Duration) -> Result<DayAirtime, String> {
-        let ms = millis(spent);
-        let (placed, answered) = match kind {
-            Airtime::Placed => (ms, 0),
-            Airtime::Answered => (0, ms),
-        };
-        self.connection
-            .execute(
-                "INSERT INTO ocp_airtime (utc_day, placed_ms, answered_ms) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(utc_day) DO UPDATE SET
-                   placed_ms = placed_ms + excluded.placed_ms,
-                   answered_ms = answered_ms + excluded.answered_ms",
-                params![day, placed, answered],
-            )
-            .map_err(|e| e.to_string())?;
+        add_in(&self.connection, day, kind, spent)?;
         self.day(day)
+    }
+
+    /// Add `spent`, which ended at `end_unix_ms`, on the `kind` side, split
+    /// per UTC day ([`split_by_utc_day`]) in one transaction saved before
+    /// returning, and give the totals of the day it ended in.
+    pub fn add_ending(
+        &self,
+        end_unix_ms: i64,
+        kind: Airtime,
+        spent: Duration,
+    ) -> Result<DayAirtime, String> {
+        let parts = split_by_utc_day(end_unix_ms, spent);
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        for (day, part) in &parts {
+            add_in(&tx, *day, kind, *part)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        self.day(end_unix_ms.div_euclid(DAY_MS))
     }
 
     /// The totals for `day`; zero when nothing was recorded.
@@ -277,6 +326,46 @@ mod tests {
         );
         assert_eq!(l.day(8).unwrap(), DayAirtime::default());
         assert_eq!(t.summary(), "today placed 4s, answered 2s");
+    }
+
+    #[test]
+    fn a_call_across_utc_midnight_is_split_at_it() {
+        let midnight = 20_000 * DAY_MS;
+        assert_eq!(
+            split_by_utc_day(midnight + 300_000, secs(600)),
+            vec![(19_999, secs(300)), (20_000, secs(300))]
+        );
+        // Ending exactly at midnight: all of it is the old day's.
+        assert_eq!(
+            split_by_utc_day(midnight, secs(600)),
+            vec![(19_999, secs(600))]
+        );
+        assert_eq!(
+            split_by_utc_day(midnight + 5, Duration::ZERO),
+            vec![(20_000, Duration::ZERO)]
+        );
+        // Longer than a day: whole middle day, nothing lost.
+        let parts = split_by_utc_day(midnight + 1000, Duration::from_millis(DAY_MS as u64 + 2000));
+        assert_eq!(
+            parts,
+            vec![
+                (19_998, Duration::from_millis(1000)),
+                (19_999, Duration::from_millis(DAY_MS as u64)),
+                (20_000, Duration::from_millis(1000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn add_ending_charges_each_day_its_part() {
+        let l = AirtimeLedger::with_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let midnight = 20_000 * DAY_MS;
+        let t = l
+            .add_ending(midnight + 300_000, Airtime::Answered, secs(600))
+            .unwrap();
+        assert_eq!(t.answered, secs(300));
+        assert_eq!(l.day(19_999).unwrap().answered, secs(300));
+        assert_eq!(l.day(19_999).unwrap().placed, Duration::ZERO);
     }
 
     #[test]
