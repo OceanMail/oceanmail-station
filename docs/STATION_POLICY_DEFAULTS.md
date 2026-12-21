@@ -18,9 +18,11 @@ or a guard time wider than half the window) stops the daemon with the
 variable's name. The startup log line `policy: ...` lists any overrides.
 
 Evidence: STATIC/UNIT only (`cargo test station_policy`). The only values a
-dispatcher uses so far are the two `OCEANMAIL_ROUTE_BACKOFF_*` ones:
-`oceanmail-ocp station --state-db` reads them from its own environment for the
-backoff between the calls it places (#625). Nothing here is RF permission.
+dispatcher uses so far are the two `OCEANMAIL_ROUTE_BACKOFF_*` ones and the
+two `OCEANMAIL_LEASE_*` ones: `oceanmail-ocp station --state-db` reads them
+from its own environment for the backoff between the calls it places (#625)
+and the lease each of those calls holds (#643). Nothing here is RF
+permission.
 
 ## Values
 
