@@ -534,7 +534,9 @@ def _progress_turns(start, end, runs, sends, events, starts):
     An opened turn is `progress_only` when the side enters no other phase
     from the send until the next run starts (or the call ends): while it
     receives ITEMs a side writes nothing but PROGRESS (ocp session.rs
-    receive_items), so such a turn carries PROGRESS and nothing else."""
+    receive_items), so such a turn carries PROGRESS and nothing else. A
+    phase entered within PROGRESS_SLACK_S of the next run's start may fall
+    on either side of it: `progress_only` is then None (not decided)."""
     out = []
     for p, side, later in sends:
         lo = p - PROGRESS_SLACK_S
@@ -548,6 +550,10 @@ def _progress_turns(start, end, runs, sends, events, starts):
         own = rise is not None and k is not None and runs[k] == (rise, side)
         nxt = runs[k + 1][0] if k is not None and k + 1 < len(runs) else end
         only = own and not any(p <= m < nxt - PROGRESS_SLACK_S for m in later)
+        if only and any(abs(m - nxt) < PROGRESS_SLACK_S for m in later):
+            # a phase entered within the slack of the next run's start may
+            # be inside this turn or after it: undecided (#655 review)
+            only = None
         out.append({"at": round(p - start, 1), "side": side, "turn": None if k is None else k + 1,
                     "own_turn": own, "progress_only": only})
     return out
@@ -689,7 +695,7 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=(), listener_logs=()):
         pt = _progress_turns(start, end, run_abs, sends, {"caller": c_ev, "responder": r_ev},
                              {"caller": c_starts, "responder": r_starts})
         s["progress_turns"] = pt
-        unplaced += sum(1 for x in pt if x["turn"] is None)
+        unplaced += sum(1 for x in pt if x["turn"] is None or x["progress_only"] is None)
         s["turnarounds_without_progress"] = _runs_without(
             run_abs, {x["turn"] - 1 for x in pt if x["progress_only"]})
         if s["end"] == "complete" and s["version"] not in (None, "0.1"):
@@ -704,7 +710,8 @@ def turnarounds(caller_ctl, responder_ctl, sender_logs=(), listener_logs=()):
             elif not any(start - 5 <= t <= end for t in r_starts):
                 s["reason"] = "no responder turn seen"
             elif runs > TURNAROUND_LIMIT and s["progress"] and unplaced:
-                s["reason"] = "over %d with %d PROGRESS frame(s) not matched to a turn" % (TURNAROUND_LIMIT, unplaced)
+                s["reason"] = "over %d with %d PROGRESS frame(s) not matched to a turn or not decided" % (
+                    TURNAROUND_LIMIT, unplaced)
             if s["reason"]:
                 s["check"] = "INSUFFICIENT"
             else:

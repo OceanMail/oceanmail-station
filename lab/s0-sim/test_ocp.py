@@ -977,13 +977,28 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual([(x["own_turn"], x["progress_only"]) for x in s["progress_turns"]], [(True, False)])
         self.assertEqual((s["turnarounds_without_progress"], s["check"]), (7, "FAIL"))
 
+    def test_a_phase_at_the_next_turns_start_is_not_decided(self):
+        # #655 review (Codex): custody 44.3 s after CONNECTED (44.75 s) is
+        # within 0.5 s of the responder's run at 45 s, so it may have gone
+        # in the PROGRESS turn: neither PASS nor FAIL
+        r = self.seven("hello@0.0s want@14.0s progress@39.5s custody@44.3s end@62.0s")
+        s = r["sessions"][0]
+        self.assertEqual([(x["own_turn"], x["progress_only"]) for x in s["progress_turns"]], [(True, None)])
+        self.assertEqual((s["check"], s["reason"]),
+                         ("INSUFFICIENT", "over 5 with 1 PROGRESS frame(s) not matched to a turn or not decided"))
+        # one earlier, clearly inside the turn: FAIL; clearly after it: PASS
+        s = self.seven("hello@0.0s progress@39.5s custody@43.5s end@62.0s")["sessions"][0]
+        self.assertEqual(s["check"], "FAIL")
+        s = self.seven("hello@0.0s progress@39.5s custody@45.5s end@62.0s")["sessions"][0]
+        self.assertEqual(s["check"], "PASS")
+
     def test_unmatched_progress_keeps_the_session_insufficient(self):
         # no BUFFER rise within 2 s of the send and the caller's buffer empty
         r = self.seven("hello@0.0s want@14.0s progress@16.0s end@62.0s")
         s = r["sessions"][0]
         self.assertEqual(s["progress_turns"][0]["turn"], None)
         self.assertEqual((s["check"], s["reason"]),
-                         ("INSUFFICIENT", "over 5 with 1 PROGRESS frame(s) not matched to a turn"))
+                         ("INSUFFICIENT", "over 5 with 1 PROGRESS frame(s) not matched to a turn or not decided"))
         self.assertEqual((r["insufficient"], r["max_checked"]), (1, None))
 
     def test_progress_without_a_send_time_is_unmatched(self):
@@ -1004,7 +1019,7 @@ class Turnarounds(unittest.TestCase):
         # and with no listener log the responder's PROGRESS has no send time
         s = self.seven("hello@0.0s end@62.0s", progress_tx=0, progress_rx=1)["sessions"][0]
         self.assertEqual((s["check"], s["reason"]),
-                         ("INSUFFICIENT", "over 5 with 1 PROGRESS frame(s) not matched to a turn"))
+                         ("INSUFFICIENT", "over 5 with 1 PROGRESS frame(s) not matched to a turn or not decided"))
 
     def test_dropped_python_and_listening_sessions(self):
         # a dropped call (link loss, no DISCONNECT from us), then a call
