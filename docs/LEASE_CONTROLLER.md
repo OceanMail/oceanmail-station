@@ -146,6 +146,19 @@ lease turns — also found by the automated review on
 fixed the same way as the fairness findings above: reproduced first
 (`a_backed_off_route_cannot_win_a_lease_turn_either_path`), then corrected.
 
+**Restart through the durable stores (#180, #615).** A scenario can keep
+its scheduler and repair state in a SQLite file (`Harness::with_state_store`)
+and script a Station restart (`Tick::restart`): a clean stop, or a power cut
+that keeps only the last per-change save. Route outcomes and Band 2 charges
+go through `DurableScheduler` and repair events through `DurableRepairs`,
+and the restart reopens the file the way the daemon does. The restart tests
+(`scheduling_harness::tests`) show that no allowance is minted: owed backoff
+is still owed after a restart or a power cut, a Band 2 charge survives a
+power cut, fairness usage is not forgiven, a repair in backoff resumes in
+backoff, and a store that can't be read back is state unknown, never
+empty, so nothing is dispatched. This is SIMULATOR evidence on a scripted
+clock: no daemon dispatcher reads these stores yet (#21).
+
 ## Validation and remaining work
 
 `cargo test --locked` exercises independent durations/caps, setup-to-normal
@@ -239,10 +252,9 @@ Remaining follow-on work, with the open issues:
 - Wiring the stores into a real dispatcher in `oceanmail-ocp station`:
   restore at start, save through the durable wrappers after each outcome,
   turn and repair event, and transport-safe dispatch, interruption and
-  resume beyond the harness's synthetic ticks (#21; brief #182; tracking
-  #7).
-- A harness scenario that restarts through the durable stores and proves
-  no allowance is minted (#180, Q26; the stores themselves are #18).
+  resume beyond the harness's synthetic ticks (#21; tracking #7). The
+  wiring brief (#182) is
+  [on #21](https://github.com/OceanMail/oceanmail-station/issues/21#issuecomment-7895048985).
 - Measured throughput for `capacity_tier` in the daemon, its cost in Band 2
   selection, and ADR-007's per-message survival relay rule (#19). The
   harness models tiers from scripted throughput (#178).
