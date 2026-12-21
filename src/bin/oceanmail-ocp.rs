@@ -118,8 +118,9 @@
 //!     calls are still answered. Without it every due call is placed.
 //!     At start it logs one `effective config:` line with the version,
 //!     --mycall, --spool, TNC port, peers (directories under SPOOL/out),
-//!     band, poll and pull intervals, --max-item-bytes, --peer-auth and
-//!     lab mode: settings only, no key material (station #132).
+//!     band, poll and pull intervals, --max-item-bytes, --peer-auth, lab
+//!     mode, --connect-attempts, and --state-db and --approval-db (their
+//!     paths, or off): settings only, no key material (station #132, #680).
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
@@ -3443,6 +3444,10 @@ struct EffectiveConfig<'a> {
     max_item_bytes: Option<u64>,
     peer_auth: session::PeerAuth,
     lab: bool,
+    /// `--connect-attempts`, `--state-db` and `--approval-db` (station #680).
+    connect_attempts: u32,
+    state_db: Option<&'a Path>,
+    approval_db: Option<&'a Path>,
 }
 
 /// The start-up line (station #132): settings only, as `key=value` pairs.
@@ -3455,7 +3460,8 @@ fn effective_config_line(c: &EffectiveConfig) -> String {
     };
     format!(
         "effective config: version={} mycall={} spool={:?} tnc_port={} peers={peers} band={} \
-         poll_s={} pull_s={} max_item_bytes={} peer_auth={} lab_mode={}",
+         poll_s={} pull_s={} max_item_bytes={} peer_auth={} lab_mode={} connect_attempts={} \
+         state_db={} approval_db={}",
         env!("CARGO_PKG_VERSION"),
         c.mycall,
         c.spool.display().to_string(),
@@ -3467,6 +3473,18 @@ fn effective_config_line(c: &EffectiveConfig) -> String {
             .map_or_else(|| "off".to_string(), |n| n.to_string()),
         c.peer_auth,
         if c.lab { "on" } else { "off" },
+        c.connect_attempts,
+        db_setting(c.state_db),
+        db_setting(c.approval_db),
+    )
+}
+
+/// A database option in the start-up line: its path quoted like `spool`,
+/// or `off` when not given.
+fn db_setting(db: Option<&Path>) -> String {
+    db.map_or_else(
+        || "off".to_string(),
+        |p| format!("{:?}", p.display().to_string()),
     )
 }
 
@@ -3609,6 +3627,9 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             max_item_bytes: rcfg.max_item_bytes,
             peer_auth: policy,
             lab,
+            connect_attempts: attempts,
+            state_db: a.get("state-db").map(Path::new),
+            approval_db: a.get("approval-db").map(Path::new),
         }),
     );
     sweep_stale_enqueue_tmp(&spool, stale_tmp);
@@ -8631,6 +8652,9 @@ mod effective_config_tests {
             max_item_bytes: Some(65536),
             peer_auth: session::PeerAuth::Require,
             lab: false,
+            connect_attempts: 3,
+            state_db: Some(Path::new("/var/lib/oceanmail-station/station.db")),
+            approval_db: None,
         }
     }
 
@@ -8643,7 +8667,9 @@ mod effective_config_tests {
             format!(
                 "effective config: version={} mycall=testa \
                  spool=\"/var/spool/oceanmail ocp\" tnc_port=8300 peers=peerb,peerc band=2 \
-                 poll_s=30 pull_s=3600 max_item_bytes=65536 peer_auth=require lab_mode=off",
+                 poll_s=30 pull_s=3600 max_item_bytes=65536 peer_auth=require lab_mode=off \
+                 connect_attempts=3 state_db=\"/var/lib/oceanmail-station/station.db\" \
+                 approval_db=off",
                 env!("CARGO_PKG_VERSION")
             )
         );
@@ -8659,6 +8685,29 @@ mod effective_config_tests {
         let line = effective_config_line(&c);
         assert!(line.contains(" peers=none "), "{line}");
         assert!(line.contains(" max_item_bytes=off "), "{line}");
-        assert!(line.ends_with(" peer_auth=prefer lab_mode=on"), "{line}");
+        assert!(line.contains(" peer_auth=prefer lab_mode=on "), "{line}");
+    }
+
+    /// Station #680: both databases on and off, and the attempt count.
+    #[test]
+    fn databases_and_connect_attempts() {
+        let spool = Path::new("/s");
+        let mut c = config(spool, &[]);
+        c.state_db = None;
+        c.connect_attempts = 1;
+        let line = effective_config_line(&c);
+        assert!(
+            line.ends_with(" connect_attempts=1 state_db=off approval_db=off"),
+            "{line}"
+        );
+        c.state_db = Some(Path::new("/var/lib/a b/station.db"));
+        c.approval_db = Some(Path::new("/var/lib/a b/station.db"));
+        let line = effective_config_line(&c);
+        assert!(
+            line.ends_with(
+                " state_db=\"/var/lib/a b/station.db\" approval_db=\"/var/lib/a b/station.db\""
+            ),
+            "{line}"
+        );
     }
 }

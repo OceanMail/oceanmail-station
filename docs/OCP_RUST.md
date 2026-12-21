@@ -90,10 +90,10 @@ The source header of `src/bin/oceanmail-ocp.rs` is the full usage text; the bina
 At start, `station` logs one line with the settings it runs with, so the journal shows them without reading the unit or `/etc/default/oceanmail-ocp` (station #132):
 
 ```
-[ocp-rs station 06:12:01] effective config: version=0.2.0 mycall=testa spool="/var/spool/oceanmail-ocp" tnc_port=8300 peers=testb,testc band=1 poll_s=30 pull_s=3600 max_item_bytes=off peer_auth=require lab_mode=off
+[ocp-rs station 06:12:01] effective config: version=0.2.0 mycall=testa spool="/var/spool/oceanmail-ocp" tnc_port=8300 peers=testb,testc band=1 poll_s=30 pull_s=3600 max_item_bytes=off peer_auth=require lab_mode=off connect_attempts=3 state_db="/var/lib/oceanmail-station/station.db" approval_db=off
 ```
 
-`peers` are the directories under `SPOOL/out` (`none` when there are none), `max_item_bytes=off` means no `--max-item-bytes`. The line holds settings only: no link key, key file or message content.
+`peers` are the directories under `SPOOL/out` (`none` when there are none), `max_item_bytes=off` means no `--max-item-bytes`. `connect_attempts` is `--connect-attempts`. `state_db` and `approval_db` give the `--state-db` and `--approval-db` paths, quoted like `spool`, or `off` when not given (station #680). The line holds settings only: no link key, key file or message content.
 
 Every session it runs is two-way when the peer speaks 0.2 or later: queued items go out, and the peer's offered items are pulled into `SPOOL/in`.
 
