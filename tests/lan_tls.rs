@@ -224,7 +224,7 @@ fn hexs(bytes: &[u8]) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
-    let s = start("127.0.0.1,station.boat");
+    let s = start("127.0.0.1,station.local");
     let ca = std::fs::read_to_string(s.root.join("tls/ca.pem")).unwrap();
 
     // Health works over TLS; legacy unauthenticated lab routes are absent.
@@ -699,7 +699,8 @@ async fn wrong_ca_and_plain_http_are_refused() {
 fn bad_tls_configuration_fails_startup() {
     let root = std::env::temp_dir().join(format!("oceanmail-tls-bad-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
-    for sans in ["", "0.0.0.0", "not a name"] {
+    // station #53: a name outside the new CA's name constraints too.
+    for sans in ["", "0.0.0.0", "not a name", "127.0.0.1,station.boat"] {
         let status = Command::new(env!("CARGO_BIN_EXE_oceanmail-station"))
             .env("OCEANMAIL_BIND", format!("127.0.0.1:{}", free_port()))
             .env(
