@@ -130,7 +130,9 @@ def _cut_item(raw):
     n, j = ocp_rx._varint(raw, 1)
     if n is None:
         return None, b""
-    body = raw[j:]
+    # Never past the frame's own length: a 0.3 frame may be whole with only
+    # its tag cut off (station #556).
+    body = raw[j:j + n]
     idx, i = ocp_rx._varint(body, 0)
     off, i = ocp_rx._varint(body, i) if idx is not None else (None, i)
     return (ocp_rx.ITEM, body) if off is not None else (None, b"")

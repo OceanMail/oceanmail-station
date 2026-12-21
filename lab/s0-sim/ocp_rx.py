@@ -28,9 +28,16 @@ A capture that does not parse (a frame type OCP does not have, or a length
 varint past 63 bits) counts as one `parse_errors` for that capture, in
 `resent_item_bytes` and `auth_cost`; it never stops the run (station #250).
 
-A frame cut off by the end of a capture (link lost mid-frame) is not
-delivered to the protocol, so its bytes are reported apart as
-`partial_frame_bytes` and are not counted as received item bytes.
+A frame cut off by the end of a capture (link lost mid-frame) is reported
+as `partial_frame_bytes`. When it is an ITEM cut after its index and offset,
+the item data it carried did reach the receiver (station #556): it counts in
+`item_bytes_received` and `cut_item_bytes_received`, and any of those bytes
+received again later counts as re-sent. A 0.2 receiver stores a cut ITEM's
+bytes as they arrive and resumes after them, so this adds nothing there. A
+0.3 receiver checks an ITEM's tag before storing any of it (ocp-draft §9),
+so its resume starts at the last whole ITEM and re-sends the cut tail: up to
+one ITEM message per cut. `resent_after_cut_bytes` is the part of
+`resent_item_bytes_received` that fell on such a cut tail.
 evidence_level=SIMULATOR.
 """
 HELLO = 0x01
@@ -257,11 +264,51 @@ def _add(spans, lo, hi):
     spans[:] = merged
 
 
+def cut_item(raw):
+    """(index, offset, data) of an ITEM frame that `raw`, the cut-off tail of
+    a capture, starts with: the item data that arrived before the cut, never
+    past the frame's own length (a 0.3 frame may be whole with its tag cut).
+    None when the tail is not an ITEM, or was cut before its offset."""
+    if not raw or raw[0] != ITEM:
+        return None
+    try:
+        n, j = _varint(raw, 1)
+        if n is None:
+            return None
+        body = raw[j:j + n]
+        idx, i = _varint(body, 0)
+        if idx is None:
+            return None
+        off, i = _varint(body, i)
+    except ValueError:
+        return None
+    if off is None:
+        return None
+    return idx, off, body[i:]
+
+
 def resent_item_bytes(paths):
     """Replay captured receiver streams in order; see the module docstring."""
-    held = {}  # fingerprint -> merged [lo, hi) spans already received
+    held = {}  # fingerprint -> merged [lo, hi) spans received, cut tails too
+    whole = {}  # fingerprint -> merged [lo, hi) spans received in whole ITEMs
     res = {"sessions": 0, "item_bytes_received": 0, "unique_item_bytes_received": 0,
-           "resent_item_bytes_received": 0, "partial_frame_bytes": 0, "parse_errors": 0}
+           "resent_item_bytes_received": 0, "resent_after_cut_bytes": 0,
+           "cut_item_bytes_received": 0, "partial_frame_bytes": 0, "parse_errors": 0}
+
+    def received(fp, off, n, cut):
+        spans = held.setdefault(fp, [])
+        again = _overlap(spans, off, off + n)
+        res["item_bytes_received"] += n
+        res["resent_item_bytes_received"] += again
+        res["unique_item_bytes_received"] += n - again
+        # Bytes held only from a cut tail, received again (station #556).
+        res["resent_after_cut_bytes"] += again - _overlap(whole.get(fp, []), off, off + n)
+        if cut:
+            res["cut_item_bytes_received"] += n
+        else:
+            _add(whole.setdefault(fp, []), off, off + n)
+        _add(spans, off, off + n)
+
     for p in paths:
         with open(p, "rb") as f:
             data = f.read()
@@ -286,13 +333,10 @@ def resent_item_bytes(paths):
                     off, i = _varint(body, i)
                     if idx is None or off is None or idx >= len(offer):
                         raise ValueError("ITEM outside OFFER")
-                    n = len(body) - i
-                    spans = held.setdefault(offer[idx], [])
-                    again = _overlap(spans, off, off + n)
-                    res["item_bytes_received"] += n
-                    res["resent_item_bytes_received"] += again
-                    res["unique_item_bytes_received"] += n - again
-                    _add(spans, off, off + n)
+                    received(offer[idx], off, len(body) - i, cut=False)
             except ValueError:
                 res["parse_errors"] += 1
+        cut = cut_item(data[len(data) - tail:]) if tail else None
+        if cut and cut[0] < len(offer) and cut[2]:
+            received(offer[cut[0]], cut[1], len(cut[2]), cut=True)
     return res
