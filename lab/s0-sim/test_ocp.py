@@ -1047,6 +1047,21 @@ class Turnarounds(unittest.TestCase):
                                [self.sender("sender-0-0.log", 0.45)])
         self.assertEqual(r["sessions"][0]["turnarounds"], 6)
 
+    def test_a_blip_is_one_logged_millisecond_whatever_the_epoch(self):
+        # #685 review (Codex): reports 1 ms apart are two milliseconds, at
+        # any epoch (float error made .699 -> .700 differ from .698 -> .699)
+        for at in (58.698, 58.699):
+            responder = sorted(self.RESPONDER + [(at, "down", "BUFFER 1"), (at + 0.001, "down", "BUFFER 0")])
+            r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                                   [self.sender("sender-0-0.log", 0.45)])
+            self.assertEqual(r["sessions"][0]["turnarounds"], 6, at)
+        # one time for both, in log order (a stable sort on the time alone)
+        responder = sorted(self.RESPONDER + [(58.699, "down", "BUFFER 1"), (58.699, "down", "BUFFER 0")],
+                           key=lambda x: x[0])
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        self.assertEqual((r["sessions"][0]["turnarounds"], r["sessions"][0]["blips"]), (5, 1))
+
     def test_a_blip_inside_a_run_does_not_split_it(self):
         # the responder answers in two writes (8 s, 12 s) with a caller blip
         # between them, and a caller blip at 16 s comes before its ITEM write

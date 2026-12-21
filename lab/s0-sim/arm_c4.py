@@ -435,10 +435,11 @@ def _buffer_before(events, t):
 # Station #676: with added delay Mercury reports "BUFFER 1" and "BUFFER 0" in
 # the same millisecond with no OCP write behind it: no OCP frame is shorter
 # than 2 bytes (type and length), and the peer's capture parses with no
-# stray byte. Such a blip, a rise below MIN_OCP_FRAME back to 0 within
-# BLIP_S, starts no turn.
+# stray byte. Such a blip, a rise below MIN_OCP_FRAME back to 0 in the same
+# millisecond of the transcript (s0lib logs epochs to 1 ms), starts no turn.
+# The test rounds the gap to whole milliseconds, so two reports 1 ms apart
+# are never a blip whatever the epoch's float error (#685 review).
 MIN_OCP_FRAME = 2
-BLIP_S = 0.001
 
 
 def _buffer_reports(events):
@@ -469,7 +470,7 @@ def _turn_starts(events, blips=False):
             continue
         if v > 0 and not prev:
             nxt = rep[i + 1] if i + 1 < len(rep) else None
-            if not blips and v < MIN_OCP_FRAME and nxt and nxt[1] == 0 and nxt[0] - t < BLIP_S:
+            if not blips and v < MIN_OCP_FRAME and nxt and nxt[1] == 0 and round((nxt[0] - t) * 1000) == 0:
                 continue    # prev stays 0: the next rise is a start
             starts.append(t)
         prev = v
