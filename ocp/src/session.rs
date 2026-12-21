@@ -1014,6 +1014,7 @@ where
                     plan.expect.insert(c.index, end);
                     if link.last_tx.elapsed() >= progress_every {
                         let f = link.seal(wire::encode_progress(&[(c.index, end)])).await?;
+                        link.mark("progress");
                         link.send(&f).await?;
                         link.flush().await?;
                         *progress_sent += 1;
@@ -1076,6 +1077,8 @@ where
                     at += n as u64;
                     plan.expect.insert(index, at);
                     if link.version >= wire::V0_2 && link.last_tx.elapsed() >= progress_every {
+                        // The send time, for the S0 turn count (station #646).
+                        link.mark("progress");
                         link.send(&wire::encode_progress(&[(index, at)])).await?;
                         link.flush().await?;
                         *progress_sent += 1;

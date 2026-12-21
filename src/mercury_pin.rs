@@ -235,15 +235,40 @@ pub fn differences(pin: &Pin, version: &(String, String), modes: &[Mode]) -> Vec
 /// How long `mercury -V` or `-l` may take (both answer at once).
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often `run` retries a spawn that fails with "Text file busy".
+const BUSY_RETRIES: u64 = 5;
+
+/// Start `cmd`, retrying briefly while the program file is busy (ETXTBSY).
+/// A file that was just written can stay open for writing for a moment in
+/// a process that another thread has forked but not yet exec'd; executing
+/// it then fails although nothing is wrong. Tests that write a fake
+/// `mercury` hit this at random (#672); an upgrade replacing the binary
+/// could too.
+fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_RETRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20 * tries));
+            }
+            r => return r,
+        }
+    }
+}
+
 fn run(mercury: &Path, flag: &str) -> Result<String, String> {
     let what = format!("{} {flag}", mercury.display());
-    let mut child = Command::new(mercury)
-        .arg(flag)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{what}: {e}"))?;
+    let mut child = spawn_retrying_busy(
+        Command::new(mercury)
+            .arg(flag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|e| format!("{what}: {e}"))?;
     // Read both pipes on threads so a full pipe never stalls the child.
     let mut out_pipe = child.stdout.take().expect("piped");
     let mut err_pipe = child.stderr.take().expect("piped");
@@ -441,6 +466,31 @@ mod tests {
             e.contains("exit status: 127") && e.ends_with("libhamlib.so.4"),
             "{e}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_still_open_for_writing_is_retried_not_refused() {
+        // #672: hold the script open for writing, as a forked-but-not-yet-
+        // exec'd child of another test thread can, and let go shortly after.
+        let m = script("echo 'Rhizomatica Mercury Version 1.9.27 (git 2433fa0d)'");
+        let busy = std::fs::OpenOptions::new().append(true).open(&m).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(busy);
+        });
+        let out = run(&m, "-V").unwrap();
+        release.join().unwrap();
+        assert!(out.contains("Version 1.9.27"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_busy_for_good_is_refused() {
+        let m = script("exit 0");
+        let _busy = std::fs::OpenOptions::new().append(true).open(&m).unwrap();
+        let e = run(&m, "-V").unwrap_err();
+        assert!(e.contains("Text file busy"), "{e}");
     }
 
     #[cfg(unix)]

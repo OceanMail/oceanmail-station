@@ -80,7 +80,7 @@
 //!                       [--station-conf /etc/oceanmail/station.conf]
 //!                       [--local-domains D[,D...]] [--accept-rcpt-domains D[,D...]|*]
 //!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
-//!                       [--approval-db PATH]
+//!                       [--approval-db PATH] [--state-db PATH]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
@@ -108,6 +108,14 @@
 //!     the approval store has approved are wanted; waiting, declined and
 //!     unknown items get no WANT and stay on offer (ADR-016, station #345).
 //!     Without it (the default) every admitted item is wanted.
+//!     With --state-db PATH (the Station state database), each call this
+//!     Station places, to send or to pull, is first asked of the durable
+//!     route backoff (station #625): a peer whose dial failed, or whose
+//!     session ended with nothing stored, is not called again until its
+//!     backoff ends (OCEANMAIL_ROUTE_BACKOFF_BASE_SECS doubling to
+//!     OCEANMAIL_ROUTE_BACKOFF_CAP_SECS), and a restart keeps it. If the
+//!     stored state can't be read back, no calls are placed and inbound
+//!     calls are still answered. Without it every due call is placed.
 //!     At start it logs one `effective config:` line with the version,
 //!     --mycall, --spool, TNC port, peers (directories under SPOOL/out),
 //!     band, poll and pull intervals, --max-item-bytes, --peer-auth and
@@ -150,6 +158,8 @@ use oceanmail_station::ocp::{
     store::ItemStore,
     tnc, wire,
 };
+use oceanmail_station::ocp_scheduler::{CallGate, CallOutcome, OcpScheduler};
+use oceanmail_station::station_policy::StationPolicy;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
@@ -3604,6 +3614,13 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
     spool.replay_transit();
     spool.deliver_pending(&store).await;
+    // Route admission (station #21 slice 1, #625): with --state-db, every
+    // call we place is asked of the durable route backoff first.
+    let clock = Instant::now();
+    let mut routes = route_admission(a.get("state-db"), clock.elapsed())?;
+    // The retry time last logged per denied peer, so a backoff is logged
+    // once, not at every idle pass.
+    let mut denied_logged: HashMap<String, Duration> = HashMap::new();
 
     // Last call per peer; a pull is due pull_s after it (0 = only with mail).
     let mut last_call: HashMap<String, std::time::Instant> = HashMap::new();
@@ -3664,6 +3681,11 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     if stop.reason().is_none() {
                         spool.deliver_pending(&store).await;
                     }
+                    if let Some(r) = routes.as_mut() {
+                        if let Err(e) = r.retry_save(clock.elapsed()) {
+                            log("station", &format!("route admission: save failed: {e}"));
+                        }
+                    }
                     for peer in spool.peers() {
                         if stop.reason().is_some() {
                             break 'tnc;
@@ -3673,6 +3695,14 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 .get(&peer)
                                 .is_none_or(|t0| t0.elapsed() >= Duration::from_secs(pull_s));
                         if !spool.has_mail(&peer) && !pull_due {
+                            continue;
+                        }
+                        if !call_admitted(
+                            routes.as_ref(),
+                            &peer,
+                            clock.elapsed(),
+                            &mut denied_logged,
+                        ) {
                             continue;
                         }
                         last_call.insert(peer.clone(), std::time::Instant::now());
@@ -3705,6 +3735,12 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             }
                             Ok(tnc::Dial::Failed) => {
                                 log("station", &format!("call {peer}: no session"));
+                                record_call_outcome(
+                                    routes.as_mut(),
+                                    &peer,
+                                    clock.elapsed(),
+                                    CallOutcome::DialFailed,
+                                );
                                 continue;
                             }
                             Err(e) => {
@@ -3717,8 +3753,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             stop.disconnect(&mut t, Duration::ZERO).await;
                             break 'tnc;
                         }
-                        let code = call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
+                        let (code, outcome) =
+                            call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
                         log("station", &format!("call {peer}: rc={code}"));
+                        record_call_outcome(routes.as_mut(), &peer, clock.elapsed(), outcome);
                         match stop.end_session(&mut t, Duration::from_secs(7200)).await {
                             Ended::Ok => {}
                             Ended::Stopping => break 'tnc,
@@ -4042,6 +4080,75 @@ fn record_call(
     }
 }
 
+/// Open route admission for `--state-db PATH` (station #625). Off without
+/// it: every call is placed as before. The backoff values are the
+/// `StationPolicy` settings (`OCEANMAIL_ROUTE_BACKOFF_BASE_SECS`,
+/// `OCEANMAIL_ROUTE_BACKOFF_CAP_SECS`). A database that can't be opened
+/// stops start-up; a store that can't be read back starts with no
+/// automatic calls (D2 on #21).
+fn route_admission(db: Option<&str>, now: Duration) -> Result<Option<OcpScheduler>, String> {
+    let Some(db) = db else {
+        log(
+            "station",
+            "route admission: off (no --state-db): every due call is placed",
+        );
+        return Ok(None);
+    };
+    let policy = StationPolicy::from_env().map_err(|e| format!("station policy: {e}"))?;
+    let routes = OcpScheduler::open(Path::new(db), policy.route_attempts, now)
+        .map_err(|e| format!("--state-db {db}: {e}"))?;
+    log("station", &format!("{} ({db})", routes.summary(now)));
+    Ok(Some(routes))
+}
+
+/// Whether a due call to `peer` may be placed now. A peer backing off is
+/// logged once per retry time; with the state unknown nothing is placed
+/// (the start-up line already says so).
+fn call_admitted(
+    routes: Option<&OcpScheduler>,
+    peer: &str,
+    now: Duration,
+    denied_logged: &mut HashMap<String, Duration>,
+) -> bool {
+    let Some(routes) = routes else { return true };
+    match routes.gate(peer, now) {
+        CallGate::Admit => {
+            denied_logged.remove(peer);
+            true
+        }
+        CallGate::StateUnknown => false,
+        CallGate::Deny { retry_not_before } => {
+            if denied_logged.get(peer) != Some(&retry_not_before) {
+                denied_logged.insert(peer.to_string(), retry_not_before);
+                log(
+                    "station",
+                    &format!(
+                        "call {peer}: backing off, retry in {}s",
+                        retry_not_before.saturating_sub(now).as_secs()
+                    ),
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Record a call's outcome for its route. A failed save is logged; the
+/// outcome stays in memory (the stricter state) and is saved again at the
+/// next idle pass.
+fn record_call_outcome(
+    routes: Option<&mut OcpScheduler>,
+    peer: &str,
+    now: Duration,
+    outcome: CallOutcome,
+) {
+    if let Some(routes) = routes {
+        if let Err(e) = routes.record(peer, now, outcome) {
+            log("station", &format!("route admission: {peer}: {e}"));
+        }
+    }
+}
+
 /// One caller session on an established link: offer the peer's queue,
 /// pull everything it offers back.
 async fn call_peer(
@@ -4051,21 +4158,23 @@ async fn call_peer(
     peer: &str,
     t: &mut tnc::StationTnc,
     stop: &Stop,
-) -> u8 {
+) -> (u8, CallOutcome) {
     let queue = spool.out(peer);
     let (names, items) = match read_queue(&queue, cfg.band) {
         Ok(q) => q,
         Err(e) => {
             log("station", &format!("queue {peer}: {e}"));
-            return 64;
+            return (64, CallOutcome::Local);
         }
     };
     if let Err(e) = session::check_items(cfg, &items) {
         log("station", &format!("queue {peer}: {e}"));
-        return 64;
+        return (64, CallOutcome::Local);
     }
     let signals = stop.session_signals(t.ctl.signals());
-    let Ok(data) = t.data() else { return 2 };
+    let Ok(data) = t.data() else {
+        return (2, CallOutcome::Local);
+    };
     let (r, w) = data.split();
     let adm = Admission::new(spool, store, peer);
     let admit = |e: &wire::OfferEntry| adm.admit(e);
@@ -4080,7 +4189,7 @@ async fn call_peer(
         Ok(rep) => rep,
         Err(e) => {
             log("station", &format!("call {peer}: {e}"));
-            return 2;
+            return (2, CallOutcome::Local);
         }
     };
     adm.finish("pulled", admission_commits(rep.version, &rep.peer_auth));
@@ -4101,7 +4210,7 @@ async fn call_peer(
             rep.custody_given.len()
         ),
     );
-    send_exit(&rep)
+    (send_exit(&rep), CallOutcome::of_session(&rep))
 }
 
 #[cfg(test)]
