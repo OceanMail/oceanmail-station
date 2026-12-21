@@ -144,13 +144,31 @@ plain-HTTP fallback.
 | Variable | Meaning |
 | --- | --- |
 | `OCEANMAIL_LAN_TLS_BIND` | `IP:port` for the TLS listener on the Station's vessel-network address, e.g. `192.168.4.1:8443`. Do not use `0.0.0.0`: in gateway mode (Starlink, marina Wi-Fi) it would also listen on the WAN side. |
-| `OCEANMAIL_TLS_SANS` | Required with the bind: comma-separated DNS names and IP addresses devices use to reach the Station (e.g. `oceanmail-station.boat,192.168.4.1`). |
+| `OCEANMAIL_TLS_SANS` | Required with the bind: comma-separated DNS names and IP addresses devices use to reach the Station (e.g. `oceanmail-station.local,192.168.4.1`). With a name-constrained CA (below) each entry must lie inside the CA's names. |
+| `OCEANMAIL_STATION_DOMAIN` | Optional; default `oceanmail.fyi`. The zone of the Station's own DNS name, `<station name>.<domain>` (ADR-017), which a new CA permits. |
 | `OCEANMAIL_TLS_DIR` | Optional; default `tls/` beside the state database. |
 
 - First start creates a Station CA (ECDSA P-256): `ca.key` (owner-only,
   checked on every start) and `ca.pem`. The server key and certificate are
   regenerated in memory at every start for the current names, so changing
   `OCEANMAIL_TLS_SANS` needs only a restart.
+- A new CA is name-constrained (station #53, owner decision option C): its
+  `permittedSubtrees` are 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+  127.0.0.0/8, fc00::/7, fe80::/10, ::1/128, DNS `local` and `home.arpa`,
+  and the Station's own `<station name>.<domain>` with its subdomains (not
+  the whole domain). So a device whose TLS library enforces name
+  constraints (NSS, rustls) accepts the CA for no other host, even if
+  `ca.key` is stolen. The Station name is the stored one; it
+  is used only when it is a single DNS label, otherwise the CA permits the
+  LAN ranges, `.local` and `home.arpa` only. The DNS name is recorded in
+  `ca.names` (empty for none) and fixed for the CA's life: a rename needs a
+  new CA and every device must pair again (ADR-024; the rename unlock is
+  not built). A `OCEANMAIL_TLS_SANS` entry outside the CA's names stops
+  start-up and names the entry, since one such name in the certificate
+  would make devices refuse it for all its names.
+- A CA made before #53 has no `ca.names` and is not changed: it still has no
+  name constraints, and the daemon says so at start. To constrain it, move
+  the TLS directory aside, restart and pair every device again.
 - Devices pin the CA. `ca_sha256` (SHA-256 of the CA certificate DER) is
   returned with every pairing code, from both the console tool and the
   admin API, so it can be shown or put in a QR code with the code.
