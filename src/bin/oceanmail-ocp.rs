@@ -7095,7 +7095,7 @@ mod inbound_limits_tests {
     fn relay_share_memory_syncs_its_directory() {
         let (sp, _store) = local_spool("relay-mem-sync", only(|l| l.relay_bytes = 1000));
         let fp = format!("{:064x}", 1);
-        update_relay_refused(&sp, &[fp.clone()], &[]);
+        update_relay_refused(&sp, std::slice::from_ref(&fp), &[]);
         assert!(relay_refused_path(&sp).is_file());
         assert_eq!(read_relay_refused(&sp), vec![fp]);
         assert!(sync_relay_refused_dir(&sp.state()).is_ok());
