@@ -59,9 +59,13 @@
 //!     without it (logged), so the evidence join stays empty, never guessed.
 //!     With OCP_ENQUEUE_MAX_ITEM_BYTES=N in /etc/default/oceanmail-ocp, an
 //!     item larger than N bytes (as queued, after compression: the unit of
-//!     --max-item-bytes) exits 69 (unavailable), so Postfix bounces it here
-//!     instead of the peer refusing it over the air (station #135). Unset or
-//!     0: no limit. A bad value (a trailing `# comment` included) or an
+//!     --max-item-bytes) is Internet-only (station #640): it exits 69
+//!     (unavailable) with status 5.3.4, so Postfix bounces it here instead
+//!     of the peer refusing it over the air (station #135), and the reason
+//!     goes to SPOOL/state/item-size.jsonl. An item over
+//!     OCP_ENQUEUE_WARN_ITEM_BYTES=N is queued with a warning in the same
+//!     file. Unset or empty: the named defaults, 256 KiB and 64 KiB; 0: no
+//!     limit. A bad value (a trailing `# comment` included) or an
 //!     unreadable file exits 75, so Postfix defers the mail. The size check
 //!     comes before the SPOOL/out/PEER check: an oversize item bounces even
 //!     for an unknown peer, which itself defers (75).
@@ -114,8 +118,9 @@
 //!     calls are still answered. Without it every due call is placed.
 //!     At start it logs one `effective config:` line with the version,
 //!     --mycall, --spool, TNC port, peers (directories under SPOOL/out),
-//!     band, poll and pull intervals, --max-item-bytes, --peer-auth and
-//!     lab mode: settings only, no key material (station #132).
+//!     band, poll and pull intervals, --max-item-bytes, --peer-auth, lab
+//!     mode, --connect-attempts, and --state-db and --approval-db (their
+//!     paths, or off): settings only, no key material (station #132, #680).
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
@@ -1106,12 +1111,64 @@ fn with_message_id(mut rec: serde_json::Value, id: Option<String>) -> serde_json
 /// service's environment, so it reads the file itself (station #135).
 const OCP_DEFAULTS: &str = "/etc/default/oceanmail-ocp";
 const ENQUEUE_MAX_ITEM_BYTES: &str = "OCP_ENQUEUE_MAX_ITEM_BYTES";
+const ENQUEUE_WARN_ITEM_BYTES: &str = "OCP_ENQUEUE_WARN_ITEM_BYTES";
 
-/// The value of `OCP_ENQUEUE_MAX_ITEM_BYTES` in the text of the settings
-/// file: the last assignment wins, comments and blank lines are skipped,
-/// and one pair of matching quotes is stripped. Unset, empty or 0 means no
-/// limit; anything else that is not a whole number is an error.
-fn enqueue_max_item_bytes(text: &str) -> Result<Option<u64>, String> {
+/// Station #640: OCP item size limits, as the owner ruled on 2026-12-11
+/// (#344). Bytes as queued, after compression (the unit of
+/// `--max-item-bytes`). These are the named defaults, kept here and nowhere
+/// else; `/etc/default/oceanmail-ocp` can change each one.
+///
+/// The default item size: an item up to this is queued with no remark.
+const ITEM_DEFAULT_BYTES: u64 = 64 * 1024;
+/// An item larger than this is still queued, with a warning
+/// (`OCP_ENQUEUE_WARN_ITEM_BYTES`). By default this is the default item
+/// size, so the warning band is 64 KiB up to the radio maximum.
+const ITEM_WARN_ABOVE_BYTES: u64 = ITEM_DEFAULT_BYTES;
+/// The radio maximum (`OCP_ENQUEUE_MAX_ITEM_BYTES`). A larger item is
+/// Internet-only: it is never queued for an RF peer.
+const ITEM_RADIO_MAX_BYTES: u64 = 256 * 1024;
+
+/// The size limits `enqueue` applies (station #640). `None` turns a limit
+/// off (the setting is `0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ItemSizeLimits {
+    warn_above: Option<u64>,
+    radio_max: Option<u64>,
+}
+
+/// Where an item's size falls under [`ItemSizeLimits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemSizeBand {
+    /// Up to the warning size: queued.
+    Default,
+    /// Over the warning size, within the radio maximum: queued, with a
+    /// warning.
+    Warn { warn_above: u64 },
+    /// Over the radio maximum: Internet-only, not queued for an RF peer.
+    InternetOnly { radio_max: u64 },
+}
+
+impl ItemSizeLimits {
+    const DEFAULT: Self = Self {
+        warn_above: Some(ITEM_WARN_ABOVE_BYTES),
+        radio_max: Some(ITEM_RADIO_MAX_BYTES),
+    };
+
+    fn band(&self, size: u64) -> ItemSizeBand {
+        match (self.radio_max, self.warn_above) {
+            (Some(radio_max), _) if size > radio_max => ItemSizeBand::InternetOnly { radio_max },
+            (_, Some(warn_above)) if size > warn_above => ItemSizeBand::Warn { warn_above },
+            _ => ItemSizeBand::Default,
+        }
+    }
+}
+
+/// The value of `key` in the text of the settings file: the last assignment
+/// wins, comments and blank lines are skipped, and one pair of matching
+/// quotes is stripped. `Ok(None)`: unset or empty, so the named default
+/// applies (station #640). `Ok(Some(None))`: `0`, the limit is off.
+/// Anything else that is not a whole number is an error.
+fn enqueue_setting(text: &str, key: &str) -> Result<Option<Option<u64>>, String> {
     let mut val = None;
     for line in text.lines() {
         let line = line.trim();
@@ -1119,7 +1176,7 @@ fn enqueue_max_item_bytes(text: &str) -> Result<Option<u64>, String> {
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == ENQUEUE_MAX_ITEM_BYTES {
+            if k.trim() == key {
                 val = Some(v.trim());
             }
         }
@@ -1133,16 +1190,67 @@ fn enqueue_max_item_bytes(text: &str) -> Result<Option<u64>, String> {
         return Ok(None);
     }
     v.parse::<u64>()
-        .map(|n| Some(n).filter(|n| *n > 0))
-        .map_err(|_| format!("{ENQUEUE_MAX_ITEM_BYTES}={v:?}: bad value"))
+        .map(|n| Some(Some(n).filter(|n| *n > 0)))
+        .map_err(|_| format!("{key}={v:?}: bad value"))
 }
 
-/// Read the enqueue size limit from `path`; a missing file means no limit.
-fn read_enqueue_limit(path: &Path) -> Result<Option<u64>, String> {
+/// The size limits in the text of the settings file: each one unset or
+/// empty takes its named default.
+fn enqueue_limits(text: &str) -> Result<ItemSizeLimits, String> {
+    let d = ItemSizeLimits::DEFAULT;
+    Ok(ItemSizeLimits {
+        warn_above: enqueue_setting(text, ENQUEUE_WARN_ITEM_BYTES)?.unwrap_or(d.warn_above),
+        radio_max: enqueue_setting(text, ENQUEUE_MAX_ITEM_BYTES)?.unwrap_or(d.radio_max),
+    })
+}
+
+/// Read the enqueue size limits from `path`; a missing file means the named
+/// defaults.
+fn read_enqueue_limits(path: &Path) -> Result<ItemSizeLimits, String> {
     match fs::read_to_string(path) {
-        Ok(text) => enqueue_max_item_bytes(&text).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(text) => enqueue_limits(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ItemSizeLimits::DEFAULT),
         Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Station #640: the item-size record for an item over the warning size or
+/// the radio maximum, in `SPOOL/state/item-size.jsonl`. Postfix logs a
+/// pipe's output only when it fails, so the warning needs this record to be
+/// seen. A record that cannot be written is logged; it never changes what
+/// happens to the mail.
+#[allow(clippy::too_many_arguments)]
+fn record_item_size(
+    spool: &str,
+    evidence: &str,
+    peer: &str,
+    sender: &str,
+    rcpts: &[String],
+    size: u64,
+    limit: u64,
+    queue_id: Option<&str>,
+    msg: &[u8],
+) {
+    let state = Path::new(spool).join("state");
+    let mut rec = serde_json::json!({
+        "evidence": evidence,
+        "peer": peer,
+        "sender": sender,
+        "rcpts": rcpts,
+        "item_bytes": size,
+        "limit_bytes": limit,
+    });
+    if let Some(q) = queue_id {
+        rec["queue_id"] = serde_json::Value::String(q.to_string());
+    }
+    let rec = with_message_id(rec, message_id(msg));
+    if let Err(e) =
+        fs::create_dir_all(&state).and_then(|()| try_jlog(&state.join("item-size.jsonl"), rec))
+    {
+        log(
+            "enqueue",
+            &format!("{evidence} record for {peer} not written: {e}"),
+        );
     }
 }
 
@@ -1203,7 +1311,7 @@ fn enqueue_from(
         sender.as_str()
     };
     // A bad setting is a local fault: defer the mail rather than bounce it.
-    let max_item_bytes = match read_enqueue_limit(defaults) {
+    let limits = match read_enqueue_limits(defaults) {
         Ok(m) => m,
         Err(e) => {
             let _ = writeln!(err, "oceanmail-ocp enqueue: {e}");
@@ -1223,9 +1331,12 @@ fn enqueue_from(
     // (ADR-022) is not built yet; when it is, it seals this item here,
     // after compression, and the fingerprint covers the sealed bytes.
     let item = compressed_mail_item(sender, rcpts, &msg);
-    // Same comparison as the responder's --max-item-bytes: a larger item
-    // would be refused (CUSTODY 2) on every call, so it is a permanent
-    // failure here and Postfix bounces it to the sender.
+    // Station #640: an item over the radio maximum is Internet-only. The
+    // comparison is the responder's --max-item-bytes one: no RF peer would
+    // take it, so it is a permanent failure here and Postfix bounces it to
+    // the sender with 5.3.4 (pipe(8) takes an enhanced status code at the
+    // start of the output over the exit code; sender-mail-status "Too
+    // large"). The reason is also kept in `state/item-size.jsonl`.
     //
     // When ADR-022 sealing lands, this check must move after sealing and
     // compare the sealed item: that is what is queued, sent and measured
@@ -1236,12 +1347,24 @@ fn enqueue_from(
     // peer: bouncing it now is right even when PEER is unknown. An unknown
     // peer is a local fault that adding the peer can fix, so it defers (75)
     // and only reaches mail the size limit lets through.
-    if let Some(max) = max_item_bytes.filter(|max| item.len() as u64 > *max) {
+    let size = item.len() as u64;
+    let band = limits.band(size);
+    if let ItemSizeBand::InternetOnly { radio_max } = band {
+        record_item_size(
+            spool,
+            "internet_only",
+            peer,
+            sender,
+            rcpts,
+            size,
+            radio_max,
+            queue_id,
+            &msg,
+        );
         let _ = writeln!(
             err,
-            "oceanmail-ocp enqueue: message too large for OCP peer {peer}: \
-             {} bytes as an OCP item, limit {max}",
-            item.len()
+            "5.3.4 oceanmail-ocp enqueue: message too large for radio (OCP peer {peer}): \
+             {size} bytes as an OCP item, radio maximum {radio_max}; Internet-only"
         );
         return EX_UNAVAILABLE;
     }
@@ -1256,6 +1379,29 @@ fn enqueue_from(
     }
     match queue_item(&dir, &item, queue_id) {
         Ok(name) => {
+            if let ItemSizeBand::Warn { warn_above } = band {
+                record_item_size(
+                    spool,
+                    "size_warning",
+                    peer,
+                    sender,
+                    rcpts,
+                    size,
+                    warn_above,
+                    queue_id,
+                    &msg,
+                );
+                log(
+                    "enqueue",
+                    &format!(
+                        "warning: {name} for {peer} is {size} bytes, over {warn_above} \
+                         (queued; radio maximum {})",
+                        limits
+                            .radio_max
+                            .map_or_else(|| "off".to_string(), |m| m.to_string())
+                    ),
+                );
+            }
             log(
                 "enqueue",
                 &format!(
@@ -3309,6 +3455,10 @@ struct EffectiveConfig<'a> {
     max_item_bytes: Option<u64>,
     peer_auth: session::PeerAuth,
     lab: bool,
+    /// `--connect-attempts`, `--state-db` and `--approval-db` (station #680).
+    connect_attempts: u32,
+    state_db: Option<&'a Path>,
+    approval_db: Option<&'a Path>,
 }
 
 /// The start-up line (station #132): settings only, as `key=value` pairs.
@@ -3321,7 +3471,8 @@ fn effective_config_line(c: &EffectiveConfig) -> String {
     };
     format!(
         "effective config: version={} mycall={} spool={:?} tnc_port={} peers={peers} band={} \
-         poll_s={} pull_s={} max_item_bytes={} peer_auth={} lab_mode={}",
+         poll_s={} pull_s={} max_item_bytes={} peer_auth={} lab_mode={} connect_attempts={} \
+         state_db={} approval_db={}",
         env!("CARGO_PKG_VERSION"),
         c.mycall,
         c.spool.display().to_string(),
@@ -3333,6 +3484,18 @@ fn effective_config_line(c: &EffectiveConfig) -> String {
             .map_or_else(|| "off".to_string(), |n| n.to_string()),
         c.peer_auth,
         if c.lab { "on" } else { "off" },
+        c.connect_attempts,
+        db_setting(c.state_db),
+        db_setting(c.approval_db),
+    )
+}
+
+/// A database option in the start-up line: its path quoted like `spool`,
+/// or `off` when not given.
+fn db_setting(db: Option<&Path>) -> String {
+    db.map_or_else(
+        || "off".to_string(),
+        |p| format!("{:?}", p.display().to_string()),
     )
 }
 
@@ -3475,6 +3638,9 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             max_item_bytes: rcfg.max_item_bytes,
             peer_auth: policy,
             lab,
+            connect_attempts: attempts,
+            state_db: a.get("state-db").map(Path::new),
+            approval_db: a.get("approval-db").map(Path::new),
         }),
     );
     sweep_stale_enqueue_tmp(&spool, stale_tmp);
@@ -5169,7 +5335,7 @@ mod enqueue_size_tests {
     }
 
     #[test]
-    fn unset_keeps_todays_behaviour() {
+    fn a_small_item_is_queued_with_any_setting() {
         let (msg, size) = message();
         for (tag, defaults) in [
             ("nofile", None),
@@ -5192,10 +5358,12 @@ mod enqueue_size_tests {
         let (msg, _) = message();
         // A trailing comment is part of the value (the file is not a shell
         // script to `enqueue`), so it is a bad value too: fail closed.
-        for bad in ["-1", "10k", "1 2", "\"5", "500 # bytes"] {
-            let f = Fixture::new("bad", Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES={bad}\n")));
-            assert_eq!(f.enqueue(&msg), EX_TEMPFAIL, "{bad}");
-            assert!(f.queued().is_empty(), "{bad}");
+        for key in [ENQUEUE_MAX_ITEM_BYTES, ENQUEUE_WARN_ITEM_BYTES] {
+            for bad in ["-1", "10k", "1 2", "\"5", "500 # bytes"] {
+                let f = Fixture::new("bad", Some(&format!("{key}={bad}\n")));
+                assert_eq!(f.enqueue(&msg), EX_TEMPFAIL, "{key}={bad}");
+                assert!(f.queued().is_empty(), "{key}={bad}");
+            }
         }
     }
 
@@ -5211,8 +5379,8 @@ mod enqueue_size_tests {
         assert_eq!(
             err,
             format!(
-                "oceanmail-ocp enqueue: message too large for OCP peer testb: \
-                 {size} bytes as an OCP item, limit {max}\n"
+                "5.3.4 oceanmail-ocp enqueue: message too large for radio (OCP peer testb): \
+                 {size} bytes as an OCP item, radio maximum {max}; Internet-only\n"
             )
         );
     }
@@ -5237,22 +5405,167 @@ mod enqueue_size_tests {
         big.extend(msg.iter().rev());
         let (code, err) = f.enqueue_to("nobody", &big);
         assert_eq!(code, EX_UNAVAILABLE, "{err}");
-        assert!(err.contains("too large for OCP peer nobody"), "{err}");
+        assert!(
+            err.contains("too large for radio (OCP peer nobody)"),
+            "{err}"
+        );
         assert!(!f.root.join("spool/out/nobody").exists());
     }
 
     #[test]
     fn last_assignment_wins() {
         assert_eq!(
-            enqueue_max_item_bytes(
-                "OCP_ENQUEUE_MAX_ITEM_BYTES=5\n  OCP_ENQUEUE_MAX_ITEM_BYTES = '700' \n"
+            enqueue_setting(
+                "OCP_ENQUEUE_MAX_ITEM_BYTES=5\n  OCP_ENQUEUE_MAX_ITEM_BYTES = '700' \n",
+                ENQUEUE_MAX_ITEM_BYTES
             ),
-            Ok(Some(700))
+            Ok(Some(Some(700)))
         );
         assert_eq!(
-            enqueue_max_item_bytes("OCP_ENQUEUE_MAX_ITEM_BYTES_X=5\n"),
+            enqueue_setting("OCP_ENQUEUE_MAX_ITEM_BYTES_X=5\n", ENQUEUE_MAX_ITEM_BYTES),
             Ok(None)
         );
+    }
+
+    /// Station #640, AC 1: the named defaults are the owner's ruling, and
+    /// each setting unset or empty takes its default while 0 turns it off.
+    #[test]
+    fn the_named_defaults_and_their_settings() {
+        assert_eq!(ITEM_DEFAULT_BYTES, 65_536);
+        assert_eq!(ITEM_WARN_ABOVE_BYTES, ITEM_DEFAULT_BYTES);
+        assert_eq!(ITEM_RADIO_MAX_BYTES, 262_144);
+        let d = ItemSizeLimits::DEFAULT;
+        assert_eq!(d.warn_above, Some(65_536));
+        assert_eq!(d.radio_max, Some(262_144));
+        for text in [
+            "",
+            "OCP_ENQUEUE_MAX_ITEM_BYTES=\nOCP_ENQUEUE_WARN_ITEM_BYTES=''\n",
+            "#OCP_ENQUEUE_MAX_ITEM_BYTES=0\n",
+        ] {
+            assert_eq!(enqueue_limits(text), Ok(d), "{text:?}");
+        }
+        assert_eq!(
+            enqueue_limits("OCP_ENQUEUE_MAX_ITEM_BYTES=0\nOCP_ENQUEUE_WARN_ITEM_BYTES=0\n"),
+            Ok(ItemSizeLimits {
+                warn_above: None,
+                radio_max: None
+            })
+        );
+        assert_eq!(
+            enqueue_limits("OCP_ENQUEUE_WARN_ITEM_BYTES=1000\nOCP_ENQUEUE_MAX_ITEM_BYTES=2000\n"),
+            Ok(ItemSizeLimits {
+                warn_above: Some(1000),
+                radio_max: Some(2000)
+            })
+        );
+    }
+
+    /// Station #640, AC 4: each band edge under the named defaults.
+    #[test]
+    fn band_edges() {
+        let d = ItemSizeLimits::DEFAULT;
+        assert_eq!(d.band(0), ItemSizeBand::Default);
+        assert_eq!(d.band(65_536), ItemSizeBand::Default);
+        let warn = ItemSizeBand::Warn { warn_above: 65_536 };
+        assert_eq!(d.band(65_537), warn);
+        assert_eq!(d.band(262_144), warn);
+        assert_eq!(
+            d.band(262_145),
+            ItemSizeBand::InternetOnly { radio_max: 262_144 }
+        );
+        let off = ItemSizeLimits {
+            warn_above: None,
+            radio_max: None,
+        };
+        assert_eq!(off.band(u64::MAX), ItemSizeBand::Default);
+        // a warning size at or over the radio maximum leaves no warning band
+        let no_band = ItemSizeLimits {
+            warn_above: Some(300),
+            radio_max: Some(200),
+        };
+        assert_eq!(no_band.band(200), ItemSizeBand::Default);
+        assert_eq!(
+            no_band.band(201),
+            ItemSizeBand::InternetOnly { radio_max: 200 }
+        );
+    }
+
+    /// `n` bytes that xz cannot shrink, as a message.
+    fn incompressible(n: usize) -> Vec<u8> {
+        let mut msg = b"Subject: size band\nMessage-ID: <band@a.test>\n\n".to_vec();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        while msg.len() < n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            msg.extend_from_slice(&x.to_le_bytes());
+        }
+        msg
+    }
+
+    fn size_records(f: &Fixture) -> Vec<serde_json::Value> {
+        fs::read_to_string(f.root.join("spool/state/item-size.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// Station #640, AC 2 and 3, with no settings file (the defaults): an
+    /// item within 64 KiB is queued with no record, one over it is queued
+    /// with a `size_warning` record, and one over 256 KiB is not queued, is
+    /// bounced with 5.3.4 and gets an `internet_only` record.
+    #[test]
+    fn each_band_under_the_defaults() {
+        let f = Fixture::new("bands", None);
+        let small = incompressible(60_000);
+        let (code, err) = f.enqueue_to("testb", &small);
+        assert_eq!(code, 0, "{err}");
+        assert!(size_records(&f).is_empty());
+
+        let warn = incompressible(70_000);
+        let (code, err) = f.enqueue_to("testb", &warn);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(f.queued().len(), 2);
+        let recs = size_records(&f);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["evidence"], "size_warning");
+        assert_eq!(recs[0]["peer"], "testb");
+        assert_eq!(recs[0]["limit_bytes"], 65_536);
+        assert!(recs[0]["item_bytes"].as_u64().unwrap() > 65_536);
+        assert_eq!(recs[0]["message_id"], "<band@a.test>");
+        assert_eq!(recs[0]["rcpts"], serde_json::json!(["bob@b.test"]));
+
+        let big = incompressible(300_000);
+        let (code, err) = f.enqueue_to("testb", &big);
+        assert_eq!(code, EX_UNAVAILABLE);
+        assert!(err.starts_with("5.3.4 "), "{err}");
+        assert!(err.contains("radio maximum 262144; Internet-only"), "{err}");
+        assert_eq!(f.queued().len(), 2, "not queued for the RF peer");
+        let recs = size_records(&f);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[1]["evidence"], "internet_only");
+        assert_eq!(recs[1]["limit_bytes"], 262_144);
+        assert!(recs[1]["item_bytes"].as_u64().unwrap() > 262_144);
+        assert_eq!(recs[1]["sender"], "alice@a.test");
+    }
+
+    /// Station #640: the queue id joins the record to Postfix's log, and a
+    /// record that cannot be written never changes what happens to the mail.
+    #[test]
+    fn the_record_has_the_queue_id_and_never_blocks_the_mail() {
+        let f = Fixture::new("qid", Some("OCP_ENQUEUE_WARN_ITEM_BYTES=10\n"));
+        let (msg, _) = message();
+        assert_eq!(f.enqueue_args(&["--queue-id", "4ABC123"], &msg), 0);
+        let recs = size_records(&f);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["queue_id"], "4ABC123");
+        assert_eq!(recs[0]["limit_bytes"], 10);
+
+        let g = Fixture::new("norec", Some("OCP_ENQUEUE_WARN_ITEM_BYTES=10\n"));
+        fs::write(g.root.join("spool/state"), b"a file, not a directory").unwrap();
+        assert_eq!(g.enqueue(&msg), 0);
+        assert_eq!(g.queued().len(), 1);
     }
 
     /// Station #113: `--queue-id` keeps Postfix's queue id beside the item.
@@ -8381,6 +8694,9 @@ mod effective_config_tests {
             max_item_bytes: Some(65536),
             peer_auth: session::PeerAuth::Require,
             lab: false,
+            connect_attempts: 3,
+            state_db: Some(Path::new("/var/lib/oceanmail-station/station.db")),
+            approval_db: None,
         }
     }
 
@@ -8393,7 +8709,9 @@ mod effective_config_tests {
             format!(
                 "effective config: version={} mycall=testa \
                  spool=\"/var/spool/oceanmail ocp\" tnc_port=8300 peers=peerb,peerc band=2 \
-                 poll_s=30 pull_s=3600 max_item_bytes=65536 peer_auth=require lab_mode=off",
+                 poll_s=30 pull_s=3600 max_item_bytes=65536 peer_auth=require lab_mode=off \
+                 connect_attempts=3 state_db=\"/var/lib/oceanmail-station/station.db\" \
+                 approval_db=off",
                 env!("CARGO_PKG_VERSION")
             )
         );
@@ -8409,6 +8727,29 @@ mod effective_config_tests {
         let line = effective_config_line(&c);
         assert!(line.contains(" peers=none "), "{line}");
         assert!(line.contains(" max_item_bytes=off "), "{line}");
-        assert!(line.ends_with(" peer_auth=prefer lab_mode=on"), "{line}");
+        assert!(line.contains(" peer_auth=prefer lab_mode=on "), "{line}");
+    }
+
+    /// Station #680: both databases on and off, and the attempt count.
+    #[test]
+    fn databases_and_connect_attempts() {
+        let spool = Path::new("/s");
+        let mut c = config(spool, &[]);
+        c.state_db = None;
+        c.connect_attempts = 1;
+        let line = effective_config_line(&c);
+        assert!(
+            line.ends_with(" connect_attempts=1 state_db=off approval_db=off"),
+            "{line}"
+        );
+        c.state_db = Some(Path::new("/var/lib/a b/station.db"));
+        c.approval_db = Some(Path::new("/var/lib/a b/station.db"));
+        let line = effective_config_line(&c);
+        assert!(
+            line.ends_with(
+                " state_db=\"/var/lib/a b/station.db\" approval_db=\"/var/lib/a b/station.db\""
+            ),
+            "{line}"
+        );
     }
 }

@@ -536,9 +536,16 @@ itself: a message whose queued item would be larger than
 .I N
 bytes (the unit of
 .BR \-\-max-item-bytes ,
-after compression) is refused with exit 69, so Postfix bounces it here
-instead of the peer refusing it over the air.
-Unset or 0: no limit.
+after compression) is Internet\-only.
+It is not queued for the peer: it exits 69 with status 5.3.4, so Postfix
+bounces it here instead of the peer refusing it over the air, and the reason
+is kept in
+.IR SPOOL /state/item\-size.jsonl.
+.B OCP_ENQUEUE_WARN_ITEM_BYTES=\c
+.I N
+queues a larger item with a warning, kept in the same file.
+Unset or empty: the named defaults, 262144 bytes (256 KiB) and 65536 bytes
+(64 KiB); 0: no limit.
 .TP
 .I /var/spool/oceanmail/ocp/
 The packaged Station's spool.
@@ -551,7 +558,7 @@ recipient);
 65 empty message (Postfix bounces it);
 69 larger than
 .B OCP_ENQUEUE_MAX_ITEM_BYTES
-(Postfix bounces it);
+(Internet\-only: Postfix bounces it, 5.3.4);
 75 temporary failure (Postfix retries): an unknown peer (no
 .IR SPOOL /out/ PEER ),
 a bad value in or unreadable settings file, or any I/O error.
