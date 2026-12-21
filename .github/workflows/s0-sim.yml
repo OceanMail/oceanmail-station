@@ -423,8 +423,10 @@ jobs:
                         r.get("return_completion"), json.dumps(r.get("relay_copies"), sort_keys=True),
                         ", ".join(calls)))
           # station #392: PROGRESS cost (OCP 0.2, Rust sides), also as an annotation
+          # Printed only when a Rust side reported counts: a Python-only run
+          # speaks OCP 0.1 (no PROGRESS) and would print None everywhere.
           pr = r.get("progress")
-          if pr:
+          if pr and any(pr.get(k) is not None for k in ("caller_sent", "responder_sent")):
               print("::notice title=s0 progress %s::%s; PROGRESS sent caller %s responder %s; received caller %s "
                     "responder %s; sessions caller %s responder %s; on link %s frames = %s B; extra reverse "
                     "turns <= %s; parse_errors %s; virtual_s %s" % (
