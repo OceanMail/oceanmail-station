@@ -99,13 +99,20 @@ Every session it runs is two-way when the peer speaks 0.2 or later: queued items
 
 **`enqueue`** takes positional arguments only (Postfix expands `${recipient}` to one argument each). It queues the item atomically (a `.NAME.tmp` file, then a rename) and exits 75 (tempfail) on any I/O error.
 
-`OCP_ENQUEUE_MAX_ITEM_BYTES` in `/etc/default/oceanmail-ocp` is the largest item, in bytes as queued (after compression, the unit of `--max-item-bytes`), that `enqueue` queues (station #135). Set it to the smallest `--max-item-bytes` your peers use. `enqueue` reads the file itself, because Postfix's pipe runs it without the service's environment. The exit codes tell Postfix what to do:
+**Item size limits (station #640).** The owner ruled on 2026-12-11 (#344): a 64 KiB default item, 64-256 KiB accepted with a warning, 256 KiB the maximum over radio, and anything larger Internet-only. All three are named defaults in one place in `oceanmail-ocp.rs` (`ITEM_DEFAULT_BYTES`, `ITEM_WARN_ABOVE_BYTES`, `ITEM_RADIO_MAX_BYTES`), in bytes as queued (after compression, the unit of `--max-item-bytes`). `enqueue` applies them at admission, and two settings in `/etc/default/oceanmail-ocp` tune them. `enqueue` reads the file itself, because Postfix's pipe runs it without the service's environment.
+
+| Setting | Unset or empty | `0` | Over it |
+|---|---|---|---|
+| `OCP_ENQUEUE_WARN_ITEM_BYTES` | 65536 (64 KiB) | no warning | queued, with a `size_warning` record |
+| `OCP_ENQUEUE_MAX_ITEM_BYTES` (station #135) | 262144 (256 KiB) | no limit | Internet-only: not queued, bounced, with an `internet_only` record |
+
+Set `OCP_ENQUEUE_MAX_ITEM_BYTES` no larger than the smallest `--max-item-bytes` your peers use. Each record goes to `SPOOL/state/item-size.jsonl`, with `evidence`, `peer`, `sender`, `rcpts`, `item_bytes`, `limit_bytes`, the Postfix `queue_id` and the `message_id` when known, and `ts`. Postfix logs a pipe's output only when it fails, so the record is where a warning shows. A record that cannot be written is logged on stderr and never changes what happens to the mail. The Station has no Internet path of its own yet: an Internet-only item bounces to its sender, who can send it another way. The exit codes tell Postfix what to do:
 
 | Case | Exit | Postfix |
 |---|---|---|
-| Item larger than the limit | 69 (unavailable) | bounces to the sender, with `message too large for OCP peer PEER: N bytes as an OCP item, limit M` |
-| Bad value (not a whole number, including a trailing `# comment` on the line) or unreadable file | 75 (tempfail) | defers the mail until the setting is fixed |
-| Unset, empty or `0` | — | no limit |
+| Item larger than the radio maximum | 69 (unavailable), output starting `5.3.4` | bounces to the sender with 5.3.4 (pipe(8) takes an enhanced status code at the start of the output over the exit code; sender-mail-status "Too large"), with `message too large for radio (OCP peer PEER): N bytes as an OCP item, radio maximum M; Internet-only` |
+| Item larger than the warning size, within the radio maximum | 0 | queued; the warning is in `item-size.jsonl` |
+| Bad value of either setting (not a whole number, including a trailing `# comment` on the line) or unreadable file | 75 (tempfail) | defers the mail until the setting is fixed |
 
 The size check comes before the `SPOOL/out/PEER` check. The limit is the same for every peer, so an item over it bounces even when the peer is unknown. An unknown peer by itself defers (75). When ADR-022 sealing is built, the check moves after sealing and measures the sealed item.
 
