@@ -177,6 +177,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 - `ocp` tests: `progress_keeps_a_slow_transfer_alive` runs on tokio's paused clock (`start_paused`, dev-dependency feature `test-util`), so the 400 ms guard and the 100 ms PROGRESS gap no longer depend on runner load. It flaked on aarch64 and windows-2025 runners on wall-clock time. Tests only.
 - `oceanmail-device-pairing(8)`: the first-administrator example now passes `--permission station_admin`. Without it the code grants no Station permission, so the device it paired could not administer the Station. The tool's doc comment and `DEVICE_PAIRING.md` say the same. (station #575)
 - `oceanmail-ocp`: after replacing `state/relay-refused.json`, `state/` is fsynced, so a power cut can't bring the old relay-share refusal record back. A failed sync is logged, not fatal. `docs/OCP_RUST.md` now says that a second `oceanmail-ocp` process on the same spool can lose an update to that record, which costs at most a re-send. (station #612)
+- Scheduling harness: a restart whose `stopped_at` is before the previous tick now panics as a scenario bug, instead of saving state from before work the harness already recorded. A test shows that a non-`Run` decision inside a granted turn's transmit span ends the turn there. (station #629)
 
 ## [0.2.0] — baseline, 2026-12-07 (not tagged)
 
