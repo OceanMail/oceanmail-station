@@ -125,9 +125,10 @@
 //!     idle, a relay copy (in SPOOL/sent/PEER after custody went onward, or
 //!     still queued in SPOOL/out/PEER) older than --relay-unconfirmed-s
 //!     (default 3 days) is deleted and logged in
-//!     SPOOL/state/relay-retention.jsonl. Only mail this Station received
-//!     over OCP and handed to Postfix, with no local recipient or sender, is
-//!     ever deleted; see docs/OCP_RUST.md.
+//!     SPOOL/state/relay-retention.jsonl. Only the onward copy of a relay
+//!     hand-off this Station recorded (same Message-ID, sender and
+//!     recipients, no local recipient) is ever deleted; see
+//!     docs/OCP_RUST.md.
 //!
 //! oceanmail-ocp mercury-check [MERCURY]   (default /usr/bin/mercury)
 //!     Station #205: compare the Mercury binary with the Station's pin
@@ -160,7 +161,7 @@ use oceanmail_station::ocp::{
     wire::{self, Fingerprint},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -3430,20 +3431,80 @@ struct RelayCopy {
     message_id: Option<String>,
 }
 
-/// The Message-IDs of the items this Station handed to Postfix
-/// (`state/handed-to-postfix.jsonl`): mail that came in over OCP. Only an
-/// onward item whose Message-ID is here counts as relayed for deletion.
-fn handed_message_ids(spool: &Spool) -> std::io::Result<HashSet<String>> {
+/// One relay hand-off to Postfix (`state/handed-to-postfix.jsonl`): mail
+/// that came in over OCP with no local recipient, so Postfix passed it on.
+struct RelayHandOff {
+    /// Envelope sender, lowercase.
+    sender: String,
+    /// Recipients handed over, lowercase.
+    rcpts: BTreeSet<String>,
+    /// When it was handed over (the record's `ts`, Unix seconds).
+    at: f64,
+}
+
+/// The relay hand-offs this Station made, by Message-ID (Codex P1 on #624).
+/// A record with a local recipient is left out: Postfix delivered that one
+/// here, so no onward item can be its relay copy.
+fn relay_hand_offs(spool: &Spool) -> std::io::Result<HashMap<String, Vec<RelayHandOff>>> {
     let text = match fs::read_to_string(spool.state().join("handed-to-postfix.jsonl")) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    Ok(text
+    let mut map: HashMap<String, Vec<RelayHandOff>> = HashMap::new();
+    for v in text
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter_map(|v| v["message_id"].as_str().map(str::to_string))
-        .collect())
+    {
+        let (Some(id), Some(sender), Some(rcpts), Some(at)) = (
+            v["message_id"].as_str(),
+            v["sender"].as_str(),
+            v["rcpts"].as_array(),
+            v["ts"].as_f64(),
+        ) else {
+            continue;
+        };
+        let rcpts: Vec<String> = rcpts
+            .iter()
+            .filter_map(|r| r.as_str().map(str::to_ascii_lowercase))
+            .collect();
+        if rcpts.is_empty() || spool.policy.has_local_rcpt(&rcpts) {
+            continue;
+        }
+        map.entry(id.to_string()).or_default().push(RelayHandOff {
+            sender: sender.to_ascii_lowercase(),
+            rcpts: rcpts.into_iter().collect(),
+            at,
+        });
+    }
+    Ok(map)
+}
+
+/// Whether an onward item is the relay copy of one of this Station's
+/// hand-offs: the same Message-ID, the same envelope sender, recipients that
+/// all were in that hand-off (Postfix may split them by next hop), and
+/// queued onward no earlier than the hand-off. A Message-ID alone is only a
+/// correlation key: a message written or resubmitted here may reuse one.
+fn is_relay_copy(
+    hand_offs: &HashMap<String, Vec<RelayHandOff>>,
+    message_id: Option<&str>,
+    sender: &str,
+    rcpts: &[String],
+    enqueued_at: u64,
+) -> bool {
+    let Some(list) = message_id.and_then(|id| hand_offs.get(id)) else {
+        return false;
+    };
+    let sender = sender.to_ascii_lowercase();
+    list.iter().any(|h| {
+        h.sender == sender
+            && !rcpts.is_empty()
+            && rcpts
+                .iter()
+                .all(|r| h.rcpts.contains(&r.to_ascii_lowercase()))
+            // `enqueued_at` is whole seconds; the record's time has millis.
+            && h.at <= enqueued_at as f64 + 1.0
+    })
 }
 
 /// Station #117 (gate STO-4, OMail object spec §7): apply relay retention to
@@ -3464,10 +3525,13 @@ fn handed_message_ids(spool: &Spool) -> std::io::Result<HashSet<String>> {
 /// - the Station knows its local domains (otherwise nothing is swept);
 /// - it has no local recipient and its envelope sender is outside the local
 ///   domains (the relay share's test, #211);
-/// - its Message-ID is one this Station handed to Postfix after receiving
-///   it over OCP (`handed-to-postfix.jsonl`), so mail written here is never
-///   taken for relay mail, whatever its sender. An item with no Message-ID
-///   is kept.
+/// - it is the onward copy of a relay hand-off this Station recorded in
+///   `handed-to-postfix.jsonl` after receiving it over OCP: same Message-ID,
+///   same envelope sender, its recipients all in that hand-off (which had
+///   no local recipient), queued no earlier than the hand-off
+///   ([`is_relay_copy`]). So mail written or resubmitted here is not taken
+///   for relay mail by its Message-ID alone. An item with no Message-ID is
+///   kept.
 ///
 /// Retries need nothing from here: the Station offers every queued item at
 /// each call, and a peer pulls them at each of its own calls.
@@ -3523,7 +3587,10 @@ fn relay_retention_sweep(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let handed = handed_message_ids(spool)?;
+    let hand_offs = relay_hand_offs(spool)?;
+    // Oldest first, so a fingerprint held twice is timed from its oldest
+    // copy whatever the listing order (Athena's nit 1 on #624).
+    candidates.sort_by_key(|c| c.4);
     let mut copies: BTreeMap<Fingerprint, Vec<RelayCopy>> = BTreeMap::new();
     let mut retention = RelayRetention::new(*policy).map_err(std::io::Error::other)?;
     for (peer, place, name, path, enqueued_at) in candidates {
@@ -3549,7 +3616,13 @@ fn relay_retention_sweep(
         let message_id = message_id(&msg);
         let relayed = !local_sender
             && !spool.policy.has_local_rcpt(&rcpts)
-            && message_id.as_ref().is_some_and(|id| handed.contains(id));
+            && is_relay_copy(
+                &hand_offs,
+                message_id.as_deref(),
+                &sender,
+                &rcpts,
+                enqueued_at,
+            );
         if !relayed {
             continue;
         }
@@ -8504,13 +8577,39 @@ mod relay_retention_store_tests {
         name
     }
 
-    /// The Station handed an item with this Message-ID to Postfix: it came
+    /// The Station handed an item to Postfix at `at` (Unix seconds): it came
     /// in over OCP.
+    fn handed_as(sp: &Spool, msgid: &str, sender: &str, rcpts: &[&str], at: u64) {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sp.state().join("handed-to-postfix.jsonl"))
+            .unwrap()
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::json!({"fp": "00", "sender": sender, "rcpts": rcpts,
+                        "evidence": "handed_to_postfix", "message_id": msgid, "ts": at as f64 + 0.25})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    }
+
+    /// A relay hand-off long before NOW, matching `item`'s defaults below.
     fn handed(sp: &Spool, msgid: &str) {
-        jlog(
-            &sp.state().join("handed-to-postfix.jsonl"),
-            serde_json::json!({"fp": "00", "message_id": msgid, "evidence": "handed_to_postfix"}),
-        );
+        let rcpt = match msgid {
+            "<o1@away.test>" => "y@far.test",
+            "<g1@away.test>" => "z@far.test",
+            "<l1@away.test>" | "<w2@away.test>" => "bob@here.test",
+            _ => "x@far.test",
+        };
+        let sender = if msgid == "<l2@here.test>" {
+            "alice@here.test"
+        } else {
+            "a@away.test"
+        };
+        handed_as(sp, msgid, sender, &[rcpt], NOW - 40 * DAY);
     }
 
     fn records(sp: &Spool) -> Vec<serde_json::Value> {
@@ -8659,6 +8758,70 @@ mod relay_retention_store_tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0]["event"], "confirmed_at_wharf");
         assert_eq!(r[0]["name"], n1);
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Codex P1 on #624: a Message-ID alone does not make an item relay
+    /// mail. Kept, however old: the same Message-ID resubmitted to another
+    /// recipient or from another sender, one whose hand-off had a local
+    /// recipient, and one queued before the hand-off. The real relay copy,
+    /// with recipients in a different case and split from a larger
+    /// hand-off, goes.
+    #[test]
+    fn relay_copy_needs_its_own_hand_off_not_just_a_message_id() {
+        let sp = spool("provenance", Some("here.test"));
+        let old = 10 * DAY;
+        let id = "<p@away.test>";
+        handed_as(
+            &sp,
+            id,
+            "a@away.test",
+            &["x@far.test", "y@other.test"],
+            NOW - 20 * DAY,
+        );
+        let kept = [
+            item("a@away.test", "someone@else.test", Some(id)),
+            item("crew@gmail.test", "x@far.test", Some(id)),
+        ];
+        let mut names = Vec::new();
+        for k in &kept {
+            names.push(put(&sp.out("testb"), k, old));
+        }
+        // A hand-off with a local recipient was delivered here, not relayed.
+        handed_as(
+            &sp,
+            "<loc@away.test>",
+            "a@away.test",
+            &["bob@here.test", "x@far.test"],
+            NOW - 20 * DAY,
+        );
+        names.push(put(
+            &sp.out("testb"),
+            &item("a@away.test", "x@far.test", Some("<loc@away.test>")),
+            old,
+        ));
+        // Queued before the hand-off it would match.
+        handed_as(
+            &sp,
+            "<late@away.test>",
+            "a@away.test",
+            &["x@far.test"],
+            NOW - old + 5,
+        );
+        names.push(put(
+            &sp.out("testb"),
+            &item("a@away.test", "x@far.test", Some("<late@away.test>")),
+            old,
+        ));
+        let copy = item("A@Away.test", "X@FAR.test", Some(id));
+        let c = put(&sp.sent("testb"), &copy, old);
+
+        let done = sweep(&sp, &mut NoWharfConfirmations);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(!sp.sent("testb").join(&c).exists());
+        for n in &names {
+            assert!(sp.out("testb").join(n).exists(), "{n} must stay");
+        }
         let _ = fs::remove_dir_all(&sp.root);
     }
 
