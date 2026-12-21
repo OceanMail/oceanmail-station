@@ -67,6 +67,8 @@ Not run, on purpose:
 
 Item bytes over the corpus (gate CMP-1, CMP-2, CMP-7) need no channel and no root: `summarize.py --items --ocp-bin target/release/oceanmail-ocp --seeds 1-5 --md items.md` measures the Station binary's `enqueue`. The S0 workflow's `smoke` job runs it on every pull request and on the daily `main` run, puts the table in the job summary and in `items/` of the `s0-smoke-results` artifact, and fails only if an item does not round-trip (CMP-1). CMP-2 and CMP-7 are reported, not enforced (station #548).
 
+CMP-2 (within 105% of `uuxcomp_like`) is judged on the v2 item less its envelope lines, `from` and each `rcpt`. The magic line and the empty line after the header stay. A UUCP job carries its sender and recipients outside the compressed body too, so counting them on the Station side only would measure the comparison, not the Station (gate owner's ruling A on station #550). The like-for-like column uses the same v2 bytes. Both ratios with the whole item are still reported as "with envelope", and the byte split table shows the envelope in its own column. No item format change.
+
 ## Running
 
 Needs root. On Debian/Ubuntu:

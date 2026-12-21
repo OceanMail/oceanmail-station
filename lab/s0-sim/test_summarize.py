@@ -664,5 +664,68 @@ class ItemsFromBinary(unittest.TestCase):
         self.assertEqual(summary["small"]["v2_modeled"], summary["small"]["items"])
 
 
+class Cmp2Envelope(unittest.TestCase):
+    """station #550 (ruling A): CMP-2 leaves the item's envelope lines out
+    of the v2 side, keeps the magic line, and still reports the ratios with
+    the envelope."""
+
+    def test_envelope_is_the_from_and_rcpt_lines(self):
+        m = corpus.workload("small", 1)[0]
+        for version in (1, 2):
+            item = corpus.mail_item(m, version, "a@b.example", ("c@d.example", "e@f.example"))
+            self.assertEqual(summarize.envelope_bytes(item),
+                             len("from a@b.example\nrcpt c@d.example\nrcpt e@f.example\n"))
+        self.assertEqual(summarize.envelope_bytes(corpus.mail_item(m, 2, None, ("c@d.example",))),
+                         len("from <>\nrcpt c@d.example\n"))
+
+    def test_rows_and_summary_carry_both_ratios(self):
+        rows, summary, md = summarize.items_report([1])
+        env = len("from %s\n" % corpus.ITEM_SENDER) + sum(len("rcpt %s\n" % r) for r in corpus.ITEM_RCPTS)
+        for r in rows:
+            self.assertEqual(r["envelope_bytes"], env)
+            self.assertAlmostEqual(r["v2_less_envelope_over_uuxcomp"],
+                                   (r["v2_item_bytes"] - env) / r["uuxcomp_like_bytes"])
+            self.assertAlmostEqual(r["v2_less_envelope_over_like_for_like"],
+                                   (r["v2_item_bytes"] - env) / r["like_for_like_bytes"])
+            self.assertLess(r["v2_less_envelope_over_uuxcomp"], r["v2_over_uuxcomp"])
+        small = [r for r in rows if r["workload"] == "small"]
+        s = summary["small"]
+        self.assertEqual(s["max_v2_less_envelope_over_uuxcomp"],
+                         max(r["v2_less_envelope_over_uuxcomp"] for r in small))
+        self.assertEqual(s["max_v2_over_uuxcomp"], max(r["v2_over_uuxcomp"] for r in small))
+        self.assertEqual(s["mean_envelope_bytes"], env)
+        self.assertIn("| v2 - envelope / uuxcomp_like max | CMP-2 (<= 105%) |", md)
+        self.assertIn("| with envelope: v2 / uuxcomp_like max | with envelope: v2 / like-for-like max |", md)
+        self.assertIn("| of which envelope |", md)
+
+    def test_the_bar_applies_without_the_envelope(self):
+        # Items 1% over the baseline once their envelope is left out, and far
+        # over it with the envelope: CMP-2 passes, the old ratio is reported.
+        def rows(seeds, ocp_bin=None):
+            out = []
+            for i, w in enumerate(("small", "medium")):
+                v2, env = 400, 80
+                base = (v2 - env) / 1.01
+                out.append({
+                    "workload": w, "seed": 1, "index": i, "message_bytes": 900,
+                    "v1_item_bytes": 1000, "v2_item_bytes": v2, "v2_source": "model",
+                    "queued_item_bytes": v2, "queued_version": 2,
+                    "uuxcomp_like_bytes": base, "v2_over_uuxcomp": v2 / base,
+                    "like_for_like_bytes": base, "v2_over_like_for_like": v2 / base,
+                    "envelope_bytes": env,
+                    "v2_less_envelope_over_uuxcomp": (v2 - env) / base,
+                    "v2_less_envelope_over_like_for_like": (v2 - env) / base,
+                    "item_header_bytes": env + 18, "kept_headers_bytes": 0, "other_bytes": 0,
+                    "xz_container_bytes": 60, "round_trip_ok": True})
+            return out
+
+        with mock.patch.object(summarize, "item_sizes", rows):
+            _, summary, md = summarize.items_report([1])
+        self.assertIn("| small | 1 | 1 | 1000.0 | 400.0 | 400.0 | 60.0% | pass | 1.010 | pass | 1.010 | pass "
+                      "| 1.262 | 1.262 | pass |", md)
+        self.assertNotIn("**MISS**", md)
+        self.assertGreater(summary["small"]["max_v2_over_uuxcomp"], summarize.CMP2_BAR)
+
+
 if __name__ == "__main__":
     unittest.main()
