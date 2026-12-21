@@ -2,8 +2,8 @@
 # oceanmail-station-setup: give this Station its Grid name and mail domain
 # and wire Postfix to OCP (oceanmail-ocp.service, the Station's mail path).
 #
-#   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--submission|--no-submission] [--force]
-#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--submission|--no-submission] [--force]
+#   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--submission [--submission-lan IP|--no-submission-lan]|--no-submission] [--force]
+#   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--submission [--submission-lan IP|--no-submission-lan]|--no-submission] [--force]
 #   oceanmail-station-setup --suggest-name "BOAT"
 #   oceanmail-station-setup --show
 #
@@ -41,14 +41,27 @@
 #   /etc/dovecot/conf.d/90-oceanmail-submission.conf  Postfix's auth socket
 #   /etc/postfix/oceanmail-sender-logins              address -> login
 # Programs that use sendmail(1) are not SMTP clients and are not affected.
-# LAN submission needs TLS and is not configured yet.
 #
 # --no-submission (station #607) turns it off again: it removes
 # submission=yes, puts the Postfix SASL settings and the client, relay,
 # sender and end-of-data restrictions back to Postfix's defaults (loopback
 # clients send without AUTH), removes the 127.0.0.1:submission service, the
-# two files above and OCEANMAIL_SUBMISSION_POLICY_SOCKET. A run with neither
-# flag keeps the stored choice.
+# two files above, OCEANMAIL_SUBMISSION_POLICY_SOCKET and any LAN listener
+# (--submission-lan, below). A run with neither flag keeps the stored choice.
+#
+# --submission-lan IP (station #616) adds a submission listener on IP:587,
+# the Station's vessel-network address (never 0.0.0.0 or loopback), for crew
+# devices. It needs --submission. STARTTLS is required before anything else
+# (smtpd_tls_security_level = encrypt), AUTH is offered only after it
+# (smtpd_tls_auth_only = yes), TLS 1.2 or later. The certificate is issued
+# by the Station CA that crew devices already pin (docs/DEVICE_PAIRING.md,
+# ca.pem in the Station's TLS directory), for IP and the OCEANMAIL_TLS_SANS
+# names, and re-issued on every run. That CA exists once the Station has
+# started with OCEANMAIL_LAN_TLS_BIND set; until then setup says so and
+# changes nothing. It also writes:
+#   /etc/postfix/oceanmail-submission-lan.pem         key + certificate chain (0600)
+# --no-submission-lan removes the listener and that file. A run with neither
+# keeps the stored choice (submission_lan=IP in station.conf).
 set -eu
 
 CONF_DIR=/etc/oceanmail
@@ -59,6 +72,7 @@ TRANSPORT="$POSTFIX_DIR/oceanmail-transport"
 SENDER_LOGINS="$POSTFIX_DIR/oceanmail-sender-logins"
 DOVECOT_SUBMISSION=/etc/dovecot/conf.d/90-oceanmail-submission.conf
 POLICY_SOCKET=/var/spool/postfix/oceanmail/policy
+LAN_CHAIN="$POSTFIX_DIR/oceanmail-submission-lan.pem"
 
 die() { printf 'oceanmail-station-setup: %s\n' "$1" >&2; exit 1; }
 
@@ -96,12 +110,47 @@ conf_get() { # key
     sed -n "s/^$1=//p" "$CONF" | tail -n 1
 }
 
+env_get() { # KEY FILE: the last KEY= line, one pair of matching quotes
+    # stripped, as systemd's EnvironmentFile reads simple values.
+    [ -f "$2" ] || return 0
+    sed -n "s/^[[:space:]]*$1=//p" "$2" | tail -n 1 \
+        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/"
+}
+
+valid_lan_ip() { # dotted IPv4, each part 0-255, not 0.0.0.0, 127/8 or 255.255.255.255
+    printf '%s' "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+    old_ifs="$IFS"; IFS=.
+    # shellcheck disable=SC2086 # split on the dots on purpose
+    set -- $1
+    IFS="$old_ifs"
+    for part in "$@"; do [ "$part" -le 255 ] || return 1; done
+    [ "$1" != 0 ] && [ "$1" != 127 ] && [ "$1.$2.$3.$4" != 255.255.255.255 ]
+}
+
+lan_sans() { # IP "OCEANMAIL_TLS_SANS": openssl subjectAltName list, IP first
+    printf 'IP:%s' "$1"
+    old_ifs="$IFS"; IFS=,
+    for name in $2; do
+        name="$(printf '%s' "$name" | tr -d ' ')"
+        if [ -z "$name" ] || [ "$name" = "$1" ]; then continue; fi
+        if printf '%s' "$name" | grep -Eq '^[0-9.]+$|:'; then
+            printf '%s' "$name" | grep -Eq '^[0-9a-fA-F.:]+$' || { IFS="$old_ifs"; return 1; }
+            printf ',IP:%s' "$name"
+        else
+            printf '%s' "$name" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' || { IFS="$old_ifs"; return 1; }
+            printf ',DNS:%s' "$name"
+        fi
+    done
+    IFS="$old_ifs"
+}
+
 GRID_NAME=""
 BOAT_NAME=""
 MAIL_DOMAIN=""
 FORCE=0
 SHOW=0
 SUBMISSION=
+SUBMISSION_LAN=
 while [ $# -gt 0 ]; do
     case "$1" in
         --grid-name) GRID_NAME="${2:-}"; shift 2 ;;
@@ -116,6 +165,16 @@ while [ $# -gt 0 ]; do
         --no-submission)
             [ "$SUBMISSION" != yes ] || die "give --submission or --no-submission, not both"
             SUBMISSION=no; shift ;;
+        --submission-lan|--submission-lan=*)
+            [ "$SUBMISSION_LAN" != none ] || die "give --submission-lan or --no-submission-lan, not both"
+            case "$1" in
+                *=*) SUBMISSION_LAN="${1#*=}"; shift ;;
+                *) SUBMISSION_LAN="${2:-}"; shift; [ $# -eq 0 ] || shift ;;
+            esac
+            if [ -z "$SUBMISSION_LAN" ] || [ "$SUBMISSION_LAN" = none ]; then usage; fi ;;
+        --no-submission-lan)
+            [ -z "$SUBMISSION_LAN" ] || die "give --submission-lan or --no-submission-lan, not both"
+            SUBMISSION_LAN=none; shift ;;
         --force) FORCE=1; shift ;;
         --show) SHOW=1; shift ;;
         -h|--help) usage 0 ;;
@@ -160,6 +219,35 @@ if [ "$SUBMISSION" = yes ]; then
     fi
 fi
 
+# LAN submission (#616): kept like --submission; "none" turns it off.
+OLD_LAN="$(conf_get submission_lan)"
+if [ "$SUBMISSION" = no ]; then
+    # --no-submission takes the LAN listener with it.
+    case "$SUBMISSION_LAN" in ""|none) SUBMISSION_LAN=none ;; *) die "--submission-lan needs SMTP AUTH; it cannot go with --no-submission" ;; esac
+fi
+[ -n "$SUBMISSION_LAN" ] || SUBMISSION_LAN="$OLD_LAN"
+[ "$SUBMISSION_LAN" != none ] || SUBMISSION_LAN=""
+if [ -n "$SUBMISSION_LAN" ]; then
+    [ "$SUBMISSION" = yes ] || die "--submission-lan needs --submission (SMTP AUTH)"
+    valid_lan_ip "$SUBMISSION_LAN" \
+        || die "--submission-lan needs the Station's IPv4 address on the vessel network (not 0.0.0.0, loopback or broadcast), got '$SUBMISSION_LAN'"
+    # Postfix's master fails to start when a listener's address is not up,
+    # taking loopback 25 and 587 down with it, so the address is checked
+    # here and setup stops when it cannot be.
+    command -v ip >/dev/null 2>&1 || die "--submission-lan needs ip(8) to check the address: apt install iproute2"
+    if ! ip -o -4 addr show | grep -qF " inet $SUBMISSION_LAN/"; then
+        die "$SUBMISSION_LAN is not an address of this host (ip -4 addr); Postfix could not listen on it"
+    fi
+    command -v openssl >/dev/null 2>&1 || die "--submission-lan needs openssl to issue the certificate: apt install openssl"
+    TLS_DIR="$(env_get OCEANMAIL_TLS_DIR "$STATION_DEFAULT")"
+    [ -n "$TLS_DIR" ] || TLS_DIR=/var/lib/oceanmail-station/tls
+    if [ ! -s "$TLS_DIR/ca.pem" ] || [ ! -s "$TLS_DIR/ca.key" ]; then
+        die "--submission-lan uses the Station CA that crew devices pin ($TLS_DIR/ca.pem and ca.key), which does not exist yet. Set OCEANMAIL_LAN_TLS_BIND=$SUBMISSION_LAN:8443 and OCEANMAIL_TLS_SANS (docs/DEVICE_PAIRING.md) in $STATION_DEFAULT, systemctl restart oceanmail-station, then run this again. Nothing was changed."
+    fi
+    LAN_SANS="$(lan_sans "$SUBMISSION_LAN" "$(env_get OCEANMAIL_TLS_SANS "$STATION_DEFAULT")")" \
+        || die "OCEANMAIL_TLS_SANS in $STATION_DEFAULT has a name that is not a DNS name or IP address"
+fi
+
 install -d -m 0755 "$CONF_DIR"
 TMP="$(mktemp "$CONF_DIR/.station.conf.XXXXXX")"
 cat >"$TMP" <<EOF
@@ -168,6 +256,7 @@ grid_name=$GRID_NAME
 mail_domain=$MAIL_DOMAIN
 EOF
 if [ "$SUBMISSION" = yes ]; then printf 'submission=yes\n' >>"$TMP"; fi
+if [ -n "$SUBMISSION_LAN" ]; then printf 'submission_lan=%s\n' "$SUBMISSION_LAN" >>"$TMP"; fi
 chmod 0644 "$TMP"
 mv "$TMP" "$CONF"
 
@@ -239,6 +328,47 @@ elif [ "$SUBMISSION" = no ]; then
     fi
     rm -f "$DOVECOT_SUBMISSION" "$SENDER_LOGINS"
 fi
+
+# ------------------------------------------------ LAN submission (#616)
+# The listener of an earlier --submission-lan on another address goes first.
+if [ -n "$OLD_LAN" ] && [ "$OLD_LAN" != "$SUBMISSION_LAN" ] \
+    && [ -n "$(postconf -M "$OLD_LAN:submission/inet" 2>/dev/null)" ]; then
+    postconf -MX "$OLD_LAN:submission/inet"
+fi
+if [ -n "$SUBMISSION_LAN" ]; then
+    # Key and certificate for SUBMISSION_LAN and the OCEANMAIL_TLS_SANS
+    # names, signed by the Station CA, so a device that pins the CA for
+    # pairing trusts this listener too. Re-issued on every run.
+    WORK="$(mktemp -d)"
+    trap 'rm -rf "$WORK"' EXIT
+    cat >"$WORK/ext.cnf" <<EOF
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = $LAN_SANS
+EOF
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$WORK/key.pem" 2>/dev/null
+    openssl req -new -key "$WORK/key.pem" -subj "/O=OceanMail Station/CN=$GRID_NAME submission" -out "$WORK/req.pem"
+    openssl x509 -req -in "$WORK/req.pem" -CA "$TLS_DIR/ca.pem" -CAkey "$TLS_DIR/ca.key" \
+        -set_serial "0x$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" -days 730 -sha256 \
+        -extfile "$WORK/ext.cnf" -out "$WORK/cert.pem" 2>/dev/null
+    openssl verify -CAfile "$TLS_DIR/ca.pem" "$WORK/cert.pem" >/dev/null \
+        || die "the issued certificate does not chain to $TLS_DIR/ca.pem; nothing was changed in Postfix"
+    TMP="$(mktemp "$LAN_CHAIN.XXXXXX")"
+    chmod 0600 "$TMP"
+    cat "$WORK/key.pem" "$WORK/cert.pem" "$TLS_DIR/ca.pem" >"$TMP"
+    mv "$TMP" "$LAN_CHAIN"
+    svc="$SUBMISSION_LAN:submission/inet"
+    postconf -M "$svc=$SUBMISSION_LAN:submission inet n - n - - smtpd"
+    postconf -P "$svc/syslog_name=postfix/submission-lan" \
+        "$svc/smtpd_tls_security_level=encrypt" \
+        "$svc/smtpd_tls_auth_only=yes" \
+        "$svc/smtpd_tls_chain_files=$LAN_CHAIN" \
+        "$svc/smtpd_tls_protocols=>=TLSv1.2" \
+        "$svc/smtpd_tls_mandatory_protocols=>=TLSv1.2"
+else
+    rm -f "$LAN_CHAIN"
+fi
 postfix check
 
 # ------------------------------------------------------------------ Station
@@ -291,5 +421,9 @@ if [ "$SUBMISSION" = yes ]; then
     printf 'SMTP: 127.0.0.1:587 and :25, SMTP AUTH required (Dovecot accounts), sender = login\n'
 elif [ "$SUBMISSION" = no ]; then
     printf 'SMTP: SMTP AUTH turned off; loopback clients send on :25 without AUTH\n'
+fi
+if [ -n "$SUBMISSION_LAN" ]; then
+    printf 'SMTP on the LAN: %s:587, STARTTLS required (TLS 1.2+), AUTH only after it; certificate from the Station CA (%s)\n' \
+        "$SUBMISSION_LAN" "$TLS_DIR/ca.pem"
 fi
 printf 'Next: oceanmail-peer add PEER --mail-domain DOMAIN, then set up the radio with oceanmail-radio-setup (man 8 oceanmail-radio-setup).\n'

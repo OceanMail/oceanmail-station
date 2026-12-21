@@ -630,6 +630,147 @@ done
 wait_for 120 "A recorded custody and moved the item to sent (submission)" queue_empty "$A" testb
 printf 'PASS (submission): SMTP AUTH required on 587 and 25, sender bound to the login, alice'"'"'s Sent evidence lists %s, delivered to bob over OCP\n' "$SUB_ID"
 
+section "LAN submission with STARTTLS (station #616)"
+# A crew device on the vessel network: Station B's container stands in for
+# it and submits to Station A's container address, not loopback. AUTH must
+# never be offered before STARTTLS; after it, alice logs in, may send only
+# as herself, and her Sent evidence lists the message. The certificate is
+# issued by the Station CA that devices pin for pairing.
+A_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$A")"
+[ -n "$A_IP" ] || fail "no container address for $A"
+printf 'Station A on the lab LAN: %s\n' "$A_IP" | tee "$EV/lan-address.txt"
+# No Station CA yet (OCEANMAIL_LAN_TLS_BIND unset): setup says what is
+# missing and changes nothing.
+if ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission-lan "$A_IP" \
+    >"$EV/lan-no-ca.txt" 2>&1; then
+    fail "setup --submission-lan succeeded without the Station CA"
+fi
+grep -q 'OCEANMAIL_LAN_TLS_BIND' "$EV/lan-no-ca.txt" || fail "setup --submission-lan without a CA did not say what is missing"
+if ina grep -q '^submission_lan=' /etc/oceanmail/station.conf; then
+    fail "setup --submission-lan without a CA recorded the listener anyway"
+fi
+for bad_ip in 0.0.0.0 127.0.0.1; do
+    if ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission-lan "$bad_ip" \
+        >>"$EV/lan-bad-address.txt" 2>&1; then
+        fail "setup --submission-lan accepted $bad_ip"
+    fi
+done
+ina cp -p /etc/default/oceanmail-station /etc/default/oceanmail-station.e2e-saved
+ina sh -ec "printf 'OCEANMAIL_LAN_TLS_BIND=%s:8443\nOCEANMAIL_TLS_SANS=stationa.test,%s\n' '$A_IP' '$A_IP' >>/etc/default/oceanmail-station"
+ina systemctl restart oceanmail-station.service
+wait_for 30 "station API in $A (LAN TLS on)" docker exec "$A" curl -fsS http://127.0.0.1:8080/api/v1/health
+wait_for 30 "Station CA made" docker exec "$A" test -s /var/lib/oceanmail-station/tls/ca.pem
+ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission-lan "$A_IP" | tee "$EV/lan-setup.txt"
+ina grep -qx "submission_lan=$A_IP" /etc/oceanmail/station.conf || fail "--submission-lan not kept in station.conf"
+ina postconf -P | grep -F "$A_IP:submission/inet/" | tee "$EV/lan-postconf.txt"
+grep -qx "$A_IP:submission/inet/smtpd_tls_security_level = encrypt" "$EV/lan-postconf.txt" || fail "LAN listener does not require STARTTLS"
+grep -qx "$A_IP:submission/inet/smtpd_tls_auth_only = yes" "$EV/lan-postconf.txt" || fail "LAN listener may offer AUTH without TLS"
+wait_for 30 "Postfix listening on $A_IP:587" docker exec "$A" sh -c "ss -ltn | grep -q ' $A_IP:587 '"
+wait_for 30 "Station policy socket (LAN)" docker exec "$A" test -S /var/spool/postfix/oceanmail/policy
+ina oceanmail-station-doctor >"$EV/lan-doctor.txt" 2>&1 || true
+grep -q "^OK    LAN submission listener on $A_IP:587" "$EV/lan-doctor.txt" || fail "doctor did not see the LAN listener"
+grep -q '^OK    LAN submission certificate from the Station CA' "$EV/lan-doctor.txt" || fail "doctor did not accept the LAN certificate"
+
+# The device side: the pinned CA and alice's password, never printed.
+docker exec "$A" cat /var/lib/oceanmail-station/tls/ca.pem | docker exec -i "$B" install -m 0644 /dev/stdin /root/stationa-ca.pem
+printf '%s\n' "$SUB_PW" | docker exec -i "$B" install -m 0600 /dev/stdin /root/alice.pw
+LAN_ID="<packaged-e2e-lan-submission-$RUN_ID@stationa.test>"
+LAN_BAD_ID="<packaged-e2e-lan-mismatch-$RUN_ID@stationa.test>"
+ina sh -ec 'postconf -e "defer_transports = ocp"; postfix reload' >/dev/null
+docker exec -i "$B" python3 - "$A_IP" "$LAN_ID" "$LAN_BAD_ID" "$RUN_ID" <<'PY' 2>&1 | tee "$EV/lan-smtp.txt" || true
+import smtplib, ssl, sys
+from email.message import EmailMessage
+from email.utils import formatdate
+ip, good_id, bad_id, run = sys.argv[1:5]
+def msg(frm, mid):
+    m = EmailMessage()
+    m["From"], m["To"], m["Date"], m["Message-ID"] = frm, "bob@stationb.test", formatdate(usegmt=True), mid
+    m["Subject"] = "LAN submission with STARTTLS"
+    m.set_content("OceanMail packaged-Station INTEGRATION test %s (LAN submission).\nLab channel only. Not on air.\n" % run)
+    return m
+# 1. In clear text: STARTTLS offered, AUTH not; AUTH and MAIL refused. The
+#    AUTH attempt carries a dummy credential, never alice's password.
+s = smtplib.SMTP(ip, 587, timeout=30)
+s.ehlo("crew-device")
+print("before STARTTLS, EHLO offers:", sorted(s.esmtp_features))
+assert s.has_extn("starttls"), "STARTTLS not offered"
+assert not s.has_extn("auth"), "AUTH offered before STARTTLS"
+code, reply = s.docmd("AUTH", "PLAIN AGFsaWNlAG5vdC10aGUtcGFzc3dvcmQ=")
+print("AUTH before STARTTLS:", code, reply.decode(errors="replace"))
+assert 500 <= code < 600, code
+code, reply = s.docmd("MAIL", "FROM:<alice@stationa.test>")
+print("MAIL before STARTTLS:", code, reply.decode(errors="replace"))
+assert 500 <= code < 600, code
+s.close()
+# 2. A client that does not pin the Station CA refuses the certificate.
+s = smtplib.SMTP(ip, 587, timeout=30)
+try:
+    s.starttls(context=ssl.create_default_context())
+    raise SystemExit("certificate accepted without the Station CA")
+except ssl.SSLCertVerificationError as e:
+    print("without the Station CA:", e.verify_message)
+s.close()
+# 3. Pinned CA, checked against the address: AUTH offered and works.
+ctx = ssl.create_default_context(cafile="/root/stationa-ca.pem")
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+s = smtplib.SMTP(ip, 587, timeout=30)
+s.ehlo("crew-device")
+s.starttls(context=ctx)
+print("STARTTLS:", s.sock.version(), s.sock.cipher()[0])
+s.ehlo("crew-device")
+assert s.has_extn("auth"), "AUTH not offered after STARTTLS"
+s.login("alice", open("/root/alice.pw").read().strip())
+print("AUTH alice after STARTTLS: accepted")
+# The sender-login rule still holds.
+try:
+    s.send_message(msg("bob@stationa.test", bad_id), from_addr="bob@stationa.test", to_addrs=["bob@stationb.test"])
+    raise SystemExit("AUTH alice sending as bob@stationa.test was accepted")
+except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError) as e:
+    print("AUTH alice, MAIL FROM bob@stationa.test: refused", type(e).__name__)
+s.rset()
+s.send_message(msg("alice@stationa.test", good_id), from_addr="alice@stationa.test", to_addrs=["bob@stationb.test"])
+print("AUTH alice, MAIL FROM alice@stationa.test: accepted")
+s.quit()
+print("LAN-CLIENT-OK")
+PY
+grep -qx 'LAN-CLIENT-OK' "$EV/lan-smtp.txt" || fail "LAN submission client checks failed (see lan-smtp.txt)"
+inb rm -f /root/alice.pw
+ina sh -c "journalctl --no-pager -o cat -t postfix/submission-lan/smtpd 2>/dev/null | tail -n 40" \
+    >"$EV/lan-postfix-log.txt" || true
+# The binding, as on loopback: alice's Sent evidence lists the LAN message.
+lan_qid() {
+    { ina sh -c 'journalctl --no-pager -o cat 2>/dev/null' | grep -F "message-id=$LAN_ID" \
+        | sed -n 's/^\(.*[: ]\)\{0,1\}\([0-9A-Za-z]\{5,\}\): message-id=.*/\2/p' | head -n 1; } || true
+}
+lan_qid_known() { [ -n "$(lan_qid)" ]; }
+wait_for 30 "Postfix logged the LAN message's queue ID" lan_qid_known
+LAN_QID="$(lan_qid)"
+printf '%s\n' "$LAN_QID" >"$EV/lan-queue-id.txt"
+lan_listed() { alice_sent | grep -F ":postfix:$LAN_QID:" >/dev/null; }
+wait_for 30 "alice's Sent evidence lists the LAN message" lan_listed
+alice_sent >"$EV/lan-alice-sent.json"
+ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
+wait_for "$SESSION_TIMEOUT" "far-side mailbox has $LAN_ID (LAN submission)" inb grep -qF "$LAN_ID" /var/mail/bob
+if inb grep -qF "$LAN_BAD_ID" /var/mail/bob || ina grep -qsF "$LAN_BAD_ID" -r /var/spool/postfix; then
+    fail "the refused LAN message was queued or delivered"
+fi
+wait_for 120 "A recorded custody and moved the item to sent (LAN submission)" queue_empty "$A" testb
+
+# Off again, so later sections (power cut, reinstall) do not depend on the
+# container keeping its address.
+ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --no-submission-lan | tee "$EV/lan-off-setup.txt"
+if ina grep -q '^submission_lan=' /etc/oceanmail/station.conf; then fail "--no-submission-lan left submission_lan"; fi
+[ -z "$(ina postconf -M "$A_IP:submission/inet" 2>/dev/null)" ] || fail "--no-submission-lan left the LAN service in master.cf"
+if ina test -e /etc/postfix/oceanmail-submission-lan.pem; then fail "--no-submission-lan left the certificate"; fi
+ina grep -qx 'submission=yes' /etc/oceanmail/station.conf || fail "--no-submission-lan turned SMTP AUTH off"
+not_on_lan_587() { ! docker exec "$A" sh -c "ss -ltn | grep -q ' $A_IP:587 '"; }
+wait_for 30 "nothing listening on $A_IP:587" not_on_lan_587
+ina mv /etc/default/oceanmail-station.e2e-saved /etc/default/oceanmail-station
+ina systemctl restart oceanmail-station.service
+wait_for 30 "station API in $A (LAN TLS off)" docker exec "$A" curl -fsS http://127.0.0.1:8080/api/v1/health
+wait_for 30 "Station policy socket (LAN off)" docker exec "$A" test -S /var/spool/postfix/oceanmail/policy
+printf 'PASS (LAN submission): on %s:587 AUTH is not offered or accepted before STARTTLS, the certificate chains to the Station CA, alice sends only as herself, her Sent evidence lists %s, delivered to bob over OCP\n' "$A_IP" "$LAN_ID"
+
 section "SMTP AUTH turned off (station #607)"
 # With submission=yes, a stopped Dovecot makes every SMTP login fail; the
 # doctor must say so and name the fix.

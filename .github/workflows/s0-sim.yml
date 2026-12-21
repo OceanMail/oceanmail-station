@@ -412,6 +412,29 @@ jobs:
                         ", ".join(calls)))
           PY
           done
+      - name: Gate OCP-3 (a) and (b) verdict (a FAIL fails the job)
+        # station #623: a cell whose runs are in an OCP-3 scenario fails on a
+        # FAIL verdict. INSUFFICIENT (a seed missing or discarded) and a cell
+        # in no OCP-3 scenario pass. SIMULATOR evidence only.
+        if: matrix.peer_auth == '-' || matrix.impl == 'rust'
+        env:
+          ARTIFACT: s0-c4-rust-${{ matrix.impl }}-${{ strategy.job-index }}
+        run: |
+          rc=0
+          python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" --gate-ocp3 \
+            > /dev/null 2> "$RUNNER_TEMP/ocp3-gate.md" || rc=$?
+          cat "$RUNNER_TEMP/ocp3-gate.md"
+          {
+            cat "$RUNNER_TEMP/ocp3-gate.md"
+            if [ "$rc" -ne 0 ]; then
+              echo
+              echo "The run directories under \`/tmp/s0runs/\` are removed after each seed: their OCP logs are in artifact \`$ARTIFACT\`, \`logs-c4-*\`, and the TNC control lines in \`ctl-c4-*\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=s0 gate OCP-3::an OCP-3 verdict is FAIL (see the job summary)"
+          fi
+          exit "$rc"
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |

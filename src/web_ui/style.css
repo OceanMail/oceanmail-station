@@ -111,6 +111,7 @@ body.nav-collapsed.nav-tips-off .side-nav .nav-label { clip-path: inset(50%) !im
 .si-real .dot { background: var(--real); }
 .si-empty .dot { background: var(--empty); }
 .si-notyet .dot { background: var(--notyet); }
+.si-stale .dot { background: transparent; border: 1.5px dashed var(--notyet); box-sizing: border-box; }
 .si-error .dot { background: var(--error); }
 .si-error .si-value { color: var(--error); }
 .session { display: flex; gap: 8px; align-items: center; color: var(--muted); }
