@@ -3,15 +3,17 @@
 //!
 //! [`open`] creates the `scheduler_store` and `repair_store` tables in the
 //! Station's state database if they are missing, then loads both once to
-//! prove the stored state is readable. Nothing acts on what is loaded: no
-//! dispatcher is wired to the scheduler yet (`docs/LEASE_CONTROLLER.md`).
+//! prove the stored state is readable. `oceanmail-station` acts on none of
+//! what is loaded; the link's route admission reads the same tables
+//! ([`crate::ocp_scheduler`], `docs/LEASE_CONTROLLER.md`).
 //!
 //! A load that fails is reported as [`StoredState::Unknown`], never as an
 //! empty store. An empty scheduler history would admit every route and give
 //! every scope a clean share, and an empty repair state would re-send, so a
-//! later dispatcher must refuse automatic traffic while the state is
-//! unknown. The daemon still starts in that case: nothing dispatches today,
-//! and the Postfix observer and status API do not depend on this state.
+//! dispatcher must refuse automatic traffic while the state is unknown (the
+//! link's route admission does). The daemon still starts in that case: it
+//! dispatches nothing itself, and the Postfix observer and status API do
+//! not depend on this state.
 //! Failing to create the tables at all stops the daemon, like any other
 //! state-database error at start.
 

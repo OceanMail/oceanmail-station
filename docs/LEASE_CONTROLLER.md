@@ -3,8 +3,10 @@
 `src/lease.rs` implements a deterministic, in-memory GRID/CONTROL policy module.
 `src/classify.rs`, `src/route_admission.rs`, `src/band2_fairness.rs`, and
 `src/scheduling_harness.rs` are the follow-on slices described below. All five
-are exported by the Station library but none is wired into the daemon or an RF
-adapter.
+are exported by the Station library. Only route admission is wired into a
+daemon so far: `oceanmail-ocp station --state-db` asks it before each call it
+places (#625, below). The lease controller, classification and fairness are
+not yet.
 
 The initial lease controller and subsequent classification/admission/fairness
 modules are present in public source. Track remaining production integration work
@@ -242,18 +244,35 @@ line: `scheduling_state=readable routes=N fairness_scopes=N repairs=N`, or
 read as empty. The daemon still starts then, because nothing dispatches
 today, and the Postfix observer and status API don't depend on this state.
 Failing to create the tables stops the daemon, like any other
-state-database error at start. **Nothing in the daemon acts on the loaded
-state yet:** no dispatcher calls `DurableScheduler` or `DurableRepairs`
-(#21), and a future dispatcher must refuse automatic traffic while the
-state is unknown. `oceanmail-ocp station` (the link) does not read these
-stores either.
+state-database error at start. `oceanmail-station` itself acts on none of
+the loaded state; the link does, as below.
+
+**Route admission in the link (`ocp_scheduler.rs`, #625, slice 1 of #21).**
+`oceanmail-ocp station --state-db PATH` opens a `DurableScheduler` on the
+same database (the Station's `OCEANMAIL_STATE_DB`) with the
+`OCEANMAIL_ROUTE_BACKOFF_*` settings, keyed by peer name. Before each call
+it places, to send or for a due pull, it asks `admit`; a peer backing off
+is skipped that pass and logged once with the seconds left. After the call
+it records, and saves before going on (Primary's D3 ruling (b): no
+`Progress` marker yet): a dial with no session is `NoProgress`; a session
+that completed, or in which any item got custody `Stored` either way, is
+`RouteEstablished`; any other end is `NoProgress`; a local failure
+(`SessionEnd::Io`, a bad queue, no data port) records nothing. A failed
+save is logged and retried at the next idle pass, the stricter in-memory
+state still in force. If the store can't be read back, the link places no
+calls at all and still answers inbound ones (D2); the start-up line says
+`route admission: state unknown (...)`. Calls the link answers are not
+recorded. Without `--state-db` the link places every due call, as before.
+Process tests: `tests/ocp_station_routes.rs`. Still to come (slices 2 to 5
+of the brief): the lease per call, Band 2 selection, the doctor's report
+of a refused store, and `DurableRepairs`.
 
 Remaining follow-on work, with the open issues:
-- Wiring the stores into a real dispatcher in `oceanmail-ocp station`:
-  restore at start, save through the durable wrappers after each outcome,
-  turn and repair event, and transport-safe dispatch, interruption and
-  resume beyond the harness's synthetic ticks (#21; tracking #7). The
-  wiring brief (#182) is
+- The rest of the wiring in `oceanmail-ocp station` after route admission
+  (#625): the lease per call (#643), Band 2 selection (#645), the doctor's
+  report of a refused store (#644), repair events, and transport-safe
+  dispatch, interruption and resume beyond the harness's synthetic ticks
+  (#21; tracking #7). The wiring brief (#182) is
   [on #21](https://github.com/OceanMail/oceanmail-station/issues/21#issuecomment-7895048985).
 - Measured throughput for `capacity_tier` in the daemon, its cost in Band 2
   selection, and ADR-007's per-message survival relay rule (#19). The

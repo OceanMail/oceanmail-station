@@ -80,6 +80,8 @@ sudo -E python3 lab/s0-sim/run_matrix.py --arms c4,m0 --reps 3 --parallel 4 --ou
 python3 lab/s0-sim/summarize.py results/ --md summary.md --csv summary.csv
 ```
 
+In CI every S0 job (`smoke`, `matrix`, `c4-poor-attach`, `c4-drops`, `call-cost`, `contention`) also runs `annotate.py RESULTS_DIR --job NAME`, which prints one `::notice` per result row (completion or calls connected, airtime, late_blocks, run id), titled by job, scenario and seed (station #357). Read them without the log or artifacts from `GET /repos/OceanMail/oceanmail-station/check-runs/<id>/annotations`. GitHub keeps 10 notices per step, so past nine rows the tenth is a summary of the rest (count, completion range, late_blocks total, run ids). The `c4-rust` job prints its own notices instead: the delivered rate per hop, the peer-auth cost and, for a run with Rust sides, the PROGRESS cost (`s0 progress <run>`: every `progress` field above, station #392).
+
 Each run lives in `/tmp/s0runs/<run_id>/` (sim keying log, Mercury logs, OCP logs, TNC control transcripts) and writes one JSON result.
 
 ## Limits of S0 (read before quoting numbers)
