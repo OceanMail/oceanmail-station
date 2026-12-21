@@ -180,6 +180,18 @@ nothing is planned to end a session. The table ends with one line:
 fails (named with its run directory), and `INSUFFICIENT` when a seed has no
 kept run (a SIM-5 discard is named: run it again).
 
+The job fails on an OCP-3 FAIL (station #623). `summarize.py --gate-ocp3`
+exits 1 when the OCP-3 (a) or (b) line reads `FAIL`, and writes the OCP-3
+tables to stderr. `INSUFFICIENT`, `PASS` and no run in either scenario
+exit 0: a missing seed is not a failure of the code under test. The
+`c4-rust` job runs it on each cell's results, after the runs. It puts the
+report in the job summary, and a FAIL fails the job. The run directories
+are removed after each seed, so the summary points to the job's artifact,
+where the OCP logs are under `logs-c4-*` and the TNC control lines under
+`ctl-c4-*`. A Python side counts no guard timeouts, so an OCP-3 (b) cell
+run with `python` on either side fails. Dispatch (b) with
+`c4_impls=["rust"]`.
+
 CMP-7, v2 against v1 item bytes (station #567): `arm_c4.py --item-format
 mail-v1` sends `OCEANMAIL-MAIL 1` items (the message as it is) with the same
 header as `--item-format mail-v2`, so only the body differs. Run the same
