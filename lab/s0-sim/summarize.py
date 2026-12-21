@@ -2,15 +2,19 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Summarize S0 per-run JSON results into a CSV and Markdown tables.
 
-  summarize.py RESULTS_DIR [--csv out.csv] [--md out.md]
+  summarize.py RESULTS_DIR [--csv out.csv] [--md out.md] [--gate-ocp3]
   summarize.py --items [--ocp-bin PATH] [--seeds 1-5] [--json out.json] [--md out.md]
 
 --items reports mean OCP mail-item bytes, v1 (raw) against v2 (xz), over
 s0-corpus-1 (pre-RF gate CMP-7, with the CMP-1 round trip and CMP-2 size
 checks). CMP-2 is also reported like-for-like (v2 against the same xz on the
 full message, headers kept), with a table that splits each v2 item into item
-header, xz container and LZMA2 data (station #264). Item bytes depend on the corpus and the encoder only, not on the
-channel profile.
+header, xz container and LZMA2 data (station #264). CMP-2 leaves the item's
+envelope lines (`from`, `rcpt`) out of the v2 side, since a UUCP job carries
+its envelope outside the compressed body too; the magic line and the empty
+line stay. The ratios with the envelope are still reported (station #550).
+Item bytes depend on the corpus and the encoder only, not on the channel
+profile.
 
 All numbers are SIMULATOR results (evidence_level=SIMULATOR). The Markdown
 says so in its first line.
@@ -34,6 +38,10 @@ Runs in the OCP-3 (a) scenario (`poor`, `attach`, two seeded blackouts)
 get a per-seed table with a PASS/FAIL/INSUFFICIENT line (station #328),
 and so do runs in the OCP-3 (b) scenario (`attach`, no blackout, profile
 `good` -> `poor` -> `good` by `--profile-change`; station #275).
+With `--gate-ocp3` the exit status is 1 when either OCP-3 line reads FAIL,
+and the OCP-3 tables go to stderr as the gate report (station #623).
+INSUFFICIENT, PASS and no run in either scenario exit 0: a missing seed is
+not a failure of the code under test.
 Runs with a `resume_wait` block get the wait before each mid-item resume's
 first ITEM turn, per run and per profile (ocp-draft 7.5, station #330).
 
@@ -69,7 +77,15 @@ def fmt(x, d=1):
 
 CMP7_WORKLOADS = ("small", "medium")
 CMP7_BAR = 0.30   # gate CMP-7: mean item bytes drop >= 30%
-CMP2_BAR = 1.05   # gate CMP-2: v2 item within 105% of uuxcomp_like()
+CMP2_BAR = 1.05   # gate CMP-2: v2 item, envelope lines left out, within 105% of uuxcomp_like()
+
+
+def envelope_bytes(item):
+    """Bytes of the item's envelope lines (`from` and each `rcpt`, with
+    their newlines): the header minus the magic line and the empty line
+    that ends it. CMP-2 leaves them out of the v2 side (station #550)."""
+    head_len = item.index(b"\n\n") + 2
+    return head_len - (item.index(b"\n") + 1) - 1
 
 
 def _seeds(spec):
@@ -117,6 +133,7 @@ def item_sizes(seeds, ocp_bin=None):
         ux = len(corpus.uuxcomp_like(m))
         like = len(corpus.uuxcomp_like(m, strip_headers=False))
         head_len = v2.index(b"\n\n") + 2
+        env = envelope_bytes(v2)
         rows.append({
             "workload": w, "seed": seed, "index": i, "message_bytes": len(m),
             "v1_item_bytes": len(v1), "v2_item_bytes": len(v2), "v2_source": source,
@@ -127,6 +144,11 @@ def item_sizes(seeds, ocp_bin=None):
             # the item header plus `other`: the Station's encoder against the
             # host liblzma (--ocp-bin) and uuxcomp_like's trailing-space trim.
             "like_for_like_bytes": like, "v2_over_like_for_like": len(v2) / like,
+            # CMP-2 as ruled on #550: the envelope lines are left out of the
+            # v2 side, as uuxcomp_like leaves them out of the UUCP job.
+            "envelope_bytes": env,
+            "v2_less_envelope_over_uuxcomp": (len(v2) - env) / ux,
+            "v2_less_envelope_over_like_for_like": (len(v2) - env) / like,
             "item_header_bytes": head_len,
             "kept_headers_bytes": like - ux,
             "other_bytes": len(v2) - head_len - like,
@@ -175,17 +197,18 @@ def items_report(seeds, ocp_bin=None):
            "The CMP-1 round trip parses the v1, v2 and queued items." % (
                corpus.CORPUS_VERSION, ",".join(map(str, seeds)), src), "",
            "| Workload | items | v2 modeled | mean v1 bytes | mean v2 bytes | mean queued bytes | "
-           "drop v1 to queued | CMP-7 (>= 30%) | v2 / uuxcomp_like max | CMP-2 (<= 105%) | "
-           "v2 / like-for-like max | like-for-like (<= 105%) | CMP-1 round trip |",
-           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+           "drop v1 to queued | CMP-7 (>= 30%) | v2 - envelope / uuxcomp_like max | CMP-2 (<= 105%) | "
+           "v2 - envelope / like-for-like max | like-for-like (<= 105%) | "
+           "with envelope: v2 / uuxcomp_like max | with envelope: v2 / like-for-like max | CMP-1 round trip |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     parts = ["", "Where the v2 bytes go (means per item). v2 item = item header + xz container "
              "+ LZMA2 data. v2 item - uuxcomp_like = item header + kept headers + other. "
              "Kept headers = like-for-like - uuxcomp_like: what the headers uuxcomp "
              "strips cost after xz. Other = encoder difference (with `--ocp-bin`) and "
              "uuxcomp_like's trim of trailing whitespace. The xz container is in both.", "",
              "| Workload | items | v2 item | uuxcomp_like | like-for-like | item header | "
-             "kept headers (xz) | other | xz container | LZMA2 data |",
-             "|---|---|---|---|---|---|---|---|---|---|"]
+             "of which envelope | kept headers (xz) | other | xz container | LZMA2 data |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
     summary = {}
 
     def line(label, rs, gate):
@@ -193,27 +216,34 @@ def items_report(seeds, ocp_bin=None):
         v2 = statistics.mean(r["v2_item_bytes"] for r in rs)
         q = statistics.mean(r["queued_item_bytes"] for r in rs)
         drop = 1 - q / v1
-        worst = max(r["v2_over_uuxcomp"] for r in rs)
-        worst_like = max(r["v2_over_like_for_like"] for r in rs)
+        worst = max(r["v2_less_envelope_over_uuxcomp"] for r in rs)
+        worst_like = max(r["v2_less_envelope_over_like_for_like"] for r in rs)
+        worst_env = max(r["v2_over_uuxcomp"] for r in rs)
+        worst_like_env = max(r["v2_over_like_for_like"] for r in rs)
         rt = all(r["round_trip_ok"] for r in rs)
         mod = sum(r["v2_source"] == "model" for r in rs)
 
         def mean(k):
             return statistics.mean(r[k] for r in rs)
         split = {k: mean(k) for k in ("uuxcomp_like_bytes", "like_for_like_bytes", "item_header_bytes",
-                                      "kept_headers_bytes", "other_bytes", "xz_container_bytes")}
+                                      "envelope_bytes", "kept_headers_bytes", "other_bytes",
+                                      "xz_container_bytes")}
         summary[label] = {"items": len(rs), "v2_modeled": mod, "mean_v1": v1, "mean_v2": v2,
-                          "mean_queued": q, "drop": drop, "max_v2_over_uuxcomp": worst,
-                          "max_v2_over_like_for_like": worst_like, "round_trip_ok": rt,
+                          "mean_queued": q, "drop": drop,
+                          "max_v2_less_envelope_over_uuxcomp": worst,
+                          "max_v2_less_envelope_over_like_for_like": worst_like,
+                          "max_v2_over_uuxcomp": worst_env,
+                          "max_v2_over_like_for_like": worst_like_env, "round_trip_ok": rt,
                           **{"mean_" + k: x for k, x in split.items()}}
-        out.append("| %s | %d | %d | %.1f | %.1f | %.1f | %.1f%% | %s | %.3f | %s | %.3f | %s | %s |" % (
+        out.append("| %s | %d | %d | %.1f | %.1f | %.1f | %.1f%% | %s | %.3f | %s | %.3f | %s | %.3f | %.3f | %s |" % (
             label, len(rs), mod, v1, v2, q, 100 * drop,
             ("pass" if drop >= CMP7_BAR else "**MISS**") if gate else "–",
             worst, "pass" if worst <= CMP2_BAR else "**MISS**",
-            worst_like, "pass" if worst_like <= CMP2_BAR else "**MISS**", "pass" if rt else "**FAIL**"))
-        parts.append("| %s | %d | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f |" % (
+            worst_like, "pass" if worst_like <= CMP2_BAR else "**MISS**",
+            worst_env, worst_like_env, "pass" if rt else "**FAIL**"))
+        parts.append("| %s | %d | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f |" % (
             label, len(rs), v2, split["uuxcomp_like_bytes"], split["like_for_like_bytes"],
-            split["item_header_bytes"], split["kept_headers_bytes"], split["other_bytes"],
+            split["item_header_bytes"], split["envelope_bytes"], split["kept_headers_bytes"], split["other_bytes"],
             split["xz_container_bytes"],
             v2 - split["item_header_bytes"] - split["xz_container_bytes"]))
 
@@ -227,10 +257,15 @@ def items_report(seeds, ocp_bin=None):
         if w not in CMP7_WORKLOADS:
             line(w + " (not in CMP-7)", by[w], False)
     out += ["", "Drop = 1 - mean queued item bytes / mean v1 item bytes. CMP-7 is judged on "
-            "small and medium only. CMP-2 compares each v2 item with `corpus.uuxcomp_like()` "
-            "of the same mail, which strips headers first. Like-for-like compares it with "
+            "small and medium only. CMP-2 compares each v2 item, less its envelope lines "
+            "(`from` and `rcpt`; the magic line and the empty line stay), with "
+            "`corpus.uuxcomp_like()` of the same mail, which strips headers first. A UUCP job "
+            "carries its envelope outside the compressed body too, so the envelope is left out "
+            "of both sides (station #550). Like-for-like compares the same v2 bytes with "
             "`corpus.uuxcomp_like(strip_headers=False)`: the same xz settings on the same "
-            "full message (station #264). Both use the 105% bar."] + parts
+            "full message (station #264). Both use the 105% bar. The two \"with envelope\" "
+            "columns are the same ratios with the whole v2 item, as reported before #550; "
+            "no bar applies to them."] + parts
     return rows, summary, "\n".join(out) + "\n"
 
 
@@ -665,7 +700,8 @@ def ocp3b_check(r):
 
 def ocp3_verdict(label, seeds, rs, dropped, check):
     """The rows' verdicts and the closing lines shared by both OCP-3 tables:
-    returns ({run_id: check}, lines). A failing run is listed with its run
+    returns ({run_id: check}, lines, verdict), where verdict is "PASS",
+    "FAIL" or "INSUFFICIENT: ...". A failing run is listed with its run
     directory (where its logs are), and a discarded (SIM-5) run in the
     scenario is named: the gate cannot pass without a kept, passing run for
     each of its seeds."""
@@ -689,7 +725,7 @@ def ocp3_verdict(label, seeds, rs, dropped, check):
     else:
         verdict = "PASS"
     out += ["", "%s in S0: %d seed(s) pass, %d fail: **%s**." % (label, len(passed), len(failed), verdict)]
-    return checks, out
+    return checks, out, verdict
 
 
 def ocp3_cells(c):
@@ -701,9 +737,11 @@ def ocp3_cells(c):
             "PASS" if not c["fails"] else "**FAIL**: " + "; ".join(c["fails"]))
 
 
-def ocp3a_table(runs, late):
+def ocp3a_table(runs, late, verdicts=None):
     """Markdown lines for gate OCP-3 (a), one row per seed with the numbers
-    behind it and a PASS/FAIL line, or [] when no run is in the scenario."""
+    behind it and a PASS/FAIL line, or [] when no run is in the scenario.
+    With `verdicts` (a dict), the verdict and these lines are also stored
+    there under "OCP-3 (a)" (see [`ocp3_gate`])."""
     rs = sorted([r for r in runs if ocp3a_scenario(r)], key=lambda x: (x["seed"], x["run_id"]))
     dropped = [r for r in late if ocp3a_scenario(r)]
     if not rs and not dropped:
@@ -713,19 +751,24 @@ def ocp3a_table(runs, late):
                OCP3A_PROFILE, OCP3A_WORKLOAD, OCP3A_BLACKOUTS, OCP3A_SEEDS, OCP3A_MAX_SESSIONS), "",
            "| Seed | Run | Blackouts (planned; fired) | Sessions | Resumed mid-item | CUSTODY 0 per item | "
            "Fingerprint | Re-sent bytes | Check |", "|---|---|---|---|---|---|---|---|---|"]
-    checks, tail = ocp3_verdict("OCP-3 (a)", OCP3A_SEEDS, rs, dropped, ocp3a_check)
+    checks, tail, gate_verdict = ocp3_verdict("OCP-3 (a)", OCP3A_SEEDS, rs, dropped, ocp3a_check)
     for r in rs:
         c = checks[r["run_id"]]
         sessions, custody, fp, resent, verdict = ocp3_cells(c)
         out.append("| %d | %s | %s; %d | %s | %s | %s | %s | %s | %s |" % (
             r["seed"], r["run_id"], blackout_plan(r), c["fired"], sessions,
             "yes" if c["resumed"] else "**no**", custody, fp, resent, verdict))
-    return out + tail
+    out += tail
+    if verdicts is not None:
+        verdicts["OCP-3 (a)"] = (gate_verdict, out)
+    return out
 
 
-def ocp3b_table(runs, late):
+def ocp3b_table(runs, late, verdicts=None):
     """Markdown lines for gate OCP-3 (b), one row per seed with the numbers
-    behind it and a PASS/FAIL line, or [] when no run is in the scenario."""
+    behind it and a PASS/FAIL line, or [] when no run is in the scenario.
+    With `verdicts` (a dict), the verdict and these lines are also stored
+    there under "OCP-3 (b)" (see [`ocp3_gate`])."""
     rs = sorted([r for r in runs if ocp3b_scenario(r)], key=lambda x: (x["seed"], x["run_id"]))
     dropped = [r for r in late if ocp3b_scenario(r)]
     if not rs and not dropped:
@@ -736,14 +779,37 @@ def ocp3b_table(runs, late):
                             OCP3A_MAX_SESSIONS), "",
            "| Seed | Run | Profiles (planned; fired) | Sessions | Guard timeouts (caller, responder) | "
            "CUSTODY 0 per item | Fingerprint | Re-sent bytes | Check |", "|---|---|---|---|---|---|---|---|---|"]
-    checks, tail = ocp3_verdict("OCP-3 (b)", OCP3B_SEEDS, rs, dropped, ocp3b_check)
+    checks, tail, gate_verdict = ocp3_verdict("OCP-3 (b)", OCP3B_SEEDS, rs, dropped, ocp3b_check)
     for r in rs:
         c = checks[r["run_id"]]
         sessions, custody, fp, resent, verdict = ocp3_cells(c)
         out.append("| %d | %s | %s; %d | %s | %s | %s | %s | %s | %s |" % (
             r["seed"], r["run_id"], profile_plan(r), c["fired"], sessions,
             ", ".join("–" if g is None else str(g) for g in c["guard"]), custody, fp, resent, verdict))
-    return out + tail
+    out += tail
+    if verdicts is not None:
+        verdicts["OCP-3 (b)"] = (gate_verdict, out)
+    return out
+
+
+def ocp3_gate(verdicts):
+    """The OCP-3 gate's exit status and report (station #623): 1 when an
+    OCP-3 line reads FAIL, else 0, with the report lines (the OCP-3 tables,
+    which name each failing seed and its run directory, and one closing
+    line). INSUFFICIENT and no run in the scenario are not failures: a
+    missing seed is not a failure of the code under test."""
+    failed = [label for label, (verdict, _) in sorted(verdicts.items()) if verdict == "FAIL"]
+    out = ["## Gate OCP-3 (SIMULATOR)"]
+    for _, (_, lines) in sorted(verdicts.items()):
+        out += lines
+    if failed:
+        out += ["", "Gate OCP-3: **FAIL** (%s). The job fails." % ", ".join(failed)]
+    elif verdicts:
+        out += ["", "Gate OCP-3: no FAIL (%s)." % "; ".join(
+            "%s %s" % (label, verdict) for label, (verdict, _) in sorted(verdicts.items()))]
+    else:
+        out += ["", "Gate OCP-3: no run in the OCP-3 (a) or (b) scenario."]
+    return (1 if failed else 0), out
 
 
 def resume_wait_table(runs):
@@ -981,6 +1047,9 @@ def main():
     p.add_argument("--ocp-bin", help="with --items: measure this oceanmail-ocp binary's enqueue")
     p.add_argument("--seeds", default="1-5", help="with --items: seed range, default 1-5")
     p.add_argument("--json", help="with --items: write every per-item row and the summary here")
+    p.add_argument("--gate-ocp3", action="store_true",
+                   help="exit 1 when the OCP-3 (a) or (b) verdict is FAIL, with the OCP-3 tables on stderr "
+                        "(INSUFFICIENT and no run in the scenario exit 0)")
     a = p.parse_args()
     if a.items:
         rows, summary, md = items_report(_seeds(a.seeds), a.ocp_bin)
@@ -1136,8 +1205,9 @@ def main():
     out += delay_table(rows)
     out += progress_table(rows)
     out += turnaround_table(runs)
-    out += ocp3a_table(runs, late)
-    out += ocp3b_table(runs, late)
+    verdicts = {}
+    out += ocp3a_table(runs, late, verdicts)
+    out += ocp3b_table(runs, late, verdicts)
     out += resume_wait_table(runs)
     out += peer_auth_tables(rows, {r["run_id"]: pair_settings(r) for r in runs})
     out += calls_tables(calls)
@@ -1147,6 +1217,10 @@ def main():
         with open(a.md, "w") as f:
             f.write(md)
     print(md)
+    if a.gate_ocp3:
+        status, report = ocp3_gate(verdicts)
+        print("\n".join(report), file=sys.stderr)
+        sys.exit(status)
 
 
 if __name__ == "__main__":

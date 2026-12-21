@@ -74,7 +74,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: NumPy (s0sim, imported by test_profile_change.py)
@@ -93,7 +93,7 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 120 }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build pinned toolchain (Mercury, channel model)
@@ -149,7 +149,7 @@ jobs:
       - name: Results as check-run annotations (station #357)
         if: always()
         run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "smoke" || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: s0-smoke-results
@@ -195,7 +195,7 @@ jobs:
         shard: [0, 1]
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build pinned toolchain
@@ -232,7 +232,7 @@ jobs:
           echo "S0RES-BEGIN"
           sudo tar czf - -C "$RUNNER_TEMP/s0res" . | base64 -w 76
           echo "S0RES-END"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: s0-matrix-${{ matrix.profile }}-${{ matrix.shard }}
@@ -249,7 +249,7 @@ jobs:
         seed: [1, 2, 3]
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build pinned toolchain
@@ -283,7 +283,7 @@ jobs:
           echo "S0RES-BEGIN"
           sudo tar czf - -C "$RUNNER_TEMP/s0res" . | base64 -w 76
           echo "S0RES-END"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: s0-c4-guard-poor-attach-s${{ matrix.seed }}
@@ -306,7 +306,7 @@ jobs:
         peer_auth: ${{ fromJSON(inputs.c4_peer_auth != '' && inputs.c4_peer_auth || '["-"]') }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Skip peer-auth cells for non-Rust implementations
@@ -460,13 +460,36 @@ jobs:
               print("::notice title=s0 progress summary::%d more runs not annotated (per-step cap): %s" % (
                   len(lines) - len(shown), ", ".join(n for n, _ in lines[len(shown):])))
           PY
+      - name: Gate OCP-3 (a) and (b) verdict (a FAIL fails the job)
+        # station #623: a cell whose runs are in an OCP-3 scenario fails on a
+        # FAIL verdict. INSUFFICIENT (a seed missing or discarded) and a cell
+        # in no OCP-3 scenario pass. SIMULATOR evidence only.
+        if: matrix.peer_auth == '-' || matrix.impl == 'rust'
+        env:
+          ARTIFACT: s0-c4-rust-${{ matrix.impl }}-${{ strategy.job-index }}
+        run: |
+          rc=0
+          python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" --gate-ocp3 \
+            > /dev/null 2> "$RUNNER_TEMP/ocp3-gate.md" || rc=$?
+          cat "$RUNNER_TEMP/ocp3-gate.md"
+          {
+            cat "$RUNNER_TEMP/ocp3-gate.md"
+            if [ "$rc" -ne 0 ]; then
+              echo
+              echo "The run directories under \`/tmp/s0runs/\` are removed after each seed: their OCP logs are in artifact \`$ARTIFACT\`, \`logs-c4-*\`, and the TNC control lines in \`ctl-c4-*\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=s0 gate OCP-3::an OCP-3 verdict is FAIL (see the job summary)"
+          fi
+          exit "$rc"
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
           echo "S0RES-BEGIN"
           sudo tar czf - -C "$RUNNER_TEMP/s0res" --exclude='logs-*' . | base64 -w 76
           echo "S0RES-END"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: s0-c4-rust-${{ matrix.impl }}-${{ strategy.job-index }}
