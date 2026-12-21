@@ -17,8 +17,10 @@ start. A value the module rejects (for example a backoff cap below its base,
 or a guard time wider than half the window) stops the daemon with the
 variable's name. The startup log line `policy: ...` lists any overrides.
 
-Evidence: STATIC/UNIT only (`cargo test station_policy`). No dispatcher uses
-these values yet, nothing here transmits, and nothing here is RF permission.
+Evidence: STATIC/UNIT only (`cargo test station_policy`). The only values a
+dispatcher uses so far are the two `OCEANMAIL_ROUTE_BACKOFF_*` ones:
+`oceanmail-ocp station --state-db` reads them from its own environment for the
+backoff between the calls it places (#625). Nothing here is RF permission.
 
 ## Values
 
