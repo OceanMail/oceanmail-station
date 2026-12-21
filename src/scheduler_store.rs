@@ -29,9 +29,11 @@
 //! loses nothing. A failed save is returned to the caller as
 //! [`SchedulerError::Store`]; it is never dropped.
 //!
-//! The daemon only creates the tables and loads them once at start
-//! ([`crate::scheduling_state`]); transport dispatch is not wired to
-//! the scheduler (see `docs/LEASE_CONTROLLER.md`).
+//! `oceanmail-station` only creates the tables and loads them once at start
+//! ([`crate::scheduling_state`]). `oceanmail-ocp station --state-db` uses a
+//! [`DurableScheduler`] for route admission on the calls it places
+//! ([`crate::ocp_scheduler`], #625); Band 2 selection is not wired yet (see
+//! `docs/LEASE_CONTROLLER.md`).
 
 use crate::band2_fairness::{
     self, FairnessLedger, FairnessSnapshot, FairnessSnapshotEntry, Group, Item, Scope, Selection,

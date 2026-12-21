@@ -87,7 +87,7 @@ jobs:
         # Every lab/s0-sim/test_*.py (station #666). test_corpus.py's
         # StationBinary class needs OCEANMAIL_OCP_BIN and skips here: the
         # smoke job runs it against the Rust build.
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py lab/s0-sim/test_corpus.py lab/s0-sim/test_s0sim.py
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py lab/s0-sim/test_annotate.py lab/s0-sim/test_corpus.py lab/s0-sim/test_s0sim.py
 
   smoke:
     # Also the scheduled regression run (#121), which adds the resume step below.
@@ -156,6 +156,9 @@ jobs:
       - name: Summarize
         if: always()
         run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" || true
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "smoke" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -225,6 +228,12 @@ jobs:
           seed0=$(( 1 + SHARD * half ))
           timeout 20400 sudo -E python3 lab/s0-sim/run_matrix.py --arms "$ARMS" --workloads "$WORKLOADS" \
             --profiles "$PROFILE" --reps "$half" --seed0 "$seed0" --parallel 3 --out-dir "$RUNNER_TEMP/s0res" || true
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          PROFILE: ${{ matrix.profile }}
+          SHARD: ${{ matrix.shard }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "matrix-$PROFILE-$SHARD" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -273,6 +282,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s0res/logs"
           sudo sh -c 'cp "$1"/ocp-N0/*.log "$1"/ocp-N1/*.log "$2"' _ "$run" "$RUNNER_TEMP/s0res/logs/" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "c4-poor-attach" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -422,6 +434,42 @@ jobs:
                         ", ".join(calls)))
           PY
           done
+      - name: PROGRESS cost as check-run annotations (station #392)
+        # A step of its own: the C4 runs step already prints hop rates and the
+        # G-6 line, and GitHub keeps only 10 notices per step (#663 review).
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP"/s0res/c4-*.json <<'PY'
+          import json, sys
+          CAP = 10
+          lines = []
+          for path in sys.argv[1:]:
+              try:
+                  r = json.load(open(path))
+              except (OSError, ValueError):
+                  continue
+              name = path.rsplit("/", 1)[-1][:-5]
+              # Only when a Rust side reported counts: a Python-only run speaks
+              # OCP 0.1 (no PROGRESS) and would print None everywhere.
+              pr = r.get("progress")
+              if not (pr and any(pr.get(k) is not None for k in ("caller_sent", "responder_sent"))):
+                  continue
+              lines.append((name, "%s; PROGRESS sent caller %s responder %s; received caller %s "
+                    "responder %s; sessions caller %s responder %s; on link %s frames = %s B; extra reverse "
+                    "turns <= %s; parse_errors %s; virtual_s %s" % (
+                        r["evidence_level"], *[pr.get(k) for k in (
+                            "caller_sent", "responder_sent", "caller_received", "responder_received",
+                            "caller_sessions", "responder_sessions", "frames_on_link", "bytes_on_link")],
+                        "unknown" if pr.get("extra_reverse_turns_max") is None else pr["extra_reverse_turns_max"],
+                        pr.get("parse_errors"),
+                        "/".join("%.0f" % (h.get("virtual_s") or 0) for h in r.get("hop_results", [])) or None)))
+          shown = lines if len(lines) <= CAP else lines[:CAP - 1]
+          for name, msg in shown:
+              print("::notice title=s0 progress %s::%s" % (name, msg))
+          if len(lines) > len(shown):
+              print("::notice title=s0 progress summary::%d more runs not annotated (per-step cap): %s" % (
+                  len(lines) - len(shown), ", ".join(n for n, _ in lines[len(shown):])))
+          PY
       - name: Gate OCP-3 (a) and (b) verdict (a FAIL fails the job)
         # station #623: a cell whose runs are in an OCP-3 scenario fails on a
         # FAIL verdict. INSUFFICIENT (a seed missing or discarded) and a cell
@@ -494,6 +542,11 @@ jobs:
           # every log of the run (sender, adapters, listener, TNC control, Mercury, sim), not the stores
           sudo sh -c 'cd /tmp/s0runs && find . -name "*.log" -o -name sim.out | tar czf "$1" -T -' _ "$RUNNER_TEMP/s0res/runlogs.tgz" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          NAME: ${{ matrix.name }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "c4-drops-$NAME" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -661,6 +714,11 @@ jobs:
             f="$RUNNER_TEMP/s0res/callcost-$PROFILE-snr$SNR-s$SEED.json"
             python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['calls_made']==r['calls_planned'] and r['miss_rate'] is not None, r" "$f"
           done
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          POINT: ${{ matrix.point }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "call-cost $POINT" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -726,6 +784,11 @@ jobs:
             f="$RUNNER_TEMP/s0res/contention-b$BOATS-$HEAR-bo$BACKOFF-s$SEED.json"
             python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['shore_listener_alive_at_end'] and r['completed_sessions_in_window'] is not None and r['wasted_airtime_s'] is not None, r" "$f"
           done
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          POINT: ${{ matrix.point }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "contention $POINT" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
