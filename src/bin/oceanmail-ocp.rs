@@ -991,12 +991,13 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 // Station #334: the mail-item format moved to the ocp crate so the fuzz
 // crate can reach the parser; behaviour unchanged.
 use oceanmail_station::ocp::mail_item::{
-    addr_ok, mail_item, mail_item_with, parse_mail_item, xz_compress, MailItemError, MAIL_MAGIC_XZ,
-    MAX_MAIL_BYTES,
+    addr_ok, mail_item, mail_item_with, message_head, parse_mail_item, xz_compress, MailItemError,
+    MAIL_MAGIC_XZ, MAX_HEAD_BYTES, MAX_MAIL_BYTES,
 };
 #[cfg(test)]
 use oceanmail_station::ocp::mail_item::{
-    parse_mail_item_upto, xz_decompress, xz_error, XzError, MAIL_MAGIC, MAIL_VERSION_NEWEST,
+    parse_mail_item_upto, xz_decompress, xz_decompress_head, xz_error, XzError, MAIL_MAGIC,
+    MAIL_VERSION_NEWEST,
 };
 
 const EX_USAGE: u8 = 64;
@@ -3874,9 +3875,11 @@ fn custody_received_record(
     st: oceanmail_station::ocp::wire::CustodyStatus,
     peer_auth: &session::PeerAuthStatus,
 ) -> serde_json::Value {
-    let id = parse_mail_item(&item.data)
+    // Station #665 (#226 N3): only the header block is decompressed, up to
+    // MAX_HEAD_BYTES, not the whole item after every session.
+    let id = message_head(&item.data, MAX_HEAD_BYTES)
         .ok()
-        .and_then(|(_, _, msg)| message_id(&msg));
+        .and_then(|head| message_id(&head));
     let mut rec = with_message_id(
         serde_json::json!({"peer": peer, "name": name,
             "fp": hex(&item.entry().fp), "status": st as u8,
@@ -4537,6 +4540,131 @@ mod mail_item_tests {
         // Non-UTF-8 elsewhere in the headers does not matter.
         let m = b"Subject: \xff\nMessage-ID: <ok@x>\n\nbody";
         assert_eq!(message_id(m).as_deref(), Some("<ok@x>"));
+    }
+
+    // Station #665 (#226 N3): the custody record reads the Message-ID from
+    // `message_head`, which decompresses only the header block.
+    fn v2_item(message: &[u8]) -> Vec<u8> {
+        mail_item_with(
+            MAIL_MAGIC_XZ,
+            "a@x.test",
+            &["b@y.test".into()],
+            &xz_fast(message),
+        )
+    }
+
+    #[test]
+    fn message_head_gives_the_same_message_id_as_the_whole_item() {
+        let messages: [&[u8]; 6] = [
+            b"From: a@x.test\r\nMessage-ID: <1@x.test>\r\nSubject: s\r\n\r\nbody\r\n",
+            b"Subject: s\r\nMessage-ID:\r\n <fold@x.test>\r\nTo: b@y\r\n\r\nbody",
+            b"Subject: no id\n\nMessage-ID: <in-body@x>\n",
+            b"Message-ID: <only-headers@x>\nSubject: no body, no empty line",
+            b"\r\nMessage-ID: <after-empty-first-line@x>\r\n",
+            b"",
+        ];
+        for m in messages {
+            for item in [mail_item("a@x.test", &["b@y.test".into()], m), v2_item(m)] {
+                let whole = parse_mail_item(&item).map(|(_, _, msg)| message_id(&msg));
+                let head = message_head(&item, MAX_HEAD_BYTES).map(|h| message_id(&h));
+                assert_eq!(head, whole, "{:?}", String::from_utf8_lossy(m));
+            }
+        }
+        // The head ends with the empty line, and nothing after it.
+        let item = v2_item(b"Message-ID: <a@x>\r\n\r\nbody\r\n");
+        assert_eq!(
+            &message_head(&item, MAX_HEAD_BYTES).unwrap()[..],
+            b"Message-ID: <a@x>\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn message_head_does_not_decode_the_body() {
+        // A body over MAX_MAIL_BYTES: the whole-item parse refuses it, the
+        // head decode never gets that far.
+        let mut m = b"Message-ID: <big@x.test>\r\nSubject: s\r\n\r\n".to_vec();
+        m.resize(MAX_MAIL_BYTES + 1024 * 1024, b'z');
+        let item = v2_item(&m);
+        assert!(parse_mail_item(&item).is_err());
+        let head = message_head(&item, MAX_HEAD_BYTES).unwrap();
+        assert_eq!(&head[..], b"Message-ID: <big@x.test>\r\nSubject: s\r\n\r\n");
+        assert_eq!(message_id(&head).as_deref(), Some("<big@x.test>"));
+        // So the custody record has the Message-ID even for this item.
+        let item = OutItem {
+            data: item,
+            band: 2,
+            sealed: false,
+        };
+        let rec = custody_received_record(
+            "P",
+            &std::env::temp_dir(),
+            "n",
+            &item,
+            session_stored(),
+            &session::PeerAuthStatus::Unauthenticated,
+        );
+        assert_eq!(rec["message_id"], serde_json::json!("<big@x.test>"));
+    }
+
+    #[test]
+    fn message_head_stops_at_the_cap() {
+        // A header block longer than the cap, with the Message-ID first: no
+        // head (and so no message_id), where the whole-item parse finds one.
+        let mut m = b"Message-ID: <long@x.test>\n".to_vec();
+        while m.len() <= MAX_HEAD_BYTES {
+            m.extend_from_slice(b"X-Pad: 0123456789012345678901234567890123456789\n");
+        }
+        m.extend_from_slice(b"\nbody\n");
+        let item = v2_item(&m);
+        assert_eq!(
+            message_head(&item, MAX_HEAD_BYTES),
+            Err(MailItemError::Bad(
+                XzError::TooLarge(MAX_HEAD_BYTES).to_string()
+            ))
+        );
+        let (_, _, msg) = parse_mail_item(&item).unwrap();
+        assert_eq!(message_id(&msg).as_deref(), Some("<long@x.test>"));
+        // A smaller cap cuts sooner.
+        let body = &item[item.windows(2).position(|w| w == b"\n\n").unwrap() + 2..];
+        assert!(matches!(
+            xz_decompress_head(body, 100),
+            Err(XzError::TooLarge(100))
+        ));
+    }
+
+    #[test]
+    fn custody_record_without_message_id_for_a_bad_item() {
+        let peer_auth = session::PeerAuthStatus::Unauthenticated;
+        let dir = std::env::temp_dir().join(format!("ocp-665-{}", std::process::id()));
+        let good = v2_item(b"Message-ID: <ok@x>\n\nbody\n");
+        // The same item with its xz stream cut inside the header.
+        let cut = good[..good.len() - 40].to_vec();
+        let garbage = mail_item_with(
+            MAIL_MAGIC_XZ,
+            "a@x.test",
+            &["b@y.test".into()],
+            b"not xz at all",
+        );
+        let bad_envelope = b"OCEANMAIL-MAIL 2\nfrom a@x.test\n\n".to_vec();
+        for (data, want) in [
+            (good, Some("<ok@x>")),
+            (cut, None),
+            (garbage, None),
+            (bad_envelope, None),
+        ] {
+            let item = OutItem {
+                data,
+                band: 2,
+                sealed: false,
+            };
+            let rec = custody_received_record("P", &dir, "n", &item, session_stored(), &peer_auth);
+            assert_eq!(
+                rec.get("message_id").and_then(|v| v.as_str()),
+                want,
+                "{rec}"
+            );
+            assert_eq!(rec["status"], serde_json::json!(session_stored() as u8));
+        }
     }
 
     #[test]
