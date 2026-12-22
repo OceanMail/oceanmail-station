@@ -7,6 +7,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ## [Unreleased]
 
 ### Added
+- Gate CMP-5 at I level (station #730): `tests/ocp_station_refusals.rs` runs two `oceanmail-ocp station` processes over a fake Mercury pair on loopback. Of four queued items, the receiver takes the readable one (CUSTODY 0, handed to sendmail) and refuses an unknown mail-item version, a bad header line and a version 2 body that is not xz: CUSTODY 2, one `inbound-refused.jsonl` record each with the reason, no hand-off. The sender records the refusals, keeps those items queued and offers them again on its next call, where they are refused again. INTEGRATION evidence; no RF claim.
 - Fuzz target `mail_head` (station #710): `message_head`, the bounded header decode that custody records use for a Message-ID, with a cap taken from the input. It checks no panic, a version 2 head never longer than the cap, the same envelope refusals as `parse_mail_item`, and the same header as the whole-item parse. Seeds for versions 1 and 2, and a 60 s run in `ocp-fuzz.yml` like the other targets. STATIC / UNIT evidence only.
 
 - `oceanmail-ocp station`: the relay share now counts the relay copies kept in `SPOOL/sent/PEER` after custody went onward, until relay retention deletes them (station #664). Only the onward copy of a relay hand-off counts (as relay retention classifies it); local mail sent onward never does. UNIT evidence.
