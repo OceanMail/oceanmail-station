@@ -3515,7 +3515,9 @@ fn effective_config_line(c: &EffectiveConfig) -> String {
             .map_or_else(|| "off".to_string(), |n| n.to_string()),
         c.peer_auth,
         if c.lab { "on" } else { "off" },
-        c.connect_attempts,
+        // The attempts a call makes: `StationTnc::dial` tries at least
+        // once, so `--connect-attempts 0` logs 1 (station #703).
+        c.connect_attempts.max(1),
         db_setting(c.state_db),
         db_setting(c.approval_db),
     )
@@ -9268,6 +9270,13 @@ mod effective_config_tests {
             line.ends_with(" connect_attempts=1 state_db=off approval_db=off"),
             "{line}"
         );
+        // Station #703: 0 still dials once, and the line says so.
+        c.connect_attempts = 0;
+        let line = effective_config_line(&c);
+        assert!(line.contains(" connect_attempts=1 state_db="), "{line}");
+        c.connect_attempts = 5;
+        let line = effective_config_line(&c);
+        assert!(line.contains(" connect_attempts=5 state_db="), "{line}");
         c.state_db = Some(Path::new("/var/lib/a b/station.db"));
         c.approval_db = Some(Path::new("/var/lib/a b/station.db"));
         let line = effective_config_line(&c);
