@@ -311,10 +311,12 @@ pub struct TxTime {
 }
 
 impl TxTime {
-    /// The TX time the link reports now; `TxTime::default()` without a PTT
-    /// meter.
-    fn of(ptt: &Option<crate::tnc::PttMeter>) -> Self {
-        ptt.as_ref().map(|m| m.tx_time()).unwrap_or_default()
+    /// The TX time of the session on `link` (taken when it started);
+    /// `TxTime::default()` without a PTT meter.
+    fn of(ptt: &Option<(crate::tnc::PttMeter, u64)>) -> Self {
+        ptt.as_ref()
+            .map(|(m, link)| m.tx_time_on(*link))
+            .unwrap_or_default()
     }
 }
 
@@ -1593,7 +1595,12 @@ where
         ptt_keydowns: 0,
         end: SessionEnd::Complete,
     };
-    let ptt = signals.ptt.clone();
+    // The link this session runs on, so its report reads that link's
+    // figure even if the next call is read before it ends (station #713).
+    let ptt = signals.ptt.clone().map(|m| {
+        let link = m.link();
+        (m, link)
+    });
     let last_rx = link.last_rx.clone();
     let phase = link.phase.clone();
     let guard = cfg.idle_guard;
@@ -2088,7 +2095,12 @@ where
         // the link is up: count that as progress, as the PR #46 adapter does
         p.mark();
     }
-    let ptt = signals.ptt.clone();
+    // The link this session runs on, so its report reads that link's
+    // figure even if the next call is read before it ends (station #713).
+    let ptt = signals.ptt.clone().map(|m| {
+        let link = m.link();
+        (m, link)
+    });
     let last_rx = link.last_rx.clone();
     let phase = link.phase.clone();
     let outcome = tokio::select! {

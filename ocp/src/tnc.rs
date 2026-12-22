@@ -87,6 +87,12 @@ struct PttState {
     /// then (its ACCEPT and `CONNECTED` can be read before the teardown
     /// runs).
     teardown_from: Option<(Duration, u32)>,
+    /// `CONNECTED` lines read on this control connection: names the link a
+    /// session runs on (see [`PttMeter::link`]).
+    link: u64,
+    /// The figure at the last `DISCONNECTED`, with the link it ended. A
+    /// session on that link reads this, whatever was read after it.
+    ended: Option<(u64, TxTime)>,
 }
 
 impl PttState {
@@ -157,8 +163,12 @@ impl PttState {
                 self.close(now);
                 self.at_disconnect = Some((self.tx, self.keydowns, self.seen));
                 self.teardown_from = Some((self.tx, self.keydowns));
+                self.ended = Some((self.link, self.at(now)));
             }
-            l if l.starts_with("CONNECTED") => self.at_disconnect = None,
+            l if l.starts_with("CONNECTED") => {
+                self.at_disconnect = None;
+                self.link += 1;
+            }
             _ => {}
         }
     }
@@ -222,6 +232,24 @@ impl PttMeter {
     /// control connection.
     pub fn tx_time(&self) -> TxTime {
         self.lock().at(Instant::now())
+    }
+
+    /// The link now up: a session takes it when it starts and reads its
+    /// figure with [`PttMeter::tx_time_on`].
+    pub fn link(&self) -> u64 {
+        self.lock().link
+    }
+
+    /// Our TX time for a session on `link`: the figure at that link's
+    /// `DISCONNECTED` once it has been read, even if the next call's lines
+    /// (its ACCEPT, its `CONNECTED`) were read after it; otherwise as
+    /// [`PttMeter::tx_time`].
+    pub fn tx_time_on(&self, link: u64) -> TxTime {
+        let p = self.lock();
+        match p.ended {
+            Some((l, t)) if l == link => t,
+            _ => p.at(Instant::now()),
+        }
     }
 }
 
@@ -2113,6 +2141,35 @@ mod tests {
         // Without a DISCONNECTED since, a teardown restart drops everything.
         p.restart_after_teardown();
         assert_eq!(p.at(t0 + ms(300)).keydowns, 0);
+    }
+
+    /// A session reads its own link's figure at that link's DISCONNECTED,
+    /// even when the next call's ACCEPT and CONNECTED were read before it
+    /// reads (Codex, #721).
+    #[test]
+    fn a_session_reads_the_figure_its_link_ended_with() {
+        let meter = PttMeter::new();
+        meter.line("PTT ON");
+        meter.line("PTT OFF");
+        meter.line("CONNECTED B A 2300");
+        let link = meter.link();
+        meter.line("PTT ON");
+        meter.line("PTT OFF");
+        assert_eq!(
+            meter.tx_time_on(link).keydowns,
+            2,
+            "live while the link is up"
+        );
+        meter.line("DISCONNECTED");
+        meter.line("PTT ON");
+        meter.line("PTT OFF");
+        meter.line("CONNECTED C A 2300");
+        assert_eq!(meter.tx_time().keydowns, 3, "the meter counts on");
+        let ended = meter.tx_time_on(link);
+        assert_eq!(ended.keydowns, 2, "the ended session's figure");
+        assert!(ended.tx_ms.is_some());
+        // The next session, on the next link, reads live.
+        assert_eq!(meter.tx_time_on(meter.link()).keydowns, 3);
     }
 
     /// One step of a [`fake_ptt`] script.

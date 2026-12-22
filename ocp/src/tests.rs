@@ -794,6 +794,43 @@ async fn report_carries_tx_time_from_the_ptt_meter() {
     cleanup(&dir);
 }
 
+/// Station #713: a session's report has its own link's figure, closed at
+/// that link's DISCONNECTED, even when the next call's ACCEPT and CONNECTED
+/// are read before the session reads its meter.
+#[tokio::test]
+async fn report_keeps_its_link_figure_when_the_next_call_is_read_first() {
+    let meter = crate::tnc::PttMeter::new();
+    meter.line("PTT ON");
+    meter.line("PTT OFF");
+    meter.line("CONNECTED TESTB TESTA 2300");
+    let m2 = meter.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for l in [
+            "DISCONNECTED",
+            "PTT ON",
+            "PTT OFF",
+            "CONNECTED TESTC TESTA 2300",
+        ] {
+            m2.line(l);
+        }
+    });
+    let dir = temp_dir("rptt-link");
+    let store = ItemStore::open(&dir).unwrap();
+    let (_a, b) = duplex(1 << 16);
+    let (br, bw) = split(b);
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.idle_guard = Duration::from_millis(300);
+    let signals = LinkSignals {
+        ptt: Some(meter.clone()),
+        ..Default::default()
+    };
+    let rep = respond(&rcfg, &store, signals, br, bw).await;
+    assert_eq!(rep.ptt_keydowns, 1, "its own ACCEPT only");
+    assert_eq!(meter.tx_time().keydowns, 2, "the meter counted on");
+    cleanup(&dir);
+}
+
 #[tokio::test]
 async fn responder_idle_guard() {
     let dir = temp_dir("rguard");
