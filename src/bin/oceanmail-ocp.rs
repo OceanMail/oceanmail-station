@@ -135,7 +135,7 @@
 //!     leaves one behind (station #131). A younger one is left alone, as
 //!     `enqueue` may still be writing it.
 //!     Relay retention (station #117): at start and every 10 minutes while
-//!     idle or waiting to reconnect to the TNC, a relay copy (in
+//!     idle or reconnecting to the TNC (#708), a relay copy (in
 //!     SPOOL/sent/PEER after custody went onward, or still queued in
 //!     SPOOL/out/PEER) older than --relay-unconfirmed-s
 //!     (default 3 days) is deleted and logged in
@@ -3599,7 +3599,9 @@ fn effective_config_line(c: &EffectiveConfig) -> String {
             .map_or_else(|| "off".to_string(), |n| n.to_string()),
         c.peer_auth,
         if c.lab { "on" } else { "off" },
-        c.connect_attempts,
+        // The attempts a call makes: `StationTnc::dial` tries at least
+        // once, so `--connect-attempts 0` logs 1 (station #703).
+        c.connect_attempts.max(1),
         db_setting(c.state_db),
         db_setting(c.approval_db),
     )
@@ -3670,8 +3672,54 @@ fn sweep_stale_enqueue_tmp(spool: &Spool, max_age: Duration) -> Vec<(String, usi
     swept
 }
 
-/// Station #117: how often the Station applies relay retention while idle.
+/// Station #117: how often the Station applies relay retention while idle
+/// or reconnecting to the TNC (#708).
 const RELAY_RETENTION_EVERY: Duration = Duration::from_secs(600);
+
+/// Station #708, lab only: `OCEANMAIL_OCP_LAB_RETENTION_EVERY_MS` shortens
+/// [`RELAY_RETENTION_EVERY`] so a process test sees a sweep within seconds.
+/// Read only in lab mode; unset, 0 or not a number = the default.
+fn relay_retention_every(lab: bool) -> Duration {
+    if !lab {
+        return RELAY_RETENTION_EVERY;
+    }
+    std::env::var("OCEANMAIL_OCP_LAB_RETENTION_EVERY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(RELAY_RETENTION_EVERY)
+}
+
+/// Station #708: one timer for relay retention, shared by every path of
+/// the station loop that does not hold a radio session: the idle pass, the
+/// backoff after the TNC can't be opened, and the reconnect after it
+/// closes the connection.
+struct RetentionTimer {
+    at: Instant,
+    every: Duration,
+}
+
+impl RetentionTimer {
+    /// A timer that is next due `every` from now (the start-up sweep has
+    /// just run).
+    fn new(every: Duration) -> Self {
+        Self {
+            at: Instant::now(),
+            every,
+        }
+    }
+
+    /// True once `every` has passed since the last sweep; it then counts
+    /// again from now.
+    fn due(&mut self) -> bool {
+        if self.at.elapsed() < self.every {
+            return false;
+        }
+        self.at = Instant::now();
+        true
+    }
+}
 
 /// Station #117: the relay retention policy from `--relay-retry-s` and
 /// `--relay-unconfirmed-s` (defaults 12 h and 3 d, OMail object spec §7,
@@ -4064,8 +4112,8 @@ fn relay_retention_sweep(
 }
 
 /// [`relay_retention_sweep`] now, with its outcome logged. A sweep that
-/// fails deletes nothing more and is tried again at the next idle pass
-/// after [`RELAY_RETENTION_EVERY`].
+/// fails deletes nothing more and is tried again when the
+/// [`RetentionTimer`] is next due.
 fn run_relay_retention(
     spool: &Spool,
     policy: &RetentionPolicy,
@@ -4184,7 +4232,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     );
     sweep_stale_enqueue_tmp(&spool, stale_tmp);
     let mut wharf = NoWharfConfirmations;
-    let mut retention_at = Instant::now();
+    let mut retention_timer = RetentionTimer::new(relay_retention_every(lab));
     run_relay_retention(&spool, &retention, &mut wharf);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
     spool.replay_transit();
@@ -4225,8 +4273,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                 backoff = (backoff * 2).min(Duration::from_secs(60));
                 // Relay retention does not wait for the radio: copies expire
                 // on time during a modem outage too (Codex P2 on #624).
-                if retention_at.elapsed() >= RELAY_RETENTION_EVERY {
-                    retention_at = Instant::now();
+                if retention_timer.due() {
                     run_relay_retention(&spool, &retention, &mut wharf);
                 }
                 continue;
@@ -4262,8 +4309,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     if stop.reason().is_none() {
                         spool.deliver_pending(&store).await;
                     }
-                    if retention_at.elapsed() >= RELAY_RETENTION_EVERY {
-                        retention_at = Instant::now();
+                    if retention_timer.due() {
                         run_relay_retention(&spool, &retention, &mut wharf);
                     }
                     if let Some(r) = routes.as_mut() {
@@ -4362,6 +4408,11 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             _ = stop.requested() => break 'tnc,
+        }
+        // A TNC that accepts the control connection and closes it at once
+        // never reaches the idle pass: sweep here too (station #708).
+        if retention_timer.due() {
+            run_relay_retention(&spool, &retention, &mut wharf);
         }
     }
     let why = stop.reason().unwrap_or("stop");
@@ -9412,6 +9463,13 @@ mod effective_config_tests {
             line.ends_with(" connect_attempts=1 state_db=off approval_db=off"),
             "{line}"
         );
+        // Station #703: 0 still dials once, and the line says so.
+        c.connect_attempts = 0;
+        let line = effective_config_line(&c);
+        assert!(line.contains(" connect_attempts=1 state_db="), "{line}");
+        c.connect_attempts = 5;
+        let line = effective_config_line(&c);
+        assert!(line.contains(" connect_attempts=5 state_db="), "{line}");
         c.state_db = Some(Path::new("/var/lib/a b/station.db"));
         c.approval_db = Some(Path::new("/var/lib/a b/station.db"));
         let line = effective_config_line(&c);
@@ -9421,6 +9479,24 @@ mod effective_config_tests {
             ),
             "{line}"
         );
+    }
+}
+
+/// Station #708: the retention timer shared by the station loop's paths.
+#[cfg(test)]
+mod retention_timer_tests {
+    use super::*;
+
+    #[test]
+    fn due_once_per_interval_and_the_lab_value_only_in_lab_mode() {
+        let mut t = RetentionTimer::new(Duration::from_millis(50));
+        assert!(!t.due(), "the start-up sweep has just run");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(t.due());
+        assert!(!t.due(), "counts again from the sweep");
+        // Outside lab mode the 10 minutes stand, whatever the environment.
+        assert_eq!(relay_retention_every(false), RELAY_RETENTION_EVERY);
+        assert_eq!(RELAY_RETENTION_EVERY, Duration::from_secs(600));
     }
 }
 
