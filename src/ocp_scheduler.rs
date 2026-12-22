@@ -16,8 +16,9 @@
 //! - a session that ran to `Complete`, or in which any item got custody
 //!   `Stored` in either direction: `RouteEstablished`;
 //! - any other session end: `NoProgress`, except a local I/O failure
-//!   (`SessionEnd::Io`), which says nothing about the route and records
-//!   nothing ([`CallOutcome::Local`]).
+//!   (`SessionEnd::Io`) or a scheduler preemption (`SessionEnd::Preempted`,
+//!   station #667), which say nothing about the route and record nothing
+//!   ([`CallOutcome::Local`]).
 //!
 //! When the stored state can't be read back, the scheduler is
 //! [`OcpScheduler::Unknown`]: the daemon places no calls of its own (sends
@@ -66,14 +67,18 @@ pub enum CallOutcome {
     /// A session ran; `established` when it completed or any item got
     /// custody `Stored`.
     Session { established: bool },
-    /// A local failure (queue, store or data port). Nothing is recorded.
+    /// A local end: a failure (queue, store or data port) or a scheduler
+    /// preemption (station #667). Nothing is recorded.
     Local,
 }
 
 impl CallOutcome {
     /// Classify a finished caller session (see the module doc).
     pub fn of_session(rep: &CallerReport) -> Self {
-        if matches!(rep.end, SessionEnd::Io { .. }) {
+        if matches!(
+            rep.end,
+            SessionEnd::Io { .. } | SessionEnd::Preempted { .. }
+        ) {
             return CallOutcome::Local;
         }
         let stored = rep.custody.contains(&Some(CustodyStatus::Stored))
@@ -290,6 +295,8 @@ mod tests {
             peer_auth: PeerAuthStatus::Unauthenticated,
             custody: vec![],
             item_bytes_sent: 0,
+            item_bytes_received: 0,
+            turns: 0,
             peer_progress: vec![],
             peer_offered: 0,
             wanted_from_peer: 0,
@@ -325,6 +332,11 @@ mod tests {
             CallOutcome::of_session(&report(SessionEnd::Io {
                 detail: "disk".into()
             })),
+            CallOutcome::Local
+        );
+        // Station #667: a preemption is not a failed route.
+        assert_eq!(
+            CallOutcome::of_session(&report(SessionEnd::Preempted { phase: "items" })),
             CallOutcome::Local
         );
         // Custody Stored in either direction establishes the route even

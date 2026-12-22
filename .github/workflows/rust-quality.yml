@@ -57,3 +57,7 @@ jobs:
         run: cargo install --locked cargo-audit --version 0.22.2
       - name: Audit Cargo.lock, warnings denied
         run: cargo audit --deny warnings
+      - name: Audit ocp/fuzz/Cargo.lock, warnings denied
+        # ocp/fuzz is its own workspace with its own lock (station #687); the
+        # step above reads only the root Cargo.lock.
+        run: cargo audit --deny warnings --file ocp/fuzz/Cargo.lock
