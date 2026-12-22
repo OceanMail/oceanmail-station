@@ -38,6 +38,8 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 - Inbound delivery policy in `oceanmail-ocp station` (station #134): see [Inbound delivery policy](#inbound-delivery-policy). The default is fail-closed.
 - A zero-length item gets custody straight away (the prototype does the same after station PR #62).
 - Caller guard: ends the session only after `guard` with neither a peer message nor link progress (PR #46). Responder: idle guard on peer messages (the prototype responder has none).
+- Scheduler preemption (station #667): `LinkSignals.preempt` lets the Station's scheduler take the link back. The session ends `Preempted { phase }` and not `LinkClosed`. Everything else is as for a link drop: partial items stay in the store, no custody is given for them, and the next call resumes from the stored offset (OCP-1, OCP-2). Route backoff does not count it as a failed route (`ocp_scheduler::CallOutcome::Local`), and the exit code is 6. Nothing in the daemon sets it yet.
+- Session report for accounting (station #667, for #7): both `CallerReport` and `ResponderReport` have `item_bytes_received` and `turns`. `item_bytes_received` is the item bytes written to this side's store this session, including those of an item that did not finish (at 0.3, only whole ITEMs are stored). `turns` counts runs of messages in one direction as this side saw them: a whole 0.2 two-way session is five (ocp-draft §7.2). These are this side's message runs, not Mercury's ARQ turns, so they can differ from the S0 count taken from the TNC transcripts (gate OCP-5). A PROGRESS sent while receiving ITEMs is a run of its own here.
 
 Relay sends use the stored band and sealed flag. The selected session band
 filters stored items. Legacy payloads without metadata are retained and omitted
@@ -90,26 +92,33 @@ The source header of `src/bin/oceanmail-ocp.rs` is the full usage text; the bina
 At start, `station` logs one line with the settings it runs with, so the journal shows them without reading the unit or `/etc/default/oceanmail-ocp` (station #132):
 
 ```
-[ocp-rs station 06:12:01] effective config: version=0.2.0 mycall=testa spool="/var/spool/oceanmail-ocp" tnc_port=8300 peers=testb,testc band=1 poll_s=30 pull_s=3600 max_item_bytes=off peer_auth=require lab_mode=off
+[ocp-rs station 06:12:01] effective config: version=0.2.0 mycall=testa spool="/var/spool/oceanmail-ocp" tnc_port=8300 peers=testb,testc band=1 poll_s=30 pull_s=3600 max_item_bytes=off peer_auth=require lab_mode=off connect_attempts=3 state_db="/var/lib/oceanmail-station/station.db" approval_db=off
 ```
 
-`peers` are the directories under `SPOOL/out` (`none` when there are none), `max_item_bytes=off` means no `--max-item-bytes`. The line holds settings only: no link key, key file or message content.
+`peers` are the directories under `SPOOL/out` (`none` when there are none), `max_item_bytes=off` means no `--max-item-bytes`. `connect_attempts` is `--connect-attempts`. `state_db` and `approval_db` give the `--state-db` and `--approval-db` paths, quoted like `spool`, or `off` when not given (station #680). The line holds settings only: no link key, key file or message content.
 
 Every session it runs is two-way when the peer speaks 0.2 or later: queued items go out, and the peer's offered items are pulled into `SPOOL/in`.
 
 **`enqueue`** takes positional arguments only (Postfix expands `${recipient}` to one argument each). It queues the item atomically (a `.NAME.tmp` file, then a rename) and exits 75 (tempfail) on any I/O error.
 
-`OCP_ENQUEUE_MAX_ITEM_BYTES` in `/etc/default/oceanmail-ocp` is the largest item, in bytes as queued (after compression, the unit of `--max-item-bytes`), that `enqueue` queues (station #135). Set it to the smallest `--max-item-bytes` your peers use. `enqueue` reads the file itself, because Postfix's pipe runs it without the service's environment. The exit codes tell Postfix what to do:
+**Item size limits (station #640).** The owner ruled on 2026-12-11 (#344): a 64 KiB default item, 64-256 KiB accepted with a warning, 256 KiB the maximum over radio, and anything larger Internet-only. All three are named defaults in one place in `oceanmail-ocp.rs` (`ITEM_DEFAULT_BYTES`, `ITEM_WARN_ABOVE_BYTES`, `ITEM_RADIO_MAX_BYTES`), in bytes as queued (after compression, the unit of `--max-item-bytes`). `enqueue` applies them at admission, and two settings in `/etc/default/oceanmail-ocp` tune them. `enqueue` reads the file itself, because Postfix's pipe runs it without the service's environment.
+
+| Setting | Unset or empty | `0` | Over it |
+|---|---|---|---|
+| `OCP_ENQUEUE_WARN_ITEM_BYTES` | 65536 (64 KiB) | no warning | queued, with a `size_warning` record |
+| `OCP_ENQUEUE_MAX_ITEM_BYTES` (station #135) | 262144 (256 KiB) | no limit | Internet-only: not queued, bounced, with an `internet_only` record |
+
+Set `OCP_ENQUEUE_MAX_ITEM_BYTES` no larger than the smallest `--max-item-bytes` your peers use. Each record goes to `SPOOL/state/item-size.jsonl`, with `evidence`, `peer`, `sender`, `rcpts`, `item_bytes`, `limit_bytes`, the Postfix `queue_id` and the `message_id` when known, and `ts`. Postfix logs a pipe's output only when it fails, so the record is where a warning shows. A record that cannot be written is logged on stderr and never changes what happens to the mail. The Station has no Internet path of its own yet: an Internet-only item bounces to its sender, who can send it another way. The exit codes tell Postfix what to do:
 
 | Case | Exit | Postfix |
 |---|---|---|
-| Item larger than the limit | 69 (unavailable) | bounces to the sender, with `message too large for OCP peer PEER: N bytes as an OCP item, limit M` |
-| Bad value (not a whole number, including a trailing `# comment` on the line) or unreadable file | 75 (tempfail) | defers the mail until the setting is fixed |
-| Unset, empty or `0` | — | no limit |
+| Item larger than the radio maximum | 69 (unavailable), output starting `5.3.4` | bounces to the sender with 5.3.4 (pipe(8) takes an enhanced status code at the start of the output over the exit code; sender-mail-status "Too large"), with `message too large for radio (OCP peer PEER): N bytes as an OCP item, radio maximum M; Internet-only` |
+| Item larger than the warning size, within the radio maximum | 0 | queued; the warning is in `item-size.jsonl` |
+| Bad value of either setting (not a whole number, including a trailing `# comment` on the line) or unreadable file | 75 (tempfail) | defers the mail until the setting is fixed |
 
 The size check comes before the `SPOOL/out/PEER` check. The limit is the same for every peer, so an item over it bounces even when the peer is unknown. An unknown peer by itself defers (75). When ADR-022 sealing is built, the check moves after sealing and measures the sealed item.
 
-**`send`** (one caller session): `--mycall A`, `--tnc-port P --peer B` or `--stdio`, `--state DIR` (custody in `DIR/custody-received.jsonl`), and either `--queue DIR --sent DIR` (offer every file in the queue, move those with custody to `--sent`) or `--from-store DIR` (a relay: offer every verified item in the store, which keeps them; ocp-draft §5). Also `--sealing 0|1` (default `0`), `--guard-s N` (default `900`), `--connect-attempts N` (default `3`). 0.2: `--inbox DIR` wants every item the responder offers back and stores it there (custody in `custody-given.jsonl`); without it the responder's offer is read but nothing is wanted. Exit codes: 0 every item got custody, 1 some did not, 2 link broke, guard or protocol error, 3 no session, 5 ERROR exchange (version, sealing, band).
+**`send`** (one caller session): `--mycall A`, `--tnc-port P --peer B` or `--stdio`, `--state DIR` (custody in `DIR/custody-received.jsonl`), and either `--queue DIR --sent DIR` (offer every file in the queue, move those with custody to `--sent`) or `--from-store DIR` (a relay: offer every verified item in the store, which keeps them; ocp-draft §5). Also `--sealing 0|1` (default `0`), `--guard-s N` (default `900`), `--connect-attempts N` (default `3`). 0.2: `--inbox DIR` wants every item the responder offers back and stores it there (custody in `custody-given.jsonl`); without it the responder's offer is read but nothing is wanted. Exit codes: 0 every item got custody, 1 some did not, 2 link broke, guard or protocol error, 3 no session, 5 ERROR exchange (version, sealing, band), 6 preempted by the Station's scheduler (station #667: not a failure; partial items are kept and resume next call). `send` itself is never preempted; the `station` daemon logs the same codes as `call PEER: rc=N`.
 
 **`recv`** (one responder session on stdin/stdout) and **`listen`** (forever, `--tnc-port P`): `--store DIR`, `--station NAME`, `--sealing 0|1` (default `0`), `--accept-bands 1,...` (default: the HELLO band), `--guard-s N` (default `900`). Custody given goes to `DIR/../custody-given.jsonl`. 0.2: `--outbox DIR --outbox-sent DIR2` offers every file in DIR back to the caller and moves those with custody to DIR2.
 
@@ -374,7 +383,7 @@ All of these records are written at least once, not exactly once. A failed appen
 
 None of these records is delivery evidence, and none is a failure notice to the sender (#117).
 
-`message_id` (station #95) is the RFC 5322 Message-ID of the mail item's message. It comes from the header block only, up to the first empty line. The first `Message-ID` header is used, with the name matched case-insensitively and folded lines unfolded. Surrounding whitespace is trimmed, and the value is otherwise kept verbatim. The field is **omitted** (never null or empty) when the header is absent or empty, longer than 998 bytes, not valid UTF-8, or the item is not an `OCEANMAIL-MAIL 1` or `OCEANMAIL-MAIL 2` item (a version 2 message is read decompressed). Readers must tolerate its absence, which includes records written before this field existed.
+`message_id` (station #95) is the RFC 5322 Message-ID of the mail item's message. It comes from the header block only, up to the first empty line. The first `Message-ID` header is used, with the name matched case-insensitively and folded lines unfolded. Surrounding whitespace is trimmed, and the value is otherwise kept verbatim. The field is **omitted** (never null or empty) when the header is absent or empty, longer than 998 bytes, not valid UTF-8, or the item is not an `OCEANMAIL-MAIL 1` or `OCEANMAIL-MAIL 2` item (a version 2 message is read decompressed). In `custody-received.jsonl` a version 2 message is decompressed only up to the end of its header block, at most 64 KiB (`MAX_HEAD_BYTES`, station #665), so a longer header block also leaves the field out; that record does not decode the rest of the item, so it does not check the stream past the header either. Readers must tolerate its absence, which includes records written before this field existed.
 
 `message_id` is a **correlation key only**. It lets the status API match a user's message to OCP evidence. It is not authentication or authorization, because anyone who writes a message chooses its Message-ID and two messages may share one. It is not delivery evidence either: the evidence is still the record's own meaning (custody by fingerprint, or hand-off to Postfix).
 
@@ -480,11 +489,12 @@ Tests: `tests/ocp_station_approval.rs` runs the real `station` process against a
 `oceanmail-ocp station --state-db PATH` asks the durable route backoff before each call the Station places, whether it has mail for the peer or a pull is due (slice 1 of #21). `PATH` is the Station state database (the packaged `oceanmail-station` service's `OCEANMAIL_STATE_DB`, `/var/lib/oceanmail-station/station.db`), the same file `--approval-db` names. The backoff is kept per peer in the `scheduler_route_backoff` table, which `oceanmail-station` also checks at its start.
 
 - A dial with no session, or a session that ends without completing and with no item stored in either direction, backs the peer off: `OCEANMAIL_ROUTE_BACKOFF_BASE_SECS` (default 60) after the first failure, doubling up to `OCEANMAIL_ROUTE_BACKOFF_CAP_SECS` (default 3600). These are `StationPolicy` settings ([STATION_POLICY_DEFAULTS.md](STATION_POLICY_DEFAULTS.md)), read from the environment; there is no flag for them.
-- A session that completes, or in which any item got custody `Stored`, clears the peer's backoff. A local failure (store I/O, a queue that can't be read, no TNC data port) changes nothing.
+- A session that completes, or in which any item got custody `Stored`, clears the peer's backoff. A local failure (store I/O, a queue that can't be read, no TNC data port), or a session the Station's scheduler preempted (station #667), changes nothing.
 - A peer that is backing off is skipped, and the log says so once: `call PEER: backing off, retry in Ns`.
 - Each change is saved before the next call. A restart keeps what is owed, and the time the Station was stopped does not count towards it.
 - If the stored state can't be read back, the Station places no calls of its own and still answers calls from its peers. A database that can't be opened stops start-up with an error naming `--state-db`.
 - Calls the Station answers are not recorded.
+- `oceanmail-ocp state-check --state-db PATH` (station #644) says in one line whether that state reads back, without changing it (the database is opened read-only): exit 0 readable or nothing stored yet, 1 refused (no automatic calls), 2 the database can't be opened. `oceanmail-station-doctor` runs it when `OCP_OPTS` names `--state-db`, and prints FAIL for 1 or 2; its man page says how to reset the backoff.
 
 **Default: off.** Without `--state-db`, every due call is placed, as before. The start-up log says which: `route admission: on, N peer(s) on record, M backing off (PATH)`, `route admission: state unknown (...): no automatic calls; inbound calls are still answered`, or `route admission: off (no --state-db): every due call is placed`. Turning it on in the package (`OCP_OPTS="--state-db /var/lib/oceanmail-station/station.db"`) needs the `oceanmail-ocp` service to have write access to that database.
 

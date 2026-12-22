@@ -181,6 +181,10 @@ const QUEUED_STALE_NOTE: &str = "The background queue observer has had no succes
 more than three poll intervals and has not reported a failure, so it may be stuck. The count, \
 if any, is from the last successful poll.";
 
+const RADIO_STALE_NOTE: &str = "The rigctld observer has had no successful poll for more than \
+three poll intervals and has not reported a failure, so it may have stopped. The value, if any, \
+is from the last successful poll.";
+
 const RADIO_WAITING_NOTE: &str = "The rigctld observer is configured but has no reading yet.";
 
 const RADIO_FAILING_NOTE: &str = "The rigctld observer's last poll failed. The value, if any, \
@@ -231,6 +235,10 @@ fn radio(now: i64, radio: &RadioObservation) -> Indicator {
         (IndicatorState::NotConfigured, radio.note)
     } else if radio.consecutive_failures > 0 {
         (IndicatorState::Failing, RADIO_FAILING_NOTE)
+    } else if radio.stale_at(now) {
+        // An observer that stopped neither succeeds nor fails: without this
+        // its last reading would read as current (station #635).
+        (IndicatorState::Stale, RADIO_STALE_NOTE)
     } else if radio.last_snapshot.is_none() {
         (IndicatorState::NoRecord, RADIO_WAITING_NOTE)
     } else {
@@ -536,6 +544,54 @@ mod tests {
         );
         assert_eq!(s.queued.indicator.state, IndicatorState::Failing);
         assert_eq!(s.queued.count, Some(0));
+    }
+
+    /// Station #635: a radio observer that stops polling without recording
+    /// a failure makes the radio indicator stale, keeping its last reading;
+    /// a failure still wins, a success clears it, and one that never
+    /// succeeded is stale three intervals after it started.
+    #[test]
+    fn a_stopped_radio_observer_makes_radio_stale() {
+        let summary = |radio: &RadioObservation, now| {
+            summarize(
+                now,
+                radio,
+                &OcpSpoolScan::absent(),
+                &QueueObserverStatus::started_at(5, now),
+            )
+            .radio
+        };
+        let mut radio = RadioObservation::configured_at("127.0.0.1:4532".parse().unwrap(), 10, 900);
+        radio.last_success_at_unix = Some(1_000);
+        radio.last_snapshot = Some(RigSnapshot {
+            observed_at_unix: 1_000,
+            frequency_hz: Some(7_074_500),
+            mode: Some("PKTUSB".into()),
+            ptt_active: Some(false),
+            ..RigSnapshot::default()
+        });
+        assert_eq!(summary(&radio, 1_030).state, IndicatorState::Observed);
+
+        let s = summary(&radio, 1_031);
+        assert_eq!(s.state, IndicatorState::Stale);
+        assert_eq!(s.note, RADIO_STALE_NOTE);
+        assert_eq!(s.value.as_deref(), Some("7.074 MHz PKTUSB RX"));
+        assert_eq!(s.age_seconds, Some(31));
+
+        radio.consecutive_failures = 1;
+        assert_eq!(summary(&radio, 1_031).state, IndicatorState::Failing);
+        radio.consecutive_failures = 0;
+        radio.last_success_at_unix = Some(1_031);
+        assert_eq!(summary(&radio, 1_031).state, IndicatorState::Observed);
+
+        let never = RadioObservation::configured_at("127.0.0.1:4532".parse().unwrap(), 10, 900);
+        assert_eq!(summary(&never, 930).state, IndicatorState::NoRecord);
+        assert_eq!(summary(&never, 931).state, IndicatorState::Stale);
+        // Not configured is never stale.
+        assert_eq!(
+            summary(&RadioObservation::not_configured(), 1_000_000).state,
+            IndicatorState::NotConfigured
+        );
     }
 
     /// Station #627: an observer that stops polling without recording a

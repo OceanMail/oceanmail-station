@@ -19,8 +19,8 @@
 use axum::serve::Listener;
 use rcgen::{
     BasicConstraints, CertificateParams, CidrSubnet, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyPair, KeyUsagePurpose, NameConstraints,
-    SanType,
+    ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    NameConstraints, SanType,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
@@ -341,9 +341,7 @@ pub fn ensure_tls_material(
         }
         Err(err) => return Err(err),
     };
-    let issuer = ca_params(ca_station.trim(), None)
-        .self_signed(&ca_key)
-        .map_err(tls_err)?;
+    let issuer = Issuer::new(ca_params(ca_station.trim(), None), &ca_key);
     if !issuer_matches(&ca_der, ca_station.trim()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -364,9 +362,7 @@ pub fn ensure_tls_material(
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
     params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(730);
-    let server_cert = params
-        .signed_by(&server_key, &issuer, &ca_key)
-        .map_err(tls_err)?;
+    let server_cert = params.signed_by(&server_key, &issuer).map_err(tls_err)?;
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
@@ -606,14 +602,12 @@ mod tests {
     fn leaf_signed_by_ca(dir: &Path, names: &str) -> CertificateDer<'static> {
         let ca_key = KeyPair::from_pem(&fs::read_to_string(dir.join("ca.key")).unwrap()).unwrap();
         let station = fs::read_to_string(dir.join("ca.station")).unwrap();
-        let issuer = ca_params(station.trim(), None)
-            .self_signed(&ca_key)
-            .unwrap();
+        let issuer = Issuer::new(ca_params(station.trim(), None), &ca_key);
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::default();
         params.subject_alt_names = parse_sans(names).unwrap();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let cert = params.signed_by(&key, &issuer, &ca_key).unwrap();
+        let cert = params.signed_by(&key, &issuer).unwrap();
         CertificateDer::from(cert.der().to_vec())
     }
 
