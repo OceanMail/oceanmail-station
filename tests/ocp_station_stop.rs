@@ -457,6 +457,9 @@ fn startup_logs_the_effective_configuration() {
         "max_item_bytes=off".to_string(),
         "peer_auth=prefer".to_string(),
         "lab_mode=on".to_string(),
+        "connect_attempts=3".to_string(),
+        "state_db=off".to_string(),
+        "approval_db=off".to_string(),
     ] {
         assert!(line.contains(&format!(" {want}")), "{want} missing: {line}");
     }

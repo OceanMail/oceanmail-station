@@ -123,7 +123,13 @@ impl std::fmt::Debug for LinkKey {
 /// tag (ADR-026 §2, about 48 bytes plus the key id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandshakeMessage {
+    /// This side's ephemeral X25519 public key for this session only
+    /// ([`KEY_LEN`] bytes); the HELLO's `e` field.
     pub ephemeral: [u8; KEY_LEN],
+    /// The proof tag ([`TAG_LEN`] bytes): the AEAD tag that only the holder
+    /// of the named link key could make over this HELLO (the caller's also
+    /// covers its OFFER); the HELLO's `tag` field. A wrong tag fails the
+    /// handshake with an [`AuthError`], and no custody is given.
     pub tag: [u8; TAG_LEN],
 }
 

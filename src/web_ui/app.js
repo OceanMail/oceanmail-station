@@ -232,10 +232,12 @@ function radioState(link, now) {
   if (!radio || !radio.rigctld_address) return { kind: "empty", text: t("Radio not configured") };
   if (radio.last_error && !radio.last_snapshot) return { kind: "error", text: t("Radio not answering") };
   const snap = radio.last_snapshot;
-  if (!snap) return { kind: "empty", text: t("Waiting for first radio poll") };
+  // A stale observer (station #635) has stopped: no failure is recorded,
+  // but it has not polled for over three intervals.
+  if (!snap) return radio.stale ? { kind: "stale", text: t("Radio observer stopped: no poll result") } : { kind: "empty", text: t("Waiting for first radio poll") };
   const ptt = snap.ptt_active === true ? "TX" : snap.ptt_active === false ? "RX" : "PTT ?";
   const reading = freq(snap.frequency_hz) + " " + (snap.mode || "") + " · " + ptt;
-  if (radio.last_error) return { kind: "stale", text: t("Last heard {0}: {1}", age(snap.observed_at_unix, now), reading) };
+  if (radio.last_error || radio.stale) return { kind: "stale", text: t("Last heard {0}: {1}", age(snap.observed_at_unix, now), reading) };
   return { kind: "real", text: reading };
 }
 
@@ -380,6 +382,7 @@ function attention(d, summary) {
   }
   const radio = d.link.data && d.link.data.radio;
   if (radio && radio.last_error) items.push([t("Radio poll error: {0}", radio.last_error), "#radio", "radio-error"]);
+  else if (radio && radio.stale) items.push([t("Radio observer stale: no successful poll in over {0} s.", 3 * radio.poll_interval_seconds), "#radio", "radio-stale"]);
   // Keyed by text (not position), so focus follows the same warning when
   // another one clears; a repeated text gets a count suffix.
   const seen = new Map();
@@ -524,9 +527,10 @@ function radioAnnouncement(link) {
   const snap = radio.last_snapshot;
   if (!radio.rigctld_address) return t("Radio not configured");
   if (radio.last_error && !snap) return t("Radio not answering");
-  if (!snap) return t("Waiting for first radio poll");
+  if (!snap) return radio.stale ? t("Radio observer stopped: no poll result") : t("Waiting for first radio poll");
   const reading = t("{0}, {1}, PTT {2}", freq(snap.frequency_hz), snap.mode || "—", pttText(snap));
   if (radio.last_error) return t("Radio not answering; last reading {0} is stale", reading);
+  if (radio.stale) return t("Radio observer stopped; last reading {0} is stale", reading);
   return t("Radio: {0}", reading);
 }
 
@@ -583,6 +587,7 @@ function barText(key, ind, now) {
     return ind.state === "stale" ? t("{0} (observer stale)", n) : n;
   }
   if (ind.state === "failing") return t("not answering");
+  if (ind.state === "stale") return t("{0} (observer stale)", ind.value || "—");
   return ind.value || (STATE_TEXT[ind.state] ? t(STATE_TEXT[ind.state]) : "—");
 }
 

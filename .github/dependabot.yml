@@ -4,7 +4,7 @@
 version: 2
 updates:
   # Root Cargo workspace (station and ocp). ocp/fuzz is its own workspace
-  # and is not covered here.
+  # with its own Cargo.lock; it has the next entry.
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -28,6 +28,25 @@ updates:
           - reed-solomon-simd
     commit-message:
       prefix: "deps(cargo)"
+  # ocp/fuzz: a separate workspace (nightly and libFuzzer) with its own
+  # Cargo.lock (station #687). The same group, update types and exact-pin
+  # excludes as the root entry: liblzma* and reed-solomon-simd reach this lock
+  # through oceanmail-ocp too. ocp-fuzz.yml builds it with --locked on the PR.
+  - package-ecosystem: cargo
+    directory: /ocp/fuzz
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    groups:
+      cargo-fuzz:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+        exclude-patterns:
+          - liblzma*
+          - reed-solomon-simd
+    commit-message:
+      prefix: "deps(cargo-fuzz)"
   # Workflow actions. Actions stay pinned by full SHA (docs/PUBLIC_CI.md):
   # Dependabot bumps the SHA and the version comment next to it.
   - package-ecosystem: github-actions
