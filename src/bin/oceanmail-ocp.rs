@@ -783,26 +783,30 @@ fn select_queue(
         return read_queue(&dir, band);
     };
     let names = queue_names(&dir)?;
+    // What is charged must be what goes: the selection's bytes stay within
+    // MAX_BATCH_BYTES, so load_items never drops a charged item (Codex P2
+    // on #737). An item whose cost was capped at the budget goes alone.
+    let budget = turn
+        .budget
+        .min(batch_bytes_airtime(turn.policy.estimate_bps));
     let mut candidates = Vec::with_capacity(names.len());
     for (order, name) in names.iter().enumerate() {
-        let data = fs::read(dir.join(name)).map_err(|e| e.to_string())?;
-        let class = spool
-            .policy
-            .sender_class(accounted_envelope(parse_mail_item(&data)));
+        let (envelope, bytes) = queued_envelope(&dir.join(name))?;
+        let class = spool.policy.sender_class(envelope);
         candidates.push(band2_item(
             name,
             u32::try_from(order).unwrap_or(u32::MAX),
             &class,
-            data.len() as u64,
+            bytes,
             turn.policy.estimate_bps,
-            turn.budget,
+            budget,
         ));
     }
     let queued = candidates.len();
     let selection =
         match turn
             .routes
-            .select_band2(&turn.policy.selection, turn.now, candidates, turn.budget)
+            .select_band2(&turn.policy.selection, turn.now, candidates, budget)
         {
             Ok(s) => s,
             Err(e) => {
@@ -819,10 +823,45 @@ fn select_queue(
             "call {peer}: band 2 offers {} of {queued} queued, {}s of {}s payload budget (estimated)",
             selection.selected.len(),
             selection.used.as_secs(),
-            turn.budget.as_secs()
+            budget.as_secs()
         ),
     );
     load_items(&dir, selection.selected, band)
+}
+
+/// The most airtime, in whole ms rounded down, whose estimate at `bps`
+/// stays within [`MAX_BATCH_BYTES`]: estimates round up, so items whose
+/// costs add up to no more than this hold no more than that many bytes.
+fn batch_bytes_airtime(bps: u64) -> Duration {
+    let ms = u128::from(MAX_BATCH_BYTES) * 8 * 1000 / u128::from(bps.max(1));
+    Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX))
+}
+
+/// Bytes of a queued item read for its envelope: far more than any real
+/// envelope. A longer one is read whole.
+const ENVELOPE_READ: u64 = 64 * 1024;
+
+/// The envelope and size of the queued item at `path`, without reading or
+/// decompressing its message (Codex P2 on #737): the size is the file's,
+/// and only the item's first bytes are read.
+fn queued_envelope(path: &Path) -> Result<(Envelope, u64), String> {
+    use std::io::Read;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = fs::File::open(path).map_err(err)?;
+    let bytes = file.metadata().map_err(err)?.len();
+    let mut head = Vec::new();
+    file.take(ENVELOPE_READ)
+        .read_to_end(&mut head)
+        .map_err(err)?;
+    if bytes > ENVELOPE_READ && !head.windows(2).any(|w| w == b"\n\n") {
+        head = fs::read(path).map_err(err)?;
+    }
+    let envelope = match mail_envelope(&head) {
+        Ok((sender, rcpts)) => Envelope::Known(sender, rcpts),
+        Err(MailItemError::Bad(_)) => Envelope::NotMail,
+        Err(MailItemError::Retry(_)) => Envelope::Unclassified,
+    };
+    Ok((envelope, bytes))
 }
 
 fn session_stored() -> oceanmail_station::ocp::wire::CustodyStatus {
@@ -1118,8 +1157,8 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 // Station #334: the mail-item format moved to the ocp crate so the fuzz
 // crate can reach the parser; behaviour unchanged.
 use oceanmail_station::ocp::mail_item::{
-    addr_ok, mail_item, mail_item_with, message_head, parse_mail_item, xz_compress, MailItemError,
-    MAIL_MAGIC_XZ, MAX_HEAD_BYTES, MAX_MAIL_BYTES,
+    addr_ok, mail_envelope, mail_item, mail_item_with, message_head, parse_mail_item, xz_compress,
+    MailItemError, MAIL_MAGIC_XZ, MAX_HEAD_BYTES, MAX_MAIL_BYTES,
 };
 #[cfg(test)]
 use oceanmail_station::ocp::mail_item::{
@@ -10339,5 +10378,61 @@ mod relay_retention_store_tests {
         relay_retention_sweep(&sp, &p, &mut NoWharfConfirmations, NOW).unwrap();
         assert!(!sp.sent("testb").join(&n).exists());
         let _ = fs::remove_dir_all(&sp.root);
+    }
+}
+
+#[cfg(test)]
+mod band2_queue_tests {
+    use super::*;
+
+    /// Codex P2 on #737: a queued item's Band 2 envelope and size come
+    /// from its first bytes and its metadata; a body that would not even
+    /// decompress is never touched, and a long envelope is still read.
+    #[test]
+    fn queued_envelope_reads_only_the_head() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-band2q-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rcpts = vec!["b@b.test".to_string()];
+        let junk = vec![b'x'; 3 * ENVELOPE_READ as usize];
+        let item = mail_item_with(MAIL_MAGIC_XZ, "a@a.test", &rcpts, &junk);
+        fs::write(dir.join("1"), &item).unwrap();
+        let (env, bytes) = queued_envelope(&dir.join("1")).unwrap();
+        assert_eq!(bytes, item.len() as u64);
+        assert!(matches!(env, Envelope::Known(ref s, ref r) if s == "a@a.test" && *r == rcpts));
+        // An envelope longer than the first read.
+        let many: Vec<String> = (0..8000).map(|i| format!("r{i}@b.test")).collect();
+        let item = mail_item("a@a.test", &many, b"hi");
+        assert!(item.len() as u64 > ENVELOPE_READ);
+        fs::write(dir.join("2"), &item).unwrap();
+        let (env, _) = queued_envelope(&dir.join("2")).unwrap();
+        assert!(matches!(env, Envelope::Known(_, ref r) if r.len() == 8000));
+        fs::write(dir.join("3"), b"not mail").unwrap();
+        assert!(matches!(
+            queued_envelope(&dir.join("3")).unwrap().0,
+            Envelope::NotMail
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Codex P2 on #737: items whose estimates fit the capped budget fit
+    /// MAX_BATCH_BYTES, so load_items drops none of them.
+    #[test]
+    fn batch_bytes_airtime_bounds_the_selection() {
+        use oceanmail_station::ocp_scheduler::estimated_airtime;
+        for bps in [1, 7, 8, 1000, 9600, 1_000_000, u64::MAX] {
+            let cap = batch_bytes_airtime(bps);
+            // Estimates round up and the cap rounds down: one byte past the
+            // limit never fits, and so neither does any set of items past it.
+            assert!(estimated_airtime(MAX_BATCH_BYTES + 1, bps) > cap, "{bps}");
+            assert!(bps == u64::MAX || estimated_airtime(MAX_BATCH_BYTES / 2, bps) <= cap);
+        }
+        assert_eq!(batch_bytes_airtime(0), batch_bytes_airtime(1));
     }
 }
