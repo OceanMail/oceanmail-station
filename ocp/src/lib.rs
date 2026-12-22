@@ -22,16 +22,15 @@
 
 #![warn(missing_docs)]
 
-// Station #155 documents `wire` and `tnc`, and station #692 `auth`,
-// `keydir`, `mail_item`, `relay_retention` and `store`. `session` is still a
-// follow-up (station #693), so missing_docs is allowed there until then.
+// Every module is documented: `wire` and `tnc` by station #155, `auth`,
+// `keydir`, `mail_item`, `relay_retention` and `store` by station #692, and
+// `session` by station #693.
 pub mod auth;
 pub mod fec;
 pub mod fec_store;
 pub mod keydir;
 pub mod mail_item;
 pub mod relay_retention;
-#[allow(missing_docs)]
 pub mod session;
 pub mod store;
 pub mod tnc;
