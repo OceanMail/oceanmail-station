@@ -349,7 +349,7 @@ fi
 # still answers calls, so from outside it only looks as if nothing is sent.
 STATE_DB="$(state_db "$OCP_DEFAULTS")" || {
     bad "cannot split OCP_OPTS in $OCP_DEFAULTS into words (an unbalanced quote?): the scheduler state check is skipped"
-    hint "fix the quoting in OCP_OPTS; systemd splits it with the same quoting rules for the oceanmail-ocp unit"
+    hint "fix the quoting in OCP_OPTS: the doctor cannot tell which --state-db (if any) oceanmail-ocp.service gets from it"
     STATE_DB=""
 }
 if [ -n "$STATE_DB" ]; then
