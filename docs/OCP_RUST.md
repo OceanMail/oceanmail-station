@@ -95,7 +95,7 @@ At start, `station` logs one line with the settings it runs with, so the journal
 [ocp-rs station 06:12:01] effective config: version=0.2.0 mycall=testa spool="/var/spool/oceanmail-ocp" tnc_port=8300 peers=testb,testc band=1 poll_s=30 pull_s=3600 max_item_bytes=off peer_auth=require lab_mode=off connect_attempts=3 state_db="/var/lib/oceanmail-station/station.db" approval_db=off
 ```
 
-`peers` are the directories under `SPOOL/out` (`none` when there are none), `max_item_bytes=off` means no `--max-item-bytes`. `connect_attempts` is `--connect-attempts`. `state_db` and `approval_db` give the `--state-db` and `--approval-db` paths, quoted like `spool`, or `off` when not given (station #680). The line holds settings only: no link key, key file or message content.
+`peers` are the directories under `SPOOL/out` (`none` when there are none), `max_item_bytes=off` means no `--max-item-bytes`. `connect_attempts` is the number of connect tries a call makes: `--connect-attempts`, except that `0` still tries once and is logged as `1` (station #703). `state_db` and `approval_db` give the `--state-db` and `--approval-db` paths, quoted like `spool`, or `off` when not given (station #680). The line holds settings only: no link key, key file or message content.
 
 Every session it runs is two-way when the peer speaks 0.2 or later: queued items go out, and the peer's offered items are pulled into `SPOOL/in`.
 
@@ -454,7 +454,7 @@ The policy acts on the envelope (the `from` and `rcpt` lines of the mail item), 
 
 ### Relay retention (station #117)
 
-`oceanmail-ocp station` deletes the relay copies it holds for someone else on the way to a Wharf (OMail object spec §7, pre-RF gate STO-4). The policy and state machine are `ocp::relay_retention`; the Station applies them at start and then every 10 minutes while idle or while it waits to reconnect to the TNC (a modem outage does not stop it), with the system clock (tests inject the time).
+`oceanmail-ocp station` deletes the relay copies it holds for someone else on the way to a Wharf (OMail object spec §7, pre-RF gate STO-4). The policy and state machine are `ocp::relay_retention`; the Station applies them at start and then every 10 minutes while idle or reconnecting to the TNC, with the system clock (tests inject the time). Reconnecting covers both a TNC that can't be opened and one that accepts the control connection and closes it at once (station #708), so a modem outage or fault does not stop it. In lab mode only, `OCEANMAIL_OCP_LAB_RETENTION_EVERY_MS` shortens the 10 minutes for process tests.
 
 - **Relay copies.** An item in `SPOOL/sent/PEER` (custody given onward: the hand-off is its `custody-received.jsonl` record, and the copy is kept for Wharf confirmation, criterion 1) or still queued in `SPOOL/out/PEER` (never handed off). The clock starts when Postfix queued it onward, the time in its name. That is a few seconds after the Station received it and handed it to Postfix.
 - **Unconfirmed limit (criterion 3).** A copy older than `--relay-unconfirmed-s` (default 259200, 3 days) is deleted and logged `deleted_unconfirmed`. A queued item also loses its `.NAME.qid`. Nothing is sent to the sender's Station: whether a failure notice goes back is spec OPEN-12 (a).
