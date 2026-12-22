@@ -5308,6 +5308,35 @@ mod mail_item_tests {
         ));
     }
 
+    /// Station #710: a header whose empty line ends exactly at the cap is
+    /// returned whole; one byte longer is TooLarge, never an `Ok` head of
+    /// cap + 1 bytes (the last decode step can fill one byte past the cap).
+    /// Both with more message after the header and with the stream ending
+    /// right after it.
+    #[test]
+    fn message_head_is_never_longer_than_the_cap() {
+        for cap in [4usize, 100, 4095, 4096, 4097] {
+            for tail in [&b"body\n"[..], b""] {
+                for len in [cap - 1, cap, cap + 1] {
+                    let mut m = vec![b'a'; len - 2];
+                    m.extend_from_slice(b"\n\n");
+                    m.extend_from_slice(tail);
+                    let item = v2_item(&m);
+                    let head = message_head(&item, cap);
+                    if len <= cap {
+                        assert_eq!(head.as_deref(), Ok(&m[..len]), "cap {cap} len {len}");
+                    } else {
+                        assert_eq!(
+                            head,
+                            Err(MailItemError::Bad(XzError::TooLarge(cap).to_string())),
+                            "cap {cap} len {len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn custody_record_without_message_id_for_a_bad_item() {
         let peer_auth = session::PeerAuthStatus::Unauthenticated;
