@@ -10,7 +10,9 @@
 //! - a version 2 `Ok` head is never longer than the cap;
 //! - an item whose envelope `parse_mail_item` refuses is refused here too
 //!   (both read the same envelope; for version 2, `parse_mail_item` can also
-//!   refuse the xz stream after the header, which `message_head` never reads);
+//!   refuse the xz stream after the header, which `message_head` never reads,
+//!   and only that is excused: the envelope under the version 1 line must
+//!   still parse, station #726);
 //! - when `parse_mail_item` accepts the item, the head is the message up to
 //!   and including its first empty line when that ends within the cap, or
 //!   the whole message when it has none and fits. A version 1 message is
@@ -58,7 +60,24 @@ fuzz_target!(|data: &[u8]| {
     match (&parsed, &head) {
         // Retry is an allocation failure: it says nothing about the item.
         (_, Err(MailItemError::Retry(_))) | (Err(MailItemError::Retry(_)), _) => {}
-        (Err(_), Ok(_)) => assert!(v2, "message_head took an envelope parse_mail_item refuses"),
+        // Only a version 2 item whose xz stream breaks after the header is
+        // excused (station #726): `message_head` never reads that far. Its
+        // envelope must still be one `parse_mail_item` accepts, so the same
+        // envelope under the version 1 line, which carries the body as it
+        // is, must parse.
+        (Err(e), Ok(_)) => {
+            assert!(
+                v2,
+                "message_head took an envelope parse_mail_item refuses: {e}"
+            );
+            let as_v1 = [MAIL_MAGIC.as_bytes(), &item[MAIL_MAGIC_XZ.len()..]].concat();
+            if let Err(e1) = parse_mail_item(&as_v1) {
+                assert!(
+                    matches!(e1, MailItemError::Retry(_)),
+                    "message_head took a version 2 envelope parse_mail_item refuses: {e1} ({e})"
+                );
+            }
+        }
         (Ok((_, _, msg)), _) => match header_end(msg) {
             Some(end) if v1 || end <= cap => {
                 assert_eq!(head.as_deref().ok(), Some(&msg[..end]), "head, cap {cap}");
