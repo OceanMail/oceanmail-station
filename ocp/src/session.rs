@@ -159,9 +159,13 @@ impl fmt::Display for PeerAuth {
 /// (ADR-026 §6): `authenticated(<key id>)` or `unauthenticated`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PeerAuthStatus {
+    /// The 0.3 handshake verified the peer's link key.
     Authenticated {
+        /// Key id of the peer's verified link key (ADR-026 §7).
         key_id: String,
     },
+    /// No authentication: a 0.1 or 0.2 session, or a 0.3 session that ended
+    /// before the peer was verified.
     #[default]
     Unauthenticated,
 }
@@ -258,14 +262,18 @@ fn check_key_pinned(pinned: Option<&str>, v: Version) -> Option<String> {
 pub struct LinkProgress(Arc<Mutex<Option<Instant>>>);
 
 impl LinkProgress {
+    /// A tracker with no progress seen yet.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Record link progress now. The TNC side calls this when the peer's
+    /// ARQ confirms bytes.
     pub fn mark(&self) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
+    /// When progress was last marked; `None` if never.
     pub fn last(&self) -> Option<Instant> {
         *self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -309,41 +317,81 @@ pub enum SessionEnd {
     /// Every step of the exchange ran (some items may still lack custody).
     Complete,
     /// The peer sent ERROR.
-    PeerError { code: u8, reason: String },
+    PeerError {
+        /// The ERROR code (spec §3).
+        code: u8,
+        /// The peer's reason text.
+        reason: String,
+    },
     /// We sent ERROR and closed.
-    SentError { code: u8, reason: String },
-    /// The link closed mid-session. Partial items are kept.
-    LinkClosed { phase: &'static str },
-    /// The guard timer ended a stuck session.
-    GuardTimeout { phase: &'static str },
+    SentError {
+        /// The ERROR code we sent (spec §3).
+        code: u8,
+        /// The reason text we sent.
+        reason: String,
+    },
+    /// The link closed mid-session (Mercury `DISCONNECTED`, a closed
+    /// stream, or [`LinkSignals::lost`]). Partial items are kept.
+    LinkClosed {
+        /// The phase the session was in: `hello`, `offer`, `want`, `items`,
+        /// `custody`, `return-items`, `return-custody` or `bye` (a caller
+        /// has no `offer`, `return-custody` or `bye` phase).
+        phase: &'static str,
+    },
+    /// The guard timer ended a stuck session: no peer message and no link
+    /// progress for the guard period.
+    GuardTimeout {
+        /// The phase the session was in, as for `LinkClosed`.
+        phase: &'static str,
+    },
     /// The Station's scheduler interrupted the session
     /// ([`LinkSignals::preempt`]). Partial items are kept, as for
     /// `LinkClosed`; it is not a link failure (station #667).
-    Preempted { phase: &'static str },
+    Preempted {
+        /// The phase the session was in, as for `LinkClosed`.
+        phase: &'static str,
+    },
     /// Local I/O failure (store or link).
-    Io { detail: String },
+    Io {
+        /// The error text.
+        detail: String,
+    },
 }
 
+/// One custody record a receiver gave for an offered item. Custody is only
+/// ever given for a whole item: `Stored` means it is verified and durable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CustodyEvent {
+    /// The item's index in the peer's OFFER.
     pub index: u64,
+    /// The item's fingerprint (first 16 bytes of its SHA-256), in hex.
     pub fp: String,
+    /// The item's size in bytes, as offered.
     pub size: u64,
+    /// The custody status given.
     pub status: CustodyStatus,
     /// Already held complete before this session (spec §4: repairs a custody
     /// slip lost in a broken session).
     pub repeat: bool,
 }
 
+/// What a responder session did, returned by [`respond`] and
+/// [`respond_exchange`] however the session ended.
 #[derive(Debug, Clone, Serialize)]
 pub struct ResponderReport {
+    /// The caller's station name from its HELLO; `None` if no HELLO arrived.
     pub peer_station: Option<String>,
+    /// The band in the caller's HELLO; `None` if no HELLO arrived.
     pub peer_band: Option<u8>,
+    /// The negotiated OCP version (major, minor); `None` if none was agreed.
     pub version: Option<(u8, u8)>,
     /// What this session proved about the peer (ADR-026 §6). Goes into
     /// every custody record of the session.
     pub peer_auth: PeerAuthStatus,
+    /// Items in the caller's OFFER.
     pub offered: usize,
+    /// Items we wanted from that OFFER (not held complete, selected and
+    /// admitted).
     pub wanted: usize,
     /// Custody records this responder sent, in order. At 0.3 the records
     /// sent before the OFFER was authenticated are left out when the
@@ -371,17 +419,26 @@ pub struct ResponderReport {
     /// sent, or received, in a row counts one (station #667). See
     /// [`CallerReport::turns`].
     pub turns: u64,
-    /// PROGRESS messages received / sent.
+    /// PROGRESS messages received (0.2 return direction). Diagnostics only,
+    /// never custody.
     pub progress_received: u64,
+    /// PROGRESS messages sent while receiving the caller's items.
     pub progress_sent: u64,
     /// (phase, ms since session start): when each phase began, plus "end".
+    /// Wall-clock time, not time on air.
     pub timeline: Vec<(&'static str, u64)>,
+    /// How the session ended.
     pub end: SessionEnd,
 }
 
+/// What a caller session did, returned by [`call`] and [`call_exchange`]
+/// however the session ended.
 #[derive(Debug, Clone, Serialize)]
 pub struct CallerReport {
+    /// The responder's station name from its HELLO; `None` if no HELLO
+    /// arrived.
     pub peer_station: Option<String>,
+    /// The negotiated OCP version (major, minor); `None` if none was agreed.
     pub version: Option<(u8, u8)>,
     /// What this session proved about the peer (ADR-026 §6).
     pub peer_auth: PeerAuthStatus,
@@ -406,18 +463,28 @@ pub struct CallerReport {
     /// 0.2: the responder's OFFER size, how many we wanted, and how many
     /// the selection policy left for later.
     pub peer_offered: usize,
+    /// 0.2: items we wanted from the responder's OFFER.
     pub wanted_from_peer: usize,
+    /// 0.2: items in the responder's OFFER that the selection policy left
+    /// for later (no custody record; they stay queued there).
     pub declined: usize,
     /// 0.2: custody records we gave for the responder's items.
     pub custody_given: Vec<CustodyEvent>,
+    /// PROGRESS messages received for our items. Diagnostics only, never
+    /// custody (see `peer_progress`).
     pub progress_received: u64,
+    /// 0.2: PROGRESS messages sent while receiving the responder's items.
     pub progress_sent: u64,
     /// (phase, ms since session start): when each phase began, plus "end".
+    /// Wall-clock time, not time on air.
     pub timeline: Vec<(&'static str, u64)>,
+    /// How the session ended.
     pub end: SessionEnd,
 }
 
 impl CallerReport {
+    /// Whether every offered item got CUSTODY 0 (stored). True for an
+    /// empty offer.
     pub fn all_stored(&self) -> bool {
         self.custody
             .iter()
@@ -822,7 +889,9 @@ pub type Check<'a> = &'a (dyn Fn(&OfferEntry, &[u8]) -> bool + Send + Sync);
 /// Where received items go, and which offered items to take.
 #[derive(Clone, Copy)]
 pub struct Inbox<'a> {
+    /// The store received items are written to.
     pub store: &'a ItemStore,
+    /// Which offered items to want ([`Select`]).
     pub select: Select<'a>,
     /// `None` admits every selected item (no limits).
     pub admit: Option<Admit<'a>>,
@@ -831,6 +900,8 @@ pub struct Inbox<'a> {
 }
 
 impl<'a> Inbox<'a> {
+    /// Want every offered item into `store`, with no admission or content
+    /// check.
     pub fn all(store: &'a ItemStore) -> Self {
         Self {
             store,
@@ -1327,8 +1398,11 @@ fn io_stop(e: std::io::Error) -> Stop {
 
 // --- responder -------------------------------------------------------------------
 
+/// Settings for one responder session. [`ResponderConfig::new`] gives the
+/// defaults.
 #[derive(Debug, Clone)]
 pub struct ResponderConfig {
+    /// Our station name, announced in our HELLO.
     pub station: String,
     /// Band announced in our HELLO.
     pub band: u8,
@@ -1341,6 +1415,7 @@ pub struct ResponderConfig {
     pub idle_guard: Duration,
     /// 0.2: send PROGRESS at most this often while receiving items.
     pub progress_every: Duration,
+    /// OCP versions we offer to speak, highest preferred.
     pub versions: Vec<Version>,
     /// Largest item this responder will take into its store. A larger item
     /// it does not already hold gets CUSTODY 2 (refused) and is not wanted.
@@ -1360,6 +1435,10 @@ pub struct ResponderConfig {
 }
 
 impl ResponderConfig {
+    /// A responder for `station` that announces and accepts only `band`,
+    /// with the default guard and PROGRESS interval, every supported
+    /// version, no item size limit, `prefer` peer authentication and no
+    /// link keys.
     pub fn new(station: impl Into<String>, band: u8, sealing: bool) -> Self {
         let mut accepted_bands = [false; 4];
         if let Some(b) = accepted_bands.get_mut(usize::from(band)) {
@@ -1408,6 +1487,21 @@ where
 /// `inbox.select` into `inbox.store`; at 0.2, also offer `outbound` (those
 /// in the session band) back to the caller in the same call. Partial items
 /// survive a broken session in the store.
+///
+/// Phases, as named in the report's `timeline` and in an end's `phase`:
+/// `hello` (reading the caller's HELLO), `offer` (reading its OFFER and
+/// sending our HELLO, WANT and, at 0.2 and later, our own OFFER), `want`
+/// (0.2 and later: the caller's answer to our OFFER), `items` (the
+/// caller's ITEMs), `custody`; then, when the caller wanted some of
+/// `outbound`, `return-items` and `return-custody`; and `bye`.
+///
+/// How the session ended is the report's [`SessionEnd`]: `Complete` when
+/// every step ran; `PeerError` or `SentError` after an ERROR either way; `LinkClosed` when the stream closes or
+/// [`LinkSignals::lost`] fires; `Preempted` when [`LinkSignals::preempt`]
+/// fires; `GuardTimeout` after the guard period with no peer message and
+/// no link progress; `Io` on a local store or write failure. Custody
+/// already exchanged and partial items in the store are kept in every
+/// case, and the next session resumes from what the store holds (OCP-2).
 pub async fn respond_exchange<R, W>(
     cfg: &ResponderConfig,
     inbox: Inbox<'_>,
@@ -1736,17 +1830,23 @@ fn settle_back(rep: &mut ResponderReport) {
 
 // --- caller ------------------------------------------------------------------------
 
+/// Settings for one caller session. [`CallerConfig::new`] gives the
+/// defaults.
 #[derive(Debug, Clone)]
 pub struct CallerConfig {
+    /// Our station name, announced in our HELLO.
     pub station: String,
     /// Band this session serves, announced in HELLO (ADR-014 rule 5).
     pub band: u8,
+    /// Fixed deployment setting: Band 2 is sealed (ADR-009). Never
+    /// negotiated; [`check_items`] refuses an unsealed Band 2 item.
     pub sealing: bool,
     /// End the session after this long with neither a peer message nor
     /// link progress.
     pub guard: Duration,
     /// 0.2: send PROGRESS at most this often while receiving items.
     pub progress_every: Duration,
+    /// OCP versions we offer to speak, highest preferred.
     pub versions: Vec<Version>,
     /// 0.2: largest item this caller pulls into its inbox. A larger item
     /// the peer offers that is not already held gets CUSTODY 2 (refused)
@@ -1764,6 +1864,9 @@ pub struct CallerConfig {
 }
 
 impl CallerConfig {
+    /// A caller for `station` in `band`, with the default guard and
+    /// PROGRESS interval, every supported version, no item size limit,
+    /// `prefer` peer authentication, no link keys and no named peer.
     pub fn new(station: impl Into<String>, band: u8, sealing: bool) -> Self {
         Self {
             station: station.into(),
@@ -1784,12 +1887,16 @@ impl CallerConfig {
 /// where Band 2 sealing applies).
 #[derive(Debug, Clone)]
 pub struct OutItem {
+    /// The item bytes; the fingerprint and size are taken from them.
     pub data: Vec<u8>,
+    /// The item's band (0-3). It must be the session's band.
     pub band: u8,
+    /// Whether the bytes are sealed (sets the OFFER's sealed flag).
     pub sealed: bool,
 }
 
 impl OutItem {
+    /// The item's OFFER entry: fingerprint, size, band and flags.
     pub fn entry(&self) -> OfferEntry {
         OfferEntry {
             fp: wire::fingerprint(&self.data),
@@ -1800,8 +1907,11 @@ impl OutItem {
     }
 }
 
+/// Why [`check_items`] refused to offer the items; each variant carries the
+/// index of the first item at fault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfferRefused {
+    /// The item's band is not 0-3.
     BandOutOfRange(usize),
     /// Every item travels in the session's band (the band in our HELLO);
     /// a responder refuses a mixed OFFER with ERROR 3.
@@ -1861,6 +1971,21 @@ where
 /// Run one caller session. Offer `items`, send what the peer wants and
 /// record custody; at 0.2, also pull the responder's manifest and receive
 /// the items `inbox.select` picks into `inbox.store` (no inbox: want none).
+///
+/// Phases, as named in the report's `timeline` and in an end's `phase`:
+/// `hello` (our HELLO and OFFER, until the responder's HELLO), `want`
+/// (until its WANT), `items` (our ITEMs), `custody`, and at 0.2 and later
+/// `return-items` while the responder's items come in. The items are
+/// checked with [`check_items`] before any byte is sent (`Err` then); the
+/// session does not dial, so the stream must already be connected.
+///
+/// How the session ended is the report's [`SessionEnd`]: `Complete` when
+/// every step ran; `PeerError` or `SentError` after an ERROR either way; `LinkClosed` when the stream closes or
+/// [`LinkSignals::lost`] fires; `Preempted` when [`LinkSignals::preempt`]
+/// fires; `GuardTimeout` after the guard period with no peer message and
+/// no link progress; `Io` on a local store or write failure. Custody
+/// already exchanged and partial items in the store are kept in every
+/// case, and the next session resumes from what the store holds (OCP-2).
 pub async fn call_exchange<R, W>(
     cfg: &CallerConfig,
     items: &[OutItem],
