@@ -490,6 +490,9 @@ fn send_exit(rep: &CallerReport) -> u8 {
         SessionEnd::LinkClosed { phase: "hello" } if rep.peer_station.is_none() => 3,
         SessionEnd::PeerError { .. } => 5,
         SessionEnd::SentError { code, .. } if *code != 4 => 5,
+        // Station #667: the Station's scheduler took the link back. Not
+        // broken: partial items are kept and the next call resumes them.
+        SessionEnd::Preempted { .. } => 6,
         _ => 2,
     }
 }
@@ -877,6 +880,8 @@ fn recv_exit(rep: &ResponderReport) -> u8 {
         SessionEnd::SentError { code: 4, .. } => 4,
         SessionEnd::SentError { .. } | SessionEnd::PeerError { .. } => 5,
         SessionEnd::Io { .. } => 4,
+        // Station #667: as for `send` (recv itself is never preempted).
+        SessionEnd::Preempted { .. } => 6,
     }
 }
 
@@ -5631,6 +5636,51 @@ mod mail_item_tests {
         for s in [&a, &b] {
             let _ = fs::remove_dir_all(&s.root);
         }
+    }
+}
+
+#[cfg(test)]
+mod exit_code_tests {
+    use super::*;
+
+    fn report(end: SessionEnd) -> CallerReport {
+        CallerReport {
+            peer_station: Some("peerb".into()),
+            version: Some((0, 2)),
+            peer_auth: session::PeerAuthStatus::Unauthenticated,
+            custody: vec![None],
+            item_bytes_sent: 0,
+            item_bytes_received: 0,
+            turns: 0,
+            peer_progress: vec![None],
+            peer_offered: 0,
+            wanted_from_peer: 0,
+            declined: 0,
+            custody_given: vec![],
+            progress_received: 0,
+            progress_sent: 0,
+            timeline: vec![],
+            end,
+        }
+    }
+
+    /// Station #667: a preempted session is exit 6, never 2 (broken), and
+    /// the other codes are unchanged.
+    #[test]
+    fn a_preempted_session_is_exit_6_not_broken() {
+        assert_eq!(
+            send_exit(&report(SessionEnd::Preempted { phase: "items" })),
+            6
+        );
+        assert_eq!(
+            send_exit(&report(SessionEnd::LinkClosed { phase: "items" })),
+            2
+        );
+        assert_eq!(
+            send_exit(&report(SessionEnd::GuardTimeout { phase: "items" })),
+            2
+        );
+        assert_eq!(send_exit(&report(SessionEnd::Complete)), 1);
     }
 }
 

@@ -133,6 +133,7 @@ impl Control {
         LinkSignals {
             progress: Some(self.progress.clone()),
             lost: Some(self.disc.clone()),
+            preempt: None,
         }
     }
 
