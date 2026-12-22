@@ -330,8 +330,9 @@ pub enum SessionEnd {
         /// The reason text we sent.
         reason: String,
     },
-    /// The link closed mid-session (Mercury `DISCONNECTED`, a closed
-    /// stream, or [`LinkSignals::lost`]). Partial items are kept.
+    /// The link closed mid-session (Mercury `DISCONNECTED`, a closed,
+    /// broken or reset stream, or [`LinkSignals::lost`]). Partial items are
+    /// kept.
     LinkClosed {
         /// The phase the session was in: `hello`, `offer`, `want`, `items`,
         /// `custody`, `return-items`, `return-custody` or `bye` (a caller
@@ -351,7 +352,8 @@ pub enum SessionEnd {
         /// The phase the session was in, as for `LinkClosed`.
         phase: &'static str,
     },
-    /// Local I/O failure (store or link).
+    /// Local I/O failure: the store, or a link error other than a broken
+    /// pipe or a reset (those are `LinkClosed`).
     Io {
         /// The error text.
         detail: String,
@@ -1492,14 +1494,17 @@ where
 /// `hello` (reading the caller's HELLO), `offer` (reading its OFFER and
 /// sending our HELLO, WANT and, at 0.2 and later, our own OFFER), `want`
 /// (0.2 and later: the caller's answer to our OFFER), `items` (the
-/// caller's ITEMs), `custody`; then, when the caller wanted some of
-/// `outbound`, `return-items` and `return-custody`; and `bye`.
+/// caller's ITEMs), `custody`; then, at 0.2 and later, `return-items` and
+/// `return-custody` (even when the caller wanted none of `outbound`); and
+/// `bye`. The timeline also holds marks that are not phases: `progress`
+/// for each PROGRESS sent, and `end`.
 ///
 /// How the session ended is the report's [`SessionEnd`]: `Complete` when
 /// every step ran; `PeerError` or `SentError` after an ERROR either way; `LinkClosed` when the stream closes or
 /// [`LinkSignals::lost`] fires; `Preempted` when [`LinkSignals::preempt`]
 /// fires; `GuardTimeout` after the guard period with no peer message and
-/// no link progress; `Io` on a local store or write failure. Custody
+/// no link progress; `Io` on a local store failure or a link I/O error
+/// other than a broken pipe or reset (those end as `LinkClosed`). Custody
 /// already exchanged and partial items in the store are kept in every
 /// case, and the next session resumes from what the store holds (OCP-2).
 pub async fn respond_exchange<R, W>(
@@ -1975,7 +1980,9 @@ where
 /// Phases, as named in the report's `timeline` and in an end's `phase`:
 /// `hello` (our HELLO and OFFER, until the responder's HELLO), `want`
 /// (until its WANT), `items` (our ITEMs), `custody`, and at 0.2 and later
-/// `return-items` while the responder's items come in. The items are
+/// `return-items` while the responder's items come in. The timeline also
+/// holds marks that are not phases: `progress` for each PROGRESS sent, and
+/// `end`. The items are
 /// checked with [`check_items`] before any byte is sent (`Err` then); the
 /// session does not dial, so the stream must already be connected.
 ///
@@ -1983,7 +1990,8 @@ where
 /// every step ran; `PeerError` or `SentError` after an ERROR either way; `LinkClosed` when the stream closes or
 /// [`LinkSignals::lost`] fires; `Preempted` when [`LinkSignals::preempt`]
 /// fires; `GuardTimeout` after the guard period with no peer message and
-/// no link progress; `Io` on a local store or write failure. Custody
+/// no link progress; `Io` on a local store failure or a link I/O error
+/// other than a broken pipe or reset (those end as `LinkClosed`). Custody
 /// already exchanged and partial items in the store are kept in every
 /// case, and the next session resumes from what the store holds (OCP-2).
 pub async fn call_exchange<R, W>(
