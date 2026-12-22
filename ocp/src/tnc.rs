@@ -41,8 +41,10 @@ struct BufferState {
 /// command of a dial (so a caller's CALL keydowns before `CONNECTED` count,
 /// and so do those of attempts that failed before it), and at `LISTEN ON`,
 /// the floor for a responder (so its ACCEPT keydown counts). [`listen`]
-/// also starts a new count after each session's teardown, without a
-/// command. A failed dial's count is returned in [`Dial::Failed`] before
+/// and [`StationTnc::end_session`] start a new count right after each
+/// session's teardown instead, without a command, because Mercury may
+/// still be listening and a new call's ACCEPT can key before the next
+/// `LISTEN ON` goes out. A failed dial's count is returned in [`Dial::Failed`] before
 /// its `LISTEN ON` starts the next one. When an inbound call wins the race
 /// with our dial ([`Dial::Inbound`]), the count keeps our CALL keydowns, so
 /// that session's report includes them: they are real airtime, and they
@@ -245,6 +247,11 @@ impl Control {
     /// and the first `CONNECT` of a dial, start a new PTT count.
     pub async fn send(&mut self, cmd: &str) -> io::Result<()> {
         self.ptt.lock().command(cmd);
+        self.send_keeping_tx_count(cmd).await
+    }
+
+    /// [`Control::send`] without starting a new PTT count.
+    async fn send_keeping_tx_count(&mut self, cmd: &str) -> io::Result<()> {
         self.w.write_all(format!("{cmd}\r").as_bytes()).await
     }
 
@@ -746,10 +753,15 @@ impl StationTnc {
     /// again. An error means the data port could not be reopened.
     pub async fn end_session(&mut self, drain_limit: Duration) -> io::Result<()> {
         self.ctl.drain_and_disconnect(drain_limit).await;
+        // The next attempt's PTT count starts here, before the data port is
+        // reopened: after an inbound session Mercury is still listening, and
+        // a call that arrives meanwhile keys its ACCEPT before our LISTEN ON
+        // below, which therefore keeps the count (station #713).
+        self.ctl.restart_tx_count();
         drop(self.data.take());
         // open_data retries while Mercury still refuses (holds the old one).
         self.data = Some(open_data(self.port).await?);
-        self.ctl.send("LISTEN ON").await
+        self.ctl.send_keeping_tx_count("LISTEN ON").await
     }
 }
 
@@ -1999,6 +2011,35 @@ mod tests {
         let _ = listener.await;
         assert_eq!(keydowns, [2, 1], "ACCEPT + one, then ACCEPT only");
         fake.abort();
+    }
+
+    /// A call that arrives while `end_session` reopens the data port keys
+    /// its ACCEPT before our LISTEN ON: the new count keeps it, and has
+    /// none of the ended session's keydowns.
+    #[tokio::test]
+    async fn end_session_keeps_an_accept_keyed_while_the_data_port_reopens() {
+        use Step::*;
+        let (port, fake) = fake_ptt(
+            "DISCONNECT",
+            vec![
+                Say("PTT ON\rPTT OFF\rDISCONNECTED\r"),
+                // Inside open_data's 500 ms refusal check.
+                Wait(250),
+                Say("PTT ON\rPTT OFF\rBUFFER 1\r"),
+            ],
+        )
+        .await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        tnc.ctl.ptt.line("PTT ON");
+        tnc.ctl.ptt.line("PTT OFF");
+        tnc.end_session(ms(200)).await.expect("data port reopened");
+        tnc.ctl
+            .wait_line(|l| l == "BUFFER 1", Duration::from_secs(5))
+            .await
+            .expect("fake reported its lines");
+        assert_eq!(tnc.ctl.tx_time().keydowns, 1, "the new call's ACCEPT only");
+        drop(tnc);
+        fake.await.unwrap();
     }
 
     /// A TNC that sends no PTT line: `None` and no keydowns.
