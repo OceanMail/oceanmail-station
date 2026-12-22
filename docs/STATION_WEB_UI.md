@@ -307,7 +307,10 @@ or an admin gives some.
 
 Once signed in, the page shows **Mail accounts on this device**. Signed
 out, or with the device forgotten, the section is hidden and its list
-cleared: account screens stay locked.
+cleared: account screens stay locked. An answer that arrives after the
+session is gone (sign-out, Forget or a new sign-in while the request was in
+flight) is dropped, so it can't put the old device's accounts back on
+screen (station #718).
 
 - With no grant, it says so: account screens stay locked until an account
   is added.

@@ -234,6 +234,12 @@ async function signIn(record) {
   await showSession(tok.data.expires_at_unix);
 }
 
+// #718: an answer that arrives after sign-out, Forget or a new sign-in
+// belongs to a session that is gone. Each await below checks this and
+// drops the answer, so a late reply can't put the old device's accounts
+// back on screen.
+const stale = (token) => sessionStorage.getItem(TOKEN_KEY) !== token;
+
 async function showSession(expiresAt) {
   const token = sessionStorage.getItem(TOKEN_KEY);
   if (!token) {
@@ -244,6 +250,7 @@ async function showSession(expiresAt) {
     return;
   }
   const ctx = await call("GET", ROUTES.context, undefined, token);
+  if (stale(token)) return;
   if (ctx.status === 401) {
     sessionStorage.removeItem(TOKEN_KEY);
     return showSession();
@@ -284,6 +291,7 @@ async function showAccounts() {
   const token = sessionStorage.getItem(TOKEN_KEY);
   if (!token) return lockAccounts();
   const r = await call("GET", ROUTES.accounts, undefined, token);
+  if (stale(token)) return;
   if (r.status === 401) {
     sessionStorage.removeItem(TOKEN_KEY);
     lockAccounts();

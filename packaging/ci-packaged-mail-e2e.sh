@@ -19,7 +19,8 @@
 # (scripts/phase4i-mercury-docker-loop.sh), so the packaged oceanmail-mercury
 # and oceanmail-rigctld units are masked. No radio, no RF: this is not
 # on-air or product evidence. Custody is not delivery: the far mailbox is
-# checked directly.
+# checked directly. Before any mail, B's link is started once with a stub in
+# place of the pinned Mercury and must refuse it (TRN-2, station #727).
 #
 # Usage (on a Docker host, from the repo root):
 #   packaging/ci-packaged-mail-e2e.sh DEB_DIR EVIDENCE_DIR
@@ -200,6 +201,72 @@ for c in "$A" "$B"; do
         || fail "oceanmail-ocp.service in $c did not run the Mercury pin check at start"
 done
 printf 'PASS: packaged oceanmail-ocp services connected to the lab modem\n'
+
+section "TRN-2: the packaged link refuses a Mercury build that is not the pin"
+# Station #727: in B, /usr/bin/mercury becomes another build (a stub whose
+# -V names another version and git hash; any other call is the pinned
+# binary). The packaged Mercury unit is masked here, so only the link's
+# ExecStartPre runs it. The unit must fail there, and the journal must name
+# the found and the pinned version and hash. Then the pinned build is put
+# back and the link must start again before any mail step.
+STUB_VERSION=1.9.99
+STUB_GIT=0badc0de
+PIN_VERSION="$(sed -n 's/^version //p' "$REPO_ROOT/packaging/mercury-pin.txt")"
+PIN_GIT="$(sed -n 's/^git //p' "$REPO_ROOT/packaging/mercury-pin.txt")"
+if [ -z "$PIN_VERSION" ] || [ -z "$PIN_GIT" ]; then fail "no version or git line in packaging/mercury-pin.txt"; fi
+inb mv /usr/bin/mercury /usr/bin/mercury.pinned
+docker exec -i "$B" install -m 0755 /dev/stdin /usr/bin/mercury <<EOF
+#!/bin/sh
+# Lab stub (station #727): a Mercury build that is not the pin.
+if [ "\$1" = -V ]; then echo "Rhizomatica Mercury Version $STUB_VERSION (git $STUB_GIT)"; exit 0; fi
+exec /usr/bin/mercury.pinned "\$@"
+EOF
+REFUSE_SINCE="$(inb date +%s)"
+sleep 1 # the journal is read from the next second on
+# The start fails at ExecStartPre; Restart=always then keeps retrying it.
+if inb systemctl restart oceanmail-ocp.service 2>"$EV/mercury-check-refusal-restart.txt"; then
+    printf 'systemctl restart reported success; the journal decides below\n' >>"$EV/mercury-check-refusal-restart.txt"
+fi
+refused() {
+    inb journalctl -u oceanmail-ocp --since "@$REFUSE_SINCE" --no-pager -o cat \
+        | grep -F 'mercury-check: Mercury at /usr/bin/mercury is not the pinned build' \
+        | grep -F "version $STUB_VERSION (pinned $PIN_VERSION)" \
+        | grep -qF "git $STUB_GIT (pinned $PIN_GIT)"
+}
+wait_for 30 "oceanmail-ocp.service in B refused the stub Mercury build" refused
+inb journalctl -u oceanmail-ocp --since "@$REFUSE_SINCE" --no-pager -o short-precise \
+    >"$EV/mercury-check-refusal.txt" 2>&1
+cat "$EV/mercury-check-refusal.txt"
+grep -qF "version $STUB_VERSION (pinned $PIN_VERSION)" "$EV/mercury-check-refusal.txt" \
+    || fail "refusal does not name the found and the pinned version"
+grep -qF "git $STUB_GIT (pinned $PIN_GIT)" "$EV/mercury-check-refusal.txt" \
+    || fail "refusal does not name the found and the pinned git hash"
+grep -qF 'Control process exited, code=exited, status=1/FAILURE' "$EV/mercury-check-refusal.txt" \
+    || fail "oceanmail-ocp.service in B did not fail at ExecStartPre"
+if grep -qF ': listening' "$EV/mercury-check-refusal.txt"; then
+    fail "oceanmail-ocp in B started its link with a Mercury build that is not the pin"
+fi
+if inb systemctl is-active --quiet oceanmail-ocp.service; then
+    fail "oceanmail-ocp.service in B is active with a Mercury build that is not the pin"
+fi
+printf 'PASS: oceanmail-ocp.service refused Mercury %s (git %s), pinned %s (git %s)\n' \
+    "$STUB_VERSION" "$STUB_GIT" "$PIN_VERSION" "$PIN_GIT"
+inb mv -f /usr/bin/mercury.pinned /usr/bin/mercury
+RESTORE_SINCE="$(inb date +%s)"
+sleep 1
+inb systemctl reset-failed oceanmail-ocp.service || true
+inb systemctl restart oceanmail-ocp.service
+# Cally's note on #727: the restarted unit must be active before any mail
+# step, so a refusal that sticks fails here and not later.
+wait_for 30 "oceanmail-ocp.service in B active again with the pinned Mercury" \
+    inb systemctl is-active --quiet oceanmail-ocp.service
+wait_for 60 "oceanmail-ocp in B listening again with the pinned Mercury" inb sh -c \
+    "journalctl -u oceanmail-ocp --since @$RESTORE_SINCE --no-pager -o cat | grep -q ': listening'"
+inb sh -c "journalctl -u oceanmail-ocp --since @$RESTORE_SINCE --no-pager -o cat | grep -q 'matches the pin'" \
+    || fail "oceanmail-ocp.service in B did not run the Mercury pin check on restart"
+inb oceanmail-ocp mercury-check /usr/bin/mercury >>"$EV/mercury-check-refusal.txt" \
+    || fail "the pinned Mercury in B no longer matches packaging/mercury-pin.txt"
+printf 'PASS: with the pinned Mercury back, oceanmail-ocp.service in B started again\n'
 
 # One TNC client per Station answers and places calls. Each session's end
 # is logged as "teardown:"; wait until every CONNECTED has its teardown.
