@@ -147,10 +147,13 @@
 //! oceanmail-ocp state-check --state-db PATH
 //!     Station #644: whether the link's scheduler state in the Station
 //!     state database reads back, without changing it (opened read-only).
-//!     One line on stdout. Exit 0 readable, or nothing stored yet; 1 the
-//!     state can't be read back, so `station --state-db` places no calls of
-//!     its own; 2 the database can't be opened. oceanmail-station-doctor
-//!     runs it when OCP_OPTS names --state-db.
+//!     One line on stdout, then (station #733) one on the airtime ledger:
+//!     `airtime: today placed Ns, answered Ns`, `airtime: none yet` or
+//!     `airtime: refused (REASON)`. Exit 0 both read (or nothing stored
+//!     yet); 1 the scheduler state can't be read back, so `station
+//!     --state-db` places no calls of its own, or the ledger is refused, so
+//!     the link does not start; 2 the database can't be opened.
+//!     oceanmail-station-doctor runs it when OCP_OPTS names --state-db.
 //!
 //! oceanmail-ocp mercury-check [MERCURY]   (default /usr/bin/mercury)
 //!     Station #205: compare the Mercury binary with the Station's pin
@@ -184,7 +187,7 @@ use oceanmail_station::ocp::{
     wire::{self, Fingerprint},
 };
 use oceanmail_station::ocp_airtime::{
-    utc_day, Airtime, AirtimeLedger, CallLease, DIAL_ATTEMPT_LIMIT,
+    check_ledger, utc_day, Airtime, AirtimeLedger, CallLease, LedgerCheck, DIAL_ATTEMPT_LIMIT,
 };
 use oceanmail_station::ocp_scheduler::{
     check_store, CallGate, CallOutcome, OcpScheduler, StoreCheck,
@@ -4834,12 +4837,13 @@ fn record_call(
 }
 
 /// `state-check --state-db PATH` (station #644): one line on whether the
-/// link's scheduler state reads back, for `oceanmail-station-doctor`.
-/// Read-only. Exit 0 readable (or nothing stored yet), 1 refused (the link
-/// places no automatic calls), 2 the database can't be opened.
+/// link's scheduler state reads back, and one on its airtime ledger
+/// (station #733), for `oceanmail-station-doctor`. Read-only. Exit 0 both
+/// readable (or nothing stored yet), 1 either refused (no automatic calls,
+/// or no start), 2 the database can't be opened.
 fn do_state_check(a: &Args) -> Result<u8, String> {
     let db = a.req("state-db")?;
-    Ok(match check_store(Path::new(db)) {
+    let scheduler = match check_store(Path::new(db)) {
         Ok(StoreCheck::Readable {
             routes,
             backing_off,
@@ -4859,9 +4863,30 @@ fn do_state_check(a: &Args) -> Result<u8, String> {
         }
         Err(e) => {
             println!("cannot open {db}: {e}");
-            2
+            return Ok(2);
         }
-    })
+    };
+    // The airtime ledger (station #733): the link doesn't start on one it
+    // refuses, so that is a refusal too.
+    let ledger = match check_ledger(Path::new(db), today_utc()) {
+        Ok(LedgerCheck::Readable(day)) => {
+            println!("airtime: {}", day.summary());
+            0
+        }
+        Ok(LedgerCheck::NoTable) => {
+            println!("airtime: none yet");
+            0
+        }
+        Ok(LedgerCheck::Refused { reason }) => {
+            println!("airtime: refused ({reason})");
+            1
+        }
+        Err(e) => {
+            println!("cannot open {db}: {e}");
+            return Ok(2);
+        }
+    };
+    Ok(scheduler.max(ledger))
 }
 
 /// Open route admission for `--state-db PATH` (station #625). Off without
