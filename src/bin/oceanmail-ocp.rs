@@ -1801,7 +1801,8 @@ impl DeliveryPolicy {
     /// domain is relay work from that domain's Station. A null sender, a
     /// sender without a valid domain, or an envelope that can't be read has
     /// no account binding. As for recipients, `%` or `!` in the local part
-    /// routes elsewhere, so such a sender is not a local account.
+    /// routes elsewhere, so such a sender in a local domain is not a local
+    /// account: it has no account binding either.
     fn sender_class(&self, envelope: Envelope) -> SenderClass {
         let Envelope::Known(sender, _) = envelope else {
             return SenderClass::Unbound;
@@ -1810,12 +1811,17 @@ impl DeliveryPolicy {
             return SenderClass::Unbound;
         };
         let local_part = sender.rsplit_once('@').map_or("", |(l, _)| l);
-        if !local_part.contains(['%', '!']) && self.local.contains(&domain) {
-            SenderClass::Local {
+        match (
+            self.local.contains(&domain),
+            local_part.contains(['%', '!']),
+        ) {
+            (true, false) => SenderClass::Local {
                 account: sender.to_ascii_lowercase(),
-            }
-        } else {
-            SenderClass::Relay { domain }
+            },
+            // One of our own domains, routed on elsewhere: neither an
+            // account here nor another Station's relay work (N2 on #737).
+            (true, true) => SenderClass::Unbound,
+            (false, _) => SenderClass::Relay { domain },
         }
     }
 
@@ -7694,11 +7700,14 @@ mod handoff_evidence_tests {
                     domain: "c.test".into()
                 }
             );
-            // Routed on elsewhere: not one of this Station's accounts.
+            // One of our domains, routed on elsewhere: no account binding.
+            assert_eq!(known("a%c.test@b.test"), SenderClass::Unbound);
+            assert_eq!(known("c.test!a@B.test"), SenderClass::Unbound);
+            // Another Station's domain stays that Station's relay work.
             assert_eq!(
-                known("a%c.test@b.test"),
+                known("a%b.test@c.test"),
                 SenderClass::Relay {
-                    domain: "b.test".into()
+                    domain: "c.test".into()
                 }
             );
             assert_eq!(known("<>"), SenderClass::Unbound);

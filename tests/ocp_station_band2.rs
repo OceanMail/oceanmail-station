@@ -144,6 +144,20 @@ impl Station {
     fn log(&self) -> String {
         self.stderr.lock().unwrap().clone()
     }
+
+    /// The log once it holds `want`, or after 10 s, whichever is first:
+    /// the station writes a line before the test's reader thread takes it
+    /// from the pipe (B1 on #737).
+    fn log_with(&self, want: &str) -> String {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = self.log();
+            if log.contains(want) || std::time::Instant::now() >= end {
+                return log;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 impl Drop for Station {
@@ -265,15 +279,13 @@ fn two_accounts_with_backlog_share_a_call() {
         "{}",
         s.log()
     );
-    let log = s.log();
-    assert!(
-        log.contains("band 2 selection: on, up to 4 item(s) per call, 30s teardown reserve"),
-        "{log}"
-    );
-    assert!(
-        log.contains("call peerb: band 2 offers 4 of 6 queued"),
-        "{log}"
-    );
+    for want in [
+        "band 2 selection: on, up to 4 item(s) per call, 30s teardown reserve",
+        "call peerb: band 2 offers 4 of 6 queued",
+    ] {
+        let log = s.log_with(want);
+        assert!(log.contains(want), "{log}");
+    }
     drop(s);
     // Both accounts were charged, in the state database, one scope each
     // however the address was spelt.
