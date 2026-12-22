@@ -313,6 +313,11 @@ process.stdout.write(JSON.stringify({
   never: ctx.radioState(link({ last_error: "refused" }), now),
   waiting: ctx.radioState(link({}), now),
   unconfigured: ctx.radioState({ radio: { rigctld_address: null } }, now),
+  stopped: ctx.radioState(link({ last_snapshot: snap, stale: true }), now),
+  stoppedNever: ctx.radioState(link({ stale: true }), now),
+  sayStopped: ctx.radioAnnouncement(link({ last_snapshot: snap, stale: true })),
+  sayStoppedNever: ctx.radioAnnouncement(link({ stale: true })),
+  bar: ctx.barText("radio", { state: "stale", value: "14.105 MHz USB RX" }, now),
 }));
 "#;
         let Some(out) = run_app_js_in_node(HARNESS) else {
@@ -343,6 +348,27 @@ process.stdout.write(JSON.stringify({
             state("unconfigured"),
             ("empty".into(), "Radio not configured".into())
         );
+        // Station #635: a stopped observer (stale, no failure) is STALE too.
+        assert_eq!(
+            state("stopped"),
+            ("stale".into(), format!("Last heard 7 min ago: {reading}"))
+        );
+        assert_eq!(
+            state("stoppedNever"),
+            (
+                "stale".into(),
+                "Radio observer stopped: no poll result".into()
+            )
+        );
+        assert_eq!(
+            out["sayStopped"],
+            "Radio observer stopped; last reading 14.105 MHz, USB, PTT RX (not transmitting) is stale"
+        );
+        assert_eq!(
+            out["sayStoppedNever"],
+            "Radio observer stopped: no poll result"
+        );
+        assert_eq!(out["bar"], "14.105 MHz USB RX (observer stale)");
         // The STALE tag and its styles exist for every place the kind lands.
         assert!(APP_JS.contains(r#"stale: msg("STALE")"#));
         for class in [".tag-stale", ".tile-stale", ".cell-stale"] {

@@ -51,6 +51,11 @@ pub fn mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
     mail_item_with(MAIL_MAGIC, sender, rcpts, message)
 }
 
+/// Build a mail item with version line `magic` ([`MAIL_MAGIC`], or
+/// [`MAIL_MAGIC_XZ`] when `body` is already one xz stream). `body` is copied
+/// as given. Nothing is checked here: the caller checks the envelope with
+/// [`addr_ok`] first, since an address with a newline would break the
+/// header. `sender` "" or "<>" is the null sender.
 pub fn mail_item_with(magic: &str, sender: &str, rcpts: &[String], body: &[u8]) -> Vec<u8> {
     let sender = if sender.is_empty() { "<>" } else { sender };
     let mut out = format!("{magic}\nfrom {sender}\n");
@@ -242,6 +247,102 @@ pub fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, MailItemError> {
 /// builds give. The version line must match exactly: any other version,
 /// spelling or spacing is refused before the rest of the item is read.
 pub fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, MailItemError> {
+    let (sender, rcpts, compressed, body) = envelope(item, newest)?;
+    let msg = if compressed {
+        Cow::Owned(xz_decompress(body, MAX_MAIL_BYTES)?)
+    } else {
+        Cow::Borrowed(body)
+    };
+    Ok((sender, rcpts, msg))
+}
+
+/// Longest message header `message_head` decompresses from a version 2 item
+/// (station #665): far more than any real header block, and a bounded cost
+/// for a record that needs only the Message-ID.
+pub const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// The message header block of a mail item: the message up to and including
+/// its first empty line (a line that is empty once a trailing CR is
+/// dropped), or the whole message when it has none. The envelope is checked
+/// as `parse_mail_item` checks it. A version 2 message is decompressed only
+/// that far, and an error past `cap` bytes; a version 1 message is borrowed.
+/// Bytes after the header are never decoded, so a version 2 stream that is
+/// broken after the header, or whose check fails, is not detected here:
+/// `parse_mail_item` reads the whole item (station #226 N3).
+pub fn message_head(item: &[u8], cap: usize) -> Result<Cow<'_, [u8]>, MailItemError> {
+    let (_, _, compressed, body) = envelope(item, MAIL_VERSION_NEWEST)?;
+    Ok(if compressed {
+        Cow::Owned(xz_decompress_head(body, cap)?)
+    } else {
+        Cow::Borrowed(&body[..header_end(body).unwrap_or(body.len())])
+    })
+}
+
+/// End (exclusive) of the first empty line of `msg`, if a whole one is there.
+fn header_end(msg: &[u8]) -> Option<usize> {
+    let mut start = 0;
+    for (i, &b) in msg.iter().enumerate() {
+        if b == b'\n' {
+            if matches!(&msg[start..i], b"" | b"\r") {
+                return Some(i + 1);
+            }
+            start = i + 1;
+        }
+    }
+    None
+}
+
+/// `xz_decompress` that stops at the end of the message header: the output
+/// is decoded in steps of at most `HEAD_STEP` bytes and cut after its first
+/// empty line. A stream that ends first gives the whole message. More than
+/// `cap` bytes without an empty line is `XzError::TooLarge`. Unlike
+/// `xz_decompress`, bytes after the header are not decoded and the stream's
+/// check is not verified when the header ends first.
+pub fn xz_decompress_head(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
+    use liblzma::stream::{Action, Status, Stream};
+    const HEAD_STEP: usize = 4 * 1024;
+    let mut s = Stream::new_stream_decoder(XZ_DECODER_MEMLIMIT, 0).map_err(xz_error)?;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        if let Some(end) = header_end(&out) {
+            out.truncate(end);
+            return Ok(out);
+        }
+        if out.len() > cap {
+            return Err(XzError::TooLarge(cap));
+        }
+        if out.len() == out.capacity() {
+            out.reserve_exact(HEAD_STEP.min(cap + 1 - out.len()));
+        }
+        let consumed = s.total_in() as usize;
+        let status = s
+            .process_vec(&body[consumed..], &mut out, Action::Finish)
+            .map_err(xz_error)?;
+        match status {
+            Status::StreamEnd => {
+                if let Some(end) = header_end(&out) {
+                    out.truncate(end);
+                    return Ok(out);
+                }
+                if out.len() > cap {
+                    return Err(XzError::TooLarge(cap));
+                }
+                return if s.total_in() as usize == body.len() {
+                    Ok(out)
+                } else {
+                    Err(XzError::Bad("bytes after the xz stream".into()))
+                };
+            }
+            Status::MemNeeded => return Err(XzError::Bad("truncated xz stream".into())),
+            Status::Ok | Status::GetCheck => {}
+        }
+    }
+}
+
+/// The envelope of a mail item: sender, recipients, whether the message is
+/// compressed (version 2), and the message bytes as stored.
+#[allow(clippy::type_complexity)]
+fn envelope(item: &[u8], newest: u8) -> Result<(String, Vec<String>, bool, &[u8]), MailItemError> {
     let end = item
         .windows(2)
         .position(|w| w == b"\n\n")
@@ -275,13 +376,7 @@ pub fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, Mai
     if let Some(r) = rcpts.iter().find(|r| !addr_ok(r)) {
         return Err(format!("bad recipient {r:?}").into());
     }
-    let body = &item[end + 2..];
-    let msg = if compressed {
-        Cow::Owned(xz_decompress(body, MAX_MAIL_BYTES)?)
-    } else {
-        Cow::Borrowed(body)
-    };
-    Ok((sender, rcpts, msg))
+    Ok((sender, rcpts, compressed, &item[end + 2..]))
 }
 
 #[cfg(test)]
