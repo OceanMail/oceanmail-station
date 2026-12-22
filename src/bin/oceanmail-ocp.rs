@@ -4236,14 +4236,19 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             _ = stop.requested() => {
                                 // A CONNECT may be in flight: take it down.
                                 stop.disconnect(&mut t, Duration::ZERO).await;
-                                meter(airtime.as_ref(), Airtime::Placed, &peer, placed.elapsed());
+                                meter(airtime.as_ref(), Airtime::Placed, &peer, Spent::since(placed));
                                 break 'tnc;
                             }
                         };
                         if !matches!(dialled, Ok(tnc::Dial::Connected)) {
                             // The dial so far was ours; an inbound call that
                             // won the race is metered as answered below.
-                            meter(airtime.as_ref(), Airtime::Placed, &peer, placed.elapsed());
+                            meter(
+                                airtime.as_ref(),
+                                Airtime::Placed,
+                                &peer,
+                                Spent::since(placed),
+                            );
                         }
                         match dialled {
                             Ok(tnc::Dial::Connected) => {}
@@ -4295,7 +4300,12 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         if stop.reason().is_some() {
                             // Connected just as the stop came: start nothing.
                             stop.disconnect(&mut t, Duration::ZERO).await;
-                            meter(airtime.as_ref(), Airtime::Placed, &peer, placed.elapsed());
+                            meter(
+                                airtime.as_ref(),
+                                Airtime::Placed,
+                                &peer,
+                                Spent::since(placed),
+                            );
                             break 'tnc;
                         }
                         // D5 on #21: a dial that used up the lease starts
@@ -4332,8 +4342,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             // (D5).
                             stop.end_session(&mut t, Duration::from_secs(7200)).await
                         };
-                        let spent = placed.elapsed();
-                        if let Some(over) = lease.as_ref().and_then(|l| l.overrun(spent)) {
+                        let spent = Spent::since(placed);
+                        if let Some(over) = lease.as_ref().and_then(|l| l.overrun(spent.took)) {
                             log(
                                 "station",
                                 &format!(
@@ -4535,10 +4545,10 @@ async fn answer(
     peer: &str,
     last_call: &mut HashMap<String, std::time::Instant>,
     stop: &Stop,
-) -> (Duration, Result<(), ()>) {
+) -> (Spent, Result<(), ()>) {
     let started = Instant::now();
     let r = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
-    let spent = started.elapsed();
+    let spent = Spent::since(started);
     if r.is_ok() {
         spool.deliver_pending(store).await;
     }
@@ -4792,21 +4802,38 @@ fn today_utc() -> i64 {
     utc_day(now_unix_ms().div_euclid(1000))
 }
 
-/// Add a placed call or answered session that ended just now to the
-/// airtime ledger (split at UTC midnight), and log the day's totals. A failed save is logged; airtime is never a reason to
-/// refuse or cut a call.
-fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Duration) {
+/// Time on the link and when it ended, taken together at the end of
+/// teardown, so a hand-off after it moves neither (station #643).
+#[derive(Clone, Copy)]
+struct Spent {
+    took: Duration,
+    ended_unix_ms: i64,
+}
+
+impl Spent {
+    fn since(started: Instant) -> Self {
+        Spent {
+            took: started.elapsed(),
+            ended_unix_ms: now_unix_ms(),
+        }
+    }
+}
+
+/// Add a placed call or answered session to the airtime ledger (split at
+/// UTC midnight, by when it ended), and log the day's totals. A failed
+/// save is logged; airtime is never a reason to refuse or cut a call.
+fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
     let Some(m) = m else { return };
     let what = match kind {
         Airtime::Placed => "placed call",
         Airtime::Answered => "answered",
     };
-    match m.ledger.add_ending(now_unix_ms(), kind, spent) {
+    match m.ledger.add_ending(spent.ended_unix_ms, kind, spent.took) {
         Ok(day) => log(
             "station",
             &format!(
                 "airtime: {what} {peer} {}s; {}",
-                spent.as_secs(),
+                spent.took.as_secs(),
                 day.summary()
             ),
         ),
