@@ -2,6 +2,10 @@
 //! each call it places (station #625, slice 1 of #21). Real process against
 //! a fake Mercury TNC on loopback (control port P, data port P+1) that never
 //! connects a call: every `CONNECT` gets `DISCONNECTED`. No modem, no radio.
+//!
+//! The same database holds the lease per call and the airtime ledger
+//! (station #643, slice 2): placed calls and answered sessions are metered
+//! there, and a dial that uses up the lease starts no session.
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -26,6 +30,13 @@ struct FakeTnc {
 }
 
 fn fake_tnc() -> FakeTnc {
+    fake_tnc_with(false)
+}
+
+/// With `late_connect`, the first `CONNECT` gets no answer at all and the
+/// second gets `CONNECTED testa peerb`: a dial that connects only on its
+/// second attempt.
+fn fake_tnc_with(late_connect: bool) -> FakeTnc {
     let (ctl, data) = loop {
         let ctl = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = ctl.local_addr().unwrap().port();
@@ -54,6 +65,7 @@ fn fake_tnc() -> FakeTnc {
             thread::spawn(move || {
                 let mut r = BufReader::new(s);
                 let mut buf = Vec::new();
+                let mut connects = 0;
                 while r
                     .read_until(b'\r', &mut buf)
                     .map(|n| n > 0)
@@ -61,9 +73,17 @@ fn fake_tnc() -> FakeTnc {
                 {
                     let line = String::from_utf8_lossy(&buf).trim().to_string();
                     buf.clear();
-                    if line.starts_with("CONNECT ") || line == "DISCONNECT" {
-                        let _ = w.write_all(b"DISCONNECTED\r");
+                    if line.starts_with("CONNECT ") {
+                        connects += 1;
                     }
+                    let reply: &[u8] = match (late_connect, connects) {
+                        _ if line == "DISCONNECT" => b"DISCONNECTED\r",
+                        _ if !line.starts_with("CONNECT ") => b"",
+                        (true, 1) => b"",
+                        (true, 2) => b"CONNECTED testa peerb 2300\r",
+                        _ => b"DISCONNECTED\r",
+                    };
+                    let _ = w.write_all(reply);
                     let _ = line_tx.send(line);
                 }
             });
@@ -156,21 +176,40 @@ fn spool(tag: &str) -> PathBuf {
 /// pulls, with `--state-db db` when given. Route backoff settings are the
 /// defaults (60 s base), longer than any test here waits.
 fn spawn(root: &Path, port: u16, db: Option<&Path>) -> Station {
+    spawn_with(root, port, db, 1, &[])
+}
+
+/// [`spawn`] with `attempts` dial attempts per call and extra policy
+/// settings in the environment. Lease settings are the defaults unless
+/// `env` sets them.
+fn spawn_with(
+    root: &Path,
+    port: u16,
+    db: Option<&Path>,
+    attempts: u32,
+    env: &[(&str, &str)],
+) -> Station {
     let mut cmd = Command::new(BIN);
     cmd.args(["station", "--spool"])
         .arg(root)
         .args(["--mycall", "testa", "--tnc-port"])
         .arg(port.to_string())
-        .args(["--poll-s", "1", "--pull-s", "0", "--connect-attempts", "1"])
+        .args(["--poll-s", "1", "--pull-s", "0", "--connect-attempts"])
+        .arg(attempts.to_string())
         .args(["--stop-grace-s", "1", "--sendmail", "/bin/false"]);
     if let Some(db) = db {
         cmd.arg("--state-db").arg(db);
     }
-    let mut child = cmd
-        .env("OCEANMAIL_LAB_MODE", "1")
+    cmd.env("OCEANMAIL_LAB_MODE", "1")
         .env_remove("OCEANMAIL_TNC_HOST")
         .env_remove("OCEANMAIL_ROUTE_BACKOFF_BASE_SECS")
         .env_remove("OCEANMAIL_ROUTE_BACKOFF_CAP_SECS")
+        .env_remove("OCEANMAIL_LEASE_SECS")
+        .env_remove("OCEANMAIL_LEASE_CONTROL_CAP_SECS");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -264,8 +303,9 @@ fn a_failed_dial_backs_off_and_a_restart_keeps_it() {
 }
 
 /// The responder side of a session runs: the caller's HELLO and an empty
-/// OFFER go in, the station's HELLO comes back.
-fn answers_a_call(tnc: &FakeTnc) {
+/// OFFER go in, the station's HELLO comes back. Gives the control
+/// connection back, so the caller can hang up.
+fn answers_a_call(tnc: &FakeTnc) -> TcpStream {
     let mut ctl = tnc
         .control
         .recv_timeout(Duration::from_secs(10))
@@ -291,6 +331,7 @@ fn answers_a_call(tnc: &FakeTnc) {
     data.read_exact(&mut first)
         .expect("station answered the caller's first flight");
     assert_eq!(first[0], wire::HELLO, "the responder's first frame");
+    ctl
 }
 
 #[test]
@@ -319,7 +360,7 @@ fn an_unreadable_store_places_no_calls_and_still_answers() {
         "{}",
         s.log()
     );
-    answers_a_call(&tnc);
+    let _ = answers_a_call(&tnc);
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -341,6 +382,125 @@ fn a_state_db_that_cannot_be_opened_stops_start_up() {
     assert!(!status.success());
     thread::sleep(Duration::from_millis(100));
     assert!(s.log().contains("--state-db"), "{}", s.log());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `(placed_ms, answered_ms, days)` over the airtime ledger.
+fn airtime(db: &Path) -> (i64, i64, i64) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT COALESCE(SUM(placed_ms), 0), COALESCE(SUM(answered_ms), 0), COUNT(*) \
+             FROM ocp_airtime",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_placed_call_and_an_answered_session_are_metered_and_a_restart_keeps_them() {
+    let root = spool("airtime");
+    let db = root.join("station.db");
+    let tnc = fake_tnc();
+    let s = spawn(&root, tnc.port, Some(&db));
+    assert!(
+        s.wait_log("airtime: placed call peerb", Duration::from_secs(10)),
+        "the failed dial is metered\n{}",
+        s.log()
+    );
+    assert!(
+        s.log()
+            .contains("lease per call: on, 600s per placed call, dial attempts up to 120s"),
+        "{}",
+        s.log()
+    );
+    // peerb now backs off, so the next call is one it places to us.
+    let mut ctl = answers_a_call(&tnc);
+    thread::sleep(Duration::from_millis(1200));
+    ctl.write_all(b"DISCONNECTED\r").unwrap();
+    assert!(
+        s.wait_log("airtime: answered peerb 1s", Duration::from_secs(10)),
+        "{}",
+        s.log()
+    );
+    drop(s);
+    let (_placed, answered, days) = airtime(&db);
+    assert_eq!(days, 1, "one row for today");
+    assert!(answered >= 1000, "{answered} ms answered");
+
+    // A new process on the same database starts from the day's totals.
+    let tnc = fake_tnc();
+    let s = spawn(&root, tnc.port, Some(&db));
+    assert!(
+        s.wait_log(
+            "airtime today placed 0s, answered 1s",
+            Duration::from_secs(10)
+        ),
+        "{}",
+        s.log()
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn without_state_db_nothing_is_metered() {
+    let root = spool("airtime-off");
+    let tnc = fake_tnc();
+    let s = spawn(&root, tnc.port, None);
+    assert!(tnc.first_connect(Duration::from_secs(10)), "{}", s.log());
+    assert!(
+        s.wait_log("call peerb: no session", Duration::from_secs(10)),
+        "{}",
+        s.log()
+    );
+    let log = s.log();
+    assert!(log.contains("lease per call: off (no --state-db)"), "{log}");
+    assert!(!log.contains("airtime:"), "{log}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_dial_stops_when_it_has_used_up_the_lease() {
+    let root = spool("lease");
+    let db = root.join("station.db");
+    let tnc = fake_tnc_with(true);
+    // A 1 s lease and 3 attempts: the first attempt waits the whole 1 s
+    // and no second CONNECT is sent, so the peer that would answer the
+    // second is never connected and then dropped (#677 review C2).
+    let s = spawn_with(
+        &root,
+        tnc.port,
+        Some(&db),
+        3,
+        &[
+            ("OCEANMAIL_LEASE_SECS", "1"),
+            ("OCEANMAIL_LEASE_CONTROL_CAP_SECS", "1"),
+        ],
+    );
+    assert!(tnc.first_connect(Duration::from_secs(10)), "{}", s.log());
+    assert!(
+        s.wait_log(
+            "call peerb: no session (the dial used up the lease)",
+            Duration::from_secs(10)
+        ),
+        "{}",
+        s.log()
+    );
+    assert_eq!(
+        tnc.connects_within(Duration::from_secs(3)),
+        0,
+        "no second attempt, then backing off\n{}",
+        s.log()
+    );
+    let log = s.log();
+    assert!(log.contains("dial attempts up to 1s"), "{log}");
+    assert!(log.contains("airtime: placed call peerb 1s"), "{log}");
+    assert!(!log.contains("call peerb: rc="), "a session ran\n{log}");
+    assert!(log.contains("call peerb: backing off"), "{log}");
+    drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }
 
