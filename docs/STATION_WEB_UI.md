@@ -29,7 +29,7 @@ carry the same REAL / EMPTY / NOT YET / UNAVAILABLE marks and the same
 wording as the detail views, so the Grid tile reads `last custody record
 HH:MMZ` with "Not proof of contact". **Needs attention** lists what the same
 reads flag: a route that did not answer, a failing or stale queue observer,
-a radio poll error, OCP link warnings, storage that is not production-ready
+a radio poll error or a stopped radio observer, OCP link warnings, storage that is not production-ready
 and any status indicator in the `failing` or `stale` state, each linking to
 where to look.
 An empty list means only that these checks found nothing.
@@ -201,7 +201,7 @@ indicator has a `state`: `observed`, `no_record`, `not_configured`,
 | Indicator | Source | Notes |
 |---|---|---|
 | Internet | none | No reachability observer exists. The Station contacts no outside host; the bar shows NOT YET. |
-| Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. After a failed poll the views show the kept reading as STALE with its age (below). |
+| Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. After a failed poll the views show the kept reading as STALE with its age (below). So do they when the observer has stopped (`stale` on the link route: no successful poll for over three intervals and no failure recorded, station #635); the status bar then reads `READING (observer stale)`. |
 | Grid | newest record in the OCP spool's `custody-received.jsonl` / `custody-given.jsonl` | A named **proxy** (`ocp_spool_latest_custody_proxy`), any custody status; shown as `last custody record HH:MMZ`, or `not reported`. Not proof of contact. Hand-off to Postfix is local and does not count. GRID/CONTROL peer observation is not implemented. |
 | Queued | background Postfix queue observer | Count at the last successful poll; the route never runs `postqueue` itself. `failing` after a failed poll (`N (observer failing)`); `stale` when the observer has had no successful poll for over three poll intervals and has not reported a failure, so it may be stuck (`N (observer stale)`, station #627). The Overview's Queue observer panel and the Watch cell show the same case as STALE. |
 
