@@ -40,7 +40,13 @@ struct BufferState {
 /// The count covers one attempt: it starts again at the first `CONNECT`
 /// command of a dial (so a caller's CALL keydowns before `CONNECTED` count,
 /// and so do those of attempts that failed before it), and at `LISTEN ON`,
-/// the floor for a responder (so its ACCEPT keydown counts). A `PTT ON`
+/// the floor for a responder (so its ACCEPT keydown counts). [`listen`]
+/// also starts a new count after each session's teardown, without a
+/// command. A failed dial's count is returned in [`Dial::Failed`] before
+/// its `LISTEN ON` starts the next one. When an inbound call wins the race
+/// with our dial ([`Dial::Inbound`]), the count keeps our CALL keydowns, so
+/// that session's report includes them: they are real airtime, and they
+/// are in no other figure, so count them once. A `PTT ON`
 /// still open at `DISCONNECTED` is closed then. A lost line is never
 /// guessed: a `PTT OFF` with no `PTT ON` adds a keydown and no time, and a
 /// second `PTT ON` adds a keydown and the time is counted from it (the
@@ -246,6 +252,12 @@ impl Control {
     /// PTT lines (station #713): see [`PttMeter::tx_time`].
     pub fn tx_time(&self) -> TxTime {
         self.ptt.tx_time()
+    }
+
+    /// Start a new PTT count without sending anything to the TNC: for a
+    /// responder that keeps listening between sessions (station #713).
+    pub fn restart_tx_count(&self) {
+        self.ptt.lock().restart(false);
     }
 
     /// Wait for a line matching `pred`. `None` on timeout or when the
@@ -554,6 +566,10 @@ where
                     ctl.wait_disconnected(Duration::from_secs(120)).await;
                 }
                 drop(old);
+                // The next inbound session's count starts here, with no
+                // LISTEN ON sent (station #713): its ACCEPT keydown counts,
+                // this session's keydowns don't.
+                ctl.restart_tx_count();
                 // Mercury may refuse a new data connection until it has
                 // dropped the old one; open_data retries that.
                 match open_data(port).await {
@@ -588,8 +604,10 @@ pub enum Dial {
     Connected,
     /// Another station's call arrived first; carries its call sign.
     Inbound(String),
-    /// Every attempt failed; no session.
-    Failed,
+    /// Every attempt failed; no session. Carries the dial's own TX time
+    /// from the PTT lines (station #713), read before `dial` listens again:
+    /// the CALLs of a failed dial are airtime too.
+    Failed(TxTime),
 }
 
 /// What [`StationTnc::next_event`] saw.
@@ -710,8 +728,10 @@ impl StationTnc {
                 break;
             }
         }
+        // Read the dial's TX before LISTEN ON starts a new count.
+        let tx = self.ctl.tx_time();
         self.ctl.send("LISTEN ON").await?;
-        Ok(Dial::Failed)
+        Ok(Dial::Failed(tx))
     }
 
     /// The data stream of the current session.
@@ -1019,7 +1039,7 @@ mod tests {
         let (port, fake) = fake_station(vec!["DISCONNECTED\r"; 5]).await;
         let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
         let got = tnc.dial("TESTB", 3, Duration::from_secs(5)).await.unwrap();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         drop(tnc);
         let log = fake.await.unwrap();
         assert_eq!(
@@ -1042,7 +1062,7 @@ mod tests {
         let (port, fake) = fake_station(vec!["DISCONNECTED\r"; 3]).await;
         let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
         let got = tnc.dial("TESTB", 0, Duration::from_secs(5)).await.unwrap();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         drop(tnc);
         assert_eq!(connects(&fake.await.unwrap()), 1);
     }
@@ -1057,7 +1077,7 @@ mod tests {
         let t0 = Instant::now();
         let got = tnc.dial("TESTB", 2, limit).await.unwrap();
         let took = t0.elapsed();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         assert!(took >= limit * 2, "returned early: {took:?}");
         assert!(took < Duration::from_secs(5), "ignored limit: {took:?}");
         drop(tnc);
@@ -1077,7 +1097,7 @@ mod tests {
         let limit = Duration::from_millis(300);
         let t0 = Instant::now();
         let got = tnc.dial("TESTB", 1, limit).await.unwrap();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         assert!(t0.elapsed() >= limit);
         drop(tnc);
         assert_eq!(connects(&fake.await.unwrap()), 1);
@@ -1894,6 +1914,91 @@ mod tests {
         assert_eq!(signals.ptt.expect("meter").tx_time(), tnc.ctl.tx_time());
         drop(tnc);
         fake.await.unwrap();
+    }
+
+    /// A dial whose CALLs key and never connect returns its TX in
+    /// `Dial::Failed`, read before its LISTEN ON starts a new count.
+    #[tokio::test]
+    async fn failed_dial_returns_its_tx() {
+        let (port, fake) = fake_station(vec!["PTT ON\rPTT OFF\rDISCONNECTED\r"; 2]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let got = tnc.dial("TESTB", 2, Duration::from_secs(5)).await.unwrap();
+        let Dial::Failed(tx) = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(tx.keydowns, 2, "both attempts' CALLs");
+        assert!(tx.tx_ms.is_some());
+        // LISTEN ON then started a new count.
+        assert_eq!(
+            tnc.ctl.tx_time(),
+            TxTime {
+                tx_ms: Some(0),
+                keydowns: 0
+            }
+        );
+        drop(tnc);
+        fake.await.unwrap();
+    }
+
+    /// `listen` with two inbound sessions on one control connection: each
+    /// report counts only its own keydowns, ACCEPT included, and not the
+    /// first session's teardown.
+    #[tokio::test]
+    async fn listen_starts_a_new_tx_count_for_each_inbound_session() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let mut held = vec![data_l.accept().await.unwrap().0];
+            let mut control = tokio::io::BufReader::new(c);
+            assert_eq!(read_cmd(&mut control).await.unwrap(), "MYCALL TESTA");
+            assert_eq!(read_cmd(&mut control).await.unwrap(), "LISTEN ON");
+            let w = control.get_mut();
+            w.write_all(b"PTT ON\rPTT OFF\rCONNECTED TESTB TESTA 2300\rPTT ON\rPTT OFF\r")
+                .await
+                .unwrap();
+            assert_eq!(read_cmd(&mut control).await.unwrap(), "DISCONNECT");
+            // The DISCONNECT frame keys too: part of the first session.
+            let w = control.get_mut();
+            w.write_all(b"PTT ON\rPTT OFF\rDISCONNECTED\r")
+                .await
+                .unwrap();
+            held.push(data_l.accept().await.unwrap().0);
+            let w = control.get_mut();
+            w.write_all(b"PTT ON\rPTT OFF\rCONNECTED TESTC TESTA 2300\r")
+                .await
+                .unwrap();
+            assert_eq!(read_cmd(&mut control).await.unwrap(), "DISCONNECT");
+            control
+                .get_mut()
+                .write_all(b"DISCONNECTED\r")
+                .await
+                .unwrap();
+            // Hold on until the test stops.
+            std::future::pending::<()>().await;
+        });
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let listener = tokio::spawn(listen(port, "TESTA", move |data, signals| {
+            let seen_tx = seen_tx.clone();
+            async move {
+                sleep(ms(300)).await;
+                seen_tx.send(signals.ptt.expect("meter").tx_time()).unwrap();
+                data
+            }
+        }));
+        let mut keydowns = Vec::new();
+        for _ in 0..2 {
+            let tx = timeout(Duration::from_secs(20), seen_rx.recv())
+                .await
+                .expect("a session reached the handler")
+                .unwrap();
+            assert!(tx.tx_ms.is_some());
+            keydowns.push(tx.keydowns);
+        }
+        listener.abort();
+        let _ = listener.await;
+        assert_eq!(keydowns, [2, 1], "ACCEPT + one, then ACCEPT only");
+        fake.abort();
     }
 
     /// A TNC that sends no PTT line: `None` and no keydowns.

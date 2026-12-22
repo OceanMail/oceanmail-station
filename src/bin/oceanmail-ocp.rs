@@ -4280,7 +4280,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 }
                                 continue;
                             }
-                            Ok(tnc::Dial::Failed) => {
+                            Ok(tnc::Dial::Failed(_)) => {
                                 log("station", &format!("call {peer}: no session"));
                                 record_call_outcome(
                                     routes.as_mut(),
