@@ -317,6 +317,30 @@ fn main() {
         let item = mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &rcpts, &xz);
         put(&dir, &format!("v2-header-{tag}"), &with_cap(4096, &item));
     }
+    // Version 2 items whose envelope is bad and whose xz body is whole
+    // (station #726): message_head must refuse them as parse_mail_item does.
+    let bad_rcpt = vec!["b@y.test".to_string(), "not an address".to_string()];
+    let bad_envelopes = [
+        (
+            "bad-rcpt",
+            mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &bad_rcpt, &xz),
+        ),
+        (
+            "no-rcpt",
+            mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &[], &xz),
+        ),
+        (
+            "bad-sender",
+            mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a b@x.test", &rcpts, &xz),
+        ),
+    ];
+    for (name, item) in &bad_envelopes {
+        put(
+            &dir,
+            &format!("v2-{name}"),
+            &with_cap(mail_item::MAX_HEAD_BYTES, item),
+        );
+    }
     // Broadcast FEC shard frames (station #372): an original and a repair
     // frame at T = 36 (DATAC4), a one-shard item, the last (padded)
     // original, a DATAC3 frame, and a frame whose check is wrong.
