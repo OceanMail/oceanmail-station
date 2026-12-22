@@ -3,7 +3,8 @@ name: OCP fuzz (informational)
 # cargo-fuzz over the OCP wire and session parsers (station #119): frame
 # reader, HELLO / OFFER / WANT / CUSTODY bodies, and whole responder and
 # caller sessions fed arbitrary peer bytes, the OCEANMAIL-MAIL item
-# parser (station #334), and the OCP 0.3 HELLO extension and
+# parser (station #334) and its bounded header decode (station #710),
+# and the OCP 0.3 HELLO extension and
 # tagged-message paths with lab link keys (station #335). 60 s per
 # target on PRs and pushes; a nightly run gives every target 1 h
 # (station #333, gate OCP-8). Each run starts from the minimised corpus
@@ -68,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [frame, hello, offer, want, custody, responder, caller, mail_item, auth_hello, auth_session, fec_frame, fec_shards]
+        target: [frame, hello, offer, want, custody, responder, caller, mail_item, mail_head, auth_hello, auth_session, fec_frame, fec_shards]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

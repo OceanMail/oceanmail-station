@@ -294,8 +294,9 @@ fn header_end(msg: &[u8]) -> Option<usize> {
 
 /// `xz_decompress` that stops at the end of the message header: the output
 /// is decoded in steps of at most `HEAD_STEP` bytes and cut after its first
-/// empty line. A stream that ends first gives the whole message. More than
-/// `cap` bytes without an empty line is `XzError::TooLarge`. Unlike
+/// empty line. A stream that ends first gives the whole message. A header
+/// (or a whole message) longer than `cap` bytes is `XzError::TooLarge`, so an
+/// `Ok` result is never longer than `cap` (station #710). Unlike
 /// `xz_decompress`, bytes after the header are not decoded and the stream's
 /// check is not verified when the header ends first.
 pub fn xz_decompress_head(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
@@ -305,6 +306,11 @@ pub fn xz_decompress_head(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
     let mut out: Vec<u8> = Vec::new();
     loop {
         if let Some(end) = header_end(&out) {
+            // The empty line can end at byte cap + 1: the last step may fill
+            // one byte past the cap.
+            if end > cap {
+                return Err(XzError::TooLarge(cap));
+            }
             out.truncate(end);
             return Ok(out);
         }
@@ -321,6 +327,9 @@ pub fn xz_decompress_head(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
         match status {
             Status::StreamEnd => {
                 if let Some(end) = header_end(&out) {
+                    if end > cap {
+                        return Err(XzError::TooLarge(cap));
+                    }
                     out.truncate(end);
                     return Ok(out);
                 }

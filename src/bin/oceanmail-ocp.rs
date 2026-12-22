@@ -2834,14 +2834,15 @@ struct AdmitState {
 ///   `ocp` transport for the next hop, with no local recipient and a sender
 ///   outside the local domains. Mail written on this Station (local
 ///   sender) is local mail, never relay.
+/// - kept in `SPOOL/sent/PEER` after custody went onward, until relay
+///   retention deletes them (#117): the onward copies of relay hand-offs
+///   only ([`scan_sent_relay`], station #664).
 ///
 /// An item that cannot be parsed is not relay mail: it can never be passed
 /// on. An item that can't be classified now (the decoder ran out of memory)
 /// counts as relay mail until a later pass reads it (station #561), so the
 /// cap holds whatever it turns out to be; it is not kept in
-/// [`RELAY_CLASSES`]. Copies in `SPOOL/sent` (custody given onward) are not
-/// counted: they are the relay retention's to delete (#117), which is not
-/// wired yet.
+/// [`RELAY_CLASSES`].
 ///
 /// Station #520: each item is read and parsed once per process. Its class
 /// is kept in [`RELAY_CLASSES`], so a later check lists the directories but
@@ -2969,6 +2970,89 @@ fn scan_relay(
                         Envelope::NotMail => false,
                         // As above: counted, not kept (station #561).
                         Envelope::Unclassified => {
+                            sum += data.len() as u64;
+                            continue;
+                        }
+                    };
+                    (data.len() as u64, relay)
+                }
+            };
+            seen.insert(path, (len, relay));
+            if relay {
+                sum += len;
+            }
+        }
+    }
+    sum += scan_sent_relay(spool, known, seen, parsed)?;
+    Ok(sum)
+}
+
+/// Relay copies kept in `SPOOL/sent/PEER` after custody went onward
+/// (station #664): classified as relay retention classifies them, so only
+/// the onward copy of one of this Station's relay hand-offs counts (no local
+/// sender or recipient, and a match in `state/handed-to-postfix.jsonl`, see
+/// [`relay_match`]). Local mail sent onward never counts. A copy relay
+/// retention removes is no longer listed, so its space comes back at the
+/// next scan. The hand-off log is read only when a copy not seen before has
+/// to be classified.
+///
+/// A copy is classified once per process, like every other item (#520). A
+/// copy classified before its hand-off was recorded (the record could not
+/// be written at first) counts as relay mail from the next start.
+fn scan_sent_relay(
+    spool: &Spool,
+    known: &HashMap<PathBuf, RelayClass>,
+    seen: &mut HashMap<PathBuf, RelayClass>,
+    parsed: &mut usize,
+) -> std::io::Result<u64> {
+    let peers = match fs::read_dir(spool.root.join("sent")) {
+        Ok(d) => d.collect::<std::io::Result<Vec<_>>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let mut hand_offs: Option<HashMap<String, Vec<RelayHandOff>>> = None;
+    let mut sum = 0;
+    for peer in peers {
+        if !peer.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(peer.path())? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let (len, relay) = match known.get(&path) {
+                Some(&c) => c,
+                None => {
+                    let data = match fs::read(&path) {
+                        Ok(d) => d,
+                        // Deleted by relay retention since the listing.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    *parsed += 1;
+                    let relay = match parse_mail_item(&data) {
+                        Ok((sender, rcpts, msg)) => {
+                            let local_sender = addr_domain(&sender)
+                                .is_some_and(|d| spool.policy.local.contains(&d));
+                            if local_sender || spool.policy.has_local_rcpt(&rcpts) {
+                                false
+                            } else {
+                                if hand_offs.is_none() {
+                                    hand_offs = Some(relay_hand_offs(spool)?);
+                                }
+                                let h = hand_offs.as_ref().expect("just read");
+                                enqueued_at_unix(&name).is_some_and(|at| {
+                                    relay_match(h, message_id(&msg).as_deref(), &sender, &rcpts, at)
+                                        == RelayMatch::Copy
+                                })
+                            }
+                        }
+                        Err(MailItemError::Bad(_)) => false,
+                        // Counted, not kept (station #561).
+                        Err(MailItemError::Retry(_)) => {
                             sum += data.len() as u64;
                             continue;
                         }
@@ -5566,6 +5650,35 @@ mod mail_item_tests {
             xz_decompress_head(body, 100),
             Err(XzError::TooLarge(100))
         ));
+    }
+
+    /// Station #710: a header whose empty line ends exactly at the cap is
+    /// returned whole; one byte longer is TooLarge, never an `Ok` head of
+    /// cap + 1 bytes (the last decode step can fill one byte past the cap).
+    /// Both with more message after the header and with the stream ending
+    /// right after it.
+    #[test]
+    fn message_head_is_never_longer_than_the_cap() {
+        for cap in [4usize, 100, 4095, 4096, 4097] {
+            for tail in [&b"body\n"[..], b""] {
+                for len in [cap - 1, cap, cap + 1] {
+                    let mut m = vec![b'a'; len - 2];
+                    m.extend_from_slice(b"\n\n");
+                    m.extend_from_slice(tail);
+                    let item = v2_item(&m);
+                    let head = message_head(&item, cap);
+                    if len <= cap {
+                        assert_eq!(head.as_deref(), Ok(&m[..len]), "cap {cap} len {len}");
+                    } else {
+                        assert_eq!(
+                            head,
+                            Err(MailItemError::Bad(XzError::TooLarge(cap).to_string())),
+                            "cap {cap} len {len}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -8734,6 +8847,66 @@ mod inbound_limits_tests {
         assert!(
             Admission::new(&sp, &store, "P").check(&entry(&next), &next),
             "local-sender and temp files don't count"
+        );
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #664: the relay copies kept in `SPOOL/sent` after custody
+    /// went onward count against the share, classified as relay retention
+    /// classifies them; local mail sent onward and a copy with no relay
+    /// hand-off do not, and a copy retention removes frees its space.
+    #[test]
+    fn relay_share_counts_relay_copies_kept_in_sent() {
+        let msg = |id: &str| format!("Message-ID: {id}\r\n\r\n{}", "x".repeat(400)).into_bytes();
+        let copy = mail_item(
+            "a@away.test",
+            &["y@far.test".to_string()],
+            &msg("<r@away.test>"),
+        );
+        let cap = copy.len() as u64 + 300;
+        let (sp, store) = local_spool("relays", only(|l| l.relay_bytes = cap));
+        fs::create_dir_all(sp.state()).unwrap();
+        fs::write(
+            sp.state().join("handed-to-postfix.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"fp": "00", "sender": "a@away.test", "rcpts": ["y@far.test"],
+                    "evidence": "handed_to_postfix", "message_id": "<r@away.test>",
+                    "handed_at": 999_999_990.5, "ts": 999_999_990.6})
+            ),
+        )
+        .unwrap();
+        let sent = sp.sent("next");
+        fs::create_dir_all(&sent).unwrap();
+        fs::write(sent.join("1000000000000-a"), &copy).unwrap();
+        // Local mail sent onward, and a copy no relay hand-off matches.
+        let big = msg("<l@here.test>").repeat(10);
+        fs::write(
+            sent.join("1000000000000-b"),
+            mail_item("bob@here.test", &["y@far.test".to_string()], &big),
+        )
+        .unwrap();
+        fs::write(
+            sent.join("1000000000000-c"),
+            mail_item(
+                "a@away.test",
+                &["y@far.test".to_string()],
+                &msg("<other@away.test>").repeat(10),
+            ),
+        )
+        .unwrap();
+        fs::write(sent.join(".1000000000000-d.tmp"), &big).unwrap();
+        let next = mail(&["w@far.test"], 400);
+        assert!(next.len() as u64 > 300 && next.len() as u64 <= cap);
+        assert!(
+            !Admission::new(&sp, &store, "P").check(&entry(&next), &next),
+            "the relay copy in sent/ fills the share"
+        );
+        // Relay retention deletes the copy.
+        fs::remove_file(sent.join("1000000000000-a")).unwrap();
+        assert!(
+            Admission::new(&sp, &store, "P").check(&entry(&next), &next),
+            "local mail, a copy with no hand-off and temp files don't count"
         );
         let _ = fs::remove_dir_all(&sp.root);
     }
