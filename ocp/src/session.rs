@@ -280,6 +280,11 @@ pub struct LinkSignals {
     /// `DISCONNECTED`). The session then ends with `LinkClosed`; partial
     /// items and custody already recorded are kept.
     pub lost: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Becomes `true` when the Station's scheduler takes the link back
+    /// (station #667). The session then ends with `Preempted`: partial
+    /// items and custody are kept exactly as for `LinkClosed` (OCP-1,
+    /// OCP-2), but the end says the link did not fail.
+    pub preempt: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 async fn lost_wait(lost: Option<tokio::sync::watch::Receiver<bool>>) {
@@ -311,6 +316,10 @@ pub enum SessionEnd {
     LinkClosed { phase: &'static str },
     /// The guard timer ended a stuck session.
     GuardTimeout { phase: &'static str },
+    /// The Station's scheduler interrupted the session
+    /// ([`LinkSignals::preempt`]). Partial items are kept, as for
+    /// `LinkClosed`; it is not a link failure (station #667).
+    Preempted { phase: &'static str },
     /// Local I/O failure (store or link).
     Io { detail: String },
 }
@@ -355,6 +364,13 @@ pub struct ResponderReport {
     back_custody: Vec<Option<CustodyStatus>>,
     /// Item bytes we framed into ITEM messages (0.2 return direction).
     pub item_bytes_sent: u64,
+    /// Item bytes written to our store from the peer's ITEMs this session,
+    /// whole items or not (station #667).
+    pub item_bytes_received: u64,
+    /// Changes of message direction this side saw: each run of messages
+    /// sent, or received, in a row counts one (station #667). See
+    /// [`CallerReport::turns`].
+    pub turns: u64,
     /// PROGRESS messages received / sent.
     pub progress_received: u64,
     pub progress_sent: u64,
@@ -374,6 +390,16 @@ pub struct CallerReport {
     pub custody: Vec<Option<CustodyStatus>>,
     /// Item bytes framed into ITEM messages this session.
     pub item_bytes_sent: u64,
+    /// Item bytes written to our store from the responder's ITEMs this
+    /// session (0.2 return direction), whole items or not (station #667).
+    pub item_bytes_received: u64,
+    /// Runs of messages in one direction, as this side saw them (station
+    /// #667): the first message sent or received starts one, and so does
+    /// every change of direction. On a half-duplex link each run is at most
+    /// one radio turn; it is not Mercury's own ARQ turns, so it can differ
+    /// from the S0 count taken from the TNC transcripts (gate OCP-5). A
+    /// PROGRESS sent while receiving ITEMs is a run of its own here.
+    pub turns: u64,
     /// Latest PROGRESS per offered item (bytes the peer holds durably);
     /// diagnostics only, never custody.
     pub peer_progress: Vec<Option<u64>>,
@@ -407,6 +433,9 @@ impl fmt::Display for SessionEnd {
             SessionEnd::SentError { code, reason } => write!(f, "sent ERROR {code} {reason:?}"),
             SessionEnd::LinkClosed { phase } => write!(f, "link closed in phase {phase}"),
             SessionEnd::GuardTimeout { phase } => write!(f, "guard timeout in phase {phase}"),
+            SessionEnd::Preempted { phase } => {
+                write!(f, "preempted by the scheduler in phase {phase}")
+            }
             SessionEnd::Io { detail } => write!(f, "I/O: {detail}"),
         }
     }
@@ -443,6 +472,12 @@ struct Link<R, W> {
     /// Type and length bytes of the message being received, exactly as they
     /// came off the link (a 0.3 tag covers them).
     head: Vec<u8>,
+    /// Item bytes written to the store from the peer's ITEMs (station #667).
+    item_bytes_received: u64,
+    /// Runs of messages in one direction (station #667): `last_dir` is the
+    /// direction of the last message, `true` for sent.
+    turns: u64,
+    last_dir: Option<bool>,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
@@ -459,6 +494,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
             timeline: vec![("hello", 0)],
             auth: None,
             head: Vec::with_capacity(11),
+            item_bytes_received: 0,
+            turns: 0,
+            last_dir: None,
+        }
+    }
+
+    /// Count a turn when a message goes the other way from the last one.
+    fn note_dir(&mut self, sent: bool) {
+        if self.last_dir != Some(sent) {
+            self.turns += 1;
+            self.last_dir = Some(sent);
         }
     }
 
@@ -591,6 +637,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         }
         self.head.clear();
         self.head.push(t[0]);
+        self.note_dir(false);
         let (len, _) = self.read_varint().await?;
         if len > wire::MAX_BODY as u64 {
             return Err(self.fail(wire::ERR_MALFORMED, "malformed frame").await);
@@ -636,6 +683,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
         let mut off = 0;
         let mut tmp = [0u8; 1024];
         let mut rx_open = true;
+        if !bytes.is_empty() {
+            self.note_dir(true);
+        }
         while off < bytes.len() {
             let can_read = rx_open && self.rx_buf.len() < RX_BUF_MAX;
             let ev = tokio::select! {
@@ -681,6 +731,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
     /// here: over Mercury the TNC adapter owns teardown (DISCONNECT after
     /// the TX buffer drains), as in the Python adapter.
     async fn fail(&mut self, code: u8, reason: &str) -> Stop {
+        self.note_dir(true);
         let _ = self.w.write_all(&wire::encode_error(code, reason)).await;
         let _ = self.w.flush().await;
         Stop(SessionEnd::SentError {
@@ -693,6 +744,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
     /// followed by `local`, kept only in this side's report (and so its
     /// log). For detail the peer must not learn (station #397).
     async fn fail_noting(&mut self, code: u8, wire: &str, local: &str) -> Stop {
+        self.note_dir(true);
         let _ = self.w.write_all(&wire::encode_error(code, wire)).await;
         let _ = self.w.flush().await;
         Stop(SessionEnd::SentError {
@@ -1011,6 +1063,7 @@ where
                     }
                     let end = end.unwrap_or(0);
                     store.write(&e.fp, c.offset, c.data).map_err(io_stop)?;
+                    link.item_bytes_received += c.data.len() as u64;
                     plan.expect.insert(c.index, end);
                     if link.last_tx.elapsed() >= progress_every {
                         let f = link.seal(wire::encode_progress(&[(c.index, end)])).await?;
@@ -1074,6 +1127,7 @@ where
                     }
                     link.touch_rx();
                     store.write(&e.fp, at, &buf[..n]).map_err(io_stop)?;
+                    link.item_bytes_received += n as u64;
                     at += n as u64;
                     plan.expect.insert(index, at);
                     if link.version >= wire::V0_2 && link.last_tx.elapsed() >= progress_every {
@@ -1380,6 +1434,8 @@ where
         outbound_custody: vec![None; outbound.len()],
         back_custody: Vec::new(),
         item_bytes_sent: 0,
+        item_bytes_received: 0,
+        turns: 0,
         progress_received: 0,
         progress_sent: 0,
         timeline: Vec::new(),
@@ -1392,6 +1448,7 @@ where
         r = respond_inner(cfg, inbox, outbound, &mut link, &mut rep) => r,
         p = guard_wait(last_rx, signals.progress, guard, phase.clone()) => Err(Stop(SessionEnd::GuardTimeout { phase: p })),
         _ = lost_wait(signals.lost) => Err(Stop(SessionEnd::LinkClosed { phase: current(&phase) })),
+        _ = lost_wait(signals.preempt) => Err(Stop(SessionEnd::Preempted { phase: current(&phase) })),
     };
     settle_back(&mut rep);
     rep.end = match outcome {
@@ -1401,6 +1458,8 @@ where
     link.close().await;
     link.mark("end");
     rep.timeline = std::mem::take(&mut link.timeline);
+    rep.item_bytes_received = link.item_bytes_received;
+    rep.turns = link.turns;
     rep
 }
 
@@ -1822,6 +1881,8 @@ where
         peer_auth: PeerAuthStatus::Unauthenticated,
         custody: vec![None; items.len()],
         item_bytes_sent: 0,
+        item_bytes_received: 0,
+        turns: 0,
         peer_progress: vec![None; items.len()],
         peer_offered: 0,
         wanted_from_peer: 0,
@@ -1842,6 +1903,7 @@ where
         r = call_inner(cfg, items, inbox, &mut link, &mut rep) => r,
         p = guard_wait(last_rx, signals.progress, cfg.guard, phase.clone()) => Err(Stop(SessionEnd::GuardTimeout { phase: p })),
         _ = lost_wait(signals.lost) => Err(Stop(SessionEnd::LinkClosed { phase: current(&phase) })),
+        _ = lost_wait(signals.preempt) => Err(Stop(SessionEnd::Preempted { phase: current(&phase) })),
     };
     rep.end = match outcome {
         Ok(()) => SessionEnd::Complete,
@@ -1850,6 +1912,8 @@ where
     link.close().await;
     link.mark("end");
     rep.timeline = std::mem::take(&mut link.timeline);
+    rep.item_bytes_received = link.item_bytes_received;
+    rep.turns = link.turns;
     Ok(rep)
 }
 

@@ -87,15 +87,21 @@ pub const DEFAULT_VALID_SECS: u64 = 7 * 24 * 3600;
 /// make lab keys; the Station mail path passes [`LabMode::NotLab`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabMode {
+    /// A lab or test run: lab keys may be loaded and made.
     Lab,
+    /// Anything else, the Station mail path included: lab keys are refused.
     NotLab,
 }
 
 /// A peer's published link key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerKey {
+    /// The peer Station's name, as in its HELLO and its `NAME.pub` file.
     pub station: String,
+    /// The key id the peer names in its 0.3 HELLO: `lab-` and 16 hex digits
+    /// (see the module docs).
     pub key_id: String,
+    /// The X25519 public key ([`KEY_LEN`] bytes).
     pub public: [u8; KEY_LEN],
     /// Unix seconds after which the key is expired (ADR-026 §5).
     pub not_after: u64,
@@ -106,7 +112,10 @@ pub struct PeerKey {
 /// (ADR-026 §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyLookup {
+    /// No published key for that Station, or none with that key id.
     Unknown,
+    /// Keys are published for that Station, but the one wanted is past its
+    /// `not_after`.
     Expired,
 }
 
@@ -199,6 +208,7 @@ impl LabKeys {
         }))
     }
 
+    /// Our own Station name, as passed to [`LabKeys::open`].
     pub fn station(&self) -> &str {
         &self.station
     }
@@ -208,6 +218,8 @@ impl LabKeys {
         &self.key_id
     }
 
+    /// Our own link key pair, for our side of the 0.3 handshake. Its
+    /// `Debug` shows the public half only.
     pub fn own(&self) -> &LinkKey {
         &self.own
     }
