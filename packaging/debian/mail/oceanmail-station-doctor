@@ -95,12 +95,15 @@ enqueue_limit() {
 # words with quotes respected and removed, as systemd splits $OCP_OPTS on
 # the ExecStart= line (xargs follows the same quoting). The last --state-db
 # wins, as in the link's own option parsing. Prints nothing when
-# --state-db is not given (route admission off).
+# --state-db is not given (route admission off). Returns 2 when the words
+# can't be split (an unbalanced quote), so the doctor says so instead of
+# skipping the check in silence (station #702).
 state_db() {
     opts="$(sed -n 's/^[[:space:]]*OCP_OPTS=//p' "$1" 2>/dev/null | tail -n 1 \
         | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
     [ -n "$opts" ] || return 0
-    printf '%s\n' "$opts" | xargs -n 1 printf '%s\n' 2>/dev/null \
+    words="$(printf '%s\n' "$opts" | xargs -n 1 printf '%s\n' 2>/dev/null)" || return 2
+    printf '%s\n' "$words" \
         | awk 'prev == "--state-db" { db = $0 } { prev = $0 } END { printf "%s", db }'
 }
 
@@ -344,7 +347,11 @@ fi
 # Route admission (station #625, #644): with --state-db, a scheduler state
 # that can't be read back means the link places no calls of its own. It
 # still answers calls, so from outside it only looks as if nothing is sent.
-STATE_DB="$(state_db "$OCP_DEFAULTS")"
+STATE_DB="$(state_db "$OCP_DEFAULTS")" || {
+    bad "cannot split OCP_OPTS in $OCP_DEFAULTS into words (an unbalanced quote?): the scheduler state check is skipped"
+    hint "fix the quoting in OCP_OPTS; systemd splits it with the same quoting rules for the oceanmail-ocp unit"
+    STATE_DB=""
+}
 if [ -n "$STATE_DB" ]; then
     CHECK="$(oceanmail-ocp state-check --state-db "$STATE_DB" 2>&1)"
     case $? in
