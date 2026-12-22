@@ -45,6 +45,54 @@ class SplitLate(unittest.TestCase):
         self.assertEqual(summarize.discarded_md([]), [])
 
 
+def cmp4_sim5_script():
+    """The SIM-5 step of the c4-v02 CMP-4 check, cut from the workflow."""
+    with open(os.path.join(HERE, "..", "..", ".github", "workflows", "s0-sim.yml")) as f:
+        wf = f.read()
+    start = wf.index("# SIM-5 before the compare (station #719)")
+    start = wf.index('python3 -c "\n', start) + len('python3 -c "\n')
+    end = wf.index('\n          " "$R/c4-$NAME.json"', start)
+    return "\n".join(l[10:] for l in wf[start:end].split("\n")) + "\n"
+
+
+class Cmp4Sim5(unittest.TestCase):
+    """Station #719: CMP-4 fails on a run SIM-5 would discard."""
+
+    def test_refusals(self):
+        late, unknown = summarize.sim5_refusals([
+            ("run 1", result("a", 0)), ("run 2", result("b", 3)),
+            ("run 3", result("c", None)), ("run 4", None)])
+        self.assertEqual(late, ["run 2: late_blocks 3, discarded under SIM-5, run it again"])
+        self.assertEqual(unknown, ["run 3: late_blocks unknown (no sim_final.late_blocks)",
+                                   "run 4: late_blocks unknown (no readable result)"])
+
+    def test_workflow_step(self):
+        script = cmp4_sim5_script()
+        with tempfile.TemporaryDirectory() as d:
+            def run(*late):
+                paths = []
+                for i, n in enumerate(late):
+                    p = os.path.join(d, "%s-r%d.json" % ("-".join(map(str, late)), i))
+                    if n != "missing":
+                        with open(p, "w") as f:
+                            json.dump(result("r%d" % i, n), f)
+                    paths.append(p)
+                return subprocess.run([sys.executable, "-c", script, *paths],
+                                      cwd=os.path.join(HERE, "..", ".."),
+                                      capture_output=True, text=True)
+            ok = run(0, 0)
+            self.assertEqual((ok.returncode, ok.stdout), (0, ""))
+            bad = run(0, 2)
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("::error title=cmp4 SIM-5::run 2: late_blocks 2, discarded under SIM-5, "
+                          "run it again", bad.stdout)
+            unknown = run(None, "missing")
+            self.assertEqual(unknown.returncode, 0)
+            self.assertIn("::warning title=cmp4 SIM-5::run 1: late_blocks unknown", unknown.stdout)
+            self.assertIn("::warning title=cmp4 SIM-5::run 2: late_blocks unknown (no readable "
+                          "result)", unknown.stdout)
+
+
 class Main(unittest.TestCase):
     def run_summarize(self, results):
         with tempfile.TemporaryDirectory() as d:
