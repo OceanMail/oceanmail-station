@@ -209,7 +209,7 @@ impl AirtimeLedger {
     }
 
     /// [`Self::open`] on an open connection. A table already there must be
-    /// one the ledger can use ([`ledger_problem`]); one that isn't stops the
+    /// one the ledger can use (`ledger_problem`); one that isn't stops the
     /// open, as `CREATE TABLE IF NOT EXISTS` alone would keep it and every
     /// later addition would fail (station #733).
     pub fn with_connection(connection: Connection) -> Result<Self, String> {
