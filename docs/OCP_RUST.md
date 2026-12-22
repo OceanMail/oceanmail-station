@@ -503,6 +503,20 @@ Tests: `tests/ocp_station_approval.rs` runs the real `station` process against a
 
 Tests: `tests/ocp_station_routes.rs` runs the real `station` process against a fake TNC that never connects. With `--state-db`, a peer whose dial failed is not dialled again over several idle passes, a restart on the same database keeps that, and a store with an unreadable row places no call. Without `--state-db`, the same peer is dialled again at every pass. `ocp_scheduler`'s unit tests cover the outcome mapping.
 
+## Lease per call and airtime (station #643)
+
+With `--state-db PATH`, each call the Station places also holds one lease (slice 2 of #21, Primary's D5 ruling), and the Station meters its airtime in the same database.
+
+- The lease is `OCEANMAIL_LEASE_SECS` (default 600) long and starts with the dial. The lease bounds the whole dial: each attempt waits at most the smaller of 120 s and the lease left, and no attempt starts once it is spent. Such a dial ends with no `CONNECTED` and nothing on air is thrown away; the log says `call PEER: no session (the dial used up the lease)` and the peer backs off as for any dial with no session.
+- If a `CONNECTED` still arrives after the lease is gone (at the very edge of it), no session starts: the link is disconnected, the log says `call PEER: dial took Ns and used up the lease; no session, disconnecting`, and the peer backs off as for a dial with no session.
+- A session is never cut for the lease. One that runs past it is logged (`call PEER: ran Ns past its lease (metered, not cut)`) and metered.
+- Calls the Station answers are metered and never refused.
+- Every placed call (dial, session and teardown, failed dials included) and every answered session (session and teardown, not the local hand-off after it) is added to the `ocp_airtime` table: one row per UTC day with placed and answered milliseconds. A call across UTC midnight is split at it. The log gives each one and the day's totals (`airtime: placed call PEER Ns; today placed Ns, answered Ns`), and the start-up line gives today's totals: `lease per call: on, 600s per placed call, dial attempts up to 120s; airtime today placed Ns, answered Ns (PATH)`. A restart keeps them. A failed save is logged and never stops a call.
+
+**Default: off.** Without `--state-db` there is no lease, each dial attempt waits 120 s as before, and nothing is metered (`lease per call: off (no --state-db)`).
+
+Tests: `tests/ocp_station_routes.rs` (real process, fake TNC): a failed dial and an answered session are metered and a restart starts from the day's totals; with a 1 s lease and 3 attempts, the dial stops after the first attempt, no session runs and the peer backs off; without `--state-db` nothing is metered. `ocp_airtime`'s unit tests cover the lease grants, the overrun and the ledger.
+
 ## Forward error correction crate (station #371)
 
 OCP 0.3 FEC uses Reed-Solomon erasure coding from the `reed-solomon-simd` crate (Leopard-RS algorithm, GF(2^16), O(n log n)), chosen in the squad-ops proposal `situation-room/proposals/fec-raptorq-replacement.md` (owner-approved) instead of RaptorQ, which the patent register bars. The crate is MIT AND BSD-3-Clause and is pinned exactly (`=3.1.0`, ADR-028 rule 2). The OCP encoder and decoder built on it are `ocp::fec` (below).

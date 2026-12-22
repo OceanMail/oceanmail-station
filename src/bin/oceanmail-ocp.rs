@@ -168,6 +168,7 @@
 //! item to Postfix is logged as `handed_to_postfix` only.
 
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
+use oceanmail_station::lease::LeasePolicy;
 use oceanmail_station::ocp::keydir::LabMode;
 use oceanmail_station::ocp::{
     relay_retention::{
@@ -181,6 +182,9 @@ use oceanmail_station::ocp::{
     store::ItemStore,
     tnc,
     wire::{self, Fingerprint},
+};
+use oceanmail_station::ocp_airtime::{
+    utc_day, Airtime, AirtimeLedger, CallLease, DIAL_ATTEMPT_LIMIT,
 };
 use oceanmail_station::ocp_scheduler::{
     check_store, CallGate, CallOutcome, OcpScheduler, StoreCheck,
@@ -4241,6 +4245,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     // call we place is asked of the durable route backoff first.
     let clock = Instant::now();
     let mut routes = route_admission(a.get("state-db"), clock.elapsed())?;
+    // Lease per call and airtime metering (station #21 slice 2, #643).
+    let airtime = airtime_select(a.get("state-db"))?;
     // The retry time last logged per denied peer, so a backoff is logged
     // once, not at every idle pass.
     let mut denied_logged: HashMap<String, Duration> = HashMap::new();
@@ -4293,10 +4299,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             match event {
                 tnc::TncEvent::Closed => break 'session,
                 tnc::TncEvent::Inbound(peer) => {
-                    if answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call, &stop)
-                        .await
-                        .is_err()
-                    {
+                    let (spent, r) =
+                        answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call, &stop).await;
+                    meter(airtime.as_ref(), Airtime::Answered, &peer, spent);
+                    if r.is_err() {
                         break 'session;
                     }
                 }
@@ -4337,18 +4343,47 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             continue;
                         }
                         last_call.insert(peer.clone(), std::time::Instant::now());
+                        // The call's lease starts with the dial, which it
+                        // bounds overall: no attempt starts once the grant
+                        // is spent (#643). Without --state-db there is none
+                        // and each attempt waits DIAL_ATTEMPT_LIMIT, as
+                        // before.
+                        let placed = Instant::now();
+                        let (mut lease, attempt_limit) = match &airtime {
+                            Some(m) => {
+                                let (l, limit) = CallLease::begin(m.lease);
+                                (Some(l), limit)
+                            }
+                            None => (None, DIAL_ATTEMPT_LIMIT),
+                        };
                         let dialled = tokio::select! {
-                            d = t.dial(&peer, attempts, Duration::from_secs(120)) => d,
+                            d = t.dial_within(
+                                &peer,
+                                attempts,
+                                attempt_limit,
+                                lease.as_ref().map(CallLease::dial_budget),
+                            ) => d,
                             _ = stop.requested() => {
                                 // A CONNECT may be in flight: take it down.
                                 stop.disconnect(&mut t, Duration::ZERO).await;
+                                meter(airtime.as_ref(), Airtime::Placed, &peer, Spent::since(placed));
                                 break 'tnc;
                             }
                         };
+                        if !matches!(dialled, Ok(tnc::Dial::Connected)) {
+                            // The dial so far was ours; an inbound call that
+                            // won the race is metered as answered below.
+                            meter(
+                                airtime.as_ref(),
+                                Airtime::Placed,
+                                &peer,
+                                Spent::since(placed),
+                            );
+                        }
                         match dialled {
                             Ok(tnc::Dial::Connected) => {}
                             Ok(tnc::Dial::Inbound(caller)) => {
-                                if answer(
+                                let (spent, r) = answer(
                                     &spool,
                                     &rcfg,
                                     &store,
@@ -4357,15 +4392,28 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                     &mut last_call,
                                     &stop,
                                 )
-                                .await
-                                .is_err()
-                                {
+                                .await;
+                                meter(airtime.as_ref(), Airtime::Answered, &caller, spent);
+                                if r.is_err() {
                                     break 'session;
                                 }
                                 continue;
                             }
                             Ok(tnc::Dial::Failed(_)) => {
-                                log("station", &format!("call {peer}: no session"));
+                                let spent = lease
+                                    .as_ref()
+                                    .is_some_and(|l| placed.elapsed() >= l.dial_budget());
+                                log(
+                                    "station",
+                                    &format!(
+                                        "call {peer}: no session{}",
+                                        if spent {
+                                            " (the dial used up the lease)"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                );
                                 record_call_outcome(
                                     routes.as_mut(),
                                     &peer,
@@ -4382,13 +4430,60 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         if stop.reason().is_some() {
                             // Connected just as the stop came: start nothing.
                             stop.disconnect(&mut t, Duration::ZERO).await;
+                            meter(
+                                airtime.as_ref(),
+                                Airtime::Placed,
+                                &peer,
+                                Spent::since(placed),
+                            );
                             break 'tnc;
                         }
-                        let (code, outcome) =
-                            call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
-                        log("station", &format!("call {peer}: rc={code}"));
-                        record_call_outcome(routes.as_mut(), &peer, clock.elapsed(), outcome);
-                        match stop.end_session(&mut t, Duration::from_secs(7200)).await {
+                        // D5 on #21: a dial that used up the lease starts
+                        // no session. The dial's budget makes this rare (a
+                        // CONNECTED at the very edge of the grant). The
+                        // route connected but carried nothing, so it backs
+                        // off as a dial that got no session.
+                        let expired = lease
+                            .as_mut()
+                            .is_some_and(|l| !l.may_start_session(placed.elapsed()));
+                        let ended = if expired {
+                            log(
+                                "station",
+                                &format!(
+                                    "call {peer}: dial took {}s and used up the lease; \
+                                     no session, disconnecting",
+                                    placed.elapsed().as_secs()
+                                ),
+                            );
+                            record_call_outcome(
+                                routes.as_mut(),
+                                &peer,
+                                clock.elapsed(),
+                                CallOutcome::DialFailed,
+                            );
+                            stop.end_session(&mut t, Duration::ZERO).await
+                        } else {
+                            let (code, outcome) =
+                                call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
+                            log("station", &format!("call {peer}: rc={code}"));
+                            record_call_outcome(routes.as_mut(), &peer, clock.elapsed(), outcome);
+                            // The 7200 s is the drain bound after the
+                            // exchange, not a lease: a session is never cut
+                            // (D5).
+                            stop.end_session(&mut t, Duration::from_secs(7200)).await
+                        };
+                        let spent = Spent::since(placed);
+                        if let Some(over) = lease.as_ref().and_then(|l| l.overrun(spent.took)) {
+                            log(
+                                "station",
+                                &format!(
+                                    "call {peer}: ran {}s past its lease (metered, not cut)",
+                                    over.as_secs()
+                                ),
+                            );
+                        }
+                        meter(airtime.as_ref(), Airtime::Placed, &peer, spent);
+                        match ended {
                             Ended::Ok => {}
                             Ended::Stopping => break 'tnc,
                             Ended::TncLost(e) => {
@@ -4574,8 +4669,29 @@ fn record_answer(spool: &Spool, rep: &ResponderReport) {
 }
 
 /// Answer an inbound session from `peer`: responder with its outbox when it
-/// is a known peer, else disconnect at once. `Err` means the TNC is lost.
+/// is a known peer, else disconnect at once; then hand off what it stored.
+/// Gives the time on the link (session and teardown, not the hand-off,
+/// station #643) and `Err` when the TNC is lost.
 async fn answer(
+    spool: &Spool,
+    rcfg: &ResponderConfig,
+    store: &ItemStore,
+    t: &mut tnc::StationTnc,
+    peer: &str,
+    last_call: &mut HashMap<String, std::time::Instant>,
+    stop: &Stop,
+) -> (Spent, Result<(), ()>) {
+    let started = Instant::now();
+    let r = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
+    let spent = Spent::since(started);
+    if r.is_ok() {
+        spool.deliver_pending(store).await;
+    }
+    (spent, r)
+}
+
+/// [`answer`] up to the end of the session's teardown.
+async fn answer_link(
     spool: &Spool,
     rcfg: &ResponderConfig,
     store: &ItemStore,
@@ -4639,7 +4755,6 @@ async fn answer(
             return Err(());
         }
     }
-    spool.deliver_pending(store).await;
     Ok(())
 }
 
@@ -4768,6 +4883,100 @@ fn route_admission(db: Option<&str>, now: Duration) -> Result<Option<OcpSchedule
         .map_err(|e| format!("--state-db {db}: {e}"))?;
     log("station", &format!("{} ({db})", routes.summary(now)));
     Ok(Some(routes))
+}
+
+/// The lease and airtime ledger of `--state-db` (station #643).
+struct Metering {
+    ledger: AirtimeLedger,
+    lease: LeasePolicy,
+}
+
+/// Open the lease per call and the airtime ledger for `--state-db PATH`
+/// (station #643). Off without it: calls dial as before and nothing is
+/// metered. A database that can't be opened stops start-up.
+fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
+    let Some(db) = db else {
+        log(
+            "station",
+            "lease per call: off (no --state-db): no lease, airtime not metered",
+        );
+        return Ok(None);
+    };
+    let policy = StationPolicy::from_env().map_err(|e| format!("station policy: {e}"))?;
+    let ledger = AirtimeLedger::open(Path::new(db)).map_err(|e| format!("--state-db {db}: {e}"))?;
+    let today = ledger
+        .day(today_utc())
+        .map(|d| d.summary())
+        .unwrap_or_else(|e| format!("today unknown ({e})"));
+    log(
+        "station",
+        &format!(
+            "lease per call: on, {}s per placed call, dial attempts up to {}s; \
+             airtime {today} ({db})",
+            policy.lease.duration().as_secs(),
+            CallLease::begin(policy.lease).1.as_secs()
+        ),
+    );
+    Ok(Some(Metering {
+        ledger,
+        lease: policy.lease,
+    }))
+}
+
+/// Now as Unix milliseconds, for the airtime ledger.
+fn now_unix_ms() -> i64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+/// Today's UTC day number, for the airtime ledger.
+fn today_utc() -> i64 {
+    utc_day(now_unix_ms().div_euclid(1000))
+}
+
+/// Time on the link and when it ended, taken together at the end of
+/// teardown, so a hand-off after it moves neither (station #643).
+#[derive(Clone, Copy)]
+struct Spent {
+    took: Duration,
+    ended_unix_ms: i64,
+}
+
+impl Spent {
+    fn since(started: Instant) -> Self {
+        Spent {
+            took: started.elapsed(),
+            ended_unix_ms: now_unix_ms(),
+        }
+    }
+}
+
+/// Add a placed call or answered session to the airtime ledger (split at
+/// UTC midnight, by when it ended), and log the day's totals. A failed
+/// save is logged; airtime is never a reason to refuse or cut a call.
+fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
+    let Some(m) = m else { return };
+    let what = match kind {
+        Airtime::Placed => "placed call",
+        Airtime::Answered => "answered",
+    };
+    match m.ledger.add_ending(spent.ended_unix_ms, kind, spent.took) {
+        Ok(day) => log(
+            "station",
+            &format!(
+                "airtime: {what} {peer} {}s; {}",
+                spent.took.as_secs(),
+                day.summary()
+            ),
+        ),
+        Err(e) => log(
+            "station",
+            &format!("airtime: {what} {peer}: save failed: {e}"),
+        ),
+    }
 }
 
 /// Whether a due call to `peer` may be placed now. A peer backing off is
