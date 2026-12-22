@@ -293,6 +293,29 @@ pub struct LinkSignals {
     /// items and custody are kept exactly as for `LinkClosed` (OCP-1,
     /// OCP-2), but the end says the link did not fail.
     pub preempt: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Our own TX time from the TNC's PTT lines (station #713), read when
+    /// the session ends into the report's `tx_ms` and `ptt_keydowns`.
+    pub ptt: Option<crate::tnc::PttMeter>,
+}
+
+/// Our own transmit time on the link (station #713): the summed `PTT ON` to
+/// `PTT OFF` intervals the TNC reported, and how many keydowns that was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxTime {
+    /// Milliseconds keyed; `None` when the TNC sent no PTT line on this
+    /// control connection (an older Mercury, another TNC, or no TNC).
+    pub tx_ms: Option<u64>,
+    /// Keydowns seen: `PTT ON` lines, plus `PTT OFF` lines whose `PTT ON`
+    /// was lost.
+    pub keydowns: u32,
+}
+
+impl TxTime {
+    /// The TX time the link reports now; `TxTime::default()` without a PTT
+    /// meter.
+    fn of(ptt: &Option<crate::tnc::PttMeter>) -> Self {
+        ptt.as_ref().map(|m| m.tx_time()).unwrap_or_default()
+    }
 }
 
 async fn lost_wait(lost: Option<tokio::sync::watch::Receiver<bool>>) {
@@ -429,6 +452,20 @@ pub struct ResponderReport {
     /// (phase, ms since session start): when each phase began, plus "end".
     /// Wall-clock time, not time on air.
     pub timeline: Vec<(&'static str, u64)>,
+    /// Our own time on air in this attempt, in ms, summed from the TNC's
+    /// `PTT ON` / `PTT OFF` lines (station #713). It counts from the
+    /// attempt's start, not from `CONNECTED`: a caller's CALL keydowns and a
+    /// responder's ACCEPT are in it. A keydown still open at `DISCONNECTED`
+    /// or at the session's end is closed there. `None`: the TNC sent no PTT
+    /// line on this control connection. `Some(0)` with no keydowns: a
+    /// working PTT feed that never keyed. Two limits, not corrected for:
+    /// times are when the host read the lines, after Mercury's async queue
+    /// (about 0.3 % low in S0), and a PTT line can be lost (see
+    /// `ptt_keydowns`).
+    pub tx_ms: Option<u64>,
+    /// Keydowns in `tx_ms`: `PTT ON` lines, plus any `PTT OFF` whose `PTT
+    /// ON` was lost (it adds no time; nothing is guessed).
+    pub ptt_keydowns: u32,
     /// How the session ended.
     pub end: SessionEnd,
 }
@@ -480,6 +517,20 @@ pub struct CallerReport {
     /// (phase, ms since session start): when each phase began, plus "end".
     /// Wall-clock time, not time on air.
     pub timeline: Vec<(&'static str, u64)>,
+    /// Our own time on air in this attempt, in ms, summed from the TNC's
+    /// `PTT ON` / `PTT OFF` lines (station #713). It counts from the
+    /// attempt's start, not from `CONNECTED`: a caller's CALL keydowns and a
+    /// responder's ACCEPT are in it. A keydown still open at `DISCONNECTED`
+    /// or at the session's end is closed there. `None`: the TNC sent no PTT
+    /// line on this control connection. `Some(0)` with no keydowns: a
+    /// working PTT feed that never keyed. Two limits, not corrected for:
+    /// times are when the host read the lines, after Mercury's async queue
+    /// (about 0.3 % low in S0), and a PTT line can be lost (see
+    /// `ptt_keydowns`).
+    pub tx_ms: Option<u64>,
+    /// Keydowns in `tx_ms`: `PTT ON` lines, plus any `PTT OFF` whose `PTT
+    /// ON` was lost (it adds no time; nothing is guessed).
+    pub ptt_keydowns: u32,
     /// How the session ended.
     pub end: SessionEnd,
 }
@@ -1538,8 +1589,11 @@ where
         progress_received: 0,
         progress_sent: 0,
         timeline: Vec::new(),
+        tx_ms: None,
+        ptt_keydowns: 0,
         end: SessionEnd::Complete,
     };
+    let ptt = signals.ptt.clone();
     let last_rx = link.last_rx.clone();
     let phase = link.phase.clone();
     let guard = cfg.idle_guard;
@@ -1556,6 +1610,8 @@ where
     };
     link.close().await;
     link.mark("end");
+    let tx = TxTime::of(&ptt);
+    (rep.tx_ms, rep.ptt_keydowns) = (tx.tx_ms, tx.keydowns);
     rep.timeline = std::mem::take(&mut link.timeline);
     rep.item_bytes_received = link.item_bytes_received;
     rep.turns = link.turns;
@@ -2024,12 +2080,15 @@ where
         progress_received: 0,
         progress_sent: 0,
         timeline: Vec::new(),
+        tx_ms: None,
+        ptt_keydowns: 0,
         end: SessionEnd::Complete,
     };
     if let Some(p) = &signals.progress {
         // the link is up: count that as progress, as the PR #46 adapter does
         p.mark();
     }
+    let ptt = signals.ptt.clone();
     let last_rx = link.last_rx.clone();
     let phase = link.phase.clone();
     let outcome = tokio::select! {
@@ -2044,6 +2103,8 @@ where
     };
     link.close().await;
     link.mark("end");
+    let tx = TxTime::of(&ptt);
+    (rep.tx_ms, rep.ptt_keydowns) = (tx.tx_ms, tx.keydowns);
     rep.timeline = std::mem::take(&mut link.timeline);
     rep.item_bytes_received = link.item_bytes_received;
     rep.turns = link.turns;

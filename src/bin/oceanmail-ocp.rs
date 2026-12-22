@@ -5782,6 +5782,8 @@ mod exit_code_tests {
             progress_received: 0,
             progress_sent: 0,
             timeline: vec![],
+            tx_ms: None,
+            ptt_keydowns: 0,
             end,
         }
     }

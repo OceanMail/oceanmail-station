@@ -7,6 +7,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ## [Unreleased]
 
 ### Added
+- OCP sessions report our own TX time (station #713, OCP Q81): `CallerReport` and `ResponderReport` gain `tx_ms` and `ptt_keydowns`, summed from Mercury's `PTT ON` / `PTT OFF` lines. The count runs from the attempt's start: a caller's first `CONNECT`, or a responder's `LISTEN ON`. So CALL and ACCEPT keydowns before `CONNECTED` count. A keydown open at `DISCONNECTED` or at the session's end is closed then. `None` means the TNC sent no PTT line. Lost lines are logged and never guessed. Times are host receipt times (about 0.3 % low in S0). No wire change. STATIC / UNIT evidence only.
 - Fuzz target `mail_head` (station #710): `message_head`, the bounded header decode that custody records use for a Message-ID, with a cap taken from the input. It checks no panic, a version 2 head never longer than the cap, the same envelope refusals as `parse_mail_item`, and the same header as the whole-item parse. Seeds for versions 1 and 2, and a 60 s run in `ocp-fuzz.yml` like the other targets. STATIC / UNIT evidence only.
 
 - `oceanmail-station-doctor`: an `OCP_OPTS` in `/etc/default/oceanmail-ocp` that can't be split into words (an unbalanced quote) is now a FAIL that says so. Before, the scheduler state check was skipped without a word, which looked like route admission was off (station #702, a follow-up to #678).
