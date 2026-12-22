@@ -696,6 +696,27 @@ jobs:
               msg = json.dumps(out, separators=(',', ':'), default=str)[:60000]
               print('::notice title=cmp4 run %d::%s' % (run, msg.replace('%', '%25').replace('\\r', '%0D').replace('\\n', '%0A')))
           " "$R/c4-$NAME.json" "$R/c4-$NAME.check-1.json" "$R/c4-$NAME-run2.json" "$R/c4-$NAME.check-2.json" || true
+          # SIM-5 before the compare (station #719): summarize.py discards a
+          # run that fell behind real time, so CMP-4 must not pass on one.
+          python3 -c "
+          import json, sys
+          sys.path.insert(0, 'lab/s0-sim')
+          import summarize
+          runs = []
+          for n, p in enumerate(sys.argv[1:], 1):
+              try:
+                  with open(p) as f:
+                      r = json.load(f)
+              except (OSError, ValueError):
+                  r = None
+              runs.append(('run %d' % n, r))
+          late, unknown = summarize.sim5_refusals(runs)
+          for m in unknown:
+              print('::warning title=cmp4 SIM-5::' + m)
+          for m in late:
+              print('::error title=cmp4 SIM-5::' + m)
+          sys.exit(1 if late else 0)
+          " "$R/c4-$NAME.json" "$R/c4-$NAME-run2.json"
           cmp "$R/c4-$NAME.check-1.json" "$R/c4-$NAME.check-2.json"
           python3 -c "
           import json, sys

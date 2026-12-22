@@ -58,7 +58,8 @@ tnc_port() { # Mercury TNC control port, as the OCP link is told it, else 8300
 # anything else must be a whole number that fits in 64 bits (an optional
 # leading + is allowed, as enqueue allows it). Prints "default", "none",
 # "limit N" or "bad LINE VALUE", where LINE is the line number of the last
-# assignment.
+# assignment. Unit tests: tests/doctor_shell.rs, which cuts this function
+# from here (its first line to the next line that is just "}").
 enqueue_limit() {
     awk -v key="$2" '
         function trim(s) { sub(/^[ \t\r\v\f]+/, "", s); sub(/[ \t\r\v\f]+$/, "", s); return s }
@@ -97,7 +98,8 @@ enqueue_limit() {
 # wins, as in the link's own option parsing. Prints nothing when
 # --state-db is not given (route admission off). Returns 2 when the words
 # can't be split (an unbalanced quote), so the doctor says so instead of
-# skipping the check in silence (station #702).
+# skipping the check in silence (station #702). Unit tests:
+# tests/doctor_shell.rs, as for enqueue_limit.
 state_db() {
     opts="$(sed -n 's/^[[:space:]]*OCP_OPTS=//p' "$1" 2>/dev/null | tail -n 1 \
         | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
