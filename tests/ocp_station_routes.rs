@@ -343,3 +343,57 @@ fn a_state_db_that_cannot_be_opened_stops_start_up() {
     assert!(s.log().contains("--state-db"), "{}", s.log());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Station #644: `state-check` says whether the scheduler state reads back,
+/// for `oceanmail-station-doctor`, and changes nothing.
+#[test]
+fn state_check_reports_a_damaged_store_without_changing_it() {
+    let root = spool("check");
+    let db = root.join("station.db");
+    let check = |db: &Path| {
+        let out = Command::new(BIN)
+            .args(["state-check", "--state-db"])
+            .arg(db)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )
+    };
+    let (code, line) = check(&db);
+    assert_eq!(code, Some(2), "{line}");
+    assert!(line.starts_with("cannot open "), "{line}");
+    assert!(!db.exists(), "the check created nothing");
+
+    let c = rusqlite::Connection::open(&db).unwrap();
+    oceanmail_station::scheduler_store::initialize(&c).unwrap();
+    assert_eq!(
+        check(&db),
+        (
+            Some(0),
+            "scheduler state readable: 0 peer(s) on record, 0 backing off".into()
+        )
+    );
+    c.execute(
+        "INSERT INTO scheduler_route_backoff VALUES ('peerb', 1, 'soon', NULL)",
+        [],
+    )
+    .unwrap();
+    let (code, line) = check(&db);
+    assert_eq!(code, Some(1), "{line}");
+    assert!(line.starts_with("scheduler state refused: "), "{line}");
+    let kept: String = c
+        .query_row(
+            "SELECT backoff_remaining_nanos FROM scheduler_route_backoff",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        kept, "soon",
+        "the damaged row is left for the administrator"
+    );
+    drop(c);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use ed25519_dalek::{Signer, SigningKey};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, PublicKeyData, SerialNumber,
+    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData,
+    SerialNumber,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use serde_json::{json, Map, Value};
@@ -157,7 +158,8 @@ struct Grant {
 }
 
 struct State {
-    ca_key: KeyPair,
+    /// Signs every issued certificate: the CA's subject and key.
+    ca_issuer: Issuer<'static, KeyPair>,
     ca_cert: rcgen::Certificate,
     registrations: HashMap<String, Registration>,
     stations: HashMap<String, Station>,
@@ -199,9 +201,7 @@ impl State {
         params.not_before = real_now - Duration::hours(1);
         let not_after = self.now() + Duration::days(365);
         params.not_after = not_after.max(real_now + Duration::days(1));
-        let cert = params
-            .signed_by(&csr.public_key, &self.ca_cert, &self.ca_key)
-            .unwrap();
+        let cert = params.signed_by(&csr.public_key, &self.ca_issuer).unwrap();
         let sha = hex(&sha256(cert.der()));
         self.certs.insert(
             sha,
@@ -671,11 +671,12 @@ async fn start_mock() -> Mock {
         .push(DnType::CommonName, "mock Wharf Station CA");
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = Issuer::new(ca_params, ca_key);
 
     let server_key = KeyPair::generate().unwrap();
     let mut sp = CertificateParams::new(vec!["wharf.test".to_string()]).unwrap();
     sp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let server_cert = sp.signed_by(&server_key, &ca_cert, &ca_key).unwrap();
+    let server_cert = sp.signed_by(&server_key, &ca_issuer).unwrap();
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_cert.der().clone()).unwrap();
@@ -702,7 +703,7 @@ async fn start_mock() -> Mock {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).unwrap();
     let state = Arc::new(Mutex::new(State {
-        ca_key,
+        ca_issuer,
         ca_cert,
         registrations: HashMap::new(),
         stations: HashMap::new(),
@@ -974,12 +975,12 @@ fn foreign_identity() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let ca_key = KeyPair::generate().unwrap();
     let mut cp = CertificateParams::default();
     cp.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca = cp.self_signed(&ca_key).unwrap();
+    let ca = Issuer::new(cp, ca_key);
     let key = KeyPair::generate().unwrap();
     let mut p = CertificateParams::default();
     p.distinguished_name.push(DnType::CommonName, "wdx1234");
     p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let cert = p.signed_by(&key, &ca, &ca_key).unwrap();
+    let cert = p.signed_by(&key, &ca).unwrap();
     (
         cert.der().clone(),
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
