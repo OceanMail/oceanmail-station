@@ -54,7 +54,17 @@ pub struct RadioObservation {
     pub last_error: Option<String>,
     pub last_snapshot: Option<RigSnapshot>,
     pub note: &'static str,
+    /// When the observer was configured: the reference for staleness until
+    /// the first successful poll. Not part of any route's answer.
+    #[serde(skip)]
+    pub started_at_unix: i64,
 }
+
+/// More than this many poll intervals without a successful poll, and no
+/// recorded failure, makes the radio observer stale (station #635): the
+/// observer task has stopped, so its last reading is not current. The same
+/// test as the queue observer's (station #174).
+pub const RADIO_OBSERVER_STALE_INTERVALS: u64 = 3;
 
 const NOTE: &str = "Read-only rigctld get_freq/get_mode/get_ptt at poll time. \
 Radio state only: not evidence that any message was sent, received or delivered.";
@@ -71,10 +81,19 @@ impl RadioObservation {
             last_error: None,
             last_snapshot: None,
             note: "No radio observer is configured (OCEANMAIL_RIGCTLD_ADDR unset). Radio state is unknown, not idle.",
+            started_at_unix: 0,
         }
     }
 
     pub fn configured(address: SocketAddr, poll_interval_seconds: u64) -> Self {
+        Self::configured_at(address, poll_interval_seconds, crate::now_unix())
+    }
+
+    pub fn configured_at(
+        address: SocketAddr,
+        poll_interval_seconds: u64,
+        started_at_unix: i64,
+    ) -> Self {
         Self {
             observer: "rigctld_read_only",
             rigctld_address: Some(address.to_string()),
@@ -85,7 +104,25 @@ impl RadioObservation {
             last_error: None,
             last_snapshot: None,
             note: NOTE,
+            started_at_unix,
         }
+    }
+
+    /// Whether the observer is stale at `now` (station #635): configured,
+    /// and more than `RADIO_OBSERVER_STALE_INTERVALS` poll intervals since
+    /// the last successful poll, or since start if none has succeeded. A
+    /// recorded failure is reported as such by the callers, not as stale. A
+    /// clock that went back counts as no time passed.
+    pub fn stale_at(&self, now: i64) -> bool {
+        let Some(interval) = self.poll_interval_seconds else {
+            return false;
+        };
+        if self.rigctld_address.is_none() {
+            return false;
+        }
+        let since = self.last_success_at_unix.unwrap_or(self.started_at_unix);
+        let age = u64::try_from(now.saturating_sub(since).max(0)).unwrap_or(0);
+        age > interval.saturating_mul(RADIO_OBSERVER_STALE_INTERVALS)
     }
 }
 

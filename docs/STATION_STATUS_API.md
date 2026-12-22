@@ -282,6 +282,12 @@ no call happened. (The UUCP caller-attempt recorder this view used was removed.)
   `command_errors`; a failed `get_ptt` is not "PTT off". A failed poll keeps
   the last snapshot with its own timestamp and reports
   `consecutive_failures`/`last_error`; `last_snapshot_age_seconds` shows age.
+- `stale` is true when the observer is configured and more than 3 ×
+  `poll_interval_seconds` have passed since the last successful poll, or since
+  the Station started if none has succeeded (station #635). It is worked out
+  when the route is read, so an observer task that stopped, recording neither
+  a success nor a failure, still shows. The status summary's `radio` indicator
+  is then `stale`; a recorded failure still gives `failing`.
 - Radio state is not message evidence.
 
 `not_available` lists what the link view cannot show today: Mercury modem

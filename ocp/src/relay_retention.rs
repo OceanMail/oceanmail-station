@@ -5,8 +5,9 @@
 //! This module is the policy and state machine only. It touches no files
 //! and no network: the caller feeds it events (an item arrived, it was
 //! handed off, the Wharf confirmed it) with a time from an injected
-//! [`Clock`], and asks [`RelayRetention::tick`] what to do now. Wiring it to
-//! the store and the session is a later step (after station #230 and #242).
+//! [`Clock`], and asks [`RelayRetention::tick`] what to do now.
+//! `oceanmail-ocp station` applies it to the relay copies in its spool
+//! (station #117; docs/OCP_RUST.md, "Relay retention").
 //!
 //! Rules (station #117 reconciliation, criteria 1, 3, 6, 7):
 //! - **Hand-off** to another relay logs `handed_off` and keeps the copy.
