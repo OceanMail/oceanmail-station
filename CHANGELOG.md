@@ -151,6 +151,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 
 ### Fixed
 - Pairing page (`/pair`): an accounts or session answer that arrives after **Sign out**, **Forget this device** or a new sign-in is now dropped. Before, a late accounts answer reopened the account section after sign-out and showed the old device's account names and permissions (station #718).
+- S0 CI: the `c4-v02` CMP-4 check no longer passes on a run that SIM-5 discards (station #719, OCP Q84). Before it compares the two runs of a seed, it fails if either run has `late_blocks > 0` ("run N: late_blocks K, discarded under SIM-5, run it again"). It uses `summarize.late_blocks`. A missing value gives a warning, `late_blocks unknown`. SIMULATOR tooling only.
 - `message_head` / `xz_decompress_head` (station #710): a version 2 header whose empty line ended exactly one byte past the cap was returned whole (cap + 1 bytes) instead of refused. It is now `TooLarge`, so a head is never longer than the cap. At `MAX_HEAD_BYTES` this changes only a header of exactly 65,537 bytes, whose custody record now has no `message_id`.
 
 - `oceanmail-ocp station`: relay retention now also runs while the Station reconnects to a TNC that accepts the control connection and closes it at once. Before, that path never reached the idle pass, so expired relay copies were not swept during that kind of modem fault (station #708). Lab only: `OCEANMAIL_OCP_LAB_RETENTION_EVERY_MS` shortens the 10-minute interval for process tests.

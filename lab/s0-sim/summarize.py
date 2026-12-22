@@ -295,6 +295,24 @@ def split_late(runs):
     return kept, late
 
 
+def sim5_refusals(runs):
+    """Station #719: the CI CMP-4 check passes or fails on two runs of one
+    seed, and SIM-5 discards a run that fell behind real time, so the check
+    must not pass on one. `runs` is [(label, result or None)], None for a
+    result that could not be read. Returns (late, unknown): one message for
+    each run with late_blocks > 0, and one for each run whose late_blocks is
+    missing (as split_late, such a run is not discarded)."""
+    late, unknown = [], []
+    for label, r in runs:
+        n = late_blocks(r) if isinstance(r, dict) else None
+        if n is None:
+            unknown.append("%s: late_blocks unknown (%s)" % (
+                label, "no sim_final.late_blocks" if isinstance(r, dict) else "no readable result"))
+        elif n > 0:
+            late.append("%s: late_blocks %d, discarded under SIM-5, run it again" % (label, n))
+    return late, unknown
+
+
 def discarded_md(late):
     """Markdown lines naming the discarded runs, or [] when there are none."""
     if not late:

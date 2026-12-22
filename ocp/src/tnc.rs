@@ -975,9 +975,13 @@ mod tests {
             let mut connects = 0;
             loop {
                 let mut line = Vec::new();
-                tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                let n = tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
                     .await
                     .unwrap();
+                if n == 0 {
+                    // The Station closed the control port first.
+                    return connects;
+                }
                 if line.starts_with(b"CONNECT ") {
                     connects += 1;
                     // Hang up the control port without an answer.
@@ -990,7 +994,13 @@ mod tests {
         let got = tnc.dial("TESTB", 5, Duration::from_secs(5)).await;
         assert!(t0.elapsed() < Duration::from_secs(5), "kept dialling");
         assert!(!matches!(got, Ok(Dial::Connected)), "{got:?}");
-        assert_eq!(fake.await.unwrap(), 1);
+        // Station #720: bounded, so a dial that returns before sending
+        // CONNECT fails here instead of hanging on the fake peer.
+        let connects = tokio::time::timeout(Duration::from_secs(5), fake)
+            .await
+            .expect("the fake TNC never saw CONNECT: dial returned without dialling")
+            .unwrap();
+        assert_eq!(connects, 1);
     }
 
     /// An inbound CONNECTED already queued before the dial wins: `dial`
