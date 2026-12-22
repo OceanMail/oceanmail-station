@@ -432,6 +432,9 @@ where
     }
 }
 
+/// How long a cancelled dial attempt waits for `DISCONNECTED` (station #643).
+const DIAL_CANCEL_WAIT: Duration = Duration::from_secs(2);
+
 /// Outcome of [`StationTnc::dial`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Dial {
@@ -533,11 +536,40 @@ impl StationTnc {
     /// Place a call to `peer`. A `CONNECTED` that names another station is
     /// an inbound call that won the race, and is reported as such.
     pub async fn dial(&mut self, peer: &str, attempts: u32, limit: Duration) -> io::Result<Dial> {
+        self.dial_within(peer, attempts, limit, None).await
+    }
+
+    /// [`Self::dial`] within an overall `budget` from its start (station
+    /// #643, the call's lease): each attempt waits at most the smaller of
+    /// `limit` and the budget left, and no attempt starts once the budget
+    /// is spent. An attempt still outstanding when the budget runs out is
+    /// cancelled (`DISCONNECT`), and a `CONNECTED` that arrives late is
+    /// taken down too, so the late link is never answered as an inbound
+    /// call.
+    pub async fn dial_within(
+        &mut self,
+        peer: &str,
+        attempts: u32,
+        limit: Duration,
+        budget: Option<Duration>,
+    ) -> io::Result<Dial> {
+        let started = Instant::now();
         if let Some(p) = self.pending_inbound() {
             return Ok(Dial::Inbound(p));
         }
         self.ctl.send("LISTEN OFF").await?;
+        // An attempt that timed out with no answer may still connect.
+        let mut outstanding = false;
         for attempt in 1..=attempts.max(1) {
+            let left = budget.map(|b| b.saturating_sub(started.elapsed()));
+            if left.is_some_and(|l| l.is_zero()) {
+                eprintln!(
+                    "[ocp tnc {}] connect {peer}: dial budget spent before attempt {attempt}",
+                    ts()
+                );
+                break;
+            }
+            let limit = left.map_or(limit, |l| limit.min(l));
             self.ctl
                 .send(&format!("CONNECT {} {peer}", self.mycall))
                 .await?;
@@ -557,12 +589,42 @@ impl StationTnc {
                 "[ocp tnc {}] connect {peer} attempt {attempt}: {ln:?}",
                 ts()
             );
+            outstanding = ln.is_none();
             if self.ctl.lines.is_closed() {
                 break;
             }
         }
+        if outstanding && budget.is_some() && !self.ctl.lines.is_closed() {
+            self.cancel_dial(peer).await?;
+        }
         self.ctl.send("LISTEN ON").await?;
         Ok(Dial::Failed)
+    }
+
+    /// Cancel an attempt that got no answer before the budget ran out: send
+    /// `DISCONNECT` and wait (bounded) for `DISCONNECTED`. A `CONNECTED`
+    /// that arrives meanwhile is the late link: it is taken down too.
+    async fn cancel_dial(&mut self, peer: &str) -> io::Result<()> {
+        self.ctl.send("DISCONNECT").await?;
+        let ln = self
+            .ctl
+            .wait_line(
+                |l| l.starts_with("CONNECTED") || l == "DISCONNECTED",
+                DIAL_CANCEL_WAIT,
+            )
+            .await;
+        if ln.as_deref().is_some_and(|l| l.starts_with("CONNECTED")) {
+            eprintln!(
+                "[ocp tnc {}] connect {peer}: connected after the dial budget; disconnecting",
+                ts()
+            );
+            self.ctl.send("DISCONNECT").await?;
+            let _ = self
+                .ctl
+                .wait_line(|l| l == "DISCONNECTED", DIAL_CANCEL_WAIT)
+                .await;
+        }
+        Ok(())
     }
 
     /// The data stream of the current session.
@@ -917,6 +979,109 @@ mod tests {
         assert_eq!(log.last().map(String::as_str), Some("LISTEN ON"));
     }
 
+    /// Station #643: an overall budget shorter than the attempts. The
+    /// second attempt waits only the budget left, and no third starts.
+    #[tokio::test]
+    async fn dial_within_stops_when_the_budget_is_spent() {
+        let (port, fake) = fake_station(vec![]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let t0 = Instant::now();
+        let got = tnc
+            .dial_within(
+                "TESTB",
+                3,
+                Duration::from_millis(300),
+                Some(Duration::from_millis(450)),
+            )
+            .await
+            .unwrap();
+        let took = t0.elapsed();
+        assert_eq!(got, Dial::Failed);
+        assert!(
+            took >= Duration::from_millis(450),
+            "returned early: {took:?}"
+        );
+        // The second attempt is cancelled; this fake never confirms, so
+        // the cancel waits its bound.
+        assert!(
+            took < Duration::from_millis(850) + DIAL_CANCEL_WAIT,
+            "outran the budget: {took:?}"
+        );
+        drop(tnc);
+        let log = fake.await.unwrap();
+        assert_eq!(connects(&log), 2);
+        assert_eq!(
+            log.iter()
+                .rev()
+                .take(2)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["LISTEN ON", "DISCONNECT"]
+        );
+    }
+
+    /// Station #643 (Codex P2 on #677): a CONNECTED that arrives after the
+    /// budget is taken down, not left to be answered as an inbound call.
+    #[tokio::test]
+    async fn a_connect_after_the_budget_is_taken_down() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (_data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            let mut log = Vec::new();
+            loop {
+                let mut line = Vec::new();
+                let n = tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                    .await
+                    .unwrap_or(0);
+                if n == 0 {
+                    return log;
+                }
+                let cmd = String::from_utf8_lossy(&line)
+                    .trim_end_matches('\r')
+                    .to_string();
+                if cmd.starts_with("CONNECT ") {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    control
+                        .get_mut()
+                        .write_all(b"CONNECTED TESTA TESTB 2300\r")
+                        .await
+                        .unwrap();
+                } else if cmd == "DISCONNECT" {
+                    control
+                        .get_mut()
+                        .write_all(b"DISCONNECTED\r")
+                        .await
+                        .unwrap();
+                }
+                log.push(cmd);
+            }
+        });
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let got = tnc
+            .dial_within(
+                "TESTB",
+                3,
+                Duration::from_secs(5),
+                Some(Duration::from_millis(200)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, Dial::Failed);
+        assert_eq!(tnc.pending_inbound(), None, "the late link is not inbound");
+        drop(tnc);
+        let log = fake.await.unwrap();
+        assert_eq!(connects(&log), 1);
+        assert_eq!(
+            log.iter().filter(|c| *c == "DISCONNECT").count(),
+            2,
+            "{log:?}"
+        );
+        assert_eq!(log.last().map(String::as_str), Some("LISTEN ON"));
+    }
+
     /// Lines that are neither CONNECTED nor DISCONNECTED (BUFFER, PENDING,
     /// a lowercase `connected`) don't end an attempt; the attempt still
     /// times out at `limit`.
@@ -975,9 +1140,13 @@ mod tests {
             let mut connects = 0;
             loop {
                 let mut line = Vec::new();
-                tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                let n = tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
                     .await
                     .unwrap();
+                if n == 0 {
+                    // The Station closed the control port first.
+                    return connects;
+                }
                 if line.starts_with(b"CONNECT ") {
                     connects += 1;
                     // Hang up the control port without an answer.
@@ -990,7 +1159,13 @@ mod tests {
         let got = tnc.dial("TESTB", 5, Duration::from_secs(5)).await;
         assert!(t0.elapsed() < Duration::from_secs(5), "kept dialling");
         assert!(!matches!(got, Ok(Dial::Connected)), "{got:?}");
-        assert_eq!(fake.await.unwrap(), 1);
+        // Station #720: bounded, so a dial that returns before sending
+        // CONNECT fails here instead of hanging on the fake peer.
+        let connects = tokio::time::timeout(Duration::from_secs(5), fake)
+            .await
+            .expect("the fake TNC never saw CONNECT: dial returned without dialling")
+            .unwrap();
+        assert_eq!(connects, 1);
     }
 
     /// An inbound CONNECTED already queued before the dial wins: `dial`

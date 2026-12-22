@@ -18,7 +18,7 @@
 //!   reported, and it starts with the frame's `tag` (rules 7 and 8);
 //! - the receiver keeps at most its partial-item limit;
 //! - memory: a counting allocator bounds the heap the receiver holds after
-//!   each frame, and the peak while it handles one (see `held_bound` and
+//!   each frame (the last one included), and the peak while it handles one (see `held_bound` and
 //!   `PER_FRAME`). Both are fixed multiples of the cap (station #459).
 #![no_main]
 
@@ -198,6 +198,13 @@ fuzz_target!(|data: &[u8]| {
             break;
         }
     }
+    // Station #720: the check before each frame never sees what the last
+    // frame left, so check it again on every way out of the loop.
+    let after = LIVE.load(Relaxed).saturating_sub(base);
+    assert!(
+        after <= held,
+        "receiver holds {after} B after the last frame, bound {held} B"
+    );
     drop(rx);
     // Nothing the receiver made outlives it.
     assert!(LIVE.load(Relaxed) <= base + FIXED);

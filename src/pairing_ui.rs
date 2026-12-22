@@ -631,6 +631,172 @@ vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
         );
     }
 
+    /// Station #718: an answer that comes back after the session is gone
+    /// is dropped. The accounts answer is held while the user signs out
+    /// (and, separately, presses Forget); when it arrives the account
+    /// section stays hidden and empty. The same for the context answer of
+    /// `showSession`: after sign-out it neither says "Signed in" nor asks
+    /// for the accounts. A new sign-in meanwhile does not take the old
+    /// session's answer either. Runs in Node with fetch and the DOM stubbed,
+    /// as the tests above, with each answer held until the test releases it.
+    #[test]
+    fn a_late_answer_after_sign_out_or_forget_is_dropped() {
+        const HARNESS: &str = r##"
+const vm = require("vm");
+const fs = require("fs");
+const nodes = {};
+function make(tag) {
+  return { tag, hidden: false, value: "", textContent: "", children: [], listeners: {},
+    addEventListener(t, f) { this.listeners[t] = f; }, append(...c) { this.children.push(...c); },
+    replaceChildren(...c) { this.children = c; } };
+}
+const $ = (id) => nodes[id] || (nodes[id] = make(id));
+const calls = [];
+const held = [];
+const store = {};
+const ctx = {
+  document: { getElementById: $, createElement: make, addEventListener() {} },
+  sessionStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; }, removeItem: (k) => { delete store[k]; } },
+  // Every answer waits until the test calls release(status, data).
+  fetch: (route) => {
+    calls.push(route);
+    return new Promise((resolve) => held.push(resolve));
+  },
+  window: {}, console, Date, encodeURIComponent,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const KEY = "oceanmail-station-device-token";
+const GRANTS = { account_grants: [{ account_id: "alice", permissions: ["context_read"] }] };
+const tick = () => new Promise((r) => setImmediate(r));
+async function release(status, data) {
+  while (!held.length) await tick();
+  held.shift()({ status, json: async () => data });
+  for (let i = 0; i < 5; i++) await tick();
+}
+// What the sign-out button does (app.js wires it on DOMContentLoaded,
+// which this stub never fires).
+function signOut() {
+  delete store[KEY];
+  ctx.showSession();
+}
+const section = () => ({ hidden: $("accounts").hidden, items: $("accounts-list").children.length });
+function reset() {
+  $("accounts").hidden = true;
+  $("accounts-list").replaceChildren();
+  calls.length = 0;
+}
+(async () => {
+  const out = {};
+  ctx.showPaired({ label: "Bridge tablet", deviceId: "dev-1" }, "ab");
+
+  // 1. Sign out while the accounts answer is in flight.
+  reset();
+  store[KEY] = "tok";
+  const a = ctx.showAccounts();
+  while (!held.length) await tick();
+  signOut();
+  await release(200, GRANTS);
+  await a;
+  out.signOut = { ...section(), state: $("session-state").textContent };
+
+  // 2. Forget while the accounts answer is in flight.
+  reset();
+  store[KEY] = "tok";
+  const b = ctx.showAccounts();
+  while (!held.length) await tick();
+  await ctx.forget(async () => {});
+  await release(200, GRANTS);
+  await b;
+  out.forget = section();
+
+  // 3. Sign out while the context answer of showSession is in flight.
+  reset();
+  store[KEY] = "tok";
+  const c = ctx.showSession();
+  while (!held.length) await tick();
+  signOut();
+  await release(200, {});
+  await c;
+  out.session = { ...section(), state: $("session-state").textContent,
+    signOut: !$("sign-out").hidden, calls: calls.slice() };
+
+  // 4. A new sign-in while the old session's accounts answer is in flight:
+  //    the old answer (a 401) does not drop the new token.
+  reset();
+  store[KEY] = "old";
+  const d = ctx.showAccounts();
+  while (!held.length) await tick();
+  store[KEY] = "new";
+  await release(401, {});
+  await d;
+  out.newSession = { ...section(), token: store[KEY] };
+
+  // 5. Still signed in when the answer comes: shown as before.
+  reset();
+  store[KEY] = "tok";
+  const e = ctx.showAccounts();
+  await release(200, GRANTS);
+  await e;
+  out.current = section();
+  process.stdout.write(JSON.stringify(out));
+})();
+"##;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let child = Command::new("node")
+            .args(["-e", HARNESS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(err) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "node is required in CI: {err}"
+                );
+                eprintln!("skipping: node not available ({err})");
+                return;
+            }
+        };
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(APP_JS.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            out["signOut"],
+            serde_json::json!({ "hidden": true, "items": 0, "state": "Not signed in" })
+        );
+        assert_eq!(
+            out["forget"],
+            serde_json::json!({ "hidden": true, "items": 0 })
+        );
+        assert_eq!(
+            out["session"],
+            serde_json::json!({ "hidden": true, "items": 0, "state": "Not signed in",
+                "signOut": false, "calls": ["/api/v1/auth/context"] })
+        );
+        assert_eq!(
+            out["newSession"],
+            serde_json::json!({ "hidden": true, "items": 0, "token": "new" })
+        );
+        assert_eq!(
+            out["current"],
+            serde_json::json!({ "hidden": false, "items": 1 })
+        );
+    }
+
     /// Station #146: the browser saves its key before it sends the code.
     /// A browser that cannot save one never sends the code. A pairing whose
     /// device record could not be saved finishes on the next try with the
