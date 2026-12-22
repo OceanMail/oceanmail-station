@@ -167,6 +167,7 @@
 //! it is not smaller than version 1. Custody is not delivery: handing an
 //! item to Postfix is logged as `handed_to_postfix` only.
 
+use oceanmail_station::band2_fairness::SelectionPolicy;
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::lease::LeasePolicy;
 use oceanmail_station::ocp::keydir::LabMode;
@@ -187,7 +188,7 @@ use oceanmail_station::ocp_airtime::{
     utc_day, Airtime, AirtimeLedger, CallLease, DIAL_ATTEMPT_LIMIT,
 };
 use oceanmail_station::ocp_scheduler::{
-    check_store, CallGate, CallOutcome, OcpScheduler, StoreCheck,
+    band2_item, check_store, CallGate, CallOutcome, OcpScheduler, SenderClass, StoreCheck,
 };
 use oceanmail_station::station_policy::StationPolicy;
 use std::{
@@ -704,6 +705,14 @@ const MAX_BATCH: usize = 1000;
 const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 
 fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), String> {
+    load_items(dir, queue_names(dir)?, band)
+}
+
+/// The visible files in queue `dir`, oldest first (the names start with
+/// the time they were queued), at most [`MAX_BATCH`]: one session offers at
+/// most that many, so the OFFER stays far below the 1 MiB frame limit; the
+/// rest go next call.
+fn queue_names(dir: &Path) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|e| e.ok())
@@ -712,9 +721,17 @@ fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), Strin
         .filter(|n| !n.starts_with('.'))
         .collect();
     names.sort();
-    // One session offers at most MAX_BATCH items (oldest first), so the
-    // OFFER stays far below the 1 MiB frame limit; the rest go next call.
     names.truncate(MAX_BATCH);
+    Ok(names)
+}
+
+/// Read the items `names` in queue `dir`, in that order, up to
+/// [`MAX_BATCH_BYTES`] in all (the first always goes).
+fn load_items(
+    dir: &Path,
+    mut names: Vec<String>,
+    band: u8,
+) -> Result<(Vec<String>, Vec<OutItem>), String> {
     let mut total: u64 = 0;
     let mut keep = 0;
     for n in &names {
@@ -736,6 +753,76 @@ fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), Strin
         });
     }
     Ok((names, items))
+}
+
+/// One placed call's Band 2 turn (station #645): the scheduler that charges
+/// it, its settings, the scheduler's `now`, and the payload budget (the
+/// lease's grant after the dial, less the teardown reserve).
+struct Band2Turn<'a> {
+    routes: &'a mut OcpScheduler,
+    policy: Band2Policy,
+    now: Duration,
+    budget: Duration,
+}
+
+/// The items one placed call offers `peer`. Without a Band 2 turn (no
+/// `--state-db`), the oldest first, as [`read_queue`]. With one, the
+/// queue's oldest [`MAX_BATCH`] are the candidates: each is read once for
+/// its envelope and scope (D6), and [`OcpScheduler::select_band2`] picks
+/// and charges, in the order it would serve them. Items not picked stay
+/// queued for the next call. A failed save of the charges offers nothing
+/// this call (the session still pulls).
+fn select_queue(
+    spool: &Spool,
+    peer: &str,
+    band: u8,
+    turn: Option<Band2Turn<'_>>,
+) -> Result<(Vec<String>, Vec<OutItem>), String> {
+    let dir = spool.out(peer);
+    let Some(turn) = turn else {
+        return read_queue(&dir, band);
+    };
+    let names = queue_names(&dir)?;
+    let mut candidates = Vec::with_capacity(names.len());
+    for (order, name) in names.iter().enumerate() {
+        let data = fs::read(dir.join(name)).map_err(|e| e.to_string())?;
+        let class = spool
+            .policy
+            .sender_class(accounted_envelope(parse_mail_item(&data)));
+        candidates.push(band2_item(
+            name,
+            u32::try_from(order).unwrap_or(u32::MAX),
+            &class,
+            data.len() as u64,
+            turn.policy.estimate_bps,
+            turn.budget,
+        ));
+    }
+    let queued = candidates.len();
+    let selection =
+        match turn
+            .routes
+            .select_band2(&turn.policy.selection, turn.now, candidates, turn.budget)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                log(
+                    "station",
+                    &format!("call {peer}: band 2: {e}; offering nothing this call"),
+                );
+                return Ok((Vec::new(), Vec::new()));
+            }
+        };
+    log(
+        "station",
+        &format!(
+            "call {peer}: band 2 offers {} of {queued} queued, {}s of {}s payload budget (estimated)",
+            selection.selected.len(),
+            selection.used.as_secs(),
+            turn.budget.as_secs()
+        ),
+    );
+    load_items(&dir, selection.selected, band)
 }
 
 fn session_stored() -> oceanmail_station::ocp::wire::CustodyStatus {
@@ -1669,6 +1756,30 @@ impl DeliveryPolicy {
     ///
     /// An item with one local recipient is local mail whatever its other
     /// recipients, so it is never refused for the relay share.
+    /// Station #645 (Primary's D6 ruling on #21): the Band 2 scope of a
+    /// queued item, from its envelope sender. A sender in one of the local
+    /// domains is an account of this Station; any other sender with a valid
+    /// domain is relay work from that domain's Station. A null sender, a
+    /// sender without a valid domain, or an envelope that can't be read has
+    /// no account binding. As for recipients, `%` or `!` in the local part
+    /// routes elsewhere, so such a sender is not a local account.
+    fn sender_class(&self, envelope: Envelope) -> SenderClass {
+        let Envelope::Known(sender, _) = envelope else {
+            return SenderClass::Unbound;
+        };
+        let Some(domain) = addr_domain(&sender) else {
+            return SenderClass::Unbound;
+        };
+        let local_part = sender.rsplit_once('@').map_or("", |(l, _)| l);
+        if !local_part.contains(['%', '!']) && self.local.contains(&domain) {
+            SenderClass::Local {
+                account: sender.to_ascii_lowercase(),
+            }
+        } else {
+            SenderClass::Relay { domain }
+        }
+    }
+
     fn has_local_rcpt(&self, rcpts: &[String]) -> bool {
         rcpts.iter().any(|r| {
             // `%` and `!` route the address on elsewhere (see `rcpt_ok`):
@@ -4443,10 +4554,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         // CONNECTED at the very edge of the grant). The
                         // route connected but carried nothing, so it backs
                         // off as a dial that got no session.
-                        let expired = lease
-                            .as_mut()
-                            .is_some_and(|l| !l.may_start_session(placed.elapsed()));
-                        let ended = if expired {
+                        let grant = lease.as_mut().map(|l| l.session_grant(placed.elapsed()));
+                        let ended = if let Some(None) = grant {
                             log(
                                 "station",
                                 &format!(
@@ -4463,8 +4572,21 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             );
                             stop.end_session(&mut t, Duration::ZERO).await
                         } else {
+                            // Band 2 (#645): the session's items are picked
+                            // within the payload grant less the teardown
+                            // reserve, and charged in the state database.
+                            let now = clock.elapsed();
+                            let band2 = match (grant.flatten(), &airtime, routes.as_mut()) {
+                                (Some(grant), Some(m), Some(routes)) => Some(Band2Turn {
+                                    routes,
+                                    policy: m.band2,
+                                    now,
+                                    budget: grant.saturating_sub(m.band2.teardown_reserve),
+                                }),
+                                _ => None,
+                            };
                             let (code, outcome) =
-                                call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
+                                call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop, band2).await;
                             log("station", &format!("call {peer}: rc={code}"));
                             record_call_outcome(routes.as_mut(), &peer, clock.elapsed(), outcome);
                             // The 7200 s is the drain bound after the
@@ -4885,10 +5007,21 @@ fn route_admission(db: Option<&str>, now: Duration) -> Result<Option<OcpSchedule
     Ok(Some(routes))
 }
 
-/// The lease and airtime ledger of `--state-db` (station #643).
+/// The lease and airtime ledger of `--state-db` (station #643), and the
+/// Band 2 settings its calls select with (station #645).
 struct Metering {
     ledger: AirtimeLedger,
     lease: LeasePolicy,
+    band2: Band2Policy,
+}
+
+/// `StationPolicy`'s Band 2 settings for the calls this Station places
+/// (station #645, Primary's D4 ruling on #21).
+#[derive(Clone, Copy)]
+struct Band2Policy {
+    selection: SelectionPolicy,
+    teardown_reserve: Duration,
+    estimate_bps: u64,
 }
 
 /// Open the lease per call and the airtime ledger for `--state-db PATH`
@@ -4917,9 +5050,24 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
             CallLease::begin(policy.lease).1.as_secs()
         ),
     );
+    log(
+        "station",
+        &format!(
+            "band 2 selection: on, up to {} item(s) per call, {}s teardown reserve, \
+             cost estimated at {} bit/s",
+            policy.band2.max_turns,
+            policy.teardown_reserve.as_secs(),
+            policy.band2_estimate_bps
+        ),
+    );
     Ok(Some(Metering {
         ledger,
         lease: policy.lease,
+        band2: Band2Policy {
+            selection: policy.band2,
+            teardown_reserve: policy.teardown_reserve,
+            estimate_bps: policy.band2_estimate_bps,
+        },
     }))
 }
 
@@ -5036,9 +5184,9 @@ async fn call_peer(
     peer: &str,
     t: &mut tnc::StationTnc,
     stop: &Stop,
+    band2: Option<Band2Turn<'_>>,
 ) -> (u8, CallOutcome) {
-    let queue = spool.out(peer);
-    let (names, items) = match read_queue(&queue, cfg.band) {
+    let (names, items) = match select_queue(spool, peer, cfg.band, band2) {
         Ok(q) => q,
         Err(e) => {
             log("station", &format!("queue {peer}: {e}"));
@@ -7485,6 +7633,39 @@ mod handoff_evidence_tests {
         fn item(f: &Fixture, sender: &str, rcpts: &[&str]) -> String {
             let rcpts: Vec<String> = rcpts.iter().map(|r| r.to_string()).collect();
             f.hold(&mail_item(sender, &rcpts, b"Subject: policy\n\nhello\n"))
+        }
+
+        /// Station #645 (D6 on #21): a queued item's Band 2 scope comes
+        /// from its envelope sender.
+        #[test]
+        fn band2_sender_class() {
+            let p = policy(&[]);
+            let known = |sender: &str| {
+                p.sender_class(Envelope::Known(sender.into(), vec!["x@c.test".into()]))
+            };
+            assert_eq!(
+                known("Crew@B.test"),
+                SenderClass::Local {
+                    account: "crew@b.test".into()
+                }
+            );
+            assert_eq!(
+                known("someone@c.test"),
+                SenderClass::Relay {
+                    domain: "c.test".into()
+                }
+            );
+            // Routed on elsewhere: not one of this Station's accounts.
+            assert_eq!(
+                known("a%c.test@b.test"),
+                SenderClass::Relay {
+                    domain: "b.test".into()
+                }
+            );
+            assert_eq!(known("<>"), SenderClass::Unbound);
+            assert_eq!(known("crew"), SenderClass::Unbound);
+            assert_eq!(p.sender_class(Envelope::NotMail), SenderClass::Unbound);
+            assert_eq!(p.sender_class(Envelope::Unclassified), SenderClass::Unbound);
         }
 
         fn given(f: &Fixture, peer: &str, fp: &str) {

@@ -205,7 +205,8 @@ fn spawn_with(
         .env_remove("OCEANMAIL_ROUTE_BACKOFF_BASE_SECS")
         .env_remove("OCEANMAIL_ROUTE_BACKOFF_CAP_SECS")
         .env_remove("OCEANMAIL_LEASE_SECS")
-        .env_remove("OCEANMAIL_LEASE_CONTROL_CAP_SECS");
+        .env_remove("OCEANMAIL_LEASE_CONTROL_CAP_SECS")
+        .env_remove("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -478,6 +479,8 @@ fn a_dial_stops_when_it_has_used_up_the_lease() {
         &[
             ("OCEANMAIL_LEASE_SECS", "1"),
             ("OCEANMAIL_LEASE_CONTROL_CAP_SECS", "1"),
+            // The reserve must be shorter than the lease (#645).
+            ("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS", "0"),
         ],
     );
     assert!(tnc.first_connect(Duration::from_secs(10)), "{}", s.log());
