@@ -3,95 +3,28 @@
 //! TNC on loopback (control port P, data port P+1). No modem, no radio.
 //! Also what a real start does to the spool: the start-up log line (station
 //! #132) and the stale `enqueue` temp file sweep (station #558).
+mod support;
+
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
+    io::{Read, Write},
+    net::TcpStream,
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
 
 use oceanmail_ocp::wire::{self, Hello, V0_1, V0_2};
-
-const BIN: &str = env!("CARGO_BIN_EXE_oceanmail-ocp");
+use support::{FakeTnc, Spawn, Station};
 
 /// Fake TNC: answers `DISCONNECT` with `DISCONNECTED` (unless told to
 /// hold it, as Mercury can for minutes), passes every control line it
 /// receives to the test, and hands the test each data connection.
-struct FakeTnc {
-    port: u16,
-    control: mpsc::Receiver<TcpStream>,
-    data: mpsc::Receiver<TcpStream>,
-    lines: mpsc::Receiver<String>,
-}
-
 fn fake_tnc(answer_disconnect: bool) -> FakeTnc {
-    let (ctl, data) = loop {
-        let ctl = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = ctl.local_addr().unwrap().port();
-        if let Some(next) = port.checked_add(1) {
-            if let Ok(data) = TcpListener::bind(("127.0.0.1", next)) {
-                break (ctl, data);
-            }
-        }
-    };
-    let port = ctl.local_addr().unwrap().port();
-    // Data connections stay open until the test ends; the test gets a
-    // handle to each, to play the caller's side of a session.
-    let (data_tx, data_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut held = Vec::new();
-        for s in data.incoming().flatten() {
-            let _ = data_tx.send(s.try_clone().unwrap());
-            held.push(s);
-        }
-    });
-    let (ctl_tx, control) = mpsc::channel();
-    let (line_tx, lines) = mpsc::channel();
-    thread::spawn(move || {
-        for s in ctl.incoming().flatten() {
-            let mut w = s.try_clone().unwrap();
-            let _ = ctl_tx.send(s.try_clone().unwrap());
-            let line_tx = line_tx.clone();
-            thread::spawn(move || {
-                let mut r = BufReader::new(s);
-                let mut buf = Vec::new();
-                while r
-                    .read_until(b'\r', &mut buf)
-                    .map(|n| n > 0)
-                    .unwrap_or(false)
-                {
-                    let line = String::from_utf8_lossy(&buf).trim().to_string();
-                    buf.clear();
-                    if answer_disconnect && line == "DISCONNECT" {
-                        let _ = w.write_all(b"DISCONNECTED\r");
-                    }
-                    let _ = line_tx.send(line);
-                }
-            });
-        }
-    });
-    FakeTnc {
-        port,
-        control,
-        data: data_rx,
-        lines,
-    }
-}
-
-impl FakeTnc {
-    fn wait_line(&self, want: &str, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
-        while let Some(left) = end.checked_duration_since(Instant::now()) {
-            match self.lines.recv_timeout(left) {
-                Ok(l) if l == want => return true,
-                Ok(_) => continue,
-                Err(_) => return false,
-            }
-        }
-        false
+    let setup = FakeTnc::setup();
+    if answer_disconnect {
+        setup.start()
+    } else {
+        setup.hold_disconnect().start()
     }
 }
 
@@ -130,19 +63,6 @@ fn start_session(tnc: &FakeTnc, ctl: &mut TcpStream) -> TcpStream {
     data
 }
 
-struct Station {
-    child: Child,
-    root: PathBuf,
-}
-
-impl Drop for Station {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
 fn spawn(tag: &str, port: u16) -> Station {
     spawn_with(tag, port, &["--sendmail", "/bin/false"], |_| {})
 }
@@ -166,55 +86,14 @@ fn spawn_with(tag: &str, port: u16, extra: &[&str], prep: impl FnOnce(&Path)) ->
         b"OCEANMAIL-MAIL 1\nfrom a@a.test\nto b@b.test\n\nhi\n",
     )
     .unwrap();
-    let child = Command::new(BIN)
-        .args(["station", "--spool"])
-        .arg(&root)
-        .args(["--mycall", "testa", "--tnc-port"])
-        .arg(port.to_string())
+    Spawn::new(&root, port)
         // No call of our own during the test.
         .args(["--poll-s", "3600", "--pull-s", "0", "--stop-grace-s", "2"])
         .args(extra)
-        // The fake peer runs an unauthenticated 0.2 session: lab mode, so
-        // the default `prefer` starts (station #278 / #340).
-        .env("OCEANMAIL_LAB_MODE", "1")
-        .env_remove("OCEANMAIL_TNC_HOST")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        // `Spawn` sets lab mode: the fake peer runs an unauthenticated 0.2
+        // session, so the default `prefer` starts (station #278 / #340).
+        .owns_root(&root)
         .spawn()
-        .unwrap();
-    Station { child, root }
-}
-
-fn sigterm(s: &Station) {
-    let ok = Command::new("kill")
-        .args(["-TERM", &s.child.id().to_string()])
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok, "kill -TERM");
-}
-
-/// Wait for exit; return the status, how long it took and stderr.
-fn wait_exit(s: &mut Station, limit: Duration) -> (std::process::ExitStatus, Duration, String) {
-    let t0 = Instant::now();
-    loop {
-        if let Some(status) = s.child.try_wait().unwrap() {
-            let mut err = String::new();
-            s.child
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut err)
-                .unwrap();
-            return (status, t0.elapsed(), err);
-        }
-        assert!(
-            t0.elapsed() < limit,
-            "station ignored SIGTERM for {limit:?}"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// AC2: no `.tmp` left under `out/`, and every JSONL line under `state/`
@@ -257,15 +136,15 @@ fn sigterm_while_idle_exits_zero_at_once() {
         "station listening"
     );
     thread::sleep(Duration::from_millis(300));
-    sigterm(&s);
-    let (status, took, err) = wait_exit(&mut s, Duration::from_secs(10));
+    s.sigterm();
+    let (status, took, err) = s.wait_exit(Duration::from_secs(10));
     assert!(status.success(), "exit after SIGTERM: {status}\n{err}");
     assert!(took < Duration::from_secs(3), "idle stop took {took:?}");
     assert!(
         err.contains("stopping on SIGTERM"),
         "stop reason logged:\n{err}"
     );
-    spool_is_whole(&s.root);
+    spool_is_whole(s.root());
 }
 
 #[test]
@@ -278,8 +157,8 @@ fn sigterm_during_a_session_ends_it_within_the_grace_and_disconnects() {
     );
     let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
     let _session = start_session(&tnc, &mut ctl);
-    sigterm(&s);
-    let (status, took, err) = wait_exit(&mut s, Duration::from_secs(20));
+    s.sigterm();
+    let (status, took, err) = s.wait_exit(Duration::from_secs(20));
     assert!(status.success(), "exit after SIGTERM: {status}\n{err}");
     // Grace is 2 s; the disconnect is answered at once.
     assert!(
@@ -294,7 +173,7 @@ fn sigterm_during_a_session_ends_it_within_the_grace_and_disconnects() {
         err.contains("stopping on SIGTERM"),
         "stop reason logged:\n{err}"
     );
-    spool_is_whole(&s.root);
+    spool_is_whole(s.root());
 }
 
 /// Review of #241: a stop that lands while a session is being torn down
@@ -316,8 +195,8 @@ fn sigterm_during_teardown_does_not_wait_for_a_held_disconnect() {
         "unknown peer refused with DISCONNECT"
     );
     thread::sleep(Duration::from_millis(300));
-    sigterm(&s);
-    let (status, took, err) = wait_exit(&mut s, Duration::from_secs(20));
+    s.sigterm();
+    let (status, took, err) = s.wait_exit(Duration::from_secs(20));
     assert!(status.success(), "exit after SIGTERM: {status}\n{err}");
     // No session data: drain 0, then at most 5 s waiting for DISCONNECTED.
     assert!(
@@ -328,7 +207,7 @@ fn sigterm_during_teardown_does_not_wait_for_a_held_disconnect() {
         err.contains("stopping on SIGTERM"),
         "stop reason logged:\n{err}"
     );
-    spool_is_whole(&s.root);
+    spool_is_whole(s.root());
 }
 
 /// A second signal skips the grace and exits non-zero at once.
@@ -343,10 +222,10 @@ fn second_signal_exits_at_once() {
     let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
     // A known peer's session that would otherwise use the whole grace.
     let _session = start_session(&tnc, &mut ctl);
-    sigterm(&s);
+    s.sigterm();
     thread::sleep(Duration::from_millis(300));
-    sigterm(&s);
-    let (status, took, err) = wait_exit(&mut s, Duration::from_secs(10));
+    s.sigterm();
+    let (status, took, err) = s.wait_exit(Duration::from_secs(10));
     assert_eq!(status.code(), Some(1), "second signal exit code\n{err}");
     assert!(
         took < Duration::from_secs(1),
@@ -405,8 +284,8 @@ fn sigterm_during_a_slow_hand_off_exits_within_the_grace() {
         );
         thread::sleep(Duration::from_millis(50));
     }
-    sigterm(&s);
-    let (status, took, err) = wait_exit(&mut s, Duration::from_secs(15));
+    s.sigterm();
+    let (status, took, err) = s.wait_exit(Duration::from_secs(15));
     assert!(status.success(), "exit after SIGTERM: {status}\n{err}");
     assert!(took < Duration::from_secs(6), "stop took {took:?}\n{err}");
     assert!(
@@ -414,7 +293,7 @@ fn sigterm_during_a_slow_hand_off_exits_within_the_grace() {
         "stop reason logged:\n{err}"
     );
     let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
-    let log = std::fs::read_to_string(s.root.join("state/handoff-exceptions.jsonl")).unwrap();
+    let log = std::fs::read_to_string(s.root().join("state/handoff-exceptions.jsonl")).unwrap();
     assert!(
         log.lines().any(|l| {
             let r: serde_json::Value = serde_json::from_str(l).unwrap();
@@ -422,7 +301,7 @@ fn sigterm_during_a_slow_hand_off_exits_within_the_grace() {
         }),
         "in doubt recorded:\n{log}"
     );
-    spool_is_whole(&s.root);
+    spool_is_whole(s.root());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -436,8 +315,8 @@ fn startup_logs_the_effective_configuration() {
         tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
         "station listening"
     );
-    sigterm(&s);
-    let (status, _, err) = wait_exit(&mut s, Duration::from_secs(10));
+    s.sigterm();
+    let (status, _, err) = s.wait_exit(Duration::from_secs(10));
     assert!(status.success(), "{status}\n{err}");
     let lines: Vec<&str> = err
         .lines()
@@ -448,7 +327,7 @@ fn startup_logs_the_effective_configuration() {
     for want in [
         format!("version={}", env!("CARGO_PKG_VERSION")),
         "mycall=testa".to_string(),
-        format!("spool={:?}", s.root.display().to_string()),
+        format!("spool={:?}", s.root().display().to_string()),
         format!("tnc_port={}", tnc.port),
         "peers=peerb".to_string(),
         "band=1".to_string(),
@@ -503,7 +382,7 @@ fn start_removes_only_stale_enqueue_temp_files() {
         tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
         "station listening"
     );
-    let out = s.root.join("out").join("peerb");
+    let out = s.root().join("out").join("peerb");
     let mut names: Vec<String> = std::fs::read_dir(&out)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -519,8 +398,8 @@ fn start_removes_only_stale_enqueue_temp_files() {
         ITEM,
         "queued item untouched"
     );
-    sigterm(&s);
-    let (status, _, err) = wait_exit(&mut s, Duration::from_secs(10));
+    s.sigterm();
+    let (status, _, err) = s.wait_exit(Duration::from_secs(10));
     assert!(status.success(), "{status}\n{err}");
     assert_eq!(
         err.matches("peerb: removed 1 stale enqueue temp file(s)")
