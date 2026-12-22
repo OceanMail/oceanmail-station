@@ -57,7 +57,9 @@ struct BufferState {
 /// at that line, and a restart after the teardown keeps what came after
 /// it. So the next call's ACCEPT, which can arrive in the same read as
 /// `DISCONNECTED`, before the teardown runs, still counts for that call.
-/// A `CONNECTED`, or a `CONNECT` of ours, lifts the boundary. A `PTT ON`
+/// A `CONNECTED`, or a `CONNECT` of ours, ends that frozen reading; the
+/// teardown restart still subtracts only up to the `DISCONNECTED`, even
+/// when the next call has connected before it runs. A `PTT ON`
 /// still open at `DISCONNECTED` is closed then. A lost line is never
 /// guessed: a `PTT OFF` with no `PTT ON` adds a keydown and no time, and a
 /// second `PTT ON` adds a keydown and the time is counted from it (the
@@ -80,6 +82,11 @@ struct PttState {
     /// read) are counted on top, and [`PttState::restart_after_teardown`]
     /// keeps only those.
     at_disconnect: Option<(Duration, u32, bool)>,
+    /// The count at the link's last `DISCONNECTED`, kept until the
+    /// teardown restart uses it, even if the next call has connected by
+    /// then (its ACCEPT and `CONNECTED` can be read before the teardown
+    /// runs).
+    teardown_from: Option<(Duration, u32)>,
 }
 
 impl PttState {
@@ -89,6 +96,7 @@ impl PttState {
         self.tx = Duration::ZERO;
         self.keydowns = 0;
         self.at_disconnect = None;
+        self.teardown_from = None;
     }
 
     /// Start a new count after a session's teardown: drop what was counted
@@ -96,8 +104,9 @@ impl PttState {
     /// an open keydown included. Without a `DISCONNECTED` (the control
     /// connection closed), drop everything.
     fn restart_after_teardown(&mut self) {
-        match self.at_disconnect.take() {
-            Some((tx, keydowns, _)) => {
+        self.at_disconnect = None;
+        match self.teardown_from.take() {
+            Some((tx, keydowns)) => {
                 self.tx = self.tx.saturating_sub(tx);
                 self.keydowns = self.keydowns.saturating_sub(keydowns);
             }
@@ -147,6 +156,7 @@ impl PttState {
             "DISCONNECTED" => {
                 self.close(now);
                 self.at_disconnect = Some((self.tx, self.keydowns, self.seen));
+                self.teardown_from = Some((self.tx, self.keydowns));
             }
             l if l.starts_with("CONNECTED") => self.at_disconnect = None,
             _ => {}
@@ -2090,7 +2100,17 @@ mod tests {
                 keydowns: 2
             }
         );
-        // Without a DISCONNECTED, a teardown restart drops everything.
+        // The teardown still subtracts only up to that DISCONNECTED, even
+        // though the next call has connected since (Codex, #721).
+        p.restart_after_teardown();
+        assert_eq!(
+            p.at(t0 + ms(300)),
+            TxTime {
+                tx_ms: Some(50),
+                keydowns: 1
+            }
+        );
+        // Without a DISCONNECTED since, a teardown restart drops everything.
         p.restart_after_teardown();
         assert_eq!(p.at(t0 + ms(300)).keydowns, 0);
     }
