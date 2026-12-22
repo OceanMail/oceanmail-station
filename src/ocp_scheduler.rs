@@ -214,41 +214,8 @@ pub fn check_store(path: &Path) -> Result<StoreCheck, String> {
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
-    let present = |table: &str| -> Result<bool, String> {
-        connection
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [table],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n > 0)
-            .map_err(|e| e.to_string())
-    };
-    let routes_table = present("scheduler_route_backoff")?;
-    let fairness_table = present("scheduler_fairness_usage")?;
-    if !routes_table && !fairness_table {
+    if stand_in_missing_tables(&connection)? == 0 {
         return Ok(StoreCheck::NoState);
-    }
-    // The link's start creates a missing table (`initialize`) before it
-    // loads, so one table without the other is not a refusal. Stand in an
-    // empty TEMP table for the missing one: it is private to this
-    // connection, and the database file is not written.
-    if !routes_table {
-        connection
-            .execute_batch(
-                "CREATE TEMP TABLE scheduler_route_backoff (route TEXT, \
-                 consecutive_failures INTEGER, backoff_remaining_nanos TEXT, \
-                 last_progress_marker TEXT)",
-            )
-            .map_err(|e| e.to_string())?;
-    }
-    if !fairness_table {
-        connection
-            .execute_batch(
-                "CREATE TEMP TABLE scheduler_fairness_usage (scope_group TEXT, \
-                 scope_identity TEXT, usage_nanos TEXT)",
-            )
-            .map_err(|e| e.to_string())?;
     }
     Ok(match scheduler_store::load(&connection) {
         Ok((routes, _)) => StoreCheck::Readable {
@@ -263,6 +230,37 @@ pub fn check_store(path: &Path) -> Result<StoreCheck, String> {
             reason: e.to_string(),
         },
     })
+}
+
+/// Count the scheduler tables present in `connection`'s database. When at
+/// least one is present, stand in an empty `TEMP` table for each missing
+/// one, from the same DDL as `scheduler_store::initialize`: the link's
+/// start creates a missing table before it loads, so one table without the
+/// other is not a refusal. A TEMP table is private to this connection, and
+/// the database file is not written.
+fn stand_in_missing_tables(connection: &Connection) -> Result<usize, String> {
+    let mut missing = Vec::new();
+    for table in scheduler_store::Table::ALL {
+        let n: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table.name()],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            missing.push(table);
+        }
+    }
+    let present = scheduler_store::Table::ALL.len() - missing.len();
+    if present > 0 {
+        for table in missing {
+            connection
+                .execute_batch(&table.create_sql(true))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(present)
 }
 
 #[cfg(test)]
@@ -527,6 +525,60 @@ mod tests {
         std::fs::write(&path, b"not a database, just text that is long enough").unwrap();
         assert!(check_store(&path).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The check's stand-in tables have the same columns as the tables
+    /// `initialize` creates (#682), so a column added or renamed in the
+    /// store cannot leave the doctor's check behind.
+    #[test]
+    fn stand_in_tables_match_the_store_schema() {
+        let columns = |connection: &Connection, schema: &str, table: &str| {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT cid, name, type, \"notnull\", dflt_value, pk \
+                     FROM pragma_table_info(?1, ?2) ORDER BY cid",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([table, schema], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(!rows.is_empty(), "{schema}.{table} has columns");
+            rows
+        };
+        let store = Connection::open_in_memory().unwrap();
+        scheduler_store::initialize(&store).unwrap();
+        for keep in scheduler_store::Table::ALL {
+            let check = Connection::open_in_memory().unwrap();
+            check.execute_batch(&keep.create_sql(false)).unwrap();
+            assert_eq!(stand_in_missing_tables(&check), Ok(1));
+            for table in scheduler_store::Table::ALL {
+                let schema = if table == keep { "main" } else { "temp" };
+                assert_eq!(
+                    columns(&check, schema, table.name()),
+                    columns(&store, "main", table.name()),
+                    "{schema}.{} with {} present",
+                    table.name(),
+                    keep.name()
+                );
+            }
+        }
+        let empty = Connection::open_in_memory().unwrap();
+        assert_eq!(stand_in_missing_tables(&empty), Ok(0));
+        let made: i64 = empty
+            .query_row("SELECT count(*) FROM sqlite_temp_master", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(made, 0, "no stand-ins without any scheduler table");
     }
 
     /// Codex P2 on #678: a store with only one of the two tables loads at
