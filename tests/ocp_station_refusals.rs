@@ -376,8 +376,11 @@ fn unreadable_items_get_custody_2_and_a_refusal_record_between_two_stations() {
     );
     assert_eq!(sender.names("sent", "peerb"), ["1000-readable"]);
     assert_eq!(sender.names("out", "peerb").len(), 3);
-    let refused = receiver.records("inbound-refused.jsonl");
-    assert!(refused.len() >= 6, "{refused:?}");
+    // The receiver writes its refusal records when it finishes the
+    // session, which can be after the sender has its statuses: wait.
+    wait_for("six refusal records", &sender, &receiver, || {
+        receiver.records("inbound-refused.jsonl").len() >= 6
+    });
     assert_eq!(
         fs::read_dir(&handed).unwrap().count(),
         1,
