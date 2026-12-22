@@ -38,16 +38,20 @@ radio's settings.
 .PP
 It also checks
 .B OCP_ENQUEUE_MAX_ITEM_BYTES
+and
+.B OCP_ENQUEUE_WARN_ITEM_BYTES
 in
-.IR /etc/default/oceanmail-ocp ,
+.IR /etc/default/oceanmail-ocp :
 the largest item the Postfix ocp transport
 .RB ( "oceanmail\-ocp enqueue" )
-queues for a peer.
+queues for a peer (the radio maximum), and the size over which it queues an
+item with a warning.
 It reads the file by the same rules as enqueue: the last assignment wins,
 lines starting with # are comments, and one pair of matching quotes is
 stripped.
-Unset, empty or 0 means no limit and is reported as OK, as is a valid
-limit, reported with its value.
+Unset or empty means the named default (262144 bytes, 256 KiB, for the
+radio maximum; 65536 bytes, 64 KiB, for the warning), 0 means no limit,
+and each is reported as OK, as is a valid limit, reported with its value.
 Any other value is a FAIL naming the line of the file.
 So is a file that user oceanmail, which enqueue runs as, cannot read, and
 a file with any byte that is not UTF\-8, comments included: enqueue then
