@@ -9,6 +9,7 @@ cargo-fuzz targets for the OCP wire and session parsers (station #119):
 | `responder` | a whole responder session fed arbitrary caller bytes |
 | `caller` | a whole caller session fed arbitrary responder bytes |
 | `mail_item` | the OCEANMAIL-MAIL item parser, v1 and xz-compressed v2 (station #334) |
+| `mail_head` | `message_head`, the bounded header decode for custody records, with a cap taken from the input: no panic, a v2 head never longer than the cap, the same envelope refusals as `parse_mail_item`, and the same header as the whole-item parse (station #710) |
 | `auth_hello` | the OCP 0.3 HELLO extension decoder (station #335) |
 | `auth_session` | 0.3 responder and caller sessions with lab link keys, including a responder past a real first flight reading tagged messages (station #335) |
 | `fec_frame` | one OCP 0.3 broadcast FEC shard frame: the parser (ocp-draft §10.4 rules 1 to 5) with a re-encode round trip, then a receiver (station #372; the decoder is #383) |
