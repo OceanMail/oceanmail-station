@@ -266,6 +266,16 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual(rows[0]["turnarounds_max"], "5")
         self.assertIn("**PASS**", md)
 
+    def test_buffer_blips_show_next_to_the_count(self):
+        # station #676: the raw count with Mercury's BUFFER blips stays in view
+        s = session(5)
+        s.update(turnarounds_raw=6, blips=1)
+        r = result("c4-blip-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [s]}}
+        md, rows = self.run_summarize([r])
+        self.assertIn("| c4-blip-rs | N0-N1 | 1 | 0.2 | complete | 5; 6 with 1 BUFFER blip(s) | 0 | PASS | – |", md)
+        self.assertEqual(rows[0]["turnarounds_max"], "5")
+
     def test_dropped_and_0_1_sessions_are_not_checked(self):
         r = result("c4-drop-rs", 0)
         r["turnarounds"] = {"N0-N1": {"sessions": [session(3, end="link closed in phase items"),

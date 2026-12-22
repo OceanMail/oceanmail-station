@@ -84,7 +84,10 @@ jobs:
           sudo apt-get update -q
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3-numpy
       - name: OCP prototype and Mercury TNC adapter unit tests (no Mercury)
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py lab/s0-sim/test_annotate.py
+        # Every lab/s0-sim/test_*.py (station #666). test_corpus.py's
+        # StationBinary class needs OCEANMAIL_OCP_BIN and skips here: the
+        # smoke job runs it against the Rust build.
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py lab/s0-sim/test_annotate.py lab/s0-sim/test_corpus.py lab/s0-sim/test_s0sim.py
 
   smoke:
     # Also the scheduled regression run (#121), which adds the resume step below.
@@ -116,6 +119,13 @@ jobs:
             exit 1; }
       - name: Build Rust oceanmail-ocp
         run: cargo build --release --locked --bin oceanmail-ocp
+      - name: Corpus items through the Station binary (test_corpus.StationBinary)
+        # station #666: the one test_corpus.py class that needs the binary,
+        # which ocp-unit does not build.
+        working-directory: lab/s0-sim
+        env:
+          OCEANMAIL_OCP_BIN: ${{ github.workspace }}/target/release/oceanmail-ocp
+        run: python3 -W error::ResourceWarning -m unittest -v test_corpus.StationBinary
       - name: Item bytes over s0-corpus-1 through the Station binary (gate CMP-1, CMP-2, CMP-7)
         # No channel: item bytes depend on the corpus and the encoder only.
         # Fails on a CMP-1 round-trip failure. CMP-2 and CMP-7 are reported
