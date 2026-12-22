@@ -51,6 +51,11 @@ pub fn mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
     mail_item_with(MAIL_MAGIC, sender, rcpts, message)
 }
 
+/// Build a mail item with version line `magic` ([`MAIL_MAGIC`], or
+/// [`MAIL_MAGIC_XZ`] when `body` is already one xz stream). `body` is copied
+/// as given. Nothing is checked here: the caller checks the envelope with
+/// [`addr_ok`] first, since an address with a newline would break the
+/// header. `sender` "" or "<>" is the null sender.
 pub fn mail_item_with(magic: &str, sender: &str, rcpts: &[String], body: &[u8]) -> Vec<u8> {
     let sender = if sender.is_empty() { "<>" } else { sender };
     let mut out = format!("{magic}\nfrom {sender}\n");
