@@ -37,18 +37,20 @@ struct BufferState {
 /// whether or not it drives a radio. The lines carry no timestamp, so each
 /// is timed when it is read here.
 ///
-/// The count covers one attempt: it starts again at the first `CONNECT`
-/// command of a dial (so a caller's CALL keydowns before `CONNECTED` count,
-/// and so do those of attempts that failed before it), and at `LISTEN ON`,
-/// the floor for a responder (so its ACCEPT keydown counts). [`listen`]
-/// and [`StationTnc::end_session`] start a new count right after each
-/// session's teardown instead, without a command, because Mercury may
-/// still be listening and a new call's ACCEPT can key before the next
-/// `LISTEN ON` goes out. A failed dial's count is returned in [`Dial::Failed`] before
-/// its `LISTEN ON` starts the next one. When an inbound call wins the race
-/// with our dial ([`Dial::Inbound`]), the count keeps our CALL keydowns, so
-/// that session's report includes them: they are real airtime, and they
-/// are in no other figure, so count them once. A `PTT ON`
+/// The count covers one attempt. It starts again at `LISTEN ON`, and
+/// [`listen`] and [`StationTnc::end_session`] start it right after each
+/// session's teardown, without a command, because Mercury may still be
+/// listening and a new call's ACCEPT can key before the next `LISTEN ON`
+/// goes out. A dial's `CONNECT` does not restart it: a listening Mercury
+/// keys only to answer a call, so between that start and our first
+/// `CONNECT` the count holds nothing, or an inbound ACCEPT already under
+/// way (or one that never connected), which is real airtime and in no
+/// other figure. So a caller's CALL keydowns before `CONNECTED` count, as
+/// do those of attempts that failed before the one that connected, and a
+/// responder's ACCEPT counts. A failed dial's count is returned in
+/// [`Dial::Failed`] before its `LISTEN ON` starts the next one. When an
+/// inbound call wins the race with our dial ([`Dial::Inbound`]), that
+/// session's report keeps our CALL keydowns, counted once. A `PTT ON`
 /// still open at `DISCONNECTED` is closed then. A lost line is never
 /// guessed: a `PTT OFF` with no `PTT ON` adds a keydown and no time, and a
 /// second `PTT ON` adds a keydown and the time is counted from it (the
@@ -58,8 +60,6 @@ struct BufferState {
 struct PttState {
     /// A PTT line arrived on this control connection: the TNC reports PTT.
     seen: bool,
-    /// The current count is a dial's (started by its first `CONNECT`).
-    dialing: bool,
     /// When the open keydown began.
     keyed_since: Option<Instant>,
     /// Closed keydowns in this count.
@@ -70,8 +70,7 @@ struct PttState {
 
 impl PttState {
     /// Start a new count.
-    fn restart(&mut self, dialing: bool) {
-        self.dialing = dialing;
+    fn restart(&mut self) {
         self.keyed_since = None;
         self.tx = Duration::ZERO;
         self.keydowns = 0;
@@ -80,9 +79,7 @@ impl PttState {
     /// A command we sent to the TNC.
     fn command(&mut self, cmd: &str) {
         if cmd == "LISTEN ON" {
-            self.restart(false);
-        } else if cmd.starts_with("CONNECT ") && !self.dialing {
-            self.restart(true);
+            self.restart();
         }
     }
 
@@ -243,8 +240,8 @@ impl Control {
         })
     }
 
-    /// Send one TNC command; the trailing `\r` is added here. `LISTEN ON`,
-    /// and the first `CONNECT` of a dial, start a new PTT count.
+    /// Send one TNC command; the trailing `\r` is added here. `LISTEN ON`
+    /// starts a new PTT count.
     pub async fn send(&mut self, cmd: &str) -> io::Result<()> {
         self.ptt.lock().command(cmd);
         self.send_keeping_tx_count(cmd).await
@@ -264,7 +261,7 @@ impl Control {
     /// Start a new PTT count without sending anything to the TNC: for a
     /// responder that keeps listening between sessions (station #713).
     pub fn restart_tx_count(&self) {
-        self.ptt.lock().restart(false);
+        self.ptt.lock().restart();
     }
 
     /// Wait for a line matching `pred`. `None` on timeout or when the
@@ -1776,15 +1773,15 @@ mod tests {
         );
     }
 
-    /// LISTEN ON starts a new count, and so does the first CONNECT of a
-    /// dial; later CONNECTs of the same dial keep counting (failed attempts
-    /// are airtime too).
+    /// LISTEN ON starts a new count; a dial's CONNECTs keep counting, so the
+    /// CALLs of every attempt are in it (failed attempts are airtime too).
     #[test]
-    fn ptt_count_starts_at_listen_on_and_at_a_dials_first_connect() {
+    fn ptt_count_starts_at_listen_on_and_a_dial_keeps_counting() {
         let t0 = Instant::now();
         let mut p = PttState::default();
         feed(&mut p, t0, &[(0, "PTT ON"), (100, "PTT OFF")]);
         p.command("MYCALL A");
+        p.command("LISTEN ON");
         p.command("LISTEN OFF");
         p.command("CONNECT A B");
         feed(
@@ -1802,21 +1799,33 @@ mod tests {
             }
         );
         p.command("LISTEN ON");
-        feed(&mut p, t0, &[(700, "PTT ON"), (720, "PTT OFF")]);
         assert_eq!(
-            p.at(t0 + ms(800)),
-            TxTime {
-                tx_ms: Some(20),
-                keydowns: 1
-            }
-        );
-        // After a listen, a dial's first CONNECT starts again.
-        p.command("CONNECT A B");
-        assert_eq!(
-            p.at(t0 + ms(800)),
+            p.at(t0 + ms(600)),
             TxTime {
                 tx_ms: Some(0),
                 keydowns: 0
+            }
+        );
+    }
+
+    /// An inbound ACCEPT already keying when we start a dial (no CONNECTED
+    /// yet) is kept, open keydown included: the dial's CONNECT does not
+    /// restart the count, and the inbound session that wins the race
+    /// reports it.
+    #[test]
+    fn ptt_dial_keeps_an_inbound_accept_under_way() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        p.command("LISTEN ON");
+        feed(&mut p, t0, &[(0, "PTT ON")]);
+        p.command("LISTEN OFF");
+        p.command("CONNECT A B");
+        feed(&mut p, t0, &[(80, "PTT OFF"), (90, "CONNECTED C A 2300")]);
+        assert_eq!(
+            p.at(t0 + ms(100)),
+            TxTime {
+                tx_ms: Some(80),
+                keydowns: 1
             }
         );
     }
