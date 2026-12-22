@@ -294,12 +294,15 @@ fn unreadable_items_get_custody_2_and_a_refusal_record_between_two_stations() {
         fs::write(out.join(format!("100{}-unreadable", n + 1)), item).unwrap();
     }
 
-    // First call: custody for all four, as the sender records it.
+    // First call: custody for all four, as the sender records it. The
+    // sender calls again a second later, and the record files are
+    // append-only, so the first call's records are the first lines: the
+    // exact checks below look at those only (#731 review).
     let received = || sender.records("custody-received.jsonl");
     wait_for("custody for all four items", &sender, &receiver, || {
         received().len() >= 4
     });
-    let first = received();
+    let first = received()[..4].to_vec();
     let status = |name: &str| -> Vec<u64> {
         first
             .iter()
@@ -316,8 +319,7 @@ fn unreadable_items_get_custody_2_and_a_refusal_record_between_two_stations() {
     wait_for("three refusal records", &sender, &receiver, || {
         receiver.records("inbound-refused.jsonl").len() >= 3
     });
-    let refused = receiver.records("inbound-refused.jsonl");
-    assert_eq!(refused.len(), 3, "{refused:?}");
+    let refused = receiver.records("inbound-refused.jsonl")[..3].to_vec();
     let mut fps: Vec<&str> = refused.iter().map(|r| r["fp"].as_str().unwrap()).collect();
     fps.sort_unstable();
     fps.dedup();
@@ -330,7 +332,10 @@ fn unreadable_items_get_custody_2_and_a_refusal_record_between_two_stations() {
         assert!(reason.starts_with("not a mail item"), "{r}");
     }
     // Its custody records agree: CUSTODY 0 for one item, CUSTODY 2 for three.
-    let given = receiver.records("custody-given.jsonl");
+    wait_for("four custody records given", &sender, &receiver, || {
+        receiver.records("custody-given.jsonl").len() >= 4
+    });
+    let given = receiver.records("custody-given.jsonl")[..4].to_vec();
     let mut statuses: Vec<u64> = given
         .iter()
         .map(|r| r["status"].as_u64().unwrap())
