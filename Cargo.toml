@@ -18,7 +18,7 @@ getrandom = "0.4"
 # the compressed bytes do not depend on the host library version.
 liblzma = { version = "=0.4.9", default-features = false, features = ["static"] }
 libc = "0.2"
-pem = "3"
+pem = "4"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
