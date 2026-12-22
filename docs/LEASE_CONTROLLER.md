@@ -264,13 +264,14 @@ calls at all and still answers inbound ones (D2); the start-up line says
 `route admission: state unknown (...)`. Calls the link answers are not
 recorded. Without `--state-db` the link places every due call, as before.
 Process tests: `tests/ocp_station_routes.rs`. Still to come (slices 2 to 5
-of the brief): the lease per call, Band 2 selection, the doctor's report
-of a refused store, and `DurableRepairs`.
+of the brief): the lease per call, Band 2 selection and `DurableRepairs`.
+`oceanmail-station-doctor` reports a store the link refused, through
+`oceanmail-ocp state-check` (#644).
 
 Remaining follow-on work, with the open issues:
 - The rest of the wiring in `oceanmail-ocp station` after route admission
-  (#625): the lease per call (#643), Band 2 selection (#645), the doctor's
-  report of a refused store (#644), repair events, and transport-safe
+  (#625) and the doctor's check (#644): the lease per call (#643), Band 2
+  selection (#645), repair events, and transport-safe
   dispatch, interruption and resume beyond the harness's synthetic ticks
   (#21; tracking #7). The wiring brief (#182) is
   [on #21](https://github.com/OceanMail/oceanmail-station/issues/21#issuecomment-7895048985).
