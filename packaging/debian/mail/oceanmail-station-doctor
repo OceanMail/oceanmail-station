@@ -50,31 +50,33 @@ tnc_port() { # Mercury TNC control port, as the OCP link is told it, else 8300
     printf '%s' "$p"
 }
 
-# OCP_ENQUEUE_MAX_ITEM_BYTES in settings file $1, read by the rules
-# oceanmail-ocp enqueue uses (station #135): the last assignment wins, lines
-# starting with # are comments, blanks around the key and value are ignored,
-# one pair of matching quotes is stripped; empty or 0 means no limit, and
+# Size setting $2 (OCP_ENQUEUE_MAX_ITEM_BYTES or OCP_ENQUEUE_WARN_ITEM_BYTES)
+# in settings file $1, read by the rules oceanmail-ocp enqueue uses (station
+# #135, #640): the last assignment wins, lines starting with # are comments,
+# blanks around the key and value are ignored, one pair of matching quotes is
+# stripped; unset or empty means the named default, 0 means no limit, and
 # anything else must be a whole number that fits in 64 bits (an optional
-# leading + is allowed, as enqueue allows it). Prints "none", "limit N" or
-# "bad LINE VALUE", where LINE is the line number of the last assignment.
+# leading + is allowed, as enqueue allows it). Prints "default", "none",
+# "limit N" or "bad LINE VALUE", where LINE is the line number of the last
+# assignment.
 enqueue_limit() {
-    awk '
+    awk -v key="$2" '
         function trim(s) { sub(/^[ \t\r\v\f]+/, "", s); sub(/[ \t\r\v\f]+$/, "", s); return s }
         {
             line = trim($0)
             if (substr(line, 1, 1) == "#") next
             eq = index(line, "=")
             if (eq == 0) next
-            if (trim(substr(line, 1, eq - 1)) != "OCP_ENQUEUE_MAX_ITEM_BYTES") next
+            if (trim(substr(line, 1, eq - 1)) != key) next
             val = trim(substr(line, eq + 1)); at = NR; set = 1
         }
         END {
-            if (!set) { print "none"; exit }
+            if (!set) { print "default"; exit }
             v = val; n = length(v)
             if (n >= 2 && (substr(v, 1, 1) == "\"" || substr(v, 1, 1) == "\047") \
                 && substr(v, n, 1) == substr(v, 1, 1))
                 v = substr(v, 2, n - 2)
-            if (v == "") { print "none"; exit }
+            if (v == "") { print "default"; exit }
             d = v; sub(/^\+/, "", d)
             if (d == "" || d ~ /[^0-9]/) { print "bad " at " " val; exit }
             sub(/^0+/, "", d)
@@ -288,8 +290,12 @@ fi
 # enqueue runs as oceanmail (the ocp transport's user=), so readability is
 # checked as that user, not as root. It reads the file as UTF-8 and rejects
 # any byte that is not, even in a comment, while awk below reads bytes.
+# The defaults are enqueue's named ones (station #640): 64 KiB, 256 KiB.
+ITEM_WARN_DEFAULT=65536
+ITEM_RADIO_MAX_DEFAULT=262144
 if [ ! -e "$OCP_DEFAULTS" ]; then
-    ok "no size limit for mail queued for OCP ($OCP_DEFAULTS not present)"
+    ok "mail for peers over $ITEM_RADIO_MAX_DEFAULT bytes (as queued) is bounced to its sender as Internet-only (the default radio maximum; $OCP_DEFAULTS not present)"
+    ok "mail for peers over $ITEM_WARN_DEFAULT bytes (as queued) is queued with a warning (the default; $OCP_DEFAULTS not present)"
 elif ! { if id -u oceanmail >/dev/null 2>&1; then runuser -u oceanmail -- test -r "$OCP_DEFAULTS"; else test -r "$OCP_DEFAULTS"; fi; } 2>/dev/null; then
     bad "user oceanmail cannot read $OCP_DEFAULTS: oceanmail-ocp enqueue defers all mail for peers"
     hint "ls -l $OCP_DEFAULTS (enqueue runs as oceanmail)"
@@ -297,15 +303,27 @@ elif ! iconv -f UTF-8 -t UTF-8 "$OCP_DEFAULTS" >/dev/null 2>&1; then
     bad "$OCP_DEFAULTS is not valid UTF-8: oceanmail-ocp enqueue defers all mail for peers"
     hint "iconv -f UTF-8 -t UTF-8 $OCP_DEFAULTS >/dev/null shows the first bad byte (comments count too)"
 else
-    LIMIT="$(enqueue_limit "$OCP_DEFAULTS")"
+    LIMIT="$(enqueue_limit "$OCP_DEFAULTS" OCP_ENQUEUE_MAX_ITEM_BYTES)"
     case "$LIMIT" in
-        none) ok "no size limit for mail queued for OCP (OCP_ENQUEUE_MAX_ITEM_BYTES unset or 0)" ;;
+        default) ok "mail for peers over $ITEM_RADIO_MAX_DEFAULT bytes (as queued) is bounced to its sender as Internet-only (the default radio maximum; OCP_ENQUEUE_MAX_ITEM_BYTES unset)" ;;
+        none) ok "no size limit for mail queued for OCP (OCP_ENQUEUE_MAX_ITEM_BYTES=0)" ;;
         "limit "*) ok "mail for peers over ${LIMIT#limit } bytes (as queued) is bounced to its sender (OCP_ENQUEUE_MAX_ITEM_BYTES)" ;;
         "bad "*)
             AT="${LIMIT#bad }"
             bad "$OCP_DEFAULTS line ${AT%% *}: OCP_ENQUEUE_MAX_ITEM_BYTES=${AT#* } is not a whole number of bytes"
             hint "oceanmail-ocp enqueue defers all mail for peers until it is fixed; set a number, or 0 for no limit" ;;
         *) bad "cannot read OCP_ENQUEUE_MAX_ITEM_BYTES from $OCP_DEFAULTS" ;;
+    esac
+    WARN_AT="$(enqueue_limit "$OCP_DEFAULTS" OCP_ENQUEUE_WARN_ITEM_BYTES)"
+    case "$WARN_AT" in
+        default) ok "mail for peers over $ITEM_WARN_DEFAULT bytes (as queued) is queued with a warning (the default; OCP_ENQUEUE_WARN_ITEM_BYTES unset)" ;;
+        none) ok "no size warning for mail queued for OCP (OCP_ENQUEUE_WARN_ITEM_BYTES=0)" ;;
+        "limit "*) ok "mail for peers over ${WARN_AT#limit } bytes (as queued) is queued with a warning (OCP_ENQUEUE_WARN_ITEM_BYTES)" ;;
+        "bad "*)
+            AT="${WARN_AT#bad }"
+            bad "$OCP_DEFAULTS line ${AT%% *}: OCP_ENQUEUE_WARN_ITEM_BYTES=${AT#* } is not a whole number of bytes"
+            hint "oceanmail-ocp enqueue defers all mail for peers until it is fixed; set a number, or 0 for no warning" ;;
+        *) bad "cannot read OCP_ENQUEUE_WARN_ITEM_BYTES from $OCP_DEFAULTS" ;;
     esac
 fi
 LAST="$(journalctl -u oceanmail-ocp --no-pager -o cat 2>/dev/null | grep -E 'call [a-z0-9-]+: (rc=|no session)' | tail -n 1)"
