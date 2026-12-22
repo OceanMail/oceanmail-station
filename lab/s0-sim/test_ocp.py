@@ -1021,6 +1021,63 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual((s["check"], s["reason"]),
                          ("INSUFFICIENT", "over 5 with 1 PROGRESS frame(s) not matched to a turn or not decided"))
 
+    # Station #676: Mercury's "BUFFER 1" / "BUFFER 0" in one millisecond,
+    # as in the 10 s delay runs, is no OCP write
+    def test_a_buffer_blip_is_not_a_turn(self):
+        # a responder blip at 58 s, after the caller's last turn (as in seed
+        # 1 small at 10 s): counted, it would be a sixth run
+        responder = sorted(self.RESPONDER + [(58.0, "down", "BUFFER 1"), (58.0004, "down", "BUFFER 0")])
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["turnarounds_raw"], s["blips"], s["check"]), (5, 6, 1, "PASS"))
+
+    def test_a_two_byte_write_is_a_turn(self):
+        # the smallest OCP frame, even if Mercury confirms it at once
+        responder = sorted(self.RESPONDER + [(58.0, "down", "BUFFER 2"), (58.0004, "down", "BUFFER 0")])
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["turnarounds_raw"], s["blips"], s["check"]), (6, 6, 0, "FAIL"))
+
+    def test_a_one_byte_rise_that_stays_is_a_turn(self):
+        # only the same-millisecond fall marks a blip
+        responder = sorted(self.RESPONDER + [(58.0, "down", "BUFFER 1"), (59.0, "down", "BUFFER 0")])
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        self.assertEqual(r["sessions"][0]["turnarounds"], 6)
+
+    def test_a_blip_spans_at_most_one_logged_millisecond_whatever_the_epoch(self):
+        # #685 review (Codex): the gap is counted in logged milliseconds, so
+        # .698 -> .699 and .699 -> .700 are the same; the #676 CI runs had
+        # blips 0 ms and 1 ms apart, so both are blips, and 2 ms is not
+        for at, gap, turns in ((58.698, 0.001, 5), (58.699, 0.001, 5), (58.699, 0.002, 6)):
+            responder = sorted(self.RESPONDER + [(at, "down", "BUFFER 1"), (at + gap, "down", "BUFFER 0")])
+            r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                                   [self.sender("sender-0-0.log", 0.45)])
+            self.assertEqual(r["sessions"][0]["turnarounds"], turns, (at, gap))
+
+    def test_a_blip_inside_a_run_does_not_split_it(self):
+        # the responder answers in two writes (8 s, 12 s) with a caller blip
+        # between them, and a caller blip at 16 s comes before its ITEM write
+        # at 20 s: one run each, starting at the real writes
+        caller = [(-8, "up", "CONNECT N0 N1"), (0.45, "down", "CONNECTED N0 N1 2300"),
+                  (0.75, "down", "BUFFER 39"), (5.0, "down", "BUFFER 0"),
+                  (11.0, "down", "BUFFER 1"), (11.0004, "down", "BUFFER 0"),
+                  (16.0, "down", "BUFFER 1"), (16.0004, "down", "BUFFER 0"),
+                  (20.0, "down", "BUFFER 600"), (25.0, "down", "BUFFER 0"),
+                  (44.0, "up", "DISCONNECT"), (45.0, "down", "BUFFER 7"), (50.0, "down", "BUFFER 0"),
+                  (60.0, "down", "DISCONNECTED")]
+        responder = [(3.2, "down", "CONNECTED N0 N1 2300"), (8.0, "down", "BUFFER 46"), (10.0, "down", "BUFFER 0"),
+                     (12.0, "down", "BUFFER 50"), (14.0, "down", "BUFFER 0"),
+                     (30.0, "down", "BUFFER 612"), (40.0, "down", "BUFFER 0"), (60.1, "down", "DISCONNECTED")]
+        r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["turnarounds_raw"], s["blips"], s["check"]), (5, 7, 2, "PASS"))
+        self.assertEqual(s["turn_starts"], [[0.3, "caller"], [7.55, "responder"], [19.55, "caller"],
+                                            [29.55, "responder"], [44.55, "caller"]])
+
     def test_dropped_python_and_listening_sessions(self):
         # a dropped call (link loss, no DISCONNECT from us), then a call
         # with no Rust caller line (Python prototype), then a call to this

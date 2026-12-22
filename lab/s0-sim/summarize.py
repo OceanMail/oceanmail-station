@@ -556,11 +556,17 @@ def turnaround_verdict(n_checked, n_failed, n_insufficient):
 
 def _turns_cell(s):
     """The turnaround count, with the count without PROGRESS-only turns
-    next to it when they differ (station #646)."""
+    (station #646) and the count with BUFFER blips (station #676) next to
+    it when they differ."""
     n, x = s.get("turnarounds"), s.get("turnarounds_without_progress")
     if n is None:
         return "–"
-    return str(n) if x is None or x == n else "%d (%d without PROGRESS-only turns)" % (n, x)
+    out = str(n) if x is None or x == n else "%d (%d without PROGRESS-only turns)" % (n, x)
+    raw = s.get("turnarounds_raw")
+    if raw is not None and raw != n:
+        # station #676: Mercury's BUFFER blips are not turns
+        out += "; %d with %d BUFFER blip(s)" % (raw, s.get("blips") or 0)
+    return out
 
 
 def turnaround_table(runs):
