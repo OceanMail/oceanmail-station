@@ -3,10 +3,11 @@
 `src/lease.rs` implements a deterministic, in-memory GRID/CONTROL policy module.
 `src/classify.rs`, `src/route_admission.rs`, `src/band2_fairness.rs`, and
 `src/scheduling_harness.rs` are the follow-on slices described below. All five
-are exported by the Station library. Only route admission is wired into a
-daemon so far: `oceanmail-ocp station --state-db` asks it before each call it
-places (#625, below). The lease controller, classification and fairness are
-not yet.
+are exported by the Station library. Route admission and the lease
+controller are wired into a daemon so far: `oceanmail-ocp station
+--state-db` asks route admission before each call it places (#625, below)
+and holds one lease per placed call (#643, below). Classification and
+fairness are not yet.
 
 The initial lease controller and subsequent classification/admission/fairness
 modules are present in public source. Track remaining production integration work
@@ -263,14 +264,36 @@ state still in force. If the store can't be read back, the link places no
 calls at all and still answers inbound ones (D2); the start-up line says
 `route admission: state unknown (...)`. Calls the link answers are not
 recorded. Without `--state-db` the link places every due call, as before.
-Process tests: `tests/ocp_station_routes.rs`. Still to come (slices 2 to 5
-of the brief): the lease per call, Band 2 selection and `DurableRepairs`.
+Process tests: `tests/ocp_station_routes.rs`.
 `oceanmail-station-doctor` reports a store the link refused, through
 `oceanmail-ocp state-check` (#644).
 
+**Lease per call and airtime (`ocp_airtime.rs`, #643, slice 2 of #21).**
+With `--state-db`, each call the link places holds one `LeaseController`
+on `StationPolicy.lease` (`OCEANMAIL_LEASE_SECS`,
+`OCEANMAIL_LEASE_CONTROL_CAP_SECS`), started with the dial and never
+rebuilt. Primary's D5 ruling: our calls are metered and enforced, answered
+sessions are metered and never refused, and no session is cut
+mid-exchange. The dial is `RouteSetup`, bounded overall by the grant
+(`StationTnc::dial_within`): each attempt waits at most the smaller of
+120 s and the grant left, and no attempt starts once it is spent, so a
+dial that runs out of lease never connects. After `CONNECTED` the link
+asks for `Payload` on the time since the dial began; `Expired` (a
+`CONNECTED` at the very edge of the grant) means no session starts, the link is disconnected, and the
+route records `NoProgress` as for a dial with no session. A session that
+runs past the lease is logged (`ran Ns past its lease (metered, not
+cut)`); the 7200 s after the exchange is the drain bound, not a lease.
+Every placed call (dial, session and teardown, failed dials included) and
+every answered session (to the end of its teardown) is added to
+`ocp_airtime`, one row per UTC day with placed and answered milliseconds,
+split at UTC midnight, saved before the next step; a
+restart keeps the day's totals and logs them at start. Process tests:
+`tests/ocp_station_routes.rs`. Still to come (slices 3 to 5 of the
+brief): Band 2 selection and `DurableRepairs`.
+
 Remaining follow-on work, with the open issues:
 - The rest of the wiring in `oceanmail-ocp station` after route admission
-  (#625) and the doctor's check (#644): the lease per call (#643), Band 2
+  (#625), the doctor's check (#644) and the lease per call (#643): Band 2
   selection (#645), repair events, and transport-safe
   dispatch, interruption and resume beyond the harness's synthetic ticks
   (#21; tracking #7). The wiring brief (#182) is

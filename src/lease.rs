@@ -35,6 +35,11 @@ impl LeasePolicy {
             control_cap,
         })
     }
+
+    /// The length of one lease opportunity.
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
 }
 
 /// Trusted internal inputs, not deserialized client flags. False is fail-closed.
