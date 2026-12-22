@@ -144,6 +144,14 @@
 //!     recipients, no local recipient) is ever deleted; see
 //!     docs/OCP_RUST.md.
 //!
+//! oceanmail-ocp state-check --state-db PATH
+//!     Station #644: whether the link's scheduler state in the Station
+//!     state database reads back, without changing it (opened read-only).
+//!     One line on stdout. Exit 0 readable, or nothing stored yet; 1 the
+//!     state can't be read back, so `station --state-db` places no calls of
+//!     its own; 2 the database can't be opened. oceanmail-station-doctor
+//!     runs it when OCP_OPTS names --state-db.
+//!
 //! oceanmail-ocp mercury-check [MERCURY]   (default /usr/bin/mercury)
 //!     Station #205: compare the Mercury binary with the Station's pin
 //!     (packaging/mercury-pin.txt: version, git hash and the `mercury -l`
@@ -174,7 +182,9 @@ use oceanmail_station::ocp::{
     tnc,
     wire::{self, Fingerprint},
 };
-use oceanmail_station::ocp_scheduler::{CallGate, CallOutcome, OcpScheduler};
+use oceanmail_station::ocp_scheduler::{
+    check_store, CallGate, CallOutcome, OcpScheduler, StoreCheck,
+};
 use oceanmail_station::station_policy::StationPolicy;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -232,7 +242,7 @@ where
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: oceanmail-ocp send|recv|listen|station|enqueue|mercury-check [options]; see the source header"
+        "usage: oceanmail-ocp send|recv|listen|station|enqueue|mercury-check|state-check [options]; see the source header"
     );
     ExitCode::from(64)
 }
@@ -465,6 +475,7 @@ async fn main() -> ExitCode {
         "recv" => do_recv(&args).await,
         "listen" => do_listen(&args).await,
         "station" => do_station(&args).await,
+        "state-check" => do_state_check(&args),
         _ => return usage(),
     };
     match res {
@@ -4570,6 +4581,37 @@ fn record_call(
                 "peer_auth": rep.peer_auth}),
         );
     }
+}
+
+/// `state-check --state-db PATH` (station #644): one line on whether the
+/// link's scheduler state reads back, for `oceanmail-station-doctor`.
+/// Read-only. Exit 0 readable (or nothing stored yet), 1 refused (the link
+/// places no automatic calls), 2 the database can't be opened.
+fn do_state_check(a: &Args) -> Result<u8, String> {
+    let db = a.req("state-db")?;
+    Ok(match check_store(Path::new(db)) {
+        Ok(StoreCheck::Readable {
+            routes,
+            backing_off,
+        }) => {
+            println!(
+                "scheduler state readable: {routes} peer(s) on record, {backing_off} backing off"
+            );
+            0
+        }
+        Ok(StoreCheck::NoState) => {
+            println!("scheduler state readable: none stored yet");
+            0
+        }
+        Ok(StoreCheck::Refused { reason }) => {
+            println!("scheduler state refused: {reason}");
+            1
+        }
+        Err(e) => {
+            println!("cannot open {db}: {e}");
+            2
+        }
+    })
 }
 
 /// Open route admission for `--state-db PATH` (station #625). Off without

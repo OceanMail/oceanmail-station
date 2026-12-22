@@ -493,6 +493,7 @@ Tests: `tests/ocp_station_approval.rs` runs the real `station` process against a
 - Each change is saved before the next call. A restart keeps what is owed, and the time the Station was stopped does not count towards it.
 - If the stored state can't be read back, the Station places no calls of its own and still answers calls from its peers. A database that can't be opened stops start-up with an error naming `--state-db`.
 - Calls the Station answers are not recorded.
+- `oceanmail-ocp state-check --state-db PATH` (station #644) says in one line whether that state reads back, without changing it (the database is opened read-only): exit 0 readable or nothing stored yet, 1 refused (no automatic calls), 2 the database can't be opened. `oceanmail-station-doctor` runs it when `OCP_OPTS` names `--state-db`, and prints FAIL for 1 or 2; its man page says how to reset the backoff.
 
 **Default: off.** Without `--state-db`, every due call is placed, as before. The start-up log says which: `route admission: on, N peer(s) on record, M backing off (PATH)`, `route admission: state unknown (...): no automatic calls; inbound calls are still answered`, or `route admission: off (no --state-db): every due call is placed`. Turning it on in the package (`OCP_OPTS="--state-db /var/lib/oceanmail-station/station.db"`) needs the `oceanmail-ocp` service to have write access to that database.
 
