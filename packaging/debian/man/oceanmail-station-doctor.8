@@ -102,6 +102,10 @@ start.
 Without
 .B \-\-state\-db
 nothing is printed for this check.
+An
+.B OCP_OPTS
+that cannot be split into words (an unbalanced quote) is a FAIL that says
+so, instead of the check being skipped without a word.
 .PP
 To repair a state that cannot be read back, restore the database from a
 backup, or reset the call backoff: stop
