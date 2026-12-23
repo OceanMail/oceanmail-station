@@ -8,8 +8,9 @@
 //! Mercury's standard (VARA-compatible) TNC interface. Mercury serves one TNC
 //! client, so only one OCP process may use a modem at a time.
 
-use super::session::{LinkProgress, LinkSignals};
+use super::session::{LinkProgress, LinkSignals, TxTime};
 use std::{
+    collections::VecDeque,
     future::Future,
     io,
     net::Ipv4Addr,
@@ -32,13 +33,311 @@ struct BufferState {
     saw_nonzero: bool,
 }
 
+/// Our own transmit time, summed from Mercury's `PTT ON` and `PTT OFF`
+/// control lines (station #713). Mercury sends them on every key and unkey,
+/// whether or not it drives a radio. The lines carry no timestamp, so each
+/// is timed when it is read here.
+///
+/// The count covers one attempt. It starts again at `LISTEN ON`, and
+/// [`listen`] and [`StationTnc::end_session`] start it right after each
+/// session's teardown, without a command, because Mercury may still be
+/// listening and a new call's ACCEPT can key before the next `LISTEN ON`
+/// goes out. A dial's `CONNECT` does not restart it: a listening Mercury
+/// keys only to answer a call, so between that start and our first
+/// `CONNECT` the count holds nothing, or an inbound ACCEPT already under
+/// way (or one that never connected), which is real airtime and in no
+/// other figure. So a caller's CALL keydowns before `CONNECTED` count, as
+/// do those of attempts that failed before the one that connected, and a
+/// responder's ACCEPT counts. A failed dial's count is returned in
+/// [`Dial::Failed`] before its `LISTEN ON` starts the next one. When an
+/// inbound call wins the race with our dial ([`Dial::Inbound`]), that
+/// session's report keeps our CALL keydowns, counted once.
+///
+/// The boundary between one session and the next is the `DISCONNECTED`
+/// line itself, kept when it is read: a reading after it gives the count
+/// at that line, and a restart after the teardown keeps what came after
+/// it. So the next call's ACCEPT, which can arrive in the same read as
+/// `DISCONNECTED`, before the teardown runs, still counts for that call.
+/// A `CONNECTED`, or a `CONNECT` of ours, ends that frozen reading; the
+/// teardown restart still subtracts only up to the `DISCONNECTED`, even
+/// when the next call has connected before it runs. Each `DISCONNECTED`'s
+/// figure and boundary are kept by link until that session's teardown, so
+/// a next call that connects and ends before it still has its own (see
+/// [`PttState::restart_after_teardown`]). A `PTT ON`
+/// still open at `DISCONNECTED` is closed then. A lost line is never
+/// guessed: a `PTT OFF` with no `PTT ON` adds a keydown and no time, and a
+/// second `PTT ON` adds a keydown and the time is counted from it (the
+/// earlier one's `OFF` was lost, so its time is not counted). Both are
+/// logged.
+#[derive(Debug, Default)]
+struct PttState {
+    /// A PTT line arrived on this control connection: the TNC reports PTT.
+    seen: bool,
+    /// When the open keydown began.
+    keyed_since: Option<Instant>,
+    /// Closed keydowns in this count.
+    tx: Duration,
+    /// `PTT ON` lines, and `PTT OFF` lines without one, in this count.
+    keydowns: u32,
+    /// The count when the link last reported `DISCONNECTED`, while no
+    /// `CONNECTED` and no `CONNECT` of ours has followed: the figure of the
+    /// session that ended there.
+    /// Lines read after it (the next call's ACCEPT can arrive in the same
+    /// read) are counted on top, and [`PttState::restart_after_teardown`]
+    /// keeps only those.
+    at_disconnect: Option<(Duration, u32, bool)>,
+    /// `CONNECTED` lines read on this control connection: names the link a
+    /// session runs on (see [`PttMeter::link`]).
+    link: u64,
+    /// The count at each recent `DISCONNECTED`, by the link it ended,
+    /// oldest first: at most [`ENDED_KEPT`]. A session on that link reads
+    /// its figure here, whatever was read after it, and its teardown
+    /// subtracts it.
+    ended: VecDeque<Ended>,
+}
+
+/// How many links' `DISCONNECTED` counts [`PttState`] keeps. Only calls
+/// that connect and end while one session is still tearing down need one.
+const ENDED_KEPT: usize = 8;
+
+/// The count at one link's `DISCONNECTED`, in the current count's terms.
+#[derive(Debug)]
+struct Ended {
+    link: u64,
+    tx: Duration,
+    keydowns: u32,
+    seen: bool,
+    /// The session's teardown has not yet subtracted it, and no restart
+    /// has dropped it since: [`PttState::restart_after_teardown`] can.
+    boundary: bool,
+}
+
+impl Ended {
+    fn tx_time(&self) -> TxTime {
+        TxTime {
+            tx_ms: self
+                .seen
+                .then(|| u64::try_from(self.tx.as_millis()).unwrap_or(u64::MAX)),
+            keydowns: self.keydowns,
+        }
+    }
+}
+
+impl PttState {
+    /// Start a new count.
+    fn restart(&mut self) {
+        self.keyed_since = None;
+        self.tx = Duration::ZERO;
+        self.keydowns = 0;
+        self.at_disconnect = None;
+        for e in &mut self.ended {
+            e.boundary = false;
+        }
+    }
+
+    /// Start a new count after the teardown of the session on `link`: drop
+    /// what was counted up to that link's `DISCONNECTED`, and keep what
+    /// came after it, an open keydown included. A later call that has
+    /// connected, or connected and ended, by then keeps its own count and
+    /// figure. Without a `DISCONNECTED` on `link` (the control connection
+    /// closed), drop everything.
+    fn restart_after_teardown(&mut self, link: u64) {
+        let Some(i) = self.ended.iter().position(|e| e.link == link && e.boundary) else {
+            self.restart();
+            return;
+        };
+        let (tx, keydowns) = (self.ended[i].tx, self.ended[i].keydowns);
+        for e in self.ended.iter_mut().take(i + 1) {
+            e.boundary = false;
+        }
+        let later = self.ended.len() > i + 1;
+        for e in self.ended.iter_mut().skip(i + 1) {
+            e.tx = e.tx.saturating_sub(tx);
+            e.keydowns = e.keydowns.saturating_sub(keydowns);
+        }
+        self.tx = self.tx.saturating_sub(tx);
+        self.keydowns = self.keydowns.saturating_sub(keydowns);
+        // A later call's frozen reading stays, less this session's count.
+        self.at_disconnect = self
+            .at_disconnect
+            .filter(|_| later)
+            .map(|(t, k, seen)| (t.saturating_sub(tx), k.saturating_sub(keydowns), seen));
+    }
+
+    /// A command we sent to the TNC.
+    fn command(&mut self, cmd: &str) {
+        if cmd == "LISTEN ON" {
+            self.restart();
+        } else if cmd.starts_with("CONNECT ") {
+            // A new dial attempt: the session that ended at the last
+            // DISCONNECTED is over, and this attempt counts on top.
+            self.at_disconnect = None;
+        }
+    }
+
+    /// A line from the TNC, read at `now`.
+    fn line(&mut self, line: &str, now: Instant) {
+        match line {
+            "PTT ON" => {
+                self.seen = true;
+                self.keydowns = self.keydowns.saturating_add(1);
+                if self.keyed_since.replace(now).is_some() {
+                    eprintln!(
+                        "[ocp tnc {}] PTT ON while keyed: its PTT OFF was lost; \
+                         TX is counted from this PTT ON",
+                        ts()
+                    );
+                }
+            }
+            "PTT OFF" => {
+                self.seen = true;
+                match self.keyed_since.take() {
+                    Some(t) => self.tx += now.saturating_duration_since(t),
+                    None => {
+                        self.keydowns = self.keydowns.saturating_add(1);
+                        eprintln!(
+                            "[ocp tnc {}] PTT OFF without PTT ON: a keydown whose \
+                             PTT ON was lost; no TX time counted for it",
+                            ts()
+                        );
+                    }
+                }
+            }
+            "DISCONNECTED" => {
+                self.close(now);
+                self.at_disconnect = Some((self.tx, self.keydowns, self.seen));
+                // A second DISCONNECTED on one link (no CONNECTED between)
+                // replaces the first, as the later end of that link.
+                let link = self.link;
+                self.ended.retain(|e| e.link != link);
+                if self.ended.len() == ENDED_KEPT {
+                    self.ended.pop_front();
+                }
+                self.ended.push_back(Ended {
+                    link,
+                    tx: self.tx,
+                    keydowns: self.keydowns,
+                    seen: self.seen,
+                    boundary: true,
+                });
+            }
+            l if l.starts_with("CONNECTED") => {
+                self.at_disconnect = None;
+                self.link += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Close an open keydown at `now`.
+    fn close(&mut self, now: Instant) {
+        if let Some(t) = self.keyed_since.take() {
+            self.tx += now.saturating_duration_since(t);
+        }
+    }
+
+    /// The count so far, with an open keydown counted up to `now`. After
+    /// a `DISCONNECTED` with no `CONNECTED` since, the count at that
+    /// `DISCONNECTED`.
+    fn at(&self, now: Instant) -> TxTime {
+        if let Some((tx, keydowns, seen)) = self.at_disconnect {
+            return TxTime {
+                tx_ms: seen.then(|| u64::try_from(tx.as_millis()).unwrap_or(u64::MAX)),
+                keydowns,
+            };
+        }
+        let open = self
+            .keyed_since
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        TxTime {
+            tx_ms: self
+                .seen
+                .then(|| u64::try_from((self.tx + open).as_millis()).unwrap_or(u64::MAX)),
+            keydowns: self.keydowns,
+        }
+    }
+}
+
+/// A handle on a TNC's PTT count (station #713), for a session to read at
+/// its end. See [`Control::tx_time`]. The handle in a session's
+/// [`Control::signals`] is pinned to the link of the `CONNECTED` line that
+/// started the session.
+#[derive(Clone)]
+pub struct PttMeter {
+    state: Arc<Mutex<PttState>>,
+    pinned: Option<u64>,
+}
+
+impl std::fmt::Debug for PttMeter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PttMeter").field(&self.tx_time()).finish()
+    }
+}
+
+impl PttMeter {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PttState::default())),
+            pinned: None,
+        }
+    }
+
+    /// This meter, pinned to `link`: [`PttMeter::link`] then answers that.
+    pub(crate) fn on_link(&self, link: u64) -> Self {
+        Self {
+            state: self.state.clone(),
+            pinned: Some(link),
+        }
+    }
+
+    /// A control line from the TNC, read now.
+    pub(crate) fn line(&self, line: &str) {
+        self.lock().line(line, Instant::now());
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PttState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Our TX time in the current count, with a keydown still open counted
+    /// up to now. `tx_ms` is `None` while no PTT line has arrived on this
+    /// control connection.
+    pub fn tx_time(&self) -> TxTime {
+        self.lock().at(Instant::now())
+    }
+
+    /// The session's link: the one this handle is pinned to, else the
+    /// latest `CONNECTED` read. A session takes it when it starts and reads
+    /// its figure with [`PttMeter::tx_time_on`].
+    pub fn link(&self) -> u64 {
+        self.pinned.unwrap_or_else(|| self.lock().link)
+    }
+
+    /// Our TX time for a session on `link`: the figure at that link's
+    /// `DISCONNECTED` once it has been read, even if the next call's lines
+    /// (its ACCEPT, its `CONNECTED`) were read after it; otherwise as
+    /// [`PttMeter::tx_time`].
+    pub fn tx_time_on(&self, link: u64) -> TxTime {
+        let p = self.lock();
+        match p.ended.iter().rev().find(|e| e.link == link) {
+            Some(e) => e.tx_time(),
+            None => p.at(Instant::now()),
+        }
+    }
+}
+
 /// The TNC control connection.
 pub struct Control {
     w: OwnedWriteHalf,
-    lines: mpsc::UnboundedReceiver<String>,
+    /// Each control line, with the link count after it was read.
+    lines: mpsc::UnboundedReceiver<(String, u64)>,
+    /// The link of the last `CONNECTED` line taken from `lines`: the one a
+    /// session on this control connection runs on (station #713).
+    taken_link: u64,
     disc: watch::Receiver<bool>,
     buffer: Arc<Mutex<BufferState>>,
     progress: LinkProgress,
+    ptt: PttMeter,
 }
 
 /// Wall-clock time for log lines, so adapter events can be lined up with
@@ -82,25 +381,50 @@ impl Control {
         let (disc_tx, disc) = watch::channel(false);
         let buffer = Arc::new(Mutex::new(BufferState::default()));
         let progress = LinkProgress::new();
+        let ptt = PttMeter::new();
         tokio::spawn(read_control(
             r,
             tx,
             disc_tx,
             buffer.clone(),
             progress.clone(),
+            ptt.clone(),
         ));
         Ok(Self {
             w,
             lines,
+            taken_link: 0,
             disc,
             buffer,
             progress,
+            ptt,
         })
     }
 
-    /// Send one TNC command; the trailing `\r` is added here.
+    /// Send one TNC command; the trailing `\r` is added here. `LISTEN ON`
+    /// starts a new PTT count.
     pub async fn send(&mut self, cmd: &str) -> io::Result<()> {
+        self.ptt.lock().command(cmd);
+        self.send_keeping_tx_count(cmd).await
+    }
+
+    /// [`Control::send`] without starting a new PTT count.
+    async fn send_keeping_tx_count(&mut self, cmd: &str) -> io::Result<()> {
         self.w.write_all(format!("{cmd}\r").as_bytes()).await
+    }
+
+    /// Our own TX time since the current attempt started, from Mercury's
+    /// PTT lines (station #713): see [`PttMeter::tx_time`].
+    pub fn tx_time(&self) -> TxTime {
+        self.ptt.tx_time()
+    }
+
+    /// Start a new PTT count without sending anything to the TNC: for a
+    /// responder that keeps listening between sessions (station #713).
+    /// Called after the teardown of the session on the last `CONNECTED`
+    /// taken from `lines`.
+    pub fn restart_tx_count(&self) {
+        self.ptt.lock().restart_after_teardown(self.taken_link);
     }
 
     /// Wait for a line matching `pred`. `None` on timeout or when the
@@ -114,10 +438,21 @@ impl Control {
         loop {
             let left = end.saturating_duration_since(Instant::now());
             match timeout(left, self.lines.recv()).await {
-                Ok(Some(l)) if pred(&l) => return Some(l),
-                Ok(Some(_)) => continue,
+                Ok(Some((l, link))) => {
+                    self.took(&l, link);
+                    if pred(&l) {
+                        return Some(l);
+                    }
+                }
                 Ok(None) | Err(_) => return None,
             }
+        }
+    }
+
+    /// Note the link of a `CONNECTED` line taken from `lines`.
+    fn took(&mut self, line: &str, link: u64) {
+        if line.starts_with("CONNECTED") {
+            self.taken_link = link;
         }
     }
 
@@ -128,12 +463,15 @@ impl Control {
     }
 
     /// Link signals for a session on this TNC: ARQ progress (a falling
-    /// `BUFFER`) and link loss.
+    /// `BUFFER`), link loss, and our TX time from the PTT lines.
     pub fn signals(&self) -> LinkSignals {
         LinkSignals {
             progress: Some(self.progress.clone()),
             lost: Some(self.disc.clone()),
             preempt: None,
+            // The link of the CONNECTED this session was started on, not
+            // the latest one read: the reader runs ahead (station #713).
+            ptt: Some(self.ptt.on_link(self.taken_link)),
         }
     }
 
@@ -174,10 +512,11 @@ impl Control {
 
 async fn read_control(
     mut r: OwnedReadHalf,
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::UnboundedSender<(String, u64)>,
     disc: watch::Sender<bool>,
     buffer: Arc<Mutex<BufferState>>,
     progress: LinkProgress,
+    ptt: PttMeter,
 ) {
     let mut pending = String::new();
     let mut chunk = [0u8; 4096];
@@ -193,6 +532,7 @@ async fn read_control(
             if line.is_empty() {
                 continue;
             }
+            ptt.line(&line);
             if line.starts_with("CONNECTED") {
                 *buffer.lock().unwrap_or_else(|e| e.into_inner()) = BufferState::default();
                 disc.send_replace(false);
@@ -211,10 +551,12 @@ async fn read_control(
                 }
                 b.value = Some(v);
             }
-            let _ = tx.send(line);
+            let link = ptt.link();
+            let _ = tx.send((line, link));
         }
     }
     // Control connection gone: treat as link lost.
+    ptt.lock().close(Instant::now());
     disc.send_replace(true);
 }
 
@@ -405,6 +747,10 @@ where
                     ctl.wait_disconnected(Duration::from_secs(120)).await;
                 }
                 drop(old);
+                // The next inbound session's count starts here, with no
+                // LISTEN ON sent (station #713): its ACCEPT keydown counts,
+                // this session's keydowns don't.
+                ctl.restart_tx_count();
                 // Mercury may refuse a new data connection until it has
                 // dropped the old one; open_data retries that.
                 match open_data(port).await {
@@ -442,8 +788,10 @@ pub enum Dial {
     Connected,
     /// Another station's call arrived first; carries its call sign.
     Inbound(String),
-    /// Every attempt failed; no session.
-    Failed,
+    /// Every attempt failed; no session. Carries the dial's own TX time
+    /// from the PTT lines (station #713), read before `dial` listens again:
+    /// the CALLs of a failed dial are airtime too.
+    Failed(TxTime),
 }
 
 /// What [`StationTnc::next_event`] saw.
@@ -524,7 +872,8 @@ impl StationTnc {
     /// An inbound `CONNECTED` already queued on the control port (a peer
     /// called while this side was busy), without waiting.
     pub fn pending_inbound(&mut self) -> Option<String> {
-        while let Ok(l) = self.ctl.lines.try_recv() {
+        while let Ok((l, link)) = self.ctl.lines.try_recv() {
+            self.ctl.took(&l, link);
             if l.starts_with("CONNECTED") {
                 eprintln!("[ocp tnc {}] inbound (queued) {l}", ts());
                 return Some(connected_peer(&l, &self.mycall).unwrap_or_default());
@@ -605,8 +954,11 @@ impl StationTnc {
                 return Ok(Dial::Inbound(other));
             }
         }
+        // Read the dial's TX, its cancel included, before LISTEN ON starts a
+        // new count.
+        let tx = self.ctl.tx_time();
         self.ctl.send("LISTEN ON").await?;
-        Ok(Dial::Failed)
+        Ok(Dial::Failed(tx))
     }
 
     /// The call sign of another station on a `CONNECTED` line seen while
@@ -668,10 +1020,15 @@ impl StationTnc {
     /// again. An error means the data port could not be reopened.
     pub async fn end_session(&mut self, drain_limit: Duration) -> io::Result<()> {
         self.ctl.drain_and_disconnect(drain_limit).await;
+        // The next attempt's PTT count starts here, before the data port is
+        // reopened: after an inbound session Mercury is still listening, and
+        // a call that arrives meanwhile keys its ACCEPT before our LISTEN ON
+        // below, which therefore keeps the count (station #713).
+        self.ctl.restart_tx_count();
         drop(self.data.take());
         // open_data retries while Mercury still refuses (holds the old one).
         self.data = Some(open_data(self.port).await?);
-        self.ctl.send("LISTEN ON").await
+        self.ctl.send_keeping_tx_count("LISTEN ON").await
     }
 }
 
@@ -961,7 +1318,7 @@ mod tests {
         let (port, fake) = fake_station(vec!["DISCONNECTED\r"; 5]).await;
         let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
         let got = tnc.dial("TESTB", 3, Duration::from_secs(5)).await.unwrap();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         drop(tnc);
         let log = fake.await.unwrap();
         assert_eq!(
@@ -984,7 +1341,7 @@ mod tests {
         let (port, fake) = fake_station(vec!["DISCONNECTED\r"; 3]).await;
         let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
         let got = tnc.dial("TESTB", 0, Duration::from_secs(5)).await.unwrap();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         drop(tnc);
         assert_eq!(connects(&fake.await.unwrap()), 1);
     }
@@ -1001,7 +1358,7 @@ mod tests {
         let t0 = Instant::now();
         let got = tnc.dial("TESTB", 2, limit).await.unwrap();
         let took = t0.elapsed();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         assert!(took >= limit * 2, "returned early: {took:?}");
         assert!(
             took < Duration::from_secs(3) + DIAL_CANCEL_WAIT,
@@ -1037,7 +1394,7 @@ mod tests {
             .await
             .unwrap();
         let took = t0.elapsed();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         assert!(
             took >= Duration::from_millis(450),
             "returned early: {took:?}"
@@ -1110,7 +1467,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         assert_eq!(tnc.pending_inbound(), None, "the late link is not inbound");
         drop(tnc);
         let log = fake.await.unwrap();
@@ -1196,7 +1553,7 @@ mod tests {
             .dial("TESTB", 1, Duration::from_millis(200))
             .await
             .unwrap();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         assert_eq!(tnc.pending_inbound(), None, "the late link is not inbound");
         drop(tnc);
         let log = fake.await.unwrap();
@@ -1307,7 +1664,7 @@ mod tests {
         let limit = Duration::from_millis(300);
         let t0 = Instant::now();
         let got = tnc.dial("TESTB", 1, limit).await.unwrap();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         assert!(t0.elapsed() >= limit);
         drop(tnc);
         assert_eq!(connects(&fake.await.unwrap()), 1);
@@ -1861,5 +2218,618 @@ mod tests {
             ]
         );
         assert!(seen_rx.try_recv().is_err(), "exactly two sessions");
+    }
+
+    // --- PTT count (station #713) -------------------------------------------
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn feed(p: &mut PttState, t0: Instant, lines: &[(u64, &str)]) {
+        for (at, l) in lines {
+            p.line(l, t0 + ms(*at));
+        }
+    }
+
+    /// ON→OFF intervals add up; an open keydown counts up to the reading
+    /// and is not closed by it.
+    #[test]
+    fn ptt_sums_keydowns_and_counts_an_open_one_to_the_reading() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        feed(
+            &mut p,
+            t0,
+            &[
+                (0, "PTT ON"),
+                (300, "PTT OFF"),
+                (500, "PTT ON"),
+                (700, "PTT OFF"),
+                (900, "PTT ON"),
+            ],
+        );
+        let at = |n| p.at(t0 + ms(n));
+        assert_eq!(
+            at(1000),
+            TxTime {
+                tx_ms: Some(600),
+                keydowns: 3
+            }
+        );
+        assert_eq!(
+            at(1400),
+            TxTime {
+                tx_ms: Some(1000),
+                keydowns: 3
+            }
+        );
+    }
+
+    /// DISCONNECTED closes an open keydown at that time.
+    #[test]
+    fn ptt_open_at_disconnected_is_closed_there() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        feed(&mut p, t0, &[(0, "PTT ON"), (250, "DISCONNECTED")]);
+        assert_eq!(
+            p.at(t0 + ms(5000)),
+            TxTime {
+                tx_ms: Some(250),
+                keydowns: 1
+            }
+        );
+    }
+
+    /// A second ON counts from itself (the earlier keydown's OFF was lost and
+    /// its time is not guessed); an OFF without ON is a keydown with no time.
+    #[test]
+    fn ptt_lost_lines_are_counted_from_the_line_we_have() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        feed(
+            &mut p,
+            t0,
+            &[
+                (0, "PTT ON"),
+                (1000, "PTT ON"),
+                (1200, "PTT OFF"),
+                (1500, "PTT OFF"),
+            ],
+        );
+        assert_eq!(
+            p.at(t0 + ms(2000)),
+            TxTime {
+                tx_ms: Some(200),
+                keydowns: 3
+            }
+        );
+    }
+
+    /// No PTT line on the connection is `None`; a working feed with nothing
+    /// keyed in this count is `Some(0)`.
+    #[test]
+    fn ptt_none_without_lines_and_zero_for_a_feed_that_never_keyed() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        feed(&mut p, t0, &[(0, "BUFFER 0"), (10, "CONNECTED A B 2300")]);
+        assert_eq!(
+            p.at(t0 + ms(100)),
+            TxTime {
+                tx_ms: None,
+                keydowns: 0
+            }
+        );
+        feed(&mut p, t0, &[(200, "PTT ON"), (300, "PTT OFF")]);
+        p.command("LISTEN ON");
+        assert_eq!(
+            p.at(t0 + ms(400)),
+            TxTime {
+                tx_ms: Some(0),
+                keydowns: 0
+            }
+        );
+    }
+
+    /// LISTEN ON starts a new count; a dial's CONNECTs keep counting, so the
+    /// CALLs of every attempt are in it (failed attempts are airtime too).
+    #[test]
+    fn ptt_count_starts_at_listen_on_and_a_dial_keeps_counting() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        feed(&mut p, t0, &[(0, "PTT ON"), (100, "PTT OFF")]);
+        p.command("MYCALL A");
+        p.command("LISTEN ON");
+        p.command("LISTEN OFF");
+        p.command("CONNECT A B");
+        feed(
+            &mut p,
+            t0,
+            &[(200, "PTT ON"), (300, "PTT OFF"), (400, "DISCONNECTED")],
+        );
+        p.command("CONNECT A B");
+        feed(&mut p, t0, &[(500, "PTT ON"), (550, "PTT OFF")]);
+        assert_eq!(
+            p.at(t0 + ms(600)),
+            TxTime {
+                tx_ms: Some(150),
+                keydowns: 2
+            }
+        );
+        p.command("LISTEN ON");
+        assert_eq!(
+            p.at(t0 + ms(600)),
+            TxTime {
+                tx_ms: Some(0),
+                keydowns: 0
+            }
+        );
+    }
+
+    /// An inbound ACCEPT already keying when we start a dial (no CONNECTED
+    /// yet) is kept, open keydown included: the dial's CONNECT does not
+    /// restart the count, and the inbound session that wins the race
+    /// reports it.
+    #[test]
+    fn ptt_dial_keeps_an_inbound_accept_under_way() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        p.command("LISTEN ON");
+        feed(&mut p, t0, &[(0, "PTT ON")]);
+        p.command("LISTEN OFF");
+        p.command("CONNECT A B");
+        feed(&mut p, t0, &[(80, "PTT OFF"), (90, "CONNECTED C A 2300")]);
+        assert_eq!(
+            p.at(t0 + ms(100)),
+            TxTime {
+                tx_ms: Some(80),
+                keydowns: 1
+            }
+        );
+    }
+
+    /// The boundary is the DISCONNECTED line: a reading after it gives the
+    /// ended session's figure, and a teardown restart keeps what came after
+    /// it (the next call's ACCEPT, open keydown included). CONNECTED, or a
+    /// CONNECT of ours, lifts it.
+    #[test]
+    fn ptt_disconnected_is_the_boundary_for_the_next_count() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        p.command("LISTEN ON");
+        feed(
+            &mut p,
+            t0,
+            &[(0, "PTT ON"), (100, "PTT OFF"), (150, "CONNECTED B A 2300")],
+        );
+        feed(
+            &mut p,
+            t0,
+            &[(200, "PTT ON"), (300, "DISCONNECTED"), (310, "PTT ON")],
+        );
+        let ended = TxTime {
+            tx_ms: Some(200),
+            keydowns: 2,
+        };
+        assert_eq!(p.at(t0 + ms(500)), ended);
+        p.restart_after_teardown(1);
+        assert_eq!(
+            p.at(t0 + ms(500)),
+            TxTime {
+                tx_ms: Some(190),
+                keydowns: 1
+            }
+        );
+        // An inbound CONNECTED after a DISCONNECTED counts on from the total.
+        let mut p = PttState::default();
+        feed(
+            &mut p,
+            t0,
+            &[(0, "PTT ON"), (50, "PTT OFF"), (60, "DISCONNECTED")],
+        );
+        feed(&mut p, t0, &[(100, "PTT ON"), (150, "PTT OFF")]);
+        assert_eq!(p.at(t0 + ms(200)).tx_ms, Some(50));
+        feed(&mut p, t0, &[(200, "CONNECTED A B 2300")]);
+        assert_eq!(
+            p.at(t0 + ms(300)),
+            TxTime {
+                tx_ms: Some(100),
+                keydowns: 2
+            }
+        );
+        // The teardown still subtracts only up to that DISCONNECTED, even
+        // though the next call has connected since (Codex, #721).
+        p.restart_after_teardown(0);
+        assert_eq!(
+            p.at(t0 + ms(300)),
+            TxTime {
+                tx_ms: Some(50),
+                keydowns: 1
+            }
+        );
+        // Without a DISCONNECTED since, a teardown restart drops everything.
+        p.restart_after_teardown(1);
+        assert_eq!(p.at(t0 + ms(300)).keydowns, 0);
+    }
+
+    /// B's DISCONNECTED, then C's whole call, are read before B's teardown:
+    /// B and C each keep their own figure, B's teardown subtracts only B's
+    /// count, and C's teardown then only C's (Codex, #721).
+    #[test]
+    fn a_later_call_that_ends_before_the_teardown_keeps_its_own_count() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        p.command("LISTEN ON");
+        feed(
+            &mut p,
+            t0,
+            &[
+                (0, "CONNECTED B A 2300"),
+                (10, "PTT ON"),
+                (110, "PTT OFF"),
+                (120, "DISCONNECTED"),
+                (200, "CONNECTED C A 2300"),
+                (210, "PTT ON"),
+                (260, "PTT OFF"),
+                (270, "DISCONNECTED"),
+                (300, "PTT ON"),
+            ],
+        );
+        let figure = |p: &PttState, link| {
+            p.ended
+                .iter()
+                .rev()
+                .find(|e| e.link == link)
+                .map(Ended::tx_time)
+        };
+        let b = TxTime {
+            tx_ms: Some(100),
+            keydowns: 1,
+        };
+        let c = TxTime {
+            tx_ms: Some(50),
+            keydowns: 1,
+        };
+        assert_eq!(figure(&p, 1), Some(b), "C's end does not replace B's");
+        p.restart_after_teardown(1);
+        assert_eq!(figure(&p, 1), Some(b), "B's figure stays readable");
+        // C's session runs after B's teardown, and reads C's figure alone.
+        assert_eq!(figure(&p, 2), Some(c), "C's figure is not B's plus C's");
+        assert_eq!(p.at(t0 + ms(400)), c, "C's reading is frozen at its end");
+        p.restart_after_teardown(2);
+        assert_eq!(
+            p.at(t0 + ms(400)),
+            TxTime {
+                tx_ms: Some(100),
+                keydowns: 1
+            },
+            "the next call's open keydown only"
+        );
+        // Each boundary is used once: a second teardown restarts in full.
+        p.restart_after_teardown(2);
+        assert_eq!(p.at(t0 + ms(400)).keydowns, 0);
+    }
+
+    /// A session reads its own link's figure at that link's DISCONNECTED,
+    /// even when the next call's ACCEPT and CONNECTED were read before it
+    /// reads (Codex, #721).
+    #[test]
+    fn a_session_reads_the_figure_its_link_ended_with() {
+        let meter = PttMeter::new();
+        meter.line("PTT ON");
+        meter.line("PTT OFF");
+        meter.line("CONNECTED B A 2300");
+        let link = meter.link();
+        meter.line("PTT ON");
+        meter.line("PTT OFF");
+        assert_eq!(
+            meter.tx_time_on(link).keydowns,
+            2,
+            "live while the link is up"
+        );
+        meter.line("DISCONNECTED");
+        meter.line("PTT ON");
+        meter.line("PTT OFF");
+        meter.line("CONNECTED C A 2300");
+        assert_eq!(meter.tx_time().keydowns, 3, "the meter counts on");
+        let ended = meter.tx_time_on(link);
+        assert_eq!(ended.keydowns, 2, "the ended session's figure");
+        assert!(ended.tx_ms.is_some());
+        // The next session, on the next link, reads live.
+        assert_eq!(meter.tx_time_on(meter.link()).keydowns, 3);
+    }
+
+    /// One step of a [`fake_ptt`] script.
+    enum Step {
+        Say(&'static str),
+        Wait(u64),
+    }
+
+    /// A fake TNC that plays `script` on its control port when the client
+    /// first sends `trigger`, answers DISCONNECT with DISCONNECTED, holds
+    /// the data connection, and stops when the client hangs up.
+    async fn fake_ptt(
+        trigger: &'static str,
+        script: Vec<Step>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let _data = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            let mut script = Some(script);
+            while let Some(cmd) = read_cmd(&mut control).await {
+                if cmd.starts_with(trigger) {
+                    for step in script.take().unwrap_or_default() {
+                        match step {
+                            Step::Say(l) => {
+                                control.get_mut().write_all(l.as_bytes()).await.unwrap()
+                            }
+                            Step::Wait(n) => sleep(ms(n)).await,
+                        }
+                    }
+                } else if cmd == "DISCONNECT" {
+                    control
+                        .get_mut()
+                        .write_all(b"DISCONNECTED\r")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        (port, fake)
+    }
+
+    fn tx_ms(c: &Control) -> u64 {
+        c.tx_time().tx_ms.expect("PTT lines were seen")
+    }
+
+    /// A caller: the CALL keydown before CONNECTED counts (the count starts
+    /// at CONNECT), and a keydown still open is counted up to the reading.
+    #[tokio::test]
+    async fn caller_counts_ptt_from_connect_including_the_call() {
+        use Step::*;
+        let (port, fake) = fake_ptt(
+            "CONNECT ",
+            vec![
+                Say("PTT ON\r"),
+                Wait(300),
+                Say("PTT OFF\rCONNECTED A B 2300\r"),
+                Wait(100),
+                Say("PTT ON\rBUFFER 1\r"),
+            ],
+        )
+        .await;
+        let mut o = CallOptions::new(port, "A", "B");
+        o.connect_timeout = Duration::from_secs(5);
+        let mut s = call(&o).await.unwrap().expect("connected");
+        s.ctl
+            .wait_line(|l| l == "BUFFER 1", Duration::from_secs(5))
+            .await
+            .expect("fake reported its lines");
+        sleep(ms(300)).await;
+        let t = tx_ms(&s.ctl);
+        assert_eq!(s.ctl.tx_time().keydowns, 2);
+        assert!((500..3000).contains(&t), "CALL 300 ms + open 300 ms: {t}");
+        drop(s);
+        fake.await.unwrap();
+    }
+
+    /// A responder: the ACCEPT keydown before CONNECTED counts (LISTEN ON is
+    /// the floor), a double ON counts from the second, an OFF without ON
+    /// adds a keydown and no time, and DISCONNECTED closes an open keydown.
+    /// The session's signals carry the same count.
+    #[tokio::test]
+    async fn responder_counts_ptt_from_listen_on_and_handles_lost_lines() {
+        use Step::*;
+        let (port, fake) = fake_ptt(
+            "LISTEN ON",
+            vec![
+                Say("PTT ON\r"),
+                Wait(300),
+                Say("PTT OFF\rCONNECTED TESTB TESTA 2300\rPTT ON\r"),
+                Wait(1500),
+                Say("PTT ON\r"),
+                Wait(200),
+                Say("PTT OFF\rPTT OFF\rPTT ON\r"),
+                Wait(200),
+                Say("DISCONNECTED\rBUFFER 1\r"),
+            ],
+        )
+        .await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        tnc.ctl
+            .wait_line(|l| l == "BUFFER 1", Duration::from_secs(10))
+            .await
+            .expect("fake reported its lines");
+        let signals = tnc.ctl.signals();
+        sleep(ms(500)).await;
+        let t = tx_ms(&tnc.ctl);
+        // ACCEPT 300 + second ON 200 + open-at-DISCONNECTED 200; the 1500 ms
+        // of the ON whose OFF was lost is not counted, nor anything after
+        // DISCONNECTED.
+        assert!((600..1400).contains(&t), "{t}");
+        assert_eq!(tnc.ctl.tx_time().keydowns, 5);
+        assert_eq!(signals.ptt.expect("meter").tx_time(), tnc.ctl.tx_time());
+        drop(tnc);
+        fake.await.unwrap();
+    }
+
+    /// A dial whose CALLs key and never connect returns its TX in
+    /// `Dial::Failed`, read before its LISTEN ON starts a new count.
+    #[tokio::test]
+    async fn failed_dial_returns_its_tx() {
+        let (port, fake) = fake_station(vec!["PTT ON\rPTT OFF\rDISCONNECTED\r"; 2]).await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        let got = tnc.dial("TESTB", 2, Duration::from_secs(5)).await.unwrap();
+        let Dial::Failed(tx) = got else {
+            panic!("{got:?}")
+        };
+        assert_eq!(tx.keydowns, 2, "both attempts' CALLs");
+        assert!(tx.tx_ms.is_some());
+        // LISTEN ON then started a new count.
+        assert_eq!(
+            tnc.ctl.tx_time(),
+            TxTime {
+                tx_ms: Some(0),
+                keydowns: 0
+            }
+        );
+        drop(tnc);
+        fake.await.unwrap();
+    }
+
+    /// `listen` with two inbound sessions on one control connection: each
+    /// report counts only its own keydowns, ACCEPT included, and not the
+    /// first session's teardown.
+    #[tokio::test]
+    async fn listen_starts_a_new_tx_count_for_each_inbound_session() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let mut held = vec![data_l.accept().await.unwrap().0];
+            let mut control = tokio::io::BufReader::new(c);
+            assert_eq!(read_cmd(&mut control).await.unwrap(), "MYCALL TESTA");
+            assert_eq!(read_cmd(&mut control).await.unwrap(), "LISTEN ON");
+            let w = control.get_mut();
+            w.write_all(b"PTT ON\rPTT OFF\rCONNECTED TESTB TESTA 2300\rPTT ON\rPTT OFF\r")
+                .await
+                .unwrap();
+            assert_eq!(read_cmd(&mut control).await.unwrap(), "DISCONNECT");
+            // The DISCONNECT frame keys too: part of the first session.
+            let w = control.get_mut();
+            // The next call's ACCEPT comes in the same read as DISCONNECTED:
+            // the count's boundary is that line, not the teardown.
+            w.write_all(b"PTT ON\rPTT OFF\rDISCONNECTED\rPTT ON\rPTT OFF\r")
+                .await
+                .unwrap();
+            held.push(data_l.accept().await.unwrap().0);
+            let w = control.get_mut();
+            w.write_all(b"CONNECTED TESTC TESTA 2300\r").await.unwrap();
+            assert_eq!(read_cmd(&mut control).await.unwrap(), "DISCONNECT");
+            control
+                .get_mut()
+                .write_all(b"DISCONNECTED\r")
+                .await
+                .unwrap();
+            // Hold on until the test stops.
+            std::future::pending::<()>().await;
+        });
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let listener = tokio::spawn(listen(port, "TESTA", move |data, signals| {
+            let seen_tx = seen_tx.clone();
+            async move {
+                sleep(ms(300)).await;
+                seen_tx.send(signals.ptt.expect("meter").tx_time()).unwrap();
+                data
+            }
+        }));
+        let mut keydowns = Vec::new();
+        for _ in 0..2 {
+            let tx = timeout(Duration::from_secs(20), seen_rx.recv())
+                .await
+                .expect("a session reached the handler")
+                .unwrap();
+            assert!(tx.tx_ms.is_some());
+            keydowns.push(tx.keydowns);
+        }
+        listener.abort();
+        let _ = listener.await;
+        assert_eq!(keydowns, [2, 1], "ACCEPT + one, then ACCEPT only");
+        fake.abort();
+    }
+
+    /// A call that arrives while `end_session` reopens the data port keys
+    /// its ACCEPT before our LISTEN ON: the new count keeps it, and has
+    /// none of the ended session's keydowns.
+    #[tokio::test]
+    async fn end_session_keeps_an_accept_keyed_while_the_data_port_reopens() {
+        use Step::*;
+        // The ACCEPT keys during the reopen, or arrives in the same read as
+        // DISCONNECTED (before the teardown resumes), with its PTT OFF later.
+        for same_read in [false, true] {
+            let script = if same_read {
+                vec![
+                    Say("PTT ON\rPTT OFF\rDISCONNECTED\rPTT ON\r"),
+                    Wait(250),
+                    Say("PTT OFF\rBUFFER 1\r"),
+                ]
+            } else {
+                vec![
+                    Say("PTT ON\rPTT OFF\rDISCONNECTED\r"),
+                    // Inside open_data's 500 ms refusal check.
+                    Wait(250),
+                    Say("PTT ON\rPTT OFF\rBUFFER 1\r"),
+                ]
+            };
+            let (port, fake) = fake_ptt("DISCONNECT", script).await;
+            let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+            tnc.ctl.ptt.line("PTT ON");
+            tnc.ctl.ptt.line("PTT OFF");
+            tnc.end_session(ms(200)).await.expect("data port reopened");
+            tnc.ctl
+                .wait_line(|l| l == "BUFFER 1", Duration::from_secs(5))
+                .await
+                .expect("fake reported its lines");
+            let tx = tnc.ctl.tx_time();
+            assert_eq!(tx.keydowns, 1, "the new call's ACCEPT only ({same_read})");
+            if same_read {
+                let t = tx.tx_ms.unwrap();
+                assert!(t >= 200, "the ACCEPT keeps its start time: {t}");
+            }
+            drop(tnc);
+            fake.await.unwrap();
+        }
+    }
+
+    /// The reader runs ahead of the Station: B's call, its DISCONNECTED and
+    /// C's call are all read before the Station takes B's CONNECTED. B's
+    /// session is pinned to B's link and reads B's figure (Codex, #721).
+    #[tokio::test]
+    async fn a_session_is_pinned_to_the_connected_it_was_started_on() {
+        use Step::*;
+        let (port, fake) = fake_ptt(
+            "LISTEN ON",
+            vec![Say(
+                "PTT ON\rPTT OFF\rCONNECTED TESTB TESTA 2300\rDISCONNECTED\r\
+                 PTT ON\rPTT OFF\rCONNECTED TESTC TESTA 2300\r",
+            )],
+        )
+        .await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        // Let the reader take every line before the Station looks.
+        sleep(ms(300)).await;
+        assert_eq!(
+            tnc.next_event(ms(100)).await,
+            TncEvent::Inbound("testb".into())
+        );
+        let b = tnc.ctl.signals().ptt.expect("meter");
+        assert_eq!(b.tx_time_on(b.link()).keydowns, 1, "B's ACCEPT only");
+        assert_eq!(
+            tnc.next_event(ms(100)).await,
+            TncEvent::Inbound("testc".into())
+        );
+        let c = tnc.ctl.signals().ptt.expect("meter");
+        assert_eq!(c.tx_time_on(c.link()).keydowns, 2, "C's link is live");
+        drop(tnc);
+        fake.await.unwrap();
+    }
+
+    /// A TNC that sends no PTT line: `None` and no keydowns.
+    #[tokio::test]
+    async fn no_ptt_lines_is_none() {
+        let (port, fake) = fake_drainer("BUFFER 9000\rBUFFER 0\r", None).await;
+        let tnc = open_reported(port, "BUFFER 0").await;
+        assert_eq!(
+            tnc.ctl.tx_time(),
+            TxTime {
+                tx_ms: None,
+                keydowns: 0
+            }
+        );
+        drop(tnc);
+        fake.await.unwrap();
     }
 }
