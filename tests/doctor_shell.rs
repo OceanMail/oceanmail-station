@@ -335,6 +335,17 @@ fn db_mismatch_warns_only_when_the_link_and_the_station_use_two_databases() {
             None,
         ),
         (
+            // systemd drops blanks after `=` (Codex P2 on #748).
+            "same-blank",
+            "/srv/s.db".to_string(),
+            Some("OCEANMAIL_STATE_DB= /srv/s.db\n"),
+        ),
+        (
+            "same-blank-quoted",
+            "/srv/s.db".to_string(),
+            Some("OCEANMAIL_STATE_DB=  \"/srv/s.db\"  \n"),
+        ),
+        (
             "same-last-line",
             "/srv/b.db".to_string(),
             Some("OCEANMAIL_STATE_DB=/srv/a.db\nOCEANMAIL_STATE_DB=/srv/b.db\n"),

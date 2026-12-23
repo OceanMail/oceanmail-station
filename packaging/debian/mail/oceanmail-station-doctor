@@ -111,11 +111,12 @@ state_db() {
 
 # The Station's database as oceanmail-station.service gets it: the last
 # OCEANMAIL_STATE_DB= in its settings file $1 (EnvironmentFile= overrides
-# the unit's Environment=), one pair of matching quotes stripped, else the
+# the unit's Environment=), blanks around the value and one pair of
+# matching quotes stripped, as systemd reads the file, else the
 # unit's /var/lib/oceanmail-station/station.db (station #739).
 station_db() {
     db="$(sed -n 's/^[[:space:]]*OCEANMAIL_STATE_DB=//p' "$1" 2>/dev/null | tail -n 1 \
-        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
+        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
     printf '%s' "${db:-/var/lib/oceanmail-station/station.db}"
 }
 
