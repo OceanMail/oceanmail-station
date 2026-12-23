@@ -1641,7 +1641,7 @@ mod tests {
             .dial("TESTB", 1, Duration::from_millis(200))
             .await
             .unwrap();
-        assert_eq!(got, Dial::Failed);
+        assert!(matches!(got, Dial::Failed(_)), "{got:?}");
         assert_eq!(tnc.pending_inbound(), None, "the late link is not inbound");
         drop(tnc);
         let log = fake.await.unwrap();
