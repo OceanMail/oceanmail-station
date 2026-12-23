@@ -109,6 +109,47 @@ state_db() {
         | awk 'prev == "--state-db" { db = $0 } { prev = $0 } END { printf "%s", db }'
 }
 
+# Report `oceanmail-ocp state-check --state-db DB` (station #644, #733):
+# $1 the database, $2 the check's exit status, $3 its output. It gives one
+# line on the scheduler state and one on the airtime ledger, and exits 1
+# when either is refused, 2 when the database can't be opened. Unit tests:
+# tests/doctor_shell.rs.
+state_check_report() {
+    case "$2" in
+        0|1)
+            sched="$(printf '%s\n' "$3" | grep '^scheduler state ')"
+            airtime="$(printf '%s\n' "$3" | grep '^airtime: ')"
+            case "$sched" in
+                "scheduler state readable: "*) ok "OCP link scheduler ${sched#scheduler } ($1)" ;;
+                "scheduler state refused: "*)
+                    bad "OCP link scheduler state in $1 cannot be read back: automatic calls are off until it is repaired"
+                    hint "${sched#scheduler state refused: }; calls from peers are still answered"
+                    hint "restore $1 from a backup, or reset the call backoff (man 8 oceanmail-station-doctor)" ;;
+                *) bad "cannot check the OCP link's scheduler state in $1"
+                   hint "oceanmail-ocp state-check --state-db $1: $3" ;;
+            esac
+            case "$airtime" in
+                "airtime: refused ("*")")
+                    reason="${airtime#airtime: refused (}"
+                    bad "OCP link airtime ledger (ocp_airtime) in $1 is refused: the link does not start"
+                    hint "${reason%)}"
+                    hint "restore $1 from a backup, or move the ocp_airtime table aside (man 8 oceanmail-station-doctor)" ;;
+                "airtime: today unknown ("*")")
+                    reason="${airtime#airtime: today unknown (}"
+                    warn "OCP link airtime ledger in $1: today's totals do not read back; the link still starts and meters"
+                    hint "${reason%)}" ;;
+                "airtime: today "*|"airtime: none yet") ok "OCP link $airtime ($1)" ;;
+                *) bad "cannot check the OCP link's airtime ledger in $1"
+                   hint "oceanmail-ocp state-check --state-db $1: $3" ;;
+            esac ;;
+        2) bad "OCP link cannot open its --state-db $1: the link does not start"
+           hint "$3"
+           hint "check the path in OCP_OPTS ($OCP_DEFAULTS) and that the file exists" ;;
+        *) bad "cannot check the OCP link's scheduler state in $1"
+           hint "oceanmail-ocp state-check --state-db $1: $3" ;;
+    esac
+}
+
 # Read-only checks that the radio chain is wired together: rigctld answers,
 # Mercury listens, the OCP link holds its TNC connection. Nothing here keys the
 # transmitter or changes the radio's settings.
@@ -349,6 +390,7 @@ fi
 # Route admission (station #625, #644): with --state-db, a scheduler state
 # that can't be read back means the link places no calls of its own. It
 # still answers calls, so from outside it only looks as if nothing is sent.
+# An airtime ledger it refuses (station #733) stops the link's start.
 STATE_DB="$(state_db "$OCP_DEFAULTS")" || {
     bad "cannot split OCP_OPTS in $OCP_DEFAULTS into words (an unbalanced quote?): the scheduler state check is skipped"
     hint "fix the quoting in OCP_OPTS: the doctor cannot tell which --state-db (if any) oceanmail-ocp.service gets from it"
@@ -356,17 +398,7 @@ STATE_DB="$(state_db "$OCP_DEFAULTS")" || {
 }
 if [ -n "$STATE_DB" ]; then
     CHECK="$(oceanmail-ocp state-check --state-db "$STATE_DB" 2>&1)"
-    case $? in
-        0) ok "OCP link scheduler ${CHECK#scheduler } ($STATE_DB)" ;;
-        1) bad "OCP link scheduler state in $STATE_DB cannot be read back: automatic calls are off until it is repaired"
-           hint "${CHECK#scheduler state refused: }; calls from peers are still answered"
-           hint "restore $STATE_DB from a backup, or reset the call backoff (man 8 oceanmail-station-doctor)" ;;
-        2) bad "OCP link cannot open its --state-db $STATE_DB: the link does not start"
-           hint "$CHECK"
-           hint "check the path in OCP_OPTS ($OCP_DEFAULTS) and that the file exists" ;;
-        *) bad "cannot check the OCP link's scheduler state in $STATE_DB"
-           hint "oceanmail-ocp state-check --state-db $STATE_DB: $CHECK" ;;
-    esac
+    state_check_report "$STATE_DB" $? "$CHECK"
 fi
 LAST="$(journalctl -u oceanmail-ocp --no-pager -o cat 2>/dev/null | grep -E 'call [a-z0-9-]+: (rc=|no session)' | tail -n 1)"
 [ -z "$LAST" ] || case "$LAST" in

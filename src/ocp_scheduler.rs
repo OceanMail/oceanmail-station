@@ -27,9 +27,24 @@
 //! treated as empty. A database that can't be opened, or whose tables can't
 //! be made, is an error at start instead, as with `--approval-db`.
 //!
+//! Band 2 selection (#21, slice 3: #645): with `--state-db`, a call offers
+//! the items [`OcpScheduler::select_band2`] picks from the peer's queue,
+//! within the lease's payload grant less the teardown reserve. Each item's
+//! scope is its sender's Station account (Primary's D6 ruling on #21):
+//! [`SenderClass`] says how the daemon read the envelope, and
+//! [`band2_item`] makes the candidate. Its cost is an estimate from its
+//! size at `OCEANMAIL_BAND2_ESTIMATE_BPS` ([`estimated_airtime`]) until
+//! measured throughput is wired in (slice 4). Items not selected stay
+//! queued for the next call: there is no second queue. Every selection
+//! that charges a scope is saved before it returns, so a restart keeps the
+//! charges.
+//!
 //! The clock is the caller's monotonic `now` (time since the process
 //! started), as in [`crate::route_admission`].
 
+use crate::band2_fairness::{
+    AirtimeCost, Group, Item, ItemKind, Scope, Selection, SelectionPolicy,
+};
 use crate::ocp::session::{CallerReport, SessionEnd};
 use crate::ocp::wire::CustodyStatus;
 use crate::route_admission::{Admission, AttemptOutcome, AttemptPolicy};
@@ -190,6 +205,111 @@ impl OcpScheduler {
     }
 }
 
+/// The scope identity of every item with no Station account binding
+/// (D6): not an address, so it can't be any account's.
+pub const UNBOUND: &str = "(unbound)";
+
+/// How the daemon read a queued item's envelope, for its Band 2 scope
+/// (Primary's D6 ruling on #21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SenderClass {
+    /// The sender is an account of this Station (its domain is one of the
+    /// local mail domains): local work, one scope per account.
+    Local { account: String },
+    /// The sender belongs to another Station: relay work, one scope per
+    /// sending Station, by its mail domain.
+    Relay { domain: String },
+    /// No account binding: a null sender (`<>`), an envelope that is not a
+    /// mail item or can't be read now. One shared local scope, [`UNBOUND`].
+    Unbound,
+}
+
+impl SenderClass {
+    /// The fairness scope. Identities are compared lowercase, so one
+    /// account is one scope however its address is spelt.
+    pub fn scope(&self) -> Scope {
+        match self {
+            SenderClass::Local { account } => Scope {
+                group: Group::Local,
+                identity: account.to_ascii_lowercase(),
+            },
+            SenderClass::Relay { domain } => Scope {
+                group: Group::Relay,
+                identity: domain.to_ascii_lowercase(),
+            },
+            SenderClass::Unbound => Scope {
+                group: Group::Local,
+                identity: UNBOUND.to_string(),
+            },
+        }
+    }
+}
+
+/// The airtime `bytes` take at `bps` bits per second, rounded up to whole
+/// milliseconds. An estimate (`OCEANMAIL_BAND2_ESTIMATE_BPS`), never a
+/// measurement. `bps` is never 0 (the policy refuses it); 0 is read as 1.
+pub fn estimated_airtime(bytes: u64, bps: u64) -> Duration {
+    let bits = u128::from(bytes) * 8 * 1000;
+    let ms = bits.div_ceil(u128::from(bps.max(1)));
+    Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX))
+}
+
+/// One queued item as a Band 2 candidate. `name` is its queue file name
+/// (and id), `order` its place in the queue (oldest first). Each item is a
+/// whole message, so it is a `Body` of its own. Its cost is the estimate,
+/// but never more than `budget`: an item too big for one call's budget can
+/// still go, alone, when its scope is due, instead of waiting for ever.
+pub fn band2_item(
+    name: &str,
+    order: u32,
+    class: &SenderClass,
+    bytes: u64,
+    bps: u64,
+    budget: Duration,
+) -> Item {
+    Item {
+        id: name.to_string(),
+        scope: class.scope(),
+        message_id: name.to_string(),
+        kind: ItemKind::Body,
+        cost: AirtimeCost::Estimated(estimated_airtime(bytes, bps).min(budget)),
+        recipient_order: order,
+        important: false,
+        body_already_present: false,
+    }
+}
+
+impl OcpScheduler {
+    /// Pick this call's items from `candidates` within `budget`, charge the
+    /// scopes, and save the charges before returning. An error is a failed
+    /// save, or an unknown state: the caller then offers nothing this call
+    /// (the in-memory ledger keeps the charge, which errs toward a smaller
+    /// share, and the next save carries it).
+    pub fn select_band2(
+        &mut self,
+        policy: &SelectionPolicy,
+        now: Duration,
+        candidates: Vec<Item>,
+        budget: Duration,
+    ) -> Result<Selection, String> {
+        match self {
+            OcpScheduler::Unknown { reason } => Err(format!("state unknown ({reason})")),
+            OcpScheduler::Known(s) => s
+                .select_band2(policy, now, candidates, budget)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// `scope`'s decayed charge as of `now`; zero when the state is
+    /// unknown. Reads only.
+    pub fn band2_used(&self, scope: &Scope, now: Duration) -> Duration {
+        match self {
+            OcpScheduler::Known(s) => s.used(scope, now),
+            OcpScheduler::Unknown { .. } => Duration::ZERO,
+        }
+    }
+}
+
 /// What a read-only look at the scheduler store found (station #644,
 /// `oceanmail-ocp state-check`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +386,93 @@ fn stand_in_missing_tables(connection: &Connection) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Station #645: each sender class has its own scope, and one account
+    /// is one scope however it is spelt.
+    #[test]
+    fn band2_scopes_follow_the_sender() {
+        let local = SenderClass::Local {
+            account: "Crew@A.test".into(),
+        };
+        assert_eq!(
+            local.scope(),
+            Scope {
+                group: Group::Local,
+                identity: "crew@a.test".into()
+            }
+        );
+        assert_eq!(
+            SenderClass::Relay {
+                domain: "C.test".into()
+            }
+            .scope(),
+            Scope {
+                group: Group::Relay,
+                identity: "c.test".into()
+            }
+        );
+        let unbound = SenderClass::Unbound.scope();
+        assert_eq!(unbound.group, Group::Local);
+        assert_eq!(unbound.identity, UNBOUND);
+        assert!(!unbound.identity.contains('@'), "no account can be it");
+    }
+
+    #[test]
+    fn band2_cost_is_an_estimate_capped_at_the_budget() {
+        assert_eq!(estimated_airtime(125, 1000), Duration::from_secs(1));
+        // Rounded up to the next millisecond.
+        assert_eq!(estimated_airtime(1, 3), Duration::from_millis(2667));
+        assert_eq!(estimated_airtime(0, 1000), Duration::ZERO);
+        assert_eq!(estimated_airtime(1, 0), Duration::from_secs(8));
+        let class = SenderClass::Unbound;
+        let item = band2_item("n1", 7, &class, 1250, 1000, Duration::from_secs(60));
+        assert_eq!(item.id, "n1");
+        assert_eq!(item.recipient_order, 7);
+        assert_eq!(item.kind, ItemKind::Body);
+        assert_eq!(item.cost, AirtimeCost::Estimated(Duration::from_secs(10)));
+        // Too big for the whole budget: it costs the budget, so it can
+        // still go on its own.
+        let big = band2_item("n2", 0, &class, 1_000_000, 1000, Duration::from_secs(60));
+        assert_eq!(big.cost, AirtimeCost::Estimated(Duration::from_secs(60)));
+    }
+
+    /// The wrapper charges and saves through the durable store; an unknown
+    /// state selects nothing.
+    #[test]
+    fn band2_selection_is_charged_and_saved() {
+        let path = db("band2");
+        let mut s = OcpScheduler::open(&path, policy(), secs(0)).unwrap();
+        let class = SenderClass::Local {
+            account: "a1@a.test".into(),
+        };
+        let selection = s
+            .select_band2(
+                &SelectionPolicy::new(1, 1, 4).unwrap(),
+                secs(0),
+                vec![band2_item("n1", 0, &class, 125, 1000, secs(60))],
+                secs(60),
+            )
+            .unwrap();
+        assert_eq!(selection.selected, ["n1"]);
+        assert!(selection.any_estimated);
+        assert_eq!(s.band2_used(&class.scope(), secs(0)), secs(1));
+        drop(s);
+        let s = OcpScheduler::open(&path, policy(), secs(0)).unwrap();
+        assert_eq!(s.band2_used(&class.scope(), secs(0)), secs(1), "saved");
+        let mut unknown = OcpScheduler::Unknown {
+            reason: "test".into(),
+        };
+        assert!(unknown
+            .select_band2(
+                &SelectionPolicy::new(1, 1, 4).unwrap(),
+                secs(0),
+                Vec::new(),
+                secs(60)
+            )
+            .is_err());
+        assert_eq!(unknown.band2_used(&class.scope(), secs(0)), Duration::ZERO);
+        let _ = std::fs::remove_file(&path);
+    }
     use crate::ocp::session::CustodyEvent;
     use crate::ocp::session::PeerAuthStatus;
 

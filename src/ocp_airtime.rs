@@ -77,11 +77,12 @@ impl CallLease {
         self.dial_budget
     }
 
-    /// After `CONNECTED`, `elapsed` since [`Self::begin`]: whether a
-    /// session may start (`Payload` granted). False when the dial used up
-    /// the lease, or the clock went backwards (fail closed). The session
-    /// itself is never cut (D5), so no time limit is given back.
-    pub fn may_start_session(&mut self, elapsed: Duration) -> bool {
+    /// After `CONNECTED`, `elapsed` since [`Self::begin`]: the payload
+    /// time the lease grants the session (`Payload`), or `None` when no
+    /// session may start: the dial used up the lease, or the clock went
+    /// backwards (fail closed). Band 2 selects within this grant less the
+    /// teardown reserve (#645). The session itself is never cut (D5).
+    pub fn session_grant(&mut self, elapsed: Duration) -> Option<Duration> {
         let decision = self.controller.decide(
             elapsed,
             EligibleWork {
@@ -89,13 +90,13 @@ impl CallLease {
                 ..EligibleWork::default()
             },
         );
-        matches!(
-            decision,
+        match decision {
             Ok(Decision::Run {
                 work: Work::Payload,
-                ..
-            })
-        )
+                max_duration,
+            }) => Some(max_duration),
+            _ => None,
+        }
     }
 
     /// How far the call ran past its lease, `elapsed` since
@@ -208,8 +209,14 @@ impl AirtimeLedger {
         Self::with_connection(connection)
     }
 
-    /// [`Self::open`] on an open connection.
+    /// [`Self::open`] on an open connection. A table already there must be
+    /// one the ledger can use (`ledger_problem`); one that isn't stops the
+    /// open, as `CREATE TABLE IF NOT EXISTS` alone would keep it and every
+    /// later addition would fail (station #733).
     pub fn with_connection(connection: Connection) -> Result<Self, String> {
+        if let Some(reason) = ledger_problem(&connection)? {
+            return Err(format!("ocp_airtime: {reason}"));
+        }
         connection
             .execute_batch(CREATE)
             .map_err(|e| e.to_string())?;
@@ -248,6 +255,109 @@ impl AirtimeLedger {
     pub fn day(&self, day: i64) -> Result<DayAirtime, String> {
         day_in(&self.connection, day)
     }
+}
+
+/// Why an `ocp_airtime` already in `connection`'s database can't be the
+/// ledger, or `None` when there is none or it can: it must be a table with
+/// `utc_day` as its only primary key column, `placed_ms` and `answered_ms`,
+/// and no other column a row can't leave out. Reads only.
+fn ledger_problem(connection: &Connection) -> Result<Option<String>, String> {
+    let kind: Option<String> = connection
+        .query_row(
+            "SELECT type FROM sqlite_master WHERE name = 'ocp_airtime'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match kind.as_deref() {
+        None | Some("table") => {}
+        Some(other) => return Ok(Some(format!("a {other}, not a table"))),
+    }
+    let mut info = connection
+        .prepare("PRAGMA table_info(ocp_airtime)")
+        .map_err(|e| e.to_string())?;
+    let columns = info
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, Option<String>>(4)?.is_some(),
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| e.to_string())?;
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let keys: Vec<&str> = columns
+        .iter()
+        .filter(|c| c.3 > 0)
+        .map(|c| c.0.as_str())
+        .collect();
+    if keys != ["utc_day"] {
+        return Ok(Some(format!(
+            "primary key is ({}), not (utc_day)",
+            keys.join(", ")
+        )));
+    }
+    for want in ["placed_ms", "answered_ms"] {
+        if !columns.iter().any(|c| c.0 == want) {
+            return Ok(Some(format!("no {want} column")));
+        }
+    }
+    if let Some(c) = columns
+        .iter()
+        .find(|c| !["utc_day", "placed_ms", "answered_ms"].contains(&c.0.as_str()) && c.1 && !c.2)
+    {
+        return Ok(Some(format!("column {} is NOT NULL with no default", c.0)));
+    }
+    Ok(None)
+}
+
+/// What a read-only look at the airtime ledger found (station #733,
+/// `oceanmail-ocp state-check`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LedgerCheck {
+    /// The ledger reads: the given day's totals.
+    Readable(DayAirtime),
+    /// No `ocp_airtime` yet: the link makes it at start.
+    NoTable,
+    /// The link would not start on it: [`AirtimeLedger::open`] refuses it.
+    Refused { reason: String },
+    /// The link starts on it, but the day's row doesn't read back: the
+    /// start-up line says `today unknown`, as here (Codex P2 on #743).
+    DayUnreadable { reason: String },
+}
+
+/// Look at the airtime ledger in the database at `path` without changing
+/// it: opened read-only, nothing created. `day` is the UTC day to report.
+/// An error means the database can't be opened or read at all.
+pub fn check_ledger(path: &Path, day: i64) -> Result<LedgerCheck, String> {
+    use rusqlite::OpenFlags;
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let present: bool = connection
+        .query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'ocp_airtime'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !present {
+        return Ok(LedgerCheck::NoTable);
+    }
+    if let Some(reason) = ledger_problem(&connection)? {
+        return Ok(LedgerCheck::Refused { reason });
+    }
+    Ok(match day_in(&connection, day) {
+        Ok(d) => LedgerCheck::Readable(d),
+        Err(reason) => LedgerCheck::DayUnreadable { reason },
+    })
 }
 
 /// The totals for `day` in the ledger on `c`; zero when nothing was
@@ -376,21 +486,21 @@ mod tests {
     fn a_dial_inside_the_lease_leaves_the_rest_for_the_session() {
         let (mut l, _) = CallLease::begin(lease(600, 120));
         assert_eq!(l.dial_budget(), secs(600));
-        assert!(l.may_start_session(secs(90)));
+        assert_eq!(l.session_grant(secs(90)), Some(secs(510)));
     }
 
     #[test]
     fn a_dial_that_used_up_the_lease_starts_no_session() {
         let (mut l, _) = CallLease::begin(lease(600, 120));
-        assert!(!l.may_start_session(secs(600)));
+        assert_eq!(l.session_grant(secs(600)), None);
         let (mut l, _) = CallLease::begin(lease(600, 120));
-        assert!(!l.may_start_session(secs(700)));
+        assert_eq!(l.session_grant(secs(700)), None);
     }
 
     #[test]
     fn an_overrun_is_reported_not_hidden() {
         let (mut l, _) = CallLease::begin(lease(600, 120));
-        assert!(l.may_start_session(secs(30)));
+        assert!(l.session_grant(secs(30)).is_some());
         assert_eq!(l.overrun(secs(599)), None);
         assert_eq!(l.overrun(secs(600)), None);
         assert_eq!(l.overrun(secs(650)), Some(secs(50)));
@@ -479,6 +589,112 @@ mod tests {
                 answered: secs(5),
             }
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Station #733: the read-only check reads the day, reports a missing
+    /// table, refuses what the link's start refuses, and writes nothing.
+    #[test]
+    fn the_ledger_check_matches_the_start_and_writes_nothing() {
+        let path = db("check");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (x INTEGER)")
+            .unwrap();
+        assert_eq!(check_ledger(&path, 7), Ok(LedgerCheck::NoTable));
+        AirtimeLedger::open(&path)
+            .unwrap()
+            .add(7, Airtime::Answered, secs(5))
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            check_ledger(&path, 7),
+            Ok(LedgerCheck::Readable(DayAirtime {
+                placed: Duration::ZERO,
+                answered: secs(5),
+            }))
+        );
+        assert_eq!(
+            check_ledger(&path, 8),
+            Ok(LedgerCheck::Readable(DayAirtime::default()))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_file(&path);
+        assert!(check_ledger(&path, 7).is_err(), "no database");
+        assert!(!path.exists(), "the check made a database");
+    }
+
+    #[test]
+    fn a_foreign_table_is_refused_by_the_check_and_the_start() {
+        let cases = [
+            (
+                "CREATE TABLE ocp_airtime (utc_day INTEGER PRIMARY KEY, placed_ms INTEGER)",
+                "no answered_ms column",
+            ),
+            (
+                "CREATE TABLE ocp_airtime (day INTEGER PRIMARY KEY, placed_ms, answered_ms)",
+                "primary key is (day), not (utc_day)",
+            ),
+            (
+                "CREATE TABLE ocp_airtime (utc_day, placed_ms, answered_ms)",
+                "primary key is (), not (utc_day)",
+            ),
+            (
+                "CREATE TABLE ocp_airtime (utc_day INTEGER PRIMARY KEY, placed_ms, \
+                 answered_ms, peer TEXT NOT NULL)",
+                "column peer is NOT NULL with no default",
+            ),
+            (
+                "CREATE TABLE t (x); CREATE VIEW ocp_airtime AS SELECT x FROM t",
+                "a view, not a table",
+            ),
+        ];
+        for (ddl, why) in cases {
+            let path = db("foreign");
+            Connection::open(&path).unwrap().execute_batch(ddl).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(
+                check_ledger(&path, 7),
+                Ok(LedgerCheck::Refused { reason: why.into() }),
+                "{ddl}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{ddl}");
+            assert_eq!(
+                AirtimeLedger::open(&path).unwrap_err(),
+                format!("ocp_airtime: {why}")
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+        // Extra columns a row can leave out are fine.
+        let path = db("extra");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE ocp_airtime (utc_day INTEGER PRIMARY KEY, \
+                 placed_ms INTEGER NOT NULL DEFAULT 0, answered_ms INTEGER NOT NULL DEFAULT 0, \
+                 note TEXT, kept INTEGER NOT NULL DEFAULT 1)",
+            )
+            .unwrap();
+        AirtimeLedger::open(&path)
+            .unwrap()
+            .add(7, Airtime::Placed, secs(1))
+            .unwrap();
+        assert!(matches!(
+            check_ledger(&path, 7),
+            Ok(LedgerCheck::Readable(_))
+        ));
+        // A row that doesn't read back.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("UPDATE ocp_airtime SET placed_ms = 'x'")
+            .unwrap();
+        assert!(matches!(
+            check_ledger(&path, 7),
+            Ok(LedgerCheck::DayUnreadable { .. })
+        ));
+        // The link still opens it, as the check says; only the day is
+        // unknown.
+        assert!(AirtimeLedger::open(&path).unwrap().day(7).is_err());
         let _ = std::fs::remove_file(&path);
     }
 }

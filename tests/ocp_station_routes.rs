@@ -68,7 +68,8 @@ fn spawn_with(
         .env_remove("OCEANMAIL_ROUTE_BACKOFF_BASE_SECS")
         .env_remove("OCEANMAIL_ROUTE_BACKOFF_CAP_SECS")
         .env_remove("OCEANMAIL_LEASE_SECS")
-        .env_remove("OCEANMAIL_LEASE_CONTROL_CAP_SECS");
+        .env_remove("OCEANMAIL_LEASE_CONTROL_CAP_SECS")
+        .env_remove("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS");
     for (k, v) in env {
         cmd = cmd.env(k, v);
     }
@@ -323,6 +324,8 @@ fn a_dial_stops_when_it_has_used_up_the_lease() {
         &[
             ("OCEANMAIL_LEASE_SECS", "1"),
             ("OCEANMAIL_LEASE_CONTROL_CAP_SECS", "1"),
+            // The reserve must be shorter than the lease (#645).
+            ("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS", "0"),
         ],
     );
     assert!(tnc.first_connect(Duration::from_secs(10)), "{}", s.log());
@@ -377,7 +380,8 @@ fn state_check_reports_a_damaged_store_without_changing_it() {
         check(&db),
         (
             Some(0),
-            "scheduler state readable: 0 peer(s) on record, 0 backing off".into()
+            "scheduler state readable: 0 peer(s) on record, 0 backing off\nairtime: none yet"
+                .into()
         )
     );
     c.execute(
@@ -400,5 +404,97 @@ fn state_check_reports_a_damaged_store_without_changing_it() {
         "the damaged row is left for the administrator"
     );
     drop(c);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Station #733: `state-check` also reports the airtime ledger, read-only:
+/// today's totals, none yet, or refused (exit 1) for a table the link would
+/// not start on. The database file's bytes don't change.
+#[test]
+fn state_check_reports_the_airtime_ledger_without_changing_it() {
+    let root = spool("ledger");
+    let db = root.join("station.db");
+    let check = |db: &Path| {
+        let before = std::fs::read(db).unwrap();
+        let out = Command::new(BIN)
+            .args(["state-check", "--state-db"])
+            .arg(db)
+            .output()
+            .unwrap();
+        assert_eq!(std::fs::read(db).unwrap(), before, "the check wrote");
+        let lines = String::from_utf8_lossy(&out.stdout).to_string();
+        let airtime = lines
+            .lines()
+            .find(|l| l.starts_with("airtime: "))
+            .unwrap_or_default()
+            .to_string();
+        (out.status.code(), airtime, lines)
+    };
+
+    // No table: none yet (scheduler tables there or not).
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated (x)")
+        .unwrap();
+    let (code, airtime, all) = check(&db);
+    assert_eq!(
+        (code, airtime.as_str()),
+        (Some(0), "airtime: none yet"),
+        "{all}"
+    );
+    assert!(
+        all.starts_with("scheduler state readable: none stored yet\n"),
+        "{all}"
+    );
+
+    // A readable ledger: today's totals.
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        / 86_400;
+    oceanmail_station::ocp_airtime::AirtimeLedger::open(&db)
+        .unwrap()
+        .add(
+            today,
+            oceanmail_station::ocp_airtime::Airtime::Placed,
+            Duration::from_secs(42),
+        )
+        .unwrap();
+    let (code, airtime, all) = check(&db);
+    assert_eq!(
+        (code, airtime.as_str()),
+        (Some(0), "airtime: today placed 42s, answered 0s"),
+        "{all}"
+    );
+
+    // Wrong columns: refused, and the link does not start on it.
+    let bad = root.join("bad.db");
+    rusqlite::Connection::open(&bad)
+        .unwrap()
+        .execute_batch("CREATE TABLE ocp_airtime (utc_day INTEGER PRIMARY KEY, seconds INTEGER)")
+        .unwrap();
+    let (code, airtime, all) = check(&bad);
+    assert_eq!(code, Some(1), "{all}");
+    assert_eq!(airtime, "airtime: refused (no placed_ms column)", "{all}");
+    assert!(
+        all.starts_with("scheduler state readable: none stored yet\n"),
+        "{all}"
+    );
+    let tnc = fake_tnc();
+    let mut s = spawn(&root, tnc.port, Some(&bad));
+    let end = Instant::now() + Duration::from_secs(20);
+    while s.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the link started:\n{}", s.log());
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!s.child.try_wait().unwrap().unwrap().success());
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        s.log().contains("ocp_airtime: no placed_ms column"),
+        "{}",
+        s.log()
+    );
+    drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }

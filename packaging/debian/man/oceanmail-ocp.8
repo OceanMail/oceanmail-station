@@ -134,12 +134,20 @@ Say whether the scheduler state that
 .B station \-\-state-db
 keeps in
 .I PATH
-reads back, in one line on standard output.
+reads back, in one line on standard output, then its airtime ledger in a
+second:
+.BI "airtime: today placed " N "s, answered " N s,
+.BR "airtime: none yet" ,
+.BI "airtime: today unknown (" REASON )
+(the link starts, but today's row does not read back), or
+.BI "airtime: refused (" REASON ) \fR.
 The database is opened read-only and nothing is created or changed.
-Exits 0 when it reads back (or none is stored yet), 1 when it cannot be
-read back, so
+Exits 0 when both read back (or none is stored yet), 1 when the scheduler
+state cannot be read back, so
 .B station
-places no calls of its own, and 2 when the database cannot be opened.
+places no calls of its own, or the ledger is refused, so
+.B station
+does not start, and 2 when the database cannot be opened.
 .BR oceanmail-station-doctor (8)
 runs it.
 .TP
