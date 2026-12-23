@@ -193,3 +193,66 @@ fn a_failed_dial_is_charged_its_keydowns() {
     let (placed, _) = airtime(&db);
     assert!((750..1500).contains(&placed), "{placed} ms placed");
 }
+
+/// A call from a peer the station does not know: it is disconnected at
+/// once, so the station's own teardown (`DISCONNECT`, then the TNC's
+/// `DISCONNECTED`) is all there is.
+fn unknown_caller_connects(ctl: &mut TcpStream, tnc: &FakeTnc, s: &Station) {
+    ctl.write_all(b"CONNECTED peerx testa 2300\r").unwrap();
+    assert!(
+        tnc.wait_line("DISCONNECT", Duration::from_secs(10)),
+        "{}",
+        s.log()
+    );
+}
+
+/// The charge is the link's count at its `DISCONNECTED`, read after the
+/// teardown: a keydown between our `DISCONNECT` and the TNC's
+/// `DISCONNECTED` is in it (#752 review B1).
+#[test]
+fn a_keydown_during_the_teardown_is_charged() {
+    let root = spool("teardown", false);
+    let db = root.join("station.db");
+    let tnc = FakeTnc::setup().hold_disconnect().start();
+    let s = spawn(&root, tnc.port, &[]);
+    let mut ctl = control(&tnc, &s);
+    unknown_caller_connects(&mut ctl, &tnc, &s);
+    key(&mut ctl, 800);
+    ctl.write_all(b"DISCONNECTED\r").unwrap();
+    assert!(
+        s.wait_log(
+            "airtime: answered peerx 0s measured TX (1 keydown(s), ",
+            Duration::from_secs(15)
+        ),
+        "{}",
+        s.log()
+    );
+    let (_, answered) = airtime(&db);
+    assert!((750..1500).contains(&answered), "{answered} ms answered");
+}
+
+/// Without a `DISCONNECTED` (the TNC's control port closes during the
+/// teardown) the count starts again, and the reading from before the
+/// teardown stands (#752 review B1).
+#[test]
+fn without_a_disconnected_the_reading_before_the_teardown_stands() {
+    let root = spool("no-disc", false);
+    let db = root.join("station.db");
+    let tnc = FakeTnc::setup().hold_disconnect().start();
+    let s = spawn(&root, tnc.port, &[]);
+    let mut ctl = control(&tnc, &s);
+    // Our ACCEPT, then the link, then the TNC goes away mid-teardown.
+    key(&mut ctl, 600);
+    unknown_caller_connects(&mut ctl, &tnc, &s);
+    ctl.shutdown(std::net::Shutdown::Both).unwrap();
+    assert!(
+        s.wait_log(
+            "airtime: answered peerx 0s measured TX (1 keydown(s), ",
+            Duration::from_secs(15)
+        ),
+        "{}",
+        s.log()
+    );
+    let (_, answered) = airtime(&db);
+    assert!((550..1200).contains(&answered), "{answered} ms answered");
+}
