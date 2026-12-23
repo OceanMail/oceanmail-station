@@ -8,176 +8,27 @@
 //! over. The sender records the refusals, keeps the refused items queued and
 //! offers them again on its next call, as `docs/OCP_RUST.md` says.
 //! No modem, no radio: INTEGRATION evidence only.
+mod support;
+
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
     path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
-const BIN: &str = env!("CARGO_BIN_EXE_oceanmail-ocp");
+use support::{mercury_pair, Spawn, Station};
 
-/// One Station's end of the fake Mercury pair: its control writer and its
-/// newest idle data connection.
-#[derive(Default)]
-struct Side {
-    ctl: Option<TcpStream>,
-    data: Option<TcpStream>,
+/// The spool and its record files of a Station from [`spawn`].
+trait Spooled {
+    fn spool(&self) -> PathBuf;
+    fn records(&self, name: &str) -> Vec<serde_json::Value>;
+    fn names(&self, dir: &str, peer: &str) -> Vec<String>;
 }
 
-/// The two data connections of the link in progress, if any.
-type Live = Arc<Mutex<Option<(TcpStream, TcpStream)>>>;
-
-/// Two fake Mercury TNCs joined back to back: a `CONNECT` on one side
-/// answers `CONNECTED` on both and joins their data connections; a
-/// `DISCONNECT` on either ends the link and answers `DISCONNECTED` on both.
-/// Bytes a side writes are reported to it as `BUFFER n` then `BUFFER 0`, so
-/// a Station's teardown sees its buffer drain and does not wait out its
-/// drain limit. Returns each side's control port (data port = control + 1).
-fn mercury_pair() -> [u16; 2] {
-    let sides: Arc<[Mutex<Side>; 2]> = Arc::new([Mutex::default(), Mutex::default()]);
-    let live: Live = Arc::new(Mutex::new(None));
-    let mut ports = [0u16; 2];
-    for (i, port) in ports.iter_mut().enumerate() {
-        let (ctl, data) = loop {
-            let ctl = TcpListener::bind("127.0.0.1:0").unwrap();
-            let p = ctl.local_addr().unwrap().port();
-            if let Some(next) = p.checked_add(1) {
-                if let Ok(data) = TcpListener::bind(("127.0.0.1", next)) {
-                    break (ctl, data);
-                }
-            }
-        };
-        *port = ctl.local_addr().unwrap().port();
-        let s = sides.clone();
-        thread::spawn(move || {
-            for d in data.incoming().flatten() {
-                s[i].lock().unwrap().data = Some(d);
-            }
-        });
-        let (s, live) = (sides.clone(), live.clone());
-        thread::spawn(move || {
-            for c in ctl.incoming().flatten() {
-                s[i].lock().unwrap().ctl = Some(c.try_clone().unwrap());
-                let (s, live) = (s.clone(), live.clone());
-                thread::spawn(move || control(i, c, s, live));
-            }
-        });
-    }
-    ports
-}
-
-fn say(sides: &[Mutex<Side>; 2], i: usize, line: &str) {
-    if let Some(c) = sides[i].lock().unwrap().ctl.as_mut() {
-        let _ = c.write_all(format!("{line}\r").as_bytes());
-    }
-}
-
-/// Side `i`'s control connection: act on the commands its Station sends.
-fn control(i: usize, c: TcpStream, sides: Arc<[Mutex<Side>; 2]>, live: Live) {
-    let mut r = BufReader::new(c);
-    let mut buf = Vec::new();
-    while r
-        .read_until(b'\r', &mut buf)
-        .map(|n| n > 0)
-        .unwrap_or(false)
-    {
-        let line = String::from_utf8_lossy(&buf).trim().to_string();
-        buf.clear();
-        if let Some(rest) = line.strip_prefix("CONNECT ") {
-            // Wait for both Stations' data connections (each reopens its
-            // own after a session).
-            let t0 = Instant::now();
-            let pair = loop {
-                let a = sides[i].lock().unwrap().data.take();
-                let b = sides[1 - i].lock().unwrap().data.take();
-                match (a, b) {
-                    (Some(a), Some(b)) => break Some((a, b)),
-                    (a, b) => {
-                        if let Some(a) = a {
-                            sides[i].lock().unwrap().data = Some(a);
-                        }
-                        if let Some(b) = b {
-                            sides[1 - i].lock().unwrap().data = Some(b);
-                        }
-                        if t0.elapsed() > Duration::from_secs(10) {
-                            break None;
-                        }
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            };
-            let Some((a, b)) = pair else {
-                say(&sides, i, "DISCONNECTED");
-                continue;
-            };
-            *live.lock().unwrap() = Some((a.try_clone().unwrap(), b.try_clone().unwrap()));
-            say(&sides, i, &format!("CONNECTED {rest} 2300"));
-            say(&sides, 1 - i, &format!("CONNECTED {rest} 2300"));
-            pump(
-                a.try_clone().unwrap(),
-                b.try_clone().unwrap(),
-                i,
-                sides.clone(),
-            );
-            pump(b, a, 1 - i, sides.clone());
-        } else if line == "DISCONNECT" {
-            if let Some((a, b)) = live.lock().unwrap().take() {
-                let _ = a.shutdown(Shutdown::Both);
-                let _ = b.shutdown(Shutdown::Both);
-                say(&sides, 1 - i, "DISCONNECTED");
-            }
-            say(&sides, i, "DISCONNECTED");
-        }
-    }
-}
-
-/// Copy what side `from` writes to the other side, reporting each chunk to
-/// side `from` as a buffer that fills and drains.
-fn pump(mut src: TcpStream, mut dst: TcpStream, from: usize, sides: Arc<[Mutex<Side>; 2]>) {
-    thread::spawn(move || {
-        let mut chunk = [0u8; 4096];
-        loop {
-            match src.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if dst.write_all(&chunk[..n]).is_err() {
-                        break;
-                    }
-                    say(&sides, from, &format!("BUFFER {n}"));
-                    say(&sides, from, "BUFFER 0");
-                }
-            }
-        }
-    });
-}
-
-struct Station {
-    child: Child,
-    root: PathBuf,
-}
-
-impl Drop for Station {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-}
-
-impl Station {
+impl Spooled for Station {
     fn spool(&self) -> PathBuf {
-        self.root.join("spool")
-    }
-
-    fn log(&self) -> String {
-        fs::read_to_string(self.root.join("station.log")).unwrap_or_default()
+        self.root().join("spool")
     }
 
     /// The JSON lines of `state/NAME`.
@@ -226,24 +77,14 @@ fn spawn(tag: &str, mycall: &str, peer: &str, port: u16, poll_s: u32) -> Station
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&sendmail, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let child = Command::new(BIN)
-        .args(["station", "--spool"])
-        .arg(root.join("spool"))
-        .args(["--mycall", mycall, "--tnc-port"])
-        .arg(port.to_string())
+    Spawn::station(&root.join("spool"), mycall, port)
         .args(["--poll-s", &poll_s.to_string(), "--pull-s", "0"])
         .args(["--connect-attempts", "1", "--stop-grace-s", "1"])
         .arg("--sendmail")
         .arg(&sendmail)
         .args(["--peer-auth", "off", "--accept-rcpt-domains", "*"])
-        .env("OCEANMAIL_LAB_MODE", "1")
-        .env_remove("OCEANMAIL_TNC_HOST")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(root.join("station.log")).unwrap())
+        .owns_root(&root)
         .spawn()
-        .unwrap();
-    Station { child, root }
 }
 
 /// Wait up to 60 s for `done`, then fail with both Stations' logs.
@@ -344,7 +185,7 @@ fn unreadable_items_get_custody_2_and_a_refusal_record_between_two_stations() {
     assert_eq!(statuses, [0, 2, 2, 2], "{given:?}");
 
     // Only the readable item reaches the (fake) sendmail.
-    let handed = receiver.root.join("handed");
+    let handed = receiver.root().join("handed");
     wait_for("the readable item handed over", &sender, &receiver, || {
         fs::read_dir(&handed).map(|d| d.count()).unwrap_or(0) >= 1
     });

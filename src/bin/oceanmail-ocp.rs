@@ -190,6 +190,7 @@ use oceanmail_station::ocp::{
 };
 use oceanmail_station::ocp_airtime::{
     check_ledger, utc_day, Airtime, AirtimeLedger, CallLease, LedgerCheck, DIAL_ATTEMPT_LIMIT,
+    KEEP_DAYS,
 };
 use oceanmail_station::ocp_scheduler::{
     band2_item, check_store, CallGate, CallOutcome, OcpScheduler, SenderClass, StoreCheck,
@@ -5156,6 +5157,16 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
     };
     let policy = StationPolicy::from_env().map_err(|e| format!("station policy: {e}"))?;
     let ledger = AirtimeLedger::open(Path::new(db)).map_err(|e| format!("--state-db {db}: {e}"))?;
+    // Station #734: the ledger keeps KEEP_DAYS days before today. A failed
+    // prune is logged; the link still meters.
+    match ledger.prune(today_utc()) {
+        Ok(0) => {}
+        Ok(n) => log(
+            "station",
+            &format!("airtime: pruned {n} day(s) older than {KEEP_DAYS} days"),
+        ),
+        Err(e) => log("station", &format!("airtime: prune failed ({e})")),
+    }
     let today = ledger
         .day(today_utc())
         .map(|d| d.summary())
