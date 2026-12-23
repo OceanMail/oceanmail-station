@@ -4554,11 +4554,13 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 &peer,
                                 Spent::with_tx(placed, *tx),
                             ),
+                            // A failed control write: the dial's count, read
+                            // before it, is kept (station #754).
                             Err(_) => meter(
                                 airtime.as_ref(),
                                 Airtime::Placed,
                                 &peer,
-                                Spent::since(placed),
+                                Spent::with_tx(placed, t.dial_error_tx().unwrap_or_default()),
                             ),
                             Ok(tnc::Dial::Connected | tnc::Dial::Inbound(_)) => {}
                         }
