@@ -315,6 +315,28 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
   stay until purge (station #138, below); the device no longer sees them in
   `GET /api/v1/devices/self/accounts`, and adding a grant for a departed
   account answers 409 `account_departed` after the credential check.
+- **From the departure time no new mail is taken aboard for the account**
+  (owner ruling Q75, station #725), until a restore. Mail already in the
+  mailbox stays for the grace, and mail it queued before the departure keeps
+  draining. Two ways in are checked:
+  - Mail from another Station or the Server, received by `oceanmail-ocp
+    station` with `--state-db` (the Station database): the account's
+    recipient is left out of the hand-off to Postfix and recorded as
+    `recipients_dropped` with reason `account has left this Station`; the
+    item's other recipients still get it, and an item for that account
+    alone is set aside. Relay mail for other Stations is not checked. If the
+    departures can't be read, the item waits and is handed over on a later
+    pass, never dropped or recorded as delivered. See `docs/OCP_RUST.md`.
+  - Mail from someone on this Station (SMTP submission): the recipient is
+    refused at `RCPT` with a text that says the person has left this
+    Station, and the message's other recipients are not affected. See
+    `docs/STATION_STATUS_API.md`. The ruling is that this mail goes to the
+    person's Server mailbox by way of the Wharf copy, which the Station
+    can't send yet. The refusal is a stopgap so the sender knows, and the
+    work that adds the Wharf copy must remove it.
+  The Station does not yet send the departure notice to the Wharf
+  (`docs/STATION_WHARF_CONTRACT.md` section 4), so the Server keeps queueing
+  mail for the account; these checks are the only guard.
 - A departure can be changed or cancelled only before it passes (ADR-015 §5).
   After that both answer 409 `departure_passed`, and the account is brought
   back with a restore instead (below).
@@ -416,7 +438,9 @@ every restore is logged in `device_events`.
 
 - A restore removes the departure. The account's grants were never removed
   before purge, so every device that held one is authorized again at once,
-  with the same token. Nothing else changes, and no grant is created.
+  with the same token, and new mail for the account is delivered again
+  (station #725). Mail left out or refused while it was away is not
+  brought back. Nothing else changes, and no grant is created.
 - The holder route asks for the mail credential, not a grant: after the
   departure the account's grants authorize nothing, and the credential is
   the authority (ADR-013 §4). Any paired device with the password may

@@ -78,6 +78,28 @@ read, the answer is `DUNNO`, as when the Station is down. The account is matched
 hand the login over in the same form the departure was set for (for example,
 all lowercase).
 
+**Recipients who have left (owner ruling Q75, station #725).** At `RCPT`, a
+recipient that names an account on this Station whose departure time has
+passed is refused, until a restore removes the departure:
+`action=550 5.2.1 This person has left this Station and no longer gets mail here`.
+The other recipients of the same message are not affected. A recipient names
+an account here when its domain is the Station's mail domain (`mail_domain=`
+in `station.conf`, read once at start from `OCEANMAIL_STATION_CONF`, default
+`/etc/oceanmail/station.conf`); the account is the local part up to the first
+`+`, lowercased, compared without case. Recipients in other domains are relay
+traffic and are not checked. Without a mail domain in `station.conf` the
+recipient check is off, and the start-up log says so. If the departures can't
+be read, a recipient here is deferred
+(`action=451 4.3.0 Cannot check this recipient on this Station now; try again later`):
+the client tries again, and the mail is neither delivered nor lost. When the
+Station is down, Postfix's `default_action=DUNNO` applies, as for the rest of
+the policy service.
+
+This refusal is a stopgap. The ruling is that mail for a person who has left
+goes to their Server mailbox by way of the Wharf copy, which this Station can't
+send yet. The work that adds the Wharf copy must remove this refusal. Mail
+injected locally with `sendmail` does not pass `smtpd` and is not checked.
+
 Socket directory (the Debian package creates it when Postfix is installed):
 `install -d -o oceanmail -g postfix -m 2750 /var/spool/postfix/oceanmail`.
 The setgid bit gives the socket group `postfix`; the Station sets mode 0660.
@@ -86,6 +108,8 @@ it. Postfix side:
 
 ```
 smtpd_sasl_auth_enable = yes
+smtpd_recipient_restrictions =
+    check_policy_service { unix:oceanmail/policy, default_action=DUNNO }
 smtpd_end_of_data_restrictions =
     check_policy_service { unix:oceanmail/policy, default_action=DUNNO }
 ```

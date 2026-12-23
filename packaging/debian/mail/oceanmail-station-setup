@@ -306,8 +306,9 @@ DOVECOT
         "$dom_re" >"$SENDER_LOGINS"
     # Every SMTP client must authenticate (packaging/README.md): no
     # permit_mynetworks anywhere. The policy service records the account
-    # (ADR-013 section 5); default_action=DUNNO keeps mail flowing while the
-    # Station service is down.
+    # (ADR-013 section 5) and, at RCPT, refuses a recipient here who has
+    # left this Station (station #725); default_action=DUNNO keeps mail
+    # flowing while the Station service is down.
     postconf -e \
         'smtpd_sasl_type = dovecot' \
         'smtpd_sasl_path = private/auth' \
@@ -316,6 +317,7 @@ DOVECOT
         'smtpd_relay_restrictions = permit_sasl_authenticated, reject' \
         "smtpd_sender_login_maps = regexp:$SENDER_LOGINS" \
         'smtpd_sender_restrictions = reject_sender_login_mismatch' \
+        'smtpd_recipient_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }' \
         'smtpd_end_of_data_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }'
     postconf -M 'submission/inet=127.0.0.1:submission inet n - n - - smtpd'
     postconf -P '127.0.0.1:submission/inet/syslog_name=postfix/submission'
@@ -330,6 +332,7 @@ elif [ "$SUBMISSION" = no ]; then
         smtpd_relay_restrictions \
         smtpd_sender_login_maps \
         smtpd_sender_restrictions \
+        smtpd_recipient_restrictions \
         smtpd_end_of_data_restrictions
     if [ -n "$(postconf -M 127.0.0.1:submission/inet 2>/dev/null)" ]; then
         postconf -MX 127.0.0.1:submission/inet
