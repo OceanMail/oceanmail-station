@@ -165,6 +165,9 @@ pub fn split_by_utc_day(end_unix_ms: i64, spent: Duration) -> Vec<(i64, Duration
 #[derive(Debug)]
 pub struct AirtimeLedger {
     connection: Connection,
+    /// The day the ledger was last pruned for ([`Self::prune`]); `None`
+    /// before the first prune.
+    pruned_for: std::cell::Cell<Option<i64>>,
 }
 
 const CREATE: &str = "CREATE TABLE IF NOT EXISTS ocp_airtime (
@@ -172,6 +175,21 @@ const CREATE: &str = "CREATE TABLE IF NOT EXISTS ocp_airtime (
     placed_ms INTEGER NOT NULL DEFAULT 0,
     answered_ms INTEGER NOT NULL DEFAULT 0
 )";
+
+/// UTC days of airtime the ledger keeps before today (station #734): a
+/// year plus margin, so a day can be compared with the same day a year
+/// earlier. Rows older than that are deleted.
+pub const KEEP_DAYS: i64 = 400;
+
+/// Delete the rows older than [`KEEP_DAYS`] before `today`, and say how
+/// many went.
+fn prune_in(c: &Connection, today: i64) -> Result<usize, String> {
+    c.execute(
+        "DELETE FROM ocp_airtime WHERE utc_day < ?1",
+        params![today.saturating_sub(KEEP_DAYS)],
+    )
+    .map_err(|e| e.to_string())
+}
 
 fn millis(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
@@ -220,7 +238,10 @@ impl AirtimeLedger {
         connection
             .execute_batch(CREATE)
             .map_err(|e| e.to_string())?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            pruned_for: std::cell::Cell::new(None),
+        })
     }
 
     /// Add `spent` to `day` on the `kind` side, saved before returning,
@@ -240,6 +261,7 @@ impl AirtimeLedger {
         spent: Duration,
     ) -> Result<DayAirtime, String> {
         let parts = split_by_utc_day(end_unix_ms, spent);
+        let today = end_unix_ms.div_euclid(DAY_MS);
         let tx = self
             .connection
             .unchecked_transaction()
@@ -247,8 +269,27 @@ impl AirtimeLedger {
         for (day, part) in &parts {
             add_in(&tx, *day, kind, *part)?;
         }
+        // The first addition of a new UTC day also prunes, in the same
+        // transaction (station #734).
+        let new_day = self.pruned_for.get().is_none_or(|d| d < today);
+        if new_day {
+            prune_in(&tx, today)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
-        self.day(end_unix_ms.div_euclid(DAY_MS))
+        if new_day {
+            self.pruned_for.set(Some(today));
+        }
+        self.day(today)
+    }
+
+    /// Delete the rows older than [`KEEP_DAYS`] before `today` (station
+    /// #734), in its own transaction, and say how many went. The link does
+    /// this when it opens the ledger; [`Self::add_ending`] does it again on
+    /// the first addition of each new UTC day.
+    pub fn prune(&self, today: i64) -> Result<usize, String> {
+        let n = prune_in(&self.connection, today)?;
+        self.pruned_for.set(Some(today));
+        Ok(n)
     }
 
     /// The totals for `day`; zero when nothing was recorded.
@@ -474,6 +515,53 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    /// Station #734: rows older than KEEP_DAYS before today are pruned at
+    /// open and on the first addition of each new day; the rest stay,
+    /// across a restart.
+    #[test]
+    fn old_days_are_pruned_and_the_rest_kept() {
+        let path = db("prune");
+        let today: i64 = 20_500;
+        let days = |l: &AirtimeLedger| -> Vec<i64> {
+            let mut st = l
+                .connection
+                .prepare("SELECT utc_day FROM ocp_airtime ORDER BY utc_day")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let l = AirtimeLedger::open(&path).unwrap();
+        for d in [today - 401, today - 400, today - 399, today] {
+            add_in(&l.connection, d, Airtime::Placed, secs(5)).unwrap();
+        }
+        // At open: -401 goes; -400 and today stay.
+        assert_eq!(l.prune(today).unwrap(), 1);
+        assert_eq!(days(&l), [today - 400, today - 399, today]);
+        // Nothing old: a no-op.
+        assert_eq!(l.prune(today).unwrap(), 0);
+        // Later the same day: no prune with the addition.
+        add_in(&l.connection, today - 500, Airtime::Placed, secs(1)).unwrap();
+        l.add_ending(today * DAY_MS + 1000, Airtime::Answered, secs(1))
+            .unwrap();
+        assert!(days(&l).contains(&(today - 500)), "same day: no prune");
+        // The first addition of the next day prunes, in its transaction.
+        let next = (today + 1) * DAY_MS + 5000;
+        let d = l.add_ending(next, Airtime::Placed, secs(2)).unwrap();
+        assert_eq!(d.placed, secs(2));
+        // -400 is now 401 days before the new day: it goes too.
+        assert_eq!(days(&l), [today - 399, today, today + 1]);
+        drop(l);
+        // A restart keeps what was kept.
+        let l = AirtimeLedger::open(&path).unwrap();
+        assert_eq!(l.prune(today + 1).unwrap(), 0);
+        assert_eq!(days(&l), [today - 399, today, today + 1]);
+        assert_eq!(l.day(today).unwrap().placed, secs(5));
+        drop(l);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
