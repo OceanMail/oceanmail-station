@@ -519,6 +519,20 @@ With `--state-db PATH`, each call the Station places also holds one lease (slice
 
 Tests: `tests/ocp_station_routes.rs` (real process, fake TNC): a failed dial and an answered session are metered and a restart starts from the day's totals; with a 1 s lease and 3 attempts, the dial stops after the first attempt, no session runs and the peer backs off; without `--state-db` nothing is metered. `ocp_airtime`'s unit tests cover the lease grants, the overrun, the ledger and its check (each case compares the database's bytes before and after). `state_check_reports_the_airtime_ledger_without_changing_it` runs the real `state-check` on a readable ledger, no table and wrong columns, and the link on the wrong columns (it does not start); `tests/doctor_shell.rs` runs the doctor's `state_check_report` on each line.
 
+## Band 2 selection (station #645)
+
+With `--state-db PATH`, a call the Station places offers the items Band 2 fairness picks from the peer's queue, not simply the oldest (slice 3 of #21, ADR-008, Primary's D6 ruling).
+
+- The budget is the lease's payload time after the dial, less `OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS` (default 30 s). At most `OCEANMAIL_BAND2_MAX_TURNS` items (default 16) go in one call.
+- Each queued item belongs to its sender's account: a sender in one of the local mail domains (`--local-domains` or `station.conf`) is that account's own share; mail from any other sender is relay work, shared per sending domain, against the crew's mail by `OCEANMAIL_BAND2_LOCAL_WEIGHT` and `OCEANMAIL_BAND2_RELAY_WEIGHT`. Mail with a null sender, from a local domain with `%` or `!` in the local part (routed on elsewhere), or an item whose envelope can't be read, shares one `(unbound)` scope. Only each item's envelope is read for this (its first bytes; a version 2 body is never decompressed), and its size comes from the file.
+- An item's airtime is estimated from its size at `OCEANMAIL_BAND2_ESTIMATE_BPS` (default 1000 bit/s) until measured throughput is used. An item too big for a whole call still goes, alone, when its account is due.
+- The charges are saved in the `scheduler_fairness_usage` table before the OFFER, so a restart keeps them. An item is charged when it is picked, whether or not the transfer completes, and its charge starts to decay only after the items picked up to it would have taken their estimated airtime, so back-to-back calls still alternate between accounts with a backlog: the ledger is the airtime given out, not airtime served (until measured throughput, slice 4). The budget is also capped so the picked items fit the 64 MiB a call holds in memory, so every charged item is offered. Items not picked stay queued for the next call. If the charges can't be saved, the call offers nothing and still pulls.
+- The log says what each call offers: `call PEER: band 2 offers N of M queued, Ss of Bs payload budget (estimated)`, and the start-up line gives the settings: `band 2 selection: on, up to 16 item(s) per call, 30s teardown reserve, cost estimated at 1000 bit/s`.
+
+Calls the Station answers offer its queue for that peer oldest first, as before. **Default: off.** Without `--state-db` every call offers the oldest items first.
+
+Tests: `tests/ocp_station_band2.rs` (real process, fake TNC that connects and reads the OFFER): two accounts with a backlog share one call instead of the older one's mail going first, and after a restart the account served last waits for the one that was not. `ocp_scheduler`'s unit tests cover the scopes, the estimate and the saved charge.
+
 ## Forward error correction crate (station #371)
 
 OCP 0.3 FEC uses Reed-Solomon erasure coding from the `reed-solomon-simd` crate (Leopard-RS algorithm, GF(2^16), O(n log n)), chosen in the squad-ops proposal `situation-room/proposals/fec-raptorq-replacement.md` (owner-approved) instead of RaptorQ, which the patent register bars. The crate is MIT AND BSD-3-Clause and is pinned exactly (`=3.1.0`, ADR-028 rule 2). The OCP encoder and decoder built on it are `ocp::fec` (below).

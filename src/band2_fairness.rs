@@ -24,7 +24,10 @@
 //! having more identities in it; see `group_share_is_independent_of_how_many_identities_are_in_it`.
 //!
 //! Usage decays linearly: one nanosecond of accrued weighted usage is
-//! forgiven per nanosecond a scope goes untouched, floored at zero. Without
+//! forgiven per nanosecond a scope goes untouched, floored at zero. A
+//! charge made by `select_band2` starts to decay only once the airtime it
+//! pays for (the picked items' costs, in order) has been spent, so the
+//! transfer itself forgives nothing. Without
 //! this, a scope that used substantial airtime long ago and then went idle
 //! would stay behind any currently-active competitor until that
 //! competitor's *own* lifetime total caught up to the idle scope's old
@@ -226,13 +229,28 @@ impl FairnessLedger {
             .sum()
     }
 
+    #[cfg(test)]
     fn credit(&mut self, scope: Scope, now: Duration, cost: Duration) {
+        self.credit_from(scope, now, cost, now);
+    }
+
+    /// [`Self::credit`], with the usage held whole until `decay_from` (no
+    /// earlier than `now`): airtime charged before it is spent must not be
+    /// forgiven while it is being spent. `select_band2` holds each charge
+    /// until the estimated end of the items picked so far, so a call whose
+    /// transfer takes its estimate leaves the charge whole for the next
+    /// call (Codex P2 on station #737).
+    fn credit_from(&mut self, scope: Scope, now: Duration, cost: Duration, decay_from: Duration) {
         let decayed = self.effective_used_nanos(&scope, now);
+        let held = self
+            .entries
+            .get(&scope)
+            .map_or(now, |e| e.last_touched.max(now));
         self.entries.insert(
             scope,
             LedgerEntry {
                 usage_nanos: decayed + cost.as_nanos(),
-                last_touched: now,
+                last_touched: decay_from.max(held),
             },
         );
     }
@@ -447,7 +465,7 @@ pub fn select_band2(
         any_estimated |= item.cost.is_estimated();
         remaining_budget -= cost;
         turns_left -= 1;
-        ledger.credit(scope, now, cost);
+        ledger.credit_from(scope, now, cost, now.saturating_add(used));
     }
 
     Selection {
@@ -579,6 +597,44 @@ mod tests {
             SelectionPolicy::new(1, 0, 10),
             Err(SelectionPolicyError::ZeroWeight)
         );
+    }
+
+    /// Codex P2 on station #737: a charge is held while the airtime it pays
+    /// for is spent. One item per call, two accounts with a backlog, and
+    /// each 10 s transfer taking 10 s: the calls alternate. Had the charge
+    /// decayed during the transfer, every call would tie and go to `a`.
+    #[test]
+    fn a_charge_is_not_forgiven_while_its_airtime_is_spent() {
+        let s = Duration::from_secs;
+        let a = scope(Group::Local, "acct-a");
+        let b = scope(Group::Local, "acct-b");
+        let backlog = || {
+            (1..=3)
+                .flat_map(|n| {
+                    [
+                        body(&format!("a{n}"), a.clone(), &format!("m-a{n}"), n, 10_000),
+                        body(&format!("b{n}"), b.clone(), &format!("m-b{n}"), n, 10_000),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut ledger = FairnessLedger::new();
+        let policy = equal_policy(1);
+        let mut served = Vec::new();
+        // A call every 11 s: 10 s of transfer, then 1 s idle.
+        for call in 0..4u64 {
+            let now = s(11 * call);
+            let picked = select_band2(&mut ledger, &policy, now, backlog(), s(60));
+            served.push(picked.selected[0].chars().next().unwrap());
+        }
+        assert_eq!(served, ['a', 'b', 'a', 'b']);
+        // The hold ends with the airtime: then the charge decays as before.
+        let mut ledger = FairnessLedger::new();
+        select_band2(&mut ledger, &policy, s(100), backlog(), s(60));
+        assert_eq!(ledger.used(&a, s(105)), s(10));
+        assert_eq!(ledger.used(&a, s(110)), s(10));
+        assert_eq!(ledger.used(&a, s(114)), s(6));
+        assert_eq!(ledger.used(&a, s(130)), Duration::ZERO);
     }
 
     #[test]

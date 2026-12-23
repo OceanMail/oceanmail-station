@@ -77,11 +77,12 @@ impl CallLease {
         self.dial_budget
     }
 
-    /// After `CONNECTED`, `elapsed` since [`Self::begin`]: whether a
-    /// session may start (`Payload` granted). False when the dial used up
-    /// the lease, or the clock went backwards (fail closed). The session
-    /// itself is never cut (D5), so no time limit is given back.
-    pub fn may_start_session(&mut self, elapsed: Duration) -> bool {
+    /// After `CONNECTED`, `elapsed` since [`Self::begin`]: the payload
+    /// time the lease grants the session (`Payload`), or `None` when no
+    /// session may start: the dial used up the lease, or the clock went
+    /// backwards (fail closed). Band 2 selects within this grant less the
+    /// teardown reserve (#645). The session itself is never cut (D5).
+    pub fn session_grant(&mut self, elapsed: Duration) -> Option<Duration> {
         let decision = self.controller.decide(
             elapsed,
             EligibleWork {
@@ -89,13 +90,13 @@ impl CallLease {
                 ..EligibleWork::default()
             },
         );
-        matches!(
-            decision,
+        match decision {
             Ok(Decision::Run {
                 work: Work::Payload,
-                ..
-            })
-        )
+                max_duration,
+            }) => Some(max_duration),
+            _ => None,
+        }
     }
 
     /// How far the call ran past its lease, `elapsed` since
@@ -485,21 +486,21 @@ mod tests {
     fn a_dial_inside_the_lease_leaves_the_rest_for_the_session() {
         let (mut l, _) = CallLease::begin(lease(600, 120));
         assert_eq!(l.dial_budget(), secs(600));
-        assert!(l.may_start_session(secs(90)));
+        assert_eq!(l.session_grant(secs(90)), Some(secs(510)));
     }
 
     #[test]
     fn a_dial_that_used_up_the_lease_starts_no_session() {
         let (mut l, _) = CallLease::begin(lease(600, 120));
-        assert!(!l.may_start_session(secs(600)));
+        assert_eq!(l.session_grant(secs(600)), None);
         let (mut l, _) = CallLease::begin(lease(600, 120));
-        assert!(!l.may_start_session(secs(700)));
+        assert_eq!(l.session_grant(secs(700)), None);
     }
 
     #[test]
     fn an_overrun_is_reported_not_hidden() {
         let (mut l, _) = CallLease::begin(lease(600, 120));
-        assert!(l.may_start_session(secs(30)));
+        assert!(l.session_grant(secs(30)).is_some());
         assert_eq!(l.overrun(secs(599)), None);
         assert_eq!(l.overrun(secs(600)), None);
         assert_eq!(l.overrun(secs(650)), Some(secs(50)));
