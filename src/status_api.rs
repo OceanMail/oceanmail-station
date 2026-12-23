@@ -226,8 +226,9 @@ pub fn airtime_today(
 
 /// Days `/api/v1/link/airtime` gives when `days` is not set (station #750).
 pub const DEFAULT_AIRTIME_DAYS: u32 = 7;
-/// The most days it gives: the ledger keeps 400 UTC days (station #734).
-pub const MAX_AIRTIME_DAYS: u32 = 400;
+/// The most days it gives: the ledger's [`KEEP_DAYS`](crate::ocp_airtime::KEEP_DAYS)
+/// (station #734), so every day asked for is one the ledger still keeps.
+pub const MAX_AIRTIME_DAYS: u32 = crate::ocp_airtime::KEEP_DAYS as u32;
 const AIRTIME_DAYS_INVALID: &str = "days must be a whole number 1..=400";
 
 /// `days` as given: parsed by [`airtime_days_param`], so that anything
@@ -3129,6 +3130,17 @@ mod tests {
         assert!(!value.to_string().contains(&root.display().to_string()));
         let _ = fs::remove_dir_all(auth_dir);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Station #750: the days bound follows the ledger's keep, and the
+    /// fixed 400 text names it.
+    #[test]
+    fn airtime_days_bound_is_the_ledger_keep() {
+        assert_eq!(i64::from(MAX_AIRTIME_DAYS), crate::ocp_airtime::KEEP_DAYS);
+        assert_eq!(
+            AIRTIME_DAYS_INVALID,
+            format!("days must be a whole number 1..={MAX_AIRTIME_DAYS}")
+        );
     }
 
     /// Station #750: airtime for the last N UTC days. Absent and
