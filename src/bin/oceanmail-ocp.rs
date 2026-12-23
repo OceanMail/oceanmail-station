@@ -671,7 +671,8 @@ async fn do_send(a: &Args) -> Result<u8, String> {
         "send",
         &format!(
             "{}: version {:?} custody {}/{} item_bytes={} progress_rx={} | peer_offer={} \
-             want={} declined={} pulled_custody={} progress_tx={} rc={code} timeline: {}",
+             want={} declined={} pulled_custody={} progress_tx={} rc={code} tx_ms={} \
+             ptt_keydowns={} timeline: {}",
             rep.end,
             rep.version,
             rep.custody
@@ -689,6 +690,8 @@ async fn do_send(a: &Args) -> Result<u8, String> {
                 .filter(|e| e.status == session_stored())
                 .count(),
             rep.progress_sent,
+            lab_tx_ms(rep.tx_ms),
+            rep.ptt_keydowns,
             timeline(&rep.timeline)
         ),
     );
@@ -851,6 +854,12 @@ impl Outbox {
     }
 }
 
+/// A session's own TX time for the lab summary lines (station #715): the
+/// milliseconds, or `none` when the TNC sent no PTT line.
+fn lab_tx_ms(tx_ms: Option<u64>) -> String {
+    tx_ms.map_or_else(|| "none".into(), |ms| ms.to_string())
+}
+
 /// Lab `recv`/`listen`: custody given goes to `--store DIR/../custody-given.jsonl`
 /// (the S0 harness reads it there).
 fn record_given(store_dir: &Path, rep: &ResponderReport) {
@@ -865,8 +874,9 @@ fn record_given_at(clog: &Path, rep: &ResponderReport) {
     log(
         "recv",
         &format!(
-            "peer {:?} ({}) version {:?} offer={} want={} declined={} custody={} progress_tx={} | \
-             back_offer={} back_custody={} back_bytes={} progress_rx={} end: {} timeline: {}",
+            "peer {:?} ({}) version {:?} offer={} want={} declined={} custody={} tx_ms={} \
+             ptt_keydowns={} progress_tx={} | back_offer={} back_custody={} back_bytes={} \
+             progress_rx={} end: {} timeline: {}",
             rep.peer_station,
             rep.peer_auth,
             rep.version,
@@ -874,6 +884,8 @@ fn record_given_at(clog: &Path, rep: &ResponderReport) {
             rep.wanted,
             rep.declined,
             rep.custody_given.len(),
+            lab_tx_ms(rep.tx_ms),
+            rep.ptt_keydowns,
             rep.progress_sent,
             rep.outbound_offered.len(),
             rep.outbound_custody
