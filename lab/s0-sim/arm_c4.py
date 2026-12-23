@@ -643,6 +643,60 @@ _GUARD = {"caller": re.compile(r"\[ocp-rs send [^]]*\] guard timeout in phase ")
           "responder": re.compile(r"\[ocp-rs recv [^]]*\] peer .* end: guard timeout in phase ")}
 
 
+# Station #715: the own TX time a Rust session reported (OCP Q81, from
+# Mercury's PTT lines), on its send or recv summary line. "none": that TNC
+# sent no PTT line on the connection.
+_TX_LINE = re.compile(r"\[ocp-rs (send|recv) [^]]*\] .* tx_ms=(\d+|none) ptt_keydowns=(\d+)")
+TX_CHECK_LIMIT_PCT = 2.0
+
+
+def reported_tx(paths):
+    """[{"role", "tx_ms", "ptt_keydowns"}] per Rust session summary line in
+    `paths` (sender or listener logs), in order. `tx_ms` is None when the
+    TNC sent no PTT line. A Python side logs none."""
+    out = []
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        with open(p, errors="replace") as f:
+            for ln in f:
+                m = _TX_LINE.search(ln)
+                if m:
+                    out.append({"role": "caller" if m.group(1) == "send" else "responder",
+                                "tx_ms": None if m.group(2) == "none" else int(m.group(2)),
+                                "ptt_keydowns": int(m.group(3))})
+    return out
+
+
+def tx_check(node_logs, sim_airtime, run_dir, limit_pct=TX_CHECK_LIMIT_PCT):
+    """Station #715: each node's own TX as its Rust sessions reported it
+    (summed), beside the simulator's airtime_s for that node. A node is
+    flagged when the two differ by more than `limit_pct` percent, or when a
+    session reported no PTT figure. Nodes with no Rust session are left out;
+    None when there is none. SIMULATOR evidence, no RF claim."""
+    nodes = {}
+    for n, paths in sorted(node_logs.items()):
+        sessions = reported_tx(paths)
+        if not sessions:
+            continue
+        known = [x["tx_ms"] for x in sessions if x["tx_ms"] is not None]
+        no_ptt = len(sessions) - len(known)
+        tx_s = round(sum(known) / 1000.0, 2) if known else None
+        sim = sim_airtime.get(n)
+        diff_s = round(tx_s - sim, 2) if tx_s is not None and sim is not None else None
+        diff_pct = round(100.0 * (tx_s - sim) / sim, 2) if tx_s is not None and sim else None
+        over = (diff_pct is not None and abs(diff_pct) > limit_pct) or (not sim and bool(tx_s))
+        nodes[n] = {"sessions": len(sessions), "sessions_without_ptt": no_ptt,
+                    "reported_tx_s": tx_s, "ptt_keydowns": sum(x["ptt_keydowns"] for x in sessions),
+                    "sim_airtime_s": sim, "diff_s": diff_s, "diff_pct": diff_pct,
+                    "flagged": bool(no_ptt or tx_s is None or over)}
+    if not nodes:
+        return None
+    return {"schema": "oceanmail-s0-txcheck-1", "evidence_level": "SIMULATOR", "not_on_air": True,
+            "limit_pct": limit_pct, "run_dir": run_dir, "nodes": nodes,
+            "flagged": [n for n, x in nodes.items() if x["flagged"]]}
+
+
 def guard_timeouts(caller_logs, responder_logs):
     """Station #326 (gate OCP-5): Rust sessions that ended on the idle guard
     (`SessionEnd::GuardTimeout`, logged "guard timeout in phase ..." in the
@@ -1482,6 +1536,13 @@ def main():
                  if f.startswith("sender-") and f.endswith(".log")],
                 [os.path.join(dirs[n], "listener.log") for n in names[1:]],
                 [lab.proxies[n]["data"].captures() for n in names])
+        # Station #715: each Rust side's reported own TX beside the sim's
+        # airtime for that node (the whole run's, every call of it)
+        result["tx_check"] = tx_check(
+            {n: [os.path.join(dirs[n], f) for f in sorted(os.listdir(dirs[n]))
+                 if (f.startswith("sender-") and f.endswith(".log")) or f == "listener.log"]
+             for n in names},
+            result["total"]["airtime_s"], run_dir)
         check_items = []
         for f in sorted(expected):
             matches = None
@@ -1531,7 +1592,8 @@ def main():
                                                  "occupancy_s_per_delivered_kb", "tnc_up_per_object",
                                                  "tnc_write_excess_bytes", "resent_item_bytes_received", "progress",
                                                  "return_completion", "peer_auth",
-                                                 "airtime_s_per_delivered_kb_both_ways", "multihop_check")}))
+                                                 "airtime_s_per_delivered_kb_both_ways", "multihop_check")}
+                     | {"tx_check_flagged": (result.get("tx_check") or {}).get("flagged")}))
 
 
 if __name__ == "__main__":

@@ -288,13 +288,32 @@ every answered session (to the end of its teardown) is added to
 `ocp_airtime`, one row per UTC day with placed and answered milliseconds,
 split at UTC midnight, saved before the next step; a
 restart keeps the day's totals and logs them at start. Process tests:
-`tests/ocp_station_routes.rs`. Still to come (slices 3 to 5 of the
-brief): Band 2 selection and `DurableRepairs`.
+`tests/ocp_station_routes.rs`.
+
+**Band 2 selection (`ocp_scheduler.rs`, #645, slice 3 of #21).** With
+`--state-db`, a placed call no longer offers its peer's queue oldest
+first: once `CONNECTED`, the lease's `Payload` grant less
+`OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS` (30 s) is the budget, and
+`DurableScheduler::select_band2` picks and charges the items, saved before
+the OFFER. The candidates are the queue's oldest 1000 items, each read once
+for its envelope. Each item's scope is its sender's Station account
+(Primary's D6 ruling): a sender in a local mail domain is a `Group::Local`
+scope per account (lowercase); any other sender is `Group::Relay`, one
+scope per sending domain; a null sender or an unreadable envelope goes to
+one `Unbound` local scope. An item's cost is an estimate, its size at
+`OCEANMAIL_BAND2_ESTIMATE_BPS` (1000 bit/s), capped at the budget so an
+item bigger than a whole call still goes, alone, when its scope is due.
+Items not picked stay queued for the next call (no second queue). A failed
+save offers nothing that call; the session still pulls. Sessions the link
+answers offer their queue oldest first, as before: they hold no lease.
+Process tests: `tests/ocp_station_band2.rs`. Still to come (slices 4 and 5
+of the brief): measured throughput in place of the estimate, and
+`DurableRepairs`.
 
 Remaining follow-on work, with the open issues:
 - The rest of the wiring in `oceanmail-ocp station` after route admission
-  (#625), the doctor's check (#644) and the lease per call (#643): Band 2
-  selection (#645), repair events, and transport-safe
+  (#625), the doctor's check (#644), the lease per call (#643) and Band 2
+  selection (#645): repair events, and transport-safe
   dispatch, interruption and resume beyond the harness's synthetic ticks
   (#21; tracking #7). The wiring brief (#182) is
   [on #21](https://github.com/OceanMail/oceanmail-station/issues/21#issuecomment-7895048985).
