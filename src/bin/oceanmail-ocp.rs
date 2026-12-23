@@ -171,6 +171,7 @@
 //! it is not smaller than version 1. Custody is not delivery: handing an
 //! item to Postfix is logged as `handed_to_postfix` only.
 
+use oceanmail_station::account_grants::{departed_among, recipient_account};
 use oceanmail_station::band2_fairness::SelectionPolicy;
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::lease::LeasePolicy;
@@ -438,8 +439,10 @@ fn unhex_fp(s: &str) -> Option<wire::Fingerprint> {
 
 /// Write an empty marker file and make it durable: the file, then the
 /// directory that holds its name (station #218 item 2).
-fn write_synced(path: &Path, dir: &Path) -> std::io::Result<()> {
-    fs::File::create(path)?.sync_all()?;
+fn write_synced(path: &Path, dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = fs::File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
     fs::File::open(dir)?.sync_all()
 }
 
@@ -1908,6 +1911,10 @@ impl DeliveryPolicy {
     }
 }
 
+/// Why a recipient is left out of a hand-off, or an item set aside, when
+/// its account has left this Station (owner ruling Q75, station #725).
+const DEPARTED_REASON: &str = "account has left this Station";
+
 /// How a hand-off to `sendmail` went wrong. `Refused`: it did not take the
 /// message. `InDoubt`: it was killed or lost before it answered, so Postfix
 /// may hold the message.
@@ -1931,6 +1938,10 @@ struct Spool {
     /// wants only items the approval store has approved. `None`: approval
     /// off, every admitted item is wanted.
     approval: Option<Approval>,
+    /// Owner ruling Q75 (station #725): with `--state-db` (the Station
+    /// database), no new mail is handed to Postfix for an account whose
+    /// departure time has passed, until a restore. `None`: off.
+    departures_db: Option<PathBuf>,
     /// Station #289: the service's stop request. Once a stop is requested,
     /// `deliver_pending` starts no new hand-off, and a running one is
     /// abandoned when the stop grace runs out. `None` (tests, one-shot
@@ -2202,6 +2213,61 @@ impl Spool {
     /// the record, or when the marker cannot be taken back either (logged).
     fn set_aside(&self, fp: &str, reason: &str) {
         self.set_aside_with(fp, reason, serde_json::json!({}));
+    }
+
+    /// Record once, before the first hand-off attempt, that `rcpts` are
+    /// left out of the hand-off for `reason` (`recipients_dropped`).
+    /// `delivered/<fp>.<marker>` says the record is written. False: it is
+    /// not, and nothing may be handed over yet.
+    fn record_left_out(&self, fp: &str, marker: &str, rcpts: &[String], reason: &str) -> bool {
+        let marker = self.delivered().join(format!("{fp}.{marker}"));
+        if marker.exists() {
+            return true;
+        }
+        let recorded = fs::write(&marker, b"").and_then(|()| {
+            try_jlog(
+                &self.exceptions_log(),
+                serde_json::json!({"fp": fp, "evidence": "recipients_dropped",
+                    "rcpts": rcpts, "reason": reason}),
+            )
+        });
+        if let Err(e) = recorded {
+            let _ = fs::remove_file(&marker);
+            log(
+                "deliver",
+                &format!("{fp}: dropped recipients not recorded ({e}); hand-off waits"),
+            );
+            return false;
+        }
+        log(
+            "deliver",
+            &format!(
+                "{fp}: will not hand over for {} ({reason})",
+                rcpts.join(",")
+            ),
+        );
+        true
+    }
+
+    /// Owner ruling Q75 (station #725): split `rcpts` into those handed
+    /// over and those whose account on this Station has left it (its
+    /// departure time has passed and no restore removed it). Without
+    /// `--state-db` nobody is left out. An error: the departures cannot be
+    /// read.
+    fn departed_split(&self, rcpts: Vec<String>) -> Result<(Vec<String>, Vec<String>), String> {
+        let Some(db) = &self.departures_db else {
+            return Ok((rcpts, Vec::new()));
+        };
+        let account = |r: &String| recipient_account(r, &self.policy.local);
+        let accounts: BTreeSet<String> = rcpts.iter().filter_map(account).collect();
+        if accounts.is_empty() {
+            return Ok((rcpts, Vec::new()));
+        }
+        let gone = departed_among(db, &accounts, oceanmail_station::now_unix())
+            .map_err(|e| e.to_string())?;
+        Ok(rcpts
+            .into_iter()
+            .partition(|r| account(r).is_none_or(|a| !gone.contains(&a))))
     }
 
     /// As `set_aside`, with more fields for the record (station #134: the
@@ -2552,13 +2618,19 @@ impl Spool {
                         ))
                     }
                 });
-                // Station #134: the record lists only the recipients the
-                // delivery policy accepts, as on the first pass. A policy
-                // changed by a restart in between changes this list too.
+                // The record lists the recipients handed over, as the marker
+                // wrote them before the hand-off (station #725). A marker
+                // from before that lists none: then, as before, the
+                // recipients the delivery policy accepts now (station #134).
+                let listed = fs::read(&handed)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+                    .filter(|r| !r.is_empty());
                 match checked.map(|d| {
                     parse_mail_item(&d).map(|(s, r, m)| {
-                        let r: Vec<String> =
-                            r.into_iter().filter(|x| self.policy.rcpt_ok(x)).collect();
+                        let r: Vec<String> = listed.unwrap_or_else(|| {
+                            r.into_iter().filter(|x| self.policy.rcpt_ok(x)).collect()
+                        });
                         self.record_handed(&fp, &s, &r, &m)
                     })
                 }) {
@@ -2646,34 +2718,44 @@ impl Spool {
             // Recipients left out are recorded once, before the hand-off, so
             // the record cannot be lost after it. `delivered/<fp>.dropped`
             // says it is written; without the record nothing is handed over.
-            let dropped_marker = self.delivered().join(format!("{fp}.dropped"));
-            if !dropped.is_empty() && !dropped_marker.exists() {
-                let recorded = fs::write(&dropped_marker, b"").and_then(|()| {
-                    try_jlog(
-                        &self.exceptions_log(),
-                        serde_json::json!({"fp": fp, "evidence": "recipients_dropped",
-                            "rcpts": dropped, "reason": "recipient domain not accepted"}),
-                    )
-                });
-                if let Err(e) = recorded {
-                    let _ = fs::remove_file(&dropped_marker);
-                    log(
-                        "deliver",
-                        &format!("{fp}: dropped recipients not recorded ({e}); hand-off waits"),
-                    );
-                    continue;
-                }
-                log(
-                    "deliver",
-                    &format!("{fp}: will not hand over for {}", dropped.join(",")),
-                );
+            if !dropped.is_empty()
+                && !self.record_left_out(&fp, "dropped", &dropped, "recipient domain not accepted")
+            {
+                continue;
             }
             // Record intent first, durably (station #218 item 2): if
             // progress cannot be recorded, hand nothing to Postfix (no
             // repeated copies on every pass), and a power cut after the
             // hand-off must not lose the marker that says it may have
             // happened.
-            if let Err(e) = write_synced(&pending, &self.delivered()) {
+            // Owner ruling Q75 (station #725): no new mail aboard for an
+            // account that has left this Station. Its recipients are left
+            // out and recorded; the Server keeps the mail. If the departures
+            // cannot be read, nothing is handed over or dropped: the item
+            // waits for the next pass.
+            let (rcpts, departed) = match self.departed_split(rcpts) {
+                Ok(split) => split,
+                Err(e) => {
+                    log(
+                        "deliver",
+                        &format!("{fp}: cannot read departures ({e}); item waits"),
+                    );
+                    continue;
+                }
+            };
+            if rcpts.is_empty() {
+                self.set_aside_with(&fp, DEPARTED_REASON, serde_json::json!({"rcpts": departed}));
+                continue;
+            }
+            if !departed.is_empty()
+                && !self.record_left_out(&fp, "departed", &departed, DEPARTED_REASON)
+            {
+                continue;
+            }
+            // The marker lists the recipients handed over, for the record
+            // owed if the process ends before it is written.
+            let listed = serde_json::to_vec(&rcpts).unwrap_or_default();
+            if let Err(e) = write_synced(&pending, &self.delivered(), &listed) {
                 log(
                     "deliver",
                     &format!("cannot record delivery progress ({e}); hand-offs paused"),
@@ -4345,8 +4427,22 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         held_logged: Default::default(),
         sendmail_timeout: Duration::from_secs(120),
         approval: approval_select(a.get("approval-db"))?,
+        departures_db: a.get("state-db").map(PathBuf::from),
         stop: Some(stop.clone()),
     };
+    log(
+        "station",
+        &match &spool.departures_db {
+            Some(db) => format!(
+                "departed accounts: on ({}): no new mail is handed over for an account \
+                 that has left this Station",
+                db.display()
+            ),
+            None => "departed accounts: off (no --state-db): mail is handed over for every \
+                     accepted recipient"
+                .to_string(),
+        },
+    );
     log(
         "station",
         &match a.get("approval-db") {
@@ -6088,6 +6184,7 @@ mod mail_item_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                departures_db: None,
                 stop: None,
                 limits: InboundLimits::OFF,
             };
@@ -6180,6 +6277,7 @@ mod mail_item_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
+                departures_db: None,
                 stop: None,
                 // The production default: with limits off, `admit` keeps no
                 // offers, so the `.offered` check below could not fail.
@@ -6763,6 +6861,7 @@ mod station_custody_given_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            departures_db: None,
             stop: None,
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
@@ -7268,6 +7367,7 @@ mod handoff_evidence_tests {
                 held_logged: Default::default(),
                 sendmail_timeout: Self::SENDMAIL_TIMEOUT,
                 approval: None,
+                departures_db: None,
                 stop: None,
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
@@ -7895,6 +7995,159 @@ mod handoff_evidence_tests {
             );
             assert_eq!(dropped[0]["reason"], "recipient domain not accepted");
             assert!(!f.marker(&format!("{fp}.rejected")).exists());
+        }
+
+        /// Owner ruling Q75 (station #725): a Station database with the
+        /// given departures (account, departure time), for `--state-db`.
+        fn departures(f: &mut Fixture, rows: &[(&str, i64)]) -> PathBuf {
+            let db = f.spool.root.join("station.db");
+            let c = rusqlite::Connection::open(&db).unwrap();
+            oceanmail_station::account_grants::initialize_account_grant_schema(&c).unwrap();
+            for (account, at) in rows {
+                c.execute(
+                    "INSERT OR REPLACE INTO account_departures\n\
+                     (account_id, departure_at_unix, grace_days, set_by, set_at_unix)\n\
+                     VALUES (?1, ?2, 7, 'admin', ?2)",
+                    rusqlite::params![account, at],
+                )
+                .unwrap();
+            }
+            f.spool.departures_db = Some(db.clone());
+            db
+        }
+
+        fn dropped_for(f: &Fixture, fp: &str) -> Vec<serde_json::Value> {
+            f.exceptions()
+                .into_iter()
+                .filter(|r| r["fp"] == fp && r["evidence"] == "recipients_dropped")
+                .collect()
+        }
+
+        /// Station #725 AC 2 to 5: after an account's departure time, new
+        /// mail for it is not handed to Postfix. The other recipients of
+        /// the same item still get it, the left-out one is recorded once
+        /// and named in no `handed_to_postfix` record, relay recipients are
+        /// untouched, an account whose departure is still ahead gets its
+        /// mail, and after a restore new mail is delivered again.
+        #[tokio::test]
+        async fn no_new_mail_for_an_account_that_has_left() {
+            let _serial = SERIAL.lock().await;
+            let mut f =
+                Fixture::with_policy("pol-departed", policy(&["--accept-rcpt-domains", "c.test"]));
+            let now = oceanmail_station::now_unix();
+            let db = departures(&mut f, &[("bob", now - 1), ("dave", now + 3600)]);
+            // Mixed: bob (left, by a +tag address and in capitals), carol,
+            // dave (leaves later) and a relay recipient with bob's login.
+            let mixed = item(
+                &f,
+                "alice@a.test",
+                &[
+                    "Bob+news@B.test",
+                    "carol@b.test",
+                    "dave@b.test",
+                    "bob@c.test",
+                ],
+            );
+            // Only bob: set aside, nothing handed over.
+            let only = item(&f, "alice@a.test", &["bob@b.test"]);
+            f.pass().await;
+            f.pass().await;
+            assert_eq!(f.calls(), 1, "one hand-off: the mixed item");
+            assert_eq!(
+                last_call(&f),
+                "-oi -f alice@a.test carol@b.test dave@b.test bob@c.test"
+            );
+            let handed = f.jsonl("handed-to-postfix.jsonl");
+            assert_eq!(handed.len(), 1);
+            assert_eq!(
+                handed[0]["rcpts"],
+                serde_json::json!(["carol@b.test", "dave@b.test", "bob@c.test"])
+            );
+            let dropped = dropped_for(&f, &mixed);
+            assert_eq!(dropped.len(), 1, "recorded once over two passes");
+            assert_eq!(dropped[0]["rcpts"], serde_json::json!(["Bob+news@B.test"]));
+            assert_eq!(dropped[0]["reason"], DEPARTED_REASON);
+            let aside = set_aside(&f, &only);
+            assert_eq!(aside["reason"], DEPARTED_REASON);
+            assert_eq!(aside["rcpts"], serde_json::json!(["bob@b.test"]));
+
+            // A restore removes the departure: new mail reaches bob again.
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "DELETE FROM account_departures WHERE account_id = 'bob'",
+                    [],
+                )
+                .unwrap();
+            // (Another address: the same bytes would be the same item.)
+            let after = item(&f, "alice@a.test", &["bob+back@b.test"]);
+            f.pass().await;
+            assert_eq!(f.calls(), 2);
+            assert_eq!(last_call(&f), "-oi -f alice@a.test bob+back@b.test");
+            assert!(f.marker(&after).is_file());
+            // The item set aside before the restore stays set aside: the
+            // Server holds that mail (ADR-015).
+            assert!(f.marker(&format!("{only}.rejected")).is_file());
+        }
+
+        /// Station #725 AC 6: when the departures cannot be read, an item
+        /// for a local recipient is neither handed over nor dropped nor
+        /// recorded; it waits and goes on the first pass that can read
+        /// them. An item for relay recipients only needs no read.
+        #[tokio::test]
+        async fn unreadable_departures_hold_the_item_back() {
+            let _serial = SERIAL.lock().await;
+            let mut f = Fixture::with_policy(
+                "pol-departed-unreadable",
+                policy(&["--accept-rcpt-domains", "c.test"]),
+            );
+            let db = f.spool.root.join("not-a-db");
+            fs::create_dir(&db).unwrap();
+            f.spool.departures_db = Some(db.clone());
+            let local = item(&f, "alice@a.test", &["bob@b.test"]);
+            let relay = item(&f, "alice@a.test", &["bob@c.test"]);
+            f.pass().await;
+            assert_eq!(f.calls(), 1, "only the relay item");
+            assert_eq!(last_call(&f), "-oi -f alice@a.test bob@c.test");
+            assert!(f.marker(&relay).is_file());
+            assert!(!f.marker(&local).exists());
+            assert!(!f.marker(&format!("{local}.rejected")).exists());
+            assert!(f.exceptions().is_empty(), "nothing recorded");
+            // A database without the departure table has had no departure.
+            fs::remove_dir(&db).unwrap();
+            rusqlite::Connection::open(&db).unwrap();
+            f.pass().await;
+            assert_eq!(f.calls(), 2);
+            assert_eq!(last_call(&f), "-oi -f alice@a.test bob@b.test");
+            assert!(f.marker(&local).is_file());
+        }
+
+        /// Station #725: an owed `handed_to_postfix` record lists the
+        /// recipients the marker wrote before the hand-off, not what the
+        /// departures say later. Bob had left at the hand-off and is
+        /// restored before the record is written: he is still not named.
+        #[tokio::test]
+        async fn owed_record_lists_the_recipients_handed_over() {
+            let _serial = SERIAL.lock().await;
+            let mut f = Fixture::with_policy("pol-departed-owed", policy(&[]));
+            let now = oceanmail_station::now_unix();
+            let db = departures(&mut f, &[("bob", now - 1)]);
+            let fp = item(&f, "alice@a.test", &["bob@b.test", "carol@b.test"]);
+            let log_path = f.spool.state().join("handed-to-postfix.jsonl");
+            fs::create_dir(&log_path).unwrap();
+            f.pass().await;
+            assert!(f.marker(&format!("{fp}.handed")).is_file());
+            fs::remove_dir(&log_path).unwrap();
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute("DELETE FROM account_departures", [])
+                .unwrap();
+            f.pass().await;
+            assert_eq!(f.calls(), 1, "handed over once");
+            let handed = f.jsonl("handed-to-postfix.jsonl");
+            assert_eq!(handed.len(), 1);
+            assert_eq!(handed[0]["rcpts"], serde_json::json!(["carol@b.test"]));
+            assert!(f.marker(&fp).is_file());
         }
 
         /// An owed `handed_to_postfix` record (main's `.handed` path) lists
@@ -8598,6 +8851,7 @@ mod inbound_limits_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            departures_db: None,
             stop: None,
         };
         for d in [spool.inbox(), spool.state(), spool.delivered()] {
@@ -9880,6 +10134,7 @@ mod stale_enqueue_tmp_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            departures_db: None,
             stop: None,
         }
     }
@@ -10058,6 +10313,7 @@ mod relay_retention_store_tests {
             held_logged: Default::default(),
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
+            departures_db: None,
             stop: None,
         };
         for d in [spool.state(), spool.out("testb"), spool.sent("testb")] {

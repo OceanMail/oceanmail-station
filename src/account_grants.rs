@@ -26,6 +26,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    collections::BTreeSet,
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -344,6 +345,71 @@ pub(crate) fn read_departure(
 
 pub fn load_departure(db: &Path, account_id: &str) -> rusqlite::Result<Option<Departure>> {
     read_departure(&open(db)?, account_id)
+}
+
+// ------------------------------------------------- new mail after departure
+
+/// Owner ruling Q75 (station #725, ADR-015): the account on this Station
+/// that a recipient address names, if any. An account is a mail login
+/// (Dovecot's passdb), and its addresses are `login@DOMAIN` and
+/// `login+tag@DOMAIN` (`oceanmail-station-setup`'s sender-login map), so
+/// the login is the local part up to the first `+`, lowercased as Postfix's
+/// local delivery does. Only a domain in `local_domains` (lowercase) names
+/// an account here; a recipient in any other domain is relay traffic for
+/// another Station and names none. A bare local part names one: Postfix
+/// delivers it locally.
+pub fn recipient_account(rcpt: &str, local_domains: &BTreeSet<String>) -> Option<String> {
+    let local = match rcpt.rsplit_once('@') {
+        Some((local, domain)) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            if !local_domains.contains(&domain) {
+                return None;
+            }
+            local
+        }
+        None => rcpt,
+    };
+    let login = local
+        .split_once('+')
+        .map_or(local, |(login, _)| login)
+        .to_ascii_lowercase();
+    (valid_account_id(&login) && !login.contains('@')).then_some(login)
+}
+
+/// Owner ruling Q75 (station #725): the accounts among `accounts` whose
+/// departure time is at or before `now`, so no new mail is taken aboard for
+/// them until a restore removes the departure. Read only: no write
+/// transaction per item or per recipient. A database without the departure
+/// table has had no departure. Any other failure is an error, and the
+/// caller neither delivers to nor drops a recipient it could not check.
+/// Account ids compare without case, as logins do.
+pub fn departed_among(
+    db: &Path,
+    accounts: &BTreeSet<String>,
+    now: i64,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let connection = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master\n\
+             WHERE type = 'table' AND name = 'account_departures')",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut departed = BTreeSet::new();
+    if !has_table {
+        return Ok(departed);
+    }
+    let mut statement = connection.prepare(
+        "SELECT 1 FROM account_departures\n\
+         WHERE account_id = ?1 COLLATE NOCASE AND departure_at_unix <= ?2",
+    )?;
+    for account in accounts {
+        if statement.exists(params![account, now])? {
+            departed.insert(account.clone());
+        }
+    }
+    Ok(departed)
 }
 
 fn read_default_grace_days(connection: &Connection) -> rusqlite::Result<i64> {
@@ -2117,6 +2183,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Station #725: which account a recipient names here.
+    #[test]
+    fn recipient_account_is_the_login_in_a_local_domain() {
+        let local = BTreeSet::from(["b.test".to_string()]);
+        let of = |r: &str| recipient_account(r, &local);
+        assert_eq!(of("bob@b.test").as_deref(), Some("bob"));
+        assert_eq!(of("Bob+News@B.TEST.").as_deref(), Some("bob"));
+        assert_eq!(of("bob").as_deref(), Some("bob"));
+        // Relay traffic for another Station names no account here.
+        assert_eq!(of("bob@c.test"), None);
+        // Not a login: nothing to check.
+        assert_eq!(of("@b.test"), None);
+        assert_eq!(of("+x@b.test"), None);
+        assert_eq!(of("a b@b.test"), None);
+    }
+
+    /// Station #725 AC 2 and 7: an account has left from its departure
+    /// time on, to the second, until a restore removes the departure.
+    /// Read only; no table means no departure; an unreadable database is an
+    /// error, never "nobody left".
+    #[test]
+    fn departed_among_reads_departures_to_the_second() {
+        let (root, db) = temp_db();
+        let accounts = BTreeSet::from(["bob".to_string(), "carol".to_string()]);
+        // No file: an error, and none is made.
+        assert!(departed_among(&db, &accounts, 1_000).is_err());
+        assert!(!db.exists());
+        // No table: nobody has left.
+        Connection::open(&db).unwrap();
+        assert!(departed_among(&db, &accounts, 1_000).unwrap().is_empty());
+        set_departure(&db, "Bob", 1_000, None, "admin", 900).unwrap();
+        let bytes = std::fs::read(&db).unwrap();
+        let at = |now| departed_among(&db, &accounts, now).unwrap();
+        assert!(at(999).is_empty(), "one second before");
+        assert_eq!(at(1_000), BTreeSet::from(["bob".to_string()]));
+        assert_eq!(at(1_001), BTreeSet::from(["bob".to_string()]));
+        assert_eq!(std::fs::read(&db).unwrap(), bytes, "read only");
+        restore_departure(&db, "Bob", "admin", 2_000).unwrap();
+        assert!(at(2_001).is_empty(), "restored");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn station_default_grace_is_configurable_but_not_below_the_floor() {
         let (root, db) = temp_db();
@@ -2335,7 +2443,10 @@ mod tests {
             }
         }
         assert_eq!(load_departure(&lab.db, "alice").unwrap(), None);
-        assert_eq!(load_default_grace_days(&lab.db).unwrap(), DEFAULT_GRACE_DAYS);
+        assert_eq!(
+            load_default_grace_days(&lab.db).unwrap(),
+            DEFAULT_GRACE_DAYS
+        );
     }
 
     #[tokio::test]
@@ -2568,7 +2679,10 @@ mod tests {
         }
         // Nothing changed for alice, and no short grace was confirmed.
         let kept = load_departure(&lab.db, "alice").unwrap().unwrap();
-        assert_eq!((kept.departure_at_unix, kept.grace_days), (5_000, DEFAULT_GRACE_DAYS));
+        assert_eq!(
+            (kept.departure_at_unix, kept.grace_days),
+            (5_000, DEFAULT_GRACE_DAYS)
+        );
         assert!(!kept.short_grace_confirmed);
         assert_eq!(load_departure(&lab.db, "nobody").unwrap(), None);
     }
@@ -2602,7 +2716,10 @@ mod tests {
         assert_eq!(cancel_own(&lab, &crew, "alice", "guess").await, rejected);
         assert_eq!(confirm_own(&lab, &crew, "alice", "guess").await, rejected);
         let kept = load_departure(&lab.db, "alice").unwrap().unwrap();
-        assert_eq!((kept.departure_at_unix, kept.grace_days), (5_000, DEFAULT_GRACE_DAYS));
+        assert_eq!(
+            (kept.departure_at_unix, kept.grace_days),
+            (5_000, DEFAULT_GRACE_DAYS)
+        );
         assert!(!kept.short_grace_confirmed);
         let (status, got) = body(
             own_departure(
