@@ -2219,20 +2219,46 @@ impl Spool {
     /// left out of the hand-off for `reason` (`recipients_dropped`).
     /// `delivered/<fp>.<marker>` says the record is written. False: it is
     /// not, and nothing may be handed over yet.
+    ///
+    /// The marker lists the recipients recorded (station #725, Gaeta's N1
+    /// on #773), so a later pass records only ones not yet named: a
+    /// recipient is never recorded twice, and one left out on a later pass
+    /// is not left out unrecorded. A marker from an older version lists
+    /// none and counts as everything recorded, as before.
     fn record_left_out(&self, fp: &str, marker: &str, rcpts: &[String], reason: &str) -> bool {
         let marker = self.delivered().join(format!("{fp}.{marker}"));
-        if marker.exists() {
+        let before = match fs::read(&marker) {
+            Ok(b) => match serde_json::from_slice::<Vec<String>>(&b) {
+                Ok(listed) => Some(listed),
+                Err(_) => return true,
+            },
+            Err(_) => None,
+        };
+        let listed = before.clone().unwrap_or_default();
+        let new: Vec<String> = rcpts
+            .iter()
+            .filter(|r| !listed.contains(r))
+            .cloned()
+            .collect();
+        if new.is_empty() {
             return true;
         }
-        let recorded = fs::write(&marker, b"").and_then(|()| {
-            try_jlog(
-                &self.exceptions_log(),
-                serde_json::json!({"fp": fp, "evidence": "recipients_dropped",
-                    "rcpts": rcpts, "reason": reason}),
-            )
-        });
+        let mut all = listed;
+        all.extend(new.iter().cloned());
+        let recorded =
+            fs::write(&marker, serde_json::to_vec(&all).unwrap_or_default()).and_then(|()| {
+                try_jlog(
+                    &self.exceptions_log(),
+                    serde_json::json!({"fp": fp, "evidence": "recipients_dropped",
+                        "rcpts": new, "reason": reason}),
+                )
+            });
         if let Err(e) = recorded {
-            let _ = fs::remove_file(&marker);
+            // Back to what was recorded before, so the next pass tries again.
+            let _ = match &before {
+                Some(b) => fs::write(&marker, serde_json::to_vec(b).unwrap_or_default()),
+                None => fs::remove_file(&marker),
+            };
             log(
                 "deliver",
                 &format!("{fp}: dropped recipients not recorded ({e}); hand-off waits"),
@@ -2241,12 +2267,18 @@ impl Spool {
         }
         log(
             "deliver",
-            &format!(
-                "{fp}: will not hand over for {} ({reason})",
-                rcpts.join(",")
-            ),
+            &format!("{fp}: will not hand over for {} ({reason})", new.join(",")),
         );
         true
+    }
+
+    /// The recipients `delivered/<fp>.<marker>` says were recorded as left
+    /// out (empty when there is none, or it is from an older version).
+    fn left_out_listed(&self, fp: &str, marker: &str) -> Vec<String> {
+        fs::read(self.delivered().join(format!("{fp}.{marker}")))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
     }
 
     /// Owner ruling Q75 (station #725): split `rcpts` into those handed
@@ -2254,7 +2286,15 @@ impl Spool {
     /// departure time has passed and no restore removed it). Without
     /// `--state-db` nobody is left out. An error: the departures cannot be
     /// read.
-    fn departed_split(&self, rcpts: Vec<String>) -> Result<(Vec<String>, Vec<String>), String> {
+    ///
+    /// A recipient this item already recorded as left out (`recorded`)
+    /// stays left out, even after a restore: the record stays true, and
+    /// mail left out while the account was away is not brought back.
+    fn departed_split(
+        &self,
+        rcpts: Vec<String>,
+        recorded: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), String> {
         let Some(db) = &self.departures_db else {
             return Ok((rcpts, Vec::new()));
         };
@@ -2267,7 +2307,7 @@ impl Spool {
             .map_err(|e| e.to_string())?;
         Ok(rcpts
             .into_iter()
-            .partition(|r| account(r).is_none_or(|a| !gone.contains(&a))))
+            .partition(|r| !recorded.contains(r) && account(r).is_none_or(|a| !gone.contains(&a))))
     }
 
     /// As `set_aside`, with more fields for the record (station #134: the
@@ -2733,7 +2773,8 @@ impl Spool {
             // out and recorded; the Server keeps the mail. If the departures
             // cannot be read, nothing is handed over or dropped: the item
             // waits for the next pass.
-            let (rcpts, departed) = match self.departed_split(rcpts) {
+            let recorded = self.left_out_listed(&fp, "departed");
+            let (rcpts, departed) = match self.departed_split(rcpts, &recorded) {
                 Ok(split) => split,
                 Err(e) => {
                     log(
@@ -8194,6 +8235,41 @@ mod handoff_evidence_tests {
             // The item set aside before the restore stays set aside: the
             // Server holds that mail (ADR-015).
             assert!(f.marker(&format!("{only}.rejected")).is_file());
+        }
+
+        /// Gaeta's N1 on #773: the split a record was written for holds for
+        /// that item. An item not handed over on the pass that recorded bob
+        /// keeps bob out after his restore (the record stays true), and
+        /// dave, who leaves before the next pass, is recorded then.
+        #[tokio::test]
+        async fn a_recorded_split_holds_until_the_hand_off() {
+            let _serial = SERIAL.lock().await;
+            let mut f = Fixture::with_policy("pol-departed-split", policy(&[]));
+            let now = oceanmail_station::now_unix();
+            let db = departures(&mut f, &[("bob", now - 1)]);
+            let fp = item(
+                &f,
+                "alice@a.test",
+                &["bob@b.test", "carol@b.test", "dave@b.test"],
+            );
+            f.sendmail_exits(75);
+            f.pass().await;
+            assert_eq!(f.calls(), 1, "tried, refused");
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute("DELETE FROM account_departures", []).unwrap();
+            drop(c);
+            departures(&mut f, &[("dave", now - 1)]);
+            f.sendmail_exits(0);
+            f.pass().await;
+            f.pass().await;
+            assert_eq!(f.calls(), 2);
+            assert_eq!(last_call(&f), "-oi -f alice@a.test carol@b.test");
+            let handed = f.jsonl("handed-to-postfix.jsonl");
+            assert_eq!(handed[0]["rcpts"], serde_json::json!(["carol@b.test"]));
+            let dropped = dropped_for(&f, &fp);
+            assert_eq!(dropped.len(), 2, "bob once, then dave once");
+            assert_eq!(dropped[0]["rcpts"], serde_json::json!(["bob@b.test"]));
+            assert_eq!(dropped[1]["rcpts"], serde_json::json!(["dave@b.test"]));
         }
 
         /// Station #725 AC 6: when the departures cannot be read, an item
