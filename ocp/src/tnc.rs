@@ -10,6 +10,7 @@
 
 use super::session::{LinkProgress, LinkSignals, TxTime};
 use std::{
+    collections::VecDeque,
     future::Future,
     io,
     net::Ipv4Addr,
@@ -59,7 +60,10 @@ struct BufferState {
 /// `DISCONNECTED`, before the teardown runs, still counts for that call.
 /// A `CONNECTED`, or a `CONNECT` of ours, ends that frozen reading; the
 /// teardown restart still subtracts only up to the `DISCONNECTED`, even
-/// when the next call has connected before it runs. A `PTT ON`
+/// when the next call has connected before it runs. Each `DISCONNECTED`'s
+/// figure and boundary are kept by link until that session's teardown, so
+/// a next call that connects and ends before it still has its own (see
+/// [`PttState::restart_after_teardown`]). A `PTT ON`
 /// still open at `DISCONNECTED` is closed then. A lost line is never
 /// guessed: a `PTT OFF` with no `PTT ON` adds a keydown and no time, and a
 /// second `PTT ON` adds a keydown and the time is counted from it (the
@@ -82,17 +86,41 @@ struct PttState {
     /// read) are counted on top, and [`PttState::restart_after_teardown`]
     /// keeps only those.
     at_disconnect: Option<(Duration, u32, bool)>,
-    /// The count at the link's last `DISCONNECTED`, kept until the
-    /// teardown restart uses it, even if the next call has connected by
-    /// then (its ACCEPT and `CONNECTED` can be read before the teardown
-    /// runs).
-    teardown_from: Option<(Duration, u32)>,
     /// `CONNECTED` lines read on this control connection: names the link a
     /// session runs on (see [`PttMeter::link`]).
     link: u64,
-    /// The figure at the last `DISCONNECTED`, with the link it ended. A
-    /// session on that link reads this, whatever was read after it.
-    ended: Option<(u64, TxTime)>,
+    /// The count at each recent `DISCONNECTED`, by the link it ended,
+    /// oldest first: at most [`ENDED_KEPT`]. A session on that link reads
+    /// its figure here, whatever was read after it, and its teardown
+    /// subtracts it.
+    ended: VecDeque<Ended>,
+}
+
+/// How many links' `DISCONNECTED` counts [`PttState`] keeps. Only calls
+/// that connect and end while one session is still tearing down need one.
+const ENDED_KEPT: usize = 8;
+
+/// The count at one link's `DISCONNECTED`, in the current count's terms.
+#[derive(Debug)]
+struct Ended {
+    link: u64,
+    tx: Duration,
+    keydowns: u32,
+    seen: bool,
+    /// The session's teardown has not yet subtracted it, and no restart
+    /// has dropped it since: [`PttState::restart_after_teardown`] can.
+    boundary: bool,
+}
+
+impl Ended {
+    fn tx_time(&self) -> TxTime {
+        TxTime {
+            tx_ms: self
+                .seen
+                .then(|| u64::try_from(self.tx.as_millis()).unwrap_or(u64::MAX)),
+            keydowns: self.keydowns,
+        }
+    }
 }
 
 impl PttState {
@@ -102,22 +130,38 @@ impl PttState {
         self.tx = Duration::ZERO;
         self.keydowns = 0;
         self.at_disconnect = None;
-        self.teardown_from = None;
+        for e in &mut self.ended {
+            e.boundary = false;
+        }
     }
 
-    /// Start a new count after a session's teardown: drop what was counted
-    /// up to the link's last `DISCONNECTED`, and keep what came after it,
-    /// an open keydown included. Without a `DISCONNECTED` (the control
-    /// connection closed), drop everything.
-    fn restart_after_teardown(&mut self) {
-        self.at_disconnect = None;
-        match self.teardown_from.take() {
-            Some((tx, keydowns)) => {
-                self.tx = self.tx.saturating_sub(tx);
-                self.keydowns = self.keydowns.saturating_sub(keydowns);
-            }
-            None => self.restart(),
+    /// Start a new count after the teardown of the session on `link`: drop
+    /// what was counted up to that link's `DISCONNECTED`, and keep what
+    /// came after it, an open keydown included. A later call that has
+    /// connected, or connected and ended, by then keeps its own count and
+    /// figure. Without a `DISCONNECTED` on `link` (the control connection
+    /// closed), drop everything.
+    fn restart_after_teardown(&mut self, link: u64) {
+        let Some(i) = self.ended.iter().position(|e| e.link == link && e.boundary) else {
+            self.restart();
+            return;
+        };
+        let (tx, keydowns) = (self.ended[i].tx, self.ended[i].keydowns);
+        for e in self.ended.iter_mut().take(i + 1) {
+            e.boundary = false;
         }
+        let later = self.ended.len() > i + 1;
+        for e in self.ended.iter_mut().skip(i + 1) {
+            e.tx = e.tx.saturating_sub(tx);
+            e.keydowns = e.keydowns.saturating_sub(keydowns);
+        }
+        self.tx = self.tx.saturating_sub(tx);
+        self.keydowns = self.keydowns.saturating_sub(keydowns);
+        // A later call's frozen reading stays, less this session's count.
+        self.at_disconnect = self
+            .at_disconnect
+            .filter(|_| later)
+            .map(|(t, k, seen)| (t.saturating_sub(tx), k.saturating_sub(keydowns), seen));
     }
 
     /// A command we sent to the TNC.
@@ -162,8 +206,20 @@ impl PttState {
             "DISCONNECTED" => {
                 self.close(now);
                 self.at_disconnect = Some((self.tx, self.keydowns, self.seen));
-                self.teardown_from = Some((self.tx, self.keydowns));
-                self.ended = Some((self.link, self.at(now)));
+                // A second DISCONNECTED on one link (no CONNECTED between)
+                // replaces the first, as the later end of that link.
+                let link = self.link;
+                self.ended.retain(|e| e.link != link);
+                if self.ended.len() == ENDED_KEPT {
+                    self.ended.pop_front();
+                }
+                self.ended.push_back(Ended {
+                    link,
+                    tx: self.tx,
+                    keydowns: self.keydowns,
+                    seen: self.seen,
+                    boundary: true,
+                });
             }
             l if l.starts_with("CONNECTED") => {
                 self.at_disconnect = None;
@@ -263,9 +319,9 @@ impl PttMeter {
     /// [`PttMeter::tx_time`].
     pub fn tx_time_on(&self, link: u64) -> TxTime {
         let p = self.lock();
-        match p.ended {
-            Some((l, t)) if l == link => t,
-            _ => p.at(Instant::now()),
+        match p.ended.iter().rev().find(|e| e.link == link) {
+            Some(e) => e.tx_time(),
+            None => p.at(Instant::now()),
         }
     }
 }
@@ -365,8 +421,10 @@ impl Control {
 
     /// Start a new PTT count without sending anything to the TNC: for a
     /// responder that keeps listening between sessions (station #713).
+    /// Called after the teardown of the session on the last `CONNECTED`
+    /// taken from `lines`.
     pub fn restart_tx_count(&self) {
-        self.ptt.lock().restart_after_teardown();
+        self.ptt.lock().restart_after_teardown(self.taken_link);
     }
 
     /// Wait for a line matching `pred`. `None` on timeout or when the
@@ -2140,7 +2198,7 @@ mod tests {
             keydowns: 2,
         };
         assert_eq!(p.at(t0 + ms(500)), ended);
-        p.restart_after_teardown();
+        p.restart_after_teardown(1);
         assert_eq!(
             p.at(t0 + ms(500)),
             TxTime {
@@ -2167,7 +2225,7 @@ mod tests {
         );
         // The teardown still subtracts only up to that DISCONNECTED, even
         // though the next call has connected since (Codex, #721).
-        p.restart_after_teardown();
+        p.restart_after_teardown(0);
         assert_eq!(
             p.at(t0 + ms(300)),
             TxTime {
@@ -2176,8 +2234,66 @@ mod tests {
             }
         );
         // Without a DISCONNECTED since, a teardown restart drops everything.
-        p.restart_after_teardown();
+        p.restart_after_teardown(1);
         assert_eq!(p.at(t0 + ms(300)).keydowns, 0);
+    }
+
+    /// B's DISCONNECTED, then C's whole call, are read before B's teardown:
+    /// B and C each keep their own figure, B's teardown subtracts only B's
+    /// count, and C's teardown then only C's (Codex, #721).
+    #[test]
+    fn a_later_call_that_ends_before_the_teardown_keeps_its_own_count() {
+        let t0 = Instant::now();
+        let mut p = PttState::default();
+        p.command("LISTEN ON");
+        feed(
+            &mut p,
+            t0,
+            &[
+                (0, "CONNECTED B A 2300"),
+                (10, "PTT ON"),
+                (110, "PTT OFF"),
+                (120, "DISCONNECTED"),
+                (200, "CONNECTED C A 2300"),
+                (210, "PTT ON"),
+                (260, "PTT OFF"),
+                (270, "DISCONNECTED"),
+                (300, "PTT ON"),
+            ],
+        );
+        let figure = |p: &PttState, link| {
+            p.ended
+                .iter()
+                .rev()
+                .find(|e| e.link == link)
+                .map(Ended::tx_time)
+        };
+        let b = TxTime {
+            tx_ms: Some(100),
+            keydowns: 1,
+        };
+        let c = TxTime {
+            tx_ms: Some(50),
+            keydowns: 1,
+        };
+        assert_eq!(figure(&p, 1), Some(b), "C's end does not replace B's");
+        p.restart_after_teardown(1);
+        assert_eq!(figure(&p, 1), Some(b), "B's figure stays readable");
+        // C's session runs after B's teardown, and reads C's figure alone.
+        assert_eq!(figure(&p, 2), Some(c), "C's figure is not B's plus C's");
+        assert_eq!(p.at(t0 + ms(400)), c, "C's reading is frozen at its end");
+        p.restart_after_teardown(2);
+        assert_eq!(
+            p.at(t0 + ms(400)),
+            TxTime {
+                tx_ms: Some(100),
+                keydowns: 1
+            },
+            "the next call's open keydown only"
+        );
+        // Each boundary is used once: a second teardown restarts in full.
+        p.restart_after_teardown(2);
+        assert_eq!(p.at(t0 + ms(400)).keydowns, 0);
     }
 
     /// A session reads its own link's figure at that link's DISCONNECTED,
