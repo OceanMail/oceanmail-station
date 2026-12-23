@@ -246,25 +246,108 @@ impl AirtimeLedger {
 
     /// The totals for `day`; zero when nothing was recorded.
     pub fn day(&self, day: i64) -> Result<DayAirtime, String> {
-        let row = self
-            .connection
-            .query_row(
-                "SELECT placed_ms, answered_ms FROM ocp_airtime WHERE utc_day = ?1",
-                params![day],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        Ok(row.map_or_else(DayAirtime::default, |(p, a)| DayAirtime {
-            placed: duration(p),
-            answered: duration(a),
-        }))
+        day_in(&self.connection, day)
     }
+}
+
+/// The totals for `day` in the ledger on `c`; zero when nothing was
+/// recorded that day.
+fn day_in(c: &Connection, day: i64) -> Result<DayAirtime, String> {
+    let row = c
+        .query_row(
+            "SELECT placed_ms, answered_ms FROM ocp_airtime WHERE utc_day = ?1",
+            params![day],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(row.map_or_else(DayAirtime::default, |(p, a)| DayAirtime {
+        placed: duration(p),
+        answered: duration(a),
+    }))
+}
+
+/// Read `day`'s totals from the database at `path` without changing it
+/// (station #681, the status API): opened read-only, nothing created.
+/// `Ok(None)` when there is no `ocp_airtime` table, as when the link runs
+/// without `--state-db` or with another database: nothing is metered here,
+/// which is not the same as zero. An error means the ledger can't be read.
+pub fn read_day(path: &Path, day: i64) -> Result<Option<DayAirtime>, String> {
+    use rusqlite::OpenFlags;
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    c.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let present = c
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ocp_airtime'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .is_some();
+    if !present {
+        return Ok(None);
+    }
+    day_in(&c, day).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Station #681: the status API's read-only view of the ledger.
+    #[test]
+    fn read_day_tells_absent_from_zero_and_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-airtime-read-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("station.db");
+
+        // No database file: an error, and none is made.
+        assert!(read_day(&path, 20_000).is_err());
+        assert!(!path.exists());
+
+        // A database without the table: not metered here.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (x INTEGER)")
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(read_day(&path, 20_000), Ok(None));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+
+        // The ledger: a day with no row is zero, another has its totals.
+        let ledger = AirtimeLedger::open(&path).unwrap();
+        ledger
+            .add(20_000, Airtime::Placed, Duration::from_millis(61_500))
+            .unwrap();
+        ledger.add(20_000, Airtime::Answered, secs(7)).unwrap();
+        drop(ledger);
+        assert_eq!(
+            read_day(&path, 20_000),
+            Ok(Some(DayAirtime {
+                placed: Duration::from_millis(61_500),
+                answered: secs(7),
+            }))
+        );
+        assert_eq!(read_day(&path, 20_001), Ok(Some(DayAirtime::default())));
+
+        // A table it can't read: an error, never zero.
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "DROP TABLE ocp_airtime; CREATE TABLE ocp_airtime (utc_day INTEGER PRIMARY KEY)",
+        )
+        .unwrap();
+        drop(c);
+        assert!(read_day(&path, 20_000).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
