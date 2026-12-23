@@ -44,6 +44,10 @@ INSUFFICIENT, PASS and no run in either scenario exit 0: a missing seed is
 not a failure of the code under test.
 Runs with a `resume_wait` block get the wait before each mid-item resume's
 first ITEM turn, per run and per profile (ocp-draft 7.5, station #330).
+Runs with a `tx_check` block get each node's own TX as its Rust sessions
+reported it (from Mercury's PTT lines, OCP Q81) beside the simulator's
+airtime for that node, flagged over 2 % with the run directory (station
+#715). `--tx-annotations` prints only those flags, as check-run annotations.
 
 Calling and contention results (oceanmail-s0-calls-1, arm_calls.py) get
 their own tables after those, under the same SIM-5 rule. A file with any
@@ -903,6 +907,93 @@ def resume_wait_table(runs):
     return out
 
 
+TX_ANNOTATIONS_MAX = 10
+
+
+def tx_check_rows(runs):
+    """(run, node, block) per node of every run with a `tx_check` block
+    (station #715), by run id and node."""
+    out = []
+    for r in sorted(runs, key=lambda x: x["run_id"]):
+        tc = r.get("tx_check")
+        for n, x in sorted(((tc or {}).get("nodes") or {}).items()):
+            out.append((r, n, x))
+    return out
+
+
+def _tx_flag(x, limit):
+    if x.get("reported_tx_s") is None or x.get("sessions_without_ptt"):
+        return "no PTT figure (%d of %d sessions)" % (x.get("sessions_without_ptt") or 0, x.get("sessions") or 0)
+    if x.get("flagged"):
+        return "over %g %%" % limit
+    return ""
+
+
+def tx_check_table(runs):
+    """Markdown lines (station #715): per node, the own TX its Rust sessions
+    reported beside the sim's airtime_s, and the flags with their run
+    directories. None when no result has the block."""
+    rows = tx_check_rows(runs)
+    if not rows:
+        return []
+    limit = rows[0][0]["tx_check"].get("limit_pct", 2.0)
+    out = ["", "Reported own TX vs the simulator's airtime per node (station #715; the Rust sides' tx_ms from "
+           "Mercury's PTT lines, summed over each node's sessions; flagged over %g %%; SIMULATOR, no RF claim):" % limit,
+           "", "| Run | Node | Sessions | Reported TX s | PTT keydowns | Sim airtime s | Difference s | Difference % | Flag |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    flagged, pcts = [], []
+    for r, n, x in rows:
+        flag = _tx_flag(x, limit)
+        out.append("| %s | %s | %d | %s | %d | %s | %s | %s | %s |" % (
+            r["run_id"], n, x.get("sessions") or 0, "–" if x.get("reported_tx_s") is None else fmt(x["reported_tx_s"], 2),
+            x.get("ptt_keydowns") or 0, "–" if x.get("sim_airtime_s") is None else fmt(x["sim_airtime_s"], 2),
+            "–" if x.get("diff_s") is None else "%+.2f" % x["diff_s"],
+            "–" if x.get("diff_pct") is None else "%+.2f" % x["diff_pct"], "**%s**" % flag if flag else ""))
+        if x.get("diff_pct") is not None:
+            pcts.append(abs(x["diff_pct"]))
+        if flag:
+            flagged.append("%s %s (%s; run dir `%s`)" % (r["run_id"], n, flag, r["tx_check"].get("run_dir")))
+    out += ["", "%d nodes in %d runs; |difference| mean %s %%, max %s %%." % (
+        len(rows), len({r["run_id"] for r, _, _ in rows}),
+        fmt(sum(pcts) / len(pcts), 2) if pcts else "–", fmt(max(pcts), 2) if pcts else "–")]
+    out += ["", "Flagged: %s." % "; ".join(flagged) if flagged else "No node flagged."]
+    return out
+
+
+def tx_check_annotations(runs, cap=TX_ANNOTATIONS_MAX):
+    """GitHub Actions annotation lines for the tx_check flags (station #715):
+    a `::warning` per flagged node, at most `cap` (past that, the last one
+    names the rest), or one `::notice` when none is flagged. Nothing when
+    no result has the block."""
+    rows = tx_check_rows(runs)
+    if not rows:
+        return []
+    limit = rows[0][0]["tx_check"].get("limit_pct", 2.0)
+    bad = []
+    for r, n, x in rows:
+        flag = _tx_flag(x, limit)
+        if flag:
+            bad.append(("s0 tx check %s %s" % (r["run_id"], n),
+                        "%s: reported own TX %s s vs sim airtime %s s (%s %%), %s; %d sessions, %d PTT keydowns; "
+                        "run dir %s. SIMULATOR." % (
+                            r["run_id"] + " " + n, "–" if x.get("reported_tx_s") is None else fmt(x["reported_tx_s"], 2),
+                            "–" if x.get("sim_airtime_s") is None else fmt(x["sim_airtime_s"], 2),
+                            "–" if x.get("diff_pct") is None else "%+.2f" % x["diff_pct"], flag,
+                            x.get("sessions") or 0, x.get("ptt_keydowns") or 0, r["tx_check"].get("run_dir"))))
+    if not bad:
+        pcts = [abs(x["diff_pct"]) for _, _, x in rows if x.get("diff_pct") is not None]
+        return ["::notice title=s0 tx check::%d nodes in %d runs within %g %% of the sim's airtime "
+                "(max |difference| %s %%). SIMULATOR." % (
+                    len(rows), len({r["run_id"] for r, _, _ in rows}), limit,
+                    fmt(max(pcts), 2) if pcts else "–")]
+    shown = bad if len(bad) <= cap else bad[:cap - 1]
+    out = ["::warning title=%s::%s" % (t, m.replace("\n", " ")) for t, m in shown]
+    if len(bad) > len(shown):
+        out.append("::warning title=s0 tx check summary::%d more flagged nodes not annotated (per-step cap): %s" % (
+            len(bad) - len(shown), ", ".join(t[len("s0 tx check "):] for t, _ in bad[len(shown):])))
+    return out
+
+
 PEER_AUTH_FIELDS = ("caller_sessions_03", "responder_sessions_03", "caller_handshake_bytes_per_session",
                     "responder_handshake_bytes_per_session", "caller_tags", "responder_tags",
                     "caller_tag_bytes", "responder_tag_bytes", "caller_item_tag_overhead_pct",
@@ -1090,6 +1181,8 @@ def main():
     p.add_argument("--gate-ocp3", action="store_true",
                    help="exit 1 when the OCP-3 (a) or (b) verdict is FAIL, with the OCP-3 tables on stderr "
                         "(INSUFFICIENT and no run in the scenario exit 0)")
+    p.add_argument("--tx-annotations", action="store_true",
+                   help="print only the reported-TX check (station #715) as GitHub Actions annotations")
     a = p.parse_args()
     if a.items:
         rows, summary, md = items_report(_seeds(a.seeds), a.ocp_bin)
@@ -1115,6 +1208,9 @@ def main():
         assert r.get("evidence_level") == "SIMULATOR"
         (runs if schema == RESULT_SCHEMA else calls).append(r)
     runs, late = split_late(runs)
+    if a.tx_annotations:
+        print("\n".join(tx_check_annotations(runs)))
+        return
     # arm_calls.py records sim_final.late_blocks too: same SIM-5 rule
     calls, late_calls = split_late(calls)
     late += late_calls
@@ -1249,6 +1345,7 @@ def main():
     out += ocp3a_table(runs, late, verdicts)
     out += ocp3b_table(runs, late, verdicts)
     out += resume_wait_table(runs)
+    out += tx_check_table(runs)
     out += peer_auth_tables(rows, {r["run_id"]: pair_settings(r) for r in runs})
     out += calls_tables(calls)
     out += discarded_md(late)
