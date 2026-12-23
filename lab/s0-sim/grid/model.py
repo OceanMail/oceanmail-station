@@ -40,6 +40,7 @@ class Channel:
     def __init__(self, rng, p_decode, hears=None):
         self.rng, self.p, self.hears = rng, p_decode, hears
         self.frames = []
+        self.verdicts = {}
 
     def audible(self, a, b):
         return self.hears is None or b in self.hears.get(a, ())
@@ -65,7 +66,14 @@ class Channel:
         return f
 
     def decoded(self, f, rx):
-        """Does `rx` decode frame f (all frames known by now)?"""
+        """Does `rx` decode frame f? Asked once frames overlapping f are
+        placed; the verdict is kept, so asking again gives the same answer."""
+        key = (id(f), rx)
+        if key not in self.verdicts:
+            self.verdicts[key] = self._decoded(f, rx)
+        return self.verdicts[key]
+
+    def _decoded(self, f, rx):
         if f[2] == rx or not self.audible(rx, f[2]):
             return False
         others = sum(1 for g in self.frames
@@ -132,23 +140,29 @@ def discovery(n, profile, seed, mode, period, run_after=600.0):
     if mode == "active":
         heapq.heappush(ev, (join, "j0", "Q"))
     window = max(2, n)
+    def learn(upto):
+        for f in ch.frames:
+            if f[1] <= upto and f[0] >= join and f[2] != "j0" and f[3] in ("P", "A") and f[2] not in known \
+                    and ch.decoded(f, "j0"):
+                known[f[2]] = f[1] - join
+
     while ev:
         t, who, kind = heapq.heappop(ev)
         if t >= end:
             break
+        if kind == "Q?":
+            # j0 re-queries, with the bitmap of what it has heard, if anyone is missing
+            learn(t)
+            if len(known) < n:
+                heapq.heappush(ev, (t, "j0", "Q"))
+            continue
         f = ch.key(who, ch.send_time(who, t), kind)
         if kind == "Q":
             for i in range(1, n + 1):
                 if i not in known and ch.decoded(f, i):
                     heapq.heappush(ev, (f[1] + rng.randrange(window) * SLOT_S + rng.uniform(0, 0.4), i, "A"))
             heapq.heappush(ev, (f[0] + 5 + window * SLOT_S + 8, "j0", "Q?"))
-        elif kind == "Q?":
-            ch.frames.remove(f)  # placeholder, not a frame: decide whether to query again
-            if len(known) < n:
-                heapq.heappush(ev, (t, "j0", "Q"))
-    for f in ch.frames:
-        if f[0] >= join and f[2] != "j0" and f[3] in ("P", "A") and ch.decoded(f, "j0"):
-            known.setdefault(f[2], f[1] - join)
+    learn(end)
     res = summary(n, known, 0, ch, end)
     grid_air = sum(f[1] - f[0] for f in ch.frames)
     res.update(mode=mode, period_s=period, grid_airtime_share=round(grid_air / end, 4))
