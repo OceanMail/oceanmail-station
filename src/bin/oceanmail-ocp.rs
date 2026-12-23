@@ -4555,7 +4555,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 }
                                 continue;
                             }
-                            Ok(tnc::Dial::Failed) => {
+                            Ok(tnc::Dial::Failed(_)) => {
                                 let spent = lease
                                     .as_ref()
                                     .is_some_and(|l| placed.elapsed() >= l.dial_budget());
@@ -6268,6 +6268,8 @@ mod exit_code_tests {
             progress_received: 0,
             progress_sent: 0,
             timeline: vec![],
+            tx_ms: None,
+            ptt_keydowns: 0,
             end,
         }
     }
