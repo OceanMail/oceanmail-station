@@ -203,9 +203,14 @@ impl PttState {
 }
 
 /// A handle on a TNC's PTT count (station #713), for a session to read at
-/// its end. See [`Control::tx_time`].
+/// its end. See [`Control::tx_time`]. The handle in a session's
+/// [`Control::signals`] is pinned to the link of the `CONNECTED` line that
+/// started the session.
 #[derive(Clone)]
-pub struct PttMeter(Arc<Mutex<PttState>>);
+pub struct PttMeter {
+    state: Arc<Mutex<PttState>>,
+    pinned: Option<u64>,
+}
 
 impl std::fmt::Debug for PttMeter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -215,7 +220,18 @@ impl std::fmt::Debug for PttMeter {
 
 impl PttMeter {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(PttState::default())))
+        Self {
+            state: Arc::new(Mutex::new(PttState::default())),
+            pinned: None,
+        }
+    }
+
+    /// This meter, pinned to `link`: [`PttMeter::link`] then answers that.
+    pub(crate) fn on_link(&self, link: u64) -> Self {
+        Self {
+            state: self.state.clone(),
+            pinned: Some(link),
+        }
     }
 
     /// A control line from the TNC, read now.
@@ -224,7 +240,7 @@ impl PttMeter {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PttState> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Our TX time in the current count, with a keydown still open counted
@@ -234,10 +250,11 @@ impl PttMeter {
         self.lock().at(Instant::now())
     }
 
-    /// The link now up: a session takes it when it starts and reads its
-    /// figure with [`PttMeter::tx_time_on`].
+    /// The session's link: the one this handle is pinned to, else the
+    /// latest `CONNECTED` read. A session takes it when it starts and reads
+    /// its figure with [`PttMeter::tx_time_on`].
     pub fn link(&self) -> u64 {
-        self.lock().link
+        self.pinned.unwrap_or_else(|| self.lock().link)
     }
 
     /// Our TX time for a session on `link`: the figure at that link's
@@ -256,7 +273,11 @@ impl PttMeter {
 /// The TNC control connection.
 pub struct Control {
     w: OwnedWriteHalf,
-    lines: mpsc::UnboundedReceiver<String>,
+    /// Each control line, with the link count after it was read.
+    lines: mpsc::UnboundedReceiver<(String, u64)>,
+    /// The link of the last `CONNECTED` line taken from `lines`: the one a
+    /// session on this control connection runs on (station #713).
+    taken_link: u64,
     disc: watch::Receiver<bool>,
     buffer: Arc<Mutex<BufferState>>,
     progress: LinkProgress,
@@ -316,6 +337,7 @@ impl Control {
         Ok(Self {
             w,
             lines,
+            taken_link: 0,
             disc,
             buffer,
             progress,
@@ -358,10 +380,21 @@ impl Control {
         loop {
             let left = end.saturating_duration_since(Instant::now());
             match timeout(left, self.lines.recv()).await {
-                Ok(Some(l)) if pred(&l) => return Some(l),
-                Ok(Some(_)) => continue,
+                Ok(Some((l, link))) => {
+                    self.took(&l, link);
+                    if pred(&l) {
+                        return Some(l);
+                    }
+                }
                 Ok(None) | Err(_) => return None,
             }
+        }
+    }
+
+    /// Note the link of a `CONNECTED` line taken from `lines`.
+    fn took(&mut self, line: &str, link: u64) {
+        if line.starts_with("CONNECTED") {
+            self.taken_link = link;
         }
     }
 
@@ -378,7 +411,9 @@ impl Control {
             progress: Some(self.progress.clone()),
             lost: Some(self.disc.clone()),
             preempt: None,
-            ptt: Some(self.ptt.clone()),
+            // The link of the CONNECTED this session was started on, not
+            // the latest one read: the reader runs ahead (station #713).
+            ptt: Some(self.ptt.on_link(self.taken_link)),
         }
     }
 
@@ -419,7 +454,7 @@ impl Control {
 
 async fn read_control(
     mut r: OwnedReadHalf,
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::UnboundedSender<(String, u64)>,
     disc: watch::Sender<bool>,
     buffer: Arc<Mutex<BufferState>>,
     progress: LinkProgress,
@@ -458,7 +493,8 @@ async fn read_control(
                 }
                 b.value = Some(v);
             }
-            let _ = tx.send(line);
+            let link = ptt.link();
+            let _ = tx.send((line, link));
         }
     }
     // Control connection gone: treat as link lost.
@@ -778,7 +814,8 @@ impl StationTnc {
     /// An inbound `CONNECTED` already queued on the control port (a peer
     /// called while this side was busy), without waiting.
     pub fn pending_inbound(&mut self) -> Option<String> {
-        while let Ok(l) = self.ctl.lines.try_recv() {
+        while let Ok((l, link)) = self.ctl.lines.try_recv() {
+            self.ctl.took(&l, link);
             if l.starts_with("CONNECTED") {
                 eprintln!("[ocp tnc {}] inbound (queued) {l}", ts());
                 return Some(connected_peer(&l, &self.mycall).unwrap_or_default());
@@ -2415,6 +2452,39 @@ mod tests {
             drop(tnc);
             fake.await.unwrap();
         }
+    }
+
+    /// The reader runs ahead of the Station: B's call, its DISCONNECTED and
+    /// C's call are all read before the Station takes B's CONNECTED. B's
+    /// session is pinned to B's link and reads B's figure (Codex, #721).
+    #[tokio::test]
+    async fn a_session_is_pinned_to_the_connected_it_was_started_on() {
+        use Step::*;
+        let (port, fake) = fake_ptt(
+            "LISTEN ON",
+            vec![Say(
+                "PTT ON\rPTT OFF\rCONNECTED TESTB TESTA 2300\rDISCONNECTED\r\
+                 PTT ON\rPTT OFF\rCONNECTED TESTC TESTA 2300\r",
+            )],
+        )
+        .await;
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        // Let the reader take every line before the Station looks.
+        sleep(ms(300)).await;
+        assert_eq!(
+            tnc.next_event(ms(100)).await,
+            TncEvent::Inbound("testb".into())
+        );
+        let b = tnc.ctl.signals().ptt.expect("meter");
+        assert_eq!(b.tx_time_on(b.link()).keydowns, 1, "B's ACCEPT only");
+        assert_eq!(
+            tnc.next_event(ms(100)).await,
+            TncEvent::Inbound("testc".into())
+        );
+        let c = tnc.ctl.signals().ptt.expect("meter");
+        assert_eq!(c.tx_time_on(c.link()).keydowns, 2, "C's link is live");
+        drop(tnc);
+        fake.await.unwrap();
     }
 
     /// A TNC that sends no PTT line: `None` and no keydowns.
