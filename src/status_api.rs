@@ -170,11 +170,57 @@ pub struct LinkSummary {
     /// Message-ID, fingerprint or peer.
     pub ocp_spool: OcpLinkView,
     pub radio: Value,
+    /// Today's metered OCP airtime (station #681), from the `ocp_airtime`
+    /// ledger in the Station database, read-only. `null` when there is no
+    /// ledger there (the link is not metering into this database), and
+    /// also `null` with `airtime_error` set when it can't be read: never
+    /// zeros for a ledger that isn't there. Local counting only, no
+    /// balances.
+    pub airtime: Option<AirtimeToday>,
+    /// Set only when the airtime ledger can't be read: a fixed text, no
+    /// path or database detail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airtime_error: Option<&'static str>,
     pub not_available: Vec<&'static str>,
     /// Things an operator should know about what the counts leave out.
     /// Fixed texts only: no path, peer or message detail.
     pub warnings: Vec<&'static str>,
     pub note: &'static str,
+}
+
+/// One UTC day's metered airtime, in whole seconds (rounded down).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct AirtimeToday {
+    /// `unix / 86400` of the day shown.
+    pub utc_day: i64,
+    /// Calls this Station placed: dial, session and teardown.
+    pub placed_s: u64,
+    /// Sessions a peer placed and this Station answered.
+    pub answered_s: u64,
+}
+
+const AIRTIME_UNREADABLE: &str =
+    "unknown: the airtime ledger (ocp_airtime) in the Station database could not be read";
+
+/// Today's airtime for the link view: the day's totals, `None` with no
+/// ledger, or the fixed error text when it can't be read.
+pub fn airtime_today(
+    db_path: &Path,
+    now_unix: i64,
+) -> (Option<AirtimeToday>, Option<&'static str>) {
+    let day = crate::ocp_airtime::utc_day(now_unix);
+    match crate::ocp_airtime::read_day(db_path, day) {
+        Ok(Some(d)) => (
+            Some(AirtimeToday {
+                utc_day: day,
+                placed_s: d.placed.as_secs(),
+                answered_s: d.answered.as_secs(),
+            }),
+            None,
+        ),
+        Ok(None) => (None, None),
+        Err(_) => (None, Some(AIRTIME_UNREADABLE)),
+    }
 }
 
 const LINK_NOTE: &str = "The Station's link is OCP over Mercury (oceanmail-ocp.service). It records \
@@ -204,6 +250,8 @@ async fn link_summary(
     let now = crate::now_unix();
     let ocp_dir = state.ocp_state_dir.clone();
     let ocp = blocking(move || Ok(scan_ocp_spool(&ocp_dir))).await?;
+    let db_path = state.db_path.clone();
+    let (airtime, airtime_error) = blocking(move || Ok(airtime_today(&db_path, now))).await?;
     let radio = state.radio.read().await.clone();
     let stale = radio.stale_at(now);
     let mut radio = serde_json::to_value(&radio).map_err(|_| StatusError::Unavailable)?;
@@ -221,6 +269,8 @@ async fn link_summary(
             remote_systems: Vec::new(),
             ocp_spool: ocp.link_view(),
             radio,
+            airtime,
+            airtime_error,
             not_available: LINK_GAPS.to_vec(),
             warnings: ocp.link_warnings(),
             note: LINK_NOTE,
@@ -2922,6 +2972,73 @@ mod tests {
         let value = body(link_summary(State(state), bearer(&token)).await.unwrap()).await;
         assert_eq!(value["transport_recorder_present"], false);
         assert_eq!(value["ocp_spool"]["state_dir_readable"], false);
+        let _ = fs::remove_dir_all(auth_dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Station #681: today's metered airtime in the link view. Absent and
+    /// unreadable ledgers are `null`, never zeros; an unreadable one says
+    /// so without any path or database detail.
+    #[tokio::test]
+    async fn link_view_shows_todays_airtime_from_the_ledger() {
+        let (root, db) = temp_db();
+        let (state, token, auth_dir) = state_with(&["station_status_read"], db.clone());
+        let link = || async {
+            body(
+                link_summary(State(state.clone()), bearer(&token))
+                    .await
+                    .unwrap(),
+            )
+            .await
+        };
+
+        // No ledger in the Station database: not metered here.
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (x INTEGER)")
+            .unwrap();
+        let value = link().await;
+        assert_eq!(value["airtime"], Value::Null, "{value}");
+        assert!(value.get("airtime_error").is_none(), "{value}");
+
+        // The ledger, with today's totals (whole seconds, rounded down).
+        let today = crate::ocp_airtime::utc_day(crate::now_unix());
+        let ledger = crate::ocp_airtime::AirtimeLedger::open(&db).unwrap();
+        ledger
+            .add(
+                today,
+                crate::ocp_airtime::Airtime::Placed,
+                std::time::Duration::from_millis(61_900),
+            )
+            .unwrap();
+        ledger
+            .add(
+                today,
+                crate::ocp_airtime::Airtime::Answered,
+                std::time::Duration::from_secs(7),
+            )
+            .unwrap();
+        drop(ledger);
+        let value = link().await;
+        assert_eq!(
+            value["airtime"],
+            json!({"utc_day": today, "placed_s": 61, "answered_s": 7}),
+            "{value}"
+        );
+        assert!(value.get("airtime_error").is_none(), "{value}");
+
+        // A ledger it can't read: unknown, not zero, and no path.
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE ocp_airtime; CREATE TABLE ocp_airtime (utc_day INTEGER PRIMARY KEY)",
+            )
+            .unwrap();
+        let value = link().await;
+        assert_eq!(value["airtime"], Value::Null, "{value}");
+        let error = value["airtime_error"].as_str().unwrap();
+        assert!(error.starts_with("unknown:"), "{error}");
+        assert!(!value.to_string().contains(&root.display().to_string()));
         let _ = fs::remove_dir_all(auth_dir);
         let _ = fs::remove_dir_all(root);
     }
