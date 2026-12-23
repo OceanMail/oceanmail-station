@@ -335,9 +335,11 @@ pub enum LedgerCheck {
     Readable(DayAirtime),
     /// No `ocp_airtime` yet: the link makes it at start.
     NoTable,
-    /// The link would not start on it ([`AirtimeLedger::open`] refuses it),
-    /// or its rows don't read back.
+    /// The link would not start on it: [`AirtimeLedger::open`] refuses it.
     Refused { reason: String },
+    /// The link starts on it, but the day's row doesn't read back: the
+    /// start-up line says `today unknown`, as here (Codex P2 on #743).
+    DayUnreadable { reason: String },
 }
 
 /// Look at the airtime ledger in the database at `path` without changing
@@ -366,7 +368,7 @@ pub fn check_ledger(path: &Path, day: i64) -> Result<LedgerCheck, String> {
     let ledger = AirtimeLedger { connection };
     Ok(match ledger.day(day) {
         Ok(d) => LedgerCheck::Readable(d),
-        Err(reason) => LedgerCheck::Refused { reason },
+        Err(reason) => LedgerCheck::DayUnreadable { reason },
     })
 }
 
@@ -605,8 +607,11 @@ mod tests {
             .unwrap();
         assert!(matches!(
             check_ledger(&path, 7),
-            Ok(LedgerCheck::Refused { .. })
+            Ok(LedgerCheck::DayUnreadable { .. })
         ));
+        // The link still opens it, as the check says; only the day is
+        // unknown.
+        assert!(AirtimeLedger::open(&path).unwrap().day(7).is_err());
         let _ = std::fs::remove_file(&path);
     }
 }

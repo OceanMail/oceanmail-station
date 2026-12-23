@@ -134,6 +134,10 @@ state_check_report() {
                     bad "OCP link airtime ledger (ocp_airtime) in $1 is refused: the link does not start"
                     hint "${reason%)}"
                     hint "restore $1 from a backup, or move the ocp_airtime table aside (man 8 oceanmail-station-doctor)" ;;
+                "airtime: today unknown ("*")")
+                    reason="${airtime#airtime: today unknown (}"
+                    warn "OCP link airtime ledger in $1: today's totals do not read back; the link still starts and meters"
+                    hint "${reason%)}" ;;
                 "airtime: today "*|"airtime: none yet") ok "OCP link $airtime ($1)" ;;
                 *) bad "cannot check the OCP link's airtime ledger in $1"
                    hint "oceanmail-ocp state-check --state-db $1: $3" ;;

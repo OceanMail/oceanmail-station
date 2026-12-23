@@ -148,8 +148,9 @@
 //!     Station #644: whether the link's scheduler state in the Station
 //!     state database reads back, without changing it (opened read-only).
 //!     One line on stdout, then (station #733) one on the airtime ledger:
-//!     `airtime: today placed Ns, answered Ns`, `airtime: none yet` or
-//!     `airtime: refused (REASON)`. Exit 0 both read (or nothing stored
+//!     `airtime: today placed Ns, answered Ns`, `airtime: none yet`,
+//!     `airtime: today unknown (REASON)` (the link starts, but today's row
+//!     doesn't read back) or `airtime: refused (REASON)`. Exit 0 both read (or nothing stored
 //!     yet); 1 the scheduler state can't be read back, so `station
 //!     --state-db` places no calls of its own, or the ledger is refused, so
 //!     the link does not start; 2 the database can't be opened.
@@ -4880,6 +4881,12 @@ fn do_state_check(a: &Args) -> Result<u8, String> {
         Ok(LedgerCheck::Refused { reason }) => {
             println!("airtime: refused ({reason})");
             1
+        }
+        // The link starts and meters; only today's totals are unknown, as
+        // its start-up line says (Codex P2 on #743).
+        Ok(LedgerCheck::DayUnreadable { reason }) => {
+            println!("airtime: today unknown ({reason})");
+            0
         }
         Err(e) => {
             println!("cannot open {db}: {e}");

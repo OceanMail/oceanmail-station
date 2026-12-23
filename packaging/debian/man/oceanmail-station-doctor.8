@@ -107,6 +107,8 @@ A ledger the link refuses (an
 that is not a table, or lacks its
 .BR utc_day " key, " placed_ms " or " answered_ms
 columns) is a FAIL with the reason, because the link does not start on it.
+A ledger whose row for today does not read back is a WARN: the link still
+starts and meters, but its daily totals are unknown.
 Without
 .B \-\-state\-db
 nothing is printed for this check.

@@ -138,7 +138,8 @@ reads back, in one line on standard output, then its airtime ledger in a
 second:
 .BI "airtime: today placed " N "s, answered " N s,
 .BR "airtime: none yet" ,
-or
+.BI "airtime: today unknown (" REASON )
+(the link starts, but today's row does not read back), or
 .BI "airtime: refused (" REASON ) \fR.
 The database is opened read-only and nothing is created or changed.
 Exits 0 when both read back (or none is stored yet), 1 when the scheduler

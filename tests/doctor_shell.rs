@@ -285,6 +285,7 @@ fn report(rc: i32, check: &str) -> String {
     let script = format!(
         "ok() {{ printf 'OK %s\\n' \"$*\"; }}\n\
          bad() {{ printf 'FAIL %s\\n' \"$*\"; }}\n\
+         warn() {{ printf 'WARN %s\\n' \"$*\"; }}\n\
          hint() {{ printf '  %s\\n' \"$*\"; }}\n\
          OCP_DEFAULTS=/etc/default/oceanmail-ocp\n\
          {}state_check_report \"$@\"\n",
@@ -335,6 +336,17 @@ fn state_check_report_shows_the_airtime_ledger() {
          \x20 no placed_ms column\n\
          \x20 restore /s.db from a backup, or move the ocp_airtime table aside \
          (man 8 oceanmail-station-doctor)\n"
+    );
+    assert_eq!(
+        report(
+            0,
+            "scheduler state readable: none stored yet\n\
+             airtime: today unknown (Invalid column type Text)"
+        ),
+        "OK OCP link scheduler state readable: none stored yet (/s.db)\n\
+         WARN OCP link airtime ledger in /s.db: today's totals do not read back; \
+         the link still starts and meters\n\
+         \x20 Invalid column type Text\n"
     );
     let both = report(
         1,
