@@ -588,7 +588,7 @@ async fn crew_device_on_lan_reaches_no_management_route() {
     .await
     .unwrap();
     assert_eq!(status, 200, "admin control: departure routes are on LAN");
-    assert_eq!(policy["default_grace_days"], 30);
+    assert_eq!(policy["default_grace_days"], 7, "ADR-015 Q75 default");
     // Station #139: a device reads its own pre-purge warnings on LAN.
     let (status, warnings) = https(
         &s,

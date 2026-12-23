@@ -45,8 +45,10 @@ const IMAP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LINE: usize = 8 * 1024;
 const MAX_PASSWORD: usize = 1024;
 
-/// ADR-015 §5 and owner answer 1: grace between departure and purge.
-pub const DEFAULT_GRACE_DAYS: i64 = 30;
+/// ADR-015 §5: grace between departure and purge. Owner answer 1 set 30
+/// days; owner ruling Q75 (2026-12-22, station #725) set 7: the Station
+/// holds the mail it has for 7 days, so the leave can be reversed.
+pub const DEFAULT_GRACE_DAYS: i64 = 7;
 
 /// What `POST /api/v1/devices/self/accounts` grants when the request names
 /// no `permissions`. The account holder has just proved the account's own
@@ -2014,7 +2016,7 @@ mod tests {
         // Set: default grace, nothing changes before the departure time.
         let set = set_departure(&db, "alice", 5_000, None, "admin", 1_000).unwrap();
         assert_eq!(set.grace_days, DEFAULT_GRACE_DAYS);
-        assert_eq!(set.grace_ends_at_unix(), 5_000 + 30 * DAY);
+        assert_eq!(set.grace_ends_at_unix(), 5_000 + DEFAULT_GRACE_DAYS * DAY);
         assert_eq!(load_departure(&db, "alice").unwrap(), Some(set));
         assert_eq!(granted(4_999), vec![alice.clone(), bob.clone()]);
 
@@ -2118,14 +2120,14 @@ mod tests {
     #[test]
     fn station_default_grace_is_configurable_but_not_below_the_floor() {
         let (root, db) = temp_db();
-        assert_eq!(load_default_grace_days(&db).unwrap(), 30);
+        assert_eq!(load_default_grace_days(&db).unwrap(), DEFAULT_GRACE_DAYS);
         for days in [MIN_UNCONFIRMED_GRACE_DAYS - 1, 0, -5, MAX_GRACE_DAYS + 1] {
             assert_eq!(
                 set_default_grace_days(&db, days, "admin", 10),
                 Err(DepartureError::Invalid)
             );
         }
-        assert_eq!(load_default_grace_days(&db).unwrap(), 30);
+        assert_eq!(load_default_grace_days(&db).unwrap(), DEFAULT_GRACE_DAYS);
         set_default_grace_days(&db, 45, "admin", 10).unwrap();
         assert_eq!(load_default_grace_days(&db).unwrap(), 45);
         // New departures take the Station default; one already set keeps its grace.
@@ -2333,7 +2335,7 @@ mod tests {
             }
         }
         assert_eq!(load_departure(&lab.db, "alice").unwrap(), None);
-        assert_eq!(load_default_grace_days(&lab.db).unwrap(), 30);
+        assert_eq!(load_default_grace_days(&lab.db).unwrap(), DEFAULT_GRACE_DAYS);
     }
 
     #[tokio::test]
@@ -2353,8 +2355,8 @@ mod tests {
         assert_eq!(
             set,
             json!({
-                "account_id": "alice", "departure_at_unix": 3_000, "grace_days": 30,
-                "grace_ends_at_unix": 3_000 + 30 * DAY, "short_grace_confirmed": false,
+                "account_id": "alice", "departure_at_unix": 3_000, "grace_days": DEFAULT_GRACE_DAYS,
+                "grace_ends_at_unix": 3_000 + DEFAULT_GRACE_DAYS * DAY, "short_grace_confirmed": false,
                 "departed": false,
             })
         );
@@ -2566,7 +2568,7 @@ mod tests {
         }
         // Nothing changed for alice, and no short grace was confirmed.
         let kept = load_departure(&lab.db, "alice").unwrap().unwrap();
-        assert_eq!((kept.departure_at_unix, kept.grace_days), (5_000, 30));
+        assert_eq!((kept.departure_at_unix, kept.grace_days), (5_000, DEFAULT_GRACE_DAYS));
         assert!(!kept.short_grace_confirmed);
         assert_eq!(load_departure(&lab.db, "nobody").unwrap(), None);
     }
@@ -2600,7 +2602,7 @@ mod tests {
         assert_eq!(cancel_own(&lab, &crew, "alice", "guess").await, rejected);
         assert_eq!(confirm_own(&lab, &crew, "alice", "guess").await, rejected);
         let kept = load_departure(&lab.db, "alice").unwrap().unwrap();
-        assert_eq!((kept.departure_at_unix, kept.grace_days), (5_000, 30));
+        assert_eq!((kept.departure_at_unix, kept.grace_days), (5_000, DEFAULT_GRACE_DAYS));
         assert!(!kept.short_grace_confirmed);
         let (status, got) = body(
             own_departure(
@@ -2676,8 +2678,8 @@ mod tests {
         assert_eq!(
             set,
             json!({
-                "account_id": "alice", "departure_at_unix": 3_000, "grace_days": 30,
-                "grace_ends_at_unix": 3_000 + 30 * DAY, "short_grace_confirmed": false,
+                "account_id": "alice", "departure_at_unix": 3_000, "grace_days": DEFAULT_GRACE_DAYS,
+                "grace_ends_at_unix": 3_000 + DEFAULT_GRACE_DAYS * DAY, "short_grace_confirmed": false,
                 "departed": false,
             })
         );
@@ -2753,7 +2755,7 @@ mod tests {
         let (status, confirmed) = confirm_own(&lab, &crew, "alice", "pw").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(confirmed["short_grace_confirmed"], true);
-        assert_eq!(confirmed["grace_days"], 30);
+        assert_eq!(confirmed["grace_days"], DEFAULT_GRACE_DAYS);
         let (status, shortened) = put_dep(&lab, &admin, "alice", 6_000, Some(3)).await;
         assert_eq!(
             (status, &shortened["grace_days"]),

@@ -321,7 +321,9 @@ Record: `account_id`, `departure_at_unix`, `grace_days`,
 - `departure_at_unix` before the Station's current time answers 400
   `departure_in_past`; the current second is accepted and ends access at
   once. More than 3650 days ahead answers 400 `invalid_request`.
-- Grace: 30 days unless the Station default was changed. A new departure
+- Grace: 7 days unless the Station default was changed (owner ruling Q75,
+  station #725; it was 30). For those 7 days the Station holds the mail it
+  already has, so the leave can be reversed with a restore. A new departure
   without `grace_days` takes the Station default at that moment; a change
   without it keeps the account's grace. Range 0 to 365 days. The Station
   default itself is 7 to 365 days.
