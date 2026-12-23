@@ -172,8 +172,10 @@ fn retention_sweeps_while_the_tnc_closes_the_connection_at_once() {
     let copy = root.join("sent/testb").join(&name);
     let station = spawn(&root, port);
 
+    // Wait for both: the sweep can land on the first reconnect, before the
+    // TNC has closed a second time (station #732).
     let deadline = Instant::now() + Duration::from_secs(20);
-    while copy.exists() && Instant::now() < deadline {
+    while (copy.exists() || closed.load(Ordering::SeqCst) < 2) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(100));
     }
     let log = station.stderr.lock().unwrap().clone();
