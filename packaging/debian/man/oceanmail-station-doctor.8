@@ -99,6 +99,16 @@ of its own until it is repaired, while calls from peers are still answered,
 so from outside it only looks as if nothing is sent.
 A database that cannot be opened is a FAIL too, because the link does not
 start.
+The same check reports the link's airtime ledger (the
+.B ocp_airtime
+table): today's placed and answered seconds, or none yet, is OK.
+A ledger the link refuses (an
+.B ocp_airtime
+that is not a table, or lacks its
+.BR utc_day " key, " placed_ms " or " answered_ms
+columns) is a FAIL with the reason, because the link does not start on it.
+A ledger whose row for today does not read back is a WARN: the link still
+starts and meters, but its daily totals are unknown.
 Without
 .B \-\-state\-db
 nothing is printed for this check.
@@ -117,6 +127,16 @@ empty the two scheduler tables, for example with
 and start the service again.
 A reset forgets which peers were failing, so each due call is placed once
 more before any backoff starts again.
+.PP
+To repair a refused airtime ledger, restore the database from a backup, or
+stop
+.BR oceanmail-ocp.service ,
+move the table aside, for example with
+.B sqlite3
+.I PATH
+.BR "'ALTER TABLE ocp_airtime RENAME TO ocp_airtime_old;'" ,
+and start the service again: the link makes a new, empty ledger, so the
+day's totals start again from zero.
 .PP
 Words follow the Station's evidence rules: a message that left the
 Postfix queue for OCP is reported as queued for OCP, not as sent or
