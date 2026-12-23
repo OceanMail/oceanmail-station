@@ -509,6 +509,7 @@ With `--state-db PATH`, each call the Station places also holds one lease (slice
 - A session is never cut for the lease. One that runs past it is logged (`call PEER: ran Ns past its lease (metered, not cut)`) and metered.
 - Calls the Station answers are metered and never refused.
 - Every placed call (dial, session and teardown, failed dials included) and every answered session (session and teardown, not the local hand-off after it) is added to the `ocp_airtime` table: one row per UTC day with placed and answered milliseconds. A call across UTC midnight is split at it. The log gives each one and the day's totals (`airtime: placed call PEER Ns; today placed Ns, answered Ns`), and the start-up line gives today's totals: `lease per call: on, 600s per placed call, dial attempts up to 120s; airtime today placed Ns, answered Ns (PATH)`. A restart keeps them. A failed save is logged and never stops a call.
+- The ledger keeps 400 UTC days before today (`KEEP_DAYS`, station #734): a year plus margin, so a day can be compared with the same day a year earlier. Older rows are deleted when the link opens the ledger (logged as `airtime: pruned N day(s) older than 400 days` when there were any; a failed prune is logged and metering goes on), and again on the first metered call of each new UTC day, in the same transaction as that call's addition.
 
 **Default: off.** Without `--state-db` there is no lease, each dial attempt waits 120 s as before, and nothing is metered (`lease per call: off (no --state-db)`).
 
