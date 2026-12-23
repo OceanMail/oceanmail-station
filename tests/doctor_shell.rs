@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Unit tests for the pure shell helpers of `oceanmail-station-doctor`
-//! (station #711): `state_db()` and `enqueue_limit()`. Each helper is cut
+//! (station #711): `state_db()`, `enqueue_limit()` and (station #733)
+//! `state_check_report()`. Each helper is cut
 //! from the script itself, so the test cannot drift from a copy, and run
 //! with `/bin/sh` on a temporary defaults file. No root, no network, no
 //! packaged install.
@@ -276,4 +277,127 @@ fn enqueue_limit_reads_each_key_on_its_own() {
                 OCP_ENQUEUE_WARN_ITEM_BYTES=lots\n";
     assert_eq!(enqueue_limit("enqueue-max", text, MAX), "limit 2000");
     assert_eq!(enqueue_limit("enqueue-warn", text, WARN), "bad 3 lots");
+}
+
+/// Run the doctor's `state_check_report` on a check's exit status and
+/// output, with `ok`, `bad` and `hint` printing what they get.
+fn report(rc: i32, check: &str) -> String {
+    let script = format!(
+        "ok() {{ printf 'OK %s\\n' \"$*\"; }}\n\
+         bad() {{ printf 'FAIL %s\\n' \"$*\"; }}\n\
+         warn() {{ printf 'WARN %s\\n' \"$*\"; }}\n\
+         hint() {{ printf '  %s\\n' \"$*\"; }}\n\
+         OCP_DEFAULTS=/etc/default/oceanmail-ocp\n\
+         {}state_check_report \"$@\"\n",
+        function("state_check_report")
+    );
+    let out = Command::new(SH)
+        .arg("-c")
+        .arg(&script)
+        .arg(SH)
+        .args(["/s.db", &rc.to_string(), check])
+        .output()
+        .expect("run /bin/sh");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Station #733: the doctor reports the scheduler line and the airtime
+/// line of `state-check` apart; a refused ledger is a FAIL with a hint.
+#[test]
+fn state_check_report_shows_the_airtime_ledger() {
+    if !have_sh() {
+        return;
+    }
+    assert_eq!(
+        report(
+            0,
+            "scheduler state readable: 2 peer(s) on record, 0 backing off\n\
+             airtime: today placed 42s, answered 0s"
+        ),
+        "OK OCP link scheduler state readable: 2 peer(s) on record, 0 backing off (/s.db)\n\
+         OK OCP link airtime: today placed 42s, answered 0s (/s.db)\n"
+    );
+    assert_eq!(
+        report(
+            0,
+            "scheduler state readable: none stored yet\nairtime: none yet"
+        ),
+        "OK OCP link scheduler state readable: none stored yet (/s.db)\n\
+         OK OCP link airtime: none yet (/s.db)\n"
+    );
+    assert_eq!(
+        report(
+            1,
+            "scheduler state readable: none stored yet\n\
+             airtime: refused (no placed_ms column)"
+        ),
+        "OK OCP link scheduler state readable: none stored yet (/s.db)\n\
+         FAIL OCP link airtime ledger (ocp_airtime) in /s.db is refused: the link does not start\n\
+         \x20 no placed_ms column\n\
+         \x20 restore /s.db from a backup, or move the ocp_airtime table aside \
+         (man 8 oceanmail-station-doctor)\n"
+    );
+    assert_eq!(
+        report(
+            0,
+            "scheduler state readable: none stored yet\n\
+             airtime: today unknown (Invalid column type Text)"
+        ),
+        "OK OCP link scheduler state readable: none stored yet (/s.db)\n\
+         WARN OCP link airtime ledger in /s.db: today's totals do not read back; \
+         the link still starts and meters\n\
+         \x20 Invalid column type Text\n"
+    );
+    let both = report(
+        1,
+        "scheduler state refused: bad row\nairtime: refused (a view, not a table)",
+    );
+    assert_eq!(both.matches("FAIL ").count(), 2, "{both}");
+    assert!(
+        both.contains("  bad row; calls from peers are still answered\n"),
+        "{both}"
+    );
+    // An airtime line the doctor doesn't know (an older binary gives none)
+    // is not taken for OK.
+    let old = report(0, "scheduler state readable: none stored yet");
+    assert!(
+        old.contains("FAIL cannot check the OCP link's airtime ledger in /s.db"),
+        "{old}"
+    );
+    let gone = report(2, "cannot open /s.db: unable to open database file");
+    assert!(
+        gone.starts_with("FAIL OCP link cannot open its --state-db /s.db"),
+        "{gone}"
+    );
+    assert_eq!(gone.matches("FAIL ").count(), 1, "{gone}");
+}
+
+/// Station #733: the real `state-check` on a foreign `ocp_airtime`, read
+/// by the doctor's report.
+#[test]
+fn state_check_report_on_a_foreign_ledger() {
+    if !have_sh() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oceanmail-doctor-ledger-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("station.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE ocp_airtime (day INTEGER PRIMARY KEY, placed_ms, answered_ms)")
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-ocp"))
+        .args(["state-check", "--state-db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    let check = String::from_utf8(out.stdout).unwrap();
+    let got = report(out.status.code().unwrap(), check.trim_end());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        got.contains("FAIL OCP link airtime ledger (ocp_airtime) in /s.db is refused")
+            && got.contains("  primary key is (day), not (utc_day)\n"),
+        "{got}"
+    );
 }
