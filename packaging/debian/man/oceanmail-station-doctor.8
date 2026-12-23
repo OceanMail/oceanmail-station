@@ -107,6 +107,29 @@ An
 that cannot be split into words (an unbalanced quote) is a FAIL that says
 so, instead of the check being skipped without a word.
 .PP
+With
+.BR \-\-state\-db ,
+it also compares
+.I PATH
+with the Station's database:
+.B OCEANMAIL_STATE_DB
+from
+.IR /etc/default/oceanmail-station ,
+or the unit's
+.I /var/lib/oceanmail-station/station.db
+when that file does not set it.
+The paths are compared after
+.BR "realpath \-m" ,
+so a doubled
+.B /
+or a
+.B ./
+does not count.
+When they name two files it is a WARN: the link meters its airtime into
+.IR PATH ,
+and the status API reads it from the Station's database, so it shows none.
+The hint is to give both the same path.
+.PP
 To repair a state that cannot be read back, restore the database from a
 backup, or reset the call backoff: stop
 .BR oceanmail-ocp.service ,

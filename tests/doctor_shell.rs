@@ -277,3 +277,96 @@ fn enqueue_limit_reads_each_key_on_its_own() {
     assert_eq!(enqueue_limit("enqueue-max", text, MAX), "limit 2000");
     assert_eq!(enqueue_limit("enqueue-warn", text, WARN), "bad 3 lots");
 }
+
+/// Station #739: `db_mismatch` with an OCP and a Station settings file.
+/// It needs `state_db` and `station_db`, cut from the script beside it.
+fn db_mismatch(test: &str, ocp: &str, station: Option<&str>) -> (String, i32) {
+    let ocp_path = defaults(test, ocp);
+    let dir = ocp_path.parent().unwrap().to_path_buf();
+    let station_path = dir.join("oceanmail-station");
+    if let Some(text) = station {
+        std::fs::write(&station_path, text).unwrap();
+    }
+    let script = format!(
+        "{}{}{}db_mismatch \"$@\"\n",
+        function("state_db"),
+        function("station_db"),
+        function("db_mismatch")
+    );
+    let out = Command::new(SH)
+        .arg("-c")
+        .arg(&script)
+        .arg(SH)
+        .arg(&ocp_path)
+        .arg(&station_path)
+        .output()
+        .expect("run /bin/sh");
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        String::from_utf8(out.stdout).unwrap(),
+        out.status.code().expect("exit status"),
+    )
+}
+
+#[test]
+fn db_mismatch_warns_only_when_the_link_and_the_station_use_two_databases() {
+    if !have_sh() {
+        return;
+    }
+    let packaged = "/var/lib/oceanmail-station/station.db";
+    let ocp = |db: &str| format!("OCP_OPTS=\"--state-db {db} --poll-s 60\"\n");
+    // The same file: no line, with the unit's default or the Station's own
+    // setting, however the path is spelt.
+    for (name, link, station) in [
+        ("same-default", packaged.to_string(), None),
+        (
+            "same-set",
+            "/srv/s.db".to_string(),
+            Some("OCEANMAIL_STATE_DB=/srv/s.db\n"),
+        ),
+        (
+            "same-quoted",
+            "/srv/s.db".to_string(),
+            Some("OCEANMAIL_STATE_DB=\"/srv/s.db\"\n"),
+        ),
+        (
+            "same-spelt",
+            "/var/lib//oceanmail-station/./station.db".to_string(),
+            None,
+        ),
+        (
+            "same-last-line",
+            "/srv/b.db".to_string(),
+            Some("OCEANMAIL_STATE_DB=/srv/a.db\nOCEANMAIL_STATE_DB=/srv/b.db\n"),
+        ),
+    ] {
+        assert_eq!(
+            db_mismatch(&format!("dbm-{name}"), &ocp(&link), station),
+            (String::new(), 0),
+            "{name}"
+        );
+    }
+    // Two files: both paths, the link's first.
+    assert_eq!(
+        db_mismatch("dbm-differ", &ocp("/srv/ocp.db"), None),
+        (format!("/srv/ocp.db\n{packaged}\n"), 0)
+    );
+    assert_eq!(
+        db_mismatch(
+            "dbm-differ-set",
+            &ocp(packaged),
+            Some("OCEANMAIL_STATE_DB=/srv/s.db\n")
+        ),
+        (format!("{packaged}\n/srv/s.db\n"), 0)
+    );
+    // No --state-db: route admission and metering are off; nothing to say.
+    assert_eq!(
+        db_mismatch("dbm-unset", "OCP_OPTS=\"--poll-s 60\"\n", None),
+        (String::new(), 0)
+    );
+    // OCP_OPTS that can't be split: rc 2, as state_db (reported elsewhere).
+    assert_eq!(
+        db_mismatch("dbm-unbalanced", "OCP_OPTS='--state-db \"/a.db'\n", None).1,
+        2
+    );
+}

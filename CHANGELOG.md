@@ -7,6 +7,7 @@ Rules: every PR that changes behaviour adds a line under **Unreleased** (Added /
 ## [Unreleased]
 
 ### Added
+- `oceanmail-station-doctor`: a WARN when the OCP link's `--state-db` (from `OCP_OPTS`) and the Station's database (`OCEANMAIL_STATE_DB`, default `/var/lib/oceanmail-station/station.db`) are two files (station #739). The paths are compared after `realpath -m`. The status API reads the link's airtime from the Station's database, so with two files it shows none. UNIT evidence (`tests/doctor_shell.rs`).
 - Status API: `/api/v1/link` shows today's metered OCP airtime (station #681), read-only from the `ocp_airtime` ledger in the Station database: `airtime: {utc_day, placed_s, answered_s}`. It is `null` when the database has no ledger (not metered here), and `null` with an `airtime_error` text when the ledger can't be read, never zeros. Local counting only, no balances. UNIT evidence.
 - Fuzz target `mail_head` (station #710): `message_head`, the bounded header decode that custody records use for a Message-ID, with a cap taken from the input. It checks no panic, a version 2 head never longer than the cap, the same envelope refusals as `parse_mail_item`, and the same header as the whole-item parse. Seeds for versions 1 and 2, and a 60 s run in `ocp-fuzz.yml` like the other targets. STATIC / UNIT evidence only.
 

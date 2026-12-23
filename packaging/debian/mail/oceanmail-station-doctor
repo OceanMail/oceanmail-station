@@ -109,6 +109,31 @@ state_db() {
         | awk 'prev == "--state-db" { db = $0 } { prev = $0 } END { printf "%s", db }'
 }
 
+# The Station's database as oceanmail-station.service gets it: the last
+# OCEANMAIL_STATE_DB= in its settings file $1 (EnvironmentFile= overrides
+# the unit's Environment=), one pair of matching quotes stripped, else the
+# unit's /var/lib/oceanmail-station/station.db (station #739).
+station_db() {
+    db="$(sed -n 's/^[[:space:]]*OCEANMAIL_STATE_DB=//p' "$1" 2>/dev/null | tail -n 1 \
+        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
+    printf '%s' "${db:-/var/lib/oceanmail-station/station.db}"
+}
+
+# Station #739: with OCP settings file $1 and Station settings file $2,
+# print the link's --state-db and the Station's database, one per line,
+# when they are not the same file (compared after `realpath -m`, so `//`
+# and `./` don't count). Prints nothing when they match or when the link
+# has no --state-db; returns 2 when OCP_OPTS can't be split (as state_db).
+# The status API reads the link's airtime from the Station's database.
+db_mismatch() {
+    link="$(state_db "$1")" || return 2
+    [ -n "$link" ] || return 0
+    station="$(station_db "$2")"
+    a="$(realpath -m -- "$link" 2>/dev/null)" || a="$link"
+    b="$(realpath -m -- "$station" 2>/dev/null)" || b="$station"
+    [ "$a" = "$b" ] || printf '%s\n%s\n' "$link" "$station"
+}
+
 # Read-only checks that the radio chain is wired together: rigctld answers,
 # Mercury listens, the OCP link holds its TNC connection. Nothing here keys the
 # transmitter or changes the radio's settings.
@@ -367,6 +392,15 @@ if [ -n "$STATE_DB" ]; then
         *) bad "cannot check the OCP link's scheduler state in $STATE_DB"
            hint "oceanmail-ocp state-check --state-db $STATE_DB: $CHECK" ;;
     esac
+fi
+# Station #739: the status API shows the link's airtime only when both use
+# one database.
+MISMATCH="$(db_mismatch "$OCP_DEFAULTS" /etc/default/oceanmail-station)" || MISMATCH=""
+if [ -n "$MISMATCH" ]; then
+    LINK_DB="$(printf '%s\n' "$MISMATCH" | sed -n 1p)"
+    STATION_DB="$(printf '%s\n' "$MISMATCH" | sed -n 2p)"
+    warn "the OCP link's --state-db ($LINK_DB) is not the Station database ($STATION_DB)"
+    hint "the status API reads the link's airtime from $STATION_DB, so it shows none; use one path in OCP_OPTS ($OCP_DEFAULTS) and OCEANMAIL_STATE_DB"
 fi
 LAST="$(journalctl -u oceanmail-ocp --no-pager -o cat 2>/dev/null | grep -E 'call [a-z0-9-]+: (rc=|no session)' | tail -n 1)"
 [ -z "$LAST" ] || case "$LAST" in
