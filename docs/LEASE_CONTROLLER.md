@@ -287,8 +287,12 @@ Every placed call (dial, session and teardown, failed dials included) and
 every answered session (to the end of its teardown) is added to
 `ocp_airtime`, one row per UTC day with placed and answered milliseconds,
 split at UTC midnight, saved before the next step; a
-restart keeps the day's totals and logs them at start. Process tests:
-`tests/ocp_station_routes.rs`.
+restart keeps the day's totals and logs them at start. The charge is our
+own TX time measured from Mercury's PTT lines (`AirtimeCost::Measured`,
+#714), or the wall time (`AirtimeCost::Estimated`) only when the TNC sent
+none; each log line says which. The lease itself stays on the wall clock.
+Process tests: `tests/ocp_station_routes.rs` and
+`tests/ocp_station_ptt_airtime.rs`.
 
 **Band 2 selection (`ocp_scheduler.rs`, #645, slice 3 of #21).** With
 `--state-db`, a placed call no longer offers its peer's queue oldest
