@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Unit tests for the pure shell helpers of `oceanmail-station-doctor`
-//! (station #711): `state_db()` and `enqueue_limit()`. Each helper is cut
+//! (station #711): `state_db()`, `enqueue_limit()` and (station #733)
+//! `state_check_report()`. Each helper is cut
 //! from the script itself, so the test cannot drift from a copy, and run
 //! with `/bin/sh` on a temporary defaults file. No root, no network, no
 //! packaged install.
@@ -276,4 +277,231 @@ fn enqueue_limit_reads_each_key_on_its_own() {
                 OCP_ENQUEUE_WARN_ITEM_BYTES=lots\n";
     assert_eq!(enqueue_limit("enqueue-max", text, MAX), "limit 2000");
     assert_eq!(enqueue_limit("enqueue-warn", text, WARN), "bad 3 lots");
+}
+
+/// Run the doctor's `state_check_report` on a check's exit status and
+/// output, with `ok`, `bad` and `hint` printing what they get.
+fn report(rc: i32, check: &str) -> String {
+    let script = format!(
+        "ok() {{ printf 'OK %s\\n' \"$*\"; }}\n\
+         bad() {{ printf 'FAIL %s\\n' \"$*\"; }}\n\
+         warn() {{ printf 'WARN %s\\n' \"$*\"; }}\n\
+         hint() {{ printf '  %s\\n' \"$*\"; }}\n\
+         OCP_DEFAULTS=/etc/default/oceanmail-ocp\n\
+         {}state_check_report \"$@\"\n",
+        function("state_check_report")
+    );
+    let out = Command::new(SH)
+        .arg("-c")
+        .arg(&script)
+        .arg(SH)
+        .args(["/s.db", &rc.to_string(), check])
+        .output()
+        .expect("run /bin/sh");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Station #733: the doctor reports the scheduler line and the airtime
+/// line of `state-check` apart; a refused ledger is a FAIL with a hint.
+#[test]
+fn state_check_report_shows_the_airtime_ledger() {
+    if !have_sh() {
+        return;
+    }
+    assert_eq!(
+        report(
+            0,
+            "scheduler state readable: 2 peer(s) on record, 0 backing off\n\
+             airtime: today placed 42s, answered 0s"
+        ),
+        "OK OCP link scheduler state readable: 2 peer(s) on record, 0 backing off (/s.db)\n\
+         OK OCP link airtime: today placed 42s, answered 0s (/s.db)\n"
+    );
+    assert_eq!(
+        report(
+            0,
+            "scheduler state readable: none stored yet\nairtime: none yet"
+        ),
+        "OK OCP link scheduler state readable: none stored yet (/s.db)\n\
+         OK OCP link airtime: none yet (/s.db)\n"
+    );
+    assert_eq!(
+        report(
+            1,
+            "scheduler state readable: none stored yet\n\
+             airtime: refused (no placed_ms column)"
+        ),
+        "OK OCP link scheduler state readable: none stored yet (/s.db)\n\
+         FAIL OCP link airtime ledger (ocp_airtime) in /s.db is refused: the link does not start\n\
+         \x20 no placed_ms column\n\
+         \x20 restore /s.db from a backup, or move the ocp_airtime table aside \
+         (man 8 oceanmail-station-doctor)\n"
+    );
+    assert_eq!(
+        report(
+            0,
+            "scheduler state readable: none stored yet\n\
+             airtime: today unknown (Invalid column type Text)"
+        ),
+        "OK OCP link scheduler state readable: none stored yet (/s.db)\n\
+         WARN OCP link airtime ledger in /s.db: today's totals do not read back; \
+         the link still starts and meters\n\
+         \x20 Invalid column type Text\n"
+    );
+    let both = report(
+        1,
+        "scheduler state refused: bad row\nairtime: refused (a view, not a table)",
+    );
+    assert_eq!(both.matches("FAIL ").count(), 2, "{both}");
+    assert!(
+        both.contains("  bad row; calls from peers are still answered\n"),
+        "{both}"
+    );
+    // An airtime line the doctor doesn't know (an older binary gives none)
+    // is not taken for OK.
+    let old = report(0, "scheduler state readable: none stored yet");
+    assert!(
+        old.contains("FAIL cannot check the OCP link's airtime ledger in /s.db"),
+        "{old}"
+    );
+    let gone = report(2, "cannot open /s.db: unable to open database file");
+    assert!(
+        gone.starts_with("FAIL OCP link cannot open its --state-db /s.db"),
+        "{gone}"
+    );
+    assert_eq!(gone.matches("FAIL ").count(), 1, "{gone}");
+}
+
+/// Station #733: the real `state-check` on a foreign `ocp_airtime`, read
+/// by the doctor's report.
+#[test]
+fn state_check_report_on_a_foreign_ledger() {
+    if !have_sh() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oceanmail-doctor-ledger-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("station.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE ocp_airtime (day INTEGER PRIMARY KEY, placed_ms, answered_ms)")
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-ocp"))
+        .args(["state-check", "--state-db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    let check = String::from_utf8(out.stdout).unwrap();
+    let got = report(out.status.code().unwrap(), check.trim_end());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        got.contains("FAIL OCP link airtime ledger (ocp_airtime) in /s.db is refused")
+            && got.contains("  primary key is (day), not (utc_day)\n"),
+        "{got}"
+    );
+}
+
+/// Station #739: `db_mismatch` with an OCP and a Station settings file.
+/// It needs `state_db` and `station_db`, cut from the script beside it.
+fn db_mismatch(test: &str, ocp: &str, station: Option<&str>) -> (String, i32) {
+    let ocp_path = defaults(test, ocp);
+    let dir = ocp_path.parent().unwrap().to_path_buf();
+    let station_path = dir.join("oceanmail-station");
+    if let Some(text) = station {
+        std::fs::write(&station_path, text).unwrap();
+    }
+    let script = format!(
+        "{}{}{}db_mismatch \"$@\"\n",
+        function("state_db"),
+        function("station_db"),
+        function("db_mismatch")
+    );
+    let out = Command::new(SH)
+        .arg("-c")
+        .arg(&script)
+        .arg(SH)
+        .arg(&ocp_path)
+        .arg(&station_path)
+        .output()
+        .expect("run /bin/sh");
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        String::from_utf8(out.stdout).unwrap(),
+        out.status.code().expect("exit status"),
+    )
+}
+
+#[test]
+fn db_mismatch_warns_only_when_the_link_and_the_station_use_two_databases() {
+    if !have_sh() {
+        return;
+    }
+    let packaged = "/var/lib/oceanmail-station/station.db";
+    let ocp = |db: &str| format!("OCP_OPTS=\"--state-db {db} --poll-s 60\"\n");
+    // The same file: no line, with the unit's default or the Station's own
+    // setting, however the path is spelt.
+    for (name, link, station) in [
+        ("same-default", packaged.to_string(), None),
+        (
+            "same-set",
+            "/srv/s.db".to_string(),
+            Some("OCEANMAIL_STATE_DB=/srv/s.db\n"),
+        ),
+        (
+            "same-quoted",
+            "/srv/s.db".to_string(),
+            Some("OCEANMAIL_STATE_DB=\"/srv/s.db\"\n"),
+        ),
+        (
+            "same-spelt",
+            "/var/lib//oceanmail-station/./station.db".to_string(),
+            None,
+        ),
+        (
+            // systemd drops blanks after `=` (Codex P2 on #748).
+            "same-blank",
+            "/srv/s.db".to_string(),
+            Some("OCEANMAIL_STATE_DB= /srv/s.db\n"),
+        ),
+        (
+            "same-blank-quoted",
+            "/srv/s.db".to_string(),
+            Some("OCEANMAIL_STATE_DB=  \"/srv/s.db\"  \n"),
+        ),
+        (
+            "same-last-line",
+            "/srv/b.db".to_string(),
+            Some("OCEANMAIL_STATE_DB=/srv/a.db\nOCEANMAIL_STATE_DB=/srv/b.db\n"),
+        ),
+    ] {
+        assert_eq!(
+            db_mismatch(&format!("dbm-{name}"), &ocp(&link), station),
+            (String::new(), 0),
+            "{name}"
+        );
+    }
+    // Two files: both paths, the link's first.
+    assert_eq!(
+        db_mismatch("dbm-differ", &ocp("/srv/ocp.db"), None),
+        (format!("/srv/ocp.db\n{packaged}\n"), 0)
+    );
+    assert_eq!(
+        db_mismatch(
+            "dbm-differ-set",
+            &ocp(packaged),
+            Some("OCEANMAIL_STATE_DB=/srv/s.db\n")
+        ),
+        (format!("{packaged}\n/srv/s.db\n"), 0)
+    );
+    // No --state-db: route admission and metering are off; nothing to say.
+    assert_eq!(
+        db_mismatch("dbm-unset", "OCP_OPTS=\"--poll-s 60\"\n", None),
+        (String::new(), 0)
+    );
+    // OCP_OPTS that can't be split: rc 2, as state_db (reported elsewhere).
+    assert_eq!(
+        db_mismatch("dbm-unbalanced", "OCP_OPTS='--state-db \"/a.db'\n", None).1,
+        2
+    );
 }
