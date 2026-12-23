@@ -10,7 +10,10 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -28,6 +31,12 @@ pub enum OnConnect {
     /// second: a dial that connects only on its second attempt. Any later
     /// one gets `DISCONNECTED`.
     SecondConnects,
+    /// `CONNECTED testa peerb`, then the caller's OFFER is read from the
+    /// newest data connection (anything left from an earlier session is
+    /// skipped) and its fingerprints are passed to the test
+    /// ([`FakeTnc::offers`]), then `DISCONNECTED`: every call ends before a
+    /// transfer, so the items stay queued (station #760, from band2).
+    ReadOffer,
 }
 
 /// The fake TNC's settings, from [`FakeTnc::setup`]. The defaults answer
@@ -38,6 +47,7 @@ pub struct TncSetup {
     answer_disconnect: bool,
     on_connect: OnConnect,
     hold_data: bool,
+    close_at_listen: bool,
 }
 
 impl TncSetup {
@@ -59,6 +69,14 @@ impl TncSetup {
         self
     }
 
+    /// Take `MYCALL` and `LISTEN ON`, let the data port connect, then close
+    /// both at once, every time ([`FakeTnc::closed`] counts them): a TNC
+    /// that accepts and hangs up (station #760, from retention).
+    pub fn close_at_listen(mut self) -> Self {
+        self.close_at_listen = true;
+        self
+    }
+
     pub fn start(self) -> FakeTnc {
         let (ctl, data) = loop {
             let ctl = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -72,9 +90,13 @@ impl TncSetup {
         let port = ctl.local_addr().unwrap().port();
         let hold_data = self.hold_data;
         let (data_tx, data_rx) = mpsc::channel();
+        // The newest data connection, for ReadOffer and close_at_listen.
+        let newest: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+        let newest_in = newest.clone();
         thread::spawn(move || {
             let mut held = Vec::new();
             for s in data.incoming().flatten() {
+                *newest_in.lock().unwrap() = Some(s.try_clone().unwrap());
                 if hold_data {
                     let _ = data_tx.send(s.try_clone().unwrap());
                     held.push(s);
@@ -85,11 +107,16 @@ impl TncSetup {
         });
         let (ctl_tx, control) = mpsc::channel();
         let (line_tx, lines) = mpsc::channel();
+        let (offer_tx, offers) = mpsc::channel();
+        let closed = Arc::new(AtomicUsize::new(0));
+        let closed_by = closed.clone();
         thread::spawn(move || {
             for s in ctl.incoming().flatten() {
                 let mut w = s.try_clone().unwrap();
                 let _ = ctl_tx.send(s.try_clone().unwrap());
                 let line_tx = line_tx.clone();
+                let offer_tx = offer_tx.clone();
+                let (newest, closed) = (newest.clone(), closed_by.clone());
                 thread::spawn(move || {
                     let mut r = BufReader::new(s);
                     let mut buf = Vec::new();
@@ -104,9 +131,53 @@ impl TncSetup {
                         if line.starts_with("CONNECT ") {
                             connects += 1;
                         }
+                        let _ = line_tx.send(line.clone());
+                        if self.close_at_listen && line == "LISTEN ON" {
+                            // The Station opens the data port next: wait
+                            // for it (the last one was taken), then shut
+                            // both down, with every copy.
+                            let t0 = Instant::now();
+                            let data = loop {
+                                let d = newest.lock().unwrap().take();
+                                if d.is_some() || t0.elapsed() > Duration::from_secs(10) {
+                                    break d;
+                                }
+                                thread::sleep(Duration::from_millis(10));
+                            };
+                            if let Some(d) = data {
+                                let _ = d.shutdown(Shutdown::Both);
+                            }
+                            let _ = w.shutdown(Shutdown::Both);
+                            closed.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        if self.on_connect == OnConnect::ReadOffer && line.starts_with("CONNECT ") {
+                            let _ = w.write_all(b"CONNECTED testa peerb 2300\r");
+                            let data = newest
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .map(|d| d.try_clone().unwrap());
+                            let Some(mut d) = data else {
+                                continue;
+                            };
+                            d.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                            while let Some((t, body)) = read_frame(&mut d) {
+                                if t == oceanmail_ocp::wire::OFFER {
+                                    let fps = oceanmail_ocp::wire::decode_offer(&body)
+                                        .unwrap()
+                                        .iter()
+                                        .map(|e| e.fp)
+                                        .collect();
+                                    let _ = offer_tx.send(fps);
+                                    break;
+                                }
+                            }
+                            let _ = w.write_all(b"DISCONNECTED\r");
+                            continue;
+                        }
                         let reply = self.reply(&line, connects);
                         let _ = w.write_all(reply);
-                        let _ = line_tx.send(line);
                     }
                 });
             }
@@ -116,6 +187,8 @@ impl TncSetup {
             control,
             data: data_rx,
             lines,
+            offers,
+            closed,
         }
     }
 
@@ -132,7 +205,7 @@ impl TncSetup {
             return b"";
         }
         match (self.on_connect, connects) {
-            (OnConnect::Nothing, _) => b"",
+            (OnConnect::Nothing | OnConnect::ReadOffer, _) => b"",
             (OnConnect::SecondConnects, 1) => b"",
             (OnConnect::SecondConnects, 2) => b"CONNECTED testa peerb 2300\r",
             (OnConnect::Disconnected | OnConnect::SecondConnects, _) => b"DISCONNECTED\r",
@@ -147,6 +220,11 @@ pub struct FakeTnc {
     pub control: mpsc::Receiver<TcpStream>,
     pub data: mpsc::Receiver<TcpStream>,
     pub lines: mpsc::Receiver<String>,
+    /// With [`OnConnect::ReadOffer`]: each call's OFFER, its fingerprints
+    /// in offer order.
+    pub offers: mpsc::Receiver<Vec<oceanmail_ocp::wire::Fingerprint>>,
+    /// With [`TncSetup::close_at_listen`]: the control connections closed.
+    pub closed: Arc<AtomicUsize>,
 }
 
 impl FakeTnc {
@@ -155,6 +233,7 @@ impl FakeTnc {
             answer_disconnect: true,
             on_connect: OnConnect::Nothing,
             hold_data: true,
+            close_at_listen: false,
         }
     }
 
@@ -195,6 +274,35 @@ impl FakeTnc {
         }
         false
     }
+}
+
+/// One framed OCP message from `r`: type, varint length, body.
+pub fn read_frame(r: &mut impl Read) -> Option<(u8, Vec<u8>)> {
+    let mut t = [0u8; 1];
+    r.read_exact(&mut t).ok()?;
+    let mut len: u64 = 0;
+    let mut shift = 0;
+    loop {
+        let mut c = [0u8; 1];
+        r.read_exact(&mut c).ok()?;
+        len |= u64::from(c[0] & 0x7f) << shift;
+        if c[0] & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    let mut body = vec![0u8; usize::try_from(len).ok()?];
+    r.read_exact(&mut body).ok()?;
+    Some((t[0], body))
+}
+
+/// A loopback port nobody listens on (it was free a moment ago).
+pub fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// A running `oceanmail-ocp station`. Its stderr is collected in `log`.
