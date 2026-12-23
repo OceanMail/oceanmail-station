@@ -944,6 +944,82 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(ok["attention"], serde_json::json!([]));
     }
 
+    /// Station #740: the OCP link panel shows today's airtime from the link
+    /// read: the totals as "Xm Ys", "not metered" for `null` (never 0), and
+    /// "unknown" with the error text when the ledger can't be read. Each
+    /// value is a text node, never HTML.
+    #[test]
+    fn the_link_panel_shows_todays_airtime() {
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+function DomNode() {}
+function make(tag) {
+  return Object.assign(Object.create(DomNode.prototype), { tag, attrs: {}, children: [], className: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    append(...c) { this.children.push(...c); } });
+}
+function text(n) { return n.t !== undefined ? n.t : n.children.map(text).join(""); }
+function rowsOf(p) {
+  const dl = p.children.find((c) => c.tag === "dl");
+  const out = {};
+  for (let i = 0; i < dl.children.length; i += 2) out[text(dl.children[i])] = dl.children[i + 1].children;
+  return out;
+}
+const ctx = {
+  document: { getElementById() { return make("x"); }, addEventListener() {}, createElement: make,
+    createTextNode(t) { return { t }; }, body: { classList: { toggle() {} } } },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, window: { addEventListener() {} }, setInterval() {},
+  fetch() { return new Promise(() => {}); }, console,
+};
+ctx.Node = DomNode;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const ok = (route, data) => ({ route, status: 200, data });
+const now = 1700000600;
+const reads = (link) => ({ health: ok("/api/v1/health", { status: "ok" }), station: ok("/api/v1/station", { created_at_unix: now - 86400 }),
+  link: ok("/api/v1/link", Object.assign({ radio: {}, note: "n" }, link)), queue: ok("/api/v1/queues/outbound", { entries: [] }),
+  history: ok("/api/v1/queues/outbound/history", { jobs: [] }), observer: ok("/api/v1/queues/outbound/observer", null),
+  storage: ok("/api/v1/security/storage", { production_storage_ready: true }) });
+const out = {};
+for (const [name, link] of [
+  ["metered", { airtime: { utc_day: 19675, placed_s: 125, answered_s: 59 } }],
+  ["zero", { airtime: { utc_day: 19675, placed_s: 0, answered_s: 3600 } }],
+  ["off", { airtime: null }],
+  ["absent", {}],
+  ["error", { airtime: null, airtime_error: "unknown: <b>ledger</b> could not be read" }],
+]) {
+  const p = ctx.renderOverview(reads(link), now).find((n) => n.attrs && n.attrs["data-key"] === "panel-OCP link");
+  const value = rowsOf(p)["Airtime today (UTC)"];
+  const note = p.children.find((c) => c && c.attrs && c.attrs["data-key"] === "airtime-error");
+  out[name] = { value: value.map(text).join(""), textOnly: value.every((c) => c.t !== undefined),
+    note: note ? { text: text(note), textOnly: note.children.every((c) => c.t !== undefined) } : null };
+}
+process.stdout.write(JSON.stringify(out));
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        let value = |k: &str| out[k]["value"].as_str().unwrap().to_string();
+        assert_eq!(value("metered"), "placed 2m 5s, answered 0m 59s");
+        assert_eq!(value("zero"), "placed 0m 0s, answered 60m 0s");
+        let off = "not metered (the link has no state database here)";
+        assert_eq!(value("off"), off);
+        assert_eq!(value("absent"), off);
+        assert_eq!(value("error"), "unknown");
+        for k in ["metered", "zero", "off", "absent", "error"] {
+            assert_eq!(out[k]["textOnly"], true, "{k}");
+        }
+        for k in ["metered", "zero", "off", "absent"] {
+            assert!(out[k]["note"].is_null(), "{k}");
+        }
+        assert_eq!(
+            out["error"]["note"],
+            serde_json::json!({ "text": "unknown: <b>ledger</b> could not be read", "textOnly": true })
+        );
+    }
+
     /// SW-13: runs replaceView and paint in Node against a small DOM stub.
     /// A refresh puts focus back on the element with the same data-key
     /// (the new node, with preventScroll), keeps open <details>, panel
