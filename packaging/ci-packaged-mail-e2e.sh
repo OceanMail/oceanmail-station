@@ -221,8 +221,10 @@ docker exec -i "$B" install -m 0755 /dev/stdin /usr/bin/mercury <<EOF
 if [ "\$1" = -V ]; then echo "Rhizomatica Mercury Version $STUB_VERSION (git $STUB_GIT)"; exit 0; fi
 exec /usr/bin/mercury.pinned "\$@"
 EOF
-REFUSE_SINCE="$(inb date +%s)"
-sleep 1 # the journal is read from the next second on
+# The journal is read from the next whole second on, and the restart comes
+# after it: --since @N includes all of second N (Tyrol's N1 on #729).
+REFUSE_SINCE="$(($(inb date +%s) + 1))"
+sleep 1
 # The start fails at ExecStartPre; Restart=always then keeps retrying it.
 if inb systemctl restart oceanmail-ocp.service 2>"$EV/mercury-check-refusal-restart.txt"; then
     printf 'systemctl restart reported success; the journal decides below\n' >>"$EV/mercury-check-refusal-restart.txt"
@@ -252,7 +254,7 @@ fi
 printf 'PASS: oceanmail-ocp.service refused Mercury %s (git %s), pinned %s (git %s)\n' \
     "$STUB_VERSION" "$STUB_GIT" "$PIN_VERSION" "$PIN_GIT"
 inb mv -f /usr/bin/mercury.pinned /usr/bin/mercury
-RESTORE_SINCE="$(inb date +%s)"
+RESTORE_SINCE="$(($(inb date +%s) + 1))"
 sleep 1
 inb systemctl reset-failed oceanmail-ocp.service || true
 inb systemctl restart oceanmail-ocp.service
@@ -387,11 +389,14 @@ section "two-way: one call from A sends a second message and pulls B's reply"
 link_idle
 # B answers calls but never places one (poll far longer than this test), so
 # its reply can only reach A by being pulled during A's call.
+# Only a ": listening" logged after this restart counts: B's journal already
+# has one from each earlier start, the TRN-2 section's included (station #744).
+TWOWAY_SINCE="$(($(inb date +%s) + 1))"
+sleep 1
 inb sh -ec "sed -i 's/^OCP_OPTS=.*/OCP_OPTS=\"--poll-s 100000 --pull-s 0\"/' /etc/default/oceanmail-ocp
             systemctl restart oceanmail-ocp.service"
-# shellcheck disable=SC2016 # expanded by the container's sh, not here
 wait_for 60 "oceanmail-ocp in B listening again" inb sh -c \
-    '[ "$(journalctl -u oceanmail-ocp --no-pager -o cat | grep -c ": listening")" -ge 2 ]'
+    "journalctl -u oceanmail-ocp --since @$TWOWAY_SINCE --no-pager -o cat | grep -q ': listening'"
 ina systemctl stop oceanmail-ocp.service
 submit "$B" bob@stationb.test alice@stationa.test "$REPLY_ID" "Re: Packaged Station e2e" reply
 wait_for 60 "B queued the reply for A" queued "$B" testa 1
