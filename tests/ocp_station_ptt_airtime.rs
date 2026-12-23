@@ -43,6 +43,7 @@ fn spawn(root: &Path, port: u16, env: &[(&str, &str)]) -> Station {
         .arg(root.join("station.db"))
         .env_remove("OCEANMAIL_LEASE_SECS")
         .env_remove("OCEANMAIL_LEASE_CONTROL_CAP_SECS")
+        .env_remove("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS")
         .owns_root(root);
     for (k, v) in env {
         cmd = cmd.env(k, v);
@@ -175,6 +176,8 @@ fn a_failed_dial_is_charged_its_keydowns() {
         &[
             ("OCEANMAIL_LEASE_SECS", "2"),
             ("OCEANMAIL_LEASE_CONTROL_CAP_SECS", "2"),
+            // Shorter than the lease, as the policy requires (#645).
+            ("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS", "1"),
         ],
     );
     let mut ctl = control(&tnc, &s);

@@ -87,7 +87,7 @@ jobs:
         # Every lab/s0-sim/test_*.py (station #666). test_corpus.py's
         # StationBinary class needs OCEANMAIL_OCP_BIN and skips here: the
         # smoke job runs it against the Rust build.
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py lab/s0-sim/test_annotate.py lab/s0-sim/test_corpus.py lab/s0-sim/test_s0sim.py
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py lab/s0-sim/test_annotate.py lab/s0-sim/test_corpus.py lab/s0-sim/test_s0sim.py lab/s0-sim/test_tx_check.py
 
   smoke:
     # Also the scheduled regression run (#121), which adds the resume step below.
@@ -530,6 +530,12 @@ jobs:
               print("::notice title=s0 progress summary::%d more runs not annotated (per-step cap): %s" % (
                   len(lines) - len(shown), ", ".join(n for n, _ in lines[len(shown):])))
           PY
+      - name: Reported own TX vs sim airtime as check-run annotations (station #715)
+        # A step of its own: GitHub keeps only 10 annotations per step. A
+        # node more than 2 % off, or a session with no PTT figure, gets a
+        # warning; it does not fail the job. SIMULATOR evidence only.
+        if: always()
+        run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" --tx-annotations || true
       - name: Gate OCP-3 (a) and (b) verdict (a FAIL fails the job)
         # station #623: a cell whose runs are in an OCP-3 scenario fails on a
         # FAIL verdict. INSUFFICIENT (a seed missing or discarded) and a cell
