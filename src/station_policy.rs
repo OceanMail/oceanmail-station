@@ -74,6 +74,13 @@ pub const BAND2_MAX_TURNS: Setting = setting("OCEANMAIL_BAND2_MAX_TURNS", "16", 
 pub const LEASE_SECS: Setting = setting("OCEANMAIL_LEASE_SECS", "600", "ADR-008");
 pub const LEASE_CONTROL_CAP_SECS: Setting =
     setting("OCEANMAIL_LEASE_CONTROL_CAP_SECS", "120", "ADR-008");
+/// Kept back from a call's payload time for the session's own close
+/// (custody, END, BYE), so Band 2 never fills the lease to its edge.
+pub const LEASE_TEARDOWN_RESERVE_SECS: Setting =
+    setting("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS", "30", "ADR-008");
+/// The link rate Band 2 assumes to turn an item's bytes into airtime
+/// until measured throughput feeds the scheduler (#21, slice 4).
+pub const BAND2_ESTIMATE_BPS: Setting = setting("OCEANMAIL_BAND2_ESTIMATE_BPS", "1000", "ADR-007");
 pub const TIER_MIN_BPS: Setting = setting("OCEANMAIL_TIER_MIN_BPS", "100,300,1000,3000", "ADR-007");
 pub const TIER_PAYLOAD_PCT: Setting = setting(
     "OCEANMAIL_TIER_PAYLOAD_PCT",
@@ -118,6 +125,8 @@ pub const SETTINGS: &[Setting] = &[
     BAND2_MAX_TURNS,
     LEASE_SECS,
     LEASE_CONTROL_CAP_SECS,
+    LEASE_TEARDOWN_RESERVE_SECS,
+    BAND2_ESTIMATE_BPS,
     TIER_MIN_BPS,
     TIER_PAYLOAD_PCT,
     TIER_RELAY_PCT,
@@ -160,6 +169,10 @@ pub struct StationPolicy {
     pub route_attempts: AttemptPolicy,
     pub band2: SelectionPolicy,
     pub lease: LeasePolicy,
+    /// Shorter than the lease ([`LEASE_TEARDOWN_RESERVE_SECS`]).
+    pub teardown_reserve: Duration,
+    /// Never 0 ([`BAND2_ESTIMATE_BPS`]).
+    pub band2_estimate_bps: u64,
     pub tier_thresholds: TierThresholds,
     pub tier_weights: TierWeights,
     pub tier_window_samples: usize,
@@ -289,6 +302,17 @@ impl StationPolicy {
             };
             rejected(key, e)
         })?;
+        let teardown_reserve = Duration::from_secs(r.number(LEASE_TEARDOWN_RESERVE_SECS)?);
+        if teardown_reserve >= lease.duration() {
+            return Err(rejected(
+                LEASE_TEARDOWN_RESERVE_SECS.key,
+                "ReserveNotShorterThanLease",
+            ));
+        }
+        let band2_estimate_bps: u64 = r.number(BAND2_ESTIMATE_BPS)?;
+        if band2_estimate_bps == 0 {
+            return Err(rejected(BAND2_ESTIMATE_BPS.key, "ZeroRate"));
+        }
 
         let [t1, t2, t3, t4] = r.list::<4, u64>(TIER_MIN_BPS)?;
         let tier_thresholds =
@@ -344,6 +368,8 @@ impl StationPolicy {
             route_attempts,
             band2,
             lease,
+            teardown_reserve,
+            band2_estimate_bps,
             tier_thresholds,
             tier_weights,
             tier_window_samples,
@@ -403,6 +429,8 @@ mod tests {
             .all(|(_, _, origin)| *origin == Origin::Default));
         assert_eq!(policy.tier_thresholds, TierThresholds::adr007_initial());
         assert_eq!(policy.band2.max_turns, 16);
+        assert_eq!(policy.teardown_reserve, Duration::from_secs(30));
+        assert_eq!(policy.band2_estimate_bps, 1000);
         assert_eq!(policy.borrow.voice_lookback, Duration::from_secs(300));
         assert_eq!(policy.gateway.mode, GatewayMode::Off);
         assert_eq!(policy.gateway.advert_ttl, Duration::from_secs(900));
@@ -499,6 +527,16 @@ mod tests {
                 "OCEANMAIL_LEASE_CONTROL_CAP_SECS",
             ),
             ("OCEANMAIL_LEASE_SECS", "0", "OCEANMAIL_LEASE_SECS"),
+            (
+                "OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS",
+                "600",
+                "OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS",
+            ),
+            (
+                "OCEANMAIL_BAND2_ESTIMATE_BPS",
+                "0",
+                "OCEANMAIL_BAND2_ESTIMATE_BPS",
+            ),
             (
                 "OCEANMAIL_TIER_MIN_BPS",
                 "300,100,1000,3000",

@@ -256,6 +256,16 @@ pub fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, Mai
     Ok((sender, rcpts, msg))
 }
 
+/// The envelope of a mail item (version 1 or 2): sender and recipients,
+/// checked as `parse_mail_item` checks them. The message is not read, so a
+/// version 2 body is never decompressed, and `item` may stop anywhere after
+/// the envelope's empty line (station #645: the Band 2 scope of every
+/// queued item, read before each call's OFFER).
+pub fn mail_envelope(item: &[u8]) -> Result<(String, Vec<String>), MailItemError> {
+    let (sender, rcpts, _, _) = envelope(item, MAIL_VERSION_NEWEST)?;
+    Ok((sender, rcpts))
+}
+
 /// Longest message header `message_head` decompresses from a version 2 item
 /// (station #665): far more than any real header block, and a bounded cost
 /// for a record that needs only the Message-ID.
@@ -391,6 +401,27 @@ fn envelope(item: &[u8], newest: u8) -> Result<(String, Vec<String>, bool, &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Station #645: the envelope alone, from a whole item or from its
+    /// first bytes, and never the body.
+    #[test]
+    fn mail_envelope_reads_no_body() {
+        let rcpts = vec!["b@b.test".to_string(), "c@c.test".to_string()];
+        let v1 = mail_item("a@a.test", &rcpts, b"Subject: x\n\nbody\n");
+        let want = ("a@a.test".to_string(), rcpts.clone());
+        assert_eq!(mail_envelope(&v1), Ok(want.clone()));
+        let end = v1.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
+        assert_eq!(mail_envelope(&v1[..end]), Ok(want.clone()));
+        // A version 2 item whose body is not xz at all: the envelope still
+        // reads, where parse_mail_item refuses the item.
+        let v2 = mail_item_with(MAIL_MAGIC_XZ, "a@a.test", &rcpts, b"not xz");
+        assert_eq!(mail_envelope(&v2), Ok(want));
+        assert!(parse_mail_item(&v2).is_err());
+        assert!(mail_envelope(&v1[..end - 1]).is_err(), "no envelope end");
+        assert!(mail_envelope(b"OCEANMAIL-MAIL 3\nfrom a@a.test\nrcpt b@b.test\n\nx").is_err());
+        let null = mail_item("", &rcpts, b"x");
+        assert_eq!(mail_envelope(&null).unwrap().0, "<>");
+    }
 
     /// The encoder before station #647: preset 9|extreme with its 64 MiB
     /// dictionary.
