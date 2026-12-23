@@ -146,9 +146,8 @@ async fn main() -> Result<(), AnyError> {
             .unwrap_or_else(|_| "/etc/oceanmail/station.conf".to_string());
         let local_domains: std::collections::BTreeSet<String> = std::fs::read_to_string(&conf)
             .ok()
-            .and_then(|text| oceanmail_station::submission::station_conf_mail_domain(&text))
-            .into_iter()
-            .collect();
+            .map(|text| oceanmail_station::submission::submission_local_domains(&text))
+            .unwrap_or_default();
         if local_domains.is_empty() {
             eprintln!(
                 "submission policy: no mail_domain in {conf}: recipients who have left this \

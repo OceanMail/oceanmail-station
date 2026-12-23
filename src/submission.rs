@@ -85,6 +85,17 @@ pub fn station_conf_mail_domain(text: &str) -> Option<String> {
     .then_some(value)
 }
 
+/// The domains whose recipients are accounts on this Station, for the
+/// recipient check (station #725): Postfix's `mydestination` as
+/// `oceanmail-station-setup` sets it, the mail domain and `localhost`
+/// (Codex P2 on #773: `bob@localhost` reaches bob's mailbox too). Empty,
+/// so the check is off, when `station.conf` names no mail domain.
+pub fn submission_local_domains(station_conf: &str) -> BTreeSet<String> {
+    station_conf_mail_domain(station_conf)
+        .map(|domain| BTreeSet::from([domain, "localhost".to_string()]))
+        .unwrap_or_default()
+}
+
 pub fn initialize_submission_schema(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS observed_submission_accounts (\n\
@@ -956,6 +967,17 @@ mod tests {
         assert_eq!(conf("grid_name=x\n"), None);
         assert_eq!(conf("mail_domain=\n"), None);
         assert_eq!(conf("mail_domain=b test"), None);
+        // Codex P2 on #773: localhost is a local delivery domain too.
+        assert_eq!(
+            submission_local_domains("mail_domain=b.test\n"),
+            BTreeSet::from(["b.test".to_string(), "localhost".to_string()])
+        );
+        assert!(submission_local_domains("grid_name=x\n").is_empty());
+        let local = submission_local_domains("mail_domain=b.test\n");
+        assert_eq!(
+            recipient_account("Bob@LocalHost", &local).as_deref(),
+            Some("bob")
+        );
     }
 
     /// Station #725 over the socket: a refused recipient gets the text, and

@@ -85,7 +85,8 @@ passed is refused, until a restore removes the departure:
 The other recipients of the same message are not affected. A recipient names
 an account here when its domain is the Station's mail domain (`mail_domain=`
 in `station.conf`, read once at start from `OCEANMAIL_STATION_CONF`, default
-`/etc/oceanmail/station.conf`); the account is the local part up to the first
+`/etc/oceanmail/station.conf`) or `localhost`, which are Postfix's
+`mydestination` as `oceanmail-station-setup` sets it; the account is the local part up to the first
 `+`, lowercased, compared without case. Recipients in other domains are relay
 traffic and are not checked. Without a mail domain in `station.conf` the
 recipient check is off, and the start-up log says so. If the departures can't
