@@ -90,13 +90,18 @@ impl TncSetup {
         let port = ctl.local_addr().unwrap().port();
         let hold_data = self.hold_data;
         let (data_tx, data_rx) = mpsc::channel();
-        // The newest data connection, for ReadOffer and close_at_listen.
+        // The newest data connection, kept only for ReadOffer and
+        // close_at_listen: a copy kept otherwise would hold the socket open
+        // after the test drops it under release_data (Codex P2 on #766).
+        let keep_newest = self.on_connect == OnConnect::ReadOffer || self.close_at_listen;
         let newest: Arc<Mutex<Option<TcpStream>>> = Arc::default();
         let newest_in = newest.clone();
         thread::spawn(move || {
             let mut held = Vec::new();
             for s in data.incoming().flatten() {
-                *newest_in.lock().unwrap() = Some(s.try_clone().unwrap());
+                if keep_newest {
+                    *newest_in.lock().unwrap() = Some(s.try_clone().unwrap());
+                }
                 if hold_data {
                     let _ = data_tx.send(s.try_clone().unwrap());
                     held.push(s);
