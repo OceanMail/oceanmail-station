@@ -808,7 +808,9 @@ pub enum TncEvent {
 
 /// The peer named on a `CONNECTED a b [bw]` line: the call sign that is
 /// not `mycall` (case-insensitive), lowercased as Grid names are (ADR-011).
-/// `None` when the line names no other.
+/// `None` when the line names no other. A digits-only token is the
+/// bandwidth, never a call sign, so `CONNECTED a  2300` (empty peer field,
+/// #751) names no other.
 pub fn connected_peer(line: &str, mycall: &str) -> Option<String> {
     let mut t = line.split_whitespace();
     if t.next() != Some("CONNECTED") {
@@ -818,6 +820,7 @@ pub fn connected_peer(line: &str, mycall: &str) -> Option<String> {
     [Some(a), b]
         .into_iter()
         .flatten()
+        .filter(|c| !c.bytes().all(|x| x.is_ascii_digit()))
         .find(|c| !c.eq_ignore_ascii_case(mycall))
         .map(str::to_ascii_lowercase)
 }
@@ -932,9 +935,10 @@ impl StationTnc {
                 .wait_line(|l| l.starts_with("CONNECTED") || l == "DISCONNECTED", limit)
                 .await;
             if let Some(l) = ln.as_deref().filter(|l| l.starts_with("CONNECTED")) {
-                let other = connected_peer(l, &self.mycall).unwrap_or_default();
                 eprintln!("[ocp tnc {}] {l} (attempt {attempt})", ts());
-                if !other.eq_ignore_ascii_case(peer) {
+                // A line naming no call sign but ours is taken as the link
+                // we dialled, never as an inbound call from "" (#747).
+                if let Some(other) = self.other_station(l, peer) {
                     return Ok(Dial::Inbound(other));
                 }
                 return Ok(Dial::Connected);
@@ -960,6 +964,14 @@ impl StationTnc {
         Ok(Dial::Failed(tx))
     }
 
+    /// The call sign of another station on a `CONNECTED` line seen while
+    /// dialling `peer`: an inbound call that won the race. `None` when the
+    /// line names `peer`, or no call sign but ours (#747): that line is the
+    /// dialled link.
+    fn other_station(&self, line: &str, peer: &str) -> Option<String> {
+        connected_peer(line, &self.mycall).filter(|o| !o.eq_ignore_ascii_case(peer))
+    }
+
     /// Cancel an attempt that got no answer: send `DISCONNECT` and wait
     /// (bounded) for `DISCONNECTED`. A `CONNECTED` for `peer` that arrives
     /// meanwhile is the late link: it is taken down too. A `CONNECTED` from
@@ -979,8 +991,7 @@ impl StationTnc {
             let Some(l) = ln.filter(|l| l.starts_with("CONNECTED")) else {
                 return Ok(None);
             };
-            let other = connected_peer(&l, &self.mycall).unwrap_or_default();
-            if !other.eq_ignore_ascii_case(peer) {
+            if let Some(other) = self.other_station(&l, peer) {
                 eprintln!(
                     "[ocp tnc {}] {l} while cancelling the call to {peer}: inbound",
                     ts()
@@ -993,7 +1004,7 @@ impl StationTnc {
             }
             late = true;
             eprintln!(
-                "[ocp tnc {}] connect {peer}: connected after the dial ended; disconnecting",
+                "[ocp tnc {}] {l}: connect {peer}: connected after the dial ended; disconnecting",
                 ts()
             );
             self.ctl.send("DISCONNECT").await?;
@@ -1088,6 +1099,8 @@ mod tests {
             "CONNECTEDX TESTB TESTA 2300",
             "DISCONNECTED",
             "PENDING",
+            "CONNECTED TESTA  2300",
+            "CONNECTED 2300",
         ] {
             assert_eq!(connected_peer(line, "testa"), None, "{line:?}");
         }
@@ -1599,6 +1612,53 @@ mod tests {
         let log = fake.await.unwrap();
         assert_eq!(connects(&log), 1);
         assert_eq!(log.iter().filter(|c| *c == "DISCONNECT").count(), 1);
+    }
+
+    /// Station #747: a CONNECTED line that names no call sign but ours,
+    /// answering our CONNECT, is the link we dialled, never an inbound call
+    /// from a peer with an empty name.
+    #[tokio::test]
+    async fn a_connected_line_without_a_peer_is_the_dialled_link() {
+        for line in [
+            "CONNECTED TESTA\r",
+            "CONNECTED\r",
+            "CONNECTED TESTA TESTA 2300\r",
+            "CONNECTED TESTA  2300\r",
+        ] {
+            let (port, fake) = fake_station(vec![line]).await;
+            let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+            let got = tnc.dial("TESTB", 1, Duration::from_secs(5)).await.unwrap();
+            assert_eq!(got, Dial::Connected, "{line:?}");
+            drop(tnc);
+            let log = fake.await.unwrap();
+            assert_eq!(connects(&log), 1, "{line:?}");
+            assert!(!log.iter().any(|c| c == "DISCONNECT"), "{line:?}: {log:?}");
+        }
+    }
+
+    /// Station #747: during the cancel of an unanswered last attempt, a
+    /// CONNECTED line that names no call sign but ours is the late link:
+    /// it is taken down, not answered as an inbound call.
+    #[tokio::test]
+    async fn a_connected_line_without_a_peer_during_the_cancel_is_taken_down() {
+        for line in ["CONNECTED TESTA\r", "CONNECTED TESTA  2300\r"] {
+            let (port, fake) = fake_dialer("", Duration::ZERO, line).await;
+            let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+            let got = tnc
+                .dial("TESTB", 1, Duration::from_millis(200))
+                .await
+                .unwrap();
+            assert!(matches!(got, Dial::Failed(_)), "{line:?}: {got:?}");
+            assert_eq!(tnc.pending_inbound(), None, "{line:?}: not inbound");
+            drop(tnc);
+            let log = fake.await.unwrap();
+            assert_eq!(
+                log.iter().filter(|c| *c == "DISCONNECT").count(),
+                2,
+                "{line:?}: {log:?}"
+            );
+            assert_eq!(log.last().map(String::as_str), Some("LISTEN ON"));
+        }
     }
 
     /// Lines that are neither CONNECTED nor DISCONNECTED (BUFFER, PENDING,
