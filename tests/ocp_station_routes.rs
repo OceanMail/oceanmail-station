@@ -6,155 +6,23 @@
 //! The same database holds the lease per call and the airtime ledger
 //! (station #643, slice 2): placed calls and answered sessions are metered
 //! there, and a dial that uses up the lease starts no session.
+mod support;
+
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    io::{Read, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{mpsc, Arc, Mutex},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
 
 use oceanmail_ocp::wire::{self, Hello, V0_1, V0_2};
+use support::{FakeTnc, OnConnect, Spawn, Station, BIN};
 
-const BIN: &str = env!("CARGO_BIN_EXE_oceanmail-ocp");
-
-/// Fake TNC: answers every `CONNECT` with `DISCONNECTED`, passes each
-/// control line to the test, and hands it each control and data connection.
-struct FakeTnc {
-    port: u16,
-    control: mpsc::Receiver<TcpStream>,
-    data: mpsc::Receiver<TcpStream>,
-    lines: mpsc::Receiver<String>,
-}
-
+/// Fake TNC: answers every `CONNECT` with `DISCONNECTED`.
 fn fake_tnc() -> FakeTnc {
-    fake_tnc_with(false)
-}
-
-/// With `late_connect`, the first `CONNECT` gets no answer at all and the
-/// second gets `CONNECTED testa peerb`: a dial that connects only on its
-/// second attempt.
-fn fake_tnc_with(late_connect: bool) -> FakeTnc {
-    let (ctl, data) = loop {
-        let ctl = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = ctl.local_addr().unwrap().port();
-        if let Some(next) = port.checked_add(1) {
-            if let Ok(data) = TcpListener::bind(("127.0.0.1", next)) {
-                break (ctl, data);
-            }
-        }
-    };
-    let port = ctl.local_addr().unwrap().port();
-    let (data_tx, data_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut held = Vec::new();
-        for s in data.incoming().flatten() {
-            let _ = data_tx.send(s.try_clone().unwrap());
-            held.push(s);
-        }
-    });
-    let (ctl_tx, control) = mpsc::channel();
-    let (line_tx, lines) = mpsc::channel();
-    thread::spawn(move || {
-        for s in ctl.incoming().flatten() {
-            let mut w = s.try_clone().unwrap();
-            let _ = ctl_tx.send(s.try_clone().unwrap());
-            let line_tx = line_tx.clone();
-            thread::spawn(move || {
-                let mut r = BufReader::new(s);
-                let mut buf = Vec::new();
-                let mut connects = 0;
-                while r
-                    .read_until(b'\r', &mut buf)
-                    .map(|n| n > 0)
-                    .unwrap_or(false)
-                {
-                    let line = String::from_utf8_lossy(&buf).trim().to_string();
-                    buf.clear();
-                    if line.starts_with("CONNECT ") {
-                        connects += 1;
-                    }
-                    let reply: &[u8] = match (late_connect, connects) {
-                        _ if line == "DISCONNECT" => b"DISCONNECTED\r",
-                        _ if !line.starts_with("CONNECT ") => b"",
-                        (true, 1) => b"",
-                        (true, 2) => b"CONNECTED testa peerb 2300\r",
-                        _ => b"DISCONNECTED\r",
-                    };
-                    let _ = w.write_all(reply);
-                    let _ = line_tx.send(line);
-                }
-            });
-        }
-    });
-    FakeTnc {
-        port,
-        control,
-        data: data_rx,
-        lines,
-    }
-}
-
-impl FakeTnc {
-    /// The `CONNECT` lines seen within `limit`.
-    fn connects_within(&self, limit: Duration) -> usize {
-        let end = Instant::now() + limit;
-        let mut n = 0;
-        while let Some(left) = end.checked_duration_since(Instant::now()) {
-            match self.lines.recv_timeout(left) {
-                Ok(l) if l.starts_with("CONNECT ") => n += 1,
-                Ok(_) => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        n
-    }
-
-    /// Wait for the first `CONNECT`; false if none comes within `limit`.
-    fn first_connect(&self, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
-        while let Some(left) = end.checked_duration_since(Instant::now()) {
-            match self.lines.recv_timeout(left) {
-                Ok(l) if l.starts_with("CONNECT ") => return true,
-                Ok(_) => continue,
-                Err(_) => return false,
-            }
-        }
-        false
-    }
-}
-
-struct Station {
-    child: Child,
-    stderr: Arc<Mutex<String>>,
-}
-
-impl Station {
-    fn log(&self) -> String {
-        self.stderr.lock().unwrap().clone()
-    }
-
-    /// Wait until the log holds `want`; false after `limit`.
-    fn wait_log(&self, want: &str, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
-        while Instant::now() < end {
-            if self.log().contains(want) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        false
-    }
-}
-
-impl Drop for Station {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    FakeTnc::setup().on_connect(OnConnect::Disconnected).start()
 }
 
 /// A spool with one item queued for `peerb`, so a call to it is always due.
@@ -189,48 +57,23 @@ fn spawn_with(
     attempts: u32,
     env: &[(&str, &str)],
 ) -> Station {
-    let mut cmd = Command::new(BIN);
-    cmd.args(["station", "--spool"])
-        .arg(root)
-        .args(["--mycall", "testa", "--tnc-port"])
-        .arg(port.to_string())
+    let mut cmd = Spawn::new(root, port)
         .args(["--poll-s", "1", "--pull-s", "0", "--connect-attempts"])
         .arg(attempts.to_string())
         .args(["--stop-grace-s", "1", "--sendmail", "/bin/false"]);
     if let Some(db) = db {
-        cmd.arg("--state-db").arg(db);
+        cmd = cmd.arg("--state-db").arg(db);
     }
-    cmd.env("OCEANMAIL_LAB_MODE", "1")
-        .env_remove("OCEANMAIL_TNC_HOST")
+    cmd = cmd
         .env_remove("OCEANMAIL_ROUTE_BACKOFF_BASE_SECS")
         .env_remove("OCEANMAIL_ROUTE_BACKOFF_CAP_SECS")
         .env_remove("OCEANMAIL_LEASE_SECS")
         .env_remove("OCEANMAIL_LEASE_CONTROL_CAP_SECS")
         .env_remove("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS");
     for (k, v) in env {
-        cmd.env(k, v);
+        cmd = cmd.env(k, v);
     }
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stderr = Arc::new(Mutex::new(String::new()));
-    let sink = stderr.clone();
-    let mut pipe = child.stderr.take().unwrap();
-    thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = pipe.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            sink.lock()
-                .unwrap()
-                .push_str(&String::from_utf8_lossy(&buf[..n]));
-        }
-    });
-    Station { child, stderr }
+    cmd.spawn()
 }
 
 #[test]
@@ -467,7 +310,9 @@ fn without_state_db_nothing_is_metered() {
 fn a_dial_stops_when_it_has_used_up_the_lease() {
     let root = spool("lease");
     let db = root.join("station.db");
-    let tnc = fake_tnc_with(true);
+    let tnc = FakeTnc::setup()
+        .on_connect(OnConnect::SecondConnects)
+        .start();
     // A 1 s lease and 3 attempts: the first attempt waits the whole 1 s
     // and no second CONNECT is sent, so the peer that would answer the
     // second is never connected and then dropped (#677 review C2).

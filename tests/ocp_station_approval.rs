@@ -8,12 +8,13 @@
 //! and no CUSTODY and stay on offer. Once the waiting item is approved, the
 //! next session pulls it. Without `--approval-db` (the default, and the S0
 //! lab runs) every offered item is pulled.
+mod support;
+
 use std::{
-    io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    io::Write,
+    net::TcpStream,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
+    process::{Command, Stdio},
     thread,
     time::Duration,
 };
@@ -25,74 +26,12 @@ use oceanmail_station::ocp::session::{
 use oceanmail_station::ocp::store::ItemStore;
 use oceanmail_station::ocp::wire::{fingerprint, CustodyStatus};
 use rusqlite::Connection;
-
-const BIN: &str = env!("CARGO_BIN_EXE_oceanmail-ocp");
+use support::{FakeTnc, Spawn, Station, BIN};
 
 /// Fake TNC: answers `DISCONNECT` with `DISCONNECTED` and hands the test
 /// the control stream and the data connection.
-struct FakeTnc {
-    port: u16,
-    control: mpsc::Receiver<TcpStream>,
-    data: mpsc::Receiver<TcpStream>,
-}
-
 fn fake_tnc() -> FakeTnc {
-    let (ctl, data) = loop {
-        let ctl = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = ctl.local_addr().unwrap().port();
-        if let Some(next) = port.checked_add(1) {
-            if let Ok(data) = TcpListener::bind(("127.0.0.1", next)) {
-                break (ctl, data);
-            }
-        }
-    };
-    let port = ctl.local_addr().unwrap().port();
-    let (data_tx, data_rx) = mpsc::channel();
-    thread::spawn(move || {
-        for s in data.incoming().flatten() {
-            let _ = data_tx.send(s);
-        }
-    });
-    let (ctl_tx, control) = mpsc::channel();
-    thread::spawn(move || {
-        for s in ctl.incoming().flatten() {
-            let mut w = s.try_clone().unwrap();
-            let _ = ctl_tx.send(s.try_clone().unwrap());
-            thread::spawn(move || {
-                let mut r = BufReader::new(s);
-                let mut buf = Vec::new();
-                while r
-                    .read_until(b'\r', &mut buf)
-                    .map(|n| n > 0)
-                    .unwrap_or(false)
-                {
-                    let line = String::from_utf8_lossy(&buf).trim().to_string();
-                    buf.clear();
-                    if line == "DISCONNECT" {
-                        let _ = w.write_all(b"DISCONNECTED\r");
-                    }
-                }
-            });
-        }
-    });
-    FakeTnc {
-        port,
-        control,
-        data: data_rx,
-    }
-}
-
-struct Station {
-    child: Child,
-    root: PathBuf,
-}
-
-impl Drop for Station {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
+    FakeTnc::setup().release_data().start()
 }
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -108,26 +47,15 @@ fn temp_root(tag: &str) -> PathBuf {
 /// for it), never calling on its own; `approval_db` adds `--approval-db`.
 fn spawn(root: &Path, port: u16, approval_db: Option<&Path>) -> Station {
     std::fs::create_dir_all(root.join("spool").join("out").join("peerb")).unwrap();
-    let mut cmd = Command::new(BIN);
-    cmd.args(["station", "--spool"])
-        .arg(root.join("spool"))
-        .args(["--mycall", "testa", "--tnc-port"])
-        .arg(port.to_string())
+    let mut cmd = Spawn::new(&root.join("spool"), port)
         .args(["--poll-s", "3600", "--pull-s", "0", "--stop-grace-s", "1"])
         .args(["--sendmail", "/bin/false", "--peer-auth", "off"])
         .args(["--accept-rcpt-domains", "*"])
-        .env("OCEANMAIL_LAB_MODE", "1")
-        .env_remove("OCEANMAIL_TNC_HOST")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(root.join("station.log")).unwrap());
+        .owns_root(root);
     if let Some(db) = approval_db {
-        cmd.arg("--approval-db").arg(db);
+        cmd = cmd.arg("--approval-db").arg(db);
     }
-    Station {
-        child: cmd.spawn().unwrap(),
-        root: root.to_path_buf(),
-    }
+    cmd.spawn()
 }
 
 fn mail(n: u8) -> OutItem {
@@ -317,12 +245,12 @@ async fn a_completion_the_store_missed_is_replayed_on_the_next_pass() {
     store::user_approve(&mut conn, "ann", &fps[0], WaitReason::Queued, "ann", 101).unwrap();
 
     let tnc = fake_tnc();
-    let _station = spawn(&root, tnc.port, Some(&db));
+    let station = spawn(&root, tnc.port, Some(&db));
     let mut link = connect(tnc);
     let lock = hold_write_lock(&db);
     let c = session(&mut link, &items[..1]).await;
     assert_eq!(c.custody, vec![Some(CustodyStatus::Stored)]);
-    wait_log(&root, "transit not recorded");
+    wait_log(&station, "transit not recorded");
     assert_eq!(state(&conn, &fps[0]), "approved");
     drop(lock);
 
@@ -346,16 +274,14 @@ async fn a_completion_the_store_missed_is_replayed_at_start_up() {
     store::user_approve(&mut conn, "ann", &fp, WaitReason::Queued, "ann", 101).unwrap();
 
     let tnc = fake_tnc();
-    let mut first = spawn(&root, tnc.port, Some(&db));
+    let first = spawn(&root, tnc.port, Some(&db));
     let mut link = connect(tnc);
     let lock = hold_write_lock(&db);
     let c = session(&mut link, &items).await;
     assert_eq!(c.custody, vec![Some(CustodyStatus::Stored)]);
-    wait_log(&root, "transit not recorded");
+    wait_log(&first, "transit not recorded");
     // Stopped, keeping its spool for the restart.
-    first.child.kill().unwrap();
-    first.child.wait().unwrap();
-    std::mem::forget(first);
+    first.kill_keeping_root();
     drop(lock);
     assert_eq!(state(&conn, &fp), "approved");
 
@@ -373,16 +299,12 @@ fn hold_write_lock(db: &Path) -> Connection {
     c
 }
 
-fn wait_log(root: &Path, text: &str) {
-    let end = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let log = std::fs::read_to_string(root.join("station.log")).unwrap_or_default();
-        if log.contains(text) {
-            return;
-        }
-        assert!(std::time::Instant::now() < end, "no {text:?} in:\n{log}");
-        thread::sleep(Duration::from_millis(50));
-    }
+fn wait_log(station: &Station, text: &str) {
+    assert!(
+        station.wait_log(text, Duration::from_secs(20)),
+        "no {text:?} in:\n{}",
+        station.log()
+    );
 }
 
 fn state(conn: &Connection, fp: &oceanmail_station::ocp::wire::Fingerprint) -> &'static str {
