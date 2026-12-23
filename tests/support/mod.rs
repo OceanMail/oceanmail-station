@@ -1,12 +1,13 @@
 //! Shared helpers for the `oceanmail-ocp station` process tests (station
 //! #679): a fake Mercury TNC on loopback (control port P, data port P+1),
+//! a fake Mercury pair that joins two Stations (station #741, from #731),
 //! the `Station` child wrapper with its log, and a spawn builder. Each test
 //! file includes it with `mod support;` and uses what it needs.
 #![allow(dead_code)]
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{mpsc, Arc, Mutex},
@@ -276,6 +277,143 @@ impl Drop for Station {
     }
 }
 
+// ------------------------------------------------------- fake Mercury pair
+
+/// One Station's end of the fake Mercury pair: its control writer and its
+/// newest idle data connection.
+#[derive(Default)]
+struct Side {
+    ctl: Option<TcpStream>,
+    data: Option<TcpStream>,
+}
+
+/// The two data connections of the link in progress, if any.
+type Live = Arc<Mutex<Option<(TcpStream, TcpStream)>>>;
+
+/// Two fake Mercury TNCs joined back to back: a `CONNECT` on one side
+/// answers `CONNECTED` on both and joins their data connections; a
+/// `DISCONNECT` on either ends the link and answers `DISCONNECTED` on both.
+/// Bytes a side writes are reported to it as `BUFFER n` then `BUFFER 0`, so
+/// a Station's teardown sees its buffer drain and does not wait out its
+/// drain limit. Returns each side's control port (data port = control + 1).
+pub fn mercury_pair() -> [u16; 2] {
+    let sides: Arc<[Mutex<Side>; 2]> = Arc::new([Mutex::default(), Mutex::default()]);
+    let live: Live = Arc::new(Mutex::new(None));
+    let mut ports = [0u16; 2];
+    for (i, port) in ports.iter_mut().enumerate() {
+        let (ctl, data) = loop {
+            let ctl = TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = ctl.local_addr().unwrap().port();
+            if let Some(next) = p.checked_add(1) {
+                if let Ok(data) = TcpListener::bind(("127.0.0.1", next)) {
+                    break (ctl, data);
+                }
+            }
+        };
+        *port = ctl.local_addr().unwrap().port();
+        let s = sides.clone();
+        thread::spawn(move || {
+            for d in data.incoming().flatten() {
+                s[i].lock().unwrap().data = Some(d);
+            }
+        });
+        let (s, live) = (sides.clone(), live.clone());
+        thread::spawn(move || {
+            for c in ctl.incoming().flatten() {
+                s[i].lock().unwrap().ctl = Some(c.try_clone().unwrap());
+                let (s, live) = (s.clone(), live.clone());
+                thread::spawn(move || control(i, c, s, live));
+            }
+        });
+    }
+    ports
+}
+
+fn say(sides: &[Mutex<Side>; 2], i: usize, line: &str) {
+    if let Some(c) = sides[i].lock().unwrap().ctl.as_mut() {
+        let _ = c.write_all(format!("{line}\r").as_bytes());
+    }
+}
+
+/// Side `i`'s control connection: act on the commands its Station sends.
+fn control(i: usize, c: TcpStream, sides: Arc<[Mutex<Side>; 2]>, live: Live) {
+    let mut r = BufReader::new(c);
+    let mut buf = Vec::new();
+    while r
+        .read_until(b'\r', &mut buf)
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    {
+        let line = String::from_utf8_lossy(&buf).trim().to_string();
+        buf.clear();
+        if let Some(rest) = line.strip_prefix("CONNECT ") {
+            // Wait for both Stations' data connections (each reopens its
+            // own after a session).
+            let t0 = Instant::now();
+            let pair = loop {
+                let a = sides[i].lock().unwrap().data.take();
+                let b = sides[1 - i].lock().unwrap().data.take();
+                match (a, b) {
+                    (Some(a), Some(b)) => break Some((a, b)),
+                    (a, b) => {
+                        if let Some(a) = a {
+                            sides[i].lock().unwrap().data = Some(a);
+                        }
+                        if let Some(b) = b {
+                            sides[1 - i].lock().unwrap().data = Some(b);
+                        }
+                        if t0.elapsed() > Duration::from_secs(10) {
+                            break None;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            };
+            let Some((a, b)) = pair else {
+                say(&sides, i, "DISCONNECTED");
+                continue;
+            };
+            *live.lock().unwrap() = Some((a.try_clone().unwrap(), b.try_clone().unwrap()));
+            say(&sides, i, &format!("CONNECTED {rest} 2300"));
+            say(&sides, 1 - i, &format!("CONNECTED {rest} 2300"));
+            pump(
+                a.try_clone().unwrap(),
+                b.try_clone().unwrap(),
+                i,
+                sides.clone(),
+            );
+            pump(b, a, 1 - i, sides.clone());
+        } else if line == "DISCONNECT" {
+            if let Some((a, b)) = live.lock().unwrap().take() {
+                let _ = a.shutdown(Shutdown::Both);
+                let _ = b.shutdown(Shutdown::Both);
+                say(&sides, 1 - i, "DISCONNECTED");
+            }
+            say(&sides, i, "DISCONNECTED");
+        }
+    }
+}
+
+/// Copy what side `from` writes to the other side, reporting each chunk to
+/// side `from` as a buffer that fills and drains.
+fn pump(mut src: TcpStream, mut dst: TcpStream, from: usize, sides: Arc<[Mutex<Side>; 2]>) {
+    thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match src.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if dst.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    say(&sides, from, &format!("BUFFER {n}"));
+                    say(&sides, from, "BUFFER 0");
+                }
+            }
+        }
+    });
+}
+
 /// Builds an `oceanmail-ocp station` run: `--spool`, `--mycall testa` and
 /// `--tnc-port`, lab mode, and no `OCEANMAIL_TNC_HOST`. Everything else is
 /// the test's.
@@ -286,10 +424,15 @@ pub struct Spawn {
 
 impl Spawn {
     pub fn new(spool: &Path, port: u16) -> Self {
+        Self::station(spool, "testa", port)
+    }
+
+    /// [`Spawn::new`] as `mycall`, for a test with two Stations.
+    pub fn station(spool: &Path, mycall: &str, port: u16) -> Self {
         let mut cmd = Command::new(BIN);
         cmd.args(["station", "--spool"])
             .arg(spool)
-            .args(["--mycall", "testa", "--tnc-port"])
+            .args(["--mycall", mycall, "--tnc-port"])
             .arg(port.to_string())
             .env("OCEANMAIL_LAB_MODE", "1")
             .env_remove("OCEANMAIL_TNC_HOST");
