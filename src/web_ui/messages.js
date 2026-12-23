@@ -218,4 +218,8 @@ const MESSAGES = [
   "Radio not answering; last reading {0} is stale",
   "Radio: {0}",
   "Radio status unavailable",
+  "Airtime today (UTC)",
+  "not metered (the link has no state database here)",
+  "placed {0}, answered {1}",
+  "{0}m {1}s",
 ];

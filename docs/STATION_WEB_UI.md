@@ -14,7 +14,7 @@ traceability matrix in `OceanMail/oceanmail-project`
 | View | Panels | Source routes |
 |---|---|---|
 | Dashboard (`/#dashboard`, the landing view) | Four tiles (Station, Radio, Outbound queue, Grid), each a link to the detail view behind it, and a "Needs attention" list | same as Overview, plus `/api/v1/status/summary` |
-| Details (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
+| Details (`/#overview`) | Station, Radio, OCP link (with today's airtime), Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
 | Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
 | Radio (`/#radio`) | The radio observer in full (State, rigctld address, frequency, mode, passband, PTT, reading age, last successful poll, last attempt, poll interval, failures in a row, last error, Hamlib command errors), Mercury modem (TNC) as NOT YET, and Radio controls (none) | `/api/v1/link` |
 | Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
@@ -54,6 +54,19 @@ current, frequency, mode and PTT. It holds no ages, so a refresh alone
 announces nothing; a change of state, frequency, mode or PTT does
 (A11Y-06). Matrix rows: UI-61, UI-03, UI-70, A11Y-06; ADR-017. If Q13
 places the Radio section elsewhere, the view moves.
+
+### Airtime today (station #740)
+
+The OCP link panel on Details has an "Airtime today (UTC)" row, from the
+`airtime` field of `/api/v1/link` (#681). It reads, for example,
+`placed 2m 5s, answered 0m 59s`: the time this Station's placed calls and
+answered sessions used today, in whole seconds. When the link keeps no
+state database (`airtime` is `null`) it reads "not metered (the link has no
+state database here)", never 0. When the ledger can't be read
+(`airtime_error` is set) it reads "unknown", and the panel shows the
+route's error text below the list. Every value is set as text, never as
+HTML. Test: `the_link_panel_shows_todays_airtime` in `src/web_ui.rs` runs
+the panel in Node for each case.
 
 ### Watch mode and navigation collapse (SW-17)
 

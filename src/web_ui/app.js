@@ -260,6 +260,23 @@ function oldestArrival(entries) {
   return times.length ? Math.min(...times) : null;
 }
 
+// Today's metered airtime from the link read (station #740, from #681's
+// `airtime`): the day's totals, "not metered" when the link keeps no state
+// database (`null`), or "unknown" when the ledger can't be read
+// (`airtime_error`, shown beside the panel as text). Never 0 for `null`.
+function airtimeText(link) {
+  const a = link.airtime;
+  if (link.airtime_error) return t("unknown");
+  if (!a) return t("not metered (the link has no state database here)");
+  return t("placed {0}, answered {1}", minSec(a.placed_s), minSec(a.answered_s));
+}
+
+// Whole seconds as "Xm Ys".
+function minSec(s) {
+  const n = Math.max(0, Math.floor(Number(s) || 0));
+  return t("{0}m {1}s", Math.floor(n / 60), n % 60);
+}
+
 // -------------------------------------------------------------- overview
 
 function renderOverview(d, now) {
@@ -293,7 +310,9 @@ function renderOverview(d, now) {
     const kinds = [[t("Custody received"), spool.custody_received], [t("Custody given"), spool.custody_given], [t("Handed to Postfix"), spool.handed_to_postfix]];
     const any = kinds.some(([, k]) => k && k.records > 0);
     out.push(panel(t("OCP link"), any ? "real" : "empty", ROUTES.link,
-      rows(kinds.map(([name, k]) => [name, k && k.file_present ? t("{0} records, latest {1}", k.records, age(k.latest_record_at_unix, now)) : t("no file")])),
+      rows(kinds.map(([name, k]) => [name, k && k.file_present ? t("{0} records, latest {1}", k.records, age(k.latest_record_at_unix, now)) : t("no file")])
+        .concat([[t("Airtime today (UTC)"), airtimeText(l)]])),
+      l.airtime_error ? el("p", { class: "note", "data-key": "airtime-error" }, l.airtime_error) : null,
       el("p", { class: "note" }, l.note),
       l.warnings && l.warnings.length ? el("ul", { class: "warn" }, ...l.warnings.map((w) => el("li", {}, w))) : null,
       el("details", { "data-key": "ocp-not-available" }, el("summary", { "data-key": "ocp-not-available-summary" }, t("Not available yet")), el("ul", {}, ...(l.not_available || []).map((g) => el("li", {}, g))))));
