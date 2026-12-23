@@ -1,0 +1,358 @@
+//! Shared helpers for the `oceanmail-ocp station` process tests (station
+//! #679): a fake Mercury TNC on loopback (control port P, data port P+1),
+//! the `Station` child wrapper with its log, and a spawn builder. Each test
+//! file includes it with `mod support;` and uses what it needs.
+#![allow(dead_code)]
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{mpsc, Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_oceanmail-ocp");
+
+/// How the fake TNC answers a `CONNECT` line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnConnect {
+    /// No answer: the dial is left to the Station's own limits.
+    Nothing,
+    /// `DISCONNECTED`: every call fails at once.
+    Disconnected,
+    /// No answer to the first `CONNECT`, and `CONNECTED testa peerb` to the
+    /// second: a dial that connects only on its second attempt. Any later
+    /// one gets `DISCONNECTED`.
+    SecondConnects,
+}
+
+/// The fake TNC's settings, from [`FakeTnc::setup`]. The defaults answer
+/// `DISCONNECT` with `DISCONNECTED`, leave `CONNECT` unanswered, and keep
+/// every data connection open until the test ends.
+#[derive(Clone, Copy, Debug)]
+pub struct TncSetup {
+    answer_disconnect: bool,
+    on_connect: OnConnect,
+    hold_data: bool,
+}
+
+impl TncSetup {
+    /// Never answer `DISCONNECT`, as Mercury can hold it for minutes.
+    pub fn hold_disconnect(mut self) -> Self {
+        self.answer_disconnect = false;
+        self
+    }
+
+    pub fn on_connect(mut self, on_connect: OnConnect) -> Self {
+        self.on_connect = on_connect;
+        self
+    }
+
+    /// Hand each data connection to the test without keeping a copy, so it
+    /// closes when the test drops it.
+    pub fn release_data(mut self) -> Self {
+        self.hold_data = false;
+        self
+    }
+
+    pub fn start(self) -> FakeTnc {
+        let (ctl, data) = loop {
+            let ctl = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = ctl.local_addr().unwrap().port();
+            if let Some(next) = port.checked_add(1) {
+                if let Ok(data) = TcpListener::bind(("127.0.0.1", next)) {
+                    break (ctl, data);
+                }
+            }
+        };
+        let port = ctl.local_addr().unwrap().port();
+        let hold_data = self.hold_data;
+        let (data_tx, data_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in data.incoming().flatten() {
+                if hold_data {
+                    let _ = data_tx.send(s.try_clone().unwrap());
+                    held.push(s);
+                } else {
+                    let _ = data_tx.send(s);
+                }
+            }
+        });
+        let (ctl_tx, control) = mpsc::channel();
+        let (line_tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for s in ctl.incoming().flatten() {
+                let mut w = s.try_clone().unwrap();
+                let _ = ctl_tx.send(s.try_clone().unwrap());
+                let line_tx = line_tx.clone();
+                thread::spawn(move || {
+                    let mut r = BufReader::new(s);
+                    let mut buf = Vec::new();
+                    let mut connects = 0;
+                    while r
+                        .read_until(b'\r', &mut buf)
+                        .map(|n| n > 0)
+                        .unwrap_or(false)
+                    {
+                        let line = String::from_utf8_lossy(&buf).trim().to_string();
+                        buf.clear();
+                        if line.starts_with("CONNECT ") {
+                            connects += 1;
+                        }
+                        let reply = self.reply(&line, connects);
+                        let _ = w.write_all(reply);
+                        let _ = line_tx.send(line);
+                    }
+                });
+            }
+        });
+        FakeTnc {
+            port,
+            control,
+            data: data_rx,
+            lines,
+        }
+    }
+
+    /// The answer to control `line`, the `connects`-th `CONNECT` so far.
+    fn reply(&self, line: &str, connects: u32) -> &'static [u8] {
+        if line == "DISCONNECT" {
+            return if self.answer_disconnect {
+                b"DISCONNECTED\r"
+            } else {
+                b""
+            };
+        }
+        if !line.starts_with("CONNECT ") {
+            return b"";
+        }
+        match (self.on_connect, connects) {
+            (OnConnect::Nothing, _) => b"",
+            (OnConnect::SecondConnects, 1) => b"",
+            (OnConnect::SecondConnects, 2) => b"CONNECTED testa peerb 2300\r",
+            (OnConnect::Disconnected | OnConnect::SecondConnects, _) => b"DISCONNECTED\r",
+        }
+    }
+}
+
+/// A fake Mercury TNC on loopback. It passes each control line to the test
+/// (`lines`), and hands it each control and data connection.
+pub struct FakeTnc {
+    pub port: u16,
+    pub control: mpsc::Receiver<TcpStream>,
+    pub data: mpsc::Receiver<TcpStream>,
+    pub lines: mpsc::Receiver<String>,
+}
+
+impl FakeTnc {
+    pub fn setup() -> TncSetup {
+        TncSetup {
+            answer_disconnect: true,
+            on_connect: OnConnect::Nothing,
+            hold_data: true,
+        }
+    }
+
+    /// The `CONNECT` lines seen within `limit`.
+    pub fn connects_within(&self, limit: Duration) -> usize {
+        let end = Instant::now() + limit;
+        let mut n = 0;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match self.lines.recv_timeout(left) {
+                Ok(l) if l.starts_with("CONNECT ") => n += 1,
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        n
+    }
+
+    /// Wait for the first `CONNECT`; false if none comes within `limit`.
+    pub fn first_connect(&self, limit: Duration) -> bool {
+        self.wait_line_with(limit, |l| l.starts_with("CONNECT "))
+    }
+
+    /// Wait for the control line `want`; false if it doesn't come within
+    /// `limit`.
+    pub fn wait_line(&self, want: &str, limit: Duration) -> bool {
+        self.wait_line_with(limit, |l| l == want)
+    }
+
+    fn wait_line_with(&self, limit: Duration, want: impl Fn(&str) -> bool) -> bool {
+        let end = Instant::now() + limit;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match self.lines.recv_timeout(left) {
+                Ok(l) if want(&l) => return true,
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+}
+
+/// A running `oceanmail-ocp station`. Its stderr is collected in `log`.
+/// Dropped, it is killed, and its spool root is removed if it owns one.
+pub struct Station {
+    pub child: Child,
+    stderr: Arc<Mutex<String>>,
+    reader: Option<JoinHandle<()>>,
+    root: Option<PathBuf>,
+}
+
+impl Station {
+    /// Everything the station has written to stderr so far.
+    pub fn log(&self) -> String {
+        self.stderr.lock().unwrap().clone()
+    }
+
+    /// Wait until the log holds `want`; false after `limit`.
+    pub fn wait_log(&self, want: &str, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if self.log().contains(want) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// The spool root this station removes when dropped, if any.
+    pub fn root(&self) -> &Path {
+        self.root.as_deref().expect("a station that owns its root")
+    }
+
+    /// Send SIGTERM.
+    pub fn sigterm(&self) {
+        let ok = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "kill -TERM");
+    }
+
+    /// Wait for exit; return the status, how long it took and the whole
+    /// stderr. Fails the test if the station is still running after
+    /// `limit`.
+    pub fn wait_exit(&mut self, limit: Duration) -> (ExitStatus, Duration, String) {
+        let t0 = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                if let Some(reader) = self.reader.take() {
+                    let _ = reader.join();
+                }
+                return (status, t0.elapsed(), self.log());
+            }
+            assert!(
+                t0.elapsed() < limit,
+                "station ignored SIGTERM for {limit:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Kill the station and keep its spool root, for a restart on it.
+    pub fn kill_keeping_root(mut self) {
+        self.root = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Station {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(root) = &self.root {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}
+
+/// Builds an `oceanmail-ocp station` run: `--spool`, `--mycall testa` and
+/// `--tnc-port`, lab mode, and no `OCEANMAIL_TNC_HOST`. Everything else is
+/// the test's.
+pub struct Spawn {
+    cmd: Command,
+    root: Option<PathBuf>,
+}
+
+impl Spawn {
+    pub fn new(spool: &Path, port: u16) -> Self {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["station", "--spool"])
+            .arg(spool)
+            .args(["--mycall", "testa", "--tnc-port"])
+            .arg(port.to_string())
+            .env("OCEANMAIL_LAB_MODE", "1")
+            .env_remove("OCEANMAIL_TNC_HOST");
+        Spawn { cmd, root: None }
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.cmd.args(args);
+        self
+    }
+
+    pub fn arg(mut self, arg: impl AsRef<std::ffi::OsStr>) -> Self {
+        self.cmd.arg(arg);
+        self
+    }
+
+    pub fn env(mut self, key: &str, value: &str) -> Self {
+        self.cmd.env(key, value);
+        self
+    }
+
+    pub fn env_remove(mut self, key: &str) -> Self {
+        self.cmd.env_remove(key);
+        self
+    }
+
+    /// Remove `root` when the station is dropped.
+    pub fn owns_root(mut self, root: &Path) -> Self {
+        self.root = Some(root.to_path_buf());
+        self
+    }
+
+    pub fn spawn(mut self) -> Station {
+        let mut child = self
+            .cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let sink = stderr.clone();
+        let mut pipe = child.stderr.take().unwrap();
+        let reader = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Station {
+            child,
+            stderr,
+            reader: Some(reader),
+            root: self.root,
+        }
+    }
+}

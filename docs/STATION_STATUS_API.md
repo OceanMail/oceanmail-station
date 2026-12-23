@@ -264,6 +264,20 @@ handed over again after an in-doubt hand-off has two lines but counts once.
 The link view has no sender, recipient, Message-ID, fingerprint,
 peer or spool path. `remote_systems` stays empty.
 
+`airtime` (station #681) is today's metered OCP airtime, read-only from the
+`ocp_airtime` ledger in the Station database (`OCEANMAIL_STATE_DB`). The ledger
+is written by `oceanmail-ocp station` when its `--state-db` is that database
+(station #643): `{utc_day, placed_s, answered_s}`, where `utc_day` is
+`unix / 86400`, and the seconds are whole seconds, rounded down, for calls
+this Station placed (dial, session and teardown) and for sessions it answered.
+A ledger with no row for today gives zeros. With no `ocp_airtime` table in the
+database (the link runs without `--state-db`, or with another database),
+`airtime` is `null`: nothing is metered here, which is not zero. When the
+ledger can't be read, `airtime` is `null` too, and `airtime_error` gives a
+fixed text starting `unknown:` (no path or database detail). The route still
+answers. This is local counting only: there are no balances (they stay with
+the Server, #202), and no web UI shows it yet.
+
 `/api/v1/link/attempts` returns an empty `attempts` list: the OCP link records
 custody and hand-off, not sessions or attempts. An empty list is not proof that
 no call happened. (The UUCP caller-attempt recorder this view used was removed.)
