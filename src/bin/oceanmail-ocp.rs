@@ -117,6 +117,9 @@
 //!     OCEANMAIL_ROUTE_BACKOFF_CAP_SECS), and a restart keeps it. If the
 //!     stored state can't be read back, no calls are placed and inbound
 //!     calls are still answered. Without it every due call is placed.
+//!     It also saves each session it runs, placed or answered, with the
+//!     airtime charged and the item bytes moved per local account, in
+//!     ocp_session_usage and ocp_session_account_bytes (station #788).
 //!     At start it logs one `effective config:` line with the version,
 //!     --mycall, --spool, TNC port, peers (directories under SPOOL/out),
 //!     band, poll and pull intervals, --max-item-bytes, --peer-auth, lab
@@ -194,6 +197,9 @@ use oceanmail_station::ocp_airtime::{
 };
 use oceanmail_station::ocp_scheduler::{
     band2_item, check_store, CallGate, CallOutcome, OcpScheduler, SenderClass, StoreCheck,
+};
+use oceanmail_station::ocp_session_usage::{
+    Direction, Moved, SessionUsage, SessionUsageLog, Side as UsageSide,
 };
 use oceanmail_station::station_policy::StationPolicy;
 use std::{
@@ -943,6 +949,25 @@ impl Outbox {
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
+        Self::respond_with_items(this, cfg, inbox, signals, r, w)
+            .await
+            .0
+    }
+
+    /// [`Self::respond`], and the outbound items it offered back, by their
+    /// index in the report (station #788: whose mail they are).
+    async fn respond_with_items<R, W>(
+        this: Option<&Self>,
+        cfg: &ResponderConfig,
+        inbox: Inbox<'_>,
+        signals: LinkSignals,
+        r: R,
+        w: W,
+    ) -> (ResponderReport, Vec<OutItem>)
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
         let (names, items) = match this.map(|o| read_queue(&o.dir, cfg.band)) {
             Some(Ok(q)) => q,
             Some(Err(e)) => {
@@ -981,7 +1006,7 @@ impl Outbox {
                 }
             }
         }
-        rep
+        (rep, items)
     }
 }
 
@@ -1981,6 +2006,64 @@ fn approval_select(db: Option<&str>) -> Result<Option<Approval>, String> {
         db: PathBuf::from(db),
         replay_due: std::sync::atomic::AtomicBool::new(true),
     }))
+}
+
+impl Spool {
+    /// Station #788: whose mail a session moved. `sent_by_fp` and
+    /// `received_by_fp` are the item bytes the session moved, by
+    /// fingerprint (hex). A sent item counts for its sender's account when
+    /// the sender is local; a received item counts in full for each
+    /// distinct local recipient's account, read from the item as it is in
+    /// `store` now (whole, or the part received so far). Bytes of an item
+    /// with no local account, or whose envelope can't be read (relay mail,
+    /// a sealed item, a part cut before its envelope ends), count in the
+    /// totals only.
+    fn moved(
+        &self,
+        store: &ItemStore,
+        out: &[OutItem],
+        sent_by_fp: &BTreeMap<String, u64>,
+        received_by_fp: &BTreeMap<String, u64>,
+    ) -> Moved {
+        let mut moved = Moved {
+            sent: sent_by_fp.values().sum(),
+            received: received_by_fp.values().sum(),
+            ..Moved::default()
+        };
+        for item in out {
+            let Some(&bytes) = sent_by_fp.get(&hex(&item.entry().fp)) else {
+                continue;
+            };
+            let envelope = match mail_envelope(&item.data) {
+                Ok((sender, rcpts)) => Envelope::Known(sender, rcpts),
+                Err(_) => continue,
+            };
+            if let SenderClass::Local { account } = self.policy.sender_class(envelope) {
+                moved.add(&account, Direction::Sent, bytes);
+            }
+        }
+        for (fp_hex, &bytes) in received_by_fp {
+            let Some(fp) = unhex_fp(fp_hex) else { continue };
+            let complete = store.complete_path(&fp);
+            let path = if complete.exists() {
+                complete
+            } else {
+                store.part_path(&fp)
+            };
+            let Ok((Envelope::Known(_, rcpts), _)) = queued_envelope(&path) else {
+                continue;
+            };
+            let accounts: BTreeSet<String> = rcpts
+                .iter()
+                .filter(|r| self.policy.has_local_rcpt(std::slice::from_ref(r)))
+                .map(|r| r.to_ascii_lowercase())
+                .collect();
+            for account in accounts {
+                moved.add(&account, Direction::Received, bytes);
+            }
+        }
+        moved
+    }
 }
 
 impl Spool {
@@ -4648,6 +4731,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         // route connected but carried nothing, so it backs
                         // off as a dial that got no session.
                         let grant = lease.as_mut().map(|l| l.session_grant(placed.elapsed()));
+                        let mut moved = None;
                         let ended = if let Some(None) = grant {
                             log(
                                 "station",
@@ -4678,8 +4762,9 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 }),
                                 _ => None,
                             };
-                            let (code, outcome) =
+                            let (code, outcome, session) =
                                 call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop, band2).await;
+                            moved = session;
                             log("station", &format!("call {peer}: rc={code}"));
                             record_call_outcome(routes.as_mut(), &peer, clock.elapsed(), outcome);
                             // The 7200 s is the drain bound after the
@@ -4688,7 +4773,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             end_metered(&mut stop, &mut t, Duration::from_secs(7200), &ptt).await
                         };
                         let (ended, tx) = ended;
-                        let spent = Spent::with_tx(placed, tx);
+                        let mut spent = Spent::with_tx(placed, tx);
+                        spent.moved = moved;
                         if let Some(over) = lease.as_ref().and_then(|l| l.overrun(spent.took)) {
                             log(
                                 "station",
@@ -4898,8 +4984,9 @@ async fn answer(
     stop: &Stop,
 ) -> (Spent, Result<(), ()>) {
     let started = Instant::now();
-    let (r, tx) = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
-    let spent = Spent::with_tx(started, tx);
+    let (r, tx, moved) = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
+    let mut spent = Spent::with_tx(started, tx);
+    spent.moved = moved;
     if r.is_ok() {
         spool.deliver_pending(store).await;
     }
@@ -4916,9 +5003,10 @@ async fn answer_link(
     peer: &str,
     last_call: &mut HashMap<String, std::time::Instant>,
     stop: &Stop,
-) -> (Result<(), ()>, Tx) {
+) -> (Result<(), ()>, Tx, Option<Moved>) {
     let mut stop = stop.clone();
     let ptt = link_meter(t);
+    let mut moved = None;
     let known = valid_peer(peer) && spool.out(peer).is_dir();
     let drain = if !known {
         log(
@@ -4941,7 +5029,7 @@ async fn answer_link(
             Ok(d) => d,
             Err(e) => {
                 log("station", &e.to_string());
-                return (Err(()), link_tx(&ptt));
+                return (Err(()), link_tx(&ptt), None);
             }
         };
         let (r, w) = data.split();
@@ -4960,7 +5048,16 @@ async fn answer_link(
             peer: Some(peer.to_string()),
             ..rcfg.clone()
         };
-        let rep = Outbox::respond(Some(&outbox), &rcfg, inbox, signals, r, w).await;
+        let (rep, outbound) =
+            Outbox::respond_with_items(Some(&outbox), &rcfg, inbox, signals, r, w).await;
+        // Station #788: whose mail the session moved, read before the
+        // hand-off can take received items out of the store.
+        moved = Some(spool.moved(
+            store,
+            &outbound,
+            &rep.item_bytes_sent_by_fp,
+            &rep.item_bytes_received_by_fp,
+        ));
         adm.finish("answered", admission_commits(rep.version, &rep.peer_auth));
         record_answer(spool, &rep);
         spool.note_givers(peer, &rep.custody_given);
@@ -4980,7 +5077,7 @@ async fn answer_link(
             Err(())
         }
     };
-    (r, tx)
+    (r, tx, moved)
 }
 
 /// The `custody-received.jsonl` record for outbound item `name` in `queue`
@@ -5142,6 +5239,8 @@ fn route_admission(db: Option<&str>, now: Duration) -> Result<Option<OcpSchedule
 /// Band 2 settings its calls select with (station #645).
 struct Metering {
     ledger: AirtimeLedger,
+    /// Per-session account bytes and airtime (station #788).
+    sessions: SessionUsageLog,
     lease: LeasePolicy,
     band2: Band2Policy,
 }
@@ -5178,6 +5277,15 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
         ),
         Err(e) => log("station", &format!("airtime: prune failed ({e})")),
     }
+    // Station #788: one row per session, kept KEEP_DAYS days as the ledger.
+    let (sessions, pruned) = SessionUsageLog::open(Path::new(db), now_unix_ms())
+        .map_err(|e| format!("--state-db {db}: {e}"))?;
+    if pruned > 0 {
+        log(
+            "station",
+            &format!("session usage: pruned {pruned} session(s) older than {KEEP_DAYS} days"),
+        );
+    }
     let today = ledger
         .day(today_utc())
         .map(|d| d.summary())
@@ -5203,6 +5311,7 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
     );
     Ok(Some(Metering {
         ledger,
+        sessions,
         lease: policy.lease,
         band2: Band2Policy {
             selection: policy.band2,
@@ -5233,6 +5342,9 @@ struct Spent {
     took: Duration,
     ended_unix_ms: i64,
     tx: Tx,
+    /// What the session moved, per account (station #788); `None` when no
+    /// session ran (a failed dial, a refused caller).
+    moved: Option<Moved>,
 }
 
 /// A reading of our TX time, and the same figure per UTC day it was keyed
@@ -5260,6 +5372,7 @@ impl Spent {
             took: started.elapsed(),
             ended_unix_ms: now_unix_ms(),
             tx,
+            moved: None,
         }
     }
 
@@ -5374,6 +5487,38 @@ fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
             &format!("airtime: {what} {peer}: save failed: {e}"),
         ),
     }
+    // Station #788: the session itself, with the bytes it moved per
+    // account, charged the same airtime. Counting only: a failed save is
+    // logged and nothing is refused.
+    if let Some(moved) = spent.moved {
+        let side = match kind {
+            Airtime::Placed => UsageSide::Placed,
+            Airtime::Answered => UsageSide::Answered,
+        };
+        let usage = SessionUsage {
+            ended_unix_ms: spent.ended_unix_ms,
+            peer: peer.to_string(),
+            side,
+            airtime: cost.duration(),
+            airtime_measured: matches!(cost, AirtimeCost::Measured(_)),
+            moved,
+        };
+        match m.sessions.record(&usage) {
+            Ok(id) => log(
+                "station",
+                &format!(
+                    "session usage: {what} {peer} #{id}: sent {} B, received {} B, {} account row(s)",
+                    usage.moved.sent,
+                    usage.moved.received,
+                    usage.moved.by_account.len()
+                ),
+            ),
+            Err(e) => log(
+                "station",
+                &format!("session usage: {what} {peer}: save failed: {e}"),
+            ),
+        }
+    }
 }
 
 /// Whether a due call to `peer` may be placed now. A peer backing off is
@@ -5434,21 +5579,21 @@ async fn call_peer(
     t: &mut tnc::StationTnc,
     stop: &Stop,
     band2: Option<Band2Turn<'_>>,
-) -> (u8, CallOutcome) {
+) -> (u8, CallOutcome, Option<Moved>) {
     let (names, items) = match select_queue(spool, peer, cfg.band, band2) {
         Ok(q) => q,
         Err(e) => {
             log("station", &format!("queue {peer}: {e}"));
-            return (64, CallOutcome::Local);
+            return (64, CallOutcome::Local, None);
         }
     };
     if let Err(e) = session::check_items(cfg, &items) {
         log("station", &format!("queue {peer}: {e}"));
-        return (64, CallOutcome::Local);
+        return (64, CallOutcome::Local, None);
     }
     let signals = stop.session_signals(t.ctl.signals());
     let Ok(data) = t.data() else {
-        return (2, CallOutcome::Local);
+        return (2, CallOutcome::Local, None);
     };
     let (r, w) = data.split();
     let adm = Admission::new(spool, store, peer);
@@ -5464,9 +5609,17 @@ async fn call_peer(
         Ok(rep) => rep,
         Err(e) => {
             log("station", &format!("call {peer}: {e}"));
-            return (2, CallOutcome::Local);
+            return (2, CallOutcome::Local, None);
         }
     };
+    // Station #788: whose mail the session moved, read before the
+    // hand-off can take received items out of the store.
+    let moved = spool.moved(
+        store,
+        &items,
+        &rep.item_bytes_sent_by_fp,
+        &rep.item_bytes_received_by_fp,
+    );
     adm.finish("pulled", admission_commits(rep.version, &rep.peer_auth));
     record_call(spool, peer, &names, &items, &rep);
     let wanted = wanted.into_inner().unwrap_or_else(|p| p.into_inner());
@@ -5485,7 +5638,7 @@ async fn call_peer(
             rep.custody_given.len()
         ),
     );
-    (send_exit(&rep), CallOutcome::of_session(&rep))
+    (send_exit(&rep), CallOutcome::of_session(&rep), Some(moved))
 }
 
 #[cfg(test)]
@@ -6463,6 +6616,8 @@ mod exit_code_tests {
             custody: vec![None],
             item_bytes_sent: 0,
             item_bytes_received: 0,
+            item_bytes_sent_by_fp: Default::default(),
+            item_bytes_received_by_fp: Default::default(),
             turns: 0,
             peer_progress: vec![None],
             peer_offered: 0,
@@ -10662,5 +10817,127 @@ mod band2_queue_tests {
         // One byte over the cap at that rate still does not fit, as above.
         use oceanmail_station::ocp_scheduler::estimated_airtime;
         assert!(estimated_airtime(MAX_BATCH_BYTES + 1, BAND2_ESTIMATE_BPS_MAX) > cap);
+    }
+}
+
+#[cfg(test)]
+mod session_moved_tests {
+    //! Station #788: whose mail a session moved.
+    use super::*;
+    use oceanmail_station::ocp::wire::fingerprint;
+
+    /// A Station for `b.test`, with its inbound store.
+    fn spool(tag: &str) -> (Spool, ItemStore) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-moved-{}-{nanos}-{tag}",
+            std::process::id()
+        ));
+        let argv: Vec<String> = ["--local-domains", "b.test"].map(String::from).to_vec();
+        let spool = Spool {
+            root,
+            sendmail: "/bin/false".into(),
+            policy: DeliveryPolicy::from_args(&Args::parse(&argv).unwrap()).unwrap(),
+            limits: InboundLimits::OFF,
+            held_logged: Default::default(),
+            sendmail_timeout: Duration::from_secs(120),
+            approval: None,
+            stop: None,
+        };
+        fs::create_dir_all(spool.inbox()).unwrap();
+        let store = ItemStore::open(spool.inbox()).unwrap();
+        (spool, store)
+    }
+
+    fn mail(sender: &str, rcpts: &[&str]) -> Vec<u8> {
+        let rcpts: Vec<String> = rcpts.iter().map(|r| r.to_string()).collect();
+        mail_item(sender, &rcpts, b"Subject: usage\n\nhello\n")
+    }
+
+    fn out(data: Vec<u8>) -> OutItem {
+        OutItem {
+            data,
+            band: 1,
+            sealed: false,
+        }
+    }
+
+    #[test]
+    fn sent_bytes_go_to_the_local_sender() {
+        let (spool, store) = spool("sent");
+        let items = vec![
+            out(mail("Alice@B.test", &["x@c.test"])),
+            out(mail("relay@c.test", &["y@d.test"])),
+            out(b"not mail".to_vec()),
+            // Offered but never sent: not counted.
+            out(mail("bob@b.test", &["x@c.test"])),
+        ];
+        let sent = BTreeMap::from([
+            (hex(&items[0].entry().fp), 100),
+            (hex(&items[1].entry().fp), 20),
+            (hex(&items[2].entry().fp), 3),
+        ]);
+        let moved = spool.moved(&store, &items, &sent, &BTreeMap::new());
+        assert_eq!(moved.sent, 123);
+        assert_eq!(moved.received, 0);
+        assert_eq!(
+            moved.by_account,
+            BTreeMap::from([(("alice@b.test".to_string(), Direction::Sent), 100)])
+        );
+        fs::remove_dir_all(&spool.root).ok();
+    }
+
+    #[test]
+    fn received_bytes_go_to_each_local_recipient_once() {
+        let (spool, store) = spool("received");
+        // Whole: two local accounts (one named twice), a domainless local
+        // name, a routed address and a relay recipient.
+        let whole = mail(
+            "x@c.test",
+            &[
+                "Carol@b.test",
+                "carol@B.TEST",
+                "dave@b.test",
+                "postmaster",
+                "eve%f.test@b.test",
+                "y@c.test",
+            ],
+        );
+        let whole_fp = fingerprint(&whole);
+        store.write(&whole_fp, 0, &whole).unwrap();
+        store.finish(&whole_fp, whole.len() as u64).unwrap();
+        // Cut by an early end after its envelope: still counted.
+        let part = mail("x@c.test", &["frank@b.test"]);
+        let part_fp = fingerprint(&part);
+        store.write(&part_fp, 0, &part[..part.len() - 3]).unwrap();
+        // Cut before its envelope ends, and not in the store at all: in
+        // the totals only.
+        let cut = mail("x@c.test", &["gina@b.test"]);
+        let cut_fp = fingerprint(&cut);
+        store.write(&cut_fp, 0, &cut[..4]).unwrap();
+        let gone_fp = fingerprint(b"gone");
+        let received = BTreeMap::from([
+            (hex(&whole_fp), 50),
+            (hex(&part_fp), 7),
+            (hex(&cut_fp), 4),
+            (hex(&gone_fp), 9),
+        ]);
+        let moved = spool.moved(&store, &[], &BTreeMap::new(), &received);
+        assert_eq!(moved.sent, 0);
+        assert_eq!(moved.received, 70);
+        let r = |a: &str, n| ((a.to_string(), Direction::Received), n);
+        assert_eq!(
+            moved.by_account,
+            BTreeMap::from([
+                r("carol@b.test", 50),
+                r("dave@b.test", 50),
+                r("frank@b.test", 7),
+                r("postmaster", 50),
+            ])
+        );
+        fs::remove_dir_all(&spool.root).ok();
     }
 }

@@ -501,6 +501,8 @@ mod tests {
             custody: vec![],
             item_bytes_sent: 0,
             item_bytes_received: 0,
+            item_bytes_sent_by_fp: Default::default(),
+            item_bytes_received_by_fp: Default::default(),
             turns: 0,
             peer_progress: vec![],
             peer_offered: 0,
