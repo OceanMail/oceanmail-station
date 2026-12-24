@@ -143,10 +143,31 @@ async fn main() -> Result<(), AnyError> {
     if let Some(value) = env::var_os("OCEANMAIL_SUBMISSION_POLICY_SOCKET") {
         let allowed_uid = oceanmail_station::submission::postfix_uid()?;
         let listener = oceanmail_station::submission::bind_policy_socket(&PathBuf::from(value))?;
+        // Station #725: which recipients are accounts here, for the
+        // recipient check: the mail domain in station.conf
+        // (OCEANMAIL_STATION_CONF, default /etc/oceanmail/station.conf).
+        let conf = env::var("OCEANMAIL_STATION_CONF")
+            .unwrap_or_else(|_| "/etc/oceanmail/station.conf".to_string());
+        let local_domains: std::collections::BTreeSet<String> = std::fs::read_to_string(&conf)
+            .ok()
+            .map(|text| oceanmail_station::submission::submission_local_domains(&text))
+            .unwrap_or_default();
+        if local_domains.is_empty() {
+            eprintln!(
+                "submission policy: no mail_domain in {conf}: recipients who have left this \
+                 Station are not refused at submission"
+            );
+        } else {
+            eprintln!(
+                "submission policy: recipients in {local_domains:?} who have left this Station \
+                 are refused at submission"
+            );
+        }
         tokio::spawn(oceanmail_station::submission::serve_policy(
             listener,
             allowed_uid,
             db_path.clone(),
+            local_domains,
         ));
     }
 

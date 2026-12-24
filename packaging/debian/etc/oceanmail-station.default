@@ -20,7 +20,10 @@
 #OCEANMAIL_IMAP_VERIFY_ADDR=127.0.0.1:143
 # ADR-013 per-account Sent evidence: Postfix policy service that records the
 # SMTP AUTH account of each submitted message. Unix socket; only the postfix
-# uid may connect. Pair it with
+# uid may connect. It also refuses a recipient here who has left this Station
+# (station #725), by the mail_domain in OCEANMAIL_STATION_CONF (default
+# /etc/oceanmail/station.conf). Pair it with
+#   smtpd_recipient_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }
 #   smtpd_end_of_data_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }
 #OCEANMAIL_SUBMISSION_POLICY_SOCKET=/var/spool/postfix/oceanmail/policy
 # Read-only radio observation (frequency, mode, PTT) through rigctld for the
