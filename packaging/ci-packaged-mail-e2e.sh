@@ -159,7 +159,7 @@ setup_station() { # container grid domain peer peer-domain tnc-port user
     lab_auth_json "$LAB_TOKEN" station_status_read outbound_evidence_read | docker exec -i "$c" \
         install -o oceanmail -g oceanmail -m 0600 /dev/stdin /etc/oceanmail/lab-auth.json
     docker exec "$c" sh -ec "
-        printf 'OCP_TNC_PORT=$port\nOCEANMAIL_TNC_HOST=$GATEWAY\nOCP_OPTS=\"--poll-s 5 --pull-s 0\"\nOCEANMAIL_LAB_MODE=1\nOCP_PEER_AUTH=prefer\n' >>/etc/default/oceanmail-ocp
+        printf 'OCP_TNC_PORT=$port\nOCEANMAIL_TNC_HOST=$GATEWAY\nOCP_OPTS=\"--poll-s 5 --pull-s 0\"\nOCEANMAIL_LAB_MODE=1\nOCP_PEER_AUTH=prefer\nOCEANMAIL_ROUTE_BACKOFF_BASE_SECS=2\nOCEANMAIL_ROUTE_BACKOFF_CAP_SECS=10\n' >>/etc/default/oceanmail-ocp
         printf 'OCEANMAIL_QUEUE_POLL_SECONDS=1\nOCEANMAIL_LAB_MODE=1\nOCEANMAIL_LAB_AUTH_FILE=/etc/oceanmail/lab-auth.json\n' >>/etc/default/oceanmail-station
         touch /etc/oceanmail/radio.configured
         useradd --create-home --shell /usr/sbin/nologin $user
@@ -201,6 +201,26 @@ for c in "$A" "$B"; do
         || fail "oceanmail-ocp.service in $c did not run the Mercury pin check at start"
 done
 printf 'PASS: packaged oceanmail-ocp services connected to the lab modem\n'
+# Station #774: the packaged link uses the Station database by default (no
+# --state-db in OCP_OPTS above). Route admission and the lease per call are
+# on, and the file is the Station's, readable by oceanmail alone. The lab
+# backoff above (2 s, at most 10 s) keeps the calls the kill and power-cut
+# steps break from holding up the next ones.
+for c in "$A" "$B"; do
+    docker exec "$c" sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep -E "route admission: |lease per call: "' \
+        | tee "$EV/state-db-${c#om-e2e-}.txt"
+    grep -q 'route admission: on, .*(/var/lib/oceanmail-station/station.db)' "$EV/state-db-${c#om-e2e-}.txt" \
+        || fail "oceanmail-ocp in $c did not start with route admission on the Station database"
+    grep -q 'lease per call: on' "$EV/state-db-${c#om-e2e-}.txt" \
+        || fail "oceanmail-ocp in $c did not start with the lease per call on"
+    docker exec "$c" stat -c '%a %U:%G %n' /var/lib/oceanmail-station /var/lib/oceanmail-station/station.db \
+        | tee "$EV/state-db-mode-${c#om-e2e-}.txt"
+    grep -qx '750 oceanmail:oceanmail /var/lib/oceanmail-station' "$EV/state-db-mode-${c#om-e2e-}.txt" \
+        || fail "the Station database directory in $c is not 0750 oceanmail:oceanmail"
+    grep -Eqx '6[0-4][0-4] oceanmail:oceanmail /var/lib/oceanmail-station/station.db' "$EV/state-db-mode-${c#om-e2e-}.txt" \
+        || fail "the Station database in $c is not owned by oceanmail"
+done
+printf 'PASS: the packaged link uses the Station database by default (route admission and lease on)\n'
 
 section "TRN-2: the packaged link refuses a Mercury build that is not the pin"
 # Station #727: in B, /usr/bin/mercury becomes another build (a stub whose
@@ -909,6 +929,13 @@ done
 grep -q '^OK    no mail waiting in OCP' "$EV/doctor-testa.txt" || fail "doctor did not report an empty OCP queue"
 grep -q '^OK    peer testb carries mail for stationb.test' "$EV/doctor-testa.txt" || fail "doctor did not list the peer"
 grep -q '^OK    OCP link connected to the Mercury TNC' "$EV/doctor-testa.txt" || fail "doctor did not see the OCP link on the lab modem"
+# Station #774: on the packaged default the doctor checks the Station
+# database for the link and gives no #739 mismatch WARN.
+grep -q '^OK    OCP link scheduler state readable: .*(/var/lib/oceanmail-station/station.db)' "$EV/doctor-testa.txt" \
+    || fail "doctor did not check the link's default --state-db"
+if grep -q 'is not the Station database' "$EV/doctor-testa.txt"; then
+    fail "doctor warned of two databases on the packaged default"
+fi
 # A Station with a stopped service must FAIL, not pass.
 inb systemctl stop oceanmail-station.service
 if inb oceanmail-station-doctor >"$EV/doctor-testb-stopped.txt" 2>&1; then

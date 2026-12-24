@@ -78,13 +78,17 @@ fails closed but would otherwise say nothing.
 The hint names the fix, or how to turn SMTP AUTH off with
 .BR \-\-no\-submission .
 .PP
-When
-.B OCP_OPTS
-in
-.I /etc/default/oceanmail-ocp
-gives the OCP link
+When the OCP link gets
 .BI \-\-state\-db " PATH"
-(route backoff for the calls the Station places, see
+(from
+.B OCP_STATE_DB_OPTS
+in
+.IR /etc/default/oceanmail-ocp ,
+by default the Station database, or from
+.BR OCP_OPTS ,
+whose
+.B \-\-state\-db
+wins; route backoff for the calls the Station places, see
 .BR oceanmail-ocp (8)),
 it checks with
 .B "oceanmail\-ocp state\-check"
@@ -109,10 +113,16 @@ that is not a table, or lacks its
 columns) is a FAIL with the reason, because the link does not start on it.
 A ledger whose row for today does not read back is a WARN: the link still
 starts and meters, but its daily totals are unknown.
-Without
+With
+.B OCP_STATE_DB_OPTS
+set empty and no
 .B \-\-state\-db
+in
+.BR OCP_OPTS ,
 nothing is printed for this check.
 An
+.B OCP_STATE_DB_OPTS
+or
 .B OCP_OPTS
 that cannot be split into words (an unbalanced quote) is a FAIL that says
 so, instead of the check being skipped without a word.
