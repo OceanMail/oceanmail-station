@@ -203,16 +203,19 @@ done
 printf 'PASS: packaged oceanmail-ocp services connected to the lab modem\n'
 # Station #774: the packaged link uses the Station database by default (no
 # --state-db in OCP_OPTS above). Route admission and the lease per call are
-# on, and the file is the Station's, readable by oceanmail alone. The lab
+# on, as is the departed-account guard (#773), and the file is the
+# Station's, readable by oceanmail alone. The lab
 # backoff above (2 s, at most 10 s) keeps the calls the kill and power-cut
 # steps break from holding up the next ones.
 for c in "$A" "$B"; do
-    docker exec "$c" sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep -E "route admission: |lease per call: "' \
+    docker exec "$c" sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep -E "route admission: |lease per call: |departed accounts: "' \
         | tee "$EV/state-db-${c#om-e2e-}.txt"
     grep -q 'route admission: on, .*(/var/lib/oceanmail-station/station.db)' "$EV/state-db-${c#om-e2e-}.txt" \
         || fail "oceanmail-ocp in $c did not start with route admission on the Station database"
     grep -q 'lease per call: on' "$EV/state-db-${c#om-e2e-}.txt" \
         || fail "oceanmail-ocp in $c did not start with the lease per call on"
+    grep -q 'departed accounts: on (/var/lib/oceanmail-station/station.db)' "$EV/state-db-${c#om-e2e-}.txt" \
+        || fail "oceanmail-ocp in $c did not start with the departed-account guard on"
     docker exec "$c" stat -c '%a %U:%G %n' /var/lib/oceanmail-station /var/lib/oceanmail-station/station.db \
         | tee "$EV/state-db-mode-${c#om-e2e-}.txt"
     grep -qx '750 oceanmail:oceanmail /var/lib/oceanmail-station' "$EV/state-db-mode-${c#om-e2e-}.txt" \
@@ -220,7 +223,7 @@ for c in "$A" "$B"; do
     grep -Eqx '6[0-4][0-4] oceanmail:oceanmail /var/lib/oceanmail-station/station.db' "$EV/state-db-mode-${c#om-e2e-}.txt" \
         || fail "the Station database in $c is not owned by oceanmail"
 done
-printf 'PASS: the packaged link uses the Station database by default (route admission and lease on)\n'
+printf 'PASS: the packaged link uses the Station database by default (route admission, lease and departed-account guard on)\n'
 
 section "TRN-2: the packaged link refuses a Mercury build that is not the pin"
 # Station #727: in B, /usr/bin/mercury becomes another build (a stub whose
