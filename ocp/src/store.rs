@@ -222,7 +222,9 @@ impl ItemStore {
         self.dir.join(hex(fp))
     }
 
-    fn part_path(&self, fp: &Fingerprint) -> PathBuf {
+    /// Where the partial item `fp` is, while it is being received:
+    /// `<dir>/<fp hex>.part`.
+    pub fn part_path(&self, fp: &Fingerprint) -> PathBuf {
         self.dir.join(format!("{}.part", hex(fp)))
     }
 
