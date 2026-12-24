@@ -222,4 +222,12 @@ const MESSAGES = [
   "not metered (the link has no state database here)",
   "placed {0}, answered {1}",
   "{0}m {1}s",
+  "Last 7 days (UTC)",
+  "Loading…",
+  "Could not read the last 7 days (HTTP {0}).",
+  "unknown: the airtime ledger could not be read",
+  "Last {0} UTC days, newest first",
+  "UTC day",
+  "Placed",
+  "Answered",
 ];
