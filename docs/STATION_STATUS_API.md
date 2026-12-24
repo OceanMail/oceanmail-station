@@ -239,8 +239,12 @@ Limits:
   queue id and join nothing. Mail that Postfix hands to the `ocp` transport
   more than an hour after its arrival (deferred, for example while the peer
   is unknown) falls outside the window and joins nothing.
-- Message-ID is not unique proof of identity. Spool records of a different
-  item that carries the same Message-ID would be joined too.
+- Message-ID is not unique proof of identity. On the vessel-wide routes,
+  spool records of a different item that carries the same Message-ID are
+  joined too. The per-account routes never join on the Message-ID alone:
+  there a spool record is anchored only by the queue-id join (and records
+  sharing its fingerprint), so another account's message with the same
+  Message-ID shows nothing.
 - A fingerprint join is only as good as the record that anchors it. The
   conflict flag catches a joined record that names another Message-ID; a
   joined record without a `message_id` cannot be checked that way.
