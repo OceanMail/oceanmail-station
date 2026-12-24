@@ -127,6 +127,8 @@ Compared with broadcast:
 | Cost of a Station that's gone | none | 215 s and 74 s of air each |
 | Hidden Stations | collide, 97.8 % with 3 retries at 3 senders | the ARQ session handles it |
 
+#781 (#765) measured addressed calls in turn independently: 34 to 56 s of channel time per Station, and about 65 s more for each Station with `LISTEN OFF`. That agrees with these runs.
+
 Addressed-only fails limits 1 to 3 at 40 by a wide margin. It can't find a Station it doesn't already know. Its one strength is hidden Stations, because a session holds the channel.
 
 ## What the simulator can't show
