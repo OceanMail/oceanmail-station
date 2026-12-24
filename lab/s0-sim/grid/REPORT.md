@@ -11,9 +11,9 @@ Results labelled **MODEL** come from `model.py`, not from Mercury. Everything el
 | A new Station knows 95 % of those in range within 10 min (active query) | pass | pass | pass | good: 86 % of runs; poor: 44 % of runs | **FAIL at 40** (MODEL) |
 | 95 % of 40 answers heard within 10 min | pass | pass | pass | good: 86.5 % of runs; poor: 34.5 % of runs | **FAIL at 40** (MODEL) |
 | Grid messages use ≤ 10 % of airtime at 40 | – | – | – | presence every 600 s: 24.7 %; every 1500 s: 9.9 % plus 4 to 5 % per join | **FAIL** when combined with the discovery limit |
-| 99 % delivery with retries when Stations are hidden | (by hidden senders, not Stations; see AC 4) | | | | **FAIL at 3+ hidden senders** (Mercury and MODEL) |
+| 99 % delivery with retries when Stations are hidden | (by hidden senders, not Stations; see AC 4) | | | | **FAIL at 3+ hidden senders** (MODEL, and 1 kept Mercury run) |
 
-Hidden Stations, 3 retries: 2 hidden senders pass on Mercury (100 % in 4 runs). 3 hidden senders deliver 97.8 % in a clean Mercury run at poor. In the MODEL, 5 hidden senders deliver 83 % (good) and 71 % (poor).
+Hidden Stations, 3 retries: 2 hidden senders pass on Mercury in the 2 kept runs at good (100 % each). 3 hidden senders deliver 97.8 % in the 1 kept Mercury run (poor), which is 1 lost message of 45. In the MODEL, 5 hidden senders deliver 83 % (good) and 71 % (poor).
 
 "% of runs" is the share of all model runs that met the limit, timed-out runs included. 200 seeds for answers, 50 for discovery and hidden. Mean and p95 times are only over the runs that finished, so the tables give how many those are.
 
@@ -46,7 +46,7 @@ Mercury, 4 Stations plus the new one, presence every 120 s (short, so a run fits
 
 | Mode | Profile | Knew all 4 after | Queries | Grid airtime over the run | Late blocks |
 |---|---|---|---|---|---|
-| passive | good | 112 s | 0 | 12.7 % | 7 |
+| passive | good | 112 s | 0 | 12.7 % | 0 (rerun; the first run had 7) |
 | passive | poor | 112 s | 0 | 12.7 % | 0 |
 | active | good | 50 s | 2 | 28.2 % | 0 |
 | active | poor | 40.5 s | 2 | 29.9 % | 0 |
@@ -57,12 +57,12 @@ Each passive run took one presence period, as expected. Each active run was done
 
 | | 2 | 4 | 5 | 10 | 20 | 40 |
 |---|---|---|---|---|---|---|
-| Mercury, good, all heard after (per seed) | 52.7, 12.4, 34.9 s | 44.2, 54.1 s | 63.5, 73.2, 73.1 s (6 Stations) | | | |
+| Mercury, good, all heard after (per seed) | 52.7, 12.2, 34.8 s | 44.2, 54.1 s | 63.5, 73.2, 73.1 s (6 Stations) | | | |
 | Mercury, poor, all heard after (per seed) | 52.8, 12.5, 34.8 s | 44.2, 113.5, 53.8 s | 100.6, 73.3, 73.1 s (6 Stations) | | | |
 | MODEL, good, mean / p95 time to hear all (runs that heard all) | 26 / 58 s (200 of 200) | 54 / 87 s (200) | 71 / 128 s (200) | 144 / 224 s (200) | 309 / 416 s (200) | 556 / 595 s (106 of 200); 86.5 % of all runs meet the limit |
 | MODEL, poor, mean / p95 (runs that heard all) | 34 / 80 s (200) | 75 / 146 s (200) | 96 / 170 s (200) | 192 / 285 s (200) | 395 / 520 s (188 of 200) | 568 / 571 s (7 of 200); 34.5 % of all runs meet the limit |
 
-Every Mercury run heard all answers, in 1 to 4 queries. At 4 Stations the MODEL means (good 54 s, poor 75 s) are close to Mercury's (good 44 and 54 s; poor 44, 114 and 54 s).
+Every Mercury run heard all answers, in 1 to 4 queries. All runs in this table have 0 late blocks (good 2 Stations seeds 2 and 3, and poor 4 Stations seed 1, are reruns). At 4 Stations the MODEL means (good 54 s, poor 75 s) are close to Mercury's (good 44 and 54 s; poor 44, 114 and 54 s).
 
 Time grows linearly with N, because the answers queue for one channel at 3.7 s each plus slot spacing. At 40, the answers alone fill 148 s of air, and every lost answer costs another round.
 
@@ -85,18 +85,20 @@ So at 40, presence needs a period of at least 1480 s to stay under 10 %. That pe
 
 ## AC 4. Hidden Stations
 
-Mercury, 15 messages per sender per run, sent within 2 s of each other:
+Mercury, 15 messages per sender per run, sent within 2 s of each other. Only runs with 0 late blocks are kept (SIM-5). "late" marks a run that fell behind real time; it is left out, and its rerun at a slower pace (`GRID_SPEED` 0.4) is still to come.
 
-| Profile | Senders | Retries | Delivered with receipt (seed 1 / seed 2) | Late blocks (s1 / s2) |
+| Profile | Senders | Retries | Delivered with receipt, seed 1 | Seed 2 |
 |---|---|---|---|---|
-| good | 2 | 0 | 23.3 % / 20.0 % | 0 / 2 |
-| good | 2 | 3 | 100 % / 100 % | 6 / 8 |
-| good | 3 | 0 | 17.8 % / 11.1 % | 1 / 21 |
-| good | 3 | 3 | 100 % / 97.8 % | 3 / 12 |
-| poor | 2 | 0 | 10.0 % / 13.3 % | 2 / 1 |
-| poor | 2 | 3 | 100 % / 100 % | 1 / 8 |
-| poor | 3 | 0 | 2.2 % / 0 % | 0 / 1 |
-| poor | 3 | 3 | **97.8 %** / not run | 0 / – |
+| good | 2 | 0 | 23.3 % | late |
+| good | 2 | 3 | 100 % (rerun) | 100 % (rerun) |
+| good | 3 | 0 | late | late |
+| good | 3 | 3 | late | late |
+| poor | 2 | 0 | late | late |
+| poor | 2 | 3 | late | late |
+| poor | 3 | 0 | 2.2 % | late |
+| poor | 3 | 3 | **97.8 %** | not run |
+
+The left-out runs, for the record (`results/mercury-hidden.jsonl`), gave the same picture: 100 % with 3 retries at 2 senders, 97.8 to 100 % at 3, and 0 to 23 % without retries.
 
 MODEL, 20 messages per sender, 50 seeds, mean delivered (share of runs at ≥ 99 %):
 
@@ -139,7 +141,7 @@ Addressed-only fails limits 1 to 3 at 40 by a wide margin. It can't find a Stati
 - **Other users of the channel.** The simulator has no other traffic, no QRM and no non-Mercury stations. Real overhead and collisions will be higher.
 - **Real radios.** No PTT delay, no AGC, no radio turnaround, no frequency error.
 - **Size.** Mercury ran with up to 5 Stations on this 4-core host, paced slower than real time (`GRID_SPEED` 0.5). 10, 20 and 40 Stations are MODEL only. The model is fitted to Mercury in three places: frame time 3.7 s, decode probability (good 1.0, poor 0.9) and capture (0.23 when two frames overlap, fitted to the 2-sender hidden runs). At poor it is more optimistic than Mercury without retries (3 senders: MODEL 10 %, Mercury 0 to 2 %) and less optimistic with them (2 senders: MODEL 96.5 %, Mercury 100 %). Each Station's frames are sent one after another, and a receiver decides on a frame only once every frame overlapping it is placed.
-- **Late blocks.** SIM-5 discards a run with late blocks. Several hidden runs above have 1 to 21. They are shown with their counts and are not discarded here, because the clean runs (0 late blocks) agree with them: poor, 3 senders, 3 retries, 97.8 %. A rerun of those at a slower pace is left for a follow-up.
+- **Late blocks.** SIM-5 discards a run with late blocks, and so does every table here. The first runs that fell behind are in `results/mercury-*.jsonl` with their counts. Their reruns at a slower pace are in `results/mercury-*-rerun.jsonl`. The capture value was fitted to the 2-sender runs before any were left out. The one kept 2-sender run without retries (good, 23.3 %) is close to the MODEL's 25 %.
 - **Small samples.** 15 messages per sender per Mercury run, 2 seeds. One lost message is 2.2 % at 3 senders.
 
 ## Reproduce
