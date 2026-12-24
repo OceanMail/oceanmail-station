@@ -171,7 +171,7 @@
 //! it is not smaller than version 1. Custody is not delivery: handing an
 //! item to Postfix is logged as `handed_to_postfix` only.
 
-use oceanmail_station::band2_fairness::SelectionPolicy;
+use oceanmail_station::band2_fairness::{AirtimeCost, SelectionPolicy};
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::lease::LeasePolicy;
 use oceanmail_station::ocp::keydir::LabMode;
@@ -182,7 +182,7 @@ use oceanmail_station::ocp::{
     },
     session::{
         self, CallerConfig, CallerReport, Inbox, LinkSignals, OutItem, ResponderConfig,
-        ResponderReport, SessionEnd,
+        ResponderReport, SessionEnd, TxTime,
     },
     store::ItemStore,
     tnc,
@@ -4539,23 +4539,39 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             _ = stop.requested() => {
                                 // A CONNECT may be in flight: take it down.
                                 stop.disconnect(&mut t, Duration::ZERO).await;
-                                meter(airtime.as_ref(), Airtime::Placed, &peer, Spent::since(placed));
+                                let tx = t.ctl.tx_time();
+                                meter(airtime.as_ref(), Airtime::Placed, &peer, Spent::with_tx(placed, tx));
                                 break 'tnc;
                             }
                         };
-                        if !matches!(dialled, Ok(tnc::Dial::Connected)) {
-                            // The dial so far was ours; an inbound call that
-                            // won the race is metered as answered below.
-                            meter(
+                        // A dial that got no session is charged its own
+                        // CALLs, measured when the TNC sends PTT lines
+                        // (station #714).
+                        match &dialled {
+                            Ok(tnc::Dial::Failed(tx)) => meter(
                                 airtime.as_ref(),
                                 Airtime::Placed,
                                 &peer,
-                                Spent::since(placed),
-                            );
+                                Spent::with_tx(placed, *tx),
+                            ),
+                            // A failed control write: the dial's count, read
+                            // before it, is kept (station #754).
+                            Err(_) => meter(
+                                airtime.as_ref(),
+                                Airtime::Placed,
+                                &peer,
+                                Spent::with_tx(placed, t.dial_error_tx().unwrap_or_default()),
+                            ),
+                            Ok(tnc::Dial::Connected | tnc::Dial::Inbound(_)) => {}
                         }
                         match dialled {
                             Ok(tnc::Dial::Connected) => {}
                             Ok(tnc::Dial::Inbound(caller)) => {
+                                // The dial so far was ours. Its CALLs are in
+                                // the answered session's PTT count, so they
+                                // are charged once, there; without PTT lines
+                                // the dial's wall time is charged here.
+                                let dial = Spent::since(placed);
                                 let (spent, r) = answer(
                                     &spool,
                                     &rcfg,
@@ -4566,6 +4582,9 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                     &stop,
                                 )
                                 .await;
+                                if spent.tx.tx_ms.is_none() {
+                                    meter(airtime.as_ref(), Airtime::Placed, &peer, dial);
+                                }
                                 meter(airtime.as_ref(), Airtime::Answered, &caller, spent);
                                 if r.is_err() {
                                     break 'session;
@@ -4600,6 +4619,9 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 break 'session;
                             }
                         }
+                        // The call's PTT count: its CALLs, the session and
+                        // the teardown (station #714).
+                        let ptt = link_meter(&t);
                         if stop.reason().is_some() {
                             // Connected just as the stop came: start nothing.
                             stop.disconnect(&mut t, Duration::ZERO).await;
@@ -4607,7 +4629,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 airtime.as_ref(),
                                 Airtime::Placed,
                                 &peer,
-                                Spent::since(placed),
+                                Spent::with_tx(placed, link_tx(&ptt)),
                             );
                             break 'tnc;
                         }
@@ -4632,7 +4654,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 clock.elapsed(),
                                 CallOutcome::DialFailed,
                             );
-                            stop.end_session(&mut t, Duration::ZERO).await
+                            end_metered(&mut stop, &mut t, Duration::ZERO, &ptt).await
                         } else {
                             // Band 2 (#645): the session's items are picked
                             // within the payload grant less the teardown
@@ -4654,9 +4676,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             // The 7200 s is the drain bound after the
                             // exchange, not a lease: a session is never cut
                             // (D5).
-                            stop.end_session(&mut t, Duration::from_secs(7200)).await
+                            end_metered(&mut stop, &mut t, Duration::from_secs(7200), &ptt).await
                         };
-                        let spent = Spent::since(placed);
+                        let (ended, tx) = ended;
+                        let spent = Spent::with_tx(placed, tx);
                         if let Some(over) = lease.as_ref().and_then(|l| l.overrun(spent.took)) {
                             log(
                                 "station",
@@ -4866,15 +4889,16 @@ async fn answer(
     stop: &Stop,
 ) -> (Spent, Result<(), ()>) {
     let started = Instant::now();
-    let r = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
-    let spent = Spent::since(started);
+    let (r, tx) = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
+    let spent = Spent::with_tx(started, tx);
     if r.is_ok() {
         spool.deliver_pending(store).await;
     }
     (spent, r)
 }
 
-/// [`answer`] up to the end of the session's teardown.
+/// [`answer`] up to the end of the session's teardown, with our TX time
+/// on the link (station #714).
 async fn answer_link(
     spool: &Spool,
     rcfg: &ResponderConfig,
@@ -4883,8 +4907,9 @@ async fn answer_link(
     peer: &str,
     last_call: &mut HashMap<String, std::time::Instant>,
     stop: &Stop,
-) -> Result<(), ()> {
+) -> (Result<(), ()>, TxTime) {
     let mut stop = stop.clone();
+    let ptt = link_meter(t);
     let known = valid_peer(peer) && spool.out(peer).is_dir();
     let drain = if !known {
         log(
@@ -4903,7 +4928,13 @@ async fn answer_link(
             }),
         };
         let signals = stop.session_signals(t.ctl.signals());
-        let data = t.data().map_err(|e| log("station", &e.to_string()))?;
+        let data = match t.data() {
+            Ok(d) => d,
+            Err(e) => {
+                log("station", &e.to_string());
+                return (Err(()), link_tx(&ptt));
+            }
+        };
         let (r, w) = data.split();
         let adm = Admission::new(spool, store, peer);
         let admit = |e: &wire::OfferEntry| adm.admit(e);
@@ -4931,15 +4962,16 @@ async fn answer_link(
     };
     // Stopping: no reconnect and no hand-off now; the next start hands off
     // what this session stored.
-    match stop.end_session(t, drain).await {
-        Ended::Ok => {}
-        Ended::Stopping => return Err(()),
+    let (ended, tx) = end_metered(&mut stop, t, drain, &ptt).await;
+    let r = match ended {
+        Ended::Ok => Ok(()),
+        Ended::Stopping => Err(()),
         Ended::TncLost(e) => {
             log("station", &e.to_string());
-            return Err(());
+            Err(())
         }
-    }
-    Ok(())
+    };
+    (r, tx)
 }
 
 /// The `custody-received.jsonl` record for outbound item `name` in `queue`
@@ -5186,40 +5218,123 @@ fn today_utc() -> i64 {
 }
 
 /// Time on the link and when it ended, taken together at the end of
-/// teardown, so a hand-off after it moves neither (station #643).
+/// teardown, so a hand-off after it moves neither (station #643), and our
+/// own TX time on it from Mercury's PTT lines (station #714).
 #[derive(Clone, Copy)]
 struct Spent {
     took: Duration,
     ended_unix_ms: i64,
+    tx: TxTime,
 }
 
 impl Spent {
+    /// Wall time only: no PTT count was read.
     fn since(started: Instant) -> Self {
+        Self::with_tx(started, TxTime::default())
+    }
+
+    fn with_tx(started: Instant, tx: TxTime) -> Self {
         Spent {
             took: started.elapsed(),
             ended_unix_ms: now_unix_ms(),
+            tx,
+        }
+    }
+
+    /// What the ledger is charged (station #714): our measured TX time
+    /// when the TNC sent PTT lines, else the wall time as an estimate.
+    fn cost(&self) -> AirtimeCost {
+        match self.tx.tx_ms {
+            Some(ms) => AirtimeCost::Measured(Duration::from_millis(ms)),
+            None => AirtimeCost::Estimated(self.took),
         }
     }
 }
 
+/// The PTT count of the link a session runs on (station #714): the
+/// meter, pinned to the `CONNECTED` just taken. Read it with [`link_tx`]
+/// after the teardown, which gives the count at that link's
+/// `DISCONNECTED`: the dial's CALLs or the ACCEPT, the session and the
+/// teardown's drain.
+fn link_meter(t: &tnc::StationTnc) -> Option<(tnc::PttMeter, u64)> {
+    t.ctl.signals().ptt.map(|m| {
+        let link = m.link();
+        (m, link)
+    })
+}
+
+fn link_tx(m: &Option<(tnc::PttMeter, u64)>) -> TxTime {
+    m.as_ref()
+        .map(|(m, link)| m.tx_time_on(*link))
+        .unwrap_or_default()
+}
+
+/// [`Stop::end_session`], and the link's TX count at its end: read again
+/// after the teardown, which gives the figure at the link's
+/// `DISCONNECTED` (the drain included), but never less than the reading
+/// before it. Without a `DISCONNECTED` (the TNC was lost, or a stop cut
+/// the teardown) the count may have started again, and the reading
+/// before the teardown stands.
+async fn end_metered(
+    stop: &mut Stop,
+    t: &mut tnc::StationTnc,
+    drain: Duration,
+    ptt: &Option<(tnc::PttMeter, u64)>,
+) -> (Ended, TxTime) {
+    let before = link_tx(ptt);
+    let ended = stop.end_session(t, drain).await;
+    (ended, later_tx(before, link_tx(ptt)))
+}
+
+/// The larger of two readings of one link's TX count: it only grows until
+/// the link's `DISCONNECTED`. A reading with PTT lines beats one without.
+fn later_tx(a: TxTime, b: TxTime) -> TxTime {
+    if b.tx_ms > a.tx_ms {
+        b
+    } else {
+        a
+    }
+}
+
 /// Add a placed call or answered session to the airtime ledger (split at
-/// UTC midnight, by when it ended), and log the day's totals. A failed
-/// save is logged; airtime is never a reason to refuse or cut a call.
+/// UTC midnight, by when it ended), and log the day's totals. The charge
+/// is our TX time measured from the PTT lines, or the wall time when the
+/// TNC sent none (station #714); the line says which. A failed save is
+/// logged; airtime is never a reason to refuse or cut a call.
 fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
     let Some(m) = m else { return };
     let what = match kind {
         Airtime::Placed => "placed call",
         Airtime::Answered => "answered",
     };
-    match m.ledger.add_ending(spent.ended_unix_ms, kind, spent.took) {
-        Ok(day) => log(
-            "station",
-            &format!(
-                "airtime: {what} {peer} {}s; {}",
-                spent.took.as_secs(),
-                day.summary()
-            ),
+    let cost = spent.cost();
+    let how = match cost {
+        AirtimeCost::Measured(_) => format!(
+            "measured TX ({} keydown(s), {}s on the link)",
+            spent.tx.keydowns,
+            spent.took.as_secs()
         ),
+        AirtimeCost::Estimated(_) => "estimated from wall time (no PTT lines)".to_string(),
+    };
+    match m
+        .ledger
+        .add_ending(spent.ended_unix_ms, kind, cost.duration())
+    {
+        Ok(saved) => {
+            log(
+                "station",
+                &format!(
+                    "airtime: {what} {peer} {}s {how}; {}",
+                    cost.duration().as_secs(),
+                    saved.today.summary()
+                ),
+            );
+            // Station #757: the addition is saved; the prune is tried
+            // again with the next one.
+            if let Some(e) = saved.prune_error {
+                log("station", &format!("airtime: prune failed ({e})"));
+            }
+        }
         Err(e) => log(
             "station",
             &format!("airtime: {what} {peer}: save failed: {e}"),
@@ -10500,5 +10615,18 @@ mod band2_queue_tests {
             assert!(bps == u64::MAX || estimated_airtime(MAX_BATCH_BYTES / 2, bps) <= cap);
         }
         assert_eq!(batch_bytes_airtime(0), batch_bytes_airtime(1));
+    }
+
+    /// Station #749: at the highest rate the policy accepts, the batch cap
+    /// still leaves a placed call real airtime to offer: tens of seconds,
+    /// not 0 ms.
+    #[test]
+    fn batch_bytes_airtime_is_not_zero_at_the_policy_maximum() {
+        use oceanmail_station::station_policy::BAND2_ESTIMATE_BPS_MAX;
+        let cap = batch_bytes_airtime(BAND2_ESTIMATE_BPS_MAX);
+        assert!(cap >= Duration::from_secs(50), "{cap:?}");
+        // One byte over the cap at that rate still does not fit, as above.
+        use oceanmail_station::ocp_scheduler::estimated_airtime;
+        assert!(estimated_airtime(MAX_BATCH_BYTES + 1, BAND2_ESTIMATE_BPS_MAX) > cap);
     }
 }
