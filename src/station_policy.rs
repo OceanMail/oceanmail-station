@@ -81,6 +81,12 @@ pub const LEASE_TEARDOWN_RESERVE_SECS: Setting =
 /// The link rate Band 2 assumes to turn an item's bytes into airtime
 /// until measured throughput feeds the scheduler (#21, slice 4).
 pub const BAND2_ESTIMATE_BPS: Setting = setting("OCEANMAIL_BAND2_ESTIMATE_BPS", "1000", "ADR-007");
+/// The highest [`BAND2_ESTIMATE_BPS`] accepted (station #749): 10 Mbit/s,
+/// far above any HF modem, so a larger value is a typo. Far below the
+/// rate (about 5·10¹¹ bit/s) at which a call's Band 2 budget, capped at
+/// the batch limit's worth of airtime in whole ms, would round to 0 and
+/// a placed call would offer nothing.
+pub const BAND2_ESTIMATE_BPS_MAX: u64 = 10_000_000;
 pub const TIER_MIN_BPS: Setting = setting("OCEANMAIL_TIER_MIN_BPS", "100,300,1000,3000", "ADR-007");
 pub const TIER_PAYLOAD_PCT: Setting = setting(
     "OCEANMAIL_TIER_PAYLOAD_PCT",
@@ -171,7 +177,7 @@ pub struct StationPolicy {
     pub lease: LeasePolicy,
     /// Shorter than the lease ([`LEASE_TEARDOWN_RESERVE_SECS`]).
     pub teardown_reserve: Duration,
-    /// Never 0 ([`BAND2_ESTIMATE_BPS`]).
+    /// 1 to [`BAND2_ESTIMATE_BPS_MAX`] ([`BAND2_ESTIMATE_BPS`]).
     pub band2_estimate_bps: u64,
     pub tier_thresholds: TierThresholds,
     pub tier_weights: TierWeights,
@@ -312,6 +318,9 @@ impl StationPolicy {
         let band2_estimate_bps: u64 = r.number(BAND2_ESTIMATE_BPS)?;
         if band2_estimate_bps == 0 {
             return Err(rejected(BAND2_ESTIMATE_BPS.key, "ZeroRate"));
+        }
+        if band2_estimate_bps > BAND2_ESTIMATE_BPS_MAX {
+            return Err(rejected(BAND2_ESTIMATE_BPS.key, "RateTooHigh"));
         }
 
         let [t1, t2, t3, t4] = r.list::<4, u64>(TIER_MIN_BPS)?;
@@ -577,6 +586,21 @@ mod tests {
             let err = load_with(&[(key, value)]).unwrap_err();
             assert_eq!(err.key, *named, "{key}={value}");
             assert!(err.reason.starts_with("rejected"), "{key}={value}: {err}");
+        }
+    }
+
+    /// Station #749: the Band 2 estimate has an upper bound; the maximum
+    /// is accepted and one over it is refused by name.
+    #[test]
+    fn band2_estimate_has_an_upper_bound() {
+        let max = BAND2_ESTIMATE_BPS_MAX.to_string();
+        let policy = load_with(&[("OCEANMAIL_BAND2_ESTIMATE_BPS", &max)]).unwrap();
+        assert_eq!(policy.band2_estimate_bps, BAND2_ESTIMATE_BPS_MAX);
+        for over in [BAND2_ESTIMATE_BPS_MAX + 1, u64::MAX] {
+            let err =
+                load_with(&[("OCEANMAIL_BAND2_ESTIMATE_BPS", &over.to_string())]).unwrap_err();
+            assert_eq!(err.key, "OCEANMAIL_BAND2_ESTIMATE_BPS");
+            assert!(err.reason.contains("RateTooHigh"), "{over}: {err}");
         }
     }
 
