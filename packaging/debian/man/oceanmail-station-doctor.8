@@ -79,6 +79,27 @@ The hint names the fix, or how to turn SMTP AUTH off with
 .BR \-\-no\-submission .
 .PP
 When
+.B OCEANMAIL_SUBMISSION_POLICY_SOCKET
+is set for
+.B oceanmail\-station.service
+(read as for
+.B OCEANMAIL_STATE_DB
+below: the settings file first, then
+.BR "systemctl show" ),
+the Station's submission policy refuses a recipient who has left this
+Station only when it knows the Station's accounts by the
+.B mail_domain=
+line in its
+.I station.conf
+.RB ( OCEANMAIL_STATION_CONF ,
+default
+.IR /etc/oceanmail/station.conf ).
+With a valid one, an OK line names the domain and the file.
+Without one, it is a WARN: such recipients are not refused at submission.
+The hint names the file.
+Without the socket nothing is printed for this check.
+.PP
+When
 .B OCP_OPTS
 in
 .I /etc/default/oceanmail-ocp
@@ -111,7 +132,11 @@ A ledger whose row for today does not read back is a WARN: the link still
 starts and meters, but its daily totals are unknown.
 Without
 .B \-\-state\-db
-nothing is printed for this check.
+the link does not know which accounts have left this Station, so it
+still hands their new mail over; one informational OK line says so
+.RB ( \-\-quiet
+hides it).
+The doctor does not read the departures themselves.
 An
 .B OCP_OPTS
 that cannot be split into words (an unbalanced quote) is a FAIL that says
