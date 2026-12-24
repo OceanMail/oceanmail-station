@@ -134,6 +134,15 @@ impl DayAirtime {
     }
 }
 
+/// What [`AirtimeLedger::add_ending`] saved: the totals of the day the
+/// time ended in, and, when that addition's prune failed, why (the
+/// addition is saved all the same).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Metered {
+    pub today: DayAirtime,
+    pub prune_error: Option<String>,
+}
+
 /// The UTC day number of a Unix time.
 pub fn utc_day(unix: i64) -> i64 {
     unix.div_euclid(86_400)
@@ -254,32 +263,51 @@ impl AirtimeLedger {
     /// Add `spent`, which ended at `end_unix_ms`, on the `kind` side, split
     /// per UTC day ([`split_by_utc_day`]) in one transaction saved before
     /// returning, and give the totals of the day it ended in.
+    ///
+    /// The first addition of each new UTC day also prunes (station #734),
+    /// inside a savepoint in that transaction (station #757): a failed
+    /// prune rolls back only the savepoint, the addition is still saved,
+    /// and the next addition tries the prune again. The prune's error comes
+    /// back in [`Metered::prune_error`].
     pub fn add_ending(
         &self,
         end_unix_ms: i64,
         kind: Airtime,
         spent: Duration,
-    ) -> Result<DayAirtime, String> {
+    ) -> Result<Metered, String> {
         let parts = split_by_utc_day(end_unix_ms, spent);
         let today = end_unix_ms.div_euclid(DAY_MS);
-        let tx = self
+        let mut tx = self
             .connection
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
         for (day, part) in &parts {
             add_in(&tx, *day, kind, *part)?;
         }
-        // The first addition of a new UTC day also prunes, in the same
-        // transaction (station #734).
-        let new_day = self.pruned_for.get().is_none_or(|d| d < today);
-        if new_day {
-            prune_in(&tx, today)?;
+        let mut pruned = false;
+        let mut prune_error = None;
+        if self.pruned_for.get().is_none_or(|d| d < today) {
+            let savepoint = tx.savepoint().map_err(|e| e.to_string())?;
+            match prune_in(&savepoint, today) {
+                Ok(_) => {
+                    savepoint.commit().map_err(|e| e.to_string())?;
+                    pruned = true;
+                }
+                // Finishing the savepoint rolls back the prune alone.
+                Err(e) => {
+                    savepoint.finish().map_err(|e| e.to_string())?;
+                    prune_error = Some(e);
+                }
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
-        if new_day {
+        if pruned {
             self.pruned_for.set(Some(today));
         }
-        self.day(today)
+        Ok(Metered {
+            today: self.day(today)?,
+            prune_error,
+        })
     }
 
     /// Delete the rows older than [`KEEP_DAYS`] before `today` (station
@@ -424,6 +452,57 @@ fn day_in(c: &Connection, day: i64) -> Result<DayAirtime, String> {
 /// without `--state-db` or with another database: nothing is metered here,
 /// which is not the same as zero. An error means the ledger can't be read.
 pub fn read_day(path: &Path, day: i64) -> Result<Option<DayAirtime>, String> {
+    match open_read_only(path)? {
+        Some(c) => day_in(&c, day).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The totals of `count` UTC days from `last` back, newest first, read
+/// from the database at `path` without changing it (station #750, the
+/// status API). A day with no row is zero. `Ok(None)` and errors as in
+/// [`read_day`]: no `ocp_airtime` table is not zero.
+pub fn read_days(
+    path: &Path,
+    last: i64,
+    count: u32,
+) -> Result<Option<Vec<(i64, DayAirtime)>>, String> {
+    let Some(c) = open_read_only(path)? else {
+        return Ok(None);
+    };
+    let first = last - i64::from(count) + 1;
+    let mut statement = c
+        .prepare(
+            "SELECT utc_day, placed_ms, answered_ms FROM ocp_airtime
+             WHERE utc_day BETWEEN ?1 AND ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map(params![first, last], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                DayAirtime {
+                    placed: duration(r.get(1)?),
+                    answered: duration(r.get(2)?),
+                },
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(Some(
+        (0..i64::from(count))
+            .map(|back| {
+                let day = last - back;
+                (day, rows.get(&day).copied().unwrap_or_default())
+            })
+            .collect(),
+    ))
+}
+
+/// Open the database at `path` read-only; `None` when it has no
+/// `ocp_airtime` table. Nothing is created or written.
+fn open_read_only(path: &Path) -> Result<Option<Connection>, String> {
     use rusqlite::OpenFlags;
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| e.to_string())?;
@@ -438,15 +517,69 @@ pub fn read_day(path: &Path, day: i64) -> Result<Option<DayAirtime>, String> {
         .optional()
         .map_err(|e| e.to_string())?
         .is_some();
-    if !present {
-        return Ok(None);
-    }
-    day_in(&c, day).map(Some)
+    Ok(present.then_some(c))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Station #750: several days at once, newest first, zeros for days
+    /// with no row, and the database left as it was.
+    #[test]
+    fn read_days_gives_each_day_newest_first_and_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-airtime-days-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("station.db");
+
+        assert!(read_days(&path, 20_000, 7).is_err());
+        assert!(!path.exists());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (x INTEGER)")
+            .unwrap();
+        assert_eq!(read_days(&path, 20_000, 7), Ok(None));
+
+        let ledger = AirtimeLedger::open(&path).unwrap();
+        ledger.add(20_000, Airtime::Placed, secs(5)).unwrap();
+        ledger.add(19_998, Airtime::Answered, secs(3)).unwrap();
+        // Outside the window on both sides: not read.
+        ledger.add(20_001, Airtime::Placed, secs(100)).unwrap();
+        ledger.add(19_997, Airtime::Placed, secs(100)).unwrap();
+        drop(ledger);
+        let before = std::fs::read(&path).unwrap();
+        let got = read_days(&path, 20_000, 3).unwrap().unwrap();
+        let day = |placed, answered| DayAirtime {
+            placed: secs(placed),
+            answered: secs(answered),
+        };
+        assert_eq!(
+            got,
+            vec![
+                (20_000, day(5, 0)),
+                (19_999, day(0, 0)),
+                (19_998, day(0, 3))
+            ]
+        );
+        assert_eq!(read_days(&path, 20_000, 1).unwrap().unwrap().len(), 1);
+        assert_eq!(read_days(&path, 20_000, 400).unwrap().unwrap().len(), 400);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+
+        // A table it can't read is an error, not zeros.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE ocp_airtime; CREATE TABLE ocp_airtime (utc_day INTEGER PRIMARY KEY)",
+            )
+            .unwrap();
+        assert!(read_days(&path, 20_000, 7).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Station #681: the status API's read-only view of the ledger.
     #[test]
@@ -551,7 +684,8 @@ mod tests {
         // The first addition of the next day prunes, in its transaction.
         let next = (today + 1) * DAY_MS + 5000;
         let d = l.add_ending(next, Airtime::Placed, secs(2)).unwrap();
-        assert_eq!(d.placed, secs(2));
+        assert_eq!(d.today.placed, secs(2));
+        assert_eq!(d.prune_error, None);
         // -400 is now 401 days before the new day: it goes too.
         assert_eq!(days(&l), [today - 399, today, today + 1]);
         drop(l);
@@ -560,6 +694,60 @@ mod tests {
         assert_eq!(l.prune(today + 1).unwrap(), 0);
         assert_eq!(days(&l), [today - 399, today, today + 1]);
         assert_eq!(l.day(today).unwrap().placed, secs(5));
+        drop(l);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Station #757: a prune that fails on the first addition of a new
+    /// day rolls back alone. The call's time is saved, nothing is pruned,
+    /// the error comes back, and the next addition prunes once the cause
+    /// is gone.
+    #[test]
+    fn a_failed_prune_keeps_the_calls_time_and_is_tried_again() {
+        let path = db("prune-fails");
+        let today: i64 = 20_500;
+        let l = AirtimeLedger::open(&path).unwrap();
+        add_in(&l.connection, today - 401, Airtime::Placed, secs(5)).unwrap();
+        // Only the DELETE fails: the addition's INSERT/UPDATE still works.
+        l.connection
+            .execute_batch(
+                "CREATE TRIGGER no_prune BEFORE DELETE ON ocp_airtime
+                 BEGIN SELECT RAISE(ABORT, 'prune blocked'); END",
+            )
+            .unwrap();
+        let first = l
+            .add_ending(today * DAY_MS + 60_000, Airtime::Placed, secs(7))
+            .unwrap();
+        assert_eq!(first.today.placed, secs(7));
+        let reason = first.prune_error.expect("the prune failed");
+        assert!(reason.contains("prune blocked"), "{reason}");
+        assert_eq!(l.day(today).unwrap().placed, secs(7), "the call is saved");
+        assert_eq!(
+            l.day(today - 401).unwrap().placed,
+            secs(5),
+            "nothing pruned"
+        );
+        assert_eq!(l.pruned_for.get(), None, "the prune is still due");
+        // Still blocked: the next addition is saved and tries again.
+        let again = l
+            .add_ending(today * DAY_MS + 70_000, Airtime::Answered, secs(3))
+            .unwrap();
+        assert!(again.prune_error.is_some());
+        assert_eq!(l.day(today).unwrap().answered, secs(3));
+        // The cause gone, the next addition prunes.
+        l.connection.execute_batch("DROP TRIGGER no_prune").unwrap();
+        let later = l
+            .add_ending(today * DAY_MS + 80_000, Airtime::Placed, secs(1))
+            .unwrap();
+        assert_eq!(later.prune_error, None);
+        assert_eq!(later.today.placed, secs(8));
+        assert_eq!(l.day(today - 401).unwrap(), DayAirtime::default(), "pruned");
+        assert_eq!(l.pruned_for.get(), Some(today));
+        drop(l);
+        // Everything above was committed, across a reopen.
+        let l = AirtimeLedger::open(&path).unwrap();
+        assert_eq!(l.day(today).unwrap().placed, secs(8));
+        assert_eq!(l.day(today).unwrap().answered, secs(3));
         drop(l);
         let _ = std::fs::remove_file(&path);
     }
@@ -656,7 +844,7 @@ mod tests {
         let t = l
             .add_ending(midnight + 300_000, Airtime::Answered, secs(600))
             .unwrap();
-        assert_eq!(t.answered, secs(300));
+        assert_eq!(t.today.answered, secs(300));
         assert_eq!(l.day(19_999).unwrap().answered, secs(300));
         assert_eq!(l.day(19_999).unwrap().placed, Duration::ZERO);
     }
