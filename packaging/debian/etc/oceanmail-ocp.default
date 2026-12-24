@@ -10,6 +10,14 @@
 # --max-item-bytes N (refuse inbound OCP items larger than N bytes, in both
 # directions; unset or 0 = no limit, which is the default).
 #OCP_OPTS="--poll-s 30 --pull-s 3600"
+# The Station database (station #774): route admission, the lease per call
+# and airtime ledger, and the guard that keeps new mail out of an account
+# that has left this Station all need it. The unit passes this before
+# OCP_OPTS, so a --state-db there wins. Empty turns them all off (a lab
+# without oceanmail-station). Keep it the Station's OCEANMAIL_STATE_DB:
+# the status API reads the link's airtime from there, and
+# oceanmail-station-doctor warns when the two differ.
+#OCP_STATE_DB_OPTS="--state-db /var/lib/oceanmail-station/station.db"
 # Peer Station authentication (ADR-026 §4): off, prefer or require.
 # require is the shipped default and the only value the service starts
 # with outside lab mode: off is for labs and simulators, prefer for lab

@@ -121,6 +121,19 @@ client, and this is it. Nothing starts
 before `/etc/oceanmail/radio.configured` exists. Settings:
 `/etc/default/oceanmail-ocp`.
 
+The link uses the Station database, `/var/lib/oceanmail-station/station.db`
+(the `oceanmail-station` service's `OCEANMAIL_STATE_DB`), by default
+(station #774): the unit passes `$OCP_STATE_DB_OPTS`, which is
+`--state-db /var/lib/oceanmail-station/station.db`, before `$OCP_OPTS`.
+Route admission, the lease per call and airtime ledger, and the guard that
+keeps new mail out of an account that has left this Station all need it.
+Both services run as `oceanmail`, and the link's unit names the same
+`StateDirectory=oceanmail-station` (0750, `oceanmail:oceanmail`), so the
+directory exists whichever starts first and no one else gets access. A
+`--state-db` an administrator put in `OCP_OPTS` comes later on the command
+line and wins, so an upgrade keeps it; `OCP_STATE_DB_OPTS=` (empty) in
+`/etc/default/oceanmail-ocp` turns it off.
+
 `oceanmail-station-doctor` (run as root) checks the whole mail path in one
 screen: setup, peers, services, the OCP link, Postfix routing and queue,
 mail waiting in OCP, the last call, received items set aside and the

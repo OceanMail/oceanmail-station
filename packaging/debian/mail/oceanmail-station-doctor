@@ -90,21 +90,31 @@ enqueue_limit() {
     ' "$1"
 }
 
-# The --state-db PATH in OCP_OPTS of settings file $1, as the link's unit
-# gets it: the last assignment wins and one pair of matching quotes around
-# the value is stripped (EnvironmentFile=), then the value is split into
-# words with quotes respected and removed, as systemd splits $OCP_OPTS on
-# the ExecStart= line (xargs follows the same quoting). The last --state-db
-# wins, as in the link's own option parsing. Prints nothing when
-# --state-db is not given (route admission off). Returns 2 when the words
-# can't be split (an unbalanced quote), so the doctor says so instead of
-# skipping the check in silence (station #702). Unit tests:
-# tests/doctor_shell.rs, as for enqueue_limit.
+# The --state-db PATH the link gets from settings file $1: the unit passes
+# $OCP_STATE_DB_OPTS (its default, --state-db and the Station database,
+# station #774, unless the file sets it; set empty, it is off) and then
+# $OCP_OPTS. For each, the last assignment in the file wins and one pair
+# of matching quotes around the value is stripped (EnvironmentFile=); the
+# two are then split into words with quotes respected and removed, as
+# systemd splits them on the ExecStart= line (xargs follows the same
+# quoting). The last --state-db wins, as in the link's own option parsing,
+# so one in OCP_OPTS overrides the default. Prints nothing when there is
+# no --state-db (route admission off). Returns 2 when the words can't be
+# split (an unbalanced quote), so the doctor says so instead of skipping
+# the check in silence (station #702). Unit tests: tests/doctor_shell.rs,
+# as for enqueue_limit.
 state_db() {
-    opts="$(sed -n 's/^[[:space:]]*OCP_OPTS=//p' "$1" 2>/dev/null | tail -n 1 \
-        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
-    [ -n "$opts" ] || return 0
-    words="$(printf '%s\n' "$opts" | xargs -n 1 printf '%s\n' 2>/dev/null)" || return 2
+    dbopts="--state-db /var/lib/oceanmail-station/station.db"
+    opts=""
+    for name in OCP_STATE_DB_OPTS OCP_OPTS; do
+        lines="$(sed -n "s/^[[:space:]]*$name=//p" "$1" 2>/dev/null)"
+        [ -n "$(sed -n "/^[[:space:]]*$name=/p" "$1" 2>/dev/null)" ] || continue
+        value="$(printf '%s\n' "$lines" | tail -n 1 \
+            | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
+        if [ "$name" = OCP_OPTS ]; then opts="$value"; else dbopts="$value"; fi
+    done
+    [ -n "$dbopts$opts" ] || return 0
+    words="$(printf '%s %s\n' "$dbopts" "$opts" | xargs -n 1 printf '%s\n' 2>/dev/null)" || return 2
     printf '%s\n' "$words" \
         | awk 'prev == "--state-db" { db = $0 } { prev = $0 } END { printf "%s", db }'
 }
@@ -201,7 +211,7 @@ state_check_report() {
             esac ;;
         2) bad "OCP link cannot open its --state-db $1: the link does not start"
            hint "$3"
-           hint "check the path in OCP_OPTS ($OCP_DEFAULTS) and that the file exists" ;;
+           hint "check the --state-db path in OCP_STATE_DB_OPTS or OCP_OPTS ($OCP_DEFAULTS) and that the file exists" ;;
         *) bad "cannot check the OCP link's scheduler state in $1"
            hint "oceanmail-ocp state-check --state-db $1: $3" ;;
     esac
@@ -464,7 +474,7 @@ if [ -n "$MISMATCH" ]; then
     LINK_DB="$(printf '%s\n' "$MISMATCH" | sed -n 1p)"
     STATION_DB="$(printf '%s\n' "$MISMATCH" | sed -n 2p)"
     warn "the OCP link's --state-db ($LINK_DB) is not the Station database ($STATION_DB)"
-    hint "the status API reads the link's airtime from $STATION_DB, so it shows none; use one path in OCP_OPTS ($OCP_DEFAULTS) and OCEANMAIL_STATE_DB"
+    hint "the status API reads the link's airtime from $STATION_DB, so it shows none; use one path in OCP_STATE_DB_OPTS or OCP_OPTS ($OCP_DEFAULTS) and OCEANMAIL_STATE_DB"
 fi
 LAST="$(journalctl -u oceanmail-ocp --no-pager -o cat 2>/dev/null | grep -E 'call [a-z0-9-]+: (rc=|no session)' | tail -n 1)"
 [ -z "$LAST" ] || case "$LAST" in

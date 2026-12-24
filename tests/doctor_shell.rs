@@ -117,9 +117,38 @@ fn state_db_reads_ocp_opts_as_the_unit_gets_it() {
             "/b.db",
         ),
         ("indented", "  OCP_OPTS=\"--state-db /a.db\"  \n", "/a.db"),
-        ("none", "OCP_OPTS=\"--poll-s 5\"\n", ""),
-        ("empty", "OCP_OPTS=\n", ""),
-        ("no-line", "OCP_TNC_PORT=8300\n", ""),
+        // Station #774: without a --state-db of its own, the link gets the
+        // unit's OCP_STATE_DB_OPTS, the Station database.
+        ("none", "OCP_OPTS=\"--poll-s 5\"\n", PACKAGED_DB),
+        ("empty", "OCP_OPTS=\n", PACKAGED_DB),
+        ("no-line", "OCP_TNC_PORT=8300\n", PACKAGED_DB),
+        ("commented", "#OCP_STATE_DB_OPTS=\n", PACKAGED_DB),
+        ("off", "OCP_STATE_DB_OPTS=\n", ""),
+        (
+            "off-quoted",
+            "OCP_STATE_DB_OPTS=\"\"\nOCP_OPTS=\"--poll-s 5\"\n",
+            "",
+        ),
+        (
+            "off-then-opts",
+            "OCP_STATE_DB_OPTS=\nOCP_OPTS=\"--state-db /a.db\"\n",
+            "/a.db",
+        ),
+        (
+            "own-default",
+            "OCP_STATE_DB_OPTS=\"--state-db '/srv/a b.db'\"\n",
+            "/srv/a b.db",
+        ),
+        (
+            "opts-wins",
+            "OCP_STATE_DB_OPTS=\"--state-db /srv/s.db\"\nOCP_OPTS=\"--state-db /a.db\"\n",
+            "/a.db",
+        ),
+        (
+            "last-db-line",
+            "OCP_STATE_DB_OPTS=\nOCP_STATE_DB_OPTS=\"--state-db /b.db\"\n",
+            "/b.db",
+        ),
     ];
     for (name, text, want) in cases {
         assert_eq!(
@@ -140,22 +169,74 @@ fn state_db_refuses_an_unbalanced_quote() {
     for (name, text) in [
         ("dq", "OCP_OPTS='--state-db \"/var/lib/x.db --poll-s 5'\n"),
         ("sq", "OCP_OPTS=\"--state-db '/var/lib/x.db\"\n"),
+        (
+            "db-opts",
+            "OCP_STATE_DB_OPTS='--state-db \"/var/lib/x.db'\n",
+        ),
     ] {
         let (out, rc) = state_db(&format!("state-db-unbalanced-{name}"), text);
         assert_eq!(rc, 2, "{name}: {text:?} gave {out:?}");
     }
 }
 
+/// The unit's default --state-db (station #774), the Station database.
+const PACKAGED_DB: &str = "/var/lib/oceanmail-station/station.db";
+
 #[test]
-fn state_db_without_a_defaults_file_is_off() {
+fn state_db_without_a_defaults_file_is_the_station_database() {
     if !have_sh() {
         return;
     }
     let missing = std::env::temp_dir().join("oceanmail-doctor-shell-no-such-file");
     assert_eq!(
         run("state_db", &[missing.to_str().unwrap()]),
-        (String::new(), 0)
+        (PACKAGED_DB.to_string(), 0)
     );
+}
+
+/// Station #774: the unit and the doctor agree on the default. The unit's
+/// OCP_STATE_DB_OPTS is the one `state_db` falls back to, it comes before
+/// --peer-auth and $OCP_OPTS on the ExecStart= line (so a --state-db in
+/// OCP_OPTS wins, and it can't lower the peer authentication), and the
+/// path is the Station's own OCEANMAIL_STATE_DB.
+#[test]
+fn the_link_unit_passes_the_station_database_before_ocp_opts() {
+    let unit = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/packaging/debian/units/oceanmail-ocp.service"
+    ))
+    .unwrap();
+    let station = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/packaging/debian/units/oceanmail-station.service"
+    ))
+    .unwrap();
+    assert!(
+        unit.contains(&format!(
+            "\nEnvironment=\"OCP_STATE_DB_OPTS=--state-db {PACKAGED_DB}\"\n"
+        )),
+        "{unit}"
+    );
+    assert!(
+        station.contains(&format!("\nEnvironment=OCEANMAIL_STATE_DB={PACKAGED_DB}\n")),
+        "{station}"
+    );
+    let exec = unit.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
+    // Before --peer-auth, so it can't lower it (the install smoke test,
+    // #278, wants --peer-auth just before $OCP_OPTS).
+    assert!(
+        exec.ends_with(" $OCP_STATE_DB_OPTS --peer-auth ${OCP_PEER_AUTH} $OCP_OPTS"),
+        "{exec}"
+    );
+    // The directory: the Station's StateDirectory, the same user, no wider.
+    for line in [
+        "User=oceanmail",
+        "StateDirectory=oceanmail-station",
+        "StateDirectoryMode=0750",
+    ] {
+        assert!(unit.lines().any(|l| l == line), "{line}");
+        assert!(station.lines().any(|l| l == line), "{line}");
+    }
 }
 
 const MAX: &str = "OCP_ENQUEUE_MAX_ITEM_BYTES";
@@ -497,9 +578,27 @@ fn db_mismatch_warns_only_when_the_link_and_the_station_use_two_databases() {
         ),
         (format!("{packaged}\n/srv/s.db\n"), 0)
     );
-    // No --state-db: route admission and metering are off; nothing to say.
+    // Station #774: the packaged default on both sides: nothing to say.
     assert_eq!(
         db_mismatch("dbm-unset", "OCP_OPTS=\"--poll-s 60\"\n", None),
+        (String::new(), 0)
+    );
+    // The link on its default, the Station moved: both paths.
+    assert_eq!(
+        db_mismatch(
+            "dbm-default-moved",
+            "OCP_OPTS=\"--poll-s 60\"\n",
+            Some("OCEANMAIL_STATE_DB=/srv/s.db\n")
+        ),
+        (format!("{packaged}\n/srv/s.db\n"), 0)
+    );
+    // Turned off: route admission and metering are off; nothing to say.
+    assert_eq!(
+        db_mismatch(
+            "dbm-off",
+            "OCP_STATE_DB_OPTS=\n",
+            Some("OCEANMAIL_STATE_DB=/srv/s.db\n")
+        ),
         (String::new(), 0)
     );
     // OCP_OPTS that can't be split: rc 2, as state_db (reported elsewhere).

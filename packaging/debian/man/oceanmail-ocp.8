@@ -332,7 +332,10 @@ Default: any address outside this Station's own domains.
 .BI \-\-state-db " PATH"
 The Station state database
 .RI ( /var/lib/oceanmail-station/station.db
-on a packaged Station).
+on a packaged Station, where
+.B oceanmail-ocp.service
+passes it by default; see
+.BR FILES ).
 Before each call it places, to send or to pull,
 .B station
 asks the route backoff kept there.
@@ -532,10 +535,19 @@ Settings for
 see
 .BR \-\-peer-auth )
 and
+.B OCP_STATE_DB_OPTS
+(default
+.BR "\-\-state-db /var/lib/oceanmail-station/station.db" ,
+the Station database; empty turns route admission, the lease per call and
+the airtime ledger off),
 .B OCP_OPTS
 (extra
 .B station
-options).
+options, passed after
+.BR OCP_STATE_DB_OPTS ,
+so a
+.B \-\-state-db
+there wins).
 .B OCP_ENQUEUE_MAX_ITEM_BYTES=\c
 .I N
 is read by
