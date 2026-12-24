@@ -2,15 +2,16 @@
 """S0 SIMULATOR ONLY: one transmission heard by many Stations (station #765).
 
     one2many_sweep.py METHOD PROFILE SEED SLOT [--snr DB] [--out FILE]
+                      [--busy] [--bytes N] [--peers BCD]
 
-Six Mercury stations at the pin share one simulated channel (every pair a
-link). A sends; the others listen in different states:
+Four Mercury stations at the pin (six with --busy) share one simulated
+channel (every pair a link). A sends; the others listen in different states:
 
     B  LISTEN ON                      (a Station waiting for calls)
     C  LISTEN OFF                     (a Station not taking calls)
     D  LISTEN ON and MONITOR ON       (a Station watching the channel)
-    E  in a session with F, sending   (a Station busy on the link)
-    F  in a session with E, receiving
+    E  in a session with F, sending   (only with --busy)
+    F  in a session with E, receiving (only with --busy)
 
 METHOD is one of:
 
@@ -22,8 +23,9 @@ METHOD is one of:
               item with any K distinct shards (counted here, not decoded)
     station8  station message (type 0x07) on DATAC16, BEACONMODE 8 (14 bytes)
     station11 station message on MFSK, BEACONMODE 11 (98 bytes)
-    addr      a short addressed session (CONNECT, 100 bytes, DISCONNECT) to
-              B, then C, then D in turn
+    addr      a short addressed session (CONNECT, --bytes bytes, default 100,
+              DISCONNECT) to each of --peers in turn (default B, C, D);
+              "--bytes 2048 --peers B" is the Emergency message over a session
 
 One JSON line per run goes to --out (default $GRID_OUT/sweep.jsonl): what A
 sent, A's airtime by the simulator's own count, and per listener what it got.
@@ -139,11 +141,15 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--busy", action="store_true",
                     help="add E and F in a session, E sending, while A transmits")
+    ap.add_argument("--bytes", type=int, default=100,
+                    help="addr: bytes sent in each session (2048 for the Emergency case)")
+    ap.add_argument("--peers", default="BCD", help="addr: the Stations called, in turn")
     a = ap.parse_args()
     base = os.environ.get("GRID_OUT", "/tmp/grid")  # keep it short: the sim's sockets are AF_UNIX
     os.makedirs(base, exist_ok=True)
-    rd = os.path.join(base, "run-%s-%s-%s-%d%s" % (a.method, a.profile, a.snr, a.seed,
-                                                  "-busy" if a.busy else ""))
+    tag = "-%d%s" % (a.bytes, a.peers) if a.method == "addr" else ""
+    rd = os.path.join(base, "run-%s%s-%s-%s-%d%s" % (a.method, tag, a.profile, a.snr, a.seed,
+                                                    "-busy" if a.busy else ""))
     nodes = NODES if a.busy else NODES[:4]
     links = [(x, y) for i, x in enumerate(nodes) for y in nodes[i + 1:]]
     lab = s0lib.Lab(rd, nodes, links, a.profile, a.seed, slot=a.slot, snr_db=a.snr)
@@ -209,7 +215,8 @@ def run(a, lab, rd):
         sent.update(usable_bytes=size - 1, beacon_mode=mode)
     elif m == "addr":
         res = []
-        for peer in ("B", "C", "D"):
+        nb = a.bytes
+        for peer in a.peers:
             c0 = time.time() - t0
             a0 = lab.stats()["airtime_s"]["A"]
             d0 = st[peer].data
@@ -224,12 +231,12 @@ def run(a, lab, rd):
                     break
                 time.sleep(0.5)
             if up:
-                st["A"].dat.sendall(tagged(b"AD", 0, 100))
-                for _ in range(120):
-                    if st[peer].data - d0 >= 100:
+                st["A"].dat.sendall(tagged(b"AD", 0, nb))
+                for _ in range(max(120, nb // 5)):
+                    if st[peer].data - d0 >= nb:
                         break
                     time.sleep(0.5)
-            got = st[peer].data - d0 >= 100
+            got = st[peer].data - d0 >= nb
             st["A"].cmd("DISCONNECT")
             for _ in range(180):
                 if any(t >= c0 and ln == "DISCONNECTED" for t, ln in st["A"].seen(lambda ln: True)):
@@ -239,7 +246,7 @@ def run(a, lab, rd):
             res.append({"peer": peer, "connected": up, "delivered": got,
                         "s": round(time.time() - t0 - c0, 1),
                         "airtime_A": round(lab.stats()["airtime_s"]["A"] - a0, 2)})
-        sent.update(usable_bytes=100, calls=res)
+        sent.update(usable_bytes=nb, calls=res)
     else:
         sys.exit("unknown method " + m)
 
