@@ -75,7 +75,8 @@ default. The first time it is opened in a session it reads
 `/api/v1/link/airtime?days=7` (#750), once: opening it again, or a refresh
 that keeps it open, does not read again. A read that failed (the Station
 did not answer, or answered with an error) is tried again the next time
-the section is opened. It needs the same `station_status_read` as the
+the operator closes and opens the section; a refresh that keeps it open
+does not try again, so a lasting failure is not read in a loop. It needs the same `station_status_read` as the
 panel.
 
 The section shows a table with one row per UTC day, newest first: the day

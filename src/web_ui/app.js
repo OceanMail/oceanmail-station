@@ -274,9 +274,11 @@ function airtimeText(link) {
 
 // The link panel's "Last 7 days" (station #761): closed by default, it
 // reads /api/v1/link/airtime?days=7 once, the first time it is opened in a
-// session. A failed read is tried again the next time it is opened. The
+// session. A failed read is tried again the next time the operator opens
+// it: closing it arms the retry, so a refresh that reopens it (replaceView
+// restores `open`, which fires toggle) never reads again on its own. The
 // read is kept here, outside the 10-second refresh, which redraws from it.
-const airtimeWeek = { session: null, res: null, loading: false };
+const airtimeWeek = { session: null, res: null, loading: false, retry: false };
 
 function airtimeWeekRes() {
   return airtimeWeek.session === state.session ? airtimeWeek.res : null;
@@ -286,7 +288,8 @@ async function loadAirtimeWeek() {
   const session = state.session;
   const had = airtimeWeekRes();
   if ((had && had.data) || (airtimeWeek.loading && airtimeWeek.session === session)) return;
-  Object.assign(airtimeWeek, { session, res: null, loading: true });
+  if (had && !airtimeWeek.retry) return;
+  Object.assign(airtimeWeek, { session, res: null, loading: true, retry: false });
   const res = await getJson(ROUTES.airtimeWeek, true);
   if (airtimeWeek.session !== session) return;
   Object.assign(airtimeWeek, { res, loading: false });
@@ -319,10 +322,11 @@ function airtimeWeekDetails() {
   const details = el("details", { "data-key": "airtime-week" },
     el("summary", { "data-key": "airtime-week-summary" }, t("Last 7 days")),
     airtimeWeekBody(airtimeWeekRes()));
-  // A property, not addEventListener: it fires when the operator opens it
-  // and when a refresh reopens it; loadAirtimeWeek reads at most once.
+  // A property, not addEventListener: it fires when the operator opens or
+  // closes it and when a refresh reopens it. Only a close arms a retry.
   details.ontoggle = () => {
     if (details.open) loadAirtimeWeek();
+    else airtimeWeek.retry = true;
   };
   return details;
 }

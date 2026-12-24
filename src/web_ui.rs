@@ -1082,6 +1082,13 @@ const reply = (status, data) => () => Promise.resolve({ ok: status === 200, stat
   d0.open = true; d0.ontoggle();
   await new Promise((r) => setImmediate(r));
   out.failed = show(week());
+  // A refresh reopens it (replaceView restores open, which fires toggle):
+  // no read on its own, or a lasting failure would read in a loop.
+  const dr = week(); dr.open = true; dr.ontoggle(); dr.ontoggle();
+  await new Promise((r) => setImmediate(r));
+  out.afterRefresh = { fetched: fetched.length, body: show(week()) };
+  // The operator closes it; the next opening reads again.
+  dr.open = false; dr.ontoggle();
   // The ledger, out of order on purpose; opened twice and reopened by a
   // refresh: one more read only.
   answer = reply(200, { days: 7, airtime: [
@@ -1114,6 +1121,11 @@ const reply = (status, data) => () => Promise.resolve({ ok: status === 200, stat
             out["failed"]["text"],
             "Could not read the last 7 days; open again to retry."
         );
+        assert_eq!(
+            out["afterRefresh"]["fetched"], 1,
+            "a refresh reopen reads nothing"
+        );
+        assert_eq!(out["afterRefresh"]["body"]["key"], "airtime-week-failed");
         // One failed read, then one good read for three openings.
         assert_eq!(
             out["fetched"],
