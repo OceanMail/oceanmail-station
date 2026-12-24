@@ -23,6 +23,7 @@ with no SQLite or path detail).
 | Route | Permission | Scope |
 | --- | --- | --- |
 | `GET /api/v1/link` | `station_status_read` | Vessel-wide link and radio summary. No message content or addresses. |
+| `GET /api/v1/link/airtime?days=` | `station_status_read` | Metered OCP airtime for each of the last `days` UTC days, today first. `days` 1..=400, default 7. See [Link and radio](#link-and-radio). |
 | `GET /api/v1/link/attempts?remote_system=&limit=` | `station_status_read` | Transport attempt records; empty, because the OCP link records no sessions or attempts. `limit` 1..=500, default 50. |
 | `GET /api/v1/link/outbound-queue` | `station_status_read` | OCP outbound queue per peer: item count, bytes, oldest item. Evidence level **queued, not sent**. See [OCP outbound queue](#ocp-outbound-queue). |
 | `GET /api/v1/link/outbound-queue/summary` | `station_status_read` | The same queue as one total for Desktop: item count, bytes, age of the oldest item. No peer names. Evidence level **queued, not sent**. |
@@ -302,6 +303,16 @@ ledger can't be read, `airtime` is `null` too, and `airtime_error` gives a
 fixed text starting `unknown:` (no path or database detail). The route still
 answers. This is local counting only: there are no balances (they stay with
 the Server, #202), and no web UI shows it yet.
+
+`/api/v1/link/airtime?days=N` (station #750) gives the same ledger over
+several days: `{observed_at_unix, days, airtime}`, where `airtime` has one
+`{utc_day, placed_s, answered_s}` entry for each UTC day from today back, `N`
+entries in all, newest first. A day with no row gives zeros, but only while
+the ledger exists: with no `ocp_airtime` table, `airtime` is `null`, and when
+the ledger can't be read it is `null` with `airtime_error`, as above. `N` is
+1 to 400 (the ledger keeps 400 days, station #734), default 7. Anything else,
+including a sign, a space or a word, is a 400 response with the fixed message
+`days must be a whole number 1..=400`. The database is opened read-only.
 
 `/api/v1/link/attempts` returns an empty `attempts` list: the OCP link records
 custody and hand-off, not sessions or attempts. An empty list is not proof that
