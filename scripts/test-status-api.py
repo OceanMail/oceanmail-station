@@ -220,7 +220,8 @@ class StatusApiAcceptance(unittest.TestCase):
 
     def test_permissions_are_explicit_and_checked_first(self):
         oid = urllib.parse.quote(self.observation_id(), safe="")
-        for path in ["/api/v1/link", "/api/v1/link/attempts", f"/api/v1/messages/{oid}/evidence",
+        for path in ["/api/v1/link", "/api/v1/link/attempts", "/api/v1/link/airtime",
+                     f"/api/v1/messages/{oid}/evidence",
                      "/api/v1/link/outbound-queue", "/api/v1/link/outbound-queue/summary"]:
             self.assertEqual(self.request(path)[:2], (401, {"error": "unauthorized"}))
             # owner_captain + station_admin is not an implicit grant.
@@ -299,6 +300,13 @@ class StatusApiAcceptance(unittest.TestCase):
         status, body, _ = self.request("/api/v1/link/attempts?remote_system=stationb", "status")
         self.assertEqual((status, body["attempts"]), (200, []))
         self.assertEqual(self.request("/api/v1/link/attempts?limit=0", "status")[0], 400)
+
+        # Station #750: N days of airtime; no ledger in this database is null.
+        status, body, _ = self.request("/api/v1/link/airtime", "status")
+        self.assertEqual((status, body["days"], body["airtime"]), (200, 7, None))
+        for bad in ["0", "401", "seven"]:
+            status, body, _ = self.request(f"/api/v1/link/airtime?days={bad}", "status")
+            self.assertEqual((status, body["message"]), (400, "days must be a whole number 1..=400"))
 
     def test_link_reads_ocp_spool_counts_only(self):
         state = self.root / "ocp-state"
