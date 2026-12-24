@@ -51,7 +51,7 @@ Mercury, 4 Stations plus the new one, presence every 120 s (short, so a run fits
 | active | good | 50 s | 2 | 28.2 % | 0 |
 | active | poor | 40.5 s | 2 | 29.9 % | 0 |
 
-Each passive run took one presence period, as expected. Each active run was done in 2 queries. Seeds 2 and 3 are still running.
+Each passive run took one presence period, as expected. Each active run was done in 2 queries. This is one seed per row. More seeds are left for a follow-up, because each run takes about 15 min of wall time here.
 
 ## AC 2. Many answers
 
@@ -96,7 +96,7 @@ Mercury, 15 messages per sender per run, sent within 2 s of each other:
 | poor | 2 | 0 | 10.0 % / 13.3 % | 2 / 1 |
 | poor | 2 | 3 | 100 % / 100 % | 1 / 8 |
 | poor | 3 | 0 | 2.2 % / 0 % | 0 / 1 |
-| poor | 3 | 3 | **97.8 %** / (running) | 0 / – |
+| poor | 3 | 3 | **97.8 %** / not run | 0 / – |
 
 MODEL, 20 messages per sender, 50 seeds, mean delivered (share of runs at ≥ 99 %):
 
@@ -139,7 +139,7 @@ Addressed-only fails limits 1 to 3 at 40 by a wide margin. It can't find a Stati
 - **Other users of the channel.** The simulator has no other traffic, no QRM and no non-Mercury stations. Real overhead and collisions will be higher.
 - **Real radios.** No PTT delay, no AGC, no radio turnaround, no frequency error.
 - **Size.** Mercury ran with up to 5 Stations on this 4-core host, paced slower than real time (`GRID_SPEED` 0.5). 10, 20 and 40 Stations are MODEL only. The model is fitted to Mercury in three places: frame time 3.7 s, decode probability (good 1.0, poor 0.9) and capture (0.23 when two frames overlap, fitted to the 2-sender hidden runs). At poor it is more optimistic than Mercury without retries (3 senders: MODEL 9 %, Mercury 0 to 2 %) and less optimistic with them (2 senders: MODEL 96 %, Mercury 100 %).
-- **Late blocks.** SIM-5 discards a run with late blocks. Several hidden runs above have 1 to 21. They are shown with their counts and are not discarded here, because the clean runs (0 late blocks) agree with them: poor, 3 senders, 3 retries, 97.8 %. A rerun at a slower pace is queued.
+- **Late blocks.** SIM-5 discards a run with late blocks. Several hidden runs above have 1 to 21. They are shown with their counts and are not discarded here, because the clean runs (0 late blocks) agree with them: poor, 3 senders, 3 retries, 97.8 %. A rerun of those at a slower pace is left for a follow-up.
 - **Small samples.** 15 messages per sender per Mercury run, 2 seeds. One lost message is 2.2 % at 3 senders.
 
 ## Reproduce
