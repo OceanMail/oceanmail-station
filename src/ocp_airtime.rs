@@ -134,6 +134,15 @@ impl DayAirtime {
     }
 }
 
+/// What [`AirtimeLedger::add_ending`] saved: the totals of the day the
+/// time ended in, and, when that addition's prune failed, why (the
+/// addition is saved all the same).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Metered {
+    pub today: DayAirtime,
+    pub prune_error: Option<String>,
+}
+
 /// The UTC day number of a Unix time.
 pub fn utc_day(unix: i64) -> i64 {
     unix.div_euclid(86_400)
@@ -254,12 +263,18 @@ impl AirtimeLedger {
     /// Add `spent`, which ended at `end_unix_ms`, on the `kind` side, split
     /// per UTC day ([`split_by_utc_day`]) in one transaction saved before
     /// returning, and give the totals of the day it ended in.
+    ///
+    /// The first addition of each new UTC day also prunes (station #734),
+    /// inside a savepoint in that transaction (station #757): a failed
+    /// prune rolls back only the savepoint, the addition is still saved,
+    /// and the next addition tries the prune again. The prune's error comes
+    /// back in [`Metered::prune_error`].
     pub fn add_ending(
         &self,
         end_unix_ms: i64,
         kind: Airtime,
         spent: Duration,
-    ) -> Result<DayAirtime, String> {
+    ) -> Result<Metered, String> {
         self.add_parts(end_unix_ms, kind, &split_by_utc_day(end_unix_ms, spent))
     }
 
@@ -272,7 +287,7 @@ impl AirtimeLedger {
         end_unix_ms: i64,
         kind: Airtime,
         days: &[(i64, Duration)],
-    ) -> Result<DayAirtime, String> {
+    ) -> Result<Metered, String> {
         self.add_parts(end_unix_ms, kind, days)
     }
 
@@ -281,26 +296,39 @@ impl AirtimeLedger {
         end_unix_ms: i64,
         kind: Airtime,
         parts: &[(i64, Duration)],
-    ) -> Result<DayAirtime, String> {
+    ) -> Result<Metered, String> {
         let today = end_unix_ms.div_euclid(DAY_MS);
-        let tx = self
+        let mut tx = self
             .connection
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
         for (day, part) in parts {
             add_in(&tx, *day, kind, *part)?;
         }
-        // The first addition of a new UTC day also prunes, in the same
-        // transaction (station #734).
-        let new_day = self.pruned_for.get().is_none_or(|d| d < today);
-        if new_day {
-            prune_in(&tx, today)?;
+        let mut pruned = false;
+        let mut prune_error = None;
+        if self.pruned_for.get().is_none_or(|d| d < today) {
+            let savepoint = tx.savepoint().map_err(|e| e.to_string())?;
+            match prune_in(&savepoint, today) {
+                Ok(_) => {
+                    savepoint.commit().map_err(|e| e.to_string())?;
+                    pruned = true;
+                }
+                // Finishing the savepoint rolls back the prune alone.
+                Err(e) => {
+                    savepoint.finish().map_err(|e| e.to_string())?;
+                    prune_error = Some(e);
+                }
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
-        if new_day {
+        if pruned {
             self.pruned_for.set(Some(today));
         }
-        self.day(today)
+        Ok(Metered {
+            today: self.day(today)?,
+            prune_error,
+        })
     }
 
     /// Delete the rows older than [`KEEP_DAYS`] before `today` (station
@@ -677,7 +705,8 @@ mod tests {
         // The first addition of the next day prunes, in its transaction.
         let next = (today + 1) * DAY_MS + 5000;
         let d = l.add_ending(next, Airtime::Placed, secs(2)).unwrap();
-        assert_eq!(d.placed, secs(2));
+        assert_eq!(d.today.placed, secs(2));
+        assert_eq!(d.prune_error, None);
         // -400 is now 401 days before the new day: it goes too.
         assert_eq!(days(&l), [today - 399, today, today + 1]);
         drop(l);
@@ -686,6 +715,60 @@ mod tests {
         assert_eq!(l.prune(today + 1).unwrap(), 0);
         assert_eq!(days(&l), [today - 399, today, today + 1]);
         assert_eq!(l.day(today).unwrap().placed, secs(5));
+        drop(l);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Station #757: a prune that fails on the first addition of a new
+    /// day rolls back alone. The call's time is saved, nothing is pruned,
+    /// the error comes back, and the next addition prunes once the cause
+    /// is gone.
+    #[test]
+    fn a_failed_prune_keeps_the_calls_time_and_is_tried_again() {
+        let path = db("prune-fails");
+        let today: i64 = 20_500;
+        let l = AirtimeLedger::open(&path).unwrap();
+        add_in(&l.connection, today - 401, Airtime::Placed, secs(5)).unwrap();
+        // Only the DELETE fails: the addition's INSERT/UPDATE still works.
+        l.connection
+            .execute_batch(
+                "CREATE TRIGGER no_prune BEFORE DELETE ON ocp_airtime
+                 BEGIN SELECT RAISE(ABORT, 'prune blocked'); END",
+            )
+            .unwrap();
+        let first = l
+            .add_ending(today * DAY_MS + 60_000, Airtime::Placed, secs(7))
+            .unwrap();
+        assert_eq!(first.today.placed, secs(7));
+        let reason = first.prune_error.expect("the prune failed");
+        assert!(reason.contains("prune blocked"), "{reason}");
+        assert_eq!(l.day(today).unwrap().placed, secs(7), "the call is saved");
+        assert_eq!(
+            l.day(today - 401).unwrap().placed,
+            secs(5),
+            "nothing pruned"
+        );
+        assert_eq!(l.pruned_for.get(), None, "the prune is still due");
+        // Still blocked: the next addition is saved and tries again.
+        let again = l
+            .add_ending(today * DAY_MS + 70_000, Airtime::Answered, secs(3))
+            .unwrap();
+        assert!(again.prune_error.is_some());
+        assert_eq!(l.day(today).unwrap().answered, secs(3));
+        // The cause gone, the next addition prunes.
+        l.connection.execute_batch("DROP TRIGGER no_prune").unwrap();
+        let later = l
+            .add_ending(today * DAY_MS + 80_000, Airtime::Placed, secs(1))
+            .unwrap();
+        assert_eq!(later.prune_error, None);
+        assert_eq!(later.today.placed, secs(8));
+        assert_eq!(l.day(today - 401).unwrap(), DayAirtime::default(), "pruned");
+        assert_eq!(l.pruned_for.get(), Some(today));
+        drop(l);
+        // Everything above was committed, across a reopen.
+        let l = AirtimeLedger::open(&path).unwrap();
+        assert_eq!(l.day(today).unwrap().placed, secs(8));
+        assert_eq!(l.day(today).unwrap().answered, secs(3));
         drop(l);
         let _ = std::fs::remove_file(&path);
     }
@@ -790,14 +873,21 @@ mod tests {
                 &[(19_999, secs(120)), (20_000, secs(30))],
             )
             .unwrap();
-        assert_eq!(t.placed, secs(30), "the totals of the day it ended in");
+        assert_eq!(
+            t.today.placed,
+            secs(30),
+            "the totals of the day it ended in"
+        );
         assert_eq!(l.day(19_999).unwrap().placed, secs(120));
         assert_eq!(l.day(19_999).unwrap().answered, Duration::ZERO);
         // Nothing keyed: the day it ended in still gets its totals back.
         let t = l
             .add_days(midnight + 400_000, Airtime::Answered, &[])
             .unwrap();
-        assert_eq!((t.placed, t.answered), (secs(30), Duration::ZERO));
+        assert_eq!(
+            (t.today.placed, t.today.answered),
+            (secs(30), Duration::ZERO)
+        );
     }
 
     /// `add_days` prunes on a new day's first addition, as `add_ending`.
@@ -819,7 +909,7 @@ mod tests {
         let t = l
             .add_ending(midnight + 300_000, Airtime::Answered, secs(600))
             .unwrap();
-        assert_eq!(t.answered, secs(300));
+        assert_eq!(t.today.answered, secs(300));
         assert_eq!(l.day(19_999).unwrap().answered, secs(300));
         assert_eq!(l.day(19_999).unwrap().placed, Duration::ZERO);
     }

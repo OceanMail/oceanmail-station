@@ -5354,14 +5354,21 @@ fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
             .add_ending(spent.ended_unix_ms, kind, cost.duration()),
     };
     match added {
-        Ok(day) => log(
-            "station",
-            &format!(
-                "airtime: {what} {peer} {}s {how}; {}",
-                cost.duration().as_secs(),
-                day.summary()
-            ),
-        ),
+        Ok(saved) => {
+            log(
+                "station",
+                &format!(
+                    "airtime: {what} {peer} {}s {how}; {}",
+                    cost.duration().as_secs(),
+                    saved.today.summary()
+                ),
+            );
+            // Station #757: the addition is saved; the prune is tried
+            // again with the next one.
+            if let Some(e) = saved.prune_error {
+                log("station", &format!("airtime: prune failed ({e})"));
+            }
+        }
         Err(e) => log(
             "station",
             &format!("airtime: {what} {peer}: save failed: {e}"),
