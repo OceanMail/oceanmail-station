@@ -66,6 +66,9 @@ pub enum AuthError {
     LowOrderKey,
     /// The direction's 2^64-1 message counter is spent.
     NonceExhausted,
+    /// An earlier tag or verify on this transport failed, so the session
+    /// is over: nothing is tagged or verified after it (ADR-026 §3).
+    Closed,
 }
 
 impl std::fmt::Display for AuthError {
@@ -74,6 +77,7 @@ impl std::fmt::Display for AuthError {
             AuthError::BadTag => "OCP auth: tag did not verify",
             AuthError::LowOrderKey => "OCP auth: low-order public key",
             AuthError::NonceExhausted => "OCP auth: message counter exhausted",
+            AuthError::Closed => "OCP auth: session ended by an earlier tag error",
         })
     }
 }
@@ -307,10 +311,17 @@ impl ResponderHandshake {
 /// 16-byte tag: ChaCha20-Poly1305 over an empty plaintext with the message
 /// as associated data and the direction's counter as nonce. The message
 /// itself stays readable on air.
+///
+/// Fails closed (ADR-026 §3: any tag failure ends the session): after the
+/// first error from [`Transport::tag`] or [`Transport::verify`], in either
+/// direction, every later call returns [`AuthError::Closed`] without
+/// touching either key or counter. A caller that ignored an error cannot
+/// go on to accept a retried tag or tag another message.
 pub struct Transport {
     send: CipherState,
     recv: CipherState,
     handshake_hash: [u8; HASH_LEN],
+    closed: bool,
 }
 
 impl Transport {
@@ -322,18 +333,34 @@ impl Transport {
             send,
             recv,
             handshake_hash,
+            closed: false,
         }
     }
 
-    /// Tag for the next message we send.
+    /// Tag for the next message we send. After any earlier tag or verify
+    /// error this returns [`AuthError::Closed`].
     pub fn tag(&mut self, message: &[u8]) -> Result<[u8; TAG_LEN], AuthError> {
-        tag_from(&self.send.encrypt_with_ad(message, &[])?)
+        if self.closed {
+            return Err(AuthError::Closed);
+        }
+        let result = self
+            .send
+            .encrypt_with_ad(message, &[])
+            .and_then(|ct| tag_from(&ct));
+        self.closed = result.is_err();
+        result
     }
 
     /// Check the tag of the next message received. Any failure ends the
-    /// session; the counter does not advance on failure.
+    /// session: this and every later call on the transport fail
+    /// ([`AuthError::Closed`]), so no message is accepted after it.
     pub fn verify(&mut self, message: &[u8], tag: &[u8; TAG_LEN]) -> Result<(), AuthError> {
-        self.recv.decrypt_with_ad(message, tag).map(|_| ())
+        if self.closed {
+            return Err(AuthError::Closed);
+        }
+        let result = self.recv.decrypt_with_ad(message, tag).map(|_| ());
+        self.closed = result.is_err();
+        result
     }
 
     /// The Noise handshake hash: identical on both sides, unique to this
@@ -928,6 +955,10 @@ mod tests {
         let (mut tr, _) = rh.reply(RESP_HELLO).unwrap();
         // ... but the replayed (or any guessed) first message does not.
         assert_eq!(tr.verify(&recorded.0, &recorded.1), Err(AuthError::BadTag));
+        // A guess on another replayed session (this one is closed now).
+        let rh =
+            ResponderHandshake::accept(&r, &c.public_bytes(), CALLER_HELLO, OFFER, &m1).unwrap();
+        let (mut tr, _) = rh.reply(RESP_HELLO).unwrap();
         assert_eq!(
             tr.verify(b"WANT none", &[0u8; TAG_LEN]),
             Err(AuthError::BadTag)
@@ -936,21 +967,73 @@ mod tests {
 
     #[test]
     fn transport_rejects_altered_reordered_and_reflected_messages() {
+        // Each case on a fresh session: the first failure closes a transport.
         let (mut tc, mut tr, _, _) = handshake();
-        let t0 = tc.tag(b"ITEM 0").unwrap();
+        let _t0 = tc.tag(b"ITEM 0").unwrap();
         let t1 = tc.tag(b"ITEM 1").unwrap();
         // Out of order: message 1's tag is checked at counter 0.
         assert_eq!(tr.verify(b"ITEM 1", &t1), Err(AuthError::BadTag));
+
+        let (mut tc, mut tr, _, _) = handshake();
+        let t0 = tc.tag(b"ITEM 0").unwrap();
         // Altered message.
         assert_eq!(tr.verify(b"ITEM 9", &t0), Err(AuthError::BadTag));
-        // Failure does not advance the counter: the real message 0 still verifies.
+
+        let (mut tc, mut tr, _, _) = handshake();
+        let t0 = tc.tag(b"ITEM 0").unwrap();
+        let t1 = tc.tag(b"ITEM 1").unwrap();
         tr.verify(b"ITEM 0", &t0).unwrap();
         // Replay of message 0 at counter 1.
         assert_eq!(tr.verify(b"ITEM 0", &t0), Err(AuthError::BadTag));
-        tr.verify(b"ITEM 1", &t1).unwrap();
+        assert_eq!(tr.verify(b"ITEM 1", &t1), Err(AuthError::Closed));
+
         // Reflection: a caller tag sent back to the caller fails (own key per direction).
+        let (mut tc, _, _, _) = handshake();
         let t2 = tc.tag(b"ITEM 2").unwrap();
         assert_eq!(tc.verify(b"ITEM 2", &t2), Err(AuthError::BadTag));
+    }
+
+    /// ADR-026 §3: a bad tag ends the session. The correct tag for the same
+    /// message and counter is refused after it, and so is any later one.
+    #[test]
+    fn a_bad_tag_then_the_correct_tag_is_refused() {
+        let (mut tc, mut tr, _, _) = handshake();
+        let t0 = tc.tag(b"ITEM 0").unwrap();
+        let t1 = tc.tag(b"ITEM 1").unwrap();
+        let mut forged = t0;
+        forged[0] ^= 1;
+        assert_eq!(tr.verify(b"ITEM 0", &forged), Err(AuthError::BadTag));
+        assert_eq!(tr.verify(b"ITEM 0", &t0), Err(AuthError::Closed));
+        assert_eq!(tr.verify(b"ITEM 1", &t1), Err(AuthError::Closed));
+        // The keys and counters were not touched after the failure.
+        assert_eq!(tr.recv.n, 0);
+        assert_eq!(tr.send.n, 0);
+    }
+
+    /// ADR-026 §3: after a receive failure nothing more is tagged, so a
+    /// side that ignored the error cannot answer under the session's keys.
+    #[test]
+    fn tag_after_a_receive_failure_is_refused() {
+        let (mut tc, mut tr, _, _) = handshake();
+        assert_eq!(
+            tr.verify(b"WANT none", &[0u8; TAG_LEN]),
+            Err(AuthError::BadTag)
+        );
+        assert_eq!(tr.tag(b"ITEM 0"), Err(AuthError::Closed));
+        assert_eq!(tr.send.n, 0, "no counter spent on a refused tag");
+        // The other side is unaffected: it is its own transport.
+        tc.tag(b"WANT none").unwrap();
+    }
+
+    /// A send-side error (counter spent) closes the receive side too.
+    #[test]
+    fn a_tag_error_closes_verify_too() {
+        let (mut tc, mut tr, _, _) = handshake();
+        let t0 = tr.tag(b"ITEM 0").unwrap();
+        tc.send.n = MAX_NONCE;
+        assert_eq!(tc.tag(b"x"), Err(AuthError::NonceExhausted));
+        assert_eq!(tc.verify(b"ITEM 0", &t0), Err(AuthError::Closed));
+        assert_eq!(tc.tag(b"x"), Err(AuthError::Closed));
     }
 
     #[test]
