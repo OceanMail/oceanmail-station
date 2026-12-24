@@ -278,11 +278,34 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     if len > MAX_BODY as u64 {
         return Err(ReadError::Wire(WireError::TooLarge(len)));
     }
-    let mut body = vec![0u8; len as usize];
-    if !read_full(r, &mut body).await? {
-        return Ok(None);
+    match read_body(r, len as usize).await? {
+        Ok(body) => Ok(Some((t[0], body))),
+        Err(_partial) => Ok(None),
     }
-    Ok(Some((t[0], body)))
+}
+
+/// How many body bytes [`read_body`] asks the stream for at a time.
+const READ_CHUNK: usize = 8192;
+
+/// Read a `len`-byte body as it arrives. Memory grows with the bytes
+/// received, not with the declared length, so a header that claims up to
+/// [`MAX_BODY`] and is followed by little or nothing costs at most about
+/// one [`READ_CHUNK`]. `Err` holds what arrived before the stream ended.
+async fn read_body<R: AsyncRead + Unpin>(
+    r: &mut R,
+    len: usize,
+) -> Result<Result<Vec<u8>, Vec<u8>>, ReadError> {
+    let mut body = Vec::with_capacity(len.min(READ_CHUNK));
+    while body.len() < len {
+        let start = body.len();
+        body.resize(start + (len - start).min(READ_CHUNK), 0);
+        let n = r.read(&mut body[start..]).await.map_err(ReadError::Io)?;
+        body.truncate(start + n);
+        if n == 0 {
+            return Ok(Err(body));
+        }
+    }
+    Ok(Ok(body))
 }
 
 /// Fill `buf`; `false` when the stream ended first.
@@ -958,6 +981,38 @@ mod tests {
         // body cut short by the link: treated as link closed
         let mut cut: &[u8] = &unhex("06030100");
         assert!(read_frame(&mut cut).await.unwrap().is_none());
+    }
+
+    /// A header that claims a large body, then EOF, is the link closing.
+    /// The body buffer grows with the bytes that arrived, not with the
+    /// declared length: no MAX_BODY allocation for a header alone.
+    #[tokio::test]
+    async fn a_header_only_frame_then_eof_allocates_little() {
+        let mut header = vec![ITEM];
+        put_varint(&mut header, MAX_BODY as u64);
+        let mut r: &[u8] = &header;
+        assert!(read_frame(&mut r).await.unwrap().is_none());
+
+        let mut none: &[u8] = &[];
+        let partial = read_body(&mut none, MAX_BODY).await.unwrap().unwrap_err();
+        assert!(partial.is_empty());
+        assert!(partial.capacity() <= READ_CHUNK, "{}", partial.capacity());
+
+        let some = [7u8; 100];
+        let mut r: &[u8] = &some;
+        let partial = read_body(&mut r, MAX_BODY).await.unwrap().unwrap_err();
+        assert_eq!(partial, some.to_vec());
+        assert!(
+            partial.capacity() <= 2 * READ_CHUNK,
+            "{}",
+            partial.capacity()
+        );
+
+        // A whole body larger than one chunk still reads exactly.
+        let big: Vec<u8> = (0..3 * READ_CHUNK + 5).map(|i| i as u8).collect();
+        let mut r: &[u8] = &big;
+        assert_eq!(read_body(&mut r, big.len()).await.unwrap().unwrap(), big);
+        assert!(r.is_empty());
     }
 
     // --- round trips (issue #152) -------------------------------------------
