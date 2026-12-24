@@ -481,6 +481,14 @@ async fn crew_device_on_lan_reaches_no_management_route() {
             Some(json!({"permissions": []})),
         ),
         ("POST", format!("/api/v1/devices/{admin_id}/revoke"), None),
+        // Station #769: the approval routes are admin-only on LAN too.
+        ("GET", "/api/v1/devices/waiting".to_string(), None),
+        (
+            "POST",
+            format!("/api/v1/devices/{crew_id}/approve"),
+            Some(escalate.clone()),
+        ),
+        ("POST", format!("/api/v1/devices/{crew_id}/refuse"), None),
         ("GET", "/api/v1/accounts/departure-policy".to_string(), None),
         ("GET", "/api/v1/accounts/purge-warnings".to_string(), None),
         (
@@ -509,6 +517,16 @@ async fn crew_device_on_lan_reaches_no_management_route() {
             .await
             .unwrap();
         assert_eq!(status, 403, "{method} {path} for a crew device on LAN");
+    }
+    // Station #769: only the loopback listener is the Station's display. On
+    // LAN a request without sign-in makes, reads and cancels no code.
+    for (method, path, body) in [
+        ("POST", "/api/v1/devices/pairings", Some(json!({}))),
+        ("GET", "/api/v1/devices/pairings/any-id", None),
+        ("DELETE", "/api/v1/devices/pairings/any-id", None),
+    ] {
+        let (status, _) = https(&s, &ca, method, path, None, body).await.unwrap();
+        assert_eq!(status, 401, "{method} {path} without sign-in on LAN");
     }
     // Station #137: the holder's own departure routes are routed and need
     // the account's own grant; neither device has one for alice, and

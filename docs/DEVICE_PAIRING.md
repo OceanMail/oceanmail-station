@@ -11,18 +11,42 @@ grants" below) and account departure (ADR-015). The submission-account binding
 
 ## Flow
 
-1. **Create a code.** Either the Station console
-   (`oceanmail-device-pairing start [--permission P]...`, run as the Station
-   service user; this is how the first admin device is bootstrapped) or a
-   device holding `station_admin` (`POST /api/v1/devices/pairings`
-   `{"permissions": [...]}`). The code is ten Crockford base32 characters
-   shown as `XXXXX-XXXXX`, valid 5 minutes, single use. Only its SHA-256 is
-   stored.
+Code first, approval after (ADR-013 owner amendment 2026-12-23, station
+#769). A code carries no permissions: the device pairs, says what access it
+wants and waits, and an admin approves it with the permissions the admin
+sets, or refuses it.
+
+1. **Create a code.** "Pair device" on the Station's own display, which
+   needs no sign-in (`POST /api/v1/devices/pairings` `{}` on the loopback
+   listener with no `Authorization` header; recorded as
+   `station-display`), a device holding `station_admin` (the same route,
+   with its token, on either listener), or the Station console
+   (`oceanmail-device-pairing start`, run as the Station service user). The
+   answer is `{"pairing_id", "code", "expires_at_unix", "ca_sha256"}`. The
+   code is ten Crockford base32 characters shown as `XXXXX-XXXXX`, single
+   use, valid 5 minutes (`OCEANMAIL_PAIRING_CODE_SECONDS`, 60 to 3600).
+   Only its SHA-256 is stored. A body that names permissions is refused
+   (422). Each tap makes another code, and each code pairs one device; at
+   most `MAX_PENDING_PAIRING_CODES` (8) are pending at once (429
+   `too_many_pending_codes`). The Station never shows a code to the device
+   that is pairing: a waiting device reaches none of these routes.
+   - `GET /api/v1/devices/pairings/{pairing_id}`: `state` is
+     `waiting_for_device`, `paired` (with `device_id` and `device_label`,
+     which the display shows beside the code), `cancelled` or `expired`.
+   - `DELETE /api/v1/devices/pairings/{pairing_id}`: cancel a pending code
+     (404 once used, cancelled or expired).
+   Both take the same callers as the create route: the display on loopback
+   without sign-in, or an admin device. On the TLS LAN listener a request
+   without sign-in is refused (401).
+   A code also vanishes on too many wrong entries (see "Rules").
 2. **Pair.** The device generates an Ed25519 key pair and sends
    `POST /api/v1/devices/pair` `{"code", "public_key" (64 hex), "label"}`.
-   The Station stores device id, public key, label and the permissions named
-   on the code; with none named, the device has **no permissions**. The 201
-   answer is `{"device_id", "station_id", "label", "permissions"}`.
+   The Station stores device id, public key and label. The device is
+   **waiting** and has **no permissions**. The 201 answer is
+   `{"device_id", "station_id", "label", "permissions": [], "state":
+   "waiting_for_approval"}`. At most `MAX_WAITING_DEVICES` (32) wait at
+   once; past that the pairing is refused with 429
+   `too_many_waiting_devices` and the code stays usable.
    The `device_paired` event records which key was paired and where the
    request came from (see "Confirming the right device paired").
    **Resuming (station #146).** The same code with the same public key,
@@ -35,13 +59,32 @@ grants" below) and account departure (ADR-015). The submission-account binding
    A resume works even while the peer is locked out for failed attempts, so
    a lost answer followed by bad retries does not strand the saved key;
    everything else stays refused during the lockout.
-3. **Log in.** `POST /api/v1/devices/{id}/challenge` returns a 32-byte
+3. **Ask and wait.** A waiting device logs in as in step 4 and, with that
+   token, reaches only its own request; every other route refuses it (401),
+   whatever it asked for:
+   - `GET /api/v1/pairing/request`: `{"device_id", "label", "state":
+     "waiting_for_approval", "requested_permissions", "removed_at_unix"}`.
+   - `PUT /api/v1/pairing/request` `{"permissions": [...]}`: name or change
+     the access it wants. The request grants nothing by itself.
+   - `DELETE /api/v1/pairing/request`: withdraw; the pairing is removed.
+   A device not approved within 7 days of pairing
+   (`OCEANMAIL_PAIRING_WAIT_DAYS`, 1 to 90) can no longer log in and is
+   removed (`device_waiting_expired`). Once approved, these routes refuse
+   it (401).
+4. **Approve.** An admin lists the waiting devices, sets each one's
+   permissions and approves or refuses it (see "Admin routes"), all in one
+   session. `station_admin` is given only when the admin names it; the
+   device's request is shown, never applied. The first admin device is
+   paired and approved from the console:
+   `oceanmail-device-pairing start`, then `waiting` and
+   `approve --device-id ID --permission station_admin`.
+5. **Log in.** `POST /api/v1/devices/{id}/challenge` returns a 32-byte
    challenge (60 s, one outstanding per device). The device signs
    `"oceanmail-station-device-token-v1\0" || station_id || "\0" || device_id || "\0" || challenge`
    and sends `POST /api/v1/devices/{id}/token` `{"challenge", "signature"}`.
    A challenge allows one verification attempt. The response is a 1-hour
    bearer token, held only in Station memory.
-4. **Use.** `Authorization: Bearer <token>` on any authenticated route. The
+6. **Use.** `Authorization: Bearer <token>` on any authenticated route. The
    context has `authentication: "device_key_token"`, `role: "device"`,
    `user_id: "device:<id>"` and no account grants.
 
@@ -49,11 +92,15 @@ grants" below) and account departure (ADR-015). The submission-account binding
 
 | Route | Effect |
 | --- | --- |
-| `GET /api/v1/devices` | List devices: public material, `key_fingerprint` and `pairing` (see below). |
-| `PUT /api/v1/devices/{id}/permissions` `{"permissions": [...]}` | Replace a device's Station permissions. |
+| `GET /api/v1/devices` | List devices: public material, `key_fingerprint`, `pairing` (see below), `approved_at_unix` (`null` while waiting) and `requested_permissions`. |
+| `GET /api/v1/devices/waiting` | Devices waiting for approval, oldest first: `device_id`, `label`, `requested_permissions`, `paired_at_unix`, `removed_at_unix`, `key_fingerprint`, `pairing`. |
+| `POST /api/v1/devices/{id}/approve` `{"permissions": [...]}` | Approve a waiting device with exactly these permissions (404 if it is not waiting). |
+| `POST /api/v1/devices/{id}/refuse` | Refuse a waiting device: its pairing is removed. |
+| `PUT /api/v1/devices/{id}/permissions` `{"permissions": [...]}` | Replace an approved device's Station permissions (404 for a waiting one: approve it instead). |
 | `POST /api/v1/devices/{id}/revoke` | Revoke; its tokens and challenge are dropped. |
 
-The console tool also has `list` and `revoke --device-id ID`.
+The console tool also has `waiting`, `approve --device-id ID [--permission
+P]...`, `refuse --device-id ID`, `list` and `revoke --device-id ID`.
 
 ## Confirming the right device paired
 
@@ -81,7 +128,7 @@ same transaction as the device row, with this JSON in `detail`:
 | `key_fingerprint` | The paired key's fingerprint, in the format above. |
 | `source` | The listener that took the request: `loopback` (plain HTTP, `OCEANMAIL_BIND`) or `lan_tls` (`OCEANMAIL_LAN_TLS_BIND`). `in_process` only for a caller inside the Station process with no listener (unit tests). |
 | `peer` | The requesting peer's IP address; an IPv4-mapped IPv6 address is stored in IPv4 form. `null` for `in_process`. |
-| `code_created_by` | Who created the code: `station-console` for the console tool, otherwise the admin principal that called `POST /api/v1/devices/pairings`. |
+| `code_created_by` | Who created the code: `station-console` for the console tool, `station-display` for the Station's display, otherwise the admin principal that called `POST /api/v1/devices/pairings`. |
 
 Each listener tags its own requests, so `source` comes from the listener
 and not from the peer address: a client on the Station host that reaches the
@@ -100,11 +147,18 @@ where the request came from; it does not prove who was holding the device.
   Ten failed pairing attempts within ten minutes invalidate every pending
   code.
 - Weak or duplicate public keys and control characters in labels are refused.
+  A label is at most 64 bytes and is plain text: every page shows it as
+  text, never as markup.
 - Tokens do not survive a Station restart; devices re-prove possession.
 - Stored permissions that no longer parse make the device unusable (fail
   closed).
 - Every pairing, permission change and revocation is written to
-  `device_events` with the acting principal.
+  `device_events` with the acting principal, and so is each step of the
+  approval: `pairing_code_cancelled`, `device_access_requested`,
+  `device_approved`, `device_refused`, `device_pairing_withdrawn` and
+  `device_waiting_expired`.
+- Devices paired before station #769 count as approved when the database is
+  first opened by this version.
 - Lab bearer credentials (`OCEANMAIL_LAB_AUTH_FILE`) keep working alongside
   device tokens on loopback, in lab mode (`OCEANMAIL_LAB_MODE=1`) only.
 
@@ -113,7 +167,7 @@ where the request came from; it does not prove who was holding the device.
 Station SQLite holds device public keys, labels, permissions, code hashes and
 audit events: no private key, token or plaintext code. A pairing code hash is
 short enough to brute-force offline, but codes expire after 5 minutes and are
-single use.
+single use. A waiting device's request is stored as data; it grants nothing.
 
 ## Validation
 
@@ -124,11 +178,19 @@ and permission change, corrupt permissions fail closed, key fingerprint
 format, fingerprint and source stored in the `device_paired` event (IPv4 and
 IPv6 peers, both listeners), admin list with fingerprint, pairing record,
 pre-#141 devices and unparseable permissions, one lockout for an
-IPv4-mapped and a plain IPv4 peer.
+IPv4-mapped and a plain IPv4 peer; station #769: a code's status shows the
+paired device's name, cancel, the cap on pending codes and the tunable
+lifetimes, a waiting device's request and the admin's own permissions on
+approval, refuse and withdraw remove the pairing, a device past its waiting
+time can neither log in nor be approved, the cap on waiting devices keeps the
+code usable, devices from before #769 stay approved.
 
 INTEGRATION: `cargo test --locked --test device_pairing` runs the real Station
-and console binaries over loopback HTTP: console-bootstrapped admin pairs a
-crew device, default no permissions, grant then access, console revocation
+and console binaries over loopback HTTP: console-bootstrapped and approved
+admin pairs a crew device, which waits with no permissions and reaches only
+its own request, asks, is approved with status read only, then has access; the
+Station display makes codes without sign-in, shows the device's name, cancels
+a code; a waiting device withdraws; console revocation
 without restart, no token in SQLite/WAL, tokens lost on restart while the
 device stays paired.
 
@@ -218,12 +280,13 @@ IPAddressAllow=localhost 192.168.4.0/24
 ```
 
 Set `OCEANMAIL_LAN_TLS_BIND` and `OCEANMAIL_TLS_SANS` in
-`/etc/default/oceanmail-station`. Pairing codes come from
-`runuser -u oceanmail -- oceanmail-device-pairing start --permission P`
-(`--permission station_admin` for the first administrator device; without
-`--permission` the code grants no Station permission); the tool finds the
-packaged database, never creates one, and refuses to run as a user who does
-not own it.
+`/etc/default/oceanmail-station`. Pairing codes come from the Station's
+display, an admin device or
+`runuser -u oceanmail -- oceanmail-device-pairing start`; the device then
+waits until `oceanmail-device-pairing approve --device-id ID --permission P`
+(`station_admin` for the first administrator device) or an admin device
+approves it. The tool finds the packaged database, never creates one, and
+refuses to run as a user who does not own it.
 - Storage gate: `ca.key` is a Station secret at rest, protected by file
   ownership/mode only. Host-volume encryption remains a separate deployment
   requirement (`PHASE4_STORAGE_SECURITY.md`).

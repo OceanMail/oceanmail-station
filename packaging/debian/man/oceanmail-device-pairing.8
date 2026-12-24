@@ -1,13 +1,29 @@
 .TH OCEANMAIL-DEVICE-PAIRING 8 "December 2026" "OceanMail Station" "System Administration"
 .SH NAME
-oceanmail-device-pairing \- pair, list and revoke crew devices from the Station console
+oceanmail-device-pairing \- pair, approve, list and revoke crew devices from the Station console
 .SH SYNOPSIS
 .B oceanmail-device-pairing start
+.RB [ \-\-state-db
+.IR PATH ]
+.RB [ \-\-tls-dir
+.IR PATH ]
+.br
+.B oceanmail-device-pairing waiting
+.RB [ \-\-state-db
+.IR PATH ]
+.br
+.B oceanmail-device-pairing approve
+.B \-\-device-id
+.I ID
 .RB [ \-\-permission
 .IR P ]...
 .RB [ \-\-state-db
 .IR PATH ]
-.RB [ \-\-tls-dir
+.br
+.B oceanmail-device-pairing refuse
+.B \-\-device-id
+.I ID
+.RB [ \-\-state-db
 .IR PATH ]
 .br
 .B oceanmail-device-pairing list
@@ -33,18 +49,22 @@ stored.
 Run it as the owner of the state database: the
 .B oceanmail
 service user on a packaged Station.
-For example, a code for the first administrator device:
+.PP
+A code grants nothing by itself.
+The device that uses it waits for approval, and asks for the access it
+wants; an administrator then approves it with the permissions the
+administrator chooses, or refuses it.
+For example, the first administrator device:
 .PP
 .RS
 .nf
-runuser \-u oceanmail \-\- oceanmail-device-pairing start \-\-permission station_admin
+runuser \-u oceanmail \-\- oceanmail-device-pairing start
+.I "(enter the code on the device)"
+runuser \-u oceanmail \-\- oceanmail-device-pairing waiting
+runuser \-u oceanmail \-\- oceanmail-device-pairing approve \e
+    \-\-device-id ID \-\-permission station_admin
 .fi
 .RE
-.PP
-Without
-.BR \-\-permission ,
-the code grants no Station permission, and the device it pairs cannot
-administer the Station.
 .PP
 It refuses a database owned by another user (running as root would leave
 root-owned
@@ -58,16 +78,41 @@ Each command prints one line of JSON.
 .SH COMMANDS
 .TP
 .B start
-Create a one-time pairing code, valid for 5 minutes, and print it with its
+Create a one-time pairing code, valid for 5 minutes
+.RB ( OCEANMAIL_PAIRING_CODE_SECONDS ),
+and print it with its
 .BR pairing_id ,
-.BR expires_at_unix ,
-the permissions it grants, and
+.BR expires_at_unix
+and
 .BR ca_sha256 ,
 the SHA-256 of the Station CA that the device must pin on the TLS LAN
 listener
 .RB ( null
 while the Station has no LAN TLS CA yet).
 The code is shown only this once.
+At most 8 codes may be pending at once.
+.TP
+.B waiting
+Print the devices waiting for approval, with their names, the access each
+asked for
+.RB ( requested_permissions ),
+.BR key_fingerprint ,
+and
+.BR removed_at_unix ,
+when the device is removed if nobody approves it (7 days after pairing,
+.BR OCEANMAIL_PAIRING_WAIT_DAYS ).
+.TP
+.B approve
+Approve the waiting device named by
+.BR \-\-device-id ,
+with exactly the permissions given by
+.BR \-\-permission ,
+whatever it asked for; with none, it is approved with no Station permission.
+.TP
+.B refuse
+Refuse the waiting device named by
+.BR \-\-device-id :
+its pairing is removed.
 .TP
 .B list
 Print the paired devices.
@@ -84,7 +129,7 @@ takes effect at once, without a restart.
 .SH OPTIONS
 .TP
 .BI \-\-permission " P"
-.BR start :
+.BR approve :
 a Station permission to grant the device; repeat it for more than one.
 .I P
 is one of
@@ -95,8 +140,10 @@ is one of
 .BR station_admin .
 .TP
 .BI \-\-device-id " ID"
+.BR approve ,
+.BR refuse ,
 .BR revoke :
-the device to revoke.
+the device.
 Required.
 .TP
 .BI \-\-state-db " PATH"
@@ -113,6 +160,13 @@ or
 .I tls
 next to the state database).
 .SH ENVIRONMENT
+.TP
+.B OCEANMAIL_PAIRING_CODE_SECONDS
+How long a code made here stays valid, 60 to 3600 (default 300).
+.TP
+.B OCEANMAIL_PAIRING_WAIT_DAYS
+How long a paired device may wait for approval, 1 to 90 (default 7).
+Set it to the Station service's own value.
 .TP
 .B OCEANMAIL_STATE_DB
 The state database, when

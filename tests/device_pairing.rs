@@ -223,6 +223,89 @@ fn login(station: &Station, device_id: &str, key: &SigningKey, station_id: &str)
     (status == 200).then(|| tok["access_token"].as_str().unwrap().to_string())
 }
 
+/// Station #769: "Pair device" on the Station's own display (the loopback
+/// listener, no sign-in) makes a code, shows the device's name beside it once
+/// it pairs, and can cancel a code. The waiting device can withdraw itself.
+#[test]
+fn the_station_display_makes_codes_without_sign_in() {
+    let s = start();
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let make = || {
+        let (status, code) = request(
+            &s,
+            "POST",
+            "/api/v1/devices/pairings",
+            None,
+            Some(json!({})),
+        )
+        .unwrap();
+        assert_eq!(status, 201, "{code}");
+        code
+    };
+    let (first, second) = (make(), make());
+    let status_of = |code: &Value| {
+        let path = format!(
+            "/api/v1/devices/pairings/{}",
+            code["pairing_id"].as_str().unwrap()
+        );
+        request(&s, "GET", &path, None, None).unwrap()
+    };
+    assert_eq!(status_of(&first).1["state"], "waiting_for_device");
+    // A code names no permissions, and a request that names some is refused.
+    let (status, _) = request(
+        &s,
+        "POST",
+        "/api/v1/devices/pairings",
+        None,
+        Some(json!({"permissions": ["station_admin"]})),
+    )
+    .unwrap();
+    assert_eq!(status, 422);
+
+    let key = SigningKey::from_bytes(&[40; 32]);
+    let (status, dev) = pair(&s, first["code"].as_str().unwrap(), &key, "Bosun phone");
+    assert_eq!(status, 201, "{dev}");
+    let (status, shown) = status_of(&first);
+    assert_eq!(status, 200);
+    assert_eq!(shown["state"], "paired");
+    assert_eq!(shown["device_label"], "Bosun phone");
+    let listed = console(&s, &["list"]);
+    assert_eq!(listed[0]["pairing"]["code_created_by"], "station-display");
+
+    // Cancel the second code: it pairs nothing.
+    let path = format!(
+        "/api/v1/devices/pairings/{}",
+        second["pairing_id"].as_str().unwrap()
+    );
+    assert_eq!(request(&s, "DELETE", &path, None, None).unwrap().0, 200);
+    assert_eq!(request(&s, "DELETE", &path, None, None).unwrap().0, 404);
+    assert_eq!(status_of(&second).1["state"], "cancelled");
+    let (status, _) = pair(
+        &s,
+        second["code"].as_str().unwrap(),
+        &SigningKey::from_bytes(&[41; 32]),
+        "x",
+    );
+    assert_eq!(status, 403);
+
+    // The waiting device withdraws: its pairing is gone.
+    let id = dev["device_id"].as_str().unwrap().to_string();
+    let token = login(&s, &id, &key, &station_id).unwrap();
+    let (status, _) = request(&s, "DELETE", "/api/v1/pairing/request", Some(&token), None).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(
+        request(&s, "GET", "/api/v1/pairing/request", Some(&token), None)
+            .unwrap()
+            .0,
+        401
+    );
+    assert!(console(&s, &["list"]).as_array().unwrap().is_empty());
+    assert!(login(&s, &id, &key, &station_id).is_none());
+}
+
 #[test]
 fn console_bootstrap_admin_pairs_crew_device_and_revocation_is_immediate() {
     let s = start();
