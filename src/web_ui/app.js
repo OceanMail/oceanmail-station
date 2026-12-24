@@ -36,6 +36,8 @@ const ROUTES = {
   observer: "/api/v1/queues/outbound/observer",
   storage: "/api/v1/security/storage",
   summary: "/api/v1/status/summary",
+  // Read only when the "Last 7 days" table is opened (station #761).
+  airtimeWeek: "/api/v1/link/airtime?days=7",
 };
 
 const VIEWS = ["dashboard", "overview", "watch", "radio", "status"];
@@ -271,6 +273,60 @@ function airtimeText(link) {
   return t("placed {0}, answered {1}", minSec(a.placed_s), minSec(a.answered_s));
 }
 
+// Station #761: the last 7 UTC days of airtime, read once per session when
+// the operator opens the table (`/api/v1/link/airtime?days=7`, #750).
+// `res` is that read's result, `null` until it has answered.
+const airtimeWeek = { session: null, res: null };
+
+function utcDate(day) {
+  const n = Number(day);
+  return Number.isFinite(n) ? new Date(n * 86400000).toISOString().slice(0, 10) : "—";
+}
+
+// What the table shows for a read result: loading before it answers, a
+// fixed text for a failed read, a ledger that can't be read or a link
+// without a state database, else one row per day, newest first. Values
+// from the Station are set as text, and its error strings are never shown.
+function airtimeWeekBody(res) {
+  if (!res) return el("p", { "data-key": "airtime-week-state" }, t("Loading…"));
+  if (res.status !== 200 || !res.data) {
+    return el("p", { "data-key": "airtime-week-state" }, t("Could not read the last 7 days (HTTP {0}).", res.status));
+  }
+  if (res.data.airtime_error) return el("p", { "data-key": "airtime-week-state" }, t("unknown: the airtime ledger could not be read"));
+  if (!Array.isArray(res.data.airtime)) return el("p", { "data-key": "airtime-week-state" }, t("not metered (the link has no state database here)"));
+  const days = res.data.airtime.slice().sort((a, b) => Number(b.utc_day) - Number(a.utc_day));
+  return el("table", { "data-key": "airtime-week-table" },
+    el("caption", {}, t("Last {0} UTC days, newest first", days.length)),
+    el("thead", {}, el("tr", {}, el("th", {}, t("UTC day")), el("th", {}, t("Placed")), el("th", {}, t("Answered")))),
+    el("tbody", {}, ...days.map((d) => el("tr", {},
+      el("td", {}, utcDate(d.utc_day)), el("td", {}, minSec(d.placed_s)), el("td", {}, minSec(d.answered_s))))));
+}
+
+// The closed-by-default "Last 7 days" table. Opening it reads the route
+// once for this session, then draws the overview again with the answer.
+function airtimeWeekDetails() {
+  const fresh = airtimeWeek.session === state.session;
+  const details = el("details", { "data-key": "airtime-week" },
+    el("summary", { "data-key": "airtime-week-summary" }, t("Last 7 days (UTC)")),
+    airtimeWeekBody(fresh ? airtimeWeek.res : null));
+  if (details.addEventListener) {
+    details.addEventListener("toggle", () => {
+      if (!details.open || airtimeWeek.session === state.session) return;
+      const session = state.session;
+      airtimeWeek.session = session;
+      airtimeWeek.res = null;
+      getJson(ROUTES.airtimeWeek, true).then((res) => {
+        if (session !== state.session) return;
+        airtimeWeek.res = res;
+        // Offline, the redraw keeps the Station marked as not answering.
+        const last = state.last;
+        if (last) paint("overview", () => renderOverview(lastReads(last.d, state.offlineSince !== null), last.now));
+      });
+    });
+  }
+  return details;
+}
+
 // Whole seconds as "Xm Ys".
 function minSec(s) {
   const n = Math.max(0, Math.floor(Number(s) || 0));
@@ -313,6 +369,7 @@ function renderOverview(d, now) {
       rows(kinds.map(([name, k]) => [name, k && k.file_present ? t("{0} records, latest {1}", k.records, age(k.latest_record_at_unix, now)) : t("no file")])
         .concat([[t("Airtime today (UTC)"), airtimeText(l)]])),
       l.airtime_error ? el("p", { class: "note", "data-key": "airtime-error" }, l.airtime_error) : null,
+      airtimeWeekDetails(),
       el("p", { class: "note" }, l.note),
       l.warnings && l.warnings.length ? el("ul", { class: "warn" }, ...l.warnings.map((w) => el("li", {}, w))) : null,
       el("details", { "data-key": "ocp-not-available" }, el("summary", { "data-key": "ocp-not-available-summary" }, t("Not available yet")), el("ul", {}, ...(l.not_available || []).map((g) => el("li", {}, g))))));
@@ -799,9 +856,16 @@ function showOffline(now, reason) {
 // Redraw the last values, with the health read failed, so no view still
 // says the Station is answering. Ages stay relative to the last read, which
 // the banner names.
+// The last reads to draw from: offline, with the health read marked as
+// failed, so a redraw never shows the Station as answering (Codex P2 on
+// #778).
+function lastReads(d, offline) {
+  return offline ? Object.assign({}, d, { health: { route: ROUTES.health, status: 0, data: null } }) : d;
+}
+
 function paintLastOffline() {
   if (!state.last) return;
-  const d = Object.assign({}, state.last.d, { health: { route: ROUTES.health, status: 0, data: null } });
+  const d = lastReads(state.last.d, true);
   const at = state.last.now;
   paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
   paint("overview", () => renderOverview(d, at));
