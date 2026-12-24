@@ -133,11 +133,24 @@ it also compares
 .I PATH
 with the Station's database:
 .B OCEANMAIL_STATE_DB
-from
-.IR /etc/default/oceanmail-station ,
-or the unit's
-.I /var/lib/oceanmail-station/station.db
-when that file does not set it.
+as
+.B oceanmail\-station.service
+gets it.
+A setting in
+.I /etc/default/oceanmail-station
+wins, as systemd's
+.B EnvironmentFile=
+overrides
+.BR Environment= .
+When that file does not set it and
+.B systemctl
+has the unit loaded, the doctor takes the value from
+.BR "systemctl show \-p Environment" ,
+so a drop-in made with
+.B systemctl edit oceanmail\-station
+counts.
+Otherwise, or when the value is empty, it is the unit's
+.IR /var/lib/oceanmail-station/station.db .
 The paths are compared after
 .BR "realpath \-m" ,
 so a doubled
