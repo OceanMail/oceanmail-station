@@ -24,15 +24,15 @@ The methods:
 | `station8` | a station message (KISS `0x03`, type `0x07`) on DATAC16 (`BEACONMODE 8`): 13 usable bytes |
 | `station11` | a station message on MFSK (`BEACONMODE 11`): 97 usable bytes |
 | `emerg` | a 2 KiB Emergency message as 17 KISS messages |
-| `fec` | 2 KiB as OCP broadcast FEC (#372): K = 20 shards of 105 bytes plus R = 10 repair shards, each one KISS message. A listener rebuilds the message from any 20 distinct shards (counted, not decoded) |
+| `fec` | 2 KiB as OCP broadcast FEC (#372): K = 20 shards of T = 104 bytes plus R = 10 repair shards, each one KISS message of 18 + 104 = 122 bytes. A listener rebuilds the message from any 20 distinct shards. The shards are counted, not decoded: the OCP encoder is not run. T is 104, not 105, because `ocp/src/fec.rs` takes only an even shard size, so an OCP FEC frame cannot fill the 123-byte message |
 | `addr` | a short addressed session to each Station in turn: `CONNECT`, 100 bytes, `DISCONNECT`. With `--bytes 2048 --peers B` it is the Emergency message over one session |
 
 The runs:
 
 - **Main sweep:** 7 methods × 4 signal levels × seeds 1-4. Results are in `one2many-results-2026-12-23.jsonl`, discarded runs included. Each method and level kept 2 to 4 seeds.
-- **Emergency over a session:** 4 levels × 3 seeds, in `one2many-emergency-session-2026-12-23.jsonl`.
+- **Emergency over a session:** 4 levels × 3 kept seeds, in `one2many-emergency-session-2026-12-23.jsonl`. Each call records `delivered_s` (from `CONNECT` to the last byte at the receiver) and `s` (the whole call, to the end of a 4 s quiet wait after `DISCONNECTED`).
 - **Busy channel:** 20 runs with `--busy`, in `one2many-busy-2026-12-23.jsonl`. Only 4 kept up with real time: six stations are too many for this 4-core machine.
-- **MONITOR CPU:** 2 runs of `one2many_monitor_cpu.py`, in `one2many-monitor-cpu-2026-12-23.jsonl`.
+- **MONITOR CPU:** 4 runs of `one2many_monitor_cpu.py`, 3 of them kept, in `one2many-monitor-cpu-2026-12-23.jsonl`.
 - **Tables:** `one2many_summary.py FILE` prints the tables from the kept runs.
 
 On a 4-core machine, two runs at once fell behind real time. One run at a time under `nice -n -15` kept up, as `../README.md` says.
@@ -48,7 +48,7 @@ The share is the kept seeds in which B (`LISTEN ON`) got the whole message. A's 
 | `station11` (MFSK) | 97 | 13.5 s | 4/4 | 4/4 | 4/4 | 4/4 |
 | `bcast` (DATAC3) | 123 | 3.8 s | 4/4 | 4/4 | 4/4 | 3/4 |
 | `emerg`, 17 messages | 2048 | 64.9 s | 4/4 | 2/2 | 2/3 (94-100 % of frames) | 0/4 (71-88 % of frames) |
-| `fec`, 20 + 10 shards | 2100 | 114.6 s | 2/2 | 3/3 | 4/4 (87-97 % of shards) | 4/4 (77-83 % of shards, 20 needed of 30) |
+| `fec`, 20 + 10 shards | 2080 | 114.6 s | 3/3 | 3/3 | 4/4 (93-97 % of shards) | 4/4 (77-93 % of shards, 20 needed of 30) |
 | `addr`, 100 bytes to each | 100 per Station | 14.7 / 16.3 / 20.2 / 23.7 s per Station (mean) | 3/3 | 4/4 | 4/4 | 3/3 |
 
 Per listener (B, C and D) the full tables are in the summary output. D (`MONITOR ON`) got the same as B, except that it rebuilt the 17-message Emergency more often at `poor` (3/3).
@@ -89,9 +89,10 @@ In the kept busy runs, A's CQ and KISS broadcast went out while E was sending. B
 
 | How | good | moderate | poor | tier01 (0 dB) |
 |---|---|---|---|---|
-| One session to one Station (`addr --bytes 2048`), connect to delivered | 40-56 s (A airtime 18-24 s) | 51-62 s (25-34 s) | 135-147 s (90-94 s) | 177-188 s (104-109 s) |
+| One session to one Station (`addr --bytes 2048`), from `CONNECT` to the last byte received | 27-40 s | 34-70 s | 121-162 s | 148-173 s |
+| The same, whole call including the disconnect (channel time) and A's airtime | 40-53 s (A 18-24 s) | 49-83 s (25-48 s) | 140-176 s (83-90 s) | 175-188 s (105-111 s) |
 | 17 KISS messages, one-to-many | 65 s; all got it | 65 s; all got it | 65 s; 2 of 3 seeds | 65 s; never whole (71-88 % of frames) |
-| OCP FEC, 20 + 10 shards, one-to-many | 115 s; rebuilt | 115 s; rebuilt | 115 s; rebuilt | 115 s; rebuilt at every listener (4/4) |
+| OCP FEC, 20 + 10 shards of 104 bytes, one-to-many | 115 s; rebuilt | 115 s; rebuilt | 115 s; rebuilt | 115 s; rebuilt at every listener (4/4) |
 
 The session gives a receipt and adapts its speed, but it reaches one Station. The plain broadcast is lost on a fading 0 dB channel. FEC costs 1.76 times the airtime of the plain broadcast and was the only one-to-many method that delivered 2 KiB at 0 dB. All three get through only on a channel with nobody else transmitting: in the busy runs no listener got the whole 17-message Emergency, but none of those runs kept up with real time, so they are not counted.
 
@@ -99,15 +100,15 @@ The session gives a receipt and adapts its speed, but it reaches one Station. Th
 
 From an overheard addressed call, a `MONITOR ON` Station sees the `CALL`, `ACCEPT` and `DISCONNECT` frames, so it learns both call signs, the bandwidth and when the session starts and ends. It also sees CQ and broadcast frames. It does not see the session's data: in-session frames carry the session's CRC seed, which the monitor decoders do not apply (`docs/TNC.md`, MONITOR). In the sweep, D reported 30 `MONITOR` lines for 30 FEC shards.
 
-CPU, as a share of one core of this machine (Intel Xeon at 2.1 GHz), over 60 s:
+CPU, as a share of one core of this machine (Intel Xeon at 2.1 GHz), over 60 s. The kept runs are `good` seed 1 and `moderate` seeds 2 and 3. `moderate` seed 1 fell behind real time and is left out (SIM-5):
 
 | | idle channel | a broadcast every 5 s |
 |---|---|---|
-| `LISTEN ON`, `MONITOR OFF` (B) | 10.1-10.6 % | 16.2-18.3 % |
-| `LISTEN OFF` (C) | 9.4-9.7 % | 7.8-8.0 % |
-| `LISTEN ON`, `MONITOR ON` (D) | 34.4-35.6 % | 37.7-37.9 % |
+| `LISTEN ON`, `MONITOR OFF` (B) | 9.5-10.6 % | 15.7-20.0 % |
+| `LISTEN OFF` (C) | 8.8-9.7 % | 7.2-7.8 % |
+| `LISTEN ON`, `MONITOR ON` (D) | 32.7-35.6 % | 37.7-40.0 % |
 
-So `MONITOR ON` costs about 25 % of this x86 core, about 3.4 times `MONITOR OFF`. Mercury's own docs measured 12 % rising to 51-56 % of an x86 core, and call that 1.3-1.5 Raspberry Pi 4 cores. **A CM5 was not measured.** Its Cortex-A76 cores are roughly 2-3 times as fast as a Pi 4 core (published benchmarks, not measured here), so by the docs' ratio `MONITOR ON` would take about half to three quarters of one CM5 core. That estimate needs a measurement on a CM5 before anyone relies on it.
+So `MONITOR ON` costs about 23 to 25 % of this x86 core, about 3.4 times `MONITOR OFF`. Mercury's own docs measured 12 % rising to 51-56 % of an x86 core, and call that 1.3-1.5 Raspberry Pi 4 cores. **A CM5 was not measured.** Its Cortex-A76 cores are roughly 2-3 times as fast as a Pi 4 core (published benchmarks, not measured here), so by the docs' ratio `MONITOR ON` would take about half to three quarters of one CM5 core. That estimate needs a measurement on a CM5 before anyone relies on it.
 
 ## 6. Sender's call sign and a signature
 
@@ -122,7 +123,7 @@ Airtime cost of an Ed25519 signature (64 bytes) plus a call sign:
 |---|---|
 | One 123-byte broadcast message | 64 of 123 bytes, so half the frame |
 | A signed 2 KiB object as 17 messages | one more message: +3.8 s, +6 % |
-| A signed 2 KiB object as FEC (K = 20) | one more shard (K = 21): +3.8 s, +3 % |
+| A signed 2 KiB object as FEC (K = 20, T = 104) | one more shard (K = 21): +3.8 s, +3 % |
 | A station message on MFSK | fits in the one 13.5 s frame |
 
 Signing one object, rather than each frame, is the cheap way.
@@ -135,7 +136,7 @@ Signing one object, rather than each frame, is the cheap way.
 | Station message, DATAC16 | 13 | 3.7 s | 4/4 | yes | up to about 10 s | in the payload only | |
 | Station message, MFSK | 97 | 13.5 s | 4/4 | **no** | up to about 10 s | in the payload only | |
 | KISS broadcast, DATAC3 | 123 per message | 3.8 s per message | 3/4 | yes | no | in the payload only | |
-| OCP broadcast FEC (#372) | 2100 for 30 shards | 114.6 s | 4/4 rebuilt | yes | no | in the payload only | |
+| OCP broadcast FEC (#372) | 2080 for 30 shards | 114.6 s | 4/4 rebuilt | yes | no | in the payload only | |
 | Addressed call to each Station | 100 per call | 14.7-23.7 s per Station, plus the answers | 3/3 | **never answers** | yes, about 19 s at most | yes | |
 
 Recommendations (simulator evidence only):
@@ -202,7 +203,7 @@ In BW2300, which fits a 3 kHz voice channel as above, the times are from section
 
 | | good | moderate | poor | 0 dB fading |
 |---|---|---|---|---|
-| One session, connect to delivered | 40-56 s | 51-62 s | 135-147 s | 177-188 s |
+| One session, from `CONNECT` to the last byte received | 27-40 s | 34-70 s | 121-162 s | 148-173 s |
 | One-to-many as FEC | 115 s, rebuilt at every level | | | |
 
 These are simulator figures at a fixed SNR. A real 150 W PEP path in Alaska has its own SNR and fading.

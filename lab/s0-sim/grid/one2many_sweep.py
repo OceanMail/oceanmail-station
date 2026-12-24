@@ -18,7 +18,9 @@ METHOD is one of:
     cq        CQFRAME STA 2300 (call sign only, DATAC16)
     bcast     one KISS message (cmd 0x02, Mercury frames it) at the listen mode
     emerg     a 2 KiB Emergency message as 17 KISS messages of <= 123 bytes
-    fec       2 KiB as OCP broadcast FEC (#372): K = 20 shards of T = 105
+    fec       2 KiB as OCP broadcast FEC (#372): K = 20 shards of T = 104
+              (an OCP FEC frame of 18 + 104 = 122 bytes: ocp/src/fec.rs
+              takes only an even T, so the 123-byte message cannot be used)
               plus 10 repair, each one KISS message; a listener rebuilds the
               item with any K distinct shards (counted here, not decoded)
     station8  station message (type 0x07) on DATAC16, BEACONMODE 8 (14 bytes)
@@ -45,7 +47,9 @@ import s0lib  # noqa: E402
 NODES = ["A", "B", "C", "D", "E", "F"]
 LISTENERS = ["B", "C", "D", "E", "F"]
 MSG_MAX = 123          # DATAC3 listen-mode frame 126 B, less Mercury's 3-byte framing
-FEC_K, FEC_R, FEC_T = 20, 10, MSG_MAX - 18   # OCP FEC frame overhead 18 B (ocp/src/fec.rs)
+FEC_OVERHEAD = 18     # OCP FEC frame overhead (ocp/src/fec.rs FRAME_OVERHEAD)
+FEC_K, FEC_R = 20, 10
+FEC_T = (MSG_MAX - FEC_OVERHEAD) // 2 * 2   # 104: fec.rs rejects an odd shard size
 EMERG = 2048
 
 
@@ -206,7 +210,7 @@ def run(a, lab, rd):
         sent.update(usable_bytes=EMERG, messages=n)
     elif m == "fec":
         for i in range(FEC_K + FEC_R):
-            st["A"].kiss(0x02, tagged(b"FE", i, MSG_MAX))
+            st["A"].kiss(0x02, tagged(b"FE", i, FEC_OVERHEAD + FEC_T))
         sent.update(usable_bytes=FEC_K * FEC_T, messages=FEC_K + FEC_R, k=FEC_K, t=FEC_T)
     elif m in ("station8", "station11"):
         mode, size = (8, 14) if m == "station8" else (11, 98)
@@ -222,10 +226,12 @@ def run(a, lab, rd):
             d0 = st[peer].data
             st["A"].cmd("CONNECT STA ST%s" % peer)
             up = False
+            conn_s = deliv_s = None
             for _ in range(120):
                 ls = st["A"].seen(lambda ln: ln.startswith(("CONNECTED", "DISCONNECTED")) and True)
                 if any(t >= c0 and ln.startswith("CONNECTED") for t, ln in ls):
                     up = True
+                    conn_s = round(time.time() - t0 - c0, 1)
                     break
                 if any(t >= c0 and ln == "DISCONNECTED" for t, ln in ls):
                     break
@@ -234,6 +240,7 @@ def run(a, lab, rd):
                 st["A"].dat.sendall(tagged(b"AD", 0, nb))
                 for _ in range(max(120, nb // 5)):
                     if st[peer].data - d0 >= nb:
+                        deliv_s = round(time.time() - t0 - c0, 1)
                         break
                     time.sleep(0.5)
             got = st[peer].data - d0 >= nb
@@ -243,7 +250,10 @@ def run(a, lab, rd):
                     break
                 time.sleep(0.5)
             lab.wait_quiet(4, 60)
+            # s: the whole call, to the end of the quiet wait after DISCONNECTED
+            # (channel time); delivered_s: from CONNECT to the last byte at the peer
             res.append({"peer": peer, "connected": up, "delivered": got,
+                        "connected_s": conn_s, "delivered_s": deliv_s,
                         "s": round(time.time() - t0 - c0, 1),
                         "airtime_A": round(lab.stats()["airtime_s"]["A"] - a0, 2)})
         sent.update(usable_bytes=nb, calls=res)
