@@ -20,10 +20,10 @@
 //! A message with no row, with rows naming more than one account, or whose
 //! row could also belong to another observed queue file with the same queue
 //! id, has no binding and never shows in an account view.
-use crate::account_grants::{read_departure, valid_account_id};
+use crate::account_grants::{departed_among, read_departure, recipient_account, valid_account_id};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::CString,
     io,
     os::unix::fs::{FileTypeExt, PermissionsExt},
@@ -49,6 +49,52 @@ pub(crate) const WINDOW_AFTER_ARRIVAL: i64 = 3600;
 /// retrying, and the text says why.
 pub const DEPARTED_ACTION: &str =
     "action=554 5.7.1 This account has left this Station and can no longer send mail from it";
+
+/// Owner ruling Q75 (station #725): the answer to a recipient whose account
+/// has left this Station. The ruling is that such mail goes to the
+/// person's Server mailbox by way of the Wharf copy, which this Station
+/// cannot send yet. Until it can, the recipient is refused so the sender
+/// knows; mail is never dropped silently. The work that adds the Wharf copy
+/// must remove this refusal (docs/DEVICE_PAIRING.md says the same).
+pub const RECIPIENT_DEPARTED_ACTION: &str =
+    "action=550 5.2.1 This person has left this Station and no longer gets mail here";
+
+/// Station #725 AC 6: the answer to a recipient on this Station when the
+/// departures cannot be read. A temporary failure: the client tries again,
+/// and the mail is neither delivered nor lost.
+pub const RECIPIENT_UNCHECKED_ACTION: &str =
+    "action=451 4.3.0 Cannot check this recipient on this Station now; try again later";
+
+/// The Station's own mail domain from `station.conf` text
+/// (`mail_domain=`, as `oceanmail-station-setup` writes it), lowercased.
+/// The recipient check knows which recipients are accounts here by it.
+pub fn station_conf_mail_domain(text: &str) -> Option<String> {
+    let value = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("mail_domain="))
+        .next_back()?
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!value.is_empty()
+        && value.len() <= 253
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'))
+    .then_some(value)
+}
+
+/// The domains whose recipients are accounts on this Station, for the
+/// recipient check (station #725): Postfix's `mydestination` as
+/// `oceanmail-station-setup` sets it, the mail domain and `localhost`
+/// (Codex P2 on #773: `bob@localhost` reaches bob's mailbox too). Empty,
+/// so the check is off, when `station.conf` names no mail domain.
+pub fn submission_local_domains(station_conf: &str) -> BTreeSet<String> {
+    station_conf_mail_domain(station_conf)
+        .map(|domain| BTreeSet::from([domain, "localhost".to_string()]))
+        .unwrap_or_default()
+}
 
 pub fn initialize_submission_schema(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
@@ -153,14 +199,63 @@ pub fn record_from_request(attributes: &HashMap<String, String>) -> Option<Submi
 /// What the policy service answers for a request (ADR-015 §5). A request
 /// authenticated as an account whose departure time is at or before `now`
 /// is refused, at any protocol state, departed-in-grace or past grace alike.
-/// Everything else, including a departure that cannot be read, is `DUNNO`.
+/// A departure that cannot be read is `DUNNO` there. Then, at `RCPT`, a
+/// recipient whose account here (in `local_domains`) has left this Station
+/// is refused (owner ruling Q75, station #725), and one that cannot be
+/// checked is deferred. Everything else is `DUNNO`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PolicyDecision {
     Dunno,
     RejectDeparted,
+    RejectRecipientDeparted,
+    DeferRecipientUnchecked,
 }
 
+impl PolicyDecision {
+    /// The policy answer line, without the blank line that ends it.
+    pub fn action(&self) -> &'static str {
+        match self {
+            PolicyDecision::Dunno => "action=DUNNO",
+            PolicyDecision::RejectDeparted => DEPARTED_ACTION,
+            PolicyDecision::RejectRecipientDeparted => RECIPIENT_DEPARTED_ACTION,
+            PolicyDecision::DeferRecipientUnchecked => RECIPIENT_UNCHECKED_ACTION,
+        }
+    }
+}
+
+/// As [`decide_for`] with no local domain: the sender check only.
 pub fn decide(db: &Path, attributes: &HashMap<String, String>, now: i64) -> PolicyDecision {
+    decide_for(db, &BTreeSet::new(), attributes, now)
+}
+
+pub fn decide_for(
+    db: &Path,
+    local_domains: &BTreeSet<String>,
+    attributes: &HashMap<String, String>,
+    now: i64,
+) -> PolicyDecision {
+    if attributes.get("request").map(String::as_str) != Some("smtpd_access_policy") {
+        return PolicyDecision::Dunno;
+    }
+    let sender = decide_sender(db, attributes, now);
+    if sender != PolicyDecision::Dunno {
+        return sender;
+    }
+    let get = |name: &str| attributes.get(name).map(String::as_str).unwrap_or("");
+    if get("protocol_state") != "RCPT" {
+        return PolicyDecision::Dunno;
+    }
+    let Some(account) = recipient_account(get("recipient"), local_domains) else {
+        return PolicyDecision::Dunno;
+    };
+    match departed_among(db, &BTreeSet::from([account]), now) {
+        Ok(departed) if departed.is_empty() => PolicyDecision::Dunno,
+        Ok(_) => PolicyDecision::RejectRecipientDeparted,
+        Err(_) => PolicyDecision::DeferRecipientUnchecked,
+    }
+}
+
+fn decide_sender(db: &Path, attributes: &HashMap<String, String>, now: i64) -> PolicyDecision {
     let account = attributes
         .get("sasl_username")
         .map(String::as_str)
@@ -383,21 +478,30 @@ async fn read_request<R: AsyncBufRead + Unpin>(
     }
 }
 
-async fn serve_connection(stream: UnixStream, db_path: PathBuf) -> io::Result<()> {
+async fn serve_connection(
+    stream: UnixStream,
+    db_path: PathBuf,
+    local_domains: std::sync::Arc<BTreeSet<String>>,
+) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     while let Some(attributes) = read_request(&mut reader).await? {
         let db = db_path.clone();
         let decision = {
             let attributes = attributes.clone();
-            tokio::task::spawn_blocking(move || decide(&db, &attributes, crate::now_unix()))
-                .await
-                .unwrap_or(PolicyDecision::Dunno)
+            let local = local_domains.clone();
+            tokio::task::spawn_blocking(move || {
+                decide_for(&db, &local, &attributes, crate::now_unix())
+            })
+            .await
+            .unwrap_or(PolicyDecision::Dunno)
         };
-        if decision == PolicyDecision::RejectDeparted {
-            // Refused mail is never queued, so there is nothing to bind.
+        if decision != PolicyDecision::Dunno {
+            // Refused or deferred mail is not queued (a refused recipient
+            // is not queued for that recipient), so there is nothing to
+            // bind.
             reader
                 .get_mut()
-                .write_all(format!("{DEPARTED_ACTION}\n\n").as_bytes())
+                .write_all(format!("{}\n\n", decision.action()).as_bytes())
                 .await?;
             continue;
         }
@@ -418,7 +522,15 @@ async fn serve_connection(stream: UnixStream, db_path: PathBuf) -> io::Result<()
 
 /// Accept loop for the Postfix policy service. Connections whose peer uid
 /// is not `allowed_uid` are closed unanswered.
-pub async fn serve_policy(listener: UnixListener, allowed_uid: u32, db_path: PathBuf) {
+/// `local_domains`: this Station's own mail domains, for the recipient
+/// check (station #725); empty turns that check off.
+pub async fn serve_policy(
+    listener: UnixListener,
+    allowed_uid: u32,
+    db_path: PathBuf,
+    local_domains: BTreeSet<String>,
+) {
+    let local_domains = std::sync::Arc::new(local_domains);
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
@@ -430,8 +542,9 @@ pub async fn serve_policy(listener: UnixListener, allowed_uid: u32, db_path: Pat
                     continue;
                 }
                 let db = db_path.clone();
+                let local = local_domains.clone();
                 tokio::spawn(async move {
-                    let _ = serve_connection(stream, db).await;
+                    let _ = serve_connection(stream, db, local).await;
                 });
             }
             Err(err) => {
@@ -627,6 +740,7 @@ mod tests {
             bind_policy_socket(&sock).unwrap(),
             me,
             db.clone(),
+            BTreeSet::new(),
         ));
         let mut client = UnixStream::connect(&sock).await.unwrap();
         // Two requests on one connection, as Postfix reuses connections.
@@ -749,6 +863,7 @@ mod tests {
             bind_policy_socket(&sock).unwrap(),
             me,
             db.clone(),
+            BTreeSet::new(),
         ));
         let mut client = UnixStream::connect(&sock).await.unwrap();
         let requests = "request=smtpd_access_policy\nprotocol_state=END-OF-MESSAGE\nqueue_id=4AAA\nsasl_method=PLAIN\nsasl_username=gone\n\n\
@@ -775,6 +890,125 @@ mod tests {
         assert_eq!(rows, vec![("4BBB".to_string(), "alice".to_string())]);
     }
 
+    /// Owner ruling Q75 (station #725) AC 2, 5, 6 and 7: same-Station mail
+    /// to a person who has left. At RCPT, a recipient whose account here
+    /// has passed its departure time is refused with a text that says so,
+    /// to the second; others in the same message are not; another domain
+    /// is relay traffic and is not checked; a restore lifts the refusal;
+    /// a departure that cannot be read defers the recipient.
+    #[test]
+    fn recipient_who_has_left_is_refused_at_rcpt() {
+        use PolicyDecision::*;
+        let db = temp_db();
+        depart(&db, "bob", 1_000, 7);
+        let local = BTreeSet::from(["b.test".to_string()]);
+        let rcpt = |user: &str, to: &str| {
+            HashMap::from([
+                ("request".to_string(), "smtpd_access_policy".to_string()),
+                ("protocol_state".to_string(), "RCPT".to_string()),
+                ("sasl_username".to_string(), user.to_string()),
+                ("recipient".to_string(), to.to_string()),
+            ])
+        };
+        let at = |to: &str, now| decide_for(&db, &local, &rcpt("alice", to), now);
+        assert_eq!(at("bob@b.test", 999), Dunno, "one second before");
+        assert_eq!(at("bob@b.test", 1_000), RejectRecipientDeparted);
+        assert_eq!(at("Bob+news@B.test", 1_001), RejectRecipientDeparted);
+        assert_eq!(at("carol@b.test", 1_001), Dunno);
+        assert_eq!(at("bob@c.test", 1_001), Dunno, "relay: not checked");
+        assert_eq!(
+            RejectRecipientDeparted.action(),
+            "action=550 5.2.1 This person has left this Station and no longer gets mail here"
+        );
+        // Without a local domain the recipient check is off.
+        assert_eq!(
+            decide_for(&db, &BTreeSet::new(), &rcpt("alice", "bob@b.test"), 1_001),
+            Dunno
+        );
+        // A sender who has left is refused first, whoever the recipient.
+        depart(&db, "erin", 1_000, 7);
+        assert_eq!(
+            decide_for(&db, &local, &rcpt("erin", "carol@b.test"), 1_001),
+            RejectDeparted
+        );
+        // End of data carries no recipient check.
+        let mut eom = rcpt("alice", "bob@b.test");
+        eom.insert("protocol_state".into(), "END-OF-MESSAGE".into());
+        assert_eq!(decide_for(&db, &local, &eom, 1_001), Dunno);
+        // A restore removes the departure: bob gets mail again.
+        crate::account_grants::restore_departure(&db, "bob", "admin", 2_000).unwrap();
+        assert_eq!(at("bob@b.test", 2_001), Dunno);
+        // Departures that cannot be read: a local recipient is deferred,
+        // never delivered unchecked; relay traffic is not held up.
+        let dir = db.parent().unwrap().join("not-a-db");
+        std::fs::create_dir(&dir).unwrap();
+        let unreadable = |to: &str| decide_for(&dir, &local, &rcpt("alice", to), 1_001);
+        assert_eq!(unreadable("bob@b.test"), DeferRecipientUnchecked);
+        assert_eq!(
+            DeferRecipientUnchecked.action(),
+            "action=451 4.3.0 Cannot check this recipient on this Station now; try again later"
+        );
+        assert_eq!(unreadable("bob@c.test"), Dunno);
+    }
+
+    #[test]
+    fn station_conf_gives_the_mail_domain() {
+        let conf = |t: &str| station_conf_mail_domain(t);
+        assert_eq!(
+            conf("grid_name=x\nmail_domain=B.Test\n").as_deref(),
+            Some("b.test")
+        );
+        assert_eq!(conf("mail_domain=\"b.test.\"").as_deref(), Some("b.test"));
+        assert_eq!(
+            conf("mail_domain=a.test\nmail_domain=b.test").as_deref(),
+            Some("b.test"),
+            "the last line wins"
+        );
+        assert_eq!(conf("grid_name=x\n"), None);
+        assert_eq!(conf("mail_domain=\n"), None);
+        assert_eq!(conf("mail_domain=b test"), None);
+        // Codex P2 on #773: localhost is a local delivery domain too.
+        assert_eq!(
+            submission_local_domains("mail_domain=b.test\n"),
+            BTreeSet::from(["b.test".to_string(), "localhost".to_string()])
+        );
+        assert!(submission_local_domains("grid_name=x\n").is_empty());
+        let local = submission_local_domains("mail_domain=b.test\n");
+        assert_eq!(
+            recipient_account("Bob@LocalHost", &local).as_deref(),
+            Some("bob")
+        );
+    }
+
+    /// Station #725 over the socket: a refused recipient gets the text, and
+    /// nothing is recorded for it.
+    #[tokio::test]
+    async fn policy_server_refuses_a_recipient_who_has_left() {
+        let db = temp_db();
+        depart(&db, "bob", crate::now_unix() - 1, 7);
+        let sock = db.parent().unwrap().join("policy.sock");
+        let me = unsafe { libc::geteuid() };
+        tokio::spawn(serve_policy(
+            bind_policy_socket(&sock).unwrap(),
+            me,
+            db.clone(),
+            BTreeSet::from(["b.test".to_string()]),
+        ));
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        let requests = "request=smtpd_access_policy\nprotocol_state=RCPT\nqueue_id=\nsasl_username=alice\nrecipient=bob@b.test\n\n\
+                        request=smtpd_access_policy\nprotocol_state=RCPT\nqueue_id=\nsasl_username=alice\nrecipient=carol@b.test\n\n";
+        client.write_all(requests.as_bytes()).await.unwrap();
+        let want = format!("{RECIPIENT_DEPARTED_ACTION}\n\naction=DUNNO\n\n");
+        let mut buf = vec![0u8; 256];
+        let mut got = Vec::new();
+        while got.len() < want.len() {
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(String::from_utf8(got).unwrap(), want);
+    }
+
     #[tokio::test]
     async fn policy_server_refuses_other_uids_unanswered() {
         let db = temp_db();
@@ -784,6 +1018,7 @@ mod tests {
             bind_policy_socket(&sock).unwrap(),
             other,
             db.clone(),
+            BTreeSet::new(),
         ));
         let mut client = UnixStream::connect(&sock).await.unwrap();
         let _ = client
