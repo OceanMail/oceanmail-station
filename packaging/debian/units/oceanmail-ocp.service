@@ -24,7 +24,9 @@ Environment=OCP_OPTS=
 # StateDirectory (0750 oceanmail:oceanmail; whichever service starts first
 # makes it), and nobody else can open the file. OCP_STATE_DB_OPTS= (empty)
 # in /etc/default/oceanmail-ocp turns it off; a --state-db in OCP_OPTS
-# comes later on the command line and wins.
+# comes later on the command line and wins. It goes before --peer-auth, so
+# it can't lower the peer authentication (#278: --peer-auth stays just
+# before $OCP_OPTS).
 Environment="OCP_STATE_DB_OPTS=--state-db /var/lib/oceanmail-station/station.db"
 StateDirectory=oceanmail-station
 StateDirectoryMode=0750
@@ -35,7 +37,7 @@ EnvironmentFile=-/etc/default/oceanmail-ocp
 # version, git hash and mode table; packaging/mercury-pin.txt). A different
 # build fails here, and the journal names what differs.
 ExecStartPre=/usr/bin/oceanmail-ocp mercury-check /usr/bin/mercury
-ExecStart=/usr/bin/oceanmail-ocp station --spool /var/spool/oceanmail/ocp --mycall ${grid_name} --tnc-port ${OCP_TNC_PORT} --peer-auth ${OCP_PEER_AUTH} $OCP_STATE_DB_OPTS $OCP_OPTS
+ExecStart=/usr/bin/oceanmail-ocp station --spool /var/spool/oceanmail/ocp --mycall ${grid_name} --tnc-port ${OCP_TNC_PORT} $OCP_STATE_DB_OPTS --peer-auth ${OCP_PEER_AUTH} $OCP_OPTS
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

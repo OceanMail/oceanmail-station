@@ -195,7 +195,8 @@ fn state_db_without_a_defaults_file_is_the_station_database() {
 
 /// Station #774: the unit and the doctor agree on the default. The unit's
 /// OCP_STATE_DB_OPTS is the one `state_db` falls back to, it comes before
-/// $OCP_OPTS on the ExecStart= line (so a --state-db there wins), and the
+/// --peer-auth and $OCP_OPTS on the ExecStart= line (so a --state-db in
+/// OCP_OPTS wins, and it can't lower the peer authentication), and the
 /// path is the Station's own OCEANMAIL_STATE_DB.
 #[test]
 fn the_link_unit_passes_the_station_database_before_ocp_opts() {
@@ -220,7 +221,12 @@ fn the_link_unit_passes_the_station_database_before_ocp_opts() {
         "{station}"
     );
     let exec = unit.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
-    assert!(exec.ends_with(" $OCP_STATE_DB_OPTS $OCP_OPTS"), "{exec}");
+    // Before --peer-auth, so it can't lower it (the install smoke test,
+    // #278, wants --peer-auth just before $OCP_OPTS).
+    assert!(
+        exec.ends_with(" $OCP_STATE_DB_OPTS --peer-auth ${OCP_PEER_AUTH} $OCP_OPTS"),
+        "{exec}"
+    );
     // The directory: the Station's StateDirectory, the same user, no wider.
     for line in [
         "User=oceanmail",
