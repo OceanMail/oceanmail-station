@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Station #764: a MODEL of grid messages on one shared HF channel, for
+more Stations than Mercury can be run with here (10, 20, 40).
+
+MODEL, not Mercury: every number it prints is labelled MODEL. Its inputs
+are measured on Mercury in S0 (see the report, `check` below compares the
+two at the sizes Mercury was run at):
+- T_FRAME_S: one station message on DATAC16, from the sim's keying;
+- P_DECODE[profile]: the share of station messages decoded with no other
+  frame on air, from the Mercury runs;
+- SENSE_S: how long into a frame a Station needs before Mercury's
+  clear-channel wait holds its own frame back; a frame that starts within
+  SENSE_S of another collides with it;
+- MAX_WAIT_S: Mercury sends anyway after ~10 s of busy channel
+  (docs/TNC.md, BEACONMODE).
+- CAPTURE: the share of frames a receiver still decodes when one other
+  frame it hears overlaps them (fading lets one of two win at times); with
+  m others overlapping, CAPTURE / m. Fitted to the Mercury hidden-Station
+  runs (two senders, no retry).
+
+    model.py answers|discovery|overhead|hidden|check [options]
+"""
+import argparse
+import heapq
+import json
+import random
+
+T_FRAME_S = 3.7
+SENSE_S = 1.0
+MAX_WAIT_S = 10.0
+SLOT_S = 4.8
+P_DECODE = {"good": 1.0, "poor": 0.9}
+CAPTURE = 0.23
+
+
+class Channel:
+    """Frames on one channel heard by everyone in `hears` (all, by
+    default). Each frame: (start, end, sender, payload)."""
+
+    def __init__(self, rng, p_decode, hears=None):
+        self.rng, self.p, self.hears = rng, p_decode, hears
+        self.frames = []
+        self.verdicts = {}
+
+    def audible(self, a, b):
+        return self.hears is None or b in self.hears.get(a, ())
+
+    def busy_for(self, node, t):
+        """End of a frame `node` can sense at time t, else None."""
+        ends = [f[1] for f in self.frames
+                if f[2] != node and self.audible(node, f[2]) and f[0] + SENSE_S <= t < f[1]]
+        return max(ends) if ends else None
+
+    def own_busy(self, node, t):
+        """End of `node`'s own frame that a frame keyed at t would overlap,
+        else None: one modem sends one frame at a time."""
+        ends = [g[1] for g in self.frames if g[2] == node and g[0] < t + T_FRAME_S and t < g[1]]
+        return max(ends) if ends else None
+
+    def send_time(self, node, t):
+        """When Mercury actually keys a frame asked for at t: after the
+        Station's own frames (its queue), then after the clear-channel
+        wait, which starts once the frame is next in its queue."""
+        t_ask = t
+        while True:
+            o = self.own_busy(node, t)
+            if o is not None:
+                t = t_ask = o
+                continue
+            b = self.busy_for(node, t)
+            if b is None or t - t_ask >= MAX_WAIT_S:
+                return t
+            t = min(b + 0.2, t_ask + MAX_WAIT_S)
+
+    def key(self, node, t, payload):
+        f = (t, t + T_FRAME_S, node, payload)
+        self.frames.append(f)
+        return f
+
+    def decoded(self, f, rx):
+        """Does `rx` decode frame f? Asked once frames overlapping f are
+        placed; the verdict is kept, so asking again gives the same answer."""
+        key = (id(f), rx)
+        if key not in self.verdicts:
+            self.verdicts[key] = self._decoded(f, rx)
+        return self.verdicts[key]
+
+    def _decoded(self, f, rx):
+        if f[2] == rx or not self.audible(rx, f[2]):
+            return False
+        others = sum(1 for g in self.frames
+                     if g is not f and g[2] != rx and self.audible(rx, g[2]) and g[0] < f[1] and f[0] < g[1])
+        if others and self.rng.random() >= CAPTURE / others:
+            return False
+        # a station keyed itself during f cannot hear it (half duplex)
+        for g in self.frames:
+            if g[2] == rx and g[0] < f[1] and f[0] < g[1]:
+                return False
+        return self.rng.random() < self.p
+
+
+def answers(n, profile, seed, window=None, limit=600.0):
+    """answers.py's protocol: query, answers in random slots of a window,
+    re-query with the bitmap until all are heard or `limit`."""
+    rng = random.Random(seed)
+    ch = Channel(rng, P_DECODE[profile])
+    window = window or max(2, n)
+    heard, t, rounds = {}, 0.0, 0
+    while len(heard) < n and t < limit:
+        q = ch.key("q0", ch.send_time("q0", t), "Q")
+        asks = []
+        for i in range(1, n + 1):
+            if i in heard or not ch.decoded(q, i):
+                continue
+            asks.append((q[1] + rng.randrange(window) * SLOT_S + rng.uniform(0, 0.4), i))
+        frames = []
+        for ta, i in sorted(asks):
+            frames.append(ch.key(i, ch.send_time(i, ta), "A"))
+        for f in frames:
+            if f[1] <= limit and ch.decoded(f, "q0"):
+                heard.setdefault(f[2], f[1])
+        t = q[0] + 5 + window * SLOT_S + 8
+        rounds += 1
+    return summary(n, heard, rounds, ch, limit)
+
+
+def airtime(ch, horizon):
+    """Air the frames take within [0, horizon)."""
+    return sum(max(0.0, min(f[1], horizon) - f[0]) for f in ch.frames if f[0] < horizon)
+
+
+def summary(n, heard, rounds, ch, horizon):
+    ts = sorted(heard.values())
+    k95 = -(-95 * n // 100)
+    air = airtime(ch, horizon)
+    return {"n": n, "heard": len(heard), "share": round(len(heard) / n, 3),
+            "t95_s": round(ts[k95 - 1], 1) if len(ts) >= k95 else None,
+            "t_all_s": round(ts[-1], 1) if len(ts) == n else None, "rounds": rounds,
+            "frames": len(ch.frames), "airtime_s": round(air, 1)}
+
+
+def discovery(n, profile, seed, mode, period, run_after=600.0):
+    """discovery.py's protocol: n Stations beacon every `period` (+-10 %),
+    a new Station joins after one period; passive listens, active also
+    queries as in answers()."""
+    rng = random.Random(seed)
+    ch = Channel(rng, P_DECODE[profile])
+    end = period + run_after
+    ev = []
+    seq = iter(range(10 ** 9))
+    def push(t, who, kind, f=None):
+        heapq.heappush(ev, (t, next(seq), who, kind, f))
+    for i in range(1, n + 1):
+        t = rng.uniform(0, period)
+        while t < end:
+            push(t, i, "P")
+            t += period * rng.uniform(0.9, 1.1)
+    join = period
+    known = {}
+    if mode == "active":
+        push(join, "j0", "Q")
+    window = max(2, n)
+    def learn(upto):
+        for f in ch.frames:
+            if f[1] <= upto and f[0] >= join and f[2] != "j0" and f[3] in ("P", "A") and f[2] not in known \
+                    and ch.decoded(f, "j0"):
+                known[f[2]] = f[1] - join
+
+    while ev:
+        t, _, who, kind, qf = heapq.heappop(ev)
+        if t >= end:
+            break
+        if kind == "Q?":
+            # j0 re-queries, with the bitmap of what it has heard, if anyone is missing
+            learn(t)
+            if len(known) < n:
+                push(t, "j0", "Q")
+            continue
+        if kind == "Qrx":
+            # Decided at the query's end, once every frame that overlaps it
+            # is on the channel (Stations that key during it miss it).
+            for i in range(1, n + 1):
+                if i not in known and ch.decoded(qf, i):
+                    push(qf[1] + rng.randrange(window) * SLOT_S + rng.uniform(0, 0.4), i, "A")
+            continue
+        f = ch.key(who, ch.send_time(who, t), kind)
+        if kind == "Q":
+            push(f[1], "j0", "Qrx", f)
+            push(f[0] + 5 + window * SLOT_S + 8, "j0", "Q?")
+    learn(end)
+    res = summary(n, known, 0, ch, end)
+    grid_air = airtime(ch, end)
+    res.update(mode=mode, period_s=period, grid_airtime_share=round(grid_air / end, 4))
+    return res
+
+
+def overhead(n, period, answers_air=0.0, horizon=3600.0):
+    """Share of channel time presence messages take: n frames per period,
+    plus any answer traffic per hour."""
+    return round((n * T_FRAME_S * horizon / period + answers_air) / horizon, 4)
+
+
+def hidden(k, profile, seed, trials, retries, spread=2.0, timeout=12.0):
+    """hidden.py's protocol: k senders that cannot hear each other, one
+    receiver r0 that answers each message it decodes with a receipt; a
+    sender with no receipt tries again after `timeout` plus a random
+    backoff of 0..3 slots, at most `retries` more times."""
+    rng = random.Random(seed)
+    hs = ["h%d" % i for i in range(1, k + 1)]
+    hears = {"r0": set(hs)}
+    for h in hs:
+        hears[h] = {"r0"}
+    ch = Channel(rng, P_DECODE[profile], hears)
+    ok = first = tx = 0
+    t = 0.0
+    for _ in range(trials):
+        nxt = {h: (t + rng.uniform(0, spread), 1) for h in hs}
+        while nxt:
+            batch = sorted((ta, h, n_try) for h, (ta, n_try) in nxt.items())
+            nxt = {}
+            sent = []
+            for ta, h, n_try in batch:
+                sent.append((ch.key(h, ch.send_time(h, ta), "M"), h, n_try))
+                tx += 1
+            rcpts = []
+            # r0 decides each message in the order they end; a receipt it
+            # keys before a later message ends can cost it that message.
+            for f, h, n_try in sorted(sent, key=lambda x: x[0][1]):
+                if ch.decoded(f, "r0"):
+                    rcpts.append((ch.key("r0", ch.send_time("r0", f[1]), "K"), f, h, n_try))
+            got = set()
+            for kf, f, h, n_try in rcpts:
+                if ch.decoded(kf, h):
+                    got.add(h)
+                    ok += 1
+                    first += n_try == 1
+            for f, h, n_try in sent:
+                if h not in got and n_try <= retries:
+                    nxt[h] = (f[0] + timeout + rng.randrange(4) * SLOT_S, n_try + 1)
+        t = max(f[1] for f in ch.frames) + 4
+    m = trials * k
+    return {"senders": k, "retries": retries, "messages": m, "delivered_share": round(ok / m, 3),
+            "first_try_share": round(first / m, 3), "transmissions": tx}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("what", choices=["answers", "discovery", "hidden"])
+    p.add_argument("--n", type=int, nargs="+", default=[5, 10, 20, 40])
+    p.add_argument("--profile", default="good")
+    p.add_argument("--seeds", type=int, default=200)
+    p.add_argument("--mode", default="active")
+    p.add_argument("--period", type=float, default=300.0)
+    p.add_argument("--retries", type=int, default=0)
+    a = p.parse_args()
+    for n in a.n:
+        rs = []
+        for s in range(1, a.seeds + 1):
+            if a.what == "answers":
+                rs.append(answers(n, a.profile, s))
+            elif a.what == "discovery":
+                rs.append(discovery(n, a.profile, s, a.mode, a.period))
+            else:
+                rs.append(hidden(n, a.profile, s, 20, a.retries))
+        if a.what == "hidden":
+            met = sum(1 for r in rs if r["delivered_share"] >= 0.99)
+        else:
+            met = sum(1 for r in rs if r.get("t95_s") is not None and r["t95_s"] <= 600 and r["share"] >= 0.95)
+        print(json.dumps({"MODEL": True, "what": a.what, "n": n, "profile": a.profile, "seeds": a.seeds,
+                          "mode": a.mode if a.what == "discovery" else None,
+                          "period_s": a.period if a.what == "discovery" else None,
+                          "retries": a.retries if a.what == "hidden" else None,
+                          "runs_meeting_limit": round(met / len(rs), 3), "first_run": rs[0], "agg": agg(rs)}))
+
+
+def agg(rs):
+    out = {}
+    for k in rs[0]:
+        v = [r[k] for r in rs if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)]
+        if v:
+            v.sort()
+            # Times are over the runs that got there ("count" of "runs"):
+            # conditional on completion, not over all runs.
+            out[k] = {"mean": round(sum(v) / len(v), 3), "p95": v[int(0.95 * (len(v) - 1))], "max": v[-1],
+                      "count": len(v), "runs": len(rs)}
+    return out
+
+
+if __name__ == "__main__":
+    main()
