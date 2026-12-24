@@ -289,7 +289,7 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
 
     // Console code carries the CA fingerprint the device must pin.
     let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
-        .args(["start", "--permission", "station_status_read", "--state-db"])
+        .args(["start", "--state-db"])
         .arg(s.root.join("station.db"))
         .output()
         .unwrap();
@@ -303,6 +303,7 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
         Some(json!({"code": code["code"], "public_key": hexs(key.verifying_key().as_bytes()), "label": "Crew phone"}))).await.unwrap();
     assert_eq!(status, 201);
     let id = dev["device_id"].as_str().unwrap().to_string();
+    console_approve(&s, &id, "station_status_read");
     let (_, ch) = https(
         &s,
         &ca,
@@ -368,7 +369,7 @@ async fn tls_pair_and_login(
     key: &SigningKey,
 ) -> (String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
-        .args(["start", "--permission", permission, "--state-db"])
+        .args(["start", "--state-db"])
         .arg(s.root.join("station.db"))
         .output()
         .unwrap();
@@ -379,6 +380,7 @@ async fn tls_pair_and_login(
         .unwrap();
     assert_eq!(status, 201);
     let id = dev["device_id"].as_str().unwrap().to_string();
+    console_approve(s, &id, permission);
     let path = format!("/api/v1/devices/{id}/challenge");
     let (_, ch) = https(s, ca, "POST", &path, None, None).await.unwrap();
     let ch_hex = ch["challenge"].as_str().unwrap().to_string();
@@ -479,6 +481,14 @@ async fn crew_device_on_lan_reaches_no_management_route() {
             Some(json!({"permissions": []})),
         ),
         ("POST", format!("/api/v1/devices/{admin_id}/revoke"), None),
+        // Station #769: the approval routes are admin-only on LAN too.
+        ("GET", "/api/v1/devices/waiting".to_string(), None),
+        (
+            "POST",
+            format!("/api/v1/devices/{crew_id}/approve"),
+            Some(escalate.clone()),
+        ),
+        ("POST", format!("/api/v1/devices/{crew_id}/refuse"), None),
         ("GET", "/api/v1/accounts/departure-policy".to_string(), None),
         ("GET", "/api/v1/accounts/purge-warnings".to_string(), None),
         (
@@ -507,6 +517,16 @@ async fn crew_device_on_lan_reaches_no_management_route() {
             .await
             .unwrap();
         assert_eq!(status, 403, "{method} {path} for a crew device on LAN");
+    }
+    // Station #769: only the loopback listener is the Station's display. On
+    // LAN a request without sign-in makes, reads and cancels no code.
+    for (method, path, body) in [
+        ("POST", "/api/v1/devices/pairings", Some(json!({}))),
+        ("GET", "/api/v1/devices/pairings/any-id", None),
+        ("DELETE", "/api/v1/devices/pairings/any-id", None),
+    ] {
+        let (status, _) = https(&s, &ca, method, path, None, body).await.unwrap();
+        assert_eq!(status, 401, "{method} {path} without sign-in on LAN");
     }
     // Station #137: the holder's own departure routes are routed and need
     // the account's own grant; neither device has one for alice, and
@@ -717,4 +737,26 @@ fn bad_tls_configuration_fails_startup() {
         assert!(!status.success(), "SANs {sans:?} must fail startup");
     }
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Approve a waiting device from the console (station #769: a code carries
+/// no permissions).
+fn console_approve(s: &Station, device_id: &str, permission: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
+        .args([
+            "approve",
+            "--device-id",
+            device_id,
+            "--permission",
+            permission,
+        ])
+        .arg("--state-db")
+        .arg(s.root.join("station.db"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

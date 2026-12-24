@@ -5,9 +5,15 @@
 //! device. It never prints or stores a device secret: devices keep their
 //! private keys, and only a SHA-256 of each pairing code is stored.
 //!
-//!   oceanmail-device-pairing start [--permission P]... [--state-db PATH] [--tls-dir PATH]
+//!   oceanmail-device-pairing start [--state-db PATH] [--tls-dir PATH]
+//!   oceanmail-device-pairing waiting [--state-db PATH]   (devices waiting for approval)
+//!   oceanmail-device-pairing approve --device-id ID [--permission P]... [--state-db PATH]
+//!   oceanmail-device-pairing refuse --device-id ID [--state-db PATH]
 //!   oceanmail-device-pairing list [--state-db PATH]   (devices with key fingerprints)
 //!   oceanmail-device-pairing revoke --device-id ID [--state-db PATH]
+//!
+//! A code carries no permissions (station #769): the device pairs, asks for
+//! access and waits; `approve` sets its permissions.
 //!
 //! Without --state-db or OCEANMAIL_STATE_DB it uses the packaged Station's
 //! database (/var/lib/oceanmail-station/station.db) when that exists. It never
@@ -15,12 +21,17 @@
 //! rejected by the running Station. Run it as the database's owner (the
 //! `oceanmail` service user on a packaged Station), e.g. for the first
 //! administrator device
-//! `runuser -u oceanmail -- oceanmail-device-pairing start --permission station_admin`.
+//! `runuser -u oceanmail -- oceanmail-device-pairing start`, then, once the
+//! device has paired, `waiting` and
+//! `approve --device-id ID --permission station_admin`.
 use oceanmail_station::lan_tls::default_tls_dir;
 use oceanmail_station::{
     auth::StationPermission,
     default_state_db_path,
-    devices::{create_pairing_code, list_devices_with_fingerprints, revoke_device},
+    devices::{
+        approve_device, create_pairing_code, list_devices_with_fingerprints, list_waiting_devices,
+        refuse_device, revoke_device, CodeError, PairingLimits, MAX_PENDING_PAIRING_CODES,
+    },
     lan_tls::ca_fingerprint,
     now_unix, AnyError,
 };
@@ -86,7 +97,7 @@ fn check_db_as(path: &Path, euid: u32) -> Result<(), AnyError> {
 fn usage() -> AnyError {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: oceanmail-device-pairing start [--permission P]... | list | revoke --device-id ID  [--state-db PATH]",
+        "usage: oceanmail-device-pairing start | waiting | approve --device-id ID [--permission P]... | refuse --device-id ID | list | revoke --device-id ID  [--state-db PATH]",
     )
     .into()
 }
@@ -115,10 +126,24 @@ fn main() -> Result<(), AnyError> {
         index += 2;
     }
     check_db(&db_path)?;
+    let limits =
+        PairingLimits::from_env().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     match args.first().map(String::as_str) {
-        Some("start") if device_id.is_none() => {
+        Some("start") if device_id.is_none() && permissions.is_empty() => {
             let mut code =
-                create_pairing_code(&db_path, &permissions, "station-console", now_unix())?;
+                match create_pairing_code(&db_path, "station-console", now_unix(), limits) {
+                    Ok(code) => code,
+                    Err(CodeError::Busy) => {
+                        return Err(io::Error::other(format!(
+                            "{MAX_PENDING_PAIRING_CODES} pairing codes are already pending; \
+                         use or cancel one, or wait for one to expire"
+                        ))
+                        .into())
+                    }
+                    Err(CodeError::Storage) => {
+                        return Err(io::Error::other("could not store the pairing code").into())
+                    }
+                };
             let tls_dir = tls_dir.unwrap_or_else(|| default_tls_dir(&db_path));
             code.ca_sha256 = ca_fingerprint(&tls_dir)?;
             println!("{}", serde_json::to_string(&code)?);
@@ -129,6 +154,37 @@ fn main() -> Result<(), AnyError> {
             println!(
                 "{}",
                 serde_json::to_string(&list_devices_with_fingerprints(&db_path)?)?
+            );
+        }
+        Some("waiting") if permissions.is_empty() && device_id.is_none() => {
+            println!(
+                "{}",
+                serde_json::to_string(&list_waiting_devices(&db_path, limits, now_unix())?)?
+            );
+        }
+        Some("approve") => {
+            // The permissions named here, and only those: a device's request
+            // grants nothing, and `station_admin` only when named.
+            let id = device_id.ok_or_else(usage)?;
+            let approved = approve_device(
+                &db_path,
+                &id,
+                &permissions,
+                "station-console",
+                limits,
+                now_unix(),
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({ "device_id": id, "approved": approved })
+            );
+        }
+        Some("refuse") if permissions.is_empty() => {
+            let id = device_id.ok_or_else(usage)?;
+            let refused = refuse_device(&db_path, &id, "station-console", now_unix())?;
+            println!(
+                "{}",
+                serde_json::json!({ "device_id": id, "refused": refused })
             );
         }
         Some("revoke") if permissions.is_empty() => {

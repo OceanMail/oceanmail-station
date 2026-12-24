@@ -164,6 +164,16 @@ fn console(station: &Station, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// Approve a waiting device from the console with exactly these permissions
+/// (station #769: a code carries none).
+fn approve(station: &Station, device_id: &str, permissions: &[&str]) {
+    let mut args = vec!["approve", "--device-id", device_id];
+    for permission in permissions {
+        args.extend(["--permission", permission]);
+    }
+    assert_eq!(console(station, &args)["approved"], true);
+}
+
 fn pair(station: &Station, code: &str, key: &SigningKey, label: &str) -> (u16, Value) {
     let public = key
         .verifying_key()
@@ -213,6 +223,89 @@ fn login(station: &Station, device_id: &str, key: &SigningKey, station_id: &str)
     (status == 200).then(|| tok["access_token"].as_str().unwrap().to_string())
 }
 
+/// Station #769: "Pair device" on the Station's own display (the loopback
+/// listener, no sign-in) makes a code, shows the device's name beside it once
+/// it pairs, and can cancel a code. The waiting device can withdraw itself.
+#[test]
+fn the_station_display_makes_codes_without_sign_in() {
+    let s = start();
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let make = || {
+        let (status, code) = request(
+            &s,
+            "POST",
+            "/api/v1/devices/pairings",
+            None,
+            Some(json!({})),
+        )
+        .unwrap();
+        assert_eq!(status, 201, "{code}");
+        code
+    };
+    let (first, second) = (make(), make());
+    let status_of = |code: &Value| {
+        let path = format!(
+            "/api/v1/devices/pairings/{}",
+            code["pairing_id"].as_str().unwrap()
+        );
+        request(&s, "GET", &path, None, None).unwrap()
+    };
+    assert_eq!(status_of(&first).1["state"], "waiting_for_device");
+    // A code names no permissions, and a request that names some is refused.
+    let (status, _) = request(
+        &s,
+        "POST",
+        "/api/v1/devices/pairings",
+        None,
+        Some(json!({"permissions": ["station_admin"]})),
+    )
+    .unwrap();
+    assert_eq!(status, 422);
+
+    let key = SigningKey::from_bytes(&[40; 32]);
+    let (status, dev) = pair(&s, first["code"].as_str().unwrap(), &key, "Bosun phone");
+    assert_eq!(status, 201, "{dev}");
+    let (status, shown) = status_of(&first);
+    assert_eq!(status, 200);
+    assert_eq!(shown["state"], "paired");
+    assert_eq!(shown["device_label"], "Bosun phone");
+    let listed = console(&s, &["list"]);
+    assert_eq!(listed[0]["pairing"]["code_created_by"], "station-display");
+
+    // Cancel the second code: it pairs nothing.
+    let path = format!(
+        "/api/v1/devices/pairings/{}",
+        second["pairing_id"].as_str().unwrap()
+    );
+    assert_eq!(request(&s, "DELETE", &path, None, None).unwrap().0, 200);
+    assert_eq!(request(&s, "DELETE", &path, None, None).unwrap().0, 404);
+    assert_eq!(status_of(&second).1["state"], "cancelled");
+    let (status, _) = pair(
+        &s,
+        second["code"].as_str().unwrap(),
+        &SigningKey::from_bytes(&[41; 32]),
+        "x",
+    );
+    assert_eq!(status, 403);
+
+    // The waiting device withdraws: its pairing is gone.
+    let id = dev["device_id"].as_str().unwrap().to_string();
+    let token = login(&s, &id, &key, &station_id).unwrap();
+    let (status, _) = request(&s, "DELETE", "/api/v1/pairing/request", Some(&token), None).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(
+        request(&s, "GET", "/api/v1/pairing/request", Some(&token), None)
+            .unwrap()
+            .0,
+        401
+    );
+    assert!(console(&s, &["list"]).as_array().unwrap().is_empty());
+    assert!(login(&s, &id, &key, &station_id).is_none());
+}
+
 #[test]
 fn console_bootstrap_admin_pairs_crew_device_and_revocation_is_immediate() {
     let s = start();
@@ -222,7 +315,7 @@ fn console_bootstrap_admin_pairs_crew_device_and_revocation_is_immediate() {
         .to_string();
 
     // Console bootstraps the first admin device.
-    let code = console(&s, &["start", "--permission", "station_admin"]);
+    let code = console(&s, &["start"]);
     let admin_key = SigningKey::from_bytes(&[1; 32]);
     let (status, admin) = pair(
         &s,
@@ -232,6 +325,7 @@ fn console_bootstrap_admin_pairs_crew_device_and_revocation_is_immediate() {
     );
     assert_eq!(status, 201);
     let admin_id = admin["device_id"].as_str().unwrap().to_string();
+    approve(&s, &admin_id, &["station_admin"]);
     // Code is single use.
     assert_eq!(
         pair(
@@ -268,7 +362,7 @@ fn console_bootstrap_admin_pairs_crew_device_and_revocation_is_immediate() {
         64 + 15
     );
 
-    // Admin creates a code for a crew phone; no permissions by default.
+    // Admin creates a code for a crew phone; a code carries no permissions.
     let (status, crew_code) = request(
         &s,
         "POST",
@@ -287,43 +381,85 @@ fn console_bootstrap_admin_pairs_crew_device_and_revocation_is_immediate() {
     );
     assert_eq!(status, 201);
     assert_eq!(crew["permissions"], json!([]));
+    assert_eq!(crew["state"], "waiting_for_approval");
     let crew_id = crew["device_id"].as_str().unwrap().to_string();
     let crew_token = login(&s, &crew_id, &crew_key, &station_id).unwrap();
 
     // Wrong key cannot log in as the crew device.
     assert!(login(&s, &crew_id, &SigningKey::from_bytes(&[3; 32]), &station_id).is_none());
 
-    // No permission yet: status read is forbidden; admin routes too.
+    // Station #769: while it waits, every route but its own request refuses
+    // it, the admin routes and the code route included.
+    for (method, path) in [
+        ("GET", "/api/v1/link"),
+        ("GET", "/api/v1/devices"),
+        ("POST", "/api/v1/devices/pairings"),
+        ("GET", "/api/v1/devices/waiting"),
+    ] {
+        let body = (method == "POST").then(|| json!({}));
+        assert_eq!(
+            request(&s, method, path, Some(&crew_token), body)
+                .unwrap()
+                .0,
+            401,
+            "{method} {path}"
+        );
+    }
+    // It asks for status read, and can change its request.
+    let (status, own) = request(
+        &s,
+        "GET",
+        "/api/v1/pairing/request",
+        Some(&crew_token),
+        None,
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(own["state"], "waiting_for_approval");
+    assert_eq!(own["requested_permissions"], json!([]));
+    for asked in [json!(["station_admin"]), json!(["station_status_read"])] {
+        let (status, own) = request(
+            &s,
+            "PUT",
+            "/api/v1/pairing/request",
+            Some(&crew_token),
+            Some(json!({ "permissions": asked })),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{own}");
+        assert_eq!(own["requested_permissions"], asked);
+    }
+    // Its own request grants nothing: the PUT above did not let it in.
     assert_eq!(
         request(&s, "GET", "/api/v1/link", Some(&crew_token), None)
             .unwrap()
             .0,
-        403
-    );
-    assert_eq!(
-        request(&s, "GET", "/api/v1/devices", Some(&crew_token), None)
-            .unwrap()
-            .0,
-        403
-    );
-    assert_eq!(
-        request(
-            &s,
-            "POST",
-            "/api/v1/devices/pairings",
-            Some(&crew_token),
-            Some(json!({}))
-        )
-        .unwrap()
-        .0,
-        403
+        401
     );
 
-    // Admin grants status read: effective on the next request.
+    // The admin sees it waiting, with its name and request, and approves it
+    // with status read only: effective on the next request.
+    let (status, waiting) = request(
+        &s,
+        "GET",
+        "/api/v1/devices/waiting",
+        Some(&admin_token),
+        None,
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+    let waiting = waiting["devices"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0]["device_id"], crew_id.as_str());
+    assert_eq!(waiting[0]["label"], "Crew phone");
+    assert_eq!(
+        waiting[0]["requested_permissions"],
+        json!(["station_status_read"])
+    );
     let (status, _) = request(
         &s,
-        "PUT",
-        &format!("/api/v1/devices/{crew_id}/permissions"),
+        "POST",
+        &format!("/api/v1/devices/{crew_id}/approve"),
         Some(&admin_token),
         Some(json!({"permissions": ["station_status_read"]})),
     )
@@ -334,6 +470,25 @@ fn console_bootstrap_admin_pairs_crew_device_and_revocation_is_immediate() {
             .unwrap()
             .0,
         200
+    );
+    // Approved: its waiting routes and the admin routes refuse it now.
+    assert_eq!(
+        request(
+            &s,
+            "GET",
+            "/api/v1/pairing/request",
+            Some(&crew_token),
+            None
+        )
+        .unwrap()
+        .0,
+        401
+    );
+    assert_eq!(
+        request(&s, "GET", "/api/v1/devices", Some(&crew_token), None)
+            .unwrap()
+            .0,
+        403
     );
 
     // Listing shows public material only.
@@ -380,11 +535,12 @@ fn tokens_do_not_survive_restart() {
         .as_str()
         .unwrap()
         .to_string();
-    let code = console(&s, &["start", "--permission", "station_status_read"]);
+    let code = console(&s, &["start"]);
     let key = SigningKey::from_bytes(&[5; 32]);
     let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Nav tablet");
     assert_eq!(status, 201, "{dev}");
     let id = dev["device_id"].as_str().unwrap().to_string();
+    approve(&s, &id, &["station_status_read"]);
     let token = login(&s, &id, &key, &station_id).unwrap();
     assert_eq!(
         request(&s, "GET", "/api/v1/link", Some(&token), None)
@@ -452,11 +608,12 @@ fn admin_device_list_shows_key_fingerprint_and_pairing_source() {
         .as_str()
         .unwrap()
         .to_string();
-    let code = console(&s, &["start", "--permission", "station_admin"]);
+    let code = console(&s, &["start"]);
     let admin_key = SigningKey::from_bytes(&[11; 32]);
     let (status, admin) = pair(&s, code["code"].as_str().unwrap(), &admin_key, "Admin");
     assert_eq!(status, 201);
     let admin_id = admin["device_id"].as_str().unwrap().to_string();
+    approve(&s, &admin_id, &["station_admin"]);
     let admin_token = login(&s, &admin_id, &admin_key, &station_id).unwrap();
 
     // The crew code comes from the admin API, so the record names the admin.
@@ -514,11 +671,12 @@ fn admin_device_list_keeps_devices_paired_before_141_and_with_bad_permissions() 
         .as_str()
         .unwrap()
         .to_string();
-    let code = console(&s, &["start", "--permission", "station_admin"]);
+    let code = console(&s, &["start"]);
     let admin_key = SigningKey::from_bytes(&[13; 32]);
     let (status, admin) = pair(&s, code["code"].as_str().unwrap(), &admin_key, "Admin");
     assert_eq!(status, 201, "{admin}");
     let admin_id = admin["device_id"].as_str().unwrap().to_string();
+    approve(&s, &admin_id, &["station_admin"]);
     let admin_token = login(&s, &admin_id, &admin_key, &station_id).unwrap();
 
     // A device row from before #141 (no recorded source) whose permissions
@@ -612,6 +770,7 @@ fn account_grant_needs_the_account_holders_own_mail_credential() {
     let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Alice phone");
     assert_eq!(status, 201);
     let device_id = dev["device_id"].as_str().unwrap().to_string();
+    approve(&s, &device_id, &[]);
     let token = login(&s, &device_id, &key, &station_id).unwrap();
     let account_ctx = |token: &str| {
         request(
@@ -698,6 +857,7 @@ fn revoking_a_device_deletes_its_account_grants() {
     let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Alice tablet");
     assert_eq!(status, 201);
     let device_id = dev["device_id"].as_str().unwrap().to_string();
+    approve(&s, &device_id, &[]);
     let token = login(&s, &device_id, &key, &station_id).unwrap();
     let (status, _) = request(
         &s,
@@ -739,6 +899,7 @@ fn account_grants_are_unavailable_without_a_mail_store() {
     let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "phone");
     assert_eq!(status, 201, "{dev}");
     let device_id = dev["device_id"].as_str().unwrap().to_string();
+    approve(&s, &device_id, &[]);
     let token = login(&s, &device_id, &key, &station_id).unwrap();
     let (status, body) = request(
         &s,
@@ -767,6 +928,7 @@ fn account_holder_lists_and_removes_any_device_granted_to_their_account() {
         let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, label);
         assert_eq!(status, 201);
         let id = dev["device_id"].as_str().unwrap().to_string();
+        approve(&s, &id, &[]);
         let token = login(&s, &id, &key, &station_id).unwrap();
         let (status, _) = request(
             &s,
@@ -1013,15 +1175,7 @@ fn console_start_prints_a_code_and_the_ca_fingerprint() {
     )
     .unwrap();
 
-    let output = run_console(&[
-        "start",
-        "--permission",
-        "station_status_read",
-        "--permission",
-        "station_status_read",
-        "--state-db",
-        state_db.to_str().unwrap(),
-    ]);
+    let output = run_console(&["start", "--state-db", state_db.to_str().unwrap()]);
     assert!(
         output.status.success(),
         "{}",
@@ -1031,7 +1185,10 @@ fn console_start_prints_a_code_and_the_ca_fingerprint() {
     let shown = code["code"].as_str().unwrap();
     let normalized = oceanmail_station::devices::normalize_code(shown).expect("valid code");
     assert_eq!(shown.len(), normalized.len() + 1, "shown as XXXXX-XXXXX");
-    assert_eq!(code["permissions"], json!(["station_status_read"]));
+    assert!(
+        code.get("permissions").is_none(),
+        "a code carries no permissions"
+    );
     assert!(code["expires_at_unix"].as_i64().unwrap() > 0);
     assert_eq!(code["ca_sha256"], hexs(&sha2::Sha256::digest(&ca_der)));
 
@@ -1067,7 +1224,6 @@ fn console_start_prints_a_code_and_the_ca_fingerprint() {
     assert!(output.status.success());
     let code: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(code["ca_sha256"], Value::Null);
-    assert_eq!(code["permissions"], json!([]));
 }
 
 /// #316: a device that links an account the default way can use the
@@ -1086,6 +1242,7 @@ fn default_account_grant_reaches_the_approval_api() {
         let (status, dev) = pair(&s, code["code"].as_str().unwrap(), &key, "Alice phone");
         assert_eq!(status, 201, "{dev}");
         let device_id = dev["device_id"].as_str().unwrap().to_string();
+        approve(&s, &device_id, &[]);
         let token = login(&s, &device_id, &key, &station_id).unwrap();
         let mut body = json!({"account": "alice", "password": "pw"});
         if let Some(permissions) = permissions {
