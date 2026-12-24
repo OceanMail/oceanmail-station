@@ -10,7 +10,7 @@
 
 use super::session::{LinkProgress, LinkSignals, TxTime};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     io,
     net::Ipv4Addr,
@@ -75,8 +75,8 @@ struct PttState {
     seen: bool,
     /// When the open keydown began.
     keyed_since: Option<Instant>,
-    /// Closed keydowns in this count.
-    tx: Duration,
+    /// Closed keydowns in this count, in total and per UTC day.
+    tx: Keyed,
     /// `PTT ON` lines, and `PTT OFF` lines without one, in this count.
     keydowns: u32,
     /// The count when the link last reported `DISCONNECTED`, while no
@@ -85,7 +85,7 @@ struct PttState {
     /// Lines read after it (the next call's ACCEPT can arrive in the same
     /// read) are counted on top, and [`PttState::restart_after_teardown`]
     /// keeps only those.
-    at_disconnect: Option<(Duration, u32, bool)>,
+    at_disconnect: Option<(Keyed, u32, bool)>,
     /// `CONNECTED` lines read on this control connection: names the link a
     /// session runs on (see [`PttMeter::link`]).
     link: u64,
@@ -94,6 +94,92 @@ struct PttState {
     /// its figure here, whatever was read after it, and its teardown
     /// subtracts it.
     ended: VecDeque<Ended>,
+    /// The host's wall clock (Unix ms) at an [`Instant`]: the last line
+    /// read, so the UTC day of a keydown is the one it was keyed on
+    /// (station #755). `None`: the wall clock now.
+    wall: Option<(Instant, i64)>,
+}
+
+/// Milliseconds in a UTC day.
+const DAY_MS: i64 = 86_400_000;
+
+/// Time keyed (station #713), and the same time per UTC day it was keyed
+/// on (station #755): a keydown across midnight is split at it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Keyed {
+    total: Duration,
+    days: BTreeMap<i64, Duration>,
+}
+
+impl Keyed {
+    /// Add a keydown of `d` that ended at `end_ms` (Unix ms).
+    fn add(&mut self, d: Duration, end_ms: i64) {
+        self.total += d;
+        for (day, part) in split_days(end_ms, d) {
+            *self.days.entry(day).or_default() += part;
+        }
+    }
+
+    /// Take away `earlier`, a count this one grew from.
+    fn sub(&mut self, earlier: &Keyed) {
+        self.total = self.total.saturating_sub(earlier.total);
+        for (day, part) in &earlier.days {
+            if let Some(v) = self.days.get_mut(day) {
+                *v = v.saturating_sub(*part);
+            }
+        }
+        self.days.retain(|_, v| !v.is_zero());
+    }
+
+    fn ms(&self) -> u64 {
+        u64::try_from(self.total.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Milliseconds per UTC day, oldest first, adding up to [`Self::ms`]
+    /// exactly: the last day takes what rounding left over.
+    fn day_ms(&self) -> Vec<(i64, u64)> {
+        let total = self.ms();
+        let mut sum = 0u64;
+        let n = self.days.len();
+        let mut out = Vec::with_capacity(n);
+        for (i, (day, d)) in self.days.iter().enumerate() {
+            let left = total - sum;
+            let ms = if i + 1 == n {
+                left
+            } else {
+                u64::try_from(d.as_millis()).unwrap_or(u64::MAX).min(left)
+            };
+            sum += ms;
+            out.push((*day, ms));
+        }
+        out
+    }
+}
+
+/// `d`, which ended at `end_ms` (Unix ms), per UTC day, newest first. A
+/// part belongs to the day it started in, so one ending at midnight
+/// exactly is all on the day before.
+fn split_days(end_ms: i64, d: Duration) -> Vec<(i64, Duration)> {
+    let mut out = Vec::new();
+    let mut left = d;
+    let mut end = end_ms;
+    while !left.is_zero() {
+        let day = end.saturating_sub(1).div_euclid(DAY_MS);
+        let start = day.saturating_mul(DAY_MS);
+        let room = Duration::from_millis(u64::try_from(end - start).unwrap_or(0));
+        let part = if room.is_zero() { left } else { left.min(room) };
+        out.push((day, part));
+        left -= part;
+        end = start;
+    }
+    out
+}
+
+/// The host's wall clock, Unix ms.
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// How many links' `DISCONNECTED` counts [`PttState`] keeps. Only calls
@@ -104,7 +190,7 @@ const ENDED_KEPT: usize = 8;
 #[derive(Debug)]
 struct Ended {
     link: u64,
-    tx: Duration,
+    tx: Keyed,
     keydowns: u32,
     seen: bool,
     /// The session's teardown has not yet subtracted it, and no restart
@@ -114,12 +200,27 @@ struct Ended {
 
 impl Ended {
     fn tx_time(&self) -> TxTime {
-        TxTime {
-            tx_ms: self
-                .seen
-                .then(|| u64::try_from(self.tx.as_millis()).unwrap_or(u64::MAX)),
-            keydowns: self.keydowns,
-        }
+        tx_time(&self.tx, self.keydowns, self.seen)
+    }
+}
+
+/// The reading of a count: `tx_ms` only once a PTT line was seen.
+fn tx_time(tx: &Keyed, keydowns: u32, seen: bool) -> TxTime {
+    TxTime {
+        tx_ms: seen.then(|| tx.ms()),
+        keydowns,
+    }
+}
+
+/// [`TxTime::tx_ms`] per UTC day it was keyed on, oldest first, adding up
+/// to it exactly; empty when it is `None` (station #755).
+pub type TxDays = Vec<(i64, u64)>;
+
+fn tx_days(tx: &Keyed, seen: bool) -> TxDays {
+    if seen {
+        tx.day_ms()
+    } else {
+        Vec::new()
     }
 }
 
@@ -127,7 +228,7 @@ impl PttState {
     /// Start a new count.
     fn restart(&mut self) {
         self.keyed_since = None;
-        self.tx = Duration::ZERO;
+        self.tx = Keyed::default();
         self.keydowns = 0;
         self.at_disconnect = None;
         for e in &mut self.ended {
@@ -146,22 +247,26 @@ impl PttState {
             self.restart();
             return;
         };
-        let (tx, keydowns) = (self.ended[i].tx, self.ended[i].keydowns);
+        let (tx, keydowns) = (self.ended[i].tx.clone(), self.ended[i].keydowns);
         for e in self.ended.iter_mut().take(i + 1) {
             e.boundary = false;
         }
         let later = self.ended.len() > i + 1;
         for e in self.ended.iter_mut().skip(i + 1) {
-            e.tx = e.tx.saturating_sub(tx);
+            e.tx.sub(&tx);
             e.keydowns = e.keydowns.saturating_sub(keydowns);
         }
-        self.tx = self.tx.saturating_sub(tx);
+        self.tx.sub(&tx);
         self.keydowns = self.keydowns.saturating_sub(keydowns);
         // A later call's frozen reading stays, less this session's count.
         self.at_disconnect = self
             .at_disconnect
+            .take()
             .filter(|_| later)
-            .map(|(t, k, seen)| (t.saturating_sub(tx), k.saturating_sub(keydowns), seen));
+            .map(|(mut t, k, seen)| {
+                t.sub(&tx);
+                (t, k.saturating_sub(keydowns), seen)
+            });
     }
 
     /// A command we sent to the TNC.
@@ -192,7 +297,10 @@ impl PttState {
             "PTT OFF" => {
                 self.seen = true;
                 match self.keyed_since.take() {
-                    Some(t) => self.tx += now.saturating_duration_since(t),
+                    Some(t) => {
+                        let wall = self.wall_ms(now);
+                        self.tx.add(now.saturating_duration_since(t), wall);
+                    }
                     None => {
                         self.keydowns = self.keydowns.saturating_add(1);
                         eprintln!(
@@ -205,7 +313,7 @@ impl PttState {
             }
             "DISCONNECTED" => {
                 self.close(now);
-                self.at_disconnect = Some((self.tx, self.keydowns, self.seen));
+                self.at_disconnect = Some((self.tx.clone(), self.keydowns, self.seen));
                 // A second DISCONNECTED on one link (no CONNECTED between)
                 // replaces the first, as the later end of that link.
                 let link = self.link;
@@ -215,7 +323,7 @@ impl PttState {
                 }
                 self.ended.push_back(Ended {
                     link,
-                    tx: self.tx,
+                    tx: self.tx.clone(),
                     keydowns: self.keydowns,
                     seen: self.seen,
                     boundary: true,
@@ -232,29 +340,48 @@ impl PttState {
     /// Close an open keydown at `now`.
     fn close(&mut self, now: Instant) {
         if let Some(t) = self.keyed_since.take() {
-            self.tx += now.saturating_duration_since(t);
+            let wall = self.wall_ms(now);
+            self.tx.add(now.saturating_duration_since(t), wall);
+        }
+    }
+
+    /// The wall clock (Unix ms) at `now`, from the last line's reading.
+    fn wall_ms(&self, now: Instant) -> i64 {
+        let Some((at, ms)) = self.wall else {
+            return wall_now_ms();
+        };
+        let ms_of = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+        if now >= at {
+            ms.saturating_add(ms_of(now - at))
+        } else {
+            ms.saturating_sub(ms_of(at - now))
         }
     }
 
     /// The count so far, with an open keydown counted up to `now`. After
     /// a `DISCONNECTED` with no `CONNECTED` since, the count at that
     /// `DISCONNECTED`.
+    fn reading(&self, now: Instant) -> (Keyed, u32, bool) {
+        if let Some(r) = &self.at_disconnect {
+            return r.clone();
+        }
+        let mut tx = self.tx.clone();
+        if let Some(t) = self.keyed_since {
+            tx.add(now.saturating_duration_since(t), self.wall_ms(now));
+        }
+        (tx, self.keydowns, self.seen)
+    }
+
+    /// [`Self::reading`] as a [`TxTime`].
     fn at(&self, now: Instant) -> TxTime {
-        if let Some((tx, keydowns, seen)) = self.at_disconnect {
-            return TxTime {
-                tx_ms: seen.then(|| u64::try_from(tx.as_millis()).unwrap_or(u64::MAX)),
-                keydowns,
-            };
-        }
-        let open = self
-            .keyed_since
-            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
-        TxTime {
-            tx_ms: self
-                .seen
-                .then(|| u64::try_from((self.tx + open).as_millis()).unwrap_or(u64::MAX)),
-            keydowns: self.keydowns,
-        }
+        let (tx, keydowns, seen) = self.reading(now);
+        tx_time(&tx, keydowns, seen)
+    }
+
+    /// [`Self::at`] and its [`TxDays`], from one reading.
+    fn at_by_day(&self, now: Instant) -> (TxTime, TxDays) {
+        let (tx, keydowns, seen) = self.reading(now);
+        (tx_time(&tx, keydowns, seen), tx_days(&tx, seen))
     }
 }
 
@@ -292,7 +419,10 @@ impl PttMeter {
 
     /// A control line from the TNC, read now.
     pub(crate) fn line(&self, line: &str) {
-        self.lock().line(line, Instant::now());
+        let now = Instant::now();
+        let mut p = self.lock();
+        p.wall = Some((now, wall_now_ms()));
+        p.line(line, now);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PttState> {
@@ -323,6 +453,21 @@ impl PttMeter {
             Some(e) => e.tx_time(),
             None => p.at(Instant::now()),
         }
+    }
+
+    /// [`Self::tx_time_on`] and the same figure per UTC day it was keyed
+    /// on (station #755), from one reading.
+    pub fn tx_time_by_day_on(&self, link: u64) -> (TxTime, TxDays) {
+        let p = self.lock();
+        match p.ended.iter().rev().find(|e| e.link == link) {
+            Some(e) => (e.tx_time(), tx_days(&e.tx, e.seen)),
+            None => p.at_by_day(Instant::now()),
+        }
+    }
+
+    /// [`Self::tx_time`] and the same figure per UTC day (station #755).
+    pub fn tx_time_by_day(&self) -> (TxTime, TxDays) {
+        self.lock().at_by_day(Instant::now())
     }
 }
 
@@ -417,6 +562,11 @@ impl Control {
     /// PTT lines (station #713): see [`PttMeter::tx_time`].
     pub fn tx_time(&self) -> TxTime {
         self.ptt.tx_time()
+    }
+
+    /// [`Self::tx_time`] and the same figure per UTC day (station #755).
+    pub fn tx_time_by_day(&self) -> (TxTime, TxDays) {
+        self.ptt.tx_time_by_day()
     }
 
     /// Start a new PTT count without sending anything to the TNC: for a
@@ -834,6 +984,9 @@ pub struct StationTnc {
     /// The TNC control connection.
     pub ctl: Control,
     data: Option<TcpStream>,
+    /// The per-UTC-day split of the last [`Dial::Failed`]'s count
+    /// (station #755): see [`Self::failed_dial_days`].
+    failed_dial_days: TxDays,
 }
 
 impl StationTnc {
@@ -852,6 +1005,7 @@ impl StationTnc {
             mycall: mycall.to_string(),
             ctl,
             data: Some(data),
+            failed_dial_days: TxDays::new(),
         })
     }
 
@@ -959,9 +1113,17 @@ impl StationTnc {
         }
         // Read the dial's TX, its cancel included, before LISTEN ON starts a
         // new count.
-        let tx = self.ctl.tx_time();
+        let (tx, days) = self.ctl.tx_time_by_day();
+        self.failed_dial_days = days;
         self.ctl.send("LISTEN ON").await?;
         Ok(Dial::Failed(tx))
+    }
+
+    /// The last [`Dial::Failed`]'s count per UTC day it was keyed on,
+    /// adding up to its `tx_ms` (station #755). Empty before one, or when
+    /// it had no PTT figure.
+    pub fn failed_dial_days(&self) -> &[(i64, u64)] {
+        &self.failed_dial_days
     }
 
     /// The call sign of another station on a `CONNECTED` line seen while
@@ -2458,6 +2620,114 @@ mod tests {
         // Without a DISCONNECTED since, a teardown restart drops everything.
         p.restart_after_teardown(1);
         assert_eq!(p.at(t0 + ms(300)).keydowns, 0);
+    }
+
+    /// A UTC midnight, as Unix ms: day 20_000's start.
+    const MIDNIGHT: i64 = 20_000 * DAY_MS;
+
+    /// A count whose `t0` is `before` ms ahead of [`MIDNIGHT`] on the
+    /// wall clock (station #755).
+    fn at_midnight(t0: Instant, before: i64) -> PttState {
+        PttState {
+            wall: Some((t0, MIDNIGHT - before)),
+            ..PttState::default()
+        }
+    }
+
+    /// Station #755: each keydown goes on the UTC day it was keyed on, one
+    /// across midnight is split at it, and the days add up to `tx_ms`.
+    #[test]
+    fn ptt_time_is_split_by_the_utc_day_it_was_keyed_on() {
+        let t0 = Instant::now();
+        let mut p = at_midnight(t0, 1_000);
+        feed(
+            &mut p,
+            t0,
+            &[
+                (0, "PTT ON"),
+                (400, "PTT OFF"),
+                (800, "PTT ON"),
+                (1_300, "PTT OFF"),
+                (1_500, "PTT ON"),
+                (1_600, "PTT OFF"),
+            ],
+        );
+        let (tx, days) = p.at_by_day(t0 + ms(2_000));
+        assert_eq!(tx.tx_ms, Some(1_000));
+        assert_eq!(days, vec![(19_999, 600), (20_000, 400)]);
+        // An open keydown is split too, up to the reading.
+        feed(&mut p, t0, &[(1_700, "PTT ON")]);
+        let (tx, days) = p.at_by_day(t0 + ms(1_900));
+        assert_eq!(tx.tx_ms, Some(1_200));
+        assert_eq!(days, vec![(19_999, 600), (20_000, 600)]);
+        // The figure is the same as without the split.
+        assert_eq!(p.at(t0 + ms(1_900)), tx);
+    }
+
+    /// No PTT line: no days. A keydown ending at midnight exactly is all
+    /// on the day before; one over two midnights covers three days.
+    #[test]
+    fn ptt_days_edges() {
+        let t0 = Instant::now();
+        let p = at_midnight(t0, 0);
+        assert_eq!(p.at_by_day(t0), (TxTime::default(), Vec::new()));
+        assert_eq!(split_days(MIDNIGHT, ms(300)), vec![(19_999, ms(300))]);
+        assert_eq!(
+            split_days(MIDNIGHT + 100, ms(DAY_MS as u64 + 300)),
+            vec![
+                (20_000, ms(100)),
+                (19_999, ms(DAY_MS as u64)),
+                (19_998, ms(200))
+            ]
+        );
+        assert!(split_days(MIDNIGHT, Duration::ZERO).is_empty());
+        // Days add up to the total exactly, whatever the rounding.
+        let mut k = Keyed::default();
+        k.add(Duration::from_micros(1_600), MIDNIGHT + 1);
+        assert_eq!(k.ms(), 1);
+        assert_eq!(k.day_ms().iter().map(|(_, m)| m).sum::<u64>(), 1);
+    }
+
+    /// A teardown subtracts its session's count day by day, and a later
+    /// call's figure keeps its own days (station #755).
+    #[test]
+    fn a_teardown_subtracts_its_count_per_day() {
+        let t0 = Instant::now();
+        let mut p = at_midnight(t0, 1_000);
+        p.command("LISTEN ON");
+        feed(
+            &mut p,
+            t0,
+            &[
+                (0, "CONNECTED B A 2300"),
+                (600, "PTT ON"),
+                (1_200, "PTT OFF"),
+                (1_300, "DISCONNECTED"),
+                (1_400, "CONNECTED C A 2300"),
+                (1_500, "PTT ON"),
+                (1_700, "PTT OFF"),
+                (1_800, "DISCONNECTED"),
+            ],
+        );
+        let days = |p: &PttState, link| {
+            let e = p.ended.iter().find(|e| e.link == link).unwrap();
+            tx_days(&e.tx, e.seen)
+        };
+        assert_eq!(days(&p, 1), vec![(19_999, 400), (20_000, 200)]);
+        p.restart_after_teardown(1);
+        assert_eq!(
+            days(&p, 1),
+            vec![(19_999, 400), (20_000, 200)],
+            "B keeps its figure"
+        );
+        assert_eq!(
+            days(&p, 2),
+            vec![(20_000, 200)],
+            "C's alone, after B's teardown"
+        );
+        assert_eq!(p.at_by_day(t0 + ms(2_000)).1, vec![(20_000, 200)]);
+        p.restart_after_teardown(2);
+        assert_eq!(p.at_by_day(t0 + ms(2_000)).1, Vec::new());
     }
 
     /// B's DISCONNECTED, then C's whole call, are read before B's teardown:

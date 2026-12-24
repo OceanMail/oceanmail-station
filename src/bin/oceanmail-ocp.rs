@@ -4539,7 +4539,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             _ = stop.requested() => {
                                 // A CONNECT may be in flight: take it down.
                                 stop.disconnect(&mut t, Duration::ZERO).await;
-                                let tx = t.ctl.tx_time();
+                                let tx = Tx::from(t.ctl.tx_time_by_day());
                                 meter(airtime.as_ref(), Airtime::Placed, &peer, Spent::with_tx(placed, tx));
                                 break 'tnc;
                             }
@@ -4552,7 +4552,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 airtime.as_ref(),
                                 Airtime::Placed,
                                 &peer,
-                                Spent::with_tx(placed, *tx),
+                                Spent::with_tx(
+                                    placed,
+                                    Tx::from((*tx, t.failed_dial_days().to_vec())),
+                                ),
                             ),
                             Err(_) => meter(
                                 airtime.as_ref(),
@@ -4580,7 +4583,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                     &stop,
                                 )
                                 .await;
-                                if spent.tx.tx_ms.is_none() {
+                                if spent.tx.time.tx_ms.is_none() {
                                     meter(airtime.as_ref(), Airtime::Placed, &peer, dial);
                                 }
                                 meter(airtime.as_ref(), Airtime::Answered, &caller, spent);
@@ -4905,7 +4908,7 @@ async fn answer_link(
     peer: &str,
     last_call: &mut HashMap<String, std::time::Instant>,
     stop: &Stop,
-) -> (Result<(), ()>, TxTime) {
+) -> (Result<(), ()>, Tx) {
     let mut stop = stop.clone();
     let ptt = link_meter(t);
     let known = valid_peer(peer) && spool.out(peer).is_dir();
@@ -5218,20 +5221,33 @@ fn today_utc() -> i64 {
 /// Time on the link and when it ended, taken together at the end of
 /// teardown, so a hand-off after it moves neither (station #643), and our
 /// own TX time on it from Mercury's PTT lines (station #714).
-#[derive(Clone, Copy)]
 struct Spent {
     took: Duration,
     ended_unix_ms: i64,
-    tx: TxTime,
+    tx: Tx,
+}
+
+/// A reading of our TX time, and the same figure per UTC day it was keyed
+/// on (station #755).
+#[derive(Clone, Debug, Default)]
+struct Tx {
+    time: TxTime,
+    days: tnc::TxDays,
+}
+
+impl From<(TxTime, tnc::TxDays)> for Tx {
+    fn from((time, days): (TxTime, tnc::TxDays)) -> Self {
+        Tx { time, days }
+    }
 }
 
 impl Spent {
     /// Wall time only: no PTT count was read.
     fn since(started: Instant) -> Self {
-        Self::with_tx(started, TxTime::default())
+        Self::with_tx(started, Tx::default())
     }
 
-    fn with_tx(started: Instant, tx: TxTime) -> Self {
+    fn with_tx(started: Instant, tx: Tx) -> Self {
         Spent {
             took: started.elapsed(),
             ended_unix_ms: now_unix_ms(),
@@ -5242,7 +5258,7 @@ impl Spent {
     /// What the ledger is charged (station #714): our measured TX time
     /// when the TNC sent PTT lines, else the wall time as an estimate.
     fn cost(&self) -> AirtimeCost {
-        match self.tx.tx_ms {
+        match self.tx.time.tx_ms {
             Some(ms) => AirtimeCost::Measured(Duration::from_millis(ms)),
             None => AirtimeCost::Estimated(self.took),
         }
@@ -5261,9 +5277,9 @@ fn link_meter(t: &tnc::StationTnc) -> Option<(tnc::PttMeter, u64)> {
     })
 }
 
-fn link_tx(m: &Option<(tnc::PttMeter, u64)>) -> TxTime {
+fn link_tx(m: &Option<(tnc::PttMeter, u64)>) -> Tx {
     m.as_ref()
-        .map(|(m, link)| m.tx_time_on(*link))
+        .map(|(m, link)| Tx::from(m.tx_time_by_day_on(*link)))
         .unwrap_or_default()
 }
 
@@ -5278,7 +5294,7 @@ async fn end_metered(
     t: &mut tnc::StationTnc,
     drain: Duration,
     ptt: &Option<(tnc::PttMeter, u64)>,
-) -> (Ended, TxTime) {
+) -> (Ended, Tx) {
     let before = link_tx(ptt);
     let ended = stop.end_session(t, drain).await;
     (ended, later_tx(before, link_tx(ptt)))
@@ -5286,18 +5302,19 @@ async fn end_metered(
 
 /// The larger of two readings of one link's TX count: it only grows until
 /// the link's `DISCONNECTED`. A reading with PTT lines beats one without.
-fn later_tx(a: TxTime, b: TxTime) -> TxTime {
-    if b.tx_ms > a.tx_ms {
+fn later_tx(a: Tx, b: Tx) -> Tx {
+    if b.time.tx_ms > a.time.tx_ms {
         b
     } else {
         a
     }
 }
 
-/// Add a placed call or answered session to the airtime ledger (split at
-/// UTC midnight, by when it ended), and log the day's totals. The charge
-/// is our TX time measured from the PTT lines, or the wall time when the
-/// TNC sent none (station #714); the line says which. A failed save is
+/// Add a placed call or answered session to the airtime ledger, and log
+/// the day's totals. The charge is our TX time measured from the PTT
+/// lines, on the UTC day each part of it was keyed on (station #755), or
+/// the wall time when the TNC sent none (station #714), split at UTC
+/// midnight by when the call ended; the line says which. A failed save is
 /// logged; airtime is never a reason to refuse or cut a call.
 fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
     let Some(m) = m else { return };
@@ -5309,15 +5326,26 @@ fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
     let how = match cost {
         AirtimeCost::Measured(_) => format!(
             "measured TX ({} keydown(s), {}s on the link)",
-            spent.tx.keydowns,
+            spent.tx.time.keydowns,
             spent.took.as_secs()
         ),
         AirtimeCost::Estimated(_) => "estimated from wall time (no PTT lines)".to_string(),
     };
-    match m
-        .ledger
-        .add_ending(spent.ended_unix_ms, kind, cost.duration())
-    {
+    let added = match cost {
+        AirtimeCost::Measured(_) if !spent.tx.days.is_empty() => {
+            let days: Vec<(i64, Duration)> = spent
+                .tx
+                .days
+                .iter()
+                .map(|(day, ms)| (*day, Duration::from_millis(*ms)))
+                .collect();
+            m.ledger.add_days(spent.ended_unix_ms, kind, &days)
+        }
+        _ => m
+            .ledger
+            .add_ending(spent.ended_unix_ms, kind, cost.duration()),
+    };
+    match added {
         Ok(day) => log(
             "station",
             &format!(
