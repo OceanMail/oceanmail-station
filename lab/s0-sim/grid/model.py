@@ -235,7 +235,15 @@ def main():
                 rs.append(discovery(n, a.profile, s, a.mode, a.period))
             else:
                 rs.append(hidden(n, a.profile, s, 20, a.retries))
-        print(json.dumps({"MODEL": True, "what": a.what, "n": n, "profile": a.profile, "runs": rs[:1], "agg": agg(rs)}))
+        if a.what == "hidden":
+            met = sum(1 for r in rs if r["delivered_share"] >= 0.99)
+        else:
+            met = sum(1 for r in rs if r.get("t95_s") is not None and r["t95_s"] <= 600 and r["share"] >= 0.95)
+        print(json.dumps({"MODEL": True, "what": a.what, "n": n, "profile": a.profile, "seeds": a.seeds,
+                          "mode": a.mode if a.what == "discovery" else None,
+                          "period_s": a.period if a.what == "discovery" else None,
+                          "retries": a.retries if a.what == "hidden" else None,
+                          "runs_meeting_limit": round(met / len(rs), 3), "first_run": rs[0], "agg": agg(rs)}))
 
 
 def agg(rs):
