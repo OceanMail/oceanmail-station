@@ -1044,10 +1044,12 @@ impl OcpRecord {
     }
 
     /// `key` is what the lookup joined on. A record that matches neither the
-    /// Message-ID nor the queue id was matched through its fingerprint.
+    /// Message-ID nor the queue id was matched through its fingerprint. A
+    /// per-account route never joins on the Message-ID, so it never says so,
+    /// even for a record that carries the same one.
     fn trail_json(&self, key: &OcpKey) -> Value {
         let message_id = key.message_id;
-        let joined_by = if key.message_id_match(self) {
+        let joined_by = if !key.account_scoped && key.message_id_match(self) {
             "message_id"
         } else if key.queue_match(self) {
             "queue_id"
@@ -2618,6 +2620,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(fps(&bob), vec!["bb22"], "{bob}");
+        // Both records carry the shared Message-ID, but the queue id joined
+        // them, and the trail must say that.
+        let joined = |trail: &Value| -> Vec<String> {
+            trail["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|s| s["records"].as_array().unwrap().clone())
+                .filter(|r| r["fp"].is_string())
+                .map(|r| r["joined_by"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(joined(&alice), vec!["queue_id"], "{alice}");
+        assert_eq!(joined(&bob), vec!["queue_id"], "{bob}");
         // Neither account reaches the other's observation at all.
         assert!(account_trail(&connection, "bob", OBS, &dir)
             .unwrap()
