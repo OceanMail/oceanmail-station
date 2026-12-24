@@ -42,13 +42,23 @@ A new Station joins after one presence period and either only listens (passive) 
 
 Passive discovery fails even at 5 Stations. Every Station must beacon within 10 min, and some beacons are lost. A grid that meets this limit needs the query.
 
-Mercury: 4 Stations plus the new one, both modes, both profiles, seeds 1 to 3, are queued in `jobs`. They are not in this version of the report.
+Mercury, 4 Stations plus the new one, presence every 120 s (short, so a run fits in S0), seed 1:
+
+| Mode | Profile | Knew all 4 after | Queries | Grid airtime over the run | Late blocks |
+|---|---|---|---|---|---|
+| passive | good | 112 s | 0 | 12.7 % | 7 |
+| passive | poor | 112 s | 0 | 12.7 % | 0 |
+| active | good | 50 s | 2 | 28.2 % | 0 |
+| active | poor | 40.5 s | 2 | 29.9 % | 0 |
+
+Each passive run took one presence period, as expected. Each active run was done in 2 queries. Seeds 2 and 3 are still running.
 
 ## AC 2. Many answers
 
 | | 2 | 4 | 5 | 10 | 20 | 40 |
 |---|---|---|---|---|---|---|
-| Mercury, good, all heard after | 12.4 to 52.7 s (3 seeds) | 45 to 77 s | | | | |
+| Mercury, good, all heard after | 12.4 to 52.7 s (3 seeds) | 44.2 s (seed 1); 45 to 77 s in early runs | 63.5 s (6 Stations, seed 1) | | | |
+| Mercury, poor, all heard after | 52.8 s (seed 1) | 44.2 s (seed 1) | | | | |
 | MODEL, good, mean / p95 time to hear all | 31.8 s | 67 s | 71 / 128 s | 144 / 224 s | 309 / 416 s | 556 / 595 s, 86.5 % of runs meet |
 | MODEL, poor, mean / p95 | | | 96 / 170 s | 192 / 285 s | 395 / 520 s | 34.5 % of runs meet |
 
