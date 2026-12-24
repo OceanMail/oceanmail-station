@@ -54,6 +54,7 @@ pub struct StatusApiState {
 pub fn build_status_router(state: StatusApiState) -> Router {
     Router::new()
         .route("/api/v1/link", get(link_summary))
+        .route("/api/v1/link/airtime", get(link_airtime))
         .route("/api/v1/link/attempts", get(link_attempts))
         .route("/api/v1/link/outbound-queue", get(outbound_queue))
         .route(
@@ -221,6 +222,94 @@ pub fn airtime_today(
         Ok(None) => (None, None),
         Err(_) => (None, Some(AIRTIME_UNREADABLE)),
     }
+}
+
+/// Days `/api/v1/link/airtime` gives when `days` is not set (station #750).
+pub const DEFAULT_AIRTIME_DAYS: u32 = 7;
+/// The most days it gives: the ledger's [`KEEP_DAYS`](crate::ocp_airtime::KEEP_DAYS)
+/// (station #734), so every day asked for is one the ledger still keeps.
+pub const MAX_AIRTIME_DAYS: u32 = crate::ocp_airtime::KEEP_DAYS as u32;
+const AIRTIME_DAYS_INVALID: &str = "days must be a whole number 1..=400";
+
+/// `days` as given: parsed by [`airtime_days_param`], so that anything
+/// but a whole number in range gets the one fixed text.
+#[derive(Debug, Deserialize)]
+pub struct AirtimeQuery {
+    days: Option<String>,
+}
+
+/// `days=N`: digits only, 1 to [`MAX_AIRTIME_DAYS`]; absent is
+/// [`DEFAULT_AIRTIME_DAYS`].
+pub fn airtime_days_param(raw: Option<&str>) -> Result<u32, StatusError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_AIRTIME_DAYS);
+    };
+    raw.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| raw.parse::<u32>().ok())
+        .flatten()
+        .filter(|n| (1..=MAX_AIRTIME_DAYS).contains(n))
+        .ok_or(StatusError::BadRequest(AIRTIME_DAYS_INVALID))
+}
+
+/// Metered airtime for each of `days` UTC days, today first.
+#[derive(Debug, Serialize)]
+pub struct LinkAirtime {
+    pub observed_at_unix: i64,
+    pub days: u32,
+    /// One entry per day from today back, zeros for a day with no row.
+    /// `null` with no ledger, and `null` with `airtime_error` when it
+    /// can't be read, as in the link view (station #681).
+    pub airtime: Option<Vec<AirtimeToday>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airtime_error: Option<&'static str>,
+}
+
+/// `days` UTC days of airtime from the day of `now_unix` back: the
+/// entries, `None` with no ledger, or the fixed error text.
+pub fn airtime_days(
+    db_path: &Path,
+    now_unix: i64,
+    days: u32,
+) -> (Option<Vec<AirtimeToday>>, Option<&'static str>) {
+    let today = crate::ocp_airtime::utc_day(now_unix);
+    match crate::ocp_airtime::read_days(db_path, today, days) {
+        Ok(Some(rows)) => (
+            Some(
+                rows.into_iter()
+                    .map(|(utc_day, d)| AirtimeToday {
+                        utc_day,
+                        placed_s: d.placed.as_secs(),
+                        answered_s: d.answered.as_secs(),
+                    })
+                    .collect(),
+            ),
+            None,
+        ),
+        Ok(None) => (None, None),
+        Err(_) => (None, Some(AIRTIME_UNREADABLE)),
+    }
+}
+
+async fn link_airtime(
+    State(state): State<StatusApiState>,
+    Query(query): Query<AirtimeQuery>,
+    headers: HeaderMap,
+) -> Result<Response, StatusError> {
+    authorize(&state, &headers, StationPermission::StationStatusRead)?;
+    let days = airtime_days_param(query.days.as_deref())?;
+    let now = crate::now_unix();
+    let db_path = state.db_path.clone();
+    let (airtime, airtime_error) = blocking(move || Ok(airtime_days(&db_path, now, days))).await?;
+    Ok(private_response(
+        LinkAirtime {
+            observed_at_unix: now,
+            days,
+            airtime,
+            airtime_error,
+        },
+        StatusCode::OK,
+    ))
 }
 
 const LINK_NOTE: &str = "The Station's link is OCP over Mercury (oceanmail-ocp.service). It records \
@@ -3039,6 +3128,127 @@ mod tests {
         let error = value["airtime_error"].as_str().unwrap();
         assert!(error.starts_with("unknown:"), "{error}");
         assert!(!value.to_string().contains(&root.display().to_string()));
+        let _ = fs::remove_dir_all(auth_dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Station #750: the days bound follows the ledger's keep, and the
+    /// fixed 400 text names it.
+    #[test]
+    fn airtime_days_bound_is_the_ledger_keep() {
+        assert_eq!(i64::from(MAX_AIRTIME_DAYS), crate::ocp_airtime::KEEP_DAYS);
+        assert_eq!(
+            AIRTIME_DAYS_INVALID,
+            format!("days must be a whole number 1..={MAX_AIRTIME_DAYS}")
+        );
+    }
+
+    /// Station #750: airtime for the last N UTC days. Absent and
+    /// unreadable ledgers are `null`, never zeros; days without a row are
+    /// zeros; `days` outside 1..=400 or not a number is one fixed 400; the
+    /// database is read, never written; and the route needs
+    /// station_status_read.
+    #[tokio::test]
+    async fn link_airtime_gives_each_day_and_checks_days() {
+        let (root, db) = temp_db();
+        let (state, token, auth_dir) = state_with(&["station_status_read"], db.clone());
+        let ask = |days: Option<&str>| {
+            let state = state.clone();
+            let headers = bearer(&token);
+            let days = days.map(str::to_owned);
+            async move { link_airtime(State(state), Query(AirtimeQuery { days }), headers).await }
+        };
+        let get = |days: Option<&'static str>| async move { body(ask(days).await.unwrap()).await };
+
+        // No ledger: not metered here.
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (x INTEGER)")
+            .unwrap();
+        let value = get(None).await;
+        assert_eq!(value["days"], 7, "{value}");
+        assert_eq!(value["airtime"], Value::Null, "{value}");
+        assert!(value.get("airtime_error").is_none(), "{value}");
+
+        // The ledger: today and two days ago have rows, yesterday is zero.
+        let today = crate::ocp_airtime::utc_day(crate::now_unix());
+        let ledger = crate::ocp_airtime::AirtimeLedger::open(&db).unwrap();
+        let add = |day, kind, ms| {
+            ledger
+                .add(day, kind, std::time::Duration::from_millis(ms))
+                .unwrap();
+        };
+        add(today, crate::ocp_airtime::Airtime::Placed, 61_900);
+        add(today - 2, crate::ocp_airtime::Airtime::Answered, 7_000);
+        add(today - 3, crate::ocp_airtime::Airtime::Placed, 9_000);
+        drop(ledger);
+        let before = fs::read(&db).unwrap();
+        let value = get(Some("3")).await;
+        assert_eq!(value["days"], 3, "{value}");
+        assert_eq!(
+            value["airtime"],
+            json!([
+                {"utc_day": today, "placed_s": 61, "answered_s": 0},
+                {"utc_day": today - 1, "placed_s": 0, "answered_s": 0},
+                {"utc_day": today - 2, "placed_s": 0, "answered_s": 7},
+            ]),
+            "{value}"
+        );
+        assert!(value.get("airtime_error").is_none(), "{value}");
+        assert_eq!(get(None).await["airtime"].as_array().unwrap().len(), 7);
+        assert_eq!(get(Some("1")).await["airtime"].as_array().unwrap().len(), 1);
+        let most = get(Some("400")).await;
+        let most = most["airtime"].as_array().unwrap();
+        assert_eq!(most.len(), 400);
+        assert_eq!(most[399]["utc_day"], today - 399);
+        assert_eq!(fs::read(&db).unwrap(), before, "nothing written");
+
+        // Out of range or not a number: one fixed text.
+        for bad in [
+            "0",
+            "401",
+            "4294967296",
+            "-1",
+            "+7",
+            " 7",
+            "7d",
+            "",
+            "seven",
+        ] {
+            let response = ask(Some(bad)).await.unwrap_err().into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+            assert_eq!(
+                body(response).await,
+                json!({"error": "bad_request", "message": AIRTIME_DAYS_INVALID}),
+                "{bad:?}"
+            );
+        }
+
+        // A ledger it can't read: unknown, not zero, and no path.
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE ocp_airtime; CREATE TABLE ocp_airtime (utc_day INTEGER PRIMARY KEY)",
+            )
+            .unwrap();
+        let value = get(None).await;
+        assert_eq!(value["airtime"], Value::Null, "{value}");
+        let error = value["airtime_error"].as_str().unwrap();
+        assert!(error.starts_with("unknown:"), "{error}");
+        assert!(!value.to_string().contains(&root.display().to_string()));
+
+        // Another permission does not read it.
+        let (other, other_token, other_dir) = state_with(&["outbound_evidence_read"], db.clone());
+        let denied = link_airtime(
+            State(other),
+            Query(AirtimeQuery { days: None }),
+            bearer(&other_token),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let _ = fs::remove_dir_all(other_dir);
         let _ = fs::remove_dir_all(auth_dir);
         let _ = fs::remove_dir_all(root);
     }

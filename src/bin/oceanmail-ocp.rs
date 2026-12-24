@@ -4557,11 +4557,19 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                     Tx::from((*tx, t.failed_dial_days().to_vec())),
                                 ),
                             ),
+                            // A failed control write: the dial's count, read
+                            // before it, is kept (station #754).
                             Err(_) => meter(
                                 airtime.as_ref(),
                                 Airtime::Placed,
                                 &peer,
-                                Spent::since(placed),
+                                Spent::with_tx(
+                                    placed,
+                                    Tx::from((
+                                        t.dial_error_tx().unwrap_or_default(),
+                                        t.failed_dial_days().to_vec(),
+                                    )),
+                                ),
                             ),
                             Ok(tnc::Dial::Connected | tnc::Dial::Inbound(_)) => {}
                         }

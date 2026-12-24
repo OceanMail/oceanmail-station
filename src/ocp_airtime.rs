@@ -445,6 +445,57 @@ fn day_in(c: &Connection, day: i64) -> Result<DayAirtime, String> {
 /// without `--state-db` or with another database: nothing is metered here,
 /// which is not the same as zero. An error means the ledger can't be read.
 pub fn read_day(path: &Path, day: i64) -> Result<Option<DayAirtime>, String> {
+    match open_read_only(path)? {
+        Some(c) => day_in(&c, day).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The totals of `count` UTC days from `last` back, newest first, read
+/// from the database at `path` without changing it (station #750, the
+/// status API). A day with no row is zero. `Ok(None)` and errors as in
+/// [`read_day`]: no `ocp_airtime` table is not zero.
+pub fn read_days(
+    path: &Path,
+    last: i64,
+    count: u32,
+) -> Result<Option<Vec<(i64, DayAirtime)>>, String> {
+    let Some(c) = open_read_only(path)? else {
+        return Ok(None);
+    };
+    let first = last - i64::from(count) + 1;
+    let mut statement = c
+        .prepare(
+            "SELECT utc_day, placed_ms, answered_ms FROM ocp_airtime
+             WHERE utc_day BETWEEN ?1 AND ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map(params![first, last], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                DayAirtime {
+                    placed: duration(r.get(1)?),
+                    answered: duration(r.get(2)?),
+                },
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(Some(
+        (0..i64::from(count))
+            .map(|back| {
+                let day = last - back;
+                (day, rows.get(&day).copied().unwrap_or_default())
+            })
+            .collect(),
+    ))
+}
+
+/// Open the database at `path` read-only; `None` when it has no
+/// `ocp_airtime` table. Nothing is created or written.
+fn open_read_only(path: &Path) -> Result<Option<Connection>, String> {
     use rusqlite::OpenFlags;
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| e.to_string())?;
@@ -459,15 +510,69 @@ pub fn read_day(path: &Path, day: i64) -> Result<Option<DayAirtime>, String> {
         .optional()
         .map_err(|e| e.to_string())?
         .is_some();
-    if !present {
-        return Ok(None);
-    }
-    day_in(&c, day).map(Some)
+    Ok(present.then_some(c))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Station #750: several days at once, newest first, zeros for days
+    /// with no row, and the database left as it was.
+    #[test]
+    fn read_days_gives_each_day_newest_first_and_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-airtime-days-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("station.db");
+
+        assert!(read_days(&path, 20_000, 7).is_err());
+        assert!(!path.exists());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (x INTEGER)")
+            .unwrap();
+        assert_eq!(read_days(&path, 20_000, 7), Ok(None));
+
+        let ledger = AirtimeLedger::open(&path).unwrap();
+        ledger.add(20_000, Airtime::Placed, secs(5)).unwrap();
+        ledger.add(19_998, Airtime::Answered, secs(3)).unwrap();
+        // Outside the window on both sides: not read.
+        ledger.add(20_001, Airtime::Placed, secs(100)).unwrap();
+        ledger.add(19_997, Airtime::Placed, secs(100)).unwrap();
+        drop(ledger);
+        let before = std::fs::read(&path).unwrap();
+        let got = read_days(&path, 20_000, 3).unwrap().unwrap();
+        let day = |placed, answered| DayAirtime {
+            placed: secs(placed),
+            answered: secs(answered),
+        };
+        assert_eq!(
+            got,
+            vec![
+                (20_000, day(5, 0)),
+                (19_999, day(0, 0)),
+                (19_998, day(0, 3))
+            ]
+        );
+        assert_eq!(read_days(&path, 20_000, 1).unwrap().unwrap().len(), 1);
+        assert_eq!(read_days(&path, 20_000, 400).unwrap().unwrap().len(), 400);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+
+        // A table it can't read is an error, not zeros.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE ocp_airtime; CREATE TABLE ocp_airtime (utc_day INTEGER PRIMARY KEY)",
+            )
+            .unwrap();
+        assert!(read_days(&path, 20_000, 7).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Station #681: the status API's read-only view of the ledger.
     #[test]

@@ -984,8 +984,12 @@ pub struct StationTnc {
     /// The TNC control connection.
     pub ctl: Control,
     data: Option<TcpStream>,
-    /// The per-UTC-day split of the last [`Dial::Failed`]'s count
-    /// (station #755): see [`Self::failed_dial_days`].
+    /// The TX count of the last dial that ended with an I/O error (station
+    /// #754): see [`StationTnc::dial_error_tx`].
+    dial_error_tx: Option<TxTime>,
+    /// The per-UTC-day split of the last dial's count that got no session,
+    /// [`Dial::Failed`] or an I/O error (station #755): see
+    /// [`Self::failed_dial_days`].
     failed_dial_days: TxDays,
 }
 
@@ -1005,6 +1009,7 @@ impl StationTnc {
             mycall: mycall.to_string(),
             ctl,
             data: Some(data),
+            dial_error_tx: None,
             failed_dial_days: TxDays::new(),
         })
     }
@@ -1057,12 +1062,50 @@ impl StationTnc {
     /// an inbound call. A `CONNECTED` from another station during the cancel
     /// is an inbound call that won the race, and is returned as
     /// [`Dial::Inbound`].
+    ///
+    /// When it ends with an I/O error (a control write failed), the dial's
+    /// TX count, read before any write that would start a new count, is
+    /// kept for [`StationTnc::dial_error_tx`] (station #754).
     pub async fn dial_within(
         &mut self,
         peer: &str,
         attempts: u32,
         limit: Duration,
         budget: Option<Duration>,
+    ) -> io::Result<Dial> {
+        self.dial_error_tx = None;
+        let mut before_listen = None;
+        let dialled = self
+            .dial_attempts(peer, attempts, limit, budget, &mut before_listen)
+            .await;
+        if dialled.is_err() {
+            // Only the final `LISTEN ON` starts a new count, before its
+            // write: a failure there keeps the reading taken before it.
+            // Any earlier failure leaves the count as it was.
+            let (tx, days) = before_listen.unwrap_or_else(|| self.ctl.tx_time_by_day());
+            self.dial_error_tx = Some(tx);
+            self.failed_dial_days = days;
+        }
+        dialled
+    }
+
+    /// Our TX time in the last [`StationTnc::dial_within`] that ended with
+    /// an I/O error: its CALLs and any cancel, from the PTT lines (`tx_ms`
+    /// is `None` without them). `None` after a dial that did not fail, or
+    /// before any dial.
+    pub fn dial_error_tx(&self) -> Option<TxTime> {
+        self.dial_error_tx
+    }
+
+    /// [`StationTnc::dial_within`]'s attempts. `before_listen` gets the TX
+    /// count read just before the final `LISTEN ON`.
+    async fn dial_attempts(
+        &mut self,
+        peer: &str,
+        attempts: u32,
+        limit: Duration,
+        budget: Option<Duration>,
+        before_listen: &mut Option<(TxTime, TxDays)>,
     ) -> io::Result<Dial> {
         let started = Instant::now();
         if let Some(p) = self.pending_inbound() {
@@ -1114,14 +1157,16 @@ impl StationTnc {
         // Read the dial's TX, its cancel included, before LISTEN ON starts a
         // new count.
         let (tx, days) = self.ctl.tx_time_by_day();
-        self.failed_dial_days = days;
+        self.failed_dial_days = days.clone();
+        *before_listen = Some((tx, days));
         self.ctl.send("LISTEN ON").await?;
         Ok(Dial::Failed(tx))
     }
 
-    /// The last [`Dial::Failed`]'s count per UTC day it was keyed on,
-    /// adding up to its `tx_ms` (station #755). Empty before one, or when
-    /// it had no PTT figure.
+    /// The count of the last dial that got no session, a [`Dial::Failed`]
+    /// or an I/O error ([`Self::dial_error_tx`]), per UTC day it was keyed
+    /// on, adding up to its `tx_ms` (station #755). Empty before one, or
+    /// when it had no PTT figure.
     pub fn failed_dial_days(&self) -> &[(i64, u64)] {
         &self.failed_dial_days
     }
@@ -1500,6 +1545,58 @@ mod tests {
                 "LISTEN ON",
             ]
         );
+    }
+
+    /// Station #754: a dial whose control connection is reset after our
+    /// CALL keyed ends with an I/O error, and the dial's TX count, read
+    /// before the `LISTEN ON` whose write fails, is kept for
+    /// `dial_error_tx`.
+    #[tokio::test]
+    async fn a_dial_that_fails_on_a_write_keeps_its_tx_count() {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (_data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            loop {
+                let mut line = Vec::new();
+                let n = tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                    .await
+                    .unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                if line.starts_with(b"CONNECT ") {
+                    // Our CALL keys for 300 ms, then the TNC goes away
+                    // with a reset, so the next write fails.
+                    let c = control.get_mut();
+                    c.write_all(b"PTT ON\r").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    c.write_all(b"PTT OFF\r").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    // A zero linger turns the drop into a reset. Tokio
+                    // deprecates set_linger because a non-zero linger
+                    // blocks on drop; zero does not.
+                    #[allow(deprecated)]
+                    c.set_linger(Some(Duration::ZERO)).unwrap();
+                    return;
+                }
+            }
+        });
+        let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+        assert_eq!(tnc.dial_error_tx(), None, "no dial yet");
+        let got = tnc.dial("TESTB", 3, Duration::from_secs(5)).await;
+        fake.await.unwrap();
+        assert!(got.is_err(), "the LISTEN ON write fails: {got:?}");
+        let tx = tnc.dial_error_tx().expect("kept for the failed dial");
+        assert_eq!(tx.keydowns, 1);
+        let ms = tx.tx_ms.expect("PTT lines seen");
+        assert!((250..1000).contains(&ms), "{ms} ms");
+        // Its per-day split is kept with it (station #755).
+        let days = tnc.failed_dial_days();
+        assert!(!days.is_empty());
+        assert_eq!(days.iter().map(|(_, m)| m).sum::<u64>(), ms);
     }
 
     /// `attempts` of 0 still makes one attempt.
