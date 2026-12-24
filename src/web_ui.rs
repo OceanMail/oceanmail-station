@@ -1087,6 +1087,11 @@ out.off = body(ok("", { days: 7, airtime: null }));
 out.error = body(ok("", { days: 7, airtime: null, airtime_error: "unknown: <b>raw</b> ledger text" }));
 out.failed = body({ route: "", status: 403, data: null });
 out.lost = body({ route: "", status: 0, data: null });
+// Codex P2 on #778: while offline the redraw keeps the health read failed,
+// as paintLastOffline does; online it draws the last reads as they were.
+out.offlineHealth = ctx.lastReads(reads, true).health.status;
+out.onlineHealth = ctx.lastReads(reads, false).health.status;
+out.keepsLink = ctx.lastReads(reads, true).link === reads.link;
 setTimeout(() => {
   out.fetched = fetched;
   // The next draw of the overview shows the answer (this route's link has
@@ -1108,6 +1113,9 @@ setTimeout(() => {
             serde_json::json!(["/api/v1/link/airtime?days=7"]),
             "read once, however often it is toggled"
         );
+        assert_eq!(out["offlineHealth"], 0, "offline: health marked failed");
+        assert_eq!(out["onlineHealth"], 200);
+        assert_eq!(out["keepsLink"], true);
         assert_eq!(
             out["after"],
             "not metered (the link has no state database here)"

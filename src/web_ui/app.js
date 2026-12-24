@@ -318,7 +318,9 @@ function airtimeWeekDetails() {
       getJson(ROUTES.airtimeWeek, true).then((res) => {
         if (session !== state.session) return;
         airtimeWeek.res = res;
-        if (state.last) paint("overview", () => renderOverview(state.last.d, state.last.now));
+        // Offline, the redraw keeps the Station marked as not answering.
+        const last = state.last;
+        if (last) paint("overview", () => renderOverview(lastReads(last.d, state.offlineSince !== null), last.now));
       });
     });
   }
@@ -854,9 +856,16 @@ function showOffline(now, reason) {
 // Redraw the last values, with the health read failed, so no view still
 // says the Station is answering. Ages stay relative to the last read, which
 // the banner names.
+// The last reads to draw from: offline, with the health read marked as
+// failed, so a redraw never shows the Station as answering (Codex P2 on
+// #778).
+function lastReads(d, offline) {
+  return offline ? Object.assign({}, d, { health: { route: ROUTES.health, status: 0, data: null } }) : d;
+}
+
 function paintLastOffline() {
   if (!state.last) return;
-  const d = Object.assign({}, state.last.d, { health: { route: ROUTES.health, status: 0, data: null } });
+  const d = lastReads(state.last.d, true);
   const at = state.last.now;
   paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
   paint("overview", () => renderOverview(d, at));
