@@ -101,9 +101,11 @@ Without retries, hidden senders lose 77 to 100 % of their messages, because thei
 
 ## AC 5. Addressed-only
 
-Two Mercury Stations: p0 calls p1 (`CONNECT`), sends 13 bytes, p1 answers with 13 bytes, p0 disconnects. 4 polls per run, good profile, seeds 1 and 2:
+Two Mercury Stations: p0 calls p1 (`CONNECT`), sends 13 bytes, p1 answers with 13 bytes, p0 disconnects. 4 polls per run, seeds 1 and 2, both profiles:
 
-- **Each poll:** connected after 7.7 s every time, 42 to 45 s from `CONNECT` to `DISCONNECTED` including a 15 s hold, and **28 to 31 s of air**.
+- **Each poll, good:** connected after 7.7 s every time, 42 to 45 s from `CONNECT` to `DISCONNECTED` including a 15 s hold, and **28 to 31 s of air**.
+- **Each poll, poor:** connected after 7.7 to 7.8 s every time, 39 to 50 s, and **29 to 40 s of air**, because Mercury repeats frames. One poor run has 2 late blocks.
+- All 16 polls connected.
 - **A call to a Station that isn't there:** 215 s until Mercury gives up, with **74 s of air**.
 
 Compared with broadcast:
@@ -115,7 +117,7 @@ Compared with broadcast:
 | Cost of a Station that's gone | none | 215 s and 74 s of air each |
 | Hidden Stations | collide, 97.8 % with 3 retries at 3 senders | the ARQ session handles it |
 
-Addressed-only fails limits 1 to 3 at 40 by a wide margin. It can't find a Station it doesn't already know. Its one strength is hidden Stations, because a session holds the channel. The poor-profile poll runs are queued and are not in this version.
+Addressed-only fails limits 1 to 3 at 40 by a wide margin. It can't find a Station it doesn't already know. Its one strength is hidden Stations, because a session holds the channel.
 
 ## What the simulator can't show
 
