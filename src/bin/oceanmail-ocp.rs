@@ -2022,9 +2022,11 @@ fn approval_select(db: Option<&str>) -> Result<Option<Approval>, String> {
 impl Spool {
     /// Station #788: whose mail a session moved. `sent_by_fp` and
     /// `received_by_fp` are the item bytes the session moved, by
-    /// fingerprint (hex). A sent item counts for its sender's account when
-    /// the sender is local; a received item counts in full for each
-    /// distinct local recipient's account, read from the item as it is in
+    /// fingerprint (hex). An account is the Station's login
+    /// ([`recipient_account`]: the local part up to `+`, lowercased). A
+    /// sent item counts for its sender's account when the sender is local;
+    /// a received item counts in full for each distinct local recipient's
+    /// account, read from the item as it is in
     /// `store` now (whole, or the part received so far). Bytes of an item
     /// with no local account, or whose envelope can't be read (relay mail,
     /// a sealed item, a part cut before its envelope ends), count in the
@@ -2049,8 +2051,12 @@ impl Spool {
                 Ok((sender, rcpts)) => Envelope::Known(sender, rcpts),
                 Err(_) => continue,
             };
+            // The Station's account: the login, as for departures (N1 on
+            // #789), so `bob@` and `bob+tag@` are one account.
             if let SenderClass::Local { account } = self.policy.sender_class(envelope) {
-                moved.add(&account, Direction::Sent, bytes);
+                if let Some(login) = recipient_account(&account, &self.policy.local) {
+                    moved.add(&login, Direction::Sent, bytes);
+                }
             }
         }
         for (fp_hex, &bytes) in received_by_fp {
@@ -2066,8 +2072,7 @@ impl Spool {
             };
             let accounts: BTreeSet<String> = rcpts
                 .iter()
-                .filter(|r| self.policy.has_local_rcpt(std::slice::from_ref(r)))
-                .map(|r| r.to_ascii_lowercase())
+                .filter_map(|r| recipient_account(r, &self.policy.local))
                 .collect();
             for account in accounts {
                 moved.add(&account, Direction::Received, bytes);
@@ -11178,6 +11183,7 @@ mod session_moved_tests {
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
             stop: None,
+            departures_db: None,
         };
         fs::create_dir_all(spool.inbox()).unwrap();
         let store = ItemStore::open(spool.inbox()).unwrap();
@@ -11201,7 +11207,7 @@ mod session_moved_tests {
     fn sent_bytes_go_to_the_local_sender() {
         let (spool, store) = spool("sent");
         let items = vec![
-            out(mail("Alice@B.test", &["x@c.test"])),
+            out(mail("Alice+news@B.test", &["x@c.test"])),
             out(mail("relay@c.test", &["y@d.test"])),
             out(b"not mail".to_vec()),
             // Offered but never sent: not counted.
@@ -11217,7 +11223,7 @@ mod session_moved_tests {
         assert_eq!(moved.received, 0);
         assert_eq!(
             moved.by_account,
-            BTreeMap::from([(("alice@b.test".to_string(), Direction::Sent), 100)])
+            BTreeMap::from([(("alice".to_string(), Direction::Sent), 100)])
         );
         fs::remove_dir_all(&spool.root).ok();
     }
@@ -11225,13 +11231,14 @@ mod session_moved_tests {
     #[test]
     fn received_bytes_go_to_each_local_recipient_once() {
         let (spool, store) = spool("received");
-        // Whole: two local accounts (one named twice), a domainless local
-        // name, a routed address and a relay recipient.
+        // Whole: two local accounts (one named three ways), a domainless
+        // local name, a routed address and a relay recipient.
         let whole = mail(
             "x@c.test",
             &[
                 "Carol@b.test",
                 "carol@B.TEST",
+                "carol+list@b.test",
                 "dave@b.test",
                 "postmaster",
                 "eve%f.test@b.test",
@@ -11264,9 +11271,9 @@ mod session_moved_tests {
         assert_eq!(
             moved.by_account,
             BTreeMap::from([
-                r("carol@b.test", 50),
-                r("dave@b.test", 50),
-                r("frank@b.test", 7),
+                r("carol", 50),
+                r("dave", 50),
+                r("frank", 7),
                 r("postmaster", 50),
             ])
         );

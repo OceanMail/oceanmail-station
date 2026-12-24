@@ -5,7 +5,8 @@
 //! `ocp_session_usage`: when it ended, the peer, our side, the airtime it
 //! was charged (as the `ocp_airtime` ledger was: measured TX, or wall time
 //! as an estimate) and the item bytes it moved each way. Beside it,
-//! `ocp_session_account_bytes` gives those bytes per local account: the
+//! `ocp_session_account_bytes` gives those bytes per local account (the
+//! Station's login, as `account_grants::recipient_account` gives it): the
 //! sender's account for mail we sent, each local recipient's account for
 //! mail we took. Bytes of an item with no local account (relay mail, a null
 //! sender, an envelope that can't be read) are in the session's totals

@@ -106,10 +106,11 @@ fn each_station_saves_the_session_per_account_and_a_restart_keeps_it() {
     let (rx_root, receiver) = spawn("rx", "peerb", "b.test", "testa", port_b);
     let (tx_root, sender) = spawn("tx", "testa", "a.test", "peerb", port_a);
 
-    // One item from a local account to two local accounts there (one named
-    // twice), one relayed through us from another domain.
+    // One item from a local account to two local accounts there (Bob named
+    // twice, once with a +tag: one account), one relayed through us from
+    // another domain.
     let local = "OCEANMAIL-MAIL 1\nfrom Alice@a.test\nrcpt bob@b.test\nrcpt carol@b.test\n\
-                 rcpt Bob@B.test\n\nSubject: one\n\nhello\n";
+                 rcpt Bob+news@B.test\n\nSubject: one\n\nhello\n";
     let relayed = "OCEANMAIL-MAIL 1\nfrom zed@c.test\nrcpt dan@b.test\n\nSubject: two\n\nhi\n";
     let out = tx_root.join("spool").join("out").join("peerb");
     fs::write(out.join("1000-local"), local).unwrap();
@@ -126,7 +127,7 @@ fn each_station_saves_the_session_per_account_and_a_restart_keeps_it() {
     assert_eq!((placed.3, placed.4), (l + r, 0), "{placed:?}");
     assert!(placed.2 > 0, "{placed:?}");
     let row = |a: &str, d: &str, n: i64| (a.to_string(), d.to_string(), n);
-    assert_eq!(sent_rows, [row("alice@a.test", "sent", l)]);
+    assert_eq!(sent_rows, [row("alice", "sent", l)]);
 
     // The answering side: both items' bytes taken, each local recipient's
     // account once.
@@ -138,9 +139,9 @@ fn each_station_saves_the_session_per_account_and_a_restart_keeps_it() {
     assert_eq!(
         received_rows,
         [
-            row("bob@b.test", "received", l),
-            row("carol@b.test", "received", l),
-            row("dan@b.test", "received", r),
+            row("bob", "received", l),
+            row("carol", "received", l),
+            row("dan", "received", r),
         ]
     );
     assert!(
