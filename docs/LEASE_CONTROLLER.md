@@ -3,8 +3,11 @@
 `src/lease.rs` implements a deterministic, in-memory GRID/CONTROL policy module.
 `src/classify.rs`, `src/route_admission.rs`, `src/band2_fairness.rs`, and
 `src/scheduling_harness.rs` are the follow-on slices described below. All five
-are exported by the Station library but none is wired into the daemon or an RF
-adapter.
+are exported by the Station library. Route admission and the lease
+controller are wired into a daemon so far: `oceanmail-ocp station
+--state-db` asks route admission before each call it places (#625, below)
+and holds one lease per placed call (#643, below). Classification and
+fairness are not yet.
 
 The initial lease controller and subsequent classification/admission/fairness
 modules are present in public source. Track remaining production integration work
@@ -242,18 +245,81 @@ line: `scheduling_state=readable routes=N fairness_scopes=N repairs=N`, or
 read as empty. The daemon still starts then, because nothing dispatches
 today, and the Postfix observer and status API don't depend on this state.
 Failing to create the tables stops the daemon, like any other
-state-database error at start. **Nothing in the daemon acts on the loaded
-state yet:** no dispatcher calls `DurableScheduler` or `DurableRepairs`
-(#21), and a future dispatcher must refuse automatic traffic while the
-state is unknown. `oceanmail-ocp station` (the link) does not read these
-stores either.
+state-database error at start. `oceanmail-station` itself acts on none of
+the loaded state; the link does, as below.
+
+**Route admission in the link (`ocp_scheduler.rs`, #625, slice 1 of #21).**
+`oceanmail-ocp station --state-db PATH` opens a `DurableScheduler` on the
+same database (the Station's `OCEANMAIL_STATE_DB`) with the
+`OCEANMAIL_ROUTE_BACKOFF_*` settings, keyed by peer name. Before each call
+it places, to send or for a due pull, it asks `admit`; a peer backing off
+is skipped that pass and logged once with the seconds left. After the call
+it records, and saves before going on (Primary's D3 ruling (b): no
+`Progress` marker yet): a dial with no session is `NoProgress`; a session
+that completed, or in which any item got custody `Stored` either way, is
+`RouteEstablished`; any other end is `NoProgress`; a local failure
+(`SessionEnd::Io`, a bad queue, no data port) records nothing. A failed
+save is logged and retried at the next idle pass, the stricter in-memory
+state still in force. If the store can't be read back, the link places no
+calls at all and still answers inbound ones (D2); the start-up line says
+`route admission: state unknown (...)`. Calls the link answers are not
+recorded. Without `--state-db` the link places every due call, as before.
+Process tests: `tests/ocp_station_routes.rs`.
+`oceanmail-station-doctor` reports a store the link refused, through
+`oceanmail-ocp state-check` (#644).
+
+**Lease per call and airtime (`ocp_airtime.rs`, #643, slice 2 of #21).**
+With `--state-db`, each call the link places holds one `LeaseController`
+on `StationPolicy.lease` (`OCEANMAIL_LEASE_SECS`,
+`OCEANMAIL_LEASE_CONTROL_CAP_SECS`), started with the dial and never
+rebuilt. Primary's D5 ruling: our calls are metered and enforced, answered
+sessions are metered and never refused, and no session is cut
+mid-exchange. The dial is `RouteSetup`, bounded overall by the grant
+(`StationTnc::dial_within`): each attempt waits at most the smaller of
+120 s and the grant left, and no attempt starts once it is spent, so a
+dial that runs out of lease never connects. After `CONNECTED` the link
+asks for `Payload` on the time since the dial began; `Expired` (a
+`CONNECTED` at the very edge of the grant) means no session starts, the link is disconnected, and the
+route records `NoProgress` as for a dial with no session. A session that
+runs past the lease is logged (`ran Ns past its lease (metered, not
+cut)`); the 7200 s after the exchange is the drain bound, not a lease.
+Every placed call (dial, session and teardown, failed dials included) and
+every answered session (to the end of its teardown) is added to
+`ocp_airtime`, one row per UTC day with placed and answered milliseconds,
+split at UTC midnight, saved before the next step; a
+restart keeps the day's totals and logs them at start. The charge is our
+own TX time measured from Mercury's PTT lines (`AirtimeCost::Measured`,
+#714), or the wall time (`AirtimeCost::Estimated`) only when the TNC sent
+none; each log line says which. The lease itself stays on the wall clock.
+Process tests: `tests/ocp_station_routes.rs` and
+`tests/ocp_station_ptt_airtime.rs`.
+
+**Band 2 selection (`ocp_scheduler.rs`, #645, slice 3 of #21).** With
+`--state-db`, a placed call no longer offers its peer's queue oldest
+first: once `CONNECTED`, the lease's `Payload` grant less
+`OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS` (30 s) is the budget, and
+`DurableScheduler::select_band2` picks and charges the items, saved before
+the OFFER. The candidates are the queue's oldest 1000 items, each read once
+for its envelope. Each item's scope is its sender's Station account
+(Primary's D6 ruling): a sender in a local mail domain is a `Group::Local`
+scope per account (lowercase); any other sender is `Group::Relay`, one
+scope per sending domain; a null sender or an unreadable envelope goes to
+one `Unbound` local scope. An item's cost is an estimate, its size at
+`OCEANMAIL_BAND2_ESTIMATE_BPS` (1000 bit/s), capped at the budget so an
+item bigger than a whole call still goes, alone, when its scope is due.
+Items not picked stay queued for the next call (no second queue). A failed
+save offers nothing that call; the session still pulls. Sessions the link
+answers offer their queue oldest first, as before: they hold no lease.
+Process tests: `tests/ocp_station_band2.rs`. Still to come (slices 4 and 5
+of the brief): measured throughput in place of the estimate, and
+`DurableRepairs`.
 
 Remaining follow-on work, with the open issues:
-- Wiring the stores into a real dispatcher in `oceanmail-ocp station`:
-  restore at start, save through the durable wrappers after each outcome,
-  turn and repair event, and transport-safe dispatch, interruption and
-  resume beyond the harness's synthetic ticks (#21; tracking #7). The
-  wiring brief (#182) is
+- The rest of the wiring in `oceanmail-ocp station` after route admission
+  (#625), the doctor's check (#644), the lease per call (#643) and Band 2
+  selection (#645): repair events, and transport-safe
+  dispatch, interruption and resume beyond the harness's synthetic ticks
+  (#21; tracking #7). The wiring brief (#182) is
   [on #21](https://github.com/OceanMail/oceanmail-station/issues/21#issuecomment-7895048985).
 - Measured throughput for `capacity_tier` in the daemon, its cost in Band 2
   selection, and ADR-007's per-message survival relay rule (#19). The

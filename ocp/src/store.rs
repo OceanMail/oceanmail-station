@@ -87,17 +87,28 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// One complete item read back by [`ItemStore::complete_items`]: its bytes
+/// verified against its fingerprint, with the metadata recorded when custody
+/// was given.
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoredItem {
+    /// Content fingerprint; the file name, and checked against `data`.
     pub fp: Fingerprint,
+    /// The whole item, exactly as received.
     pub data: Vec<u8>,
+    /// Band accepted with the item (0 to 3), from its `.meta` sidecar.
     pub band: u8,
+    /// Whether the item was offered sealed, from its `.meta` sidecar.
     pub sealed: bool,
 }
 
 /// Verified items and paths that failed payload or metadata verification.
 pub type CompleteItems = (Vec<StoredItem>, Vec<PathBuf>);
 
+/// One durable item store directory (the layout is in the module docs).
+/// Several handles, also from other processes, may use the same directory:
+/// every step is a whole-file rename, a create-new or a hard link, so none
+/// of them leaves a half-written complete item.
 pub struct ItemStore {
     dir: PathBuf,
     /// Test builds only: `false` skips the fsync after each partial write
@@ -200,10 +211,13 @@ impl ItemStore {
         true
     }
 
+    /// The store's directory, as passed to [`ItemStore::open`].
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// Where the complete item `fp` is, or would be: `<dir>/<fp hex>`. The
+    /// path alone says nothing about custody; see [`Self::is_complete`].
     pub fn complete_path(&self, fp: &Fingerprint) -> PathBuf {
         self.dir.join(hex(fp))
     }
@@ -330,12 +344,20 @@ impl ItemStore {
         self.finish_item(&e.fp, e.size, Some(e), check)
     }
 
-    /// A verified copy is held.
+    /// A verified copy is held: `<fp hex>` exists. Only [`Self::finish`] (or
+    /// the session's offered variant) puts it there, after checking the
+    /// bytes against `fp` and fsyncing them. On Unix the rename is durable
+    /// once the directory is fsynced, which happens before custody `Stored`
+    /// is reported. So `true` right after a crash may name an item whose
+    /// custody was never reported; a later OFFER of it gets `Stored` again
+    /// after the directory sync, without the bytes being re-sent.
     pub fn is_complete(&self, fp: &Fingerprint) -> bool {
         self.complete_path(fp).is_file()
     }
 
-    /// Bytes of a partial item held durably (0 when none).
+    /// Bytes of a partial item held durably (0 when none): the resume offset
+    /// for its next ITEM. Each [`Self::write`] is fsynced before it returns,
+    /// so this length survives a crash. It is not custody.
     pub fn have(&self, fp: &Fingerprint) -> u64 {
         fs::metadata(self.part_path(fp))
             .map(|m| m.len())

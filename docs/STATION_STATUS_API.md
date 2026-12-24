@@ -23,6 +23,7 @@ with no SQLite or path detail).
 | Route | Permission | Scope |
 | --- | --- | --- |
 | `GET /api/v1/link` | `station_status_read` | Vessel-wide link and radio summary. No message content or addresses. |
+| `GET /api/v1/link/airtime?days=` | `station_status_read` | Metered OCP airtime for each of the last `days` UTC days, today first. `days` 1..=400, default 7. See [Link and radio](#link-and-radio). |
 | `GET /api/v1/link/attempts?remote_system=&limit=` | `station_status_read` | Transport attempt records; empty, because the OCP link records no sessions or attempts. `limit` 1..=500, default 50. |
 | `GET /api/v1/link/outbound-queue` | `station_status_read` | OCP outbound queue per peer: item count, bytes, oldest item. Evidence level **queued, not sent**. See [OCP outbound queue](#ocp-outbound-queue). |
 | `GET /api/v1/link/outbound-queue/summary` | `station_status_read` | The same queue as one total for Desktop: item count, bytes, age of the oldest item. No peer names. Evidence level **queued, not sent**. |
@@ -268,6 +269,30 @@ handed over again after an in-doubt hand-off has two lines but counts once.
 The link view has no sender, recipient, Message-ID, fingerprint,
 peer or spool path. `remote_systems` stays empty.
 
+`airtime` (station #681) is today's metered OCP airtime, read-only from the
+`ocp_airtime` ledger in the Station database (`OCEANMAIL_STATE_DB`). The ledger
+is written by `oceanmail-ocp station` when its `--state-db` is that database
+(station #643): `{utc_day, placed_s, answered_s}`, where `utc_day` is
+`unix / 86400`, and the seconds are whole seconds, rounded down, for calls
+this Station placed (dial, session and teardown) and for sessions it answered.
+A ledger with no row for today gives zeros. With no `ocp_airtime` table in the
+database (the link runs without `--state-db`, or with another database),
+`airtime` is `null`: nothing is metered here, which is not zero. When the
+ledger can't be read, `airtime` is `null` too, and `airtime_error` gives a
+fixed text starting `unknown:` (no path or database detail). The route still
+answers. This is local counting only: there are no balances (they stay with
+the Server, #202), and no web UI shows it yet.
+
+`/api/v1/link/airtime?days=N` (station #750) gives the same ledger over
+several days: `{observed_at_unix, days, airtime}`, where `airtime` has one
+`{utc_day, placed_s, answered_s}` entry for each UTC day from today back, `N`
+entries in all, newest first. A day with no row gives zeros, but only while
+the ledger exists: with no `ocp_airtime` table, `airtime` is `null`, and when
+the ledger can't be read it is `null` with `airtime_error`, as above. `N` is
+1 to 400 (the ledger keeps 400 days, station #734), default 7. Anything else,
+including a sign, a space or a word, is a 400 response with the fixed message
+`days must be a whole number 1..=400`. The database is opened read-only.
+
 `/api/v1/link/attempts` returns an empty `attempts` list: the OCP link records
 custody and hand-off, not sessions or attempts. An empty list is not proof that
 no call happened. (The UUCP caller-attempt recorder this view used was removed.)
@@ -286,6 +311,12 @@ no call happened. (The UUCP caller-attempt recorder this view used was removed.)
   `command_errors`; a failed `get_ptt` is not "PTT off". A failed poll keeps
   the last snapshot with its own timestamp and reports
   `consecutive_failures`/`last_error`; `last_snapshot_age_seconds` shows age.
+- `stale` is true when the observer is configured and more than 3 ×
+  `poll_interval_seconds` have passed since the last successful poll, or since
+  the Station started if none has succeeded (station #635). It is worked out
+  when the route is read, so an observer task that stopped, recording neither
+  a success nor a failure, still shows. The status summary's `radio` indicator
+  is then `stale`; a recorded failure still gives `failing`.
 - Radio state is not message evidence.
 
 `not_available` lists what the link view cannot show today: Mercury modem

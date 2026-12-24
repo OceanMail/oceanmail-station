@@ -88,17 +88,33 @@ class ItemSize(unittest.TestCase):
             self.assertEqual(self.summary[w]["items"], 10 if "+" in w else 5)
             self.assertTrue(self.summary[w]["round_trip_ok"])
 
+    def cell(self, label, column):
+        """The cell under `column` (found by its header) in `label`'s row of
+        the first table, so a new column cannot move the check."""
+        lines = self.md.splitlines()
+        header = next(l for l in lines if l.startswith("| Workload |"))
+        line = next(l for l in lines if l.startswith("| %s |" % label))
+        return line.split("|")[header.split("|").index(" %s " % column)], line
+
     def test_report_marks_a_miss_as_a_miss(self):
+        # CMP-2 is judged without the envelope (station #550).
         for label, s in self.summary.items():
-            line = next(l for l in self.md.splitlines() if l.startswith("| %s |" % label))
-            self.assertEqual("**MISS**" in line.split("|")[-5],
-                             s["max_v2_over_uuxcomp"] > summarize.CMP2_BAR, line)
+            cell, line = self.cell(label, "CMP-2 (<= 105%)")
+            self.assertEqual("**MISS**" in cell,
+                             s["max_v2_less_envelope_over_uuxcomp"] > summarize.CMP2_BAR, line)
 
     def test_report_marks_a_like_for_like_miss_as_a_miss(self):
         for label, s in self.summary.items():
-            line = next(l for l in self.md.splitlines() if l.startswith("| %s |" % label))
-            self.assertEqual("**MISS**" in line.split("|")[-3],
-                             s["max_v2_over_like_for_like"] > summarize.CMP2_BAR, line)
+            cell, line = self.cell(label, "like-for-like (<= 105%)")
+            self.assertEqual("**MISS**" in cell,
+                             s["max_v2_less_envelope_over_like_for_like"] > summarize.CMP2_BAR, line)
+
+    def test_with_envelope_ratios_are_reported(self):
+        for label, s in self.summary.items():
+            cell, line = self.cell(label, "with envelope: v2 / uuxcomp_like max")
+            self.assertEqual(cell.strip(), "%.3f" % s["max_v2_over_uuxcomp"], line)
+            cell, line = self.cell(label, "with envelope: v2 / like-for-like max")
+            self.assertEqual(cell.strip(), "%.3f" % s["max_v2_over_like_for_like"], line)
 
     def test_overhead_split_adds_up(self):
         # station #264: v2 item = uuxcomp_like + item header + kept headers

@@ -74,6 +74,19 @@ pub const BAND2_MAX_TURNS: Setting = setting("OCEANMAIL_BAND2_MAX_TURNS", "16", 
 pub const LEASE_SECS: Setting = setting("OCEANMAIL_LEASE_SECS", "600", "ADR-008");
 pub const LEASE_CONTROL_CAP_SECS: Setting =
     setting("OCEANMAIL_LEASE_CONTROL_CAP_SECS", "120", "ADR-008");
+/// Kept back from a call's payload time for the session's own close
+/// (custody, END, BYE), so Band 2 never fills the lease to its edge.
+pub const LEASE_TEARDOWN_RESERVE_SECS: Setting =
+    setting("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS", "30", "ADR-008");
+/// The link rate Band 2 assumes to turn an item's bytes into airtime
+/// until measured throughput feeds the scheduler (#21, slice 4).
+pub const BAND2_ESTIMATE_BPS: Setting = setting("OCEANMAIL_BAND2_ESTIMATE_BPS", "1000", "ADR-007");
+/// The highest [`BAND2_ESTIMATE_BPS`] accepted (station #749): 10 Mbit/s,
+/// far above any HF modem, so a larger value is a typo. Far below the
+/// rate (about 5·10¹¹ bit/s) at which a call's Band 2 budget, capped at
+/// the batch limit's worth of airtime in whole ms, would round to 0 and
+/// a placed call would offer nothing.
+pub const BAND2_ESTIMATE_BPS_MAX: u64 = 10_000_000;
 pub const TIER_MIN_BPS: Setting = setting("OCEANMAIL_TIER_MIN_BPS", "100,300,1000,3000", "ADR-007");
 pub const TIER_PAYLOAD_PCT: Setting = setting(
     "OCEANMAIL_TIER_PAYLOAD_PCT",
@@ -118,6 +131,8 @@ pub const SETTINGS: &[Setting] = &[
     BAND2_MAX_TURNS,
     LEASE_SECS,
     LEASE_CONTROL_CAP_SECS,
+    LEASE_TEARDOWN_RESERVE_SECS,
+    BAND2_ESTIMATE_BPS,
     TIER_MIN_BPS,
     TIER_PAYLOAD_PCT,
     TIER_RELAY_PCT,
@@ -160,6 +175,10 @@ pub struct StationPolicy {
     pub route_attempts: AttemptPolicy,
     pub band2: SelectionPolicy,
     pub lease: LeasePolicy,
+    /// Shorter than the lease ([`LEASE_TEARDOWN_RESERVE_SECS`]).
+    pub teardown_reserve: Duration,
+    /// 1 to [`BAND2_ESTIMATE_BPS_MAX`] ([`BAND2_ESTIMATE_BPS`]).
+    pub band2_estimate_bps: u64,
     pub tier_thresholds: TierThresholds,
     pub tier_weights: TierWeights,
     pub tier_window_samples: usize,
@@ -289,6 +308,20 @@ impl StationPolicy {
             };
             rejected(key, e)
         })?;
+        let teardown_reserve = Duration::from_secs(r.number(LEASE_TEARDOWN_RESERVE_SECS)?);
+        if teardown_reserve >= lease.duration() {
+            return Err(rejected(
+                LEASE_TEARDOWN_RESERVE_SECS.key,
+                "ReserveNotShorterThanLease",
+            ));
+        }
+        let band2_estimate_bps: u64 = r.number(BAND2_ESTIMATE_BPS)?;
+        if band2_estimate_bps == 0 {
+            return Err(rejected(BAND2_ESTIMATE_BPS.key, "ZeroRate"));
+        }
+        if band2_estimate_bps > BAND2_ESTIMATE_BPS_MAX {
+            return Err(rejected(BAND2_ESTIMATE_BPS.key, "RateTooHigh"));
+        }
 
         let [t1, t2, t3, t4] = r.list::<4, u64>(TIER_MIN_BPS)?;
         let tier_thresholds =
@@ -344,6 +377,8 @@ impl StationPolicy {
             route_attempts,
             band2,
             lease,
+            teardown_reserve,
+            band2_estimate_bps,
             tier_thresholds,
             tier_weights,
             tier_window_samples,
@@ -403,6 +438,8 @@ mod tests {
             .all(|(_, _, origin)| *origin == Origin::Default));
         assert_eq!(policy.tier_thresholds, TierThresholds::adr007_initial());
         assert_eq!(policy.band2.max_turns, 16);
+        assert_eq!(policy.teardown_reserve, Duration::from_secs(30));
+        assert_eq!(policy.band2_estimate_bps, 1000);
         assert_eq!(policy.borrow.voice_lookback, Duration::from_secs(300));
         assert_eq!(policy.gateway.mode, GatewayMode::Off);
         assert_eq!(policy.gateway.advert_ttl, Duration::from_secs(900));
@@ -500,6 +537,16 @@ mod tests {
             ),
             ("OCEANMAIL_LEASE_SECS", "0", "OCEANMAIL_LEASE_SECS"),
             (
+                "OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS",
+                "600",
+                "OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS",
+            ),
+            (
+                "OCEANMAIL_BAND2_ESTIMATE_BPS",
+                "0",
+                "OCEANMAIL_BAND2_ESTIMATE_BPS",
+            ),
+            (
                 "OCEANMAIL_TIER_MIN_BPS",
                 "300,100,1000,3000",
                 "OCEANMAIL_TIER_MIN_BPS",
@@ -539,6 +586,21 @@ mod tests {
             let err = load_with(&[(key, value)]).unwrap_err();
             assert_eq!(err.key, *named, "{key}={value}");
             assert!(err.reason.starts_with("rejected"), "{key}={value}: {err}");
+        }
+    }
+
+    /// Station #749: the Band 2 estimate has an upper bound; the maximum
+    /// is accepted and one over it is refused by name.
+    #[test]
+    fn band2_estimate_has_an_upper_bound() {
+        let max = BAND2_ESTIMATE_BPS_MAX.to_string();
+        let policy = load_with(&[("OCEANMAIL_BAND2_ESTIMATE_BPS", &max)]).unwrap();
+        assert_eq!(policy.band2_estimate_bps, BAND2_ESTIMATE_BPS_MAX);
+        for over in [BAND2_ESTIMATE_BPS_MAX + 1, u64::MAX] {
+            let err =
+                load_with(&[("OCEANMAIL_BAND2_ESTIMATE_BPS", &over.to_string())]).unwrap_err();
+            assert_eq!(err.key, "OCEANMAIL_BAND2_ESTIMATE_BPS");
+            assert!(err.reason.contains("RateTooHigh"), "{over}: {err}");
         }
     }
 

@@ -84,7 +84,10 @@ jobs:
           sudo apt-get update -q
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3-numpy
       - name: OCP prototype and Mercury TNC adapter unit tests (no Mercury)
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py
+        # Every lab/s0-sim/test_*.py (station #666). test_corpus.py's
+        # StationBinary class needs OCEANMAIL_OCP_BIN and skips here: the
+        # smoke job runs it against the Rust build.
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py lab/s0-sim/test_annotate.py lab/s0-sim/test_corpus.py lab/s0-sim/test_s0sim.py lab/s0-sim/test_tx_check.py
 
   smoke:
     # Also the scheduled regression run (#121), which adds the resume step below.
@@ -116,6 +119,13 @@ jobs:
             exit 1; }
       - name: Build Rust oceanmail-ocp
         run: cargo build --release --locked --bin oceanmail-ocp
+      - name: Corpus items through the Station binary (test_corpus.StationBinary)
+        # station #666: the one test_corpus.py class that needs the binary,
+        # which ocp-unit does not build.
+        working-directory: lab/s0-sim
+        env:
+          OCEANMAIL_OCP_BIN: ${{ github.workspace }}/target/release/oceanmail-ocp
+        run: python3 -W error::ResourceWarning -m unittest -v test_corpus.StationBinary
       - name: Item bytes over s0-corpus-1 through the Station binary (gate CMP-1, CMP-2, CMP-7)
         # No channel: item bytes depend on the corpus and the encoder only.
         # Fails on a CMP-1 round-trip failure. CMP-2 and CMP-7 are reported
@@ -146,6 +156,9 @@ jobs:
       - name: Summarize
         if: always()
         run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" || true
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "smoke" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -215,6 +228,12 @@ jobs:
           seed0=$(( 1 + SHARD * half ))
           timeout 20400 sudo -E python3 lab/s0-sim/run_matrix.py --arms "$ARMS" --workloads "$WORKLOADS" \
             --profiles "$PROFILE" --reps "$half" --seed0 "$seed0" --parallel 3 --out-dir "$RUNNER_TEMP/s0res" || true
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          PROFILE: ${{ matrix.profile }}
+          SHARD: ${{ matrix.shard }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "matrix-$PROFILE-$SHARD" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -263,6 +282,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/s0res/logs"
           sudo sh -c 'cp "$1"/ocp-N0/*.log "$1"/ocp-N1/*.log "$2"' _ "$run" "$RUNNER_TEMP/s0res/logs/" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "c4-poor-attach" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -377,41 +399,143 @@ jobs:
                 "completion", r["completion"], "airtime_s/KB", r["airtime_s_per_delivered_kb"],
                 "airtime_total_s", t.get("airtime_total_s"),
                 "attempts", [[(x["rc"], x["wall_s"]) for x in h["attempts"]] for h in r.get("hop_results", [])])
-          # Delivered rate per hop as annotations: job logs and artifacts are not
-          # readable from agent sessions, check-run annotations are (squad-ops #3).
-          name = sys.argv[1].rsplit("/", 1)[-1][:-5]
-          late = (r.get("sim_final") or {}).get("late_blocks")
-          for h in r.get("hop_results", []):
-              down = ((h.get("tnc_bytes") or {}).get(h.get("to")) or {}).get("down") or 0
-              bps = down * 8 / h["virtual_s"] if h.get("virtual_s") else None
-              print("::notice title=s0 rate %s hop %d::%s->%s delivered %d B in %.1f virtual s = %s bps; "
-                    "completion %s; late_blocks %s" % (
-                        name, h["hop"], h["from"], h["to"], down, h.get("virtual_s") or 0,
-                        "%.1f" % bps if bps is not None else "n/a", r.get("completion"), late))
-          # station #312: peer-auth cost per side, also as an annotation
-          pa = r.get("peer_auth")
-          if pa:
-              s = pa.get("sides") or {}
-              print("::notice title=s0 peer_auth %s::policy %s versions %s; caller handshake %s B/session, "
-                    "%s tags = %s B, auth %s%% of link; responder handshake %s B/session, %s tags = %s B, "
-                    "auth %s%% of link; completion %s return %s; parse_errors %s" % (
-                        name, pa.get("policy"), json.dumps(pa.get("sessions"), sort_keys=True),
-                        *[(s.get(side) or {}).get(k) for side in ("caller", "responder")
-                          for k in ("handshake_bytes_per_session", "tags", "tag_bytes", "auth_pct_of_link")],
-                        r.get("completion"), r.get("return_completion"), pa.get("parse_errors")))
-          # station #203 (gate G-6): multi-hop and two-way runs, one line per run
-          mh = r.get("multihop_check")
-          if mh and (r.get("hops", 1) > 1 or r.get("return_workload")):
+          PY
+          done
+      # Check-run annotations: job logs and artifacts are not readable from
+      # agent sessions, annotations are (squad-ops #3). GitHub keeps only 10
+      # notices per step, so each kind has a step of its own and a step that
+      # would print more ends in one summary notice naming the rest (#675).
+      - name: G-6 per run as check-run annotations (station #203, #675)
+        # One line per multi-hop or two-way run: gate G-6 evidence, never
+        # crowded out by hop rates.
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP"/s0res/c4-*.json <<'PY'
+          import json, sys
+          CAP = 10
+          lines = []
+          for path in sys.argv[1:]:
+              try:
+                  r = json.load(open(path))
+              except (OSError, ValueError):
+                  continue
+              name = path.rsplit("/", 1)[-1][:-5]
+              mh = r.get("multihop_check")
+              if not (mh and (r.get("hops", 1) > 1 or r.get("return_workload"))):
+                  continue
               calls = ["%s%s>%s %s/%s" % ("" if c["direction"] == "fwd" else "ret ", c["from"], c["to"],
                                           c["custody_ok"], c["custody_expected"])
                        for c in r.get("hop_results", []) + (r.get("return_hop_results") or [])]
-              print("::notice title=s0 G-6 %s::%s; hops %s drop_hop %s; completion %s return %s; "
-                    "relays kept %s; custody per call %s" % (
-                        name, mh["check"], r.get("hops"), r.get("drop_hop"), r.get("completion"),
-                        r.get("return_completion"), json.dumps(r.get("relay_copies"), sort_keys=True),
-                        ", ".join(calls)))
+              lines.append((name, mh["check"], "%s; hops %s drop_hop %s; completion %s return %s; "
+                            "relays kept %s; custody per call %s" % (
+                                mh["check"], r.get("hops"), r.get("drop_hop"), r.get("completion"),
+                                r.get("return_completion"), json.dumps(r.get("relay_copies"), sort_keys=True),
+                                ", ".join(calls))))
+          # A FAIL is never the line left out: FAIL runs go first.
+          lines.sort(key=lambda x: x[1] != "FAIL")
+          shown = lines if len(lines) <= CAP else lines[:CAP - 1]
+          for name, _, msg in shown:
+              print("::notice title=s0 G-6 %s::%s" % (name, msg))
+          rest = lines[len(shown):]
+          if rest:
+              checks = {}
+              for _, check, _ in rest:
+                  checks[check] = checks.get(check, 0) + 1
+              print("::notice title=s0 G-6 summary::%d more runs not annotated (per-step cap); checks %s: %s" % (
+                  len(rest), json.dumps(checks, sort_keys=True), ", ".join(n for n, _, _ in rest)))
           PY
-          done
+      - name: Hop rates and peer-auth cost as check-run annotations (station #312, #675)
+        # Peer-auth lines first (one per run), then the delivered rate per
+        # hop. Hop rates past the cap end in one summary notice.
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP"/s0res/c4-*.json <<'PY'
+          import json, sys
+          CAP = 10
+          auth, rates = [], []
+          for path in sys.argv[1:]:
+              try:
+                  r = json.load(open(path))
+              except (OSError, ValueError):
+                  continue
+              name = path.rsplit("/", 1)[-1][:-5]
+              late = (r.get("sim_final") or {}).get("late_blocks")
+              for h in r.get("hop_results", []):
+                  down = ((h.get("tnc_bytes") or {}).get(h.get("to")) or {}).get("down") or 0
+                  bps = down * 8 / h["virtual_s"] if h.get("virtual_s") else None
+                  rates.append(("s0 rate %s hop %d" % (name, h["hop"]), name, bps,
+                                "%s->%s delivered %d B in %.1f virtual s = %s bps; completion %s; late_blocks %s" % (
+                                    h["from"], h["to"], down, h.get("virtual_s") or 0,
+                                    "%.1f" % bps if bps is not None else "n/a", r.get("completion"), late)))
+              pa = r.get("peer_auth")
+              if pa:
+                  s = pa.get("sides") or {}
+                  auth.append(("s0 peer_auth %s" % name,
+                               "policy %s versions %s; caller handshake %s B/session, "
+                               "%s tags = %s B, auth %s%% of link; responder handshake %s B/session, %s tags = %s B, "
+                               "auth %s%% of link; completion %s return %s; parse_errors %s" % (
+                                   pa.get("policy"), json.dumps(pa.get("sessions"), sort_keys=True),
+                                   *[(s.get(side) or {}).get(k) for side in ("caller", "responder")
+                                     for k in ("handshake_bytes_per_session", "tags", "tag_bytes",
+                                               "auth_pct_of_link")],
+                                   r.get("completion"), r.get("return_completion"), pa.get("parse_errors"))))
+          notices = auth + [(title, msg) for title, _, _, msg in rates]
+          shown = notices if len(notices) <= CAP else notices[:CAP - 1]
+          for title, msg in shown:
+              print("::notice title=%s::%s" % (title, msg))
+          left = len(notices) - len(shown)
+          if left:
+              rest_auth = auth[len(shown):]
+              rest_rates = rates[max(0, len(shown) - len(auth)):]
+              bps = [b for _, _, b, _ in rest_rates if b is not None]
+              runs = sorted(set(n for _, n, _, _ in rest_rates) | set(t[len("s0 peer_auth "):] for t, _ in rest_auth))
+              print("::notice title=s0 rate summary::%d more notices not annotated (per-step cap): %d hop rates, "
+                    "min %s max %s bps; %d peer-auth lines; runs %s" % (
+                        left, len(rest_rates), "%.1f" % min(bps) if bps else "n/a",
+                        "%.1f" % max(bps) if bps else "n/a", len(rest_auth), ", ".join(runs)))
+          PY
+      - name: PROGRESS cost as check-run annotations (station #392)
+        # A step of its own: GitHub keeps only 10 notices per step (#663
+        # review).
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP"/s0res/c4-*.json <<'PY'
+          import json, sys
+          CAP = 10
+          lines = []
+          for path in sys.argv[1:]:
+              try:
+                  r = json.load(open(path))
+              except (OSError, ValueError):
+                  continue
+              name = path.rsplit("/", 1)[-1][:-5]
+              # Only when a Rust side reported counts: a Python-only run speaks
+              # OCP 0.1 (no PROGRESS) and would print None everywhere.
+              pr = r.get("progress")
+              if not (pr and any(pr.get(k) is not None for k in ("caller_sent", "responder_sent"))):
+                  continue
+              lines.append((name, "%s; PROGRESS sent caller %s responder %s; received caller %s "
+                    "responder %s; sessions caller %s responder %s; on link %s frames = %s B; extra reverse "
+                    "turns <= %s; parse_errors %s; virtual_s %s" % (
+                        r["evidence_level"], *[pr.get(k) for k in (
+                            "caller_sent", "responder_sent", "caller_received", "responder_received",
+                            "caller_sessions", "responder_sessions", "frames_on_link", "bytes_on_link")],
+                        "unknown" if pr.get("extra_reverse_turns_max") is None else pr["extra_reverse_turns_max"],
+                        pr.get("parse_errors"),
+                        "/".join("%.0f" % (h.get("virtual_s") or 0) for h in r.get("hop_results", [])) or None)))
+          shown = lines if len(lines) <= CAP else lines[:CAP - 1]
+          for name, msg in shown:
+              print("::notice title=s0 progress %s::%s" % (name, msg))
+          if len(lines) > len(shown):
+              print("::notice title=s0 progress summary::%d more runs not annotated (per-step cap): %s" % (
+                  len(lines) - len(shown), ", ".join(n for n, _ in lines[len(shown):])))
+          PY
+      - name: Reported own TX vs sim airtime as check-run annotations (station #715)
+        # A step of its own: GitHub keeps only 10 annotations per step. A
+        # node more than 2 % off, or a session with no PTT figure, gets a
+        # warning; it does not fail the job. SIMULATOR evidence only.
+        if: always()
+        run: python3 lab/s0-sim/summarize.py "$RUNNER_TEMP/s0res" --tx-annotations || true
       - name: Gate OCP-3 (a) and (b) verdict (a FAIL fails the job)
         # station #623: a cell whose runs are in an OCP-3 scenario fails on a
         # FAIL verdict. INSUFFICIENT (a seed missing or discarded) and a cell
@@ -484,6 +608,11 @@ jobs:
           # every log of the run (sender, adapters, listener, TNC control, Mercury, sim), not the stores
           sudo sh -c 'cd /tmp/s0runs && find . -name "*.log" -o -name sim.out | tar czf "$1" -T -' _ "$RUNNER_TEMP/s0res/runlogs.tgz" || true
           sudo chmod -R a+rX "$RUNNER_TEMP/s0res"
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          NAME: ${{ matrix.name }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "c4-drops-$NAME" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -573,6 +702,27 @@ jobs:
               msg = json.dumps(out, separators=(',', ':'), default=str)[:60000]
               print('::notice title=cmp4 run %d::%s' % (run, msg.replace('%', '%25').replace('\\r', '%0D').replace('\\n', '%0A')))
           " "$R/c4-$NAME.json" "$R/c4-$NAME.check-1.json" "$R/c4-$NAME-run2.json" "$R/c4-$NAME.check-2.json" || true
+          # SIM-5 before the compare (station #719): summarize.py discards a
+          # run that fell behind real time, so CMP-4 must not pass on one.
+          python3 -c "
+          import json, sys
+          sys.path.insert(0, 'lab/s0-sim')
+          import summarize
+          runs = []
+          for n, p in enumerate(sys.argv[1:], 1):
+              try:
+                  with open(p) as f:
+                      r = json.load(f)
+              except (OSError, ValueError):
+                  r = None
+              runs.append(('run %d' % n, r))
+          late, unknown = summarize.sim5_refusals(runs)
+          for m in unknown:
+              print('::warning title=cmp4 SIM-5::' + m)
+          for m in late:
+              print('::error title=cmp4 SIM-5::' + m)
+          sys.exit(1 if late else 0)
+          " "$R/c4-$NAME.json" "$R/c4-$NAME-run2.json"
           cmp "$R/c4-$NAME.check-1.json" "$R/c4-$NAME.check-2.json"
           python3 -c "
           import json, sys
@@ -651,6 +801,11 @@ jobs:
             f="$RUNNER_TEMP/s0res/callcost-$PROFILE-snr$SNR-s$SEED.json"
             python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['calls_made']==r['calls_planned'] and r['miss_rate'] is not None, r" "$f"
           done
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          POINT: ${{ matrix.point }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "call-cost $POINT" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |
@@ -716,6 +871,11 @@ jobs:
             f="$RUNNER_TEMP/s0res/contention-b$BOATS-$HEAR-bo$BACKOFF-s$SEED.json"
             python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['evidence_level']=='SIMULATOR' and r['shore_listener_alive_at_end'] and r['completed_sessions_in_window'] is not None and r['wasted_airtime_s'] is not None, r" "$f"
           done
+      - name: Results as check-run annotations (station #357)
+        if: always()
+        env:
+          POINT: ${{ matrix.point }}
+        run: python3 lab/s0-sim/annotate.py "$RUNNER_TEMP/s0res" --job "contention $POINT" || true
       - name: Results into the job log (base64 tar.gz between markers)
         if: always()
         run: |

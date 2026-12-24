@@ -810,15 +810,28 @@ class Turnarounds(unittest.TestCase):
                 f.write("%.3f %s %s\n" % (self.T0 + t, d, ln))
         return p
 
-    def sender(self, name, at, end="complete", progress_rx=0, progress_tx=0, version="Some((0, 2))"):
+    def hms(self, at):
         tod = self.T0 + at
-        hms = "%02d:%02d:%06.3f" % ((tod // 3600) % 24, (tod // 60) % 60, tod % 60)
+        return "%02d:%02d:%06.3f" % ((tod // 3600) % 24, (tod // 60) % 60, tod % 60)
+
+    def sender(self, name, at, end="complete", progress_rx=0, progress_tx=0, version="Some((0, 2))",
+               timeline="hello@0.0s"):
         p = os.path.join(self.tmp, name)
         with open(p, "w") as f:
-            f.write("[ocp tnc %s] CONNECTED N0 N1 2300 (attempt 1)\n" % hms)
+            f.write("[ocp tnc %s] CONNECTED N0 N1 2300 (attempt 1)\n" % self.hms(at))
             f.write("[ocp-rs send 16:41:27] %s: version %s custody 1/1 item_bytes=592 progress_rx=%d | "
-                    "peer_offer=1 want=1 declined=0 pulled_custody=1 progress_tx=%d rc=0 timeline: hello@0.0s\n"
-                    % (end, version, progress_rx, progress_tx))
+                    "peer_offer=1 want=1 declined=0 pulled_custody=1 progress_tx=%d rc=0 timeline: %s\n"
+                    % (end, version, progress_rx, progress_tx, timeline))
+        return p
+
+    def listener(self, name, at, progress_tx=0, timeline="hello@0.0s"):
+        p = os.path.join(self.tmp, name)
+        with open(p, "w") as f:
+            f.write("[ocp tnc %s] listening on TNC port 20010 as N1\n" % self.hms(at - 60))
+            f.write("[ocp tnc %s] CONNECTED N0 N1 2300\n" % self.hms(at))
+            f.write('[ocp-rs recv 16:41:27] peer Some("N0") (unauthenticated) version Some((0, 2)) offer=1 want=1 '
+                    "declined=0 custody=1 progress_tx=%d | back_offer=1 back_custody=1 back_bytes=592 "
+                    "progress_rx=0 end: complete timeline: %s\n" % (progress_tx, timeline))
         return p
 
     # caller N0 and responder N1 of one call; times in seconds from T0
@@ -924,6 +937,146 @@ class Turnarounds(unittest.TestCase):
                                [self.sender("sender-0-0.log", 0.45)])
         self.assertEqual((r["sessions"][0]["turnarounds"], r["sessions"][0]["check"]), (7, "FAIL"))
         self.assertEqual(r["failed"], 1)
+
+    # Station #646: seven runs, the caller's at 40 s and the responder's at
+    # 45 s being the two extra ones (caller CONNECTED at 0.45 s)
+    EXTRA_C = [(40.0, "down", "BUFFER 5"), (44.0, "down", "BUFFER 0")]
+    EXTRA_R = [(39.0, "down", "BUFFER 0"), (45.0, "down", "BUFFER 300")]
+
+    def seven(self, timeline, progress_tx=1, progress_rx=0, listener=None):
+        return arm_c4.turnarounds(
+            self.ctl("c.log", sorted(self.CALLER + self.EXTRA_C)), self.ctl("r.log", sorted(self.RESPONDER + self.EXTRA_R)),
+            [self.sender("sender-0-0.log", 0.45, progress_tx=progress_tx, progress_rx=progress_rx, timeline=timeline)],
+            [listener] if listener else [])
+
+    def test_progress_in_its_own_turn_is_not_a_turnaround(self):
+        # the caller's PROGRESS (39.5 s after its CONNECTED) opens the run at
+        # 40 s and it writes nothing else before the responder's next run:
+        # ocp-draft 7.3's PROGRESS turn, not one of 7.2's five
+        r = self.seven("hello@0.0s want@14.0s return-items@35.0s progress@39.5s end@62.0s")
+        s = r["sessions"][0]
+        self.assertEqual(s["progress_turns"], [{"at": 39.5, "side": "caller", "turn": 5, "own_turn": True,
+                                                "progress_only": True}])
+        self.assertEqual((s["turnarounds"], s["turnarounds_without_progress"], s["check"], s["reason"]),
+                         (7, 5, "PASS", None))
+        self.assertEqual(r["max_checked"], 5)
+
+    def test_progress_inside_a_data_turn_leaves_the_extra_turns(self):
+        # sent while the caller's buffer still held its ITEMs (21.8-37.8 s):
+        # it rides in that turn, so the runs at 40 and 45 s stay and fail
+        r = self.seven("hello@0.0s want@14.0s progress@29.5s end@62.0s")
+        s = r["sessions"][0]
+        self.assertEqual(s["progress_turns"], [{"at": 29.5, "side": "caller", "turn": 3, "own_turn": False,
+                                                "progress_only": False}])
+        self.assertEqual((s["turnarounds_without_progress"], s["check"]), (7, "FAIL"))
+
+    def test_a_turn_opened_by_progress_that_carries_more_is_a_turnaround(self):
+        # the caller enters another phase (and writes) inside the turn
+        r = self.seven("hello@0.0s want@14.0s progress@39.5s custody@41.0s end@62.0s")
+        s = r["sessions"][0]
+        self.assertEqual([(x["own_turn"], x["progress_only"]) for x in s["progress_turns"]], [(True, False)])
+        self.assertEqual((s["turnarounds_without_progress"], s["check"]), (7, "FAIL"))
+
+    def test_a_phase_at_the_next_turns_start_is_not_decided(self):
+        # #655 review (Codex): custody 44.3 s after CONNECTED (44.75 s) is
+        # within 0.5 s of the responder's run at 45 s, so it may have gone
+        # in the PROGRESS turn: neither PASS nor FAIL
+        r = self.seven("hello@0.0s want@14.0s progress@39.5s custody@44.3s end@62.0s")
+        s = r["sessions"][0]
+        self.assertEqual([(x["own_turn"], x["progress_only"]) for x in s["progress_turns"]], [(True, None)])
+        self.assertEqual((s["check"], s["reason"]),
+                         ("INSUFFICIENT", "over 5 with 1 PROGRESS frame(s) not matched to a turn or not decided"))
+        # one earlier, clearly inside the turn: FAIL; clearly after it: PASS
+        s = self.seven("hello@0.0s progress@39.5s custody@43.5s end@62.0s")["sessions"][0]
+        self.assertEqual(s["check"], "FAIL")
+        s = self.seven("hello@0.0s progress@39.5s custody@45.5s end@62.0s")["sessions"][0]
+        self.assertEqual(s["check"], "PASS")
+
+    def test_unmatched_progress_keeps_the_session_insufficient(self):
+        # no BUFFER rise within 2 s of the send and the caller's buffer empty
+        r = self.seven("hello@0.0s want@14.0s progress@16.0s end@62.0s")
+        s = r["sessions"][0]
+        self.assertEqual(s["progress_turns"][0]["turn"], None)
+        self.assertEqual((s["check"], s["reason"]),
+                         ("INSUFFICIENT", "over 5 with 1 PROGRESS frame(s) not matched to a turn or not decided"))
+        self.assertEqual((r["insufficient"], r["max_checked"]), (1, None))
+
+    def test_progress_without_a_send_time_is_unmatched(self):
+        # a binary from before #646 logs no progress@ mark
+        s = self.seven("hello@0.0s want@14.0s end@62.0s")["sessions"][0]
+        self.assertEqual((s["progress_turns"], s["check"]), ([], "INSUFFICIENT"))
+
+    def test_responder_progress_is_placed_from_its_listener_log(self):
+        # the responder's PROGRESS (41.6 s after its CONNECTED line at 3.25 s)
+        # opens the run at 45 s; without it the caller's runs at 40 and
+        # 47.8 s join, so five are left
+        lst = self.listener("listener.log", 3.25, progress_tx=1,
+                            timeline="hello@0.0s want@8.0s items@8.6s progress@41.6s custody@50.0s end@60.0s")
+        s = self.seven("hello@0.0s end@62.0s", progress_tx=0, progress_rx=1, listener=lst)["sessions"][0]
+        self.assertEqual(s["progress_turns"], [{"at": 44.4, "side": "responder", "turn": 6, "own_turn": True,
+                                                "progress_only": True}])
+        self.assertEqual((s["turnarounds_without_progress"], s["check"]), (5, "PASS"))
+        # and with no listener log the responder's PROGRESS has no send time
+        s = self.seven("hello@0.0s end@62.0s", progress_tx=0, progress_rx=1)["sessions"][0]
+        self.assertEqual((s["check"], s["reason"]),
+                         ("INSUFFICIENT", "over 5 with 1 PROGRESS frame(s) not matched to a turn or not decided"))
+
+    # Station #676: Mercury's "BUFFER 1" / "BUFFER 0" in one millisecond,
+    # as in the 10 s delay runs, is no OCP write
+    def test_a_buffer_blip_is_not_a_turn(self):
+        # a responder blip at 58 s, after the caller's last turn (as in seed
+        # 1 small at 10 s): counted, it would be a sixth run
+        responder = sorted(self.RESPONDER + [(58.0, "down", "BUFFER 1"), (58.0004, "down", "BUFFER 0")])
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["turnarounds_raw"], s["blips"], s["check"]), (5, 6, 1, "PASS"))
+
+    def test_a_two_byte_write_is_a_turn(self):
+        # the smallest OCP frame, even if Mercury confirms it at once
+        responder = sorted(self.RESPONDER + [(58.0, "down", "BUFFER 2"), (58.0004, "down", "BUFFER 0")])
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["turnarounds_raw"], s["blips"], s["check"]), (6, 6, 0, "FAIL"))
+
+    def test_a_one_byte_rise_that_stays_is_a_turn(self):
+        # only the same-millisecond fall marks a blip
+        responder = sorted(self.RESPONDER + [(58.0, "down", "BUFFER 1"), (59.0, "down", "BUFFER 0")])
+        r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        self.assertEqual(r["sessions"][0]["turnarounds"], 6)
+
+    def test_a_blip_spans_at_most_one_logged_millisecond_whatever_the_epoch(self):
+        # #685 review (Codex): the gap is counted in logged milliseconds, so
+        # .698 -> .699 and .699 -> .700 are the same; the #676 CI runs had
+        # blips 0 ms and 1 ms apart, so both are blips, and 2 ms is not
+        for at, gap, turns in ((58.698, 0.001, 5), (58.699, 0.001, 5), (58.699, 0.002, 6)):
+            responder = sorted(self.RESPONDER + [(at, "down", "BUFFER 1"), (at + gap, "down", "BUFFER 0")])
+            r = arm_c4.turnarounds(self.ctl("c.log", self.CALLER), self.ctl("r.log", responder),
+                                   [self.sender("sender-0-0.log", 0.45)])
+            self.assertEqual(r["sessions"][0]["turnarounds"], turns, (at, gap))
+
+    def test_a_blip_inside_a_run_does_not_split_it(self):
+        # the responder answers in two writes (8 s, 12 s) with a caller blip
+        # between them, and a caller blip at 16 s comes before its ITEM write
+        # at 20 s: one run each, starting at the real writes
+        caller = [(-8, "up", "CONNECT N0 N1"), (0.45, "down", "CONNECTED N0 N1 2300"),
+                  (0.75, "down", "BUFFER 39"), (5.0, "down", "BUFFER 0"),
+                  (11.0, "down", "BUFFER 1"), (11.0004, "down", "BUFFER 0"),
+                  (16.0, "down", "BUFFER 1"), (16.0004, "down", "BUFFER 0"),
+                  (20.0, "down", "BUFFER 600"), (25.0, "down", "BUFFER 0"),
+                  (44.0, "up", "DISCONNECT"), (45.0, "down", "BUFFER 7"), (50.0, "down", "BUFFER 0"),
+                  (60.0, "down", "DISCONNECTED")]
+        responder = [(3.2, "down", "CONNECTED N0 N1 2300"), (8.0, "down", "BUFFER 46"), (10.0, "down", "BUFFER 0"),
+                     (12.0, "down", "BUFFER 50"), (14.0, "down", "BUFFER 0"),
+                     (30.0, "down", "BUFFER 612"), (40.0, "down", "BUFFER 0"), (60.1, "down", "DISCONNECTED")]
+        r = arm_c4.turnarounds(self.ctl("c.log", caller), self.ctl("r.log", responder),
+                               [self.sender("sender-0-0.log", 0.45)])
+        s = r["sessions"][0]
+        self.assertEqual((s["turnarounds"], s["turnarounds_raw"], s["blips"], s["check"]), (5, 7, 2, "PASS"))
+        self.assertEqual(s["turn_starts"], [[0.3, "caller"], [7.55, "responder"], [19.55, "caller"],
+                                            [29.55, "responder"], [44.55, "caller"]])
 
     def test_dropped_python_and_listening_sessions(self):
         # a dropped call (link loss, no DISCONNECT from us), then a call

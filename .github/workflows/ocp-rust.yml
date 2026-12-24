@@ -9,9 +9,9 @@ name: OCP 0.1 Rust (interop + S0 simulator)
 #             for one seed varies run to run with Mercury's turn timing, so
 #             compare only over many seeds (run_matrix.py --arms c4,c4rs).
 #             SIMULATOR only: never on-air evidence.
-#   portable - the ocp crate alone, built and tested on Windows and macOS
-#             (ADR-012; station #199, pre-RF gate row CMP-8). Crate only: the
-#             native Station path on those platforms is G-11, not this job.
+#   portable - the ocp crate alone, built and tested on Windows (ADR-012;
+#             station #199, pre-RF gate row CMP-8). Crate only: the
+#             native Station path on Windows and macOS is G-11, not this job.
 #             Windows skips the #[cfg(unix)] tests (key-file mode, OCP-1
 #             crash ordering), so that evidence stays Unix-only.
 # Unit tests run in rust-cross-arch.yml (cargo test --all-targets).
@@ -62,7 +62,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15]
+        # macos-15 is off until Station 0.9 (owner decision, 2026-12-23):
+        # GitHub often has no macOS runner free. To bring it back, add it here.
+        # Tracked in OceanMail/oceanmail-desktop#330.
+        os: [windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -74,7 +77,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
-        # The hosted Windows and macOS images ship rustup. Install the
+        # The hosted Windows image ships rustup. Install the
         # toolchain that rust-toolchain.toml pins, as the other jobs use,
         # rather than running sh.rustup.rs under Git Bash.
         run: |

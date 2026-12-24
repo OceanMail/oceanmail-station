@@ -36,6 +36,8 @@ const ROUTES = {
   observer: "/api/v1/queues/outbound/observer",
   storage: "/api/v1/security/storage",
   summary: "/api/v1/status/summary",
+  // Read only when the "Last 7 days" table is opened (station #761).
+  airtimeWeek: "/api/v1/link/airtime?days=7",
 };
 
 const VIEWS = ["dashboard", "overview", "watch", "radio", "status"];
@@ -232,10 +234,12 @@ function radioState(link, now) {
   if (!radio || !radio.rigctld_address) return { kind: "empty", text: t("Radio not configured") };
   if (radio.last_error && !radio.last_snapshot) return { kind: "error", text: t("Radio not answering") };
   const snap = radio.last_snapshot;
-  if (!snap) return { kind: "empty", text: t("Waiting for first radio poll") };
+  // A stale observer (station #635) has stopped: no failure is recorded,
+  // but it has not polled for over three intervals.
+  if (!snap) return radio.stale ? { kind: "stale", text: t("Radio observer stopped: no poll result") } : { kind: "empty", text: t("Waiting for first radio poll") };
   const ptt = snap.ptt_active === true ? "TX" : snap.ptt_active === false ? "RX" : "PTT ?";
   const reading = freq(snap.frequency_hz) + " " + (snap.mode || "") + " · " + ptt;
-  if (radio.last_error) return { kind: "stale", text: t("Last heard {0}: {1}", age(snap.observed_at_unix, now), reading) };
+  if (radio.last_error || radio.stale) return { kind: "stale", text: t("Last heard {0}: {1}", age(snap.observed_at_unix, now), reading) };
   return { kind: "real", text: reading };
 }
 
@@ -256,6 +260,77 @@ function historyJobs(history) {
 function oldestArrival(entries) {
   const times = entries.map((e) => e.arrival_time_unix).filter((t) => Number.isFinite(t));
   return times.length ? Math.min(...times) : null;
+}
+
+// Today's metered airtime from the link read (station #740, from #681's
+// `airtime`): the day's totals, "not metered" when the link keeps no state
+// database (`null`), or "unknown" when the ledger can't be read
+// (`airtime_error`, shown beside the panel as text). Never 0 for `null`.
+function airtimeText(link) {
+  const a = link.airtime;
+  if (link.airtime_error) return t("unknown");
+  if (!a) return t("not metered (the link has no state database here)");
+  return t("placed {0}, answered {1}", minSec(a.placed_s), minSec(a.answered_s));
+}
+
+// Station #761: the last 7 UTC days of airtime, read once per session when
+// the operator opens the table (`/api/v1/link/airtime?days=7`, #750).
+// `res` is that read's result, `null` until it has answered.
+const airtimeWeek = { session: null, res: null };
+
+function utcDate(day) {
+  const n = Number(day);
+  return Number.isFinite(n) ? new Date(n * 86400000).toISOString().slice(0, 10) : "—";
+}
+
+// What the table shows for a read result: loading before it answers, a
+// fixed text for a failed read, a ledger that can't be read or a link
+// without a state database, else one row per day, newest first. Values
+// from the Station are set as text, and its error strings are never shown.
+function airtimeWeekBody(res) {
+  if (!res) return el("p", { "data-key": "airtime-week-state" }, t("Loading…"));
+  if (res.status !== 200 || !res.data) {
+    return el("p", { "data-key": "airtime-week-state" }, t("Could not read the last 7 days (HTTP {0}).", res.status));
+  }
+  if (res.data.airtime_error) return el("p", { "data-key": "airtime-week-state" }, t("unknown: the airtime ledger could not be read"));
+  if (!Array.isArray(res.data.airtime)) return el("p", { "data-key": "airtime-week-state" }, t("not metered (the link has no state database here)"));
+  const days = res.data.airtime.slice().sort((a, b) => Number(b.utc_day) - Number(a.utc_day));
+  return el("table", { "data-key": "airtime-week-table" },
+    el("caption", {}, t("Last {0} UTC days, newest first", days.length)),
+    el("thead", {}, el("tr", {}, el("th", {}, t("UTC day")), el("th", {}, t("Placed")), el("th", {}, t("Answered")))),
+    el("tbody", {}, ...days.map((d) => el("tr", {},
+      el("td", {}, utcDate(d.utc_day)), el("td", {}, minSec(d.placed_s)), el("td", {}, minSec(d.answered_s))))));
+}
+
+// The closed-by-default "Last 7 days" table. Opening it reads the route
+// once for this session, then draws the overview again with the answer.
+function airtimeWeekDetails() {
+  const fresh = airtimeWeek.session === state.session;
+  const details = el("details", { "data-key": "airtime-week" },
+    el("summary", { "data-key": "airtime-week-summary" }, t("Last 7 days (UTC)")),
+    airtimeWeekBody(fresh ? airtimeWeek.res : null));
+  if (details.addEventListener) {
+    details.addEventListener("toggle", () => {
+      if (!details.open || airtimeWeek.session === state.session) return;
+      const session = state.session;
+      airtimeWeek.session = session;
+      airtimeWeek.res = null;
+      getJson(ROUTES.airtimeWeek, true).then((res) => {
+        if (session !== state.session) return;
+        airtimeWeek.res = res;
+        // Offline, the redraw keeps the Station marked as not answering.
+        const last = state.last;
+        if (last) paint("overview", () => renderOverview(lastReads(last.d, state.offlineSince !== null), last.now));
+      });
+    });
+  }
+  return details;
+}
+
+// Whole seconds as "Xm Ys".
+function minSec(s) {
+  const n = Math.max(0, Math.floor(Number(s) || 0));
+  return t("{0}m {1}s", Math.floor(n / 60), n % 60);
 }
 
 // -------------------------------------------------------------- overview
@@ -291,7 +366,10 @@ function renderOverview(d, now) {
     const kinds = [[t("Custody received"), spool.custody_received], [t("Custody given"), spool.custody_given], [t("Handed to Postfix"), spool.handed_to_postfix]];
     const any = kinds.some(([, k]) => k && k.records > 0);
     out.push(panel(t("OCP link"), any ? "real" : "empty", ROUTES.link,
-      rows(kinds.map(([name, k]) => [name, k && k.file_present ? t("{0} records, latest {1}", k.records, age(k.latest_record_at_unix, now)) : t("no file")])),
+      rows(kinds.map(([name, k]) => [name, k && k.file_present ? t("{0} records, latest {1}", k.records, age(k.latest_record_at_unix, now)) : t("no file")])
+        .concat([[t("Airtime today (UTC)"), airtimeText(l)]])),
+      l.airtime_error ? el("p", { class: "note", "data-key": "airtime-error" }, l.airtime_error) : null,
+      airtimeWeekDetails(),
       el("p", { class: "note" }, l.note),
       l.warnings && l.warnings.length ? el("ul", { class: "warn" }, ...l.warnings.map((w) => el("li", {}, w))) : null,
       el("details", { "data-key": "ocp-not-available" }, el("summary", { "data-key": "ocp-not-available-summary" }, t("Not available yet")), el("ul", {}, ...(l.not_available || []).map((g) => el("li", {}, g))))));
@@ -380,6 +458,7 @@ function attention(d, summary) {
   }
   const radio = d.link.data && d.link.data.radio;
   if (radio && radio.last_error) items.push([t("Radio poll error: {0}", radio.last_error), "#radio", "radio-error"]);
+  else if (radio && radio.stale) items.push([t("Radio observer stale: no successful poll in over {0} s.", 3 * radio.poll_interval_seconds), "#radio", "radio-stale"]);
   // Keyed by text (not position), so focus follows the same warning when
   // another one clears; a repeated text gets a count suffix.
   const seen = new Map();
@@ -524,9 +603,10 @@ function radioAnnouncement(link) {
   const snap = radio.last_snapshot;
   if (!radio.rigctld_address) return t("Radio not configured");
   if (radio.last_error && !snap) return t("Radio not answering");
-  if (!snap) return t("Waiting for first radio poll");
+  if (!snap) return radio.stale ? t("Radio observer stopped: no poll result") : t("Waiting for first radio poll");
   const reading = t("{0}, {1}, PTT {2}", freq(snap.frequency_hz), snap.mode || "—", pttText(snap));
   if (radio.last_error) return t("Radio not answering; last reading {0} is stale", reading);
+  if (radio.stale) return t("Radio observer stopped; last reading {0} is stale", reading);
   return t("Radio: {0}", reading);
 }
 
@@ -583,6 +663,7 @@ function barText(key, ind, now) {
     return ind.state === "stale" ? t("{0} (observer stale)", n) : n;
   }
   if (ind.state === "failing") return t("not answering");
+  if (ind.state === "stale") return t("{0} (observer stale)", ind.value || "—");
   return ind.value || (STATE_TEXT[ind.state] ? t(STATE_TEXT[ind.state]) : "—");
 }
 
@@ -775,9 +856,16 @@ function showOffline(now, reason) {
 // Redraw the last values, with the health read failed, so no view still
 // says the Station is answering. Ages stay relative to the last read, which
 // the banner names.
+// The last reads to draw from: offline, with the health read marked as
+// failed, so a redraw never shows the Station as answering (Codex P2 on
+// #778).
+function lastReads(d, offline) {
+  return offline ? Object.assign({}, d, { health: { route: ROUTES.health, status: 0, data: null } }) : d;
+}
+
 function paintLastOffline() {
   if (!state.last) return;
-  const d = Object.assign({}, state.last.d, { health: { route: ROUTES.health, status: 0, data: null } });
+  const d = lastReads(state.last.d, true);
   const at = state.last.now;
   paint("dashboard", () => renderDashboard(d, state.last.summary.data, at));
   paint("overview", () => renderOverview(d, at));

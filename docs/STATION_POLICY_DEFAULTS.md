@@ -17,8 +17,13 @@ start. A value the module rejects (for example a backoff cap below its base,
 or a guard time wider than half the window) stops the daemon with the
 variable's name. The startup log line `policy: ...` lists any overrides.
 
-Evidence: STATIC/UNIT only (`cargo test station_policy`). No dispatcher uses
-these values yet, nothing here transmits, and nothing here is RF permission.
+Evidence: STATIC/UNIT only (`cargo test station_policy`). The only values a
+dispatcher uses so far are the `OCEANMAIL_ROUTE_BACKOFF_*`,
+`OCEANMAIL_LEASE_*` and `OCEANMAIL_BAND2_*` ones: `oceanmail-ocp station
+--state-db` reads them from its own environment for the backoff between the
+calls it places (#625), the lease each of those calls holds (#643), and the
+Band 2 choice of what each call offers (#645). Nothing here is RF
+permission.
 
 ## Values
 
@@ -36,6 +41,8 @@ these values yet, nothing here transmits, and nothing here is RF permission.
 | `OCEANMAIL_BAND2_MAX_TURNS` | 16 | Items selected in one Band 2 call before the caller reconsiders | Small enough that Emergency work and new arrivals are looked at often. |
 | `OCEANMAIL_LEASE_SECS` | 600 (10 min) | Length of one transport lease | A starting point only; `LEASE_CONTROLLER.md` keeps lease length an explicit input, not a fixed rule. |
 | `OCEANMAIL_LEASE_CONTROL_CAP_SECS` | 120 (2 min) | Normal control (Band 1) allowance inside one lease | 20 % of the lease, leaving most of it for payload. |
+| `OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS` | 30 | Kept back from a call's payload time for the session's close (custody, END, BYE); must be shorter than the lease | Band 2 never fills a lease to its edge; a session is still never cut (#21 D5). |
+| `OCEANMAIL_BAND2_ESTIMATE_BPS` | 1000 | Link rate Band 2 assumes to turn an item's bytes into airtime, until measured throughput is wired in (#21 slice 4) | ADR-007's Tier 3 lower bound (1 kbps): a middling HF link, neither the best nor the worst case. Never 0, and at most 10 000 000 (10 Mbit/s, `BAND2_ESTIMATE_BPS_MAX`, station #749): far above any HF modem, so a larger value is a typo and the start fails with `RateTooHigh`. Near 5·10¹¹ bit/s a call's Band 2 budget would round to 0 ms and a placed call would offer nothing. |
 | `OCEANMAIL_TIER_MIN_BPS` | 100,300,1000,3000 | Lower bounds of Tiers 1 to 4 in delivered bit/s | ADR-007's initial values (0.1, 0.3, 1 and 3 kbps). |
 | `OCEANMAIL_TIER_PAYLOAD_PCT` | 400,200,150,120,100 | Scheduler cost multiplier for payload, Tier 0 to 4 | Cost rises as capacity falls (ADR-007); survival is 4x. |
 | `OCEANMAIL_TIER_RELAY_PCT` | 200,150,120,100,100 | Extra multiplier for relay work, Tier 0 to 4 | Own crew's mail first on a poor link; no penalty on good links. |

@@ -50,31 +50,34 @@ tnc_port() { # Mercury TNC control port, as the OCP link is told it, else 8300
     printf '%s' "$p"
 }
 
-# OCP_ENQUEUE_MAX_ITEM_BYTES in settings file $1, read by the rules
-# oceanmail-ocp enqueue uses (station #135): the last assignment wins, lines
-# starting with # are comments, blanks around the key and value are ignored,
-# one pair of matching quotes is stripped; empty or 0 means no limit, and
+# Size setting $2 (OCP_ENQUEUE_MAX_ITEM_BYTES or OCP_ENQUEUE_WARN_ITEM_BYTES)
+# in settings file $1, read by the rules oceanmail-ocp enqueue uses (station
+# #135, #640): the last assignment wins, lines starting with # are comments,
+# blanks around the key and value are ignored, one pair of matching quotes is
+# stripped; unset or empty means the named default, 0 means no limit, and
 # anything else must be a whole number that fits in 64 bits (an optional
-# leading + is allowed, as enqueue allows it). Prints "none", "limit N" or
-# "bad LINE VALUE", where LINE is the line number of the last assignment.
+# leading + is allowed, as enqueue allows it). Prints "default", "none",
+# "limit N" or "bad LINE VALUE", where LINE is the line number of the last
+# assignment. Unit tests: tests/doctor_shell.rs, which cuts this function
+# from here (its first line to the next line that is just "}").
 enqueue_limit() {
-    awk '
+    awk -v key="$2" '
         function trim(s) { sub(/^[ \t\r\v\f]+/, "", s); sub(/[ \t\r\v\f]+$/, "", s); return s }
         {
             line = trim($0)
             if (substr(line, 1, 1) == "#") next
             eq = index(line, "=")
             if (eq == 0) next
-            if (trim(substr(line, 1, eq - 1)) != "OCP_ENQUEUE_MAX_ITEM_BYTES") next
+            if (trim(substr(line, 1, eq - 1)) != key) next
             val = trim(substr(line, eq + 1)); at = NR; set = 1
         }
         END {
-            if (!set) { print "none"; exit }
+            if (!set) { print "default"; exit }
             v = val; n = length(v)
             if (n >= 2 && (substr(v, 1, 1) == "\"" || substr(v, 1, 1) == "\047") \
                 && substr(v, n, 1) == substr(v, 1, 1))
                 v = substr(v, 2, n - 2)
-            if (v == "") { print "none"; exit }
+            if (v == "") { print "default"; exit }
             d = v; sub(/^\+/, "", d)
             if (d == "" || d ~ /[^0-9]/) { print "bad " at " " val; exit }
             sub(/^0+/, "", d)
@@ -85,6 +88,92 @@ enqueue_limit() {
             print "limit " d
         }
     ' "$1"
+}
+
+# The --state-db PATH in OCP_OPTS of settings file $1, as the link's unit
+# gets it: the last assignment wins and one pair of matching quotes around
+# the value is stripped (EnvironmentFile=), then the value is split into
+# words with quotes respected and removed, as systemd splits $OCP_OPTS on
+# the ExecStart= line (xargs follows the same quoting). The last --state-db
+# wins, as in the link's own option parsing. Prints nothing when
+# --state-db is not given (route admission off). Returns 2 when the words
+# can't be split (an unbalanced quote), so the doctor says so instead of
+# skipping the check in silence (station #702). Unit tests:
+# tests/doctor_shell.rs, as for enqueue_limit.
+state_db() {
+    opts="$(sed -n 's/^[[:space:]]*OCP_OPTS=//p' "$1" 2>/dev/null | tail -n 1 \
+        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
+    [ -n "$opts" ] || return 0
+    words="$(printf '%s\n' "$opts" | xargs -n 1 printf '%s\n' 2>/dev/null)" || return 2
+    printf '%s\n' "$words" \
+        | awk 'prev == "--state-db" { db = $0 } { prev = $0 } END { printf "%s", db }'
+}
+
+# The Station's database as oceanmail-station.service gets it: the last
+# OCEANMAIL_STATE_DB= in its settings file $1 (EnvironmentFile= overrides
+# the unit's Environment=), blanks around the value and one pair of
+# matching quotes stripped, as systemd reads the file, else the
+# unit's /var/lib/oceanmail-station/station.db (station #739).
+station_db() {
+    db="$(sed -n 's/^[[:space:]]*OCEANMAIL_STATE_DB=//p' "$1" 2>/dev/null | tail -n 1 \
+        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
+    printf '%s' "${db:-/var/lib/oceanmail-station/station.db}"
+}
+
+# Station #739: with OCP settings file $1 and Station settings file $2,
+# print the link's --state-db and the Station's database, one per line,
+# when they are not the same file (compared after `realpath -m`, so `//`
+# and `./` don't count). Prints nothing when they match or when the link
+# has no --state-db; returns 2 when OCP_OPTS can't be split (as state_db).
+# The status API reads the link's airtime from the Station's database.
+db_mismatch() {
+    link="$(state_db "$1")" || return 2
+    [ -n "$link" ] || return 0
+    station="$(station_db "$2")"
+    a="$(realpath -m -- "$link" 2>/dev/null)" || a="$link"
+    b="$(realpath -m -- "$station" 2>/dev/null)" || b="$station"
+    [ "$a" = "$b" ] || printf '%s\n%s\n' "$link" "$station"
+}
+
+# Report `oceanmail-ocp state-check --state-db DB` (station #644, #733):
+# $1 the database, $2 the check's exit status, $3 its output. It gives one
+# line on the scheduler state and one on the airtime ledger, and exits 1
+# when either is refused, 2 when the database can't be opened. Unit tests:
+# tests/doctor_shell.rs.
+state_check_report() {
+    case "$2" in
+        0|1)
+            sched="$(printf '%s\n' "$3" | grep '^scheduler state ')"
+            airtime="$(printf '%s\n' "$3" | grep '^airtime: ')"
+            case "$sched" in
+                "scheduler state readable: "*) ok "OCP link scheduler ${sched#scheduler } ($1)" ;;
+                "scheduler state refused: "*)
+                    bad "OCP link scheduler state in $1 cannot be read back: automatic calls are off until it is repaired"
+                    hint "${sched#scheduler state refused: }; calls from peers are still answered"
+                    hint "restore $1 from a backup, or reset the call backoff (man 8 oceanmail-station-doctor)" ;;
+                *) bad "cannot check the OCP link's scheduler state in $1"
+                   hint "oceanmail-ocp state-check --state-db $1: $3" ;;
+            esac
+            case "$airtime" in
+                "airtime: refused ("*")")
+                    reason="${airtime#airtime: refused (}"
+                    bad "OCP link airtime ledger (ocp_airtime) in $1 is refused: the link does not start"
+                    hint "${reason%)}"
+                    hint "restore $1 from a backup, or move the ocp_airtime table aside (man 8 oceanmail-station-doctor)" ;;
+                "airtime: today unknown ("*")")
+                    reason="${airtime#airtime: today unknown (}"
+                    warn "OCP link airtime ledger in $1: today's totals do not read back; the link still starts and meters"
+                    hint "${reason%)}" ;;
+                "airtime: today "*|"airtime: none yet") ok "OCP link $airtime ($1)" ;;
+                *) bad "cannot check the OCP link's airtime ledger in $1"
+                   hint "oceanmail-ocp state-check --state-db $1: $3" ;;
+            esac ;;
+        2) bad "OCP link cannot open its --state-db $1: the link does not start"
+           hint "$3"
+           hint "check the path in OCP_OPTS ($OCP_DEFAULTS) and that the file exists" ;;
+        *) bad "cannot check the OCP link's scheduler state in $1"
+           hint "oceanmail-ocp state-check --state-db $1: $3" ;;
+    esac
 }
 
 # Read-only checks that the radio chain is wired together: rigctld answers,
@@ -288,8 +377,12 @@ fi
 # enqueue runs as oceanmail (the ocp transport's user=), so readability is
 # checked as that user, not as root. It reads the file as UTF-8 and rejects
 # any byte that is not, even in a comment, while awk below reads bytes.
+# The defaults are enqueue's named ones (station #640): 64 KiB, 256 KiB.
+ITEM_WARN_DEFAULT=65536
+ITEM_RADIO_MAX_DEFAULT=262144
 if [ ! -e "$OCP_DEFAULTS" ]; then
-    ok "no size limit for mail queued for OCP ($OCP_DEFAULTS not present)"
+    ok "mail for peers over $ITEM_RADIO_MAX_DEFAULT bytes (as queued) is bounced to its sender as Internet-only (the default radio maximum; $OCP_DEFAULTS not present)"
+    ok "mail for peers over $ITEM_WARN_DEFAULT bytes (as queued) is queued with a warning (the default; $OCP_DEFAULTS not present)"
 elif ! { if id -u oceanmail >/dev/null 2>&1; then runuser -u oceanmail -- test -r "$OCP_DEFAULTS"; else test -r "$OCP_DEFAULTS"; fi; } 2>/dev/null; then
     bad "user oceanmail cannot read $OCP_DEFAULTS: oceanmail-ocp enqueue defers all mail for peers"
     hint "ls -l $OCP_DEFAULTS (enqueue runs as oceanmail)"
@@ -297,9 +390,10 @@ elif ! iconv -f UTF-8 -t UTF-8 "$OCP_DEFAULTS" >/dev/null 2>&1; then
     bad "$OCP_DEFAULTS is not valid UTF-8: oceanmail-ocp enqueue defers all mail for peers"
     hint "iconv -f UTF-8 -t UTF-8 $OCP_DEFAULTS >/dev/null shows the first bad byte (comments count too)"
 else
-    LIMIT="$(enqueue_limit "$OCP_DEFAULTS")"
+    LIMIT="$(enqueue_limit "$OCP_DEFAULTS" OCP_ENQUEUE_MAX_ITEM_BYTES)"
     case "$LIMIT" in
-        none) ok "no size limit for mail queued for OCP (OCP_ENQUEUE_MAX_ITEM_BYTES unset or 0)" ;;
+        default) ok "mail for peers over $ITEM_RADIO_MAX_DEFAULT bytes (as queued) is bounced to its sender as Internet-only (the default radio maximum; OCP_ENQUEUE_MAX_ITEM_BYTES unset)" ;;
+        none) ok "no size limit for mail queued for OCP (OCP_ENQUEUE_MAX_ITEM_BYTES=0)" ;;
         "limit "*) ok "mail for peers over ${LIMIT#limit } bytes (as queued) is bounced to its sender (OCP_ENQUEUE_MAX_ITEM_BYTES)" ;;
         "bad "*)
             AT="${LIMIT#bad }"
@@ -307,6 +401,39 @@ else
             hint "oceanmail-ocp enqueue defers all mail for peers until it is fixed; set a number, or 0 for no limit" ;;
         *) bad "cannot read OCP_ENQUEUE_MAX_ITEM_BYTES from $OCP_DEFAULTS" ;;
     esac
+    WARN_AT="$(enqueue_limit "$OCP_DEFAULTS" OCP_ENQUEUE_WARN_ITEM_BYTES)"
+    case "$WARN_AT" in
+        default) ok "mail for peers over $ITEM_WARN_DEFAULT bytes (as queued) is queued with a warning (the default; OCP_ENQUEUE_WARN_ITEM_BYTES unset)" ;;
+        none) ok "no size warning for mail queued for OCP (OCP_ENQUEUE_WARN_ITEM_BYTES=0)" ;;
+        "limit "*) ok "mail for peers over ${WARN_AT#limit } bytes (as queued) is queued with a warning (OCP_ENQUEUE_WARN_ITEM_BYTES)" ;;
+        "bad "*)
+            AT="${WARN_AT#bad }"
+            bad "$OCP_DEFAULTS line ${AT%% *}: OCP_ENQUEUE_WARN_ITEM_BYTES=${AT#* } is not a whole number of bytes"
+            hint "oceanmail-ocp enqueue defers all mail for peers until it is fixed; set a number, or 0 for no warning" ;;
+        *) bad "cannot read OCP_ENQUEUE_WARN_ITEM_BYTES from $OCP_DEFAULTS" ;;
+    esac
+fi
+# Route admission (station #625, #644): with --state-db, a scheduler state
+# that can't be read back means the link places no calls of its own. It
+# still answers calls, so from outside it only looks as if nothing is sent.
+# An airtime ledger it refuses (station #733) stops the link's start.
+STATE_DB="$(state_db "$OCP_DEFAULTS")" || {
+    bad "cannot split OCP_OPTS in $OCP_DEFAULTS into words (an unbalanced quote?): the scheduler state check is skipped"
+    hint "fix the quoting in OCP_OPTS: the doctor cannot tell which --state-db (if any) oceanmail-ocp.service gets from it"
+    STATE_DB=""
+}
+if [ -n "$STATE_DB" ]; then
+    CHECK="$(oceanmail-ocp state-check --state-db "$STATE_DB" 2>&1)"
+    state_check_report "$STATE_DB" $? "$CHECK"
+fi
+# Station #739: the status API shows the link's airtime only when both use
+# one database.
+MISMATCH="$(db_mismatch "$OCP_DEFAULTS" /etc/default/oceanmail-station)" || MISMATCH=""
+if [ -n "$MISMATCH" ]; then
+    LINK_DB="$(printf '%s\n' "$MISMATCH" | sed -n 1p)"
+    STATION_DB="$(printf '%s\n' "$MISMATCH" | sed -n 2p)"
+    warn "the OCP link's --state-db ($LINK_DB) is not the Station database ($STATION_DB)"
+    hint "the status API reads the link's airtime from $STATION_DB, so it shows none; use one path in OCP_OPTS ($OCP_DEFAULTS) and OCEANMAIL_STATE_DB"
 fi
 LAST="$(journalctl -u oceanmail-ocp --no-pager -o cat 2>/dev/null | grep -E 'call [a-z0-9-]+: (rc=|no session)' | tail -n 1)"
 [ -z "$LAST" ] || case "$LAST" in

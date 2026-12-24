@@ -45,6 +45,54 @@ class SplitLate(unittest.TestCase):
         self.assertEqual(summarize.discarded_md([]), [])
 
 
+def cmp4_sim5_script():
+    """The SIM-5 step of the c4-v02 CMP-4 check, cut from the workflow."""
+    with open(os.path.join(HERE, "..", "..", ".github", "workflows", "s0-sim.yml")) as f:
+        wf = f.read()
+    start = wf.index("# SIM-5 before the compare (station #719)")
+    start = wf.index('python3 -c "\n', start) + len('python3 -c "\n')
+    end = wf.index('\n          " "$R/c4-$NAME.json"', start)
+    return "\n".join(l[10:] for l in wf[start:end].split("\n")) + "\n"
+
+
+class Cmp4Sim5(unittest.TestCase):
+    """Station #719: CMP-4 fails on a run SIM-5 would discard."""
+
+    def test_refusals(self):
+        late, unknown = summarize.sim5_refusals([
+            ("run 1", result("a", 0)), ("run 2", result("b", 3)),
+            ("run 3", result("c", None)), ("run 4", None)])
+        self.assertEqual(late, ["run 2: late_blocks 3, discarded under SIM-5, run it again"])
+        self.assertEqual(unknown, ["run 3: late_blocks unknown (no sim_final.late_blocks)",
+                                   "run 4: late_blocks unknown (no readable result)"])
+
+    def test_workflow_step(self):
+        script = cmp4_sim5_script()
+        with tempfile.TemporaryDirectory() as d:
+            def run(*late):
+                paths = []
+                for i, n in enumerate(late):
+                    p = os.path.join(d, "%s-r%d.json" % ("-".join(map(str, late)), i))
+                    if n != "missing":
+                        with open(p, "w") as f:
+                            json.dump(result("r%d" % i, n), f)
+                    paths.append(p)
+                return subprocess.run([sys.executable, "-c", script, *paths],
+                                      cwd=os.path.join(HERE, "..", ".."),
+                                      capture_output=True, text=True)
+            ok = run(0, 0)
+            self.assertEqual((ok.returncode, ok.stdout), (0, ""))
+            bad = run(0, 2)
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("::error title=cmp4 SIM-5::run 2: late_blocks 2, discarded under SIM-5, "
+                          "run it again", bad.stdout)
+            unknown = run(None, "missing")
+            self.assertEqual(unknown.returncode, 0)
+            self.assertIn("::warning title=cmp4 SIM-5::run 1: late_blocks unknown", unknown.stdout)
+            self.assertIn("::warning title=cmp4 SIM-5::run 2: late_blocks unknown (no readable "
+                          "result)", unknown.stdout)
+
+
 class Main(unittest.TestCase):
     def run_summarize(self, results):
         with tempfile.TemporaryDirectory() as d:
@@ -251,6 +299,30 @@ class Turnarounds(unittest.TestCase):
         self.assertEqual(rows[0]["turnarounds_failed"], "1")
         self.assertEqual(rows[0]["turnarounds_max"], "7")
         self.assertIn("2 checked session(s), 1 over 5 turnarounds, 1 not decided: **FAIL**.", md)
+
+    def test_progress_only_turns_are_not_counted(self):
+        # station #646: seven runs, two of them a PROGRESS-only turn and the
+        # rejoined run after it; the gate counts five
+        s = session(7, progress=1, reason="")
+        s.update(turnarounds_without_progress=5, check="PASS", reason=None)
+        r = result("c4-delay-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [s, session(5)]}}
+        md, rows = self.run_summarize([r])
+        self.assertIn("| c4-delay-rs | N0-N1 | 1 | 0.2 | complete | 7 (5 without PROGRESS-only turns) | 1 | PASS | – |",
+                      md)
+        self.assertIn("| c4-delay-rs | N0-N1 | 2 | 0.2 | complete | 5 | 0 | PASS | – |", md)
+        self.assertEqual(rows[0]["turnarounds_max"], "5")
+        self.assertIn("**PASS**", md)
+
+    def test_buffer_blips_show_next_to_the_count(self):
+        # station #676: the raw count with Mercury's BUFFER blips stays in view
+        s = session(5)
+        s.update(turnarounds_raw=6, blips=1)
+        r = result("c4-blip-rs", 0)
+        r["turnarounds"] = {"N0-N1": {"sessions": [s]}}
+        md, rows = self.run_summarize([r])
+        self.assertIn("| c4-blip-rs | N0-N1 | 1 | 0.2 | complete | 5; 6 with 1 BUFFER blip(s) | 0 | PASS | – |", md)
+        self.assertEqual(rows[0]["turnarounds_max"], "5")
 
     def test_dropped_and_0_1_sessions_are_not_checked(self):
         r = result("c4-drop-rs", 0)
@@ -729,6 +801,69 @@ class ItemsFromBinary(unittest.TestCase):
         rows, summary, md = summarize.items_report([1])
         self.assertTrue(all(r["v2_source"] == "model" for r in rows))
         self.assertEqual(summary["small"]["v2_modeled"], summary["small"]["items"])
+
+
+class Cmp2Envelope(unittest.TestCase):
+    """station #550 (ruling A): CMP-2 leaves the item's envelope lines out
+    of the v2 side, keeps the magic line, and still reports the ratios with
+    the envelope."""
+
+    def test_envelope_is_the_from_and_rcpt_lines(self):
+        m = corpus.workload("small", 1)[0]
+        for version in (1, 2):
+            item = corpus.mail_item(m, version, "a@b.example", ("c@d.example", "e@f.example"))
+            self.assertEqual(summarize.envelope_bytes(item),
+                             len("from a@b.example\nrcpt c@d.example\nrcpt e@f.example\n"))
+        self.assertEqual(summarize.envelope_bytes(corpus.mail_item(m, 2, None, ("c@d.example",))),
+                         len("from <>\nrcpt c@d.example\n"))
+
+    def test_rows_and_summary_carry_both_ratios(self):
+        rows, summary, md = summarize.items_report([1])
+        env = len("from %s\n" % corpus.ITEM_SENDER) + sum(len("rcpt %s\n" % r) for r in corpus.ITEM_RCPTS)
+        for r in rows:
+            self.assertEqual(r["envelope_bytes"], env)
+            self.assertAlmostEqual(r["v2_less_envelope_over_uuxcomp"],
+                                   (r["v2_item_bytes"] - env) / r["uuxcomp_like_bytes"])
+            self.assertAlmostEqual(r["v2_less_envelope_over_like_for_like"],
+                                   (r["v2_item_bytes"] - env) / r["like_for_like_bytes"])
+            self.assertLess(r["v2_less_envelope_over_uuxcomp"], r["v2_over_uuxcomp"])
+        small = [r for r in rows if r["workload"] == "small"]
+        s = summary["small"]
+        self.assertEqual(s["max_v2_less_envelope_over_uuxcomp"],
+                         max(r["v2_less_envelope_over_uuxcomp"] for r in small))
+        self.assertEqual(s["max_v2_over_uuxcomp"], max(r["v2_over_uuxcomp"] for r in small))
+        self.assertEqual(s["mean_envelope_bytes"], env)
+        self.assertIn("| v2 - envelope / uuxcomp_like max | CMP-2 (<= 105%) |", md)
+        self.assertIn("| with envelope: v2 / uuxcomp_like max | with envelope: v2 / like-for-like max |", md)
+        self.assertIn("| of which envelope |", md)
+
+    def test_the_bar_applies_without_the_envelope(self):
+        # Items 1% over the baseline once their envelope is left out, and far
+        # over it with the envelope: CMP-2 passes, the old ratio is reported.
+        def rows(seeds, ocp_bin=None):
+            out = []
+            for i, w in enumerate(("small", "medium")):
+                v2, env = 400, 80
+                base = (v2 - env) / 1.01
+                out.append({
+                    "workload": w, "seed": 1, "index": i, "message_bytes": 900,
+                    "v1_item_bytes": 1000, "v2_item_bytes": v2, "v2_source": "model",
+                    "queued_item_bytes": v2, "queued_version": 2,
+                    "uuxcomp_like_bytes": base, "v2_over_uuxcomp": v2 / base,
+                    "like_for_like_bytes": base, "v2_over_like_for_like": v2 / base,
+                    "envelope_bytes": env,
+                    "v2_less_envelope_over_uuxcomp": (v2 - env) / base,
+                    "v2_less_envelope_over_like_for_like": (v2 - env) / base,
+                    "item_header_bytes": env + 18, "kept_headers_bytes": 0, "other_bytes": 0,
+                    "xz_container_bytes": 60, "round_trip_ok": True})
+            return out
+
+        with mock.patch.object(summarize, "item_sizes", rows):
+            _, summary, md = summarize.items_report([1])
+        self.assertIn("| small | 1 | 1 | 1000.0 | 400.0 | 400.0 | 60.0% | pass | 1.010 | pass | 1.010 | pass "
+                      "| 1.262 | 1.262 | pass |", md)
+        self.assertNotIn("**MISS**", md)
+        self.assertGreater(summary["small"]["max_v2_over_uuxcomp"], summarize.CMP2_BAR)
 
 
 if __name__ == "__main__":

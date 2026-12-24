@@ -14,7 +14,7 @@ traceability matrix in `OceanMail/oceanmail-project`
 | View | Panels | Source routes |
 |---|---|---|
 | Dashboard (`/#dashboard`, the landing view) | Four tiles (Station, Radio, Outbound queue, Grid), each a link to the detail view behind it, and a "Needs attention" list | same as Overview, plus `/api/v1/status/summary` |
-| Details (`/#overview`) | Station, Radio, OCP link, Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
+| Details (`/#overview`) | Station, Radio, OCP link (with today's airtime and, when opened, the last 7 days), Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage`; `/link/airtime?days=7` only when the table is opened |
 | Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
 | Radio (`/#radio`) | The radio observer in full (State, rigctld address, frequency, mode, passband, PTT, reading age, last successful poll, last attempt, poll interval, failures in a row, last error, Hamlib command errors), Mercury modem (TNC) as NOT YET, and Radio controls (none) | `/api/v1/link` |
 | Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
@@ -29,7 +29,7 @@ carry the same REAL / EMPTY / NOT YET / UNAVAILABLE marks and the same
 wording as the detail views, so the Grid tile reads `last custody record
 HH:MMZ` with "Not proof of contact". **Needs attention** lists what the same
 reads flag: a route that did not answer, a failing or stale queue observer,
-a radio poll error, OCP link warnings, storage that is not production-ready
+a radio poll error or a stopped radio observer, OCP link warnings, storage that is not production-ready
 and any status indicator in the `failing` or `stale` state, each linking to
 where to look.
 An empty list means only that these checks found nothing.
@@ -54,6 +54,35 @@ current, frequency, mode and PTT. It holds no ages, so a refresh alone
 announces nothing; a change of state, frequency, mode or PTT does
 (A11Y-06). Matrix rows: UI-61, UI-03, UI-70, A11Y-06; ADR-017. If Q13
 places the Radio section elsewhere, the view moves.
+
+### Airtime today (station #740)
+
+The OCP link panel on Details has an "Airtime today (UTC)" row, from the
+`airtime` field of `/api/v1/link` (#681). It reads, for example,
+`placed 2m 5s, answered 0m 59s`: the time this Station's placed calls and
+answered sessions used today, in whole seconds. When the link keeps no
+state database (`airtime` is `null`) it reads "not metered (the link has no
+state database here)", never 0. When the ledger can't be read
+(`airtime_error` is set) it reads "unknown", and the panel shows the
+route's error text below the list. Every value is set as text, never as
+HTML. Test: `the_link_panel_shows_todays_airtime` in `src/web_ui.rs` runs
+the panel in Node for each case.
+
+### Last 7 days of airtime (station #761)
+
+Below today's row, the OCP link panel has a "Last 7 days (UTC)" table,
+closed by default. Opening it reads `/api/v1/link/airtime?days=7` (#750)
+once per signed-in session; the panel says "Loading…" until the answer
+comes, and later refreshes keep showing that answer (sign out and in again
+for a new read). It needs no permission beyond the link panel's
+(`station_status_read`). The table has one row per UTC day, newest first:
+the date, then the placed and answered time as "Xm Ys", as in today's row.
+With no ledger (`airtime` is `null`) it reads "not metered (the link has no
+state database here)"; when the ledger can't be read (`airtime_error`) it
+reads "unknown: the airtime ledger could not be read"; when the read itself
+fails it reads "Could not read the last 7 days (HTTP N)." It never shows an
+error string from the Station. Every value is set as text. Test:
+`the_link_panel_shows_the_last_seven_days_of_airtime` in `src/web_ui.rs`.
 
 ### Watch mode and navigation collapse (SW-17)
 
@@ -201,7 +230,7 @@ indicator has a `state`: `observed`, `no_record`, `not_configured`,
 | Indicator | Source | Notes |
 |---|---|---|
 | Internet | none | No reachability observer exists. The Station contacts no outside host; the bar shows NOT YET. |
-| Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. After a failed poll the views show the kept reading as STALE with its age (below). |
+| Radio | read-only rigctld observer | Frequency, mode and PTT at the last poll. `not_configured` without `OCEANMAIL_RIGCTLD_ADDR`. After a failed poll the views show the kept reading as STALE with its age (below). So do they when the observer has stopped (`stale` on the link route: no successful poll for over three intervals and no failure recorded, station #635); the status bar then reads `READING (observer stale)`. |
 | Grid | newest record in the OCP spool's `custody-received.jsonl` / `custody-given.jsonl` | A named **proxy** (`ocp_spool_latest_custody_proxy`), any custody status; shown as `last custody record HH:MMZ`, or `not reported`. Not proof of contact. Hand-off to Postfix is local and does not count. GRID/CONTROL peer observation is not implemented. |
 | Queued | background Postfix queue observer | Count at the last successful poll; the route never runs `postqueue` itself. `failing` after a failed poll (`N (observer failing)`); `stale` when the observer has had no successful poll for over three poll intervals and has not reported a failure, so it may be stuck (`N (observer stale)`, station #627). The Overview's Queue observer panel and the Watch cell show the same case as STALE. |
 
@@ -307,7 +336,10 @@ or an admin gives some.
 
 Once signed in, the page shows **Mail accounts on this device**. Signed
 out, or with the device forgotten, the section is hidden and its list
-cleared: account screens stay locked.
+cleared: account screens stay locked. An answer that arrives after the
+session is gone (sign-out, Forget or a new sign-in while the request was in
+flight) is dropped, so it can't put the old device's accounts back on
+screen (station #718).
 
 - With no grant, it says so: account screens stay locked until an account
   is added.

@@ -1,0 +1,30 @@
+{"tag": "B-hidden-good-1", "delivered_s": 12.9, "via": "via R2", "sender_knows_s": 22.0, "forwards": ["R3", "R2", "R3"], "tx": 8, "airtime": 30.6, "late": 0}
+{"tag": "B-hear-good-1", "delivered_s": 22.4, "via": "via R1", "sender_knows_s": 31.4, "forwards": ["R3", "R1"], "tx": 6, "airtime": 22.9, "late": 0}
+{"tag": "B-hear-tier01-1", "delivered_s": 13.0, "via": "via R2", "sender_knows_s": 36.6, "forwards": ["R2"], "tx": 7, "airtime": 26.8, "late": 0}
+{"tag": "A-hidden-good-1", "delivered_s": 17.8, "via": "via R2", "sender_knows_s": 26.6, "forwards": ["R3", "R2"], "tx": 7, "airtime": 26.7, "late": 0}
+{"tag": "B-hidden-tier01-1", "delivered_s": 13.0, "via": "via R2", "sender_knows_s": 21.8, "forwards": ["R2", "R1"], "tx": 6, "airtime": 22.9, "late": 0}
+{"tag": "A-hear-good-1", "delivered_s": null, "via": null, "sender_knows_s": null, "forwards": ["R3"], "tx": 2, "airtime": 7.6, "late": 0}
+{"tag": "B-hear-good-2", "delivered_s": 27.2, "via": "via R2", "sender_knows_s": 36.3, "forwards": ["R3", "R2", "R3"], "tx": 7, "airtime": 26.7, "late": 0}
+{"tag": "A-hidden-good-2", "delivered_s": 12.8, "via": "via R2", "sender_knows_s": 21.8, "forwards": ["R3", "R2"], "tx": 6, "airtime": 22.9, "late": 0}
+{"tag": "B-hidden-good-2", "delivered_s": 12.9, "via": "via R2", "sender_knows_s": 31.6, "forwards": ["R3", "R2", "R3"], "tx": 8, "airtime": 30.6, "late": 0}
+{"tag": "B-hear-tier01-2", "delivered_s": 23.0, "via": "via R2", "sender_knows_s": 74.9, "forwards": ["R3", "R2", "R3", "R1", "R2", "R3", "R1"], "tx": 14, "airtime": 50.4, "late": 0}
+{"tag": "A-hear-good-2", "delivered_s": null, "via": null, "sender_knows_s": null, "forwards": ["R3"], "tx": 2, "airtime": 7.6, "late": 0}
+{"tag": "B-hear-good-3", "delivered_s": 41.4, "via": "via R1", "sender_knows_s": 50.4, "forwards": ["R3", "R3", "R1", "R3"], "tx": 8, "airtime": 30.6, "late": 0}
+{"tag": "B-hidden-tier01-2", "delivered_s": 27.7, "via": "via R1", "sender_knows_s": 94.6, "forwards": ["R3", "R1", "R3", "R1", "R3"], "tx": 12, "airtime": 45.8, "late": 0}
+{"tag": "B-hear-tier01-3", "delivered_s": 41.3, "via": "via R2", "sender_knows_s": 60.1, "forwards": ["R3", "R3", "R2", "R3"], "tx": 9, "airtime": 34.4, "late": 0}
+{"tag": "B-hidden-good-3", "delivered_s": 17.9, "via": "via R2", "sender_knows_s": 36.5, "forwards": ["R3", "R2", "R3", "R1"], "tx": 8, "airtime": 30.6, "late": 0}
+{"tag": "A-hear-good-3", "delivered_s": null, "via": null, "sender_knows_s": null, "forwards": ["R3"], "tx": 2, "airtime": 7.6, "late": 0}
+{"tag": "A-hidden-good-3", "delivered_s": 27.5, "via": "via R2", "sender_knows_s": 36.5, "forwards": ["R3", "R2"], "tx": 7, "airtime": 26.7, "late": 0}
+{"tag": "B-hear-good-4", "delivered_s": 22.0, "via": "via R1", "sender_knows_s": 31.2, "forwards": ["R3", "R1"], "tx": 6, "airtime": 22.9, "late": 0}
+{"tag": "B-hidden-good-4", "delivered_s": 17.6, "via": "via R2", "sender_knows_s": 26.8, "forwards": ["R3", "R2"], "tx": 6, "airtime": 22.9, "late": 0}
+{"tag": "B-hear-tier01-4", "delivered_s": 17.7, "via": "via R1", "sender_knows_s": 55.6, "forwards": ["R1", "R1", "R1"], "tx": 9, "airtime": 34.4, "late": 0}
+{"tag": "B-hidden-tier01-3", "delivered_s": 79.6, "via": "via R1", "sender_knows_s": 88.4, "forwards": ["R3", "R3", "R2", "R3", "R1", "R2", "R1"], "tx": 12, "airtime": 45.8, "late": 0}
+{"tag": "B-hidden-tier01-4", "delivered_s": 17.7, "via": "via R2", "sender_knows_s": 26.6, "forwards": ["R2"], "tx": 5, "airtime": 19.1, "late": 0}
+{"tag": "B-hidden-good-5", "delivered_s": 22.7, "via": "via R2", "sender_knows_s": 41.1, "forwards": ["R3", "R2", "R3", "R1"], "tx": 10, "airtime": 38.2, "late": 0}
+{"tag": "B-hidden-tier01-5", "delivered_s": 22.7, "via": "via R2", "sender_knows_s": 41.2, "forwards": ["R3", "R2", "R3", "R1"], "tx": 9, "airtime": 34.4, "late": 0}
+{"tag": "B-hear-tier01-5", "delivered_s": 46.1, "via": "via R2", "sender_knows_s": 78.0, "forwards": ["R3", "R3", "R2", "R1", "R3", "R1"], "tx": 14, "airtime": 53.5, "late": 0}
+{"tag": "B-hear-good-5", "delivered_s": 60.4, "via": "via R2", "sender_knows_s": 107.8, "forwards": ["R3", "R3", "R1", "R2", "R2", "R3"], "tx": 14, "airtime": 51.0, "late": 0}
+{"tag": "B-hear-tier01-6", "delivered_s": 16.4, "via": "via R2", "sender_knows_s": 30.4, "forwards": ["R3", "R2"], "tx": 6, "airtime": 22.9, "late": 0}
+{"tag": "B-hear-good-6", "delivered_s": 22.2, "via": "via R1", "sender_knows_s": 31.2, "forwards": ["R3", "R1"], "tx": 6, "airtime": 22.9, "late": 1}
+{"tag": "B-hidden-good-6", "delivered_s": 12.9, "via": "via R2", "sender_knows_s": 22.0, "forwards": ["R3", "R2"], "tx": 7, "airtime": 26.7, "late": 0}
+{"tag": "B-hidden-tier01-6", "delivered_s": 17.8, "via": "via R2", "sender_knows_s": 26.9, "forwards": ["R3", "R2"], "tx": 8, "airtime": 30.6, "late": 0}

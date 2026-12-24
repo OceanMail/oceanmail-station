@@ -285,6 +285,62 @@ fn main() {
         "v1-over-max",
         &mail_item::mail_item("a@x.test", &rcpts, &big),
     );
+    // message_head (station #710): four bytes of cap, then an item. Each
+    // version 1 and version 2 item above at the full cap, at a cap inside
+    // its header, and at the exact header length; plus version 2 headers
+    // whose empty line ends at the cap and one byte past it.
+    let dir = corpus.join("mail_head");
+    let head_len = msg.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let items = [
+        ("v1", mail_item::mail_item("a@x.test", &rcpts, msg)),
+        ("v2", v2.clone()),
+        ("v2-truncated-xz", v2[..v2.len() - xz.len() / 2].to_vec()),
+    ];
+    let with_cap = |cap: usize, item: &[u8]| {
+        let mut v = (cap as u32).to_le_bytes().to_vec();
+        v.extend_from_slice(item);
+        v
+    };
+    for (name, item) in &items {
+        for (tag, cap) in [
+            ("max", mail_item::MAX_HEAD_BYTES),
+            ("short", 16),
+            ("exact", head_len),
+        ] {
+            put(&dir, &format!("{name}-cap-{tag}"), &with_cap(cap, item));
+        }
+    }
+    for (tag, len) in [("at-cap", 4096), ("past-cap", 4097)] {
+        let mut m = vec![b'a'; len - 2];
+        m.extend_from_slice(b"\n\nbody\n");
+        let xz = mail_item::xz_compress(&m).unwrap();
+        let item = mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &rcpts, &xz);
+        put(&dir, &format!("v2-header-{tag}"), &with_cap(4096, &item));
+    }
+    // Version 2 items whose envelope is bad and whose xz body is whole
+    // (station #726): message_head must refuse them as parse_mail_item does.
+    let bad_rcpt = vec!["b@y.test".to_string(), "not an address".to_string()];
+    let bad_envelopes = [
+        (
+            "bad-rcpt",
+            mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &bad_rcpt, &xz),
+        ),
+        (
+            "no-rcpt",
+            mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a@x.test", &[], &xz),
+        ),
+        (
+            "bad-sender",
+            mail_item::mail_item_with(mail_item::MAIL_MAGIC_XZ, "a b@x.test", &rcpts, &xz),
+        ),
+    ];
+    for (name, item) in &bad_envelopes {
+        put(
+            &dir,
+            &format!("v2-{name}"),
+            &with_cap(mail_item::MAX_HEAD_BYTES, item),
+        );
+    }
     // Broadcast FEC shard frames (station #372): an original and a repair
     // frame at T = 36 (DATAC4), a one-shard item, the last (padded)
     // original, a DATAC3 frame, and a frame whose check is wrong.

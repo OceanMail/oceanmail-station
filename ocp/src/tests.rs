@@ -700,6 +700,7 @@ async fn link_progress_holds_the_guard_off() {
         LinkSignals {
             progress: Some(progress),
             lost: None,
+            ..Default::default()
         },
         ar,
         aw,
@@ -730,6 +731,7 @@ async fn link_lost_ends_session() {
         LinkSignals {
             progress: None,
             lost: Some(rx),
+            ..Default::default()
         },
         ar,
         aw,
@@ -737,6 +739,96 @@ async fn link_lost_ends_session() {
     .await
     .unwrap();
     assert_eq!(rep.end, SessionEnd::LinkClosed { phase: "hello" });
+}
+
+/// Station #713: the report carries our TX time from the link's PTT meter,
+/// with a keydown still open at the session's end closed there; without a
+/// meter it is `None`.
+#[tokio::test]
+async fn report_carries_tx_time_from_the_ptt_meter() {
+    let meter = crate::tnc::PttMeter::new();
+    meter.line("PTT ON");
+    meter.line("PTT OFF");
+    meter.line("PTT ON");
+    let (a, _b) = duplex(1 << 16);
+    let (ar, aw) = split(a);
+    let mut ccfg = CallerConfig::new("N0", 1, false);
+    ccfg.guard = Duration::from_millis(300);
+    let signals = LinkSignals {
+        ptt: Some(meter.clone()),
+        ..Default::default()
+    };
+    let rep = call(&ccfg, &[item(5, 1, 1)], signals, ar, aw)
+        .await
+        .unwrap();
+    assert_eq!(rep.ptt_keydowns, 2);
+    let tx = rep.tx_ms.expect("PTT lines seen");
+    assert!(
+        (300..3000).contains(&tx),
+        "open keydown closed at the end: {tx}"
+    );
+    // The report keeps the count at the session's end; the meter goes on.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(meter.tx_time().tx_ms.unwrap() >= tx + 200);
+
+    let dir = temp_dir("rptt");
+    let store = ItemStore::open(&dir).unwrap();
+    let (_a, b) = duplex(1 << 16);
+    let (br, bw) = split(b);
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.idle_guard = Duration::from_millis(100);
+    let rep = respond(&rcfg, &store, LinkSignals::default(), br, bw).await;
+    assert_eq!((rep.tx_ms, rep.ptt_keydowns), (None, 0));
+    let meter = crate::tnc::PttMeter::new();
+    meter.line("PTT ON");
+    meter.line("PTT OFF");
+    let (_a, b) = duplex(1 << 16);
+    let (br, bw) = split(b);
+    let signals = LinkSignals {
+        ptt: Some(meter),
+        ..Default::default()
+    };
+    let rep = respond(&rcfg, &store, signals, br, bw).await;
+    assert_eq!(rep.ptt_keydowns, 1);
+    assert!(rep.tx_ms.is_some_and(|t| t < 100), "{:?}", rep.tx_ms);
+    cleanup(&dir);
+}
+
+/// Station #713: a session's report has its own link's figure, closed at
+/// that link's DISCONNECTED, even when the next call's ACCEPT and CONNECTED
+/// are read before the session reads its meter.
+#[tokio::test]
+async fn report_keeps_its_link_figure_when_the_next_call_is_read_first() {
+    let meter = crate::tnc::PttMeter::new();
+    meter.line("PTT ON");
+    meter.line("PTT OFF");
+    meter.line("CONNECTED TESTB TESTA 2300");
+    let m2 = meter.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for l in [
+            "DISCONNECTED",
+            "PTT ON",
+            "PTT OFF",
+            "CONNECTED TESTC TESTA 2300",
+        ] {
+            m2.line(l);
+        }
+    });
+    let dir = temp_dir("rptt-link");
+    let store = ItemStore::open(&dir).unwrap();
+    let (_a, b) = duplex(1 << 16);
+    let (br, bw) = split(b);
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.idle_guard = Duration::from_millis(300);
+    let signals = LinkSignals {
+        ptt: Some(meter.clone()),
+        ..Default::default()
+    };
+    let rep = respond(&rcfg, &store, signals, br, bw).await;
+    assert_eq!(rep.ptt_keydowns, 1, "its own ACCEPT only");
+    assert_eq!(meter.tx_time().keydowns, 2, "the meter counted on");
+    cleanup(&dir);
 }
 
 #[tokio::test]
@@ -1628,6 +1720,10 @@ async fn frequent_progress_on_small_buffers_does_not_deadlock() {
     assert!(c.all_stored());
     assert_eq!(r.outbound_custody, vec![Some(CustodyStatus::Stored)]);
     assert!(c.progress_received > 10 && r.progress_received > 10);
+    // Each PROGRESS sent is on the timeline, for the S0 turn count (#646).
+    let marks = |t: &[(&str, u64)]| t.iter().filter(|(p, _)| *p == "progress").count() as u64;
+    assert_eq!(marks(&c.timeline), c.progress_sent);
+    assert_eq!(marks(&r.timeline), r.progress_sent);
     cleanup(&cd);
     cleanup(&rd);
 }
@@ -4490,4 +4586,217 @@ async fn run_responder_takes_one_item_from_an_inbound_session() {
     assert_eq!(rec["repeat"], false);
     assert_eq!(rec["status"], CustodyStatus::Stored as u8);
     cleanup(&dir);
+}
+
+// --- session report for the scheduler (station #667) ---------------------------
+
+#[tokio::test]
+async fn two_way_session_reports_bytes_received_and_five_turns() {
+    let (cd, rd) = (temp_dir("667-2w-c"), temp_dir("667-2w-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let up = vec![item(12_000, 1, 1), item(10, 2, 1)];
+    let down = vec![item(30_000, 3, 1), item(700, 5, 1)];
+    let ccfg = CallerConfig::new("BOAT", 1, false);
+    let rcfg = ResponderConfig::new("SHORE", 1, false);
+    let (c, r) = exchange(
+        &ccfg,
+        &up,
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!(
+        (c.end.clone(), r.end.clone()),
+        (SessionEnd::Complete, SessionEnd::Complete)
+    );
+    // Each side's received count is the other side's sent count.
+    assert_eq!((c.item_bytes_sent, r.item_bytes_received), (12_010, 12_010));
+    assert_eq!((r.item_bytes_sent, c.item_bytes_received), (30_700, 30_700));
+    // ocp-draft §7.2: a whole 0.2 two-way session is five turnarounds,
+    // and both sides see the same runs.
+    assert_eq!(
+        (c.turns, r.turns),
+        (5, 5),
+        "{:?} {:?}",
+        c.timeline,
+        r.timeline
+    );
+
+    // Nothing left to move: no bytes either way, the same five runs.
+    let (c, r) = exchange(
+        &ccfg,
+        &up,
+        Some(Inbox::all(&cstore)),
+        &rcfg,
+        Inbox::all(&rstore),
+        &down,
+    )
+    .await;
+    assert_eq!((c.item_bytes_received, r.item_bytes_received), (0, 0));
+    assert_eq!((c.turns, r.turns), (5, 5));
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn interrupted_session_counts_the_bytes_it_stored() {
+    // The responder→caller path dies after 11,000 bytes (as in
+    // return_direction_drop_resumes_from_streamed_bytes).
+    let (cd, rd) = (temp_dir("667-cut-c"), temp_dir("667-cut-r"));
+    let (cstore, rstore) = (ItemStore::open(&cd).unwrap(), ItemStore::open(&rd).unwrap());
+    let down = vec![item(20_000, 6, 1)];
+    let (caller_end, mid_a) = duplex(1 << 20);
+    let (mid_b, resp_end) = duplex(1 << 20);
+    let (ar, aw) = split(caller_end);
+    let (ma_r, ma_w) = split(mid_a);
+    let (mb_r, mb_w) = split(mid_b);
+    let (br, bw) = split(resp_end);
+    throttle(ma_r, mb_w, 1 << 16, Duration::ZERO, None);
+    throttle(mb_r, ma_w, 1 << 16, Duration::ZERO, Some(11_000));
+    let (ccfg, rcfg) = (
+        CallerConfig::new("BOAT", 1, false),
+        ResponderConfig::new("SHORE", 1, false),
+    );
+    let (c, _) = tokio::join!(
+        call_exchange(
+            &ccfg,
+            &[],
+            Some(Inbox::all(&cstore)),
+            LinkSignals::default(),
+            ar,
+            aw
+        ),
+        respond_exchange(
+            &rcfg,
+            Inbox::all(&rstore),
+            &down,
+            LinkSignals::default(),
+            br,
+            bw
+        )
+    );
+    let c = c.unwrap();
+    assert!(matches!(c.end, SessionEnd::LinkClosed { .. }));
+    let kept = cstore.have(&wire::fingerprint(&down[0].data));
+    assert!(kept > 0);
+    assert_eq!(c.item_bytes_received, kept, "a partial item counts too");
+    cleanup(&cd);
+    cleanup(&rd);
+}
+
+#[tokio::test]
+async fn preempt_ends_session_as_preempted() {
+    let (a, _b) = duplex(1 << 16);
+    let (ar, aw) = split(a);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send_replace(true);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let rep = call(
+        &CallerConfig::new("N0", 1, false),
+        &[item(5, 1, 1)],
+        LinkSignals {
+            preempt: Some(rx),
+            ..Default::default()
+        },
+        ar,
+        aw,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.end, SessionEnd::Preempted { phase: "hello" });
+    assert_eq!(
+        rep.end.to_string(),
+        "preempted by the scheduler in phase hello"
+    );
+}
+
+/// A preempted session keeps what arrived, gives no custody for the
+/// partial item, and the next call resumes from the stored offset
+/// (OCP-1, OCP-2), at 0.2 and at 0.3.
+async fn preempted_mid_item_resumes(
+    name: &str,
+    ccfg: CallerConfig,
+    rcfg: ResponderConfig,
+    after: Duration,
+) {
+    let dir = temp_dir(name);
+    let store = ItemStore::open(&dir).unwrap();
+    let it = item(16_000, 9, 1);
+    let fp = wire::fingerprint(&it.data);
+    // The uplink is slow (256 B / 20 ms); the scheduler takes the link
+    // back from the responder `after`, mid-item.
+    let (caller_end, mid_a) = duplex(1 << 20);
+    let (mid_b, resp_end) = duplex(1 << 20);
+    let (ar, aw) = split(caller_end);
+    let (ma_r, ma_w) = split(mid_a);
+    let (mb_r, mb_w) = split(mid_b);
+    let (br, bw) = split(resp_end);
+    throttle(ma_r, mb_w, 256, Duration::from_millis(20), None);
+    throttle(mb_r, ma_w, 1 << 16, Duration::ZERO, None);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        tx.send_replace(true);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    let signals = LinkSignals {
+        preempt: Some(rx),
+        ..Default::default()
+    };
+    let (c, r) = tokio::join!(
+        call(
+            &ccfg,
+            std::slice::from_ref(&it),
+            LinkSignals::default(),
+            ar,
+            aw
+        ),
+        respond(&rcfg, &store, signals, br, bw)
+    );
+    let c = c.unwrap();
+    assert_eq!(
+        r.end,
+        SessionEnd::Preempted { phase: "items" },
+        "{:?}",
+        r.timeline
+    );
+    assert!(r.custody_given.is_empty(), "{:?}", r.custody_given);
+    assert_eq!(c.custody, vec![None], "no custody for a partial item");
+    let kept = store.have(&fp);
+    assert!(kept > 0 && kept < 16_000, "kept {kept}");
+    assert_eq!(r.item_bytes_received, kept);
+    assert!(!store.is_complete(&fp));
+
+    // Next call: only the bytes not held are sent.
+    let (c, r) = pair(&ccfg, std::slice::from_ref(&it), &rcfg, &store).await;
+    assert!(c.all_stored());
+    assert_eq!(c.item_bytes_sent, 16_000 - kept);
+    assert_eq!(r.item_bytes_received, 16_000 - kept);
+    assert_eq!(store.read_complete(&fp).unwrap(), it.data);
+    cleanup(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn preempted_mid_item_resumes_at_0_2() {
+    preempted_mid_item_resumes(
+        "667-pre-02",
+        CallerConfig::new("N0", 1, false),
+        ResponderConfig::new("N1", 1, false),
+        Duration::from_millis(300),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn preempted_mid_item_resumes_at_0_3() {
+    let (d, n0, n1) = lab_pair("667-pre-03-keys", now_secs());
+    let (ccfg, rcfg) = auth_cfgs(&n0, &n1);
+    // 0.3 stores only whole, verified ITEMs (8 KiB here): wait for one.
+    preempted_mid_item_resumes("667-pre-03", ccfg, rcfg, Duration::from_millis(1000)).await;
+    cleanup(&d);
 }

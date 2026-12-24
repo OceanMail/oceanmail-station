@@ -29,9 +29,11 @@
 //! loses nothing. A failed save is returned to the caller as
 //! [`SchedulerError::Store`]; it is never dropped.
 //!
-//! The daemon only creates the tables and loads them once at start
-//! ([`crate::scheduling_state`]); transport dispatch is not wired to
-//! the scheduler (see `docs/LEASE_CONTROLLER.md`).
+//! `oceanmail-station` only creates the tables and loads them once at start
+//! ([`crate::scheduling_state`]). `oceanmail-ocp station --state-db` uses a
+//! [`DurableScheduler`] for route admission on the calls it places
+//! ([`crate::ocp_scheduler`], #625); Band 2 selection is not wired yet (see
+//! `docs/LEASE_CONTROLLER.md`).
 
 use crate::band2_fairness::{
     self, FairnessLedger, FairnessSnapshot, FairnessSnapshotEntry, Group, Item, Scope, Selection,
@@ -70,23 +72,62 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// The scheduler's two tables. Their DDL lives here and only here:
+/// `initialize` creates them in the state database, and the doctor's
+/// read-only check (`ocp_scheduler::check_store`) stands in an empty
+/// `TEMP` copy for a missing one, so the two cannot disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Table {
+    RouteBackoff,
+    FairnessUsage,
+}
+
+impl Table {
+    pub const ALL: [Table; 2] = [Table::RouteBackoff, Table::FairnessUsage];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Table::RouteBackoff => "scheduler_route_backoff",
+            Table::FairnessUsage => "scheduler_fairness_usage",
+        }
+    }
+
+    fn columns(self) -> &'static str {
+        match self {
+            Table::RouteBackoff => {
+                "route TEXT PRIMARY KEY NOT NULL CHECK (length(route) > 0),\n\
+                 consecutive_failures INTEGER NOT NULL CHECK (consecutive_failures >= 0),\n\
+                 backoff_remaining_nanos TEXT NOT NULL,\n\
+                 last_progress_marker TEXT"
+            }
+            Table::FairnessUsage => {
+                "scope_group TEXT NOT NULL CHECK (scope_group IN ('local', 'relay')),\n\
+                 scope_identity TEXT NOT NULL,\n\
+                 usage_nanos TEXT NOT NULL,\n\
+                 PRIMARY KEY (scope_group, scope_identity)"
+            }
+        }
+    }
+
+    /// `CREATE [TEMP] TABLE IF NOT EXISTS` for this table. `temp` puts it
+    /// in the connection's private temp schema, which writes nothing to
+    /// the database file.
+    pub fn create_sql(self, temp: bool) -> String {
+        format!(
+            "CREATE {}TABLE IF NOT EXISTS {} (\n{}\n)",
+            if temp { "TEMP " } else { "" },
+            self.name(),
+            self.columns()
+        )
+    }
+}
+
 /// Create the two scheduler tables if they do not exist. Safe to call on
 /// every start, on the Station's existing state database.
 pub fn initialize(connection: &Connection) -> Result<(), StoreError> {
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS scheduler_route_backoff (\n\
-             route TEXT PRIMARY KEY NOT NULL CHECK (length(route) > 0),\n\
-             consecutive_failures INTEGER NOT NULL CHECK (consecutive_failures >= 0),\n\
-             backoff_remaining_nanos TEXT NOT NULL,\n\
-             last_progress_marker TEXT\n\
-         );\n\
-         CREATE TABLE IF NOT EXISTS scheduler_fairness_usage (\n\
-             scope_group TEXT NOT NULL CHECK (scope_group IN ('local', 'relay')),\n\
-             scope_identity TEXT NOT NULL,\n\
-             usage_nanos TEXT NOT NULL,\n\
-             PRIMARY KEY (scope_group, scope_identity)\n\
-         );",
-    )?;
+    for table in Table::ALL {
+        connection.execute_batch(&table.create_sql(false))?;
+    }
     Ok(())
 }
 

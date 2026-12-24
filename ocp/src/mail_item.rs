@@ -51,6 +51,11 @@ pub fn mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u8> {
     mail_item_with(MAIL_MAGIC, sender, rcpts, message)
 }
 
+/// Build a mail item with version line `magic` ([`MAIL_MAGIC`], or
+/// [`MAIL_MAGIC_XZ`] when `body` is already one xz stream). `body` is copied
+/// as given. Nothing is checked here: the caller checks the envelope with
+/// [`addr_ok`] first, since an address with a newline would break the
+/// header. `sender` "" or "<>" is the null sender.
 pub fn mail_item_with(magic: &str, sender: &str, rcpts: &[String], body: &[u8]) -> Vec<u8> {
     let sender = if sender.is_empty() { "<>" } else { sender };
     let mut out = format!("{magic}\nfrom {sender}\n");
@@ -67,10 +72,20 @@ pub fn mail_item_with(magic: &str, sender: &str, rcpts: &[String], body: &[u8]) 
 /// `uuxcomp_like` in `lab/s0-sim/corpus.py` but with every header kept
 /// (DKIM must survive). Deterministic: liblzma is bundled at a pinned
 /// version and runs single-threaded, so the same input gives the same bytes.
+///
+/// The dictionary is capped at the message size ([`xz_dict_size`], station
+/// #647): a dictionary larger than the input finds no more matches, so the
+/// LZMA2 data is the same as preset 9's 64 MiB dictionary would give, while
+/// the encoder reserves a few MiB for a small message instead of about
+/// 674 MiB. Only the dictionary-size byte in the block header (and the
+/// header's CRC32) records the cap.
 pub fn xz_compress(message: &[u8]) -> Result<Vec<u8>, String> {
-    use liblzma::stream::{Action, Check, Status, Stream, PRESET_EXTREME};
-    let mut s =
-        Stream::new_easy_encoder(9 | PRESET_EXTREME, Check::Crc64).map_err(|e| e.to_string())?;
+    use liblzma::stream::{Action, Check, Filters, LzmaOptions, Status, Stream, PRESET_EXTREME};
+    let mut opts = LzmaOptions::new_preset(9 | PRESET_EXTREME).map_err(|e| e.to_string())?;
+    opts.dict_size(xz_dict_size(message.len()));
+    let mut filters = Filters::new();
+    filters.lzma2(&opts);
+    let mut s = Stream::new_stream_encoder(&filters, Check::Crc64).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(message.len() / 2 + 64);
     loop {
         let consumed = s.total_in() as usize;
@@ -86,6 +101,15 @@ pub fn xz_compress(message: &[u8]) -> Result<Vec<u8>, String> {
             Status::Ok | Status::GetCheck => {}
         }
     }
+}
+
+/// LZMA2 dictionary size for a message of `len` bytes: the message size,
+/// at least liblzma's 4 KiB minimum and at most preset 9's 64 MiB (OCP lead's
+/// ruling on station #647, from Baltar's measurements on #226).
+pub fn xz_dict_size(len: usize) -> u32 {
+    const MIN: usize = 4 << 10;
+    const MAX: usize = 64 << 20;
+    len.clamp(MIN, MAX) as u32
 }
 
 /// Why a version 2 body did not decompress.
@@ -223,6 +247,121 @@ pub fn parse_mail_item(item: &[u8]) -> Result<MailItem<'_>, MailItemError> {
 /// builds give. The version line must match exactly: any other version,
 /// spelling or spacing is refused before the rest of the item is read.
 pub fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, MailItemError> {
+    let (sender, rcpts, compressed, body) = envelope(item, newest)?;
+    let msg = if compressed {
+        Cow::Owned(xz_decompress(body, MAX_MAIL_BYTES)?)
+    } else {
+        Cow::Borrowed(body)
+    };
+    Ok((sender, rcpts, msg))
+}
+
+/// The envelope of a mail item (version 1 or 2): sender and recipients,
+/// checked as `parse_mail_item` checks them. The message is not read, so a
+/// version 2 body is never decompressed, and `item` may stop anywhere after
+/// the envelope's empty line (station #645: the Band 2 scope of every
+/// queued item, read before each call's OFFER).
+pub fn mail_envelope(item: &[u8]) -> Result<(String, Vec<String>), MailItemError> {
+    let (sender, rcpts, _, _) = envelope(item, MAIL_VERSION_NEWEST)?;
+    Ok((sender, rcpts))
+}
+
+/// Longest message header `message_head` decompresses from a version 2 item
+/// (station #665): far more than any real header block, and a bounded cost
+/// for a record that needs only the Message-ID.
+pub const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// The message header block of a mail item: the message up to and including
+/// its first empty line (a line that is empty once a trailing CR is
+/// dropped), or the whole message when it has none. The envelope is checked
+/// as `parse_mail_item` checks it. A version 2 message is decompressed only
+/// that far, and an error past `cap` bytes; a version 1 message is borrowed.
+/// Bytes after the header are never decoded, so a version 2 stream that is
+/// broken after the header, or whose check fails, is not detected here:
+/// `parse_mail_item` reads the whole item (station #226 N3).
+pub fn message_head(item: &[u8], cap: usize) -> Result<Cow<'_, [u8]>, MailItemError> {
+    let (_, _, compressed, body) = envelope(item, MAIL_VERSION_NEWEST)?;
+    Ok(if compressed {
+        Cow::Owned(xz_decompress_head(body, cap)?)
+    } else {
+        Cow::Borrowed(&body[..header_end(body).unwrap_or(body.len())])
+    })
+}
+
+/// End (exclusive) of the first empty line of `msg`, if a whole one is there.
+fn header_end(msg: &[u8]) -> Option<usize> {
+    let mut start = 0;
+    for (i, &b) in msg.iter().enumerate() {
+        if b == b'\n' {
+            if matches!(&msg[start..i], b"" | b"\r") {
+                return Some(i + 1);
+            }
+            start = i + 1;
+        }
+    }
+    None
+}
+
+/// `xz_decompress` that stops at the end of the message header: the output
+/// is decoded in steps of at most `HEAD_STEP` bytes and cut after its first
+/// empty line. A stream that ends first gives the whole message. A header
+/// (or a whole message) longer than `cap` bytes is `XzError::TooLarge`, so an
+/// `Ok` result is never longer than `cap` (station #710). Unlike
+/// `xz_decompress`, bytes after the header are not decoded and the stream's
+/// check is not verified when the header ends first.
+pub fn xz_decompress_head(body: &[u8], cap: usize) -> Result<Vec<u8>, XzError> {
+    use liblzma::stream::{Action, Status, Stream};
+    const HEAD_STEP: usize = 4 * 1024;
+    let mut s = Stream::new_stream_decoder(XZ_DECODER_MEMLIMIT, 0).map_err(xz_error)?;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        if let Some(end) = header_end(&out) {
+            // The empty line can end at byte cap + 1: the last step may fill
+            // one byte past the cap.
+            if end > cap {
+                return Err(XzError::TooLarge(cap));
+            }
+            out.truncate(end);
+            return Ok(out);
+        }
+        if out.len() > cap {
+            return Err(XzError::TooLarge(cap));
+        }
+        if out.len() == out.capacity() {
+            out.reserve_exact(HEAD_STEP.min(cap + 1 - out.len()));
+        }
+        let consumed = s.total_in() as usize;
+        let status = s
+            .process_vec(&body[consumed..], &mut out, Action::Finish)
+            .map_err(xz_error)?;
+        match status {
+            Status::StreamEnd => {
+                if let Some(end) = header_end(&out) {
+                    if end > cap {
+                        return Err(XzError::TooLarge(cap));
+                    }
+                    out.truncate(end);
+                    return Ok(out);
+                }
+                if out.len() > cap {
+                    return Err(XzError::TooLarge(cap));
+                }
+                return if s.total_in() as usize == body.len() {
+                    Ok(out)
+                } else {
+                    Err(XzError::Bad("bytes after the xz stream".into()))
+                };
+            }
+            Status::MemNeeded => return Err(XzError::Bad("truncated xz stream".into())),
+            Status::Ok | Status::GetCheck => {}
+        }
+    }
+}
+
+/// The envelope of a mail item: sender, recipients, whether the message is
+/// compressed (version 2), and the message bytes as stored.
+#[allow(clippy::type_complexity)]
+fn envelope(item: &[u8], newest: u8) -> Result<(String, Vec<String>, bool, &[u8]), MailItemError> {
     let end = item
         .windows(2)
         .position(|w| w == b"\n\n")
@@ -256,11 +395,103 @@ pub fn parse_mail_item_upto(item: &[u8], newest: u8) -> Result<MailItem<'_>, Mai
     if let Some(r) = rcpts.iter().find(|r| !addr_ok(r)) {
         return Err(format!("bad recipient {r:?}").into());
     }
-    let body = &item[end + 2..];
-    let msg = if compressed {
-        Cow::Owned(xz_decompress(body, MAX_MAIL_BYTES)?)
-    } else {
-        Cow::Borrowed(body)
-    };
-    Ok((sender, rcpts, msg))
+    Ok((sender, rcpts, compressed, &item[end + 2..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Station #645: the envelope alone, from a whole item or from its
+    /// first bytes, and never the body.
+    #[test]
+    fn mail_envelope_reads_no_body() {
+        let rcpts = vec!["b@b.test".to_string(), "c@c.test".to_string()];
+        let v1 = mail_item("a@a.test", &rcpts, b"Subject: x\n\nbody\n");
+        let want = ("a@a.test".to_string(), rcpts.clone());
+        assert_eq!(mail_envelope(&v1), Ok(want.clone()));
+        let end = v1.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
+        assert_eq!(mail_envelope(&v1[..end]), Ok(want.clone()));
+        // A version 2 item whose body is not xz at all: the envelope still
+        // reads, where parse_mail_item refuses the item.
+        let v2 = mail_item_with(MAIL_MAGIC_XZ, "a@a.test", &rcpts, b"not xz");
+        assert_eq!(mail_envelope(&v2), Ok(want));
+        assert!(parse_mail_item(&v2).is_err());
+        assert!(mail_envelope(&v1[..end - 1]).is_err(), "no envelope end");
+        assert!(mail_envelope(b"OCEANMAIL-MAIL 3\nfrom a@a.test\nrcpt b@b.test\n\nx").is_err());
+        let null = mail_item("", &rcpts, b"x");
+        assert_eq!(mail_envelope(&null).unwrap().0, "<>");
+    }
+
+    /// The encoder before station #647: preset 9|extreme with its 64 MiB
+    /// dictionary.
+    fn uncapped(message: &[u8]) -> Vec<u8> {
+        use liblzma::stream::{Action, Check, Status, Stream, PRESET_EXTREME};
+        let mut s = Stream::new_easy_encoder(9 | PRESET_EXTREME, Check::Crc64).unwrap();
+        let mut out = Vec::with_capacity(message.len() + 4096);
+        loop {
+            let consumed = s.total_in() as usize;
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity());
+            }
+            match s
+                .process_vec(&message[consumed..], &mut out, Action::Finish)
+                .unwrap()
+            {
+                Status::StreamEnd => return out,
+                Status::MemNeeded => panic!("no progress"),
+                Status::Ok | Status::GetCheck => {}
+            }
+        }
+    }
+
+    /// Station #647 AC 1-2: the capped stream has the same length and the
+    /// same LZMA2 data as the uncapped one; only the block header's
+    /// dictionary-size byte (offset 16) and the header's CRC32 (20..24)
+    /// differ, and it decodes with the decoder and its memory limit as is.
+    #[test]
+    fn capped_dictionary_changes_only_the_block_header() {
+        let text: Vec<u8> =
+            b"Subject: noon position\r\n\r\nLat 12N Lon 45W, wind NE 15 kn. ".repeat(3);
+        let mut big = Vec::new();
+        let mut x: u32 = 0x0647;
+        while big.len() < 200 << 10 {
+            // Text-like and only partly repetitive, so the matcher works.
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            big.extend_from_slice(&text[..(x >> 16) as usize % text.len()]);
+            big.extend_from_slice(format!("{} ", x >> 8).as_bytes());
+        }
+        let cases: [&[u8]; 5] = [b"", b"x", &text, &big[..5000], &big];
+        for m in cases {
+            let (capped, old) = (xz_compress(m).unwrap(), uncapped(m));
+            assert_eq!(capped.len(), old.len(), "{} bytes", m.len());
+            let differ: Vec<usize> = (0..old.len()).filter(|&i| capped[i] != old[i]).collect();
+            if m.is_empty() {
+                // No block, so no dictionary size is recorded.
+                assert!(differ.is_empty());
+            } else {
+                assert!(
+                    differ.iter().all(|&i| i == 16 || (20..24).contains(&i)),
+                    "{} bytes: {differ:?}",
+                    m.len()
+                );
+                assert_ne!(
+                    capped[16], old[16],
+                    "the dictionary size byte records the cap"
+                );
+                assert_eq!(capped[24..], old[24..], "LZMA2 data and index unchanged");
+            }
+            assert_eq!(xz_decompress(&capped, MAX_MAIL_BYTES).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn dictionary_is_the_message_size_within_the_bounds() {
+        assert_eq!(xz_dict_size(0), 4096);
+        assert_eq!(xz_dict_size(1), 4096);
+        assert_eq!(xz_dict_size(4096), 4096);
+        assert_eq!(xz_dict_size(5000), 5000);
+        assert_eq!(xz_dict_size(64 << 20), 64 << 20);
+        assert_eq!(xz_dict_size(usize::MAX), 64 << 20);
+    }
 }

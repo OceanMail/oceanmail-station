@@ -59,9 +59,13 @@
 //!     without it (logged), so the evidence join stays empty, never guessed.
 //!     With OCP_ENQUEUE_MAX_ITEM_BYTES=N in /etc/default/oceanmail-ocp, an
 //!     item larger than N bytes (as queued, after compression: the unit of
-//!     --max-item-bytes) exits 69 (unavailable), so Postfix bounces it here
-//!     instead of the peer refusing it over the air (station #135). Unset or
-//!     0: no limit. A bad value (a trailing `# comment` included) or an
+//!     --max-item-bytes) is Internet-only (station #640): it exits 69
+//!     (unavailable) with status 5.3.4, so Postfix bounces it here instead
+//!     of the peer refusing it over the air (station #135), and the reason
+//!     goes to SPOOL/state/item-size.jsonl. An item over
+//!     OCP_ENQUEUE_WARN_ITEM_BYTES=N is queued with a warning in the same
+//!     file. Unset or empty: the named defaults, 256 KiB and 64 KiB; 0: no
+//!     limit. A bad value (a trailing `# comment` included) or an
 //!     unreadable file exits 75, so Postfix defers the mail. The size check
 //!     comes before the SPOOL/out/PEER check: an oversize item bounces even
 //!     for an unknown peer, which itself defers (75).
@@ -76,7 +80,8 @@
 //!                       [--station-conf /etc/oceanmail/station.conf]
 //!                       [--local-domains D[,D...]] [--accept-rcpt-domains D[,D...]|*]
 //!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
-//!                       [--approval-db PATH]
+//!                       [--approval-db PATH] [--state-db PATH]
+//!                       [--relay-retry-s 43200] [--relay-unconfirmed-s 259200]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
@@ -104,10 +109,19 @@
 //!     the approval store has approved are wanted; waiting, declined and
 //!     unknown items get no WANT and stay on offer (ADR-016, station #345).
 //!     Without it (the default) every admitted item is wanted.
+//!     With --state-db PATH (the Station state database), each call this
+//!     Station places, to send or to pull, is first asked of the durable
+//!     route backoff (station #625): a peer whose dial failed, or whose
+//!     session ended with nothing stored, is not called again until its
+//!     backoff ends (OCEANMAIL_ROUTE_BACKOFF_BASE_SECS doubling to
+//!     OCEANMAIL_ROUTE_BACKOFF_CAP_SECS), and a restart keeps it. If the
+//!     stored state can't be read back, no calls are placed and inbound
+//!     calls are still answered. Without it every due call is placed.
 //!     At start it logs one `effective config:` line with the version,
 //!     --mycall, --spool, TNC port, peers (directories under SPOOL/out),
-//!     band, poll and pull intervals, --max-item-bytes, --peer-auth and
-//!     lab mode: settings only, no key material (station #132).
+//!     band, poll and pull intervals, --max-item-bytes, --peer-auth, lab
+//!     mode, --connect-attempts, and --state-db and --approval-db (their
+//!     paths, or off): settings only, no key material (station #132, #680).
 //!     On SIGTERM or SIGINT it starts no new call, gives a running session
 //!     up to --stop-grace-s seconds to finish, then ends it as a link loss
 //!     (custody already settled is recorded; the peer resumes partial items
@@ -120,6 +134,27 @@
 //!     logs a count per peer: a crash between the write and the rename
 //!     leaves one behind (station #131). A younger one is left alone, as
 //!     `enqueue` may still be writing it.
+//!     Relay retention (station #117): at start and every 10 minutes while
+//!     idle or reconnecting to the TNC (#708), a relay copy (in
+//!     SPOOL/sent/PEER after custody went onward, or still queued in
+//!     SPOOL/out/PEER) older than --relay-unconfirmed-s
+//!     (default 3 days) is deleted and logged in
+//!     SPOOL/state/relay-retention.jsonl. Only the onward copy of a relay
+//!     hand-off this Station recorded (same Message-ID, sender and
+//!     recipients, no local recipient) is ever deleted; see
+//!     docs/OCP_RUST.md.
+//!
+//! oceanmail-ocp state-check --state-db PATH
+//!     Station #644: whether the link's scheduler state in the Station
+//!     state database reads back, without changing it (opened read-only).
+//!     One line on stdout, then (station #733) one on the airtime ledger:
+//!     `airtime: today placed Ns, answered Ns`, `airtime: none yet`,
+//!     `airtime: today unknown (REASON)` (the link starts, but today's row
+//!     doesn't read back) or `airtime: refused (REASON)`. Exit 0 both read (or nothing stored
+//!     yet); 1 the scheduler state can't be read back, so `station
+//!     --state-db` places no calls of its own, or the ledger is refused, so
+//!     the link does not start; 2 the database can't be opened.
+//!     oceanmail-station-doctor runs it when OCP_OPTS names --state-db.
 //!
 //! oceanmail-ocp mercury-check [MERCURY]   (default /usr/bin/mercury)
 //!     Station #205: compare the Mercury binary with the Station's pin
@@ -136,16 +171,31 @@
 //! it is not smaller than version 1. Custody is not delivery: handing an
 //! item to Postfix is logged as `handed_to_postfix` only.
 
+use oceanmail_station::band2_fairness::{AirtimeCost, SelectionPolicy};
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
+use oceanmail_station::lease::LeasePolicy;
 use oceanmail_station::ocp::keydir::LabMode;
 use oceanmail_station::ocp::{
+    relay_retention::{
+        Action as RetentionAction, Event as RetentionEvent, LogEntry, Origin, RelayRetention,
+        RetentionPolicy, Timestamp, WharfConfirmations,
+    },
     session::{
         self, CallerConfig, CallerReport, Inbox, LinkSignals, OutItem, ResponderConfig,
-        ResponderReport, SessionEnd,
+        ResponderReport, SessionEnd, TxTime,
     },
     store::ItemStore,
-    tnc, wire,
+    tnc,
+    wire::{self, Fingerprint},
 };
+use oceanmail_station::ocp_airtime::{
+    check_ledger, utc_day, Airtime, AirtimeLedger, CallLease, LedgerCheck, DIAL_ATTEMPT_LIMIT,
+    KEEP_DAYS,
+};
+use oceanmail_station::ocp_scheduler::{
+    band2_item, check_store, CallGate, CallOutcome, OcpScheduler, SenderClass, StoreCheck,
+};
+use oceanmail_station::station_policy::StationPolicy;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
@@ -202,7 +252,7 @@ where
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: oceanmail-ocp send|recv|listen|station|enqueue|mercury-check [options]; see the source header"
+        "usage: oceanmail-ocp send|recv|listen|station|enqueue|mercury-check|state-check [options]; see the source header"
     );
     ExitCode::from(64)
 }
@@ -435,6 +485,7 @@ async fn main() -> ExitCode {
         "recv" => do_recv(&args).await,
         "listen" => do_listen(&args).await,
         "station" => do_station(&args).await,
+        "state-check" => do_state_check(&args),
         _ => return usage(),
     };
     match res {
@@ -460,6 +511,9 @@ fn send_exit(rep: &CallerReport) -> u8 {
         SessionEnd::LinkClosed { phase: "hello" } if rep.peer_station.is_none() => 3,
         SessionEnd::PeerError { .. } => 5,
         SessionEnd::SentError { code, .. } if *code != 4 => 5,
+        // Station #667: the Station's scheduler took the link back. Not
+        // broken: partial items are kept and the next call resumes them.
+        SessionEnd::Preempted { .. } => 6,
         _ => 2,
     }
 }
@@ -623,7 +677,8 @@ async fn do_send(a: &Args) -> Result<u8, String> {
         "send",
         &format!(
             "{}: version {:?} custody {}/{} item_bytes={} progress_rx={} | peer_offer={} \
-             want={} declined={} pulled_custody={} progress_tx={} rc={code} timeline: {}",
+             want={} declined={} pulled_custody={} progress_tx={} rc={code} tx_ms={} \
+             ptt_keydowns={} timeline: {}",
             rep.end,
             rep.version,
             rep.custody
@@ -641,6 +696,8 @@ async fn do_send(a: &Args) -> Result<u8, String> {
                 .filter(|e| e.status == session_stored())
                 .count(),
             rep.progress_sent,
+            lab_tx_ms(rep.tx_ms),
+            rep.ptt_keydowns,
             timeline(&rep.timeline)
         ),
     );
@@ -656,6 +713,14 @@ const MAX_BATCH: usize = 1000;
 const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 
 fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), String> {
+    load_items(dir, queue_names(dir)?, band)
+}
+
+/// The visible files in queue `dir`, oldest first (the names start with
+/// the time they were queued), at most [`MAX_BATCH`]: one session offers at
+/// most that many, so the OFFER stays far below the 1 MiB frame limit; the
+/// rest go next call.
+fn queue_names(dir: &Path) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|e| e.ok())
@@ -664,9 +729,17 @@ fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), Strin
         .filter(|n| !n.starts_with('.'))
         .collect();
     names.sort();
-    // One session offers at most MAX_BATCH items (oldest first), so the
-    // OFFER stays far below the 1 MiB frame limit; the rest go next call.
     names.truncate(MAX_BATCH);
+    Ok(names)
+}
+
+/// Read the items `names` in queue `dir`, in that order, up to
+/// [`MAX_BATCH_BYTES`] in all (the first always goes).
+fn load_items(
+    dir: &Path,
+    mut names: Vec<String>,
+    band: u8,
+) -> Result<(Vec<String>, Vec<OutItem>), String> {
     let mut total: u64 = 0;
     let mut keep = 0;
     for n in &names {
@@ -688,6 +761,115 @@ fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), Strin
         });
     }
     Ok((names, items))
+}
+
+/// One placed call's Band 2 turn (station #645): the scheduler that charges
+/// it, its settings, the scheduler's `now`, and the payload budget (the
+/// lease's grant after the dial, less the teardown reserve).
+struct Band2Turn<'a> {
+    routes: &'a mut OcpScheduler,
+    policy: Band2Policy,
+    now: Duration,
+    budget: Duration,
+}
+
+/// The items one placed call offers `peer`. Without a Band 2 turn (no
+/// `--state-db`), the oldest first, as [`read_queue`]. With one, the
+/// queue's oldest [`MAX_BATCH`] are the candidates: each is read once for
+/// its envelope and scope (D6), and [`OcpScheduler::select_band2`] picks
+/// and charges, in the order it would serve them. Items not picked stay
+/// queued for the next call. A failed save of the charges offers nothing
+/// this call (the session still pulls).
+fn select_queue(
+    spool: &Spool,
+    peer: &str,
+    band: u8,
+    turn: Option<Band2Turn<'_>>,
+) -> Result<(Vec<String>, Vec<OutItem>), String> {
+    let dir = spool.out(peer);
+    let Some(turn) = turn else {
+        return read_queue(&dir, band);
+    };
+    let names = queue_names(&dir)?;
+    // What is charged must be what goes: the selection's bytes stay within
+    // MAX_BATCH_BYTES, so load_items never drops a charged item (Codex P2
+    // on #737). An item whose cost was capped at the budget goes alone.
+    let budget = turn
+        .budget
+        .min(batch_bytes_airtime(turn.policy.estimate_bps));
+    let mut candidates = Vec::with_capacity(names.len());
+    for (order, name) in names.iter().enumerate() {
+        let (envelope, bytes) = queued_envelope(&dir.join(name))?;
+        let class = spool.policy.sender_class(envelope);
+        candidates.push(band2_item(
+            name,
+            u32::try_from(order).unwrap_or(u32::MAX),
+            &class,
+            bytes,
+            turn.policy.estimate_bps,
+            budget,
+        ));
+    }
+    let queued = candidates.len();
+    let selection =
+        match turn
+            .routes
+            .select_band2(&turn.policy.selection, turn.now, candidates, budget)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                log(
+                    "station",
+                    &format!("call {peer}: band 2: {e}; offering nothing this call"),
+                );
+                return Ok((Vec::new(), Vec::new()));
+            }
+        };
+    log(
+        "station",
+        &format!(
+            "call {peer}: band 2 offers {} of {queued} queued, {}s of {}s payload budget (estimated)",
+            selection.selected.len(),
+            selection.used.as_secs(),
+            budget.as_secs()
+        ),
+    );
+    load_items(&dir, selection.selected, band)
+}
+
+/// The most airtime, in whole ms rounded down, whose estimate at `bps`
+/// stays within [`MAX_BATCH_BYTES`]: estimates round up, so items whose
+/// costs add up to no more than this hold no more than that many bytes.
+fn batch_bytes_airtime(bps: u64) -> Duration {
+    let ms = u128::from(MAX_BATCH_BYTES) * 8 * 1000 / u128::from(bps.max(1));
+    Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX))
+}
+
+/// Bytes of a queued item read for its envelope: far more than any real
+/// envelope. A longer one is read whole.
+const ENVELOPE_READ: u64 = 64 * 1024;
+
+/// The envelope and size of the queued item at `path`, without reading or
+/// decompressing its message (Codex P2 on #737): the size is the file's,
+/// and only the item's first bytes are read.
+fn queued_envelope(path: &Path) -> Result<(Envelope, u64), String> {
+    use std::io::Read;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = fs::File::open(path).map_err(err)?;
+    let bytes = file.metadata().map_err(err)?.len();
+    let mut head = Vec::new();
+    file.take(ENVELOPE_READ)
+        .read_to_end(&mut head)
+        .map_err(err)?;
+    if bytes > ENVELOPE_READ && !head.windows(2).any(|w| w == b"\n\n") {
+        head = fs::read(path).map_err(err)?;
+    }
+    let envelope = match mail_envelope(&head) {
+        Ok((sender, rcpts)) => Envelope::Known(sender, rcpts),
+        Err(MailItemError::Bad(_)) => Envelope::NotMail,
+        Err(MailItemError::Retry(_)) => Envelope::Unclassified,
+    };
+    Ok((envelope, bytes))
 }
 
 fn session_stored() -> oceanmail_station::ocp::wire::CustodyStatus {
@@ -803,6 +985,12 @@ impl Outbox {
     }
 }
 
+/// A session's own TX time for the lab summary lines (station #715): the
+/// milliseconds, or `none` when the TNC sent no PTT line.
+fn lab_tx_ms(tx_ms: Option<u64>) -> String {
+    tx_ms.map_or_else(|| "none".into(), |ms| ms.to_string())
+}
+
 /// Lab `recv`/`listen`: custody given goes to `--store DIR/../custody-given.jsonl`
 /// (the S0 harness reads it there).
 fn record_given(store_dir: &Path, rep: &ResponderReport) {
@@ -817,8 +1005,9 @@ fn record_given_at(clog: &Path, rep: &ResponderReport) {
     log(
         "recv",
         &format!(
-            "peer {:?} ({}) version {:?} offer={} want={} declined={} custody={} progress_tx={} | \
-             back_offer={} back_custody={} back_bytes={} progress_rx={} end: {} timeline: {}",
+            "peer {:?} ({}) version {:?} offer={} want={} declined={} custody={} tx_ms={} \
+             ptt_keydowns={} progress_tx={} | back_offer={} back_custody={} back_bytes={} \
+             progress_rx={} end: {} timeline: {}",
             rep.peer_station,
             rep.peer_auth,
             rep.version,
@@ -826,6 +1015,8 @@ fn record_given_at(clog: &Path, rep: &ResponderReport) {
             rep.wanted,
             rep.declined,
             rep.custody_given.len(),
+            lab_tx_ms(rep.tx_ms),
+            rep.ptt_keydowns,
             rep.progress_sent,
             rep.outbound_offered.len(),
             rep.outbound_custody
@@ -847,6 +1038,8 @@ fn recv_exit(rep: &ResponderReport) -> u8 {
         SessionEnd::SentError { code: 4, .. } => 4,
         SessionEnd::SentError { .. } | SessionEnd::PeerError { .. } => 5,
         SessionEnd::Io { .. } => 4,
+        // Station #667: as for `send` (recv itself is never preempted).
+        SessionEnd::Preempted { .. } => 6,
     }
 }
 
@@ -981,12 +1174,13 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 // Station #334: the mail-item format moved to the ocp crate so the fuzz
 // crate can reach the parser; behaviour unchanged.
 use oceanmail_station::ocp::mail_item::{
-    addr_ok, mail_item, mail_item_with, parse_mail_item, xz_compress, MailItemError, MAIL_MAGIC_XZ,
-    MAX_MAIL_BYTES,
+    addr_ok, mail_envelope, mail_item, mail_item_with, message_head, parse_mail_item, xz_compress,
+    MailItemError, MAIL_MAGIC_XZ, MAX_HEAD_BYTES, MAX_MAIL_BYTES,
 };
 #[cfg(test)]
 use oceanmail_station::ocp::mail_item::{
-    parse_mail_item_upto, xz_decompress, xz_error, XzError, MAIL_MAGIC, MAIL_VERSION_NEWEST,
+    parse_mail_item_upto, xz_decompress, xz_decompress_head, xz_error, XzError, MAIL_MAGIC,
+    MAIL_VERSION_NEWEST,
 };
 
 const EX_USAGE: u8 = 64;
@@ -1084,12 +1278,64 @@ fn with_message_id(mut rec: serde_json::Value, id: Option<String>) -> serde_json
 /// service's environment, so it reads the file itself (station #135).
 const OCP_DEFAULTS: &str = "/etc/default/oceanmail-ocp";
 const ENQUEUE_MAX_ITEM_BYTES: &str = "OCP_ENQUEUE_MAX_ITEM_BYTES";
+const ENQUEUE_WARN_ITEM_BYTES: &str = "OCP_ENQUEUE_WARN_ITEM_BYTES";
 
-/// The value of `OCP_ENQUEUE_MAX_ITEM_BYTES` in the text of the settings
-/// file: the last assignment wins, comments and blank lines are skipped,
-/// and one pair of matching quotes is stripped. Unset, empty or 0 means no
-/// limit; anything else that is not a whole number is an error.
-fn enqueue_max_item_bytes(text: &str) -> Result<Option<u64>, String> {
+/// Station #640: OCP item size limits, as the owner ruled on 2026-12-11
+/// (#344). Bytes as queued, after compression (the unit of
+/// `--max-item-bytes`). These are the named defaults, kept here and nowhere
+/// else; `/etc/default/oceanmail-ocp` can change each one.
+///
+/// The default item size: an item up to this is queued with no remark.
+const ITEM_DEFAULT_BYTES: u64 = 64 * 1024;
+/// An item larger than this is still queued, with a warning
+/// (`OCP_ENQUEUE_WARN_ITEM_BYTES`). By default this is the default item
+/// size, so the warning band is 64 KiB up to the radio maximum.
+const ITEM_WARN_ABOVE_BYTES: u64 = ITEM_DEFAULT_BYTES;
+/// The radio maximum (`OCP_ENQUEUE_MAX_ITEM_BYTES`). A larger item is
+/// Internet-only: it is never queued for an RF peer.
+const ITEM_RADIO_MAX_BYTES: u64 = 256 * 1024;
+
+/// The size limits `enqueue` applies (station #640). `None` turns a limit
+/// off (the setting is `0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ItemSizeLimits {
+    warn_above: Option<u64>,
+    radio_max: Option<u64>,
+}
+
+/// Where an item's size falls under [`ItemSizeLimits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemSizeBand {
+    /// Up to the warning size: queued.
+    Default,
+    /// Over the warning size, within the radio maximum: queued, with a
+    /// warning.
+    Warn { warn_above: u64 },
+    /// Over the radio maximum: Internet-only, not queued for an RF peer.
+    InternetOnly { radio_max: u64 },
+}
+
+impl ItemSizeLimits {
+    const DEFAULT: Self = Self {
+        warn_above: Some(ITEM_WARN_ABOVE_BYTES),
+        radio_max: Some(ITEM_RADIO_MAX_BYTES),
+    };
+
+    fn band(&self, size: u64) -> ItemSizeBand {
+        match (self.radio_max, self.warn_above) {
+            (Some(radio_max), _) if size > radio_max => ItemSizeBand::InternetOnly { radio_max },
+            (_, Some(warn_above)) if size > warn_above => ItemSizeBand::Warn { warn_above },
+            _ => ItemSizeBand::Default,
+        }
+    }
+}
+
+/// The value of `key` in the text of the settings file: the last assignment
+/// wins, comments and blank lines are skipped, and one pair of matching
+/// quotes is stripped. `Ok(None)`: unset or empty, so the named default
+/// applies (station #640). `Ok(Some(None))`: `0`, the limit is off.
+/// Anything else that is not a whole number is an error.
+fn enqueue_setting(text: &str, key: &str) -> Result<Option<Option<u64>>, String> {
     let mut val = None;
     for line in text.lines() {
         let line = line.trim();
@@ -1097,7 +1343,7 @@ fn enqueue_max_item_bytes(text: &str) -> Result<Option<u64>, String> {
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == ENQUEUE_MAX_ITEM_BYTES {
+            if k.trim() == key {
                 val = Some(v.trim());
             }
         }
@@ -1111,16 +1357,67 @@ fn enqueue_max_item_bytes(text: &str) -> Result<Option<u64>, String> {
         return Ok(None);
     }
     v.parse::<u64>()
-        .map(|n| Some(n).filter(|n| *n > 0))
-        .map_err(|_| format!("{ENQUEUE_MAX_ITEM_BYTES}={v:?}: bad value"))
+        .map(|n| Some(Some(n).filter(|n| *n > 0)))
+        .map_err(|_| format!("{key}={v:?}: bad value"))
 }
 
-/// Read the enqueue size limit from `path`; a missing file means no limit.
-fn read_enqueue_limit(path: &Path) -> Result<Option<u64>, String> {
+/// The size limits in the text of the settings file: each one unset or
+/// empty takes its named default.
+fn enqueue_limits(text: &str) -> Result<ItemSizeLimits, String> {
+    let d = ItemSizeLimits::DEFAULT;
+    Ok(ItemSizeLimits {
+        warn_above: enqueue_setting(text, ENQUEUE_WARN_ITEM_BYTES)?.unwrap_or(d.warn_above),
+        radio_max: enqueue_setting(text, ENQUEUE_MAX_ITEM_BYTES)?.unwrap_or(d.radio_max),
+    })
+}
+
+/// Read the enqueue size limits from `path`; a missing file means the named
+/// defaults.
+fn read_enqueue_limits(path: &Path) -> Result<ItemSizeLimits, String> {
     match fs::read_to_string(path) {
-        Ok(text) => enqueue_max_item_bytes(&text).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(text) => enqueue_limits(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ItemSizeLimits::DEFAULT),
         Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Station #640: the item-size record for an item over the warning size or
+/// the radio maximum, in `SPOOL/state/item-size.jsonl`. Postfix logs a
+/// pipe's output only when it fails, so the warning needs this record to be
+/// seen. A record that cannot be written is logged; it never changes what
+/// happens to the mail.
+#[allow(clippy::too_many_arguments)]
+fn record_item_size(
+    spool: &str,
+    evidence: &str,
+    peer: &str,
+    sender: &str,
+    rcpts: &[String],
+    size: u64,
+    limit: u64,
+    queue_id: Option<&str>,
+    msg: &[u8],
+) {
+    let state = Path::new(spool).join("state");
+    let mut rec = serde_json::json!({
+        "evidence": evidence,
+        "peer": peer,
+        "sender": sender,
+        "rcpts": rcpts,
+        "item_bytes": size,
+        "limit_bytes": limit,
+    });
+    if let Some(q) = queue_id {
+        rec["queue_id"] = serde_json::Value::String(q.to_string());
+    }
+    let rec = with_message_id(rec, message_id(msg));
+    if let Err(e) =
+        fs::create_dir_all(&state).and_then(|()| try_jlog(&state.join("item-size.jsonl"), rec))
+    {
+        log(
+            "enqueue",
+            &format!("{evidence} record for {peer} not written: {e}"),
+        );
     }
 }
 
@@ -1181,7 +1478,7 @@ fn enqueue_from(
         sender.as_str()
     };
     // A bad setting is a local fault: defer the mail rather than bounce it.
-    let max_item_bytes = match read_enqueue_limit(defaults) {
+    let limits = match read_enqueue_limits(defaults) {
         Ok(m) => m,
         Err(e) => {
             let _ = writeln!(err, "oceanmail-ocp enqueue: {e}");
@@ -1201,9 +1498,12 @@ fn enqueue_from(
     // (ADR-022) is not built yet; when it is, it seals this item here,
     // after compression, and the fingerprint covers the sealed bytes.
     let item = compressed_mail_item(sender, rcpts, &msg);
-    // Same comparison as the responder's --max-item-bytes: a larger item
-    // would be refused (CUSTODY 2) on every call, so it is a permanent
-    // failure here and Postfix bounces it to the sender.
+    // Station #640: an item over the radio maximum is Internet-only. The
+    // comparison is the responder's --max-item-bytes one: no RF peer would
+    // take it, so it is a permanent failure here and Postfix bounces it to
+    // the sender with 5.3.4 (pipe(8) takes an enhanced status code at the
+    // start of the output over the exit code; sender-mail-status "Too
+    // large"). The reason is also kept in `state/item-size.jsonl`.
     //
     // When ADR-022 sealing lands, this check must move after sealing and
     // compare the sealed item: that is what is queued, sent and measured
@@ -1214,12 +1514,24 @@ fn enqueue_from(
     // peer: bouncing it now is right even when PEER is unknown. An unknown
     // peer is a local fault that adding the peer can fix, so it defers (75)
     // and only reaches mail the size limit lets through.
-    if let Some(max) = max_item_bytes.filter(|max| item.len() as u64 > *max) {
+    let size = item.len() as u64;
+    let band = limits.band(size);
+    if let ItemSizeBand::InternetOnly { radio_max } = band {
+        record_item_size(
+            spool,
+            "internet_only",
+            peer,
+            sender,
+            rcpts,
+            size,
+            radio_max,
+            queue_id,
+            &msg,
+        );
         let _ = writeln!(
             err,
-            "oceanmail-ocp enqueue: message too large for OCP peer {peer}: \
-             {} bytes as an OCP item, limit {max}",
-            item.len()
+            "5.3.4 oceanmail-ocp enqueue: message too large for radio (OCP peer {peer}): \
+             {size} bytes as an OCP item, radio maximum {radio_max}; Internet-only"
         );
         return EX_UNAVAILABLE;
     }
@@ -1234,6 +1546,29 @@ fn enqueue_from(
     }
     match queue_item(&dir, &item, queue_id) {
         Ok(name) => {
+            if let ItemSizeBand::Warn { warn_above } = band {
+                record_item_size(
+                    spool,
+                    "size_warning",
+                    peer,
+                    sender,
+                    rcpts,
+                    size,
+                    warn_above,
+                    queue_id,
+                    &msg,
+                );
+                log(
+                    "enqueue",
+                    &format!(
+                        "warning: {name} for {peer} is {size} bytes, over {warn_above} \
+                         (queued; radio maximum {})",
+                        limits
+                            .radio_max
+                            .map_or_else(|| "off".to_string(), |m| m.to_string())
+                    ),
+                );
+            }
             log(
                 "enqueue",
                 &format!(
@@ -1477,6 +1812,36 @@ impl DeliveryPolicy {
     ///
     /// An item with one local recipient is local mail whatever its other
     /// recipients, so it is never refused for the relay share.
+    /// Station #645 (Primary's D6 ruling on #21): the Band 2 scope of a
+    /// queued item, from its envelope sender. A sender in one of the local
+    /// domains is an account of this Station; any other sender with a valid
+    /// domain is relay work from that domain's Station. A null sender, a
+    /// sender without a valid domain, or an envelope that can't be read has
+    /// no account binding. As for recipients, `%` or `!` in the local part
+    /// routes elsewhere, so such a sender in a local domain is not a local
+    /// account: it has no account binding either.
+    fn sender_class(&self, envelope: Envelope) -> SenderClass {
+        let Envelope::Known(sender, _) = envelope else {
+            return SenderClass::Unbound;
+        };
+        let Some(domain) = addr_domain(&sender) else {
+            return SenderClass::Unbound;
+        };
+        let local_part = sender.rsplit_once('@').map_or("", |(l, _)| l);
+        match (
+            self.local.contains(&domain),
+            local_part.contains(['%', '!']),
+        ) {
+            (true, false) => SenderClass::Local {
+                account: sender.to_ascii_lowercase(),
+            },
+            // One of our own domains, routed on elsewhere: neither an
+            // account here nor another Station's relay work (N2 on #737).
+            (true, true) => SenderClass::Unbound,
+            (false, _) => SenderClass::Relay { domain },
+        }
+    }
+
     fn has_local_rcpt(&self, rcpts: &[String]) -> bool {
         rcpts.iter().any(|r| {
             // `%` and `!` route the address on elsewhere (see `rcpt_ok`):
@@ -2057,14 +2422,25 @@ impl Spool {
     /// cannot be written, the marker stays and the next pass tries again
     /// without handing the item over a second time. A crash between the
     /// record and the done marker writes the record twice.
+    ///
+    /// `handed_at` is when the hand-off began: the time of the durable
+    /// `.pending` marker, written just before sendmail and kept by the rename
+    /// to `.handed`. A record written on a later pass keeps that time, so
+    /// relay retention can still tie Postfix's onward copy to this hand-off
+    /// (Codex P2 on #624). `ts` stays the time the record was written.
     fn record_handed(&self, fp: &str, sender: &str, rcpts: &[String], msg: &[u8]) {
+        let mut rec = serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
+                                         "evidence": "handed_to_postfix"});
+        if let Some(at) = fs::metadata(self.delivered().join(format!("{fp}.handed")))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        {
+            rec["handed_at"] = serde_json::json!((at.as_millis() as f64) / 1000.0);
+        }
         let recorded = try_jlog(
             &self.state().join("handed-to-postfix.jsonl"),
-            with_message_id(
-                serde_json::json!({"fp": fp, "sender": sender, "rcpts": rcpts,
-                                   "evidence": "handed_to_postfix"}),
-                message_id(msg),
-            ),
+            with_message_id(rec, message_id(msg)),
         );
         if recorded.is_err() {
             log(
@@ -2631,14 +3007,15 @@ struct AdmitState {
 ///   `ocp` transport for the next hop, with no local recipient and a sender
 ///   outside the local domains. Mail written on this Station (local
 ///   sender) is local mail, never relay.
+/// - kept in `SPOOL/sent/PEER` after custody went onward, until relay
+///   retention deletes them (#117): the onward copies of relay hand-offs
+///   only ([`scan_sent_relay`], station #664).
 ///
 /// An item that cannot be parsed is not relay mail: it can never be passed
 /// on. An item that can't be classified now (the decoder ran out of memory)
 /// counts as relay mail until a later pass reads it (station #561), so the
 /// cap holds whatever it turns out to be; it is not kept in
-/// [`RELAY_CLASSES`]. Copies in `SPOOL/sent` (custody given onward) are not
-/// counted: they are the relay retention's to delete (#117), which is not
-/// wired yet.
+/// [`RELAY_CLASSES`].
 ///
 /// Station #520: each item is read and parsed once per process. Its class
 /// is kept in [`RELAY_CLASSES`], so a later check lists the directories but
@@ -2766,6 +3143,89 @@ fn scan_relay(
                         Envelope::NotMail => false,
                         // As above: counted, not kept (station #561).
                         Envelope::Unclassified => {
+                            sum += data.len() as u64;
+                            continue;
+                        }
+                    };
+                    (data.len() as u64, relay)
+                }
+            };
+            seen.insert(path, (len, relay));
+            if relay {
+                sum += len;
+            }
+        }
+    }
+    sum += scan_sent_relay(spool, known, seen, parsed)?;
+    Ok(sum)
+}
+
+/// Relay copies kept in `SPOOL/sent/PEER` after custody went onward
+/// (station #664): classified as relay retention classifies them, so only
+/// the onward copy of one of this Station's relay hand-offs counts (no local
+/// sender or recipient, and a match in `state/handed-to-postfix.jsonl`, see
+/// [`relay_match`]). Local mail sent onward never counts. A copy relay
+/// retention removes is no longer listed, so its space comes back at the
+/// next scan. The hand-off log is read only when a copy not seen before has
+/// to be classified.
+///
+/// A copy is classified once per process, like every other item (#520). A
+/// copy classified before its hand-off was recorded (the record could not
+/// be written at first) counts as relay mail from the next start.
+fn scan_sent_relay(
+    spool: &Spool,
+    known: &HashMap<PathBuf, RelayClass>,
+    seen: &mut HashMap<PathBuf, RelayClass>,
+    parsed: &mut usize,
+) -> std::io::Result<u64> {
+    let peers = match fs::read_dir(spool.root.join("sent")) {
+        Ok(d) => d.collect::<std::io::Result<Vec<_>>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let mut hand_offs: Option<HashMap<String, Vec<RelayHandOff>>> = None;
+    let mut sum = 0;
+    for peer in peers {
+        if !peer.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(peer.path())? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let (len, relay) = match known.get(&path) {
+                Some(&c) => c,
+                None => {
+                    let data = match fs::read(&path) {
+                        Ok(d) => d,
+                        // Deleted by relay retention since the listing.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    *parsed += 1;
+                    let relay = match parse_mail_item(&data) {
+                        Ok((sender, rcpts, msg)) => {
+                            let local_sender = addr_domain(&sender)
+                                .is_some_and(|d| spool.policy.local.contains(&d));
+                            if local_sender || spool.policy.has_local_rcpt(&rcpts) {
+                                false
+                            } else {
+                                if hand_offs.is_none() {
+                                    hand_offs = Some(relay_hand_offs(spool)?);
+                                }
+                                let h = hand_offs.as_ref().expect("just read");
+                                enqueued_at_unix(&name).is_some_and(|at| {
+                                    relay_match(h, message_id(&msg).as_deref(), &sender, &rcpts, at)
+                                        == RelayMatch::Copy
+                                })
+                            }
+                        }
+                        Err(MailItemError::Bad(_)) => false,
+                        // Counted, not kept (station #561).
+                        Err(MailItemError::Retry(_)) => {
                             sum += data.len() as u64;
                             continue;
                         }
@@ -3287,6 +3747,10 @@ struct EffectiveConfig<'a> {
     max_item_bytes: Option<u64>,
     peer_auth: session::PeerAuth,
     lab: bool,
+    /// `--connect-attempts`, `--state-db` and `--approval-db` (station #680).
+    connect_attempts: u32,
+    state_db: Option<&'a Path>,
+    approval_db: Option<&'a Path>,
 }
 
 /// The start-up line (station #132): settings only, as `key=value` pairs.
@@ -3299,7 +3763,8 @@ fn effective_config_line(c: &EffectiveConfig) -> String {
     };
     format!(
         "effective config: version={} mycall={} spool={:?} tnc_port={} peers={peers} band={} \
-         poll_s={} pull_s={} max_item_bytes={} peer_auth={} lab_mode={}",
+         poll_s={} pull_s={} max_item_bytes={} peer_auth={} lab_mode={} connect_attempts={} \
+         state_db={} approval_db={}",
         env!("CARGO_PKG_VERSION"),
         c.mycall,
         c.spool.display().to_string(),
@@ -3311,6 +3776,20 @@ fn effective_config_line(c: &EffectiveConfig) -> String {
             .map_or_else(|| "off".to_string(), |n| n.to_string()),
         c.peer_auth,
         if c.lab { "on" } else { "off" },
+        // The attempts a call makes: `StationTnc::dial` tries at least
+        // once, so `--connect-attempts 0` logs 1 (station #703).
+        c.connect_attempts.max(1),
+        db_setting(c.state_db),
+        db_setting(c.approval_db),
+    )
+}
+
+/// A database option in the start-up line: its path quoted like `spool`,
+/// or `off` when not given.
+fn db_setting(db: Option<&Path>) -> String {
+    db.map_or_else(
+        || "off".to_string(),
+        |p| format!("{:?}", p.display().to_string()),
     )
 }
 
@@ -3368,6 +3847,475 @@ fn sweep_stale_enqueue_tmp(spool: &Spool, max_age: Duration) -> Vec<(String, usi
         }
     }
     swept
+}
+
+/// Station #117: how often the Station applies relay retention while idle
+/// or reconnecting to the TNC (#708).
+const RELAY_RETENTION_EVERY: Duration = Duration::from_secs(600);
+
+/// Station #708, lab only: `OCEANMAIL_OCP_LAB_RETENTION_EVERY_MS` shortens
+/// [`RELAY_RETENTION_EVERY`] so a process test sees a sweep within seconds.
+/// Read only in lab mode; unset, 0 or not a number = the default.
+fn relay_retention_every(lab: bool) -> Duration {
+    if !lab {
+        return RELAY_RETENTION_EVERY;
+    }
+    std::env::var("OCEANMAIL_OCP_LAB_RETENTION_EVERY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(RELAY_RETENTION_EVERY)
+}
+
+/// Station #708: one timer for relay retention, shared by every path of
+/// the station loop that does not hold a radio session: the idle pass, the
+/// backoff after the TNC can't be opened, and the reconnect after it
+/// closes the connection.
+struct RetentionTimer {
+    at: Instant,
+    every: Duration,
+}
+
+impl RetentionTimer {
+    /// A timer that is next due `every` from now (the start-up sweep has
+    /// just run).
+    fn new(every: Duration) -> Self {
+        Self {
+            at: Instant::now(),
+            every,
+        }
+    }
+
+    /// True once `every` has passed since the last sweep; it then counts
+    /// again from now.
+    fn due(&mut self) -> bool {
+        if self.at.elapsed() < self.every {
+            return false;
+        }
+        self.at = Instant::now();
+        true
+    }
+}
+
+/// Station #117: the relay retention policy from `--relay-retry-s` and
+/// `--relay-unconfirmed-s` (defaults 12 h and 3 d, OMail object spec §7,
+/// gate STO-4). Refused at start when the limit is not longer than one
+/// retry interval (`RetentionPolicy::validate`).
+fn relay_retention_policy(a: &Args) -> Result<RetentionPolicy, String> {
+    let d = RetentionPolicy::default();
+    let policy = RetentionPolicy {
+        retry_interval: Duration::from_secs(a.num("relay-retry-s", d.retry_interval.as_secs())?),
+        unconfirmed_limit: Duration::from_secs(
+            a.num("relay-unconfirmed-s", d.unconfirmed_limit.as_secs())?,
+        ),
+        young_mail: d.young_mail,
+    };
+    policy
+        .validate()
+        .map_err(|e| format!("--relay-retry-s / --relay-unconfirmed-s: {e}"))?;
+    Ok(policy)
+}
+
+/// Wharf confirmations as the Station receives them today: none. Their
+/// format is GRID-6, still open (station #117 criterion 2), so nothing in
+/// the Station produces one yet and every relay copy runs to the
+/// unconfirmed limit.
+struct NoWharfConfirmations;
+
+impl WharfConfirmations for NoWharfConfirmations {
+    fn take_confirmed(&mut self) -> Vec<Fingerprint> {
+        Vec::new()
+    }
+}
+
+/// One relay copy found by [`relay_retention_sweep`].
+struct RelayCopy {
+    peer: String,
+    /// `sent`: custody given onward, kept for Wharf confirmation. `out`:
+    /// still queued, never handed off.
+    place: &'static str,
+    name: String,
+    path: PathBuf,
+    bytes: u64,
+    enqueued_at: u64,
+    message_id: Option<String>,
+}
+
+/// One relay hand-off to Postfix (`state/handed-to-postfix.jsonl`): mail
+/// that came in over OCP with no local recipient, so Postfix passed it on.
+struct RelayHandOff {
+    /// Envelope sender, lowercase.
+    sender: String,
+    /// Recipients handed over, lowercase.
+    rcpts: BTreeSet<String>,
+    /// When it was handed over (the record's `handed_at`, or its `ts` when
+    /// it has none; Unix seconds).
+    at: f64,
+}
+
+/// The relay hand-offs this Station made, by Message-ID (Codex P1 on #624).
+/// A record with a local recipient is left out: Postfix delivered that one
+/// here, so no onward item can be its relay copy.
+fn relay_hand_offs(spool: &Spool) -> std::io::Result<HashMap<String, Vec<RelayHandOff>>> {
+    let text = match fs::read_to_string(spool.state().join("handed-to-postfix.jsonl")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut map: HashMap<String, Vec<RelayHandOff>> = HashMap::new();
+    for v in text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+    {
+        let (Some(id), Some(sender), Some(rcpts), Some(at)) = (
+            v["message_id"].as_str(),
+            v["sender"].as_str(),
+            v["rcpts"].as_array(),
+            v["handed_at"].as_f64().or_else(|| v["ts"].as_f64()),
+        ) else {
+            continue;
+        };
+        let rcpts: Vec<String> = rcpts
+            .iter()
+            .filter_map(|r| r.as_str().map(str::to_ascii_lowercase))
+            .collect();
+        if rcpts.is_empty() || spool.policy.has_local_rcpt(&rcpts) {
+            continue;
+        }
+        map.entry(id.to_string()).or_default().push(RelayHandOff {
+            sender: sender.to_ascii_lowercase(),
+            rcpts: rcpts.into_iter().collect(),
+            at,
+        });
+    }
+    Ok(map)
+}
+
+/// How an onward item compares with this Station's relay hand-offs. It is
+/// the relay copy of one with the same Message-ID, the same envelope
+/// sender, recipients that all were in that hand-off (Postfix may split
+/// them by next hop), and queued onward no earlier than the hand-off. A
+/// Message-ID alone is only a correlation key: a message written or
+/// resubmitted here may reuse one.
+#[derive(Debug, PartialEq, Eq)]
+enum RelayMatch {
+    /// The relay copy of a hand-off: retention applies.
+    Copy,
+    /// It matches a hand-off by Message-ID, sender and recipients, but was
+    /// queued onward before that hand-off's time, so it is kept (station
+    /// #634). A record with no `handed_at` written on a later pass is one
+    /// way to get here.
+    TooEarly,
+    /// No hand-off matches it.
+    NotACopy,
+}
+
+fn relay_match(
+    hand_offs: &HashMap<String, Vec<RelayHandOff>>,
+    message_id: Option<&str>,
+    sender: &str,
+    rcpts: &[String],
+    enqueued_at: u64,
+) -> RelayMatch {
+    let Some(list) = message_id.and_then(|id| hand_offs.get(id)) else {
+        return RelayMatch::NotACopy;
+    };
+    let sender = sender.to_ascii_lowercase();
+    let mut too_early = false;
+    for h in list {
+        if h.sender != sender
+            || rcpts.is_empty()
+            || !rcpts
+                .iter()
+                .all(|r| h.rcpts.contains(&r.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        // `enqueued_at` is whole seconds; the record's time has millis.
+        if h.at <= enqueued_at as f64 + 1.0 {
+            return RelayMatch::Copy;
+        }
+        too_early = true;
+    }
+    if too_early {
+        RelayMatch::TooEarly
+    } else {
+        RelayMatch::NotACopy
+    }
+}
+
+/// Onward items this process has logged as kept because only the time test
+/// failed (station #634): one line per item, not one per sweep.
+static KEPT_TOO_EARLY: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Station #117 (gate STO-4, OMail object spec §7): apply relay retention to
+/// the relay copies this Station holds for someone else, at time `now`
+/// (Unix seconds; tests inject it).
+///
+/// A relay copy is an item in `SPOOL/sent/PEER` (custody given onward: the
+/// hand-off is its `custody-received.jsonl` record, and the copy is kept
+/// for Wharf confirmation) or still queued in `SPOOL/out/PEER`. Its 3-day
+/// clock starts when Postfix queued it onward (the time in its name). A copy
+/// the Wharf confirms is deleted at once and logged `confirmed_at_wharf`;
+/// one past the unconfirmed limit is deleted and logged
+/// `deleted_unconfirmed`. Each deletion is logged in
+/// `state/relay-retention.jsonl` before the file goes, and the log stays.
+///
+/// Never local mail (criterion 6, a hard rule). An item is deleted only when
+/// all of these hold:
+/// - the Station knows its local domains (otherwise nothing is swept);
+/// - it has no local recipient and its envelope sender is outside the local
+///   domains (the relay share's test, #211);
+/// - it is the onward copy of a relay hand-off this Station recorded in
+///   `handed-to-postfix.jsonl` after receiving it over OCP: same Message-ID,
+///   same envelope sender, its recipients all in that hand-off (which had
+///   no local recipient), queued no earlier than the hand-off
+///   ([`relay_match`]). So mail written or resubmitted here is not taken
+///   for relay mail by its Message-ID alone. An item with no Message-ID is
+///   kept.
+///
+/// Retries need nothing from here: the Station offers every queued item at
+/// each call, and a peer pulls them at each of its own calls.
+fn relay_retention_sweep(
+    spool: &Spool,
+    policy: &RetentionPolicy,
+    wharf: &mut impl WharfConfirmations,
+    now: u64,
+) -> std::io::Result<Vec<LogEntry>> {
+    if spool.policy.local.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut confirmed = wharf.take_confirmed();
+    let limit = policy.unconfirmed_limit.as_secs();
+    // Only a copy old enough to expire, or any copy when the Wharf has
+    // confirmed something, is read.
+    let mut candidates = Vec::new();
+    // Peers under out/ and under sent/: a peer removed from out/ may still
+    // have relay copies in sent/.
+    let mut peers: BTreeSet<String> = spool.peers().into_iter().collect();
+    if let Ok(d) = fs::read_dir(spool.root.join("sent")) {
+        for e in d.filter_map(|e| e.ok()) {
+            if let Ok(n) = e.file_name().into_string() {
+                if valid_peer(&n) && e.file_type().is_ok_and(|t| t.is_dir()) {
+                    peers.insert(n);
+                }
+            }
+        }
+    }
+    for peer in peers {
+        for (place, dir) in [("sent", spool.sent(&peer)), ("out", spool.out(&peer))] {
+            let entries = match fs::read_dir(&dir) {
+                Ok(d) => d,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let Some(enqueued_at) = enqueued_at_unix(&name) else {
+                    continue;
+                };
+                if confirmed.is_empty() && now.saturating_sub(enqueued_at) < limit {
+                    continue;
+                }
+                candidates.push((peer.clone(), place, name, entry.path(), enqueued_at));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hand_offs = relay_hand_offs(spool)?;
+    // Oldest first, so a fingerprint held twice is timed from its oldest
+    // copy whatever the listing order (Athena's nit 1 on #624).
+    candidates.sort_by_key(|c| c.4);
+    let mut copies: BTreeMap<Fingerprint, Vec<RelayCopy>> = BTreeMap::new();
+    let mut retention = RelayRetention::new(*policy).map_err(std::io::Error::other)?;
+    for (peer, place, name, path, enqueued_at) in candidates {
+        let data = match fs::read(&path) {
+            Ok(d) => d,
+            // Sent and moved, or deleted, since the listing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let Some((sender, rcpts, msg)) = (match parse_mail_item(&data) {
+            Ok(m) => Some(m),
+            Err(MailItemError::Bad(_)) => None,
+            Err(MailItemError::Retry(e)) => {
+                return Err(std::io::Error::other(format!(
+                    "cannot classify {} now ({e})",
+                    path.display()
+                )))
+            }
+        }) else {
+            continue;
+        };
+        let local_sender = addr_domain(&sender).is_some_and(|d| spool.policy.local.contains(&d));
+        let message_id = message_id(&msg);
+        if local_sender || spool.policy.has_local_rcpt(&rcpts) {
+            continue;
+        }
+        match relay_match(
+            &hand_offs,
+            message_id.as_deref(),
+            &sender,
+            &rcpts,
+            enqueued_at,
+        ) {
+            RelayMatch::Copy => {}
+            RelayMatch::NotACopy => continue,
+            RelayMatch::TooEarly => {
+                let first = KEPT_TOO_EARLY
+                    .lock()
+                    .map(|mut k| k.insert(path.clone()))
+                    .unwrap_or(false);
+                if first {
+                    log(
+                        "station",
+                        &format!(
+                            "relay retention: keeping {peer} {place}/{name}: it matches a relay \
+                             hand-off by Message-ID, sender and recipients, but was queued \
+                             before the hand-off's recorded time"
+                        ),
+                    );
+                }
+                continue;
+            }
+        }
+        let fp = oceanmail_station::ocp::wire::fingerprint(&data);
+        let received = Timestamp(enqueued_at);
+        retention.admit(fp, Origin::Relayed, received);
+        if place == "sent" {
+            retention.handed_off(fp, &peer, received);
+        }
+        copies.entry(fp).or_default().push(RelayCopy {
+            peer,
+            place,
+            name,
+            path,
+            bytes: data.len() as u64,
+            enqueued_at,
+            message_id,
+        });
+    }
+    // Confirmations for items not held here (or local mail) do nothing.
+    confirmed.retain(|fp| copies.contains_key(fp));
+    let mut source = FixedConfirmations(confirmed);
+    let mut actions = retention.apply_confirmations(&mut source, Timestamp(now));
+    actions.extend(
+        retention
+            .tick(Timestamp(now))
+            .into_iter()
+            .filter(|a| matches!(a, RetentionAction::Delete(_))),
+    );
+    let mut done = Vec::new();
+    let mut log_dir_synced = false;
+    for action in actions {
+        let RetentionAction::Delete(fp) = action else {
+            continue;
+        };
+        let Some(entry) = retention
+            .log()
+            .iter()
+            .rev()
+            .find(|e| e.mail_fp == fp)
+            .cloned()
+        else {
+            continue;
+        };
+        let event = match entry.event {
+            RetentionEvent::ConfirmedAtWharf => "confirmed_at_wharf",
+            RetentionEvent::DeletedUnconfirmed => "deleted_unconfirmed",
+            _ => continue,
+        };
+        for copy in copies.remove(&fp).unwrap_or_default() {
+            let rec = with_message_id(
+                serde_json::json!({
+                    "event": event,
+                    "peer": copy.peer,
+                    "place": copy.place,
+                    "name": copy.name,
+                    "fp": hex(&fp),
+                    "bytes": copy.bytes,
+                    "enqueued_at_unix": copy.enqueued_at,
+                    "at_unix": now,
+                    "handed_off": copy.place == "sent",
+                }),
+                copy.message_id.clone(),
+            );
+            // The record first: a copy is never deleted without it. A crash
+            // between the two records it again at the next sweep.
+            try_jlog(&spool.state().join("relay-retention.jsonl"), rec)?;
+            // The first record of a sweep may have created the log: its
+            // directory entry is made durable before any copy goes, so a
+            // power cut cannot keep the deletion and lose the log (Codex P2
+            // on #624). Once per sweep is enough.
+            if !log_dir_synced {
+                fs::File::open(spool.state())?.sync_all()?;
+                log_dir_synced = true;
+            }
+            match fs::remove_file(&copy.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            if copy.place == "out" {
+                let dir = spool.out(&copy.peer);
+                let _ = fs::remove_file(queue_id_file(&dir, &copy.name));
+            }
+            if let Some(dir) = copy.path.parent() {
+                fs::File::open(dir)?.sync_all()?;
+            }
+            log(
+                "station",
+                &format!(
+                    "relay retention: {} {} {}/{} ({} bytes, queued {}s ago)",
+                    event,
+                    copy.peer,
+                    copy.place,
+                    copy.name,
+                    copy.bytes,
+                    now.saturating_sub(copy.enqueued_at)
+                ),
+            );
+        }
+        done.push(entry);
+    }
+    Ok(done)
+}
+
+/// [`relay_retention_sweep`] now, with its outcome logged. A sweep that
+/// fails deletes nothing more and is tried again when the
+/// [`RetentionTimer`] is next due.
+fn run_relay_retention(
+    spool: &Spool,
+    policy: &RetentionPolicy,
+    wharf: &mut impl WharfConfirmations,
+) {
+    if spool.policy.local.is_empty() {
+        return; // no local domains: nothing can be told apart from local mail
+    }
+    let now = oceanmail_station::ocp::unix_now();
+    if let Err(e) = relay_retention_sweep(spool, policy, wharf, now) {
+        log(
+            "station",
+            &format!("relay retention: not applied now ({e})"),
+        );
+    }
+}
+
+/// Confirmations already taken from the real source, handed to
+/// [`RelayRetention::apply_confirmations`].
+struct FixedConfirmations(Vec<Fingerprint>);
+
+impl WharfConfirmations for FixedConfirmations {
+    fn take_confirmed(&mut self) -> Vec<Fingerprint> {
+        std::mem::take(&mut self.0)
+    }
 }
 
 async fn do_station(a: &Args) -> Result<u8, String> {
@@ -3429,6 +4377,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let pull_s: u64 = a.num("pull-s", 3600u64)?;
     let attempts: u32 = a.num("connect-attempts", 3u32)?;
     let stale_tmp = Duration::from_secs(a.num("stale-tmp-s", 3600u64)?);
+    let retention = relay_retention_policy(a)?;
     let (rcfg, ccfg) = station_configs(a, &mycall)?;
     for d in [
         spool.root.join("out"),
@@ -3453,12 +4402,27 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             max_item_bytes: rcfg.max_item_bytes,
             peer_auth: policy,
             lab,
+            connect_attempts: attempts,
+            state_db: a.get("state-db").map(Path::new),
+            approval_db: a.get("approval-db").map(Path::new),
         }),
     );
     sweep_stale_enqueue_tmp(&spool, stale_tmp);
+    let mut wharf = NoWharfConfirmations;
+    let mut retention_timer = RetentionTimer::new(relay_retention_every(lab));
+    run_relay_retention(&spool, &retention, &mut wharf);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
     spool.replay_transit();
     spool.deliver_pending(&store).await;
+    // Route admission (station #21 slice 1, #625): with --state-db, every
+    // call we place is asked of the durable route backoff first.
+    let clock = Instant::now();
+    let mut routes = route_admission(a.get("state-db"), clock.elapsed())?;
+    // Lease per call and airtime metering (station #21 slice 2, #643).
+    let airtime = airtime_select(a.get("state-db"))?;
+    // The retry time last logged per denied peer, so a backoff is logged
+    // once, not at every idle pass.
+    let mut denied_logged: HashMap<String, Duration> = HashMap::new();
 
     // Last call per peer; a pull is due pull_s after it (0 = only with mail).
     let mut last_call: HashMap<String, std::time::Instant> = HashMap::new();
@@ -3486,6 +4450,11 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     _ = stop.requested() => break 'tnc,
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(60));
+                // Relay retention does not wait for the radio: copies expire
+                // on time during a modem outage too (Codex P2 on #624).
+                if retention_timer.due() {
+                    run_relay_retention(&spool, &retention, &mut wharf);
+                }
                 continue;
             }
         };
@@ -3503,10 +4472,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             match event {
                 tnc::TncEvent::Closed => break 'session,
                 tnc::TncEvent::Inbound(peer) => {
-                    if answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call, &stop)
-                        .await
-                        .is_err()
-                    {
+                    let (spent, r) =
+                        answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call, &stop).await;
+                    meter(airtime.as_ref(), Airtime::Answered, &peer, spent);
+                    if r.is_err() {
                         break 'session;
                     }
                 }
@@ -3519,6 +4488,14 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     if stop.reason().is_none() {
                         spool.deliver_pending(&store).await;
                     }
+                    if retention_timer.due() {
+                        run_relay_retention(&spool, &retention, &mut wharf);
+                    }
+                    if let Some(r) = routes.as_mut() {
+                        if let Err(e) = r.retry_save(clock.elapsed()) {
+                            log("station", &format!("route admission: save failed: {e}"));
+                        }
+                    }
                     for peer in spool.peers() {
                         if stop.reason().is_some() {
                             break 'tnc;
@@ -3530,19 +4507,72 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         if !spool.has_mail(&peer) && !pull_due {
                             continue;
                         }
+                        if !call_admitted(
+                            routes.as_ref(),
+                            &peer,
+                            clock.elapsed(),
+                            &mut denied_logged,
+                        ) {
+                            continue;
+                        }
                         last_call.insert(peer.clone(), std::time::Instant::now());
+                        // The call's lease starts with the dial, which it
+                        // bounds overall: no attempt starts once the grant
+                        // is spent (#643). Without --state-db there is none
+                        // and each attempt waits DIAL_ATTEMPT_LIMIT, as
+                        // before.
+                        let placed = Instant::now();
+                        let (mut lease, attempt_limit) = match &airtime {
+                            Some(m) => {
+                                let (l, limit) = CallLease::begin(m.lease);
+                                (Some(l), limit)
+                            }
+                            None => (None, DIAL_ATTEMPT_LIMIT),
+                        };
                         let dialled = tokio::select! {
-                            d = t.dial(&peer, attempts, Duration::from_secs(120)) => d,
+                            d = t.dial_within(
+                                &peer,
+                                attempts,
+                                attempt_limit,
+                                lease.as_ref().map(CallLease::dial_budget),
+                            ) => d,
                             _ = stop.requested() => {
                                 // A CONNECT may be in flight: take it down.
                                 stop.disconnect(&mut t, Duration::ZERO).await;
+                                let tx = t.ctl.tx_time();
+                                meter(airtime.as_ref(), Airtime::Placed, &peer, Spent::with_tx(placed, tx));
                                 break 'tnc;
                             }
                         };
+                        // A dial that got no session is charged its own
+                        // CALLs, measured when the TNC sends PTT lines
+                        // (station #714).
+                        match &dialled {
+                            Ok(tnc::Dial::Failed(tx)) => meter(
+                                airtime.as_ref(),
+                                Airtime::Placed,
+                                &peer,
+                                Spent::with_tx(placed, *tx),
+                            ),
+                            // A failed control write: the dial's count, read
+                            // before it, is kept (station #754).
+                            Err(_) => meter(
+                                airtime.as_ref(),
+                                Airtime::Placed,
+                                &peer,
+                                Spent::with_tx(placed, t.dial_error_tx().unwrap_or_default()),
+                            ),
+                            Ok(tnc::Dial::Connected | tnc::Dial::Inbound(_)) => {}
+                        }
                         match dialled {
                             Ok(tnc::Dial::Connected) => {}
                             Ok(tnc::Dial::Inbound(caller)) => {
-                                if answer(
+                                // The dial so far was ours. Its CALLs are in
+                                // the answered session's PTT count, so they
+                                // are charged once, there; without PTT lines
+                                // the dial's wall time is charged here.
+                                let dial = Spent::since(placed);
+                                let (spent, r) = answer(
                                     &spool,
                                     &rcfg,
                                     &store,
@@ -3551,15 +4581,37 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                     &mut last_call,
                                     &stop,
                                 )
-                                .await
-                                .is_err()
-                                {
+                                .await;
+                                if spent.tx.tx_ms.is_none() {
+                                    meter(airtime.as_ref(), Airtime::Placed, &peer, dial);
+                                }
+                                meter(airtime.as_ref(), Airtime::Answered, &caller, spent);
+                                if r.is_err() {
                                     break 'session;
                                 }
                                 continue;
                             }
-                            Ok(tnc::Dial::Failed) => {
-                                log("station", &format!("call {peer}: no session"));
+                            Ok(tnc::Dial::Failed(_)) => {
+                                let spent = lease
+                                    .as_ref()
+                                    .is_some_and(|l| placed.elapsed() >= l.dial_budget());
+                                log(
+                                    "station",
+                                    &format!(
+                                        "call {peer}: no session{}",
+                                        if spent {
+                                            " (the dial used up the lease)"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                );
+                                record_call_outcome(
+                                    routes.as_mut(),
+                                    &peer,
+                                    clock.elapsed(),
+                                    CallOutcome::DialFailed,
+                                );
                                 continue;
                             }
                             Err(e) => {
@@ -3567,14 +4619,78 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 break 'session;
                             }
                         }
+                        // The call's PTT count: its CALLs, the session and
+                        // the teardown (station #714).
+                        let ptt = link_meter(&t);
                         if stop.reason().is_some() {
                             // Connected just as the stop came: start nothing.
                             stop.disconnect(&mut t, Duration::ZERO).await;
+                            meter(
+                                airtime.as_ref(),
+                                Airtime::Placed,
+                                &peer,
+                                Spent::with_tx(placed, link_tx(&ptt)),
+                            );
                             break 'tnc;
                         }
-                        let code = call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop).await;
-                        log("station", &format!("call {peer}: rc={code}"));
-                        match stop.end_session(&mut t, Duration::from_secs(7200)).await {
+                        // D5 on #21: a dial that used up the lease starts
+                        // no session. The dial's budget makes this rare (a
+                        // CONNECTED at the very edge of the grant). The
+                        // route connected but carried nothing, so it backs
+                        // off as a dial that got no session.
+                        let grant = lease.as_mut().map(|l| l.session_grant(placed.elapsed()));
+                        let ended = if let Some(None) = grant {
+                            log(
+                                "station",
+                                &format!(
+                                    "call {peer}: dial took {}s and used up the lease; \
+                                     no session, disconnecting",
+                                    placed.elapsed().as_secs()
+                                ),
+                            );
+                            record_call_outcome(
+                                routes.as_mut(),
+                                &peer,
+                                clock.elapsed(),
+                                CallOutcome::DialFailed,
+                            );
+                            end_metered(&mut stop, &mut t, Duration::ZERO, &ptt).await
+                        } else {
+                            // Band 2 (#645): the session's items are picked
+                            // within the payload grant less the teardown
+                            // reserve, and charged in the state database.
+                            let now = clock.elapsed();
+                            let band2 = match (grant.flatten(), &airtime, routes.as_mut()) {
+                                (Some(grant), Some(m), Some(routes)) => Some(Band2Turn {
+                                    routes,
+                                    policy: m.band2,
+                                    now,
+                                    budget: grant.saturating_sub(m.band2.teardown_reserve),
+                                }),
+                                _ => None,
+                            };
+                            let (code, outcome) =
+                                call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop, band2).await;
+                            log("station", &format!("call {peer}: rc={code}"));
+                            record_call_outcome(routes.as_mut(), &peer, clock.elapsed(), outcome);
+                            // The 7200 s is the drain bound after the
+                            // exchange, not a lease: a session is never cut
+                            // (D5).
+                            end_metered(&mut stop, &mut t, Duration::from_secs(7200), &ptt).await
+                        };
+                        let (ended, tx) = ended;
+                        let spent = Spent::with_tx(placed, tx);
+                        if let Some(over) = lease.as_ref().and_then(|l| l.overrun(spent.took)) {
+                            log(
+                                "station",
+                                &format!(
+                                    "call {peer}: ran {}s past its lease (metered, not cut)",
+                                    over.as_secs()
+                                ),
+                            );
+                        }
+                        meter(airtime.as_ref(), Airtime::Placed, &peer, spent);
+                        match ended {
                             Ended::Ok => {}
                             Ended::Stopping => break 'tnc,
                             Ended::TncLost(e) => {
@@ -3594,6 +4710,11 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             _ = stop.requested() => break 'tnc,
+        }
+        // A TNC that accepts the control connection and closes it at once
+        // never reaches the idle pass: sweep here too (station #708).
+        if retention_timer.due() {
+            run_relay_retention(&spool, &retention, &mut wharf);
         }
     }
     let why = stop.reason().unwrap_or("stop");
@@ -3755,7 +4876,9 @@ fn record_answer(spool: &Spool, rep: &ResponderReport) {
 }
 
 /// Answer an inbound session from `peer`: responder with its outbox when it
-/// is a known peer, else disconnect at once. `Err` means the TNC is lost.
+/// is a known peer, else disconnect at once; then hand off what it stored.
+/// Gives the time on the link (session and teardown, not the hand-off,
+/// station #643) and `Err` when the TNC is lost.
 async fn answer(
     spool: &Spool,
     rcfg: &ResponderConfig,
@@ -3764,8 +4887,29 @@ async fn answer(
     peer: &str,
     last_call: &mut HashMap<String, std::time::Instant>,
     stop: &Stop,
-) -> Result<(), ()> {
+) -> (Spent, Result<(), ()>) {
+    let started = Instant::now();
+    let (r, tx) = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
+    let spent = Spent::with_tx(started, tx);
+    if r.is_ok() {
+        spool.deliver_pending(store).await;
+    }
+    (spent, r)
+}
+
+/// [`answer`] up to the end of the session's teardown, with our TX time
+/// on the link (station #714).
+async fn answer_link(
+    spool: &Spool,
+    rcfg: &ResponderConfig,
+    store: &ItemStore,
+    t: &mut tnc::StationTnc,
+    peer: &str,
+    last_call: &mut HashMap<String, std::time::Instant>,
+    stop: &Stop,
+) -> (Result<(), ()>, TxTime) {
     let mut stop = stop.clone();
+    let ptt = link_meter(t);
     let known = valid_peer(peer) && spool.out(peer).is_dir();
     let drain = if !known {
         log(
@@ -3784,7 +4928,13 @@ async fn answer(
             }),
         };
         let signals = stop.session_signals(t.ctl.signals());
-        let data = t.data().map_err(|e| log("station", &e.to_string()))?;
+        let data = match t.data() {
+            Ok(d) => d,
+            Err(e) => {
+                log("station", &e.to_string());
+                return (Err(()), link_tx(&ptt));
+            }
+        };
         let (r, w) = data.split();
         let adm = Admission::new(spool, store, peer);
         let admit = |e: &wire::OfferEntry| adm.admit(e);
@@ -3812,16 +4962,16 @@ async fn answer(
     };
     // Stopping: no reconnect and no hand-off now; the next start hands off
     // what this session stored.
-    match stop.end_session(t, drain).await {
-        Ended::Ok => {}
-        Ended::Stopping => return Err(()),
+    let (ended, tx) = end_metered(&mut stop, t, drain, &ptt).await;
+    let r = match ended {
+        Ended::Ok => Ok(()),
+        Ended::Stopping => Err(()),
         Ended::TncLost(e) => {
             log("station", &e.to_string());
-            return Err(());
+            Err(())
         }
-    }
-    spool.deliver_pending(store).await;
-    Ok(())
+    };
+    (r, tx)
 }
 
 /// The `custody-received.jsonl` record for outbound item `name` in `queue`
@@ -3836,9 +4986,11 @@ fn custody_received_record(
     st: oceanmail_station::ocp::wire::CustodyStatus,
     peer_auth: &session::PeerAuthStatus,
 ) -> serde_json::Value {
-    let id = parse_mail_item(&item.data)
+    // Station #665 (#226 N3): only the header block is decompressed, up to
+    // MAX_HEAD_BYTES, not the whole item after every session.
+    let id = message_head(&item.data, MAX_HEAD_BYTES)
         .ok()
-        .and_then(|(_, _, msg)| message_id(&msg));
+        .and_then(|head| message_id(&head));
     let mut rec = with_message_id(
         serde_json::json!({"peer": peer, "name": name,
             "fp": hex(&item.entry().fp), "status": st as u8,
@@ -3897,6 +5049,347 @@ fn record_call(
     }
 }
 
+/// `state-check --state-db PATH` (station #644): one line on whether the
+/// link's scheduler state reads back, and one on its airtime ledger
+/// (station #733), for `oceanmail-station-doctor`. Read-only. Exit 0 both
+/// readable (or nothing stored yet), 1 either refused (no automatic calls,
+/// or no start), 2 the database can't be opened.
+fn do_state_check(a: &Args) -> Result<u8, String> {
+    let db = a.req("state-db")?;
+    let scheduler = match check_store(Path::new(db)) {
+        Ok(StoreCheck::Readable {
+            routes,
+            backing_off,
+        }) => {
+            println!(
+                "scheduler state readable: {routes} peer(s) on record, {backing_off} backing off"
+            );
+            0
+        }
+        Ok(StoreCheck::NoState) => {
+            println!("scheduler state readable: none stored yet");
+            0
+        }
+        Ok(StoreCheck::Refused { reason }) => {
+            println!("scheduler state refused: {reason}");
+            1
+        }
+        Err(e) => {
+            println!("cannot open {db}: {e}");
+            return Ok(2);
+        }
+    };
+    // The airtime ledger (station #733): the link doesn't start on one it
+    // refuses, so that is a refusal too.
+    let ledger = match check_ledger(Path::new(db), today_utc()) {
+        Ok(LedgerCheck::Readable(day)) => {
+            println!("airtime: {}", day.summary());
+            0
+        }
+        Ok(LedgerCheck::NoTable) => {
+            println!("airtime: none yet");
+            0
+        }
+        Ok(LedgerCheck::Refused { reason }) => {
+            println!("airtime: refused ({reason})");
+            1
+        }
+        // The link starts and meters; only today's totals are unknown, as
+        // its start-up line says (Codex P2 on #743).
+        Ok(LedgerCheck::DayUnreadable { reason }) => {
+            println!("airtime: today unknown ({reason})");
+            0
+        }
+        Err(e) => {
+            println!("cannot open {db}: {e}");
+            return Ok(2);
+        }
+    };
+    Ok(scheduler.max(ledger))
+}
+
+/// Open route admission for `--state-db PATH` (station #625). Off without
+/// it: every call is placed as before. The backoff values are the
+/// `StationPolicy` settings (`OCEANMAIL_ROUTE_BACKOFF_BASE_SECS`,
+/// `OCEANMAIL_ROUTE_BACKOFF_CAP_SECS`). A database that can't be opened
+/// stops start-up; a store that can't be read back starts with no
+/// automatic calls (D2 on #21).
+fn route_admission(db: Option<&str>, now: Duration) -> Result<Option<OcpScheduler>, String> {
+    let Some(db) = db else {
+        log(
+            "station",
+            "route admission: off (no --state-db): every due call is placed",
+        );
+        return Ok(None);
+    };
+    let policy = StationPolicy::from_env().map_err(|e| format!("station policy: {e}"))?;
+    let routes = OcpScheduler::open(Path::new(db), policy.route_attempts, now)
+        .map_err(|e| format!("--state-db {db}: {e}"))?;
+    log("station", &format!("{} ({db})", routes.summary(now)));
+    Ok(Some(routes))
+}
+
+/// The lease and airtime ledger of `--state-db` (station #643), and the
+/// Band 2 settings its calls select with (station #645).
+struct Metering {
+    ledger: AirtimeLedger,
+    lease: LeasePolicy,
+    band2: Band2Policy,
+}
+
+/// `StationPolicy`'s Band 2 settings for the calls this Station places
+/// (station #645, Primary's D4 ruling on #21).
+#[derive(Clone, Copy)]
+struct Band2Policy {
+    selection: SelectionPolicy,
+    teardown_reserve: Duration,
+    estimate_bps: u64,
+}
+
+/// Open the lease per call and the airtime ledger for `--state-db PATH`
+/// (station #643). Off without it: calls dial as before and nothing is
+/// metered. A database that can't be opened stops start-up.
+fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
+    let Some(db) = db else {
+        log(
+            "station",
+            "lease per call: off (no --state-db): no lease, airtime not metered",
+        );
+        return Ok(None);
+    };
+    let policy = StationPolicy::from_env().map_err(|e| format!("station policy: {e}"))?;
+    let ledger = AirtimeLedger::open(Path::new(db)).map_err(|e| format!("--state-db {db}: {e}"))?;
+    // Station #734: the ledger keeps KEEP_DAYS days before today. A failed
+    // prune is logged; the link still meters.
+    match ledger.prune(today_utc()) {
+        Ok(0) => {}
+        Ok(n) => log(
+            "station",
+            &format!("airtime: pruned {n} day(s) older than {KEEP_DAYS} days"),
+        ),
+        Err(e) => log("station", &format!("airtime: prune failed ({e})")),
+    }
+    let today = ledger
+        .day(today_utc())
+        .map(|d| d.summary())
+        .unwrap_or_else(|e| format!("today unknown ({e})"));
+    log(
+        "station",
+        &format!(
+            "lease per call: on, {}s per placed call, dial attempts up to {}s; \
+             airtime {today} ({db})",
+            policy.lease.duration().as_secs(),
+            CallLease::begin(policy.lease).1.as_secs()
+        ),
+    );
+    log(
+        "station",
+        &format!(
+            "band 2 selection: on, up to {} item(s) per call, {}s teardown reserve, \
+             cost estimated at {} bit/s",
+            policy.band2.max_turns,
+            policy.teardown_reserve.as_secs(),
+            policy.band2_estimate_bps
+        ),
+    );
+    Ok(Some(Metering {
+        ledger,
+        lease: policy.lease,
+        band2: Band2Policy {
+            selection: policy.band2,
+            teardown_reserve: policy.teardown_reserve,
+            estimate_bps: policy.band2_estimate_bps,
+        },
+    }))
+}
+
+/// Now as Unix milliseconds, for the airtime ledger.
+fn now_unix_ms() -> i64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+/// Today's UTC day number, for the airtime ledger.
+fn today_utc() -> i64 {
+    utc_day(now_unix_ms().div_euclid(1000))
+}
+
+/// Time on the link and when it ended, taken together at the end of
+/// teardown, so a hand-off after it moves neither (station #643), and our
+/// own TX time on it from Mercury's PTT lines (station #714).
+#[derive(Clone, Copy)]
+struct Spent {
+    took: Duration,
+    ended_unix_ms: i64,
+    tx: TxTime,
+}
+
+impl Spent {
+    /// Wall time only: no PTT count was read.
+    fn since(started: Instant) -> Self {
+        Self::with_tx(started, TxTime::default())
+    }
+
+    fn with_tx(started: Instant, tx: TxTime) -> Self {
+        Spent {
+            took: started.elapsed(),
+            ended_unix_ms: now_unix_ms(),
+            tx,
+        }
+    }
+
+    /// What the ledger is charged (station #714): our measured TX time
+    /// when the TNC sent PTT lines, else the wall time as an estimate.
+    fn cost(&self) -> AirtimeCost {
+        match self.tx.tx_ms {
+            Some(ms) => AirtimeCost::Measured(Duration::from_millis(ms)),
+            None => AirtimeCost::Estimated(self.took),
+        }
+    }
+}
+
+/// The PTT count of the link a session runs on (station #714): the
+/// meter, pinned to the `CONNECTED` just taken. Read it with [`link_tx`]
+/// after the teardown, which gives the count at that link's
+/// `DISCONNECTED`: the dial's CALLs or the ACCEPT, the session and the
+/// teardown's drain.
+fn link_meter(t: &tnc::StationTnc) -> Option<(tnc::PttMeter, u64)> {
+    t.ctl.signals().ptt.map(|m| {
+        let link = m.link();
+        (m, link)
+    })
+}
+
+fn link_tx(m: &Option<(tnc::PttMeter, u64)>) -> TxTime {
+    m.as_ref()
+        .map(|(m, link)| m.tx_time_on(*link))
+        .unwrap_or_default()
+}
+
+/// [`Stop::end_session`], and the link's TX count at its end: read again
+/// after the teardown, which gives the figure at the link's
+/// `DISCONNECTED` (the drain included), but never less than the reading
+/// before it. Without a `DISCONNECTED` (the TNC was lost, or a stop cut
+/// the teardown) the count may have started again, and the reading
+/// before the teardown stands.
+async fn end_metered(
+    stop: &mut Stop,
+    t: &mut tnc::StationTnc,
+    drain: Duration,
+    ptt: &Option<(tnc::PttMeter, u64)>,
+) -> (Ended, TxTime) {
+    let before = link_tx(ptt);
+    let ended = stop.end_session(t, drain).await;
+    (ended, later_tx(before, link_tx(ptt)))
+}
+
+/// The larger of two readings of one link's TX count: it only grows until
+/// the link's `DISCONNECTED`. A reading with PTT lines beats one without.
+fn later_tx(a: TxTime, b: TxTime) -> TxTime {
+    if b.tx_ms > a.tx_ms {
+        b
+    } else {
+        a
+    }
+}
+
+/// Add a placed call or answered session to the airtime ledger (split at
+/// UTC midnight, by when it ended), and log the day's totals. The charge
+/// is our TX time measured from the PTT lines, or the wall time when the
+/// TNC sent none (station #714); the line says which. A failed save is
+/// logged; airtime is never a reason to refuse or cut a call.
+fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
+    let Some(m) = m else { return };
+    let what = match kind {
+        Airtime::Placed => "placed call",
+        Airtime::Answered => "answered",
+    };
+    let cost = spent.cost();
+    let how = match cost {
+        AirtimeCost::Measured(_) => format!(
+            "measured TX ({} keydown(s), {}s on the link)",
+            spent.tx.keydowns,
+            spent.took.as_secs()
+        ),
+        AirtimeCost::Estimated(_) => "estimated from wall time (no PTT lines)".to_string(),
+    };
+    match m
+        .ledger
+        .add_ending(spent.ended_unix_ms, kind, cost.duration())
+    {
+        Ok(saved) => {
+            log(
+                "station",
+                &format!(
+                    "airtime: {what} {peer} {}s {how}; {}",
+                    cost.duration().as_secs(),
+                    saved.today.summary()
+                ),
+            );
+            // Station #757: the addition is saved; the prune is tried
+            // again with the next one.
+            if let Some(e) = saved.prune_error {
+                log("station", &format!("airtime: prune failed ({e})"));
+            }
+        }
+        Err(e) => log(
+            "station",
+            &format!("airtime: {what} {peer}: save failed: {e}"),
+        ),
+    }
+}
+
+/// Whether a due call to `peer` may be placed now. A peer backing off is
+/// logged once per retry time; with the state unknown nothing is placed
+/// (the start-up line already says so).
+fn call_admitted(
+    routes: Option<&OcpScheduler>,
+    peer: &str,
+    now: Duration,
+    denied_logged: &mut HashMap<String, Duration>,
+) -> bool {
+    let Some(routes) = routes else { return true };
+    match routes.gate(peer, now) {
+        CallGate::Admit => {
+            denied_logged.remove(peer);
+            true
+        }
+        CallGate::StateUnknown => false,
+        CallGate::Deny { retry_not_before } => {
+            if denied_logged.get(peer) != Some(&retry_not_before) {
+                denied_logged.insert(peer.to_string(), retry_not_before);
+                log(
+                    "station",
+                    &format!(
+                        "call {peer}: backing off, retry in {}s",
+                        retry_not_before.saturating_sub(now).as_secs()
+                    ),
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Record a call's outcome for its route. A failed save is logged; the
+/// outcome stays in memory (the stricter state) and is saved again at the
+/// next idle pass.
+fn record_call_outcome(
+    routes: Option<&mut OcpScheduler>,
+    peer: &str,
+    now: Duration,
+    outcome: CallOutcome,
+) {
+    if let Some(routes) = routes {
+        if let Err(e) = routes.record(peer, now, outcome) {
+            log("station", &format!("route admission: {peer}: {e}"));
+        }
+    }
+}
+
 /// One caller session on an established link: offer the peer's queue,
 /// pull everything it offers back.
 async fn call_peer(
@@ -3906,21 +5399,23 @@ async fn call_peer(
     peer: &str,
     t: &mut tnc::StationTnc,
     stop: &Stop,
-) -> u8 {
-    let queue = spool.out(peer);
-    let (names, items) = match read_queue(&queue, cfg.band) {
+    band2: Option<Band2Turn<'_>>,
+) -> (u8, CallOutcome) {
+    let (names, items) = match select_queue(spool, peer, cfg.band, band2) {
         Ok(q) => q,
         Err(e) => {
             log("station", &format!("queue {peer}: {e}"));
-            return 64;
+            return (64, CallOutcome::Local);
         }
     };
     if let Err(e) = session::check_items(cfg, &items) {
         log("station", &format!("queue {peer}: {e}"));
-        return 64;
+        return (64, CallOutcome::Local);
     }
     let signals = stop.session_signals(t.ctl.signals());
-    let Ok(data) = t.data() else { return 2 };
+    let Ok(data) = t.data() else {
+        return (2, CallOutcome::Local);
+    };
     let (r, w) = data.split();
     let adm = Admission::new(spool, store, peer);
     let admit = |e: &wire::OfferEntry| adm.admit(e);
@@ -3935,7 +5430,7 @@ async fn call_peer(
         Ok(rep) => rep,
         Err(e) => {
             log("station", &format!("call {peer}: {e}"));
-            return 2;
+            return (2, CallOutcome::Local);
         }
     };
     adm.finish("pulled", admission_commits(rep.version, &rep.peer_auth));
@@ -3956,7 +5451,7 @@ async fn call_peer(
             rep.custody_given.len()
         ),
     );
-    send_exit(&rep)
+    (send_exit(&rep), CallOutcome::of_session(&rep))
 }
 
 #[cfg(test)]
@@ -4430,6 +5925,160 @@ mod mail_item_tests {
         assert_eq!(message_id(m).as_deref(), Some("<ok@x>"));
     }
 
+    // Station #665 (#226 N3): the custody record reads the Message-ID from
+    // `message_head`, which decompresses only the header block.
+    fn v2_item(message: &[u8]) -> Vec<u8> {
+        mail_item_with(
+            MAIL_MAGIC_XZ,
+            "a@x.test",
+            &["b@y.test".into()],
+            &xz_fast(message),
+        )
+    }
+
+    #[test]
+    fn message_head_gives_the_same_message_id_as_the_whole_item() {
+        let messages: [&[u8]; 6] = [
+            b"From: a@x.test\r\nMessage-ID: <1@x.test>\r\nSubject: s\r\n\r\nbody\r\n",
+            b"Subject: s\r\nMessage-ID:\r\n <fold@x.test>\r\nTo: b@y\r\n\r\nbody",
+            b"Subject: no id\n\nMessage-ID: <in-body@x>\n",
+            b"Message-ID: <only-headers@x>\nSubject: no body, no empty line",
+            b"\r\nMessage-ID: <after-empty-first-line@x>\r\n",
+            b"",
+        ];
+        for m in messages {
+            for item in [mail_item("a@x.test", &["b@y.test".into()], m), v2_item(m)] {
+                let whole = parse_mail_item(&item).map(|(_, _, msg)| message_id(&msg));
+                let head = message_head(&item, MAX_HEAD_BYTES).map(|h| message_id(&h));
+                assert_eq!(head, whole, "{:?}", String::from_utf8_lossy(m));
+            }
+        }
+        // The head ends with the empty line, and nothing after it.
+        let item = v2_item(b"Message-ID: <a@x>\r\n\r\nbody\r\n");
+        assert_eq!(
+            &message_head(&item, MAX_HEAD_BYTES).unwrap()[..],
+            b"Message-ID: <a@x>\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn message_head_does_not_decode_the_body() {
+        // A body over MAX_MAIL_BYTES: the whole-item parse refuses it, the
+        // head decode never gets that far.
+        let mut m = b"Message-ID: <big@x.test>\r\nSubject: s\r\n\r\n".to_vec();
+        m.resize(MAX_MAIL_BYTES + 1024 * 1024, b'z');
+        let item = v2_item(&m);
+        assert!(parse_mail_item(&item).is_err());
+        let head = message_head(&item, MAX_HEAD_BYTES).unwrap();
+        assert_eq!(&head[..], b"Message-ID: <big@x.test>\r\nSubject: s\r\n\r\n");
+        assert_eq!(message_id(&head).as_deref(), Some("<big@x.test>"));
+        // So the custody record has the Message-ID even for this item.
+        let item = OutItem {
+            data: item,
+            band: 2,
+            sealed: false,
+        };
+        let rec = custody_received_record(
+            "P",
+            &std::env::temp_dir(),
+            "n",
+            &item,
+            session_stored(),
+            &session::PeerAuthStatus::Unauthenticated,
+        );
+        assert_eq!(rec["message_id"], serde_json::json!("<big@x.test>"));
+    }
+
+    #[test]
+    fn message_head_stops_at_the_cap() {
+        // A header block longer than the cap, with the Message-ID first: no
+        // head (and so no message_id), where the whole-item parse finds one.
+        let mut m = b"Message-ID: <long@x.test>\n".to_vec();
+        while m.len() <= MAX_HEAD_BYTES {
+            m.extend_from_slice(b"X-Pad: 0123456789012345678901234567890123456789\n");
+        }
+        m.extend_from_slice(b"\nbody\n");
+        let item = v2_item(&m);
+        assert_eq!(
+            message_head(&item, MAX_HEAD_BYTES),
+            Err(MailItemError::Bad(
+                XzError::TooLarge(MAX_HEAD_BYTES).to_string()
+            ))
+        );
+        let (_, _, msg) = parse_mail_item(&item).unwrap();
+        assert_eq!(message_id(&msg).as_deref(), Some("<long@x.test>"));
+        // A smaller cap cuts sooner.
+        let body = &item[item.windows(2).position(|w| w == b"\n\n").unwrap() + 2..];
+        assert!(matches!(
+            xz_decompress_head(body, 100),
+            Err(XzError::TooLarge(100))
+        ));
+    }
+
+    /// Station #710: a header whose empty line ends exactly at the cap is
+    /// returned whole; one byte longer is TooLarge, never an `Ok` head of
+    /// cap + 1 bytes (the last decode step can fill one byte past the cap).
+    /// Both with more message after the header and with the stream ending
+    /// right after it.
+    #[test]
+    fn message_head_is_never_longer_than_the_cap() {
+        for cap in [4usize, 100, 4095, 4096, 4097] {
+            for tail in [&b"body\n"[..], b""] {
+                for len in [cap - 1, cap, cap + 1] {
+                    let mut m = vec![b'a'; len - 2];
+                    m.extend_from_slice(b"\n\n");
+                    m.extend_from_slice(tail);
+                    let item = v2_item(&m);
+                    let head = message_head(&item, cap);
+                    if len <= cap {
+                        assert_eq!(head.as_deref(), Ok(&m[..len]), "cap {cap} len {len}");
+                    } else {
+                        assert_eq!(
+                            head,
+                            Err(MailItemError::Bad(XzError::TooLarge(cap).to_string())),
+                            "cap {cap} len {len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custody_record_without_message_id_for_a_bad_item() {
+        let peer_auth = session::PeerAuthStatus::Unauthenticated;
+        let dir = std::env::temp_dir().join(format!("ocp-665-{}", std::process::id()));
+        let good = v2_item(b"Message-ID: <ok@x>\n\nbody\n");
+        // The same item with its xz stream cut inside the header.
+        let cut = good[..good.len() - 40].to_vec();
+        let garbage = mail_item_with(
+            MAIL_MAGIC_XZ,
+            "a@x.test",
+            &["b@y.test".into()],
+            b"not xz at all",
+        );
+        let bad_envelope = b"OCEANMAIL-MAIL 2\nfrom a@x.test\n\n".to_vec();
+        for (data, want) in [
+            (good, Some("<ok@x>")),
+            (cut, None),
+            (garbage, None),
+            (bad_envelope, None),
+        ] {
+            let item = OutItem {
+                data,
+                band: 2,
+                sealed: false,
+            };
+            let rec = custody_received_record("P", &dir, "n", &item, session_stored(), &peer_auth);
+            assert_eq!(
+                rec.get("message_id").and_then(|v| v.as_str()),
+                want,
+                "{rec}"
+            );
+            assert_eq!(rec["status"], serde_json::json!(session_stored() as u8));
+        }
+    }
+
     #[test]
     fn evidence_record_field_omitted_when_unknown() {
         let r = with_message_id(serde_json::json!({"fp": "00"}), None);
@@ -4769,6 +6418,53 @@ mod mail_item_tests {
 }
 
 #[cfg(test)]
+mod exit_code_tests {
+    use super::*;
+
+    fn report(end: SessionEnd) -> CallerReport {
+        CallerReport {
+            peer_station: Some("peerb".into()),
+            version: Some((0, 2)),
+            peer_auth: session::PeerAuthStatus::Unauthenticated,
+            custody: vec![None],
+            item_bytes_sent: 0,
+            item_bytes_received: 0,
+            turns: 0,
+            peer_progress: vec![None],
+            peer_offered: 0,
+            wanted_from_peer: 0,
+            declined: 0,
+            custody_given: vec![],
+            progress_received: 0,
+            progress_sent: 0,
+            timeline: vec![],
+            tx_ms: None,
+            ptt_keydowns: 0,
+            end,
+        }
+    }
+
+    /// Station #667: a preempted session is exit 6, never 2 (broken), and
+    /// the other codes are unchanged.
+    #[test]
+    fn a_preempted_session_is_exit_6_not_broken() {
+        assert_eq!(
+            send_exit(&report(SessionEnd::Preempted { phase: "items" })),
+            6
+        );
+        assert_eq!(
+            send_exit(&report(SessionEnd::LinkClosed { phase: "items" })),
+            2
+        );
+        assert_eq!(
+            send_exit(&report(SessionEnd::GuardTimeout { phase: "items" })),
+            2
+        );
+        assert_eq!(send_exit(&report(SessionEnd::Complete)), 1);
+    }
+}
+
+#[cfg(test)]
 mod enqueue_size_tests {
     use super::*;
 
@@ -4890,7 +6586,7 @@ mod enqueue_size_tests {
     }
 
     #[test]
-    fn unset_keeps_todays_behaviour() {
+    fn a_small_item_is_queued_with_any_setting() {
         let (msg, size) = message();
         for (tag, defaults) in [
             ("nofile", None),
@@ -4913,10 +6609,12 @@ mod enqueue_size_tests {
         let (msg, _) = message();
         // A trailing comment is part of the value (the file is not a shell
         // script to `enqueue`), so it is a bad value too: fail closed.
-        for bad in ["-1", "10k", "1 2", "\"5", "500 # bytes"] {
-            let f = Fixture::new("bad", Some(&format!("OCP_ENQUEUE_MAX_ITEM_BYTES={bad}\n")));
-            assert_eq!(f.enqueue(&msg), EX_TEMPFAIL, "{bad}");
-            assert!(f.queued().is_empty(), "{bad}");
+        for key in [ENQUEUE_MAX_ITEM_BYTES, ENQUEUE_WARN_ITEM_BYTES] {
+            for bad in ["-1", "10k", "1 2", "\"5", "500 # bytes"] {
+                let f = Fixture::new("bad", Some(&format!("{key}={bad}\n")));
+                assert_eq!(f.enqueue(&msg), EX_TEMPFAIL, "{key}={bad}");
+                assert!(f.queued().is_empty(), "{key}={bad}");
+            }
         }
     }
 
@@ -4932,8 +6630,8 @@ mod enqueue_size_tests {
         assert_eq!(
             err,
             format!(
-                "oceanmail-ocp enqueue: message too large for OCP peer testb: \
-                 {size} bytes as an OCP item, limit {max}\n"
+                "5.3.4 oceanmail-ocp enqueue: message too large for radio (OCP peer testb): \
+                 {size} bytes as an OCP item, radio maximum {max}; Internet-only\n"
             )
         );
     }
@@ -4958,22 +6656,167 @@ mod enqueue_size_tests {
         big.extend(msg.iter().rev());
         let (code, err) = f.enqueue_to("nobody", &big);
         assert_eq!(code, EX_UNAVAILABLE, "{err}");
-        assert!(err.contains("too large for OCP peer nobody"), "{err}");
+        assert!(
+            err.contains("too large for radio (OCP peer nobody)"),
+            "{err}"
+        );
         assert!(!f.root.join("spool/out/nobody").exists());
     }
 
     #[test]
     fn last_assignment_wins() {
         assert_eq!(
-            enqueue_max_item_bytes(
-                "OCP_ENQUEUE_MAX_ITEM_BYTES=5\n  OCP_ENQUEUE_MAX_ITEM_BYTES = '700' \n"
+            enqueue_setting(
+                "OCP_ENQUEUE_MAX_ITEM_BYTES=5\n  OCP_ENQUEUE_MAX_ITEM_BYTES = '700' \n",
+                ENQUEUE_MAX_ITEM_BYTES
             ),
-            Ok(Some(700))
+            Ok(Some(Some(700)))
         );
         assert_eq!(
-            enqueue_max_item_bytes("OCP_ENQUEUE_MAX_ITEM_BYTES_X=5\n"),
+            enqueue_setting("OCP_ENQUEUE_MAX_ITEM_BYTES_X=5\n", ENQUEUE_MAX_ITEM_BYTES),
             Ok(None)
         );
+    }
+
+    /// Station #640, AC 1: the named defaults are the owner's ruling, and
+    /// each setting unset or empty takes its default while 0 turns it off.
+    #[test]
+    fn the_named_defaults_and_their_settings() {
+        assert_eq!(ITEM_DEFAULT_BYTES, 65_536);
+        assert_eq!(ITEM_WARN_ABOVE_BYTES, ITEM_DEFAULT_BYTES);
+        assert_eq!(ITEM_RADIO_MAX_BYTES, 262_144);
+        let d = ItemSizeLimits::DEFAULT;
+        assert_eq!(d.warn_above, Some(65_536));
+        assert_eq!(d.radio_max, Some(262_144));
+        for text in [
+            "",
+            "OCP_ENQUEUE_MAX_ITEM_BYTES=\nOCP_ENQUEUE_WARN_ITEM_BYTES=''\n",
+            "#OCP_ENQUEUE_MAX_ITEM_BYTES=0\n",
+        ] {
+            assert_eq!(enqueue_limits(text), Ok(d), "{text:?}");
+        }
+        assert_eq!(
+            enqueue_limits("OCP_ENQUEUE_MAX_ITEM_BYTES=0\nOCP_ENQUEUE_WARN_ITEM_BYTES=0\n"),
+            Ok(ItemSizeLimits {
+                warn_above: None,
+                radio_max: None
+            })
+        );
+        assert_eq!(
+            enqueue_limits("OCP_ENQUEUE_WARN_ITEM_BYTES=1000\nOCP_ENQUEUE_MAX_ITEM_BYTES=2000\n"),
+            Ok(ItemSizeLimits {
+                warn_above: Some(1000),
+                radio_max: Some(2000)
+            })
+        );
+    }
+
+    /// Station #640, AC 4: each band edge under the named defaults.
+    #[test]
+    fn band_edges() {
+        let d = ItemSizeLimits::DEFAULT;
+        assert_eq!(d.band(0), ItemSizeBand::Default);
+        assert_eq!(d.band(65_536), ItemSizeBand::Default);
+        let warn = ItemSizeBand::Warn { warn_above: 65_536 };
+        assert_eq!(d.band(65_537), warn);
+        assert_eq!(d.band(262_144), warn);
+        assert_eq!(
+            d.band(262_145),
+            ItemSizeBand::InternetOnly { radio_max: 262_144 }
+        );
+        let off = ItemSizeLimits {
+            warn_above: None,
+            radio_max: None,
+        };
+        assert_eq!(off.band(u64::MAX), ItemSizeBand::Default);
+        // a warning size at or over the radio maximum leaves no warning band
+        let no_band = ItemSizeLimits {
+            warn_above: Some(300),
+            radio_max: Some(200),
+        };
+        assert_eq!(no_band.band(200), ItemSizeBand::Default);
+        assert_eq!(
+            no_band.band(201),
+            ItemSizeBand::InternetOnly { radio_max: 200 }
+        );
+    }
+
+    /// `n` bytes that xz cannot shrink, as a message.
+    fn incompressible(n: usize) -> Vec<u8> {
+        let mut msg = b"Subject: size band\nMessage-ID: <band@a.test>\n\n".to_vec();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        while msg.len() < n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            msg.extend_from_slice(&x.to_le_bytes());
+        }
+        msg
+    }
+
+    fn size_records(f: &Fixture) -> Vec<serde_json::Value> {
+        fs::read_to_string(f.root.join("spool/state/item-size.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// Station #640, AC 2 and 3, with no settings file (the defaults): an
+    /// item within 64 KiB is queued with no record, one over it is queued
+    /// with a `size_warning` record, and one over 256 KiB is not queued, is
+    /// bounced with 5.3.4 and gets an `internet_only` record.
+    #[test]
+    fn each_band_under_the_defaults() {
+        let f = Fixture::new("bands", None);
+        let small = incompressible(60_000);
+        let (code, err) = f.enqueue_to("testb", &small);
+        assert_eq!(code, 0, "{err}");
+        assert!(size_records(&f).is_empty());
+
+        let warn = incompressible(70_000);
+        let (code, err) = f.enqueue_to("testb", &warn);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(f.queued().len(), 2);
+        let recs = size_records(&f);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["evidence"], "size_warning");
+        assert_eq!(recs[0]["peer"], "testb");
+        assert_eq!(recs[0]["limit_bytes"], 65_536);
+        assert!(recs[0]["item_bytes"].as_u64().unwrap() > 65_536);
+        assert_eq!(recs[0]["message_id"], "<band@a.test>");
+        assert_eq!(recs[0]["rcpts"], serde_json::json!(["bob@b.test"]));
+
+        let big = incompressible(300_000);
+        let (code, err) = f.enqueue_to("testb", &big);
+        assert_eq!(code, EX_UNAVAILABLE);
+        assert!(err.starts_with("5.3.4 "), "{err}");
+        assert!(err.contains("radio maximum 262144; Internet-only"), "{err}");
+        assert_eq!(f.queued().len(), 2, "not queued for the RF peer");
+        let recs = size_records(&f);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[1]["evidence"], "internet_only");
+        assert_eq!(recs[1]["limit_bytes"], 262_144);
+        assert!(recs[1]["item_bytes"].as_u64().unwrap() > 262_144);
+        assert_eq!(recs[1]["sender"], "alice@a.test");
+    }
+
+    /// Station #640: the queue id joins the record to Postfix's log, and a
+    /// record that cannot be written never changes what happens to the mail.
+    #[test]
+    fn the_record_has_the_queue_id_and_never_blocks_the_mail() {
+        let f = Fixture::new("qid", Some("OCP_ENQUEUE_WARN_ITEM_BYTES=10\n"));
+        let (msg, _) = message();
+        assert_eq!(f.enqueue_args(&["--queue-id", "4ABC123"], &msg), 0);
+        let recs = size_records(&f);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["queue_id"], "4ABC123");
+        assert_eq!(recs[0]["limit_bytes"], 10);
+
+        let g = Fixture::new("norec", Some("OCP_ENQUEUE_WARN_ITEM_BYTES=10\n"));
+        fs::write(g.root.join("spool/state"), b"a file, not a directory").unwrap();
+        assert_eq!(g.enqueue(&msg), 0);
+        assert_eq!(g.queued().len(), 1);
     }
 
     /// Station #113: `--queue-id` keeps Postfix's queue id beside the item.
@@ -6009,6 +7852,42 @@ mod handoff_evidence_tests {
             f.hold(&mail_item(sender, &rcpts, b"Subject: policy\n\nhello\n"))
         }
 
+        /// Station #645 (D6 on #21): a queued item's Band 2 scope comes
+        /// from its envelope sender.
+        #[test]
+        fn band2_sender_class() {
+            let p = policy(&[]);
+            let known = |sender: &str| {
+                p.sender_class(Envelope::Known(sender.into(), vec!["x@c.test".into()]))
+            };
+            assert_eq!(
+                known("Crew@B.test"),
+                SenderClass::Local {
+                    account: "crew@b.test".into()
+                }
+            );
+            assert_eq!(
+                known("someone@c.test"),
+                SenderClass::Relay {
+                    domain: "c.test".into()
+                }
+            );
+            // One of our domains, routed on elsewhere: no account binding.
+            assert_eq!(known("a%c.test@b.test"), SenderClass::Unbound);
+            assert_eq!(known("c.test!a@B.test"), SenderClass::Unbound);
+            // Another Station's domain stays that Station's relay work.
+            assert_eq!(
+                known("a%b.test@c.test"),
+                SenderClass::Relay {
+                    domain: "c.test".into()
+                }
+            );
+            assert_eq!(known("<>"), SenderClass::Unbound);
+            assert_eq!(known("crew"), SenderClass::Unbound);
+            assert_eq!(p.sender_class(Envelope::NotMail), SenderClass::Unbound);
+            assert_eq!(p.sender_class(Envelope::Unclassified), SenderClass::Unbound);
+        }
+
         fn given(f: &Fixture, peer: &str, fp: &str) {
             let e = session::CustodyEvent {
                 index: 0,
@@ -6450,6 +8329,15 @@ mod handoff_evidence_tests {
         assert!(f.marker(&format!("{fp}.handed")).is_file());
         assert!(!f.marker(&fp).exists());
         assert!(!f.marker(&format!("{fp}.pending")).exists());
+        // The record written later keeps the hand-off's own time, the
+        // marker's (Codex P2 on #624): here an hour before the write.
+        let began = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(f.marker(&format!("{fp}.handed")))
+            .unwrap()
+            .set_modified(began)
+            .unwrap();
         fs::remove_dir(&log_path).unwrap();
         f.pass().await;
         f.pass().await;
@@ -6457,6 +8345,10 @@ mod handoff_evidence_tests {
         assert_eq!(handed.len(), 1);
         assert_eq!(handed[0]["fp"], fp);
         assert_eq!(handed[0]["message_id"], "<m1@a.test>");
+        let began = began.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let at = handed[0]["handed_at"].as_f64().unwrap();
+        assert!((at - began).abs() < 0.01, "{at} vs {began}");
+        assert!(handed[0]["ts"].as_f64().unwrap() > at + 3000.0);
         assert_eq!(f.calls(), 1);
         assert!(f.marker(&fp).is_file());
         assert!(!f.marker(&format!("{fp}.handed")).exists());
@@ -7360,6 +9252,66 @@ mod inbound_limits_tests {
         let _ = fs::remove_dir_all(&sp.root);
     }
 
+    /// Station #664: the relay copies kept in `SPOOL/sent` after custody
+    /// went onward count against the share, classified as relay retention
+    /// classifies them; local mail sent onward and a copy with no relay
+    /// hand-off do not, and a copy retention removes frees its space.
+    #[test]
+    fn relay_share_counts_relay_copies_kept_in_sent() {
+        let msg = |id: &str| format!("Message-ID: {id}\r\n\r\n{}", "x".repeat(400)).into_bytes();
+        let copy = mail_item(
+            "a@away.test",
+            &["y@far.test".to_string()],
+            &msg("<r@away.test>"),
+        );
+        let cap = copy.len() as u64 + 300;
+        let (sp, store) = local_spool("relays", only(|l| l.relay_bytes = cap));
+        fs::create_dir_all(sp.state()).unwrap();
+        fs::write(
+            sp.state().join("handed-to-postfix.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"fp": "00", "sender": "a@away.test", "rcpts": ["y@far.test"],
+                    "evidence": "handed_to_postfix", "message_id": "<r@away.test>",
+                    "handed_at": 999_999_990.5, "ts": 999_999_990.6})
+            ),
+        )
+        .unwrap();
+        let sent = sp.sent("next");
+        fs::create_dir_all(&sent).unwrap();
+        fs::write(sent.join("1000000000000-a"), &copy).unwrap();
+        // Local mail sent onward, and a copy no relay hand-off matches.
+        let big = msg("<l@here.test>").repeat(10);
+        fs::write(
+            sent.join("1000000000000-b"),
+            mail_item("bob@here.test", &["y@far.test".to_string()], &big),
+        )
+        .unwrap();
+        fs::write(
+            sent.join("1000000000000-c"),
+            mail_item(
+                "a@away.test",
+                &["y@far.test".to_string()],
+                &msg("<other@away.test>").repeat(10),
+            ),
+        )
+        .unwrap();
+        fs::write(sent.join(".1000000000000-d.tmp"), &big).unwrap();
+        let next = mail(&["w@far.test"], 400);
+        assert!(next.len() as u64 > 300 && next.len() as u64 <= cap);
+        assert!(
+            !Admission::new(&sp, &store, "P").check(&entry(&next), &next),
+            "the relay copy in sent/ fills the share"
+        );
+        // Relay retention deletes the copy.
+        fs::remove_file(sent.join("1000000000000-a")).unwrap();
+        assert!(
+            Admission::new(&sp, &store, "P").check(&entry(&next), &next),
+            "local mail, a copy with no hand-off and temp files don't count"
+        );
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
     #[test]
     fn under_every_limit_the_item_is_wanted_and_its_offer_recorded() {
         let (sp, store) = spool("under", InboundLimits::DEFAULT);
@@ -8102,6 +10054,9 @@ mod effective_config_tests {
             max_item_bytes: Some(65536),
             peer_auth: session::PeerAuth::Require,
             lab: false,
+            connect_attempts: 3,
+            state_db: Some(Path::new("/var/lib/oceanmail-station/station.db")),
+            approval_db: None,
         }
     }
 
@@ -8114,7 +10069,9 @@ mod effective_config_tests {
             format!(
                 "effective config: version={} mycall=testa \
                  spool=\"/var/spool/oceanmail ocp\" tnc_port=8300 peers=peerb,peerc band=2 \
-                 poll_s=30 pull_s=3600 max_item_bytes=65536 peer_auth=require lab_mode=off",
+                 poll_s=30 pull_s=3600 max_item_bytes=65536 peer_auth=require lab_mode=off \
+                 connect_attempts=3 state_db=\"/var/lib/oceanmail-station/station.db\" \
+                 approval_db=off",
                 env!("CARGO_PKG_VERSION")
             )
         );
@@ -8130,6 +10087,546 @@ mod effective_config_tests {
         let line = effective_config_line(&c);
         assert!(line.contains(" peers=none "), "{line}");
         assert!(line.contains(" max_item_bytes=off "), "{line}");
-        assert!(line.ends_with(" peer_auth=prefer lab_mode=on"), "{line}");
+        assert!(line.contains(" peer_auth=prefer lab_mode=on "), "{line}");
+    }
+
+    /// Station #680: both databases on and off, and the attempt count.
+    #[test]
+    fn databases_and_connect_attempts() {
+        let spool = Path::new("/s");
+        let mut c = config(spool, &[]);
+        c.state_db = None;
+        c.connect_attempts = 1;
+        let line = effective_config_line(&c);
+        assert!(
+            line.ends_with(" connect_attempts=1 state_db=off approval_db=off"),
+            "{line}"
+        );
+        // Station #703: 0 still dials once, and the line says so.
+        c.connect_attempts = 0;
+        let line = effective_config_line(&c);
+        assert!(line.contains(" connect_attempts=1 state_db="), "{line}");
+        c.connect_attempts = 5;
+        let line = effective_config_line(&c);
+        assert!(line.contains(" connect_attempts=5 state_db="), "{line}");
+        c.state_db = Some(Path::new("/var/lib/a b/station.db"));
+        c.approval_db = Some(Path::new("/var/lib/a b/station.db"));
+        let line = effective_config_line(&c);
+        assert!(
+            line.ends_with(
+                " state_db=\"/var/lib/a b/station.db\" approval_db=\"/var/lib/a b/station.db\""
+            ),
+            "{line}"
+        );
+    }
+}
+
+/// Station #708: the retention timer shared by the station loop's paths.
+#[cfg(test)]
+mod retention_timer_tests {
+    use super::*;
+
+    #[test]
+    fn due_once_per_interval_and_the_lab_value_only_in_lab_mode() {
+        let mut t = RetentionTimer::new(Duration::from_millis(50));
+        assert!(!t.due(), "the start-up sweep has just run");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(t.due());
+        assert!(!t.due(), "counts again from the sweep");
+        // Outside lab mode the 10 minutes stand, whatever the environment.
+        assert_eq!(relay_retention_every(false), RELAY_RETENTION_EVERY);
+        assert_eq!(RELAY_RETENTION_EVERY, Duration::from_secs(600));
+    }
+}
+
+/// Station #117: relay retention wired to the store, with an injected clock.
+#[cfg(test)]
+mod relay_retention_store_tests {
+    use super::*;
+    use oceanmail_station::ocp::wire::fingerprint;
+
+    const DAY: u64 = 86_400;
+    /// "Now" for every test: far from zero, so ages are easy to read.
+    const NOW: u64 = 1_800_000_000;
+
+    fn spool(tag: &str, local: Option<&str>) -> Spool {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-retention-{}-{nanos}-{tag}",
+            std::process::id()
+        ));
+        let policy = match local {
+            Some(d) => {
+                let argv: Vec<String> = ["--local-domains", d].map(String::from).to_vec();
+                DeliveryPolicy::from_args(&Args::parse(&argv).unwrap()).unwrap()
+            }
+            None => DeliveryPolicy::accept_all(),
+        };
+        let spool = Spool {
+            root,
+            sendmail: "/bin/false".into(),
+            policy,
+            limits: InboundLimits::OFF,
+            held_logged: Default::default(),
+            sendmail_timeout: Duration::from_secs(120),
+            approval: None,
+            stop: None,
+        };
+        for d in [spool.state(), spool.out("testb"), spool.sent("testb")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        spool
+    }
+
+    fn item(sender: &str, rcpt: &str, msgid: Option<&str>) -> Vec<u8> {
+        let mut msg = String::new();
+        if let Some(id) = msgid {
+            msg.push_str(&format!("Message-ID: {id}\r\n"));
+        }
+        msg.push_str("Subject: relay\r\n\r\nbody\r\n");
+        mail_item(sender, &[rcpt.to_string()], msg.as_bytes())
+    }
+
+    /// Put `data` in `dir` as if `enqueue` queued it `age` seconds before NOW.
+    fn put(dir: &Path, data: &[u8], age: u64) -> String {
+        let name = format!(
+            "{:013}-{}",
+            (NOW - age) * 1000,
+            &hex(&fingerprint(data))[..16]
+        );
+        fs::write(dir.join(&name), data).unwrap();
+        name
+    }
+
+    /// The Station handed an item to Postfix at `at` (Unix seconds): it came
+    /// in over OCP.
+    fn handed_as(sp: &Spool, msgid: &str, sender: &str, rcpts: &[&str], at: u64) {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sp.state().join("handed-to-postfix.jsonl"))
+            .unwrap()
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::json!({"fp": "00", "sender": sender, "rcpts": rcpts,
+                        "evidence": "handed_to_postfix", "message_id": msgid, "ts": at as f64 + 0.25})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    }
+
+    /// A relay hand-off long before NOW, matching `item`'s defaults below.
+    fn handed(sp: &Spool, msgid: &str) {
+        let rcpt = match msgid {
+            "<o1@away.test>" => "y@far.test",
+            "<g1@away.test>" => "z@far.test",
+            "<l1@away.test>" | "<w2@away.test>" => "bob@here.test",
+            _ => "x@far.test",
+        };
+        let sender = if msgid == "<l2@here.test>" {
+            "alice@here.test"
+        } else {
+            "a@away.test"
+        };
+        handed_as(sp, msgid, sender, &[rcpt], NOW - 40 * DAY);
+    }
+
+    fn records(sp: &Spool) -> Vec<serde_json::Value> {
+        fs::read_to_string(sp.state().join("relay-retention.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    struct Wharf(Vec<Fingerprint>);
+    impl WharfConfirmations for Wharf {
+        fn take_confirmed(&mut self) -> Vec<Fingerprint> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    fn sweep(sp: &Spool, wharf: &mut impl WharfConfirmations) -> Vec<LogEntry> {
+        relay_retention_sweep(sp, &RetentionPolicy::default(), wharf, NOW).unwrap()
+    }
+
+    /// Criteria 1 and 3: a copy handed off onward (in sent/) is kept until
+    /// the 3-day limit, then deleted and logged `deleted_unconfirmed`; the
+    /// log stays. A queued item that never got custody is treated the same.
+    #[test]
+    fn relay_copies_are_deleted_after_three_days_unconfirmed() {
+        let sp = spool("expiry", Some("here.test"));
+        let old_sent = item("a@away.test", "x@far.test", Some("<s1@away.test>"));
+        let young_sent = item("a@away.test", "x@far.test", Some("<s2@away.test>"));
+        let old_out = item("a@away.test", "y@far.test", Some("<o1@away.test>"));
+        for id in ["<s1@away.test>", "<s2@away.test>", "<o1@away.test>"] {
+            handed(&sp, id);
+        }
+        let s1 = put(&sp.sent("testb"), &old_sent, 3 * DAY);
+        let s2 = put(&sp.sent("testb"), &young_sent, 3 * DAY - 1);
+        let o1 = put(&sp.out("testb"), &old_out, 4 * DAY);
+        let qid = queue_id_file(&sp.out("testb"), &o1);
+        fs::write(&qid, "ABC123\n").unwrap();
+
+        let done = sweep(&sp, &mut NoWharfConfirmations);
+        assert_eq!(done.len(), 2, "{done:?}");
+        assert!(!sp.sent("testb").join(&s1).exists());
+        assert!(
+            sp.sent("testb").join(&s2).exists(),
+            "younger than 3 days: kept"
+        );
+        assert!(!sp.out("testb").join(&o1).exists());
+        assert!(!qid.exists(), "the queue id sidecar goes with it");
+        let r = records(&sp);
+        assert_eq!(r.len(), 2, "{r:?}");
+        let by_name = |n: &str| r.iter().find(|x| x["name"] == n).unwrap().clone();
+        let a = by_name(&s1);
+        assert_eq!(a["event"], "deleted_unconfirmed");
+        assert_eq!(a["place"], "sent");
+        assert_eq!(a["handed_off"], true);
+        assert_eq!(a["peer"], "testb");
+        assert_eq!(a["fp"], hex(&fingerprint(&old_sent)));
+        assert_eq!(a["message_id"], "<s1@away.test>");
+        assert_eq!(a["enqueued_at_unix"], NOW - 3 * DAY);
+        assert_eq!(a["at_unix"], NOW);
+        let b = by_name(&o1);
+        assert_eq!(b["event"], "deleted_unconfirmed");
+        assert_eq!(b["place"], "out");
+        assert_eq!(b["handed_off"], false);
+
+        // Nothing more to do; the log is kept.
+        assert!(sweep(&sp, &mut NoWharfConfirmations).is_empty());
+        assert_eq!(records(&sp).len(), 2);
+
+        // A peer removed from out/ still has its relay copies swept.
+        let gone = item("a@away.test", "z@far.test", Some("<g1@away.test>"));
+        handed(&sp, "<g1@away.test>");
+        fs::create_dir_all(sp.sent("gone")).unwrap();
+        let g = put(&sp.sent("gone"), &gone, 3 * DAY);
+        assert_eq!(sweep(&sp, &mut NoWharfConfirmations).len(), 1);
+        assert!(!sp.sent("gone").join(&g).exists());
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Criterion 6, a hard rule: local mail is never deleted, however old.
+    /// That covers a local recipient, a local sender, an item with no
+    /// Message-ID, one whose Message-ID this Station never handed to Postfix
+    /// (written here with an outside sender), and an item that is not a
+    /// mail item. With no local domains nothing is swept at all.
+    #[test]
+    fn local_mail_is_never_deleted() {
+        let sp = spool("scope", Some("here.test"));
+        let old = 30 * DAY;
+        let cases = [
+            item("a@away.test", "bob@here.test", Some("<l1@away.test>")),
+            item("alice@here.test", "x@far.test", Some("<l2@here.test>")),
+            item("a@away.test", "x@far.test", None),
+            item("crew@gmail.test", "x@far.test", Some("<l4@gmail.test>")),
+            b"not a mail item".to_vec(),
+        ];
+        handed(&sp, "<l1@away.test>");
+        handed(&sp, "<l2@here.test>");
+        let mut names = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            let dir = if i % 2 == 0 {
+                sp.sent("testb")
+            } else {
+                sp.out("testb")
+            };
+            names.push((dir.clone(), put(&dir, c, old)));
+        }
+        assert!(sweep(&sp, &mut NoWharfConfirmations).is_empty());
+        for (dir, n) in &names {
+            assert!(dir.join(n).exists(), "{n} must stay");
+        }
+        assert!(records(&sp).is_empty());
+
+        // A relayed copy, but the Station knows no local domains: kept.
+        let blind = spool("blind", None);
+        let relayed = item("a@away.test", "x@far.test", Some("<r@away.test>"));
+        handed(&blind, "<r@away.test>");
+        let n = put(&blind.sent("testb"), &relayed, old);
+        assert!(sweep(&blind, &mut NoWharfConfirmations).is_empty());
+        assert!(blind.sent("testb").join(&n).exists());
+        let _ = fs::remove_dir_all(&sp.root);
+        let _ = fs::remove_dir_all(&blind.root);
+    }
+
+    /// Criterion 2: a Wharf confirmation deletes the copy at once, even
+    /// mid-retry (1 day old), and is logged `confirmed_at_wharf`. A
+    /// confirmation for local mail or an unknown item deletes nothing.
+    #[test]
+    fn wharf_confirmation_deletes_at_once_and_only_relay_copies() {
+        let sp = spool("wharf", Some("here.test"));
+        let relayed = item("a@away.test", "x@far.test", Some("<w1@away.test>"));
+        let local = item("a@away.test", "bob@here.test", Some("<w2@away.test>"));
+        handed(&sp, "<w1@away.test>");
+        handed(&sp, "<w2@away.test>");
+        let n1 = put(&sp.sent("testb"), &relayed, DAY);
+        let n2 = put(&sp.sent("testb"), &local, DAY);
+        let mut wharf = Wharf(vec![fingerprint(&relayed), fingerprint(&local), [9; 16]]);
+        let done = sweep(&sp, &mut wharf);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].event, RetentionEvent::ConfirmedAtWharf);
+        assert!(!sp.sent("testb").join(&n1).exists());
+        assert!(
+            sp.sent("testb").join(&n2).exists(),
+            "local mail is never confirmed away"
+        );
+        let r = records(&sp);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["event"], "confirmed_at_wharf");
+        assert_eq!(r[0]["name"], n1);
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Codex P1 on #624: a Message-ID alone does not make an item relay
+    /// mail. Kept, however old: the same Message-ID resubmitted to another
+    /// recipient or from another sender, one whose hand-off had a local
+    /// recipient, and one queued before the hand-off. The real relay copy,
+    /// with recipients in a different case and split from a larger
+    /// hand-off, goes.
+    #[test]
+    fn relay_copy_needs_its_own_hand_off_not_just_a_message_id() {
+        let sp = spool("provenance", Some("here.test"));
+        let old = 10 * DAY;
+        let id = "<p@away.test>";
+        handed_as(
+            &sp,
+            id,
+            "a@away.test",
+            &["x@far.test", "y@other.test"],
+            NOW - 20 * DAY,
+        );
+        // One recipient inside the hand-off and one outside it (Helios'
+        // nit 1): every recipient must be in the hand-off.
+        let mixed = mail_item(
+            "a@away.test",
+            &["x@far.test".to_string(), "z@nowhere.test".to_string()],
+            format!("Message-ID: {id}\r\nSubject: relay\r\n\r\nbody\r\n").as_bytes(),
+        );
+        let kept = [
+            item("a@away.test", "someone@else.test", Some(id)),
+            item("crew@gmail.test", "x@far.test", Some(id)),
+            mixed,
+        ];
+        let mut names = Vec::new();
+        for k in &kept {
+            names.push(put(&sp.out("testb"), k, old));
+        }
+        // A hand-off with a local recipient was delivered here, not relayed.
+        handed_as(
+            &sp,
+            "<loc@away.test>",
+            "a@away.test",
+            &["bob@here.test", "x@far.test"],
+            NOW - 20 * DAY,
+        );
+        names.push(put(
+            &sp.out("testb"),
+            &item("a@away.test", "x@far.test", Some("<loc@away.test>")),
+            old,
+        ));
+        // Queued before the hand-off it would match.
+        handed_as(
+            &sp,
+            "<late@away.test>",
+            "a@away.test",
+            &["x@far.test"],
+            NOW - old + 5,
+        );
+        names.push(put(
+            &sp.out("testb"),
+            &item("a@away.test", "x@far.test", Some("<late@away.test>")),
+            old,
+        ));
+        let copy = item("A@Away.test", "X@FAR.test", Some(id));
+        let c = put(&sp.sent("testb"), &copy, old);
+        // A record written on a later pass (its `ts` after the copy was
+        // queued) still matches by the hand-off's own time, `handed_at`.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(sp.state().join("handed-to-postfix.jsonl"))
+            .unwrap()
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::json!({"fp": "01", "sender": "a@away.test",
+                        "rcpts": ["x@far.test"], "evidence": "handed_to_postfix",
+                        "message_id": "<retry@away.test>",
+                        "handed_at": (NOW - old - 2) as f64 + 0.5,
+                        "ts": (NOW - old + 3600) as f64})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let r = put(
+            &sp.sent("testb"),
+            &item("a@away.test", "x@far.test", Some("<retry@away.test>")),
+            old,
+        );
+
+        let done = sweep(&sp, &mut NoWharfConfirmations);
+        assert_eq!(done.len(), 2, "{done:?}");
+        assert!(!sp.sent("testb").join(&c).exists());
+        assert!(!sp.sent("testb").join(&r).exists());
+        for n in &names {
+            assert!(sp.out("testb").join(n).exists(), "{n} must stay");
+        }
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #634: an item that matches a hand-off by Message-ID, sender
+    /// and recipients but was queued before the hand-off's time is kept, and
+    /// noted (logged) once, not at every sweep.
+    #[test]
+    fn a_copy_failing_only_the_time_test_is_kept_and_noted_once() {
+        let sp = spool("too-early", Some("here.test"));
+        let old = 10 * DAY;
+        handed_as(
+            &sp,
+            "<e@away.test>",
+            "a@away.test",
+            &["x@far.test"],
+            NOW - old + 60,
+        );
+        let early = put(
+            &sp.out("testb"),
+            &item("a@away.test", "x@far.test", Some("<e@away.test>")),
+            old,
+        );
+        let other = put(
+            &sp.out("testb"),
+            &item("b@away.test", "x@far.test", Some("<e@away.test>")),
+            old,
+        );
+        let path = sp.out("testb").join(&early);
+        let noted = |p: &Path| KEPT_TOO_EARLY.lock().unwrap().contains(p);
+        assert!(sweep(&sp, &mut NoWharfConfirmations).is_empty());
+        assert!(path.exists());
+        assert!(noted(&path), "kept for the time test only: noted");
+        assert!(
+            !noted(&sp.out("testb").join(&other)),
+            "another sender is not a near match"
+        );
+        assert!(sweep(&sp, &mut NoWharfConfirmations).is_empty());
+        assert!(path.exists());
+        assert_eq!(
+            KEPT_TOO_EARLY
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.starts_with(&sp.root))
+                .count(),
+            1
+        );
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Criterion 7: the periods are policy values with the STO-4 defaults,
+    /// set with --relay-retry-s and --relay-unconfirmed-s; a limit not
+    /// longer than one retry is refused at start.
+    #[test]
+    fn retention_periods_are_policy_values() {
+        let args =
+            |v: &[&str]| Args::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let d = relay_retention_policy(&args(&[])).unwrap();
+        assert_eq!(d.retry_interval, Duration::from_secs(12 * 3600));
+        assert_eq!(d.unconfirmed_limit, Duration::from_secs(3 * DAY));
+        let p = relay_retention_policy(&args(&["--relay-unconfirmed-s", "86400"])).unwrap();
+        assert_eq!(p.unconfirmed_limit, Duration::from_secs(DAY));
+        assert!(relay_retention_policy(&args(&["--relay-unconfirmed-s", "43200"])).is_err());
+        assert!(relay_retention_policy(&args(&["--relay-retry-s", "0"])).is_err());
+
+        // A shorter limit applies to the sweep.
+        let sp = spool("policy", Some("here.test"));
+        let relayed = item("a@away.test", "x@far.test", Some("<p1@away.test>"));
+        handed(&sp, "<p1@away.test>");
+        let n = put(&sp.sent("testb"), &relayed, DAY);
+        relay_retention_sweep(
+            &sp,
+            &RetentionPolicy::default(),
+            &mut NoWharfConfirmations,
+            NOW,
+        )
+        .unwrap();
+        assert!(sp.sent("testb").join(&n).exists());
+        relay_retention_sweep(&sp, &p, &mut NoWharfConfirmations, NOW).unwrap();
+        assert!(!sp.sent("testb").join(&n).exists());
+        let _ = fs::remove_dir_all(&sp.root);
+    }
+}
+
+#[cfg(test)]
+mod band2_queue_tests {
+    use super::*;
+
+    /// Codex P2 on #737: a queued item's Band 2 envelope and size come
+    /// from its first bytes and its metadata; a body that would not even
+    /// decompress is never touched, and a long envelope is still read.
+    #[test]
+    fn queued_envelope_reads_only_the_head() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oceanmail-ocp-band2q-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rcpts = vec!["b@b.test".to_string()];
+        let junk = vec![b'x'; 3 * ENVELOPE_READ as usize];
+        let item = mail_item_with(MAIL_MAGIC_XZ, "a@a.test", &rcpts, &junk);
+        fs::write(dir.join("1"), &item).unwrap();
+        let (env, bytes) = queued_envelope(&dir.join("1")).unwrap();
+        assert_eq!(bytes, item.len() as u64);
+        assert!(matches!(env, Envelope::Known(ref s, ref r) if s == "a@a.test" && *r == rcpts));
+        // An envelope longer than the first read.
+        let many: Vec<String> = (0..8000).map(|i| format!("r{i}@b.test")).collect();
+        let item = mail_item("a@a.test", &many, b"hi");
+        assert!(item.len() as u64 > ENVELOPE_READ);
+        fs::write(dir.join("2"), &item).unwrap();
+        let (env, _) = queued_envelope(&dir.join("2")).unwrap();
+        assert!(matches!(env, Envelope::Known(_, ref r) if r.len() == 8000));
+        fs::write(dir.join("3"), b"not mail").unwrap();
+        assert!(matches!(
+            queued_envelope(&dir.join("3")).unwrap().0,
+            Envelope::NotMail
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Codex P2 on #737: items whose estimates fit the capped budget fit
+    /// MAX_BATCH_BYTES, so load_items drops none of them.
+    #[test]
+    fn batch_bytes_airtime_bounds_the_selection() {
+        use oceanmail_station::ocp_scheduler::estimated_airtime;
+        for bps in [1, 7, 8, 1000, 9600, 1_000_000, u64::MAX] {
+            let cap = batch_bytes_airtime(bps);
+            // Estimates round up and the cap rounds down: one byte past the
+            // limit never fits, and so neither does any set of items past it.
+            assert!(estimated_airtime(MAX_BATCH_BYTES + 1, bps) > cap, "{bps}");
+            assert!(bps == u64::MAX || estimated_airtime(MAX_BATCH_BYTES / 2, bps) <= cap);
+        }
+        assert_eq!(batch_bytes_airtime(0), batch_bytes_airtime(1));
+    }
+
+    /// Station #749: at the highest rate the policy accepts, the batch cap
+    /// still leaves a placed call real airtime to offer: tens of seconds,
+    /// not 0 ms.
+    #[test]
+    fn batch_bytes_airtime_is_not_zero_at_the_policy_maximum() {
+        use oceanmail_station::station_policy::BAND2_ESTIMATE_BPS_MAX;
+        let cap = batch_bytes_airtime(BAND2_ESTIMATE_BPS_MAX);
+        assert!(cap >= Duration::from_secs(50), "{cap:?}");
+        // One byte over the cap at that rate still does not fit, as above.
+        use oceanmail_station::ocp_scheduler::estimated_airtime;
+        assert!(estimated_airtime(MAX_BATCH_BYTES + 1, BAND2_ESTIMATE_BPS_MAX) > cap);
     }
 }

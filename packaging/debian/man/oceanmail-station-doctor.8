@@ -22,7 +22,8 @@ FAIL lines are followed by an indented hint saying what to run.
 It checks the Station's Grid name and mail domain, the configured peers,
 the Postfix, Station, radio and OCP link services, the Postfix mail routes
 and the ocp transport, the Postfix queue, mail waiting in OCP, the last
-call, received items set aside, and the Station API's health endpoint.
+call, the OCP link's scheduler state when it keeps one, received items
+set aside, and the Station API's health endpoint.
 Radio services that the administrator masked count as OK.
 .PP
 When the radio services run, it also checks that they are wired together:
@@ -38,16 +39,20 @@ radio's settings.
 .PP
 It also checks
 .B OCP_ENQUEUE_MAX_ITEM_BYTES
+and
+.B OCP_ENQUEUE_WARN_ITEM_BYTES
 in
-.IR /etc/default/oceanmail-ocp ,
+.IR /etc/default/oceanmail-ocp :
 the largest item the Postfix ocp transport
 .RB ( "oceanmail\-ocp enqueue" )
-queues for a peer.
+queues for a peer (the radio maximum), and the size over which it queues an
+item with a warning.
 It reads the file by the same rules as enqueue: the last assignment wins,
 lines starting with # are comments, and one pair of matching quotes is
 stripped.
-Unset, empty or 0 means no limit and is reported as OK, as is a valid
-limit, reported with its value.
+Unset or empty means the named default (262144 bytes, 256 KiB, for the
+radio maximum; 65536 bytes, 64 KiB, for the warning), 0 means no limit,
+and each is reported as OK, as is a valid limit, reported with its value.
 Any other value is a FAIL naming the line of the file.
 So is a file that user oceanmail, which enqueue runs as, cannot read, and
 a file with any byte that is not UTF\-8, comments included: enqueue then
@@ -72,6 +77,89 @@ Either one missing is a FAIL: Postfix then refuses every SMTP login, which
 fails closed but would otherwise say nothing.
 The hint names the fix, or how to turn SMTP AUTH off with
 .BR \-\-no\-submission .
+.PP
+When
+.B OCP_OPTS
+in
+.I /etc/default/oceanmail-ocp
+gives the OCP link
+.BI \-\-state\-db " PATH"
+(route backoff for the calls the Station places, see
+.BR oceanmail-ocp (8)),
+it checks with
+.B "oceanmail\-ocp state\-check"
+that the link's scheduler state in
+.I PATH
+reads back.
+It opens the database read-only and changes nothing.
+A state that reads back, or none stored yet, is OK, with how many peers are
+backing off.
+A state that cannot be read back is a FAIL: the link then places no calls
+of its own until it is repaired, while calls from peers are still answered,
+so from outside it only looks as if nothing is sent.
+A database that cannot be opened is a FAIL too, because the link does not
+start.
+The same check reports the link's airtime ledger (the
+.B ocp_airtime
+table): today's placed and answered seconds, or none yet, is OK.
+A ledger the link refuses (an
+.B ocp_airtime
+that is not a table, or lacks its
+.BR utc_day " key, " placed_ms " or " answered_ms
+columns) is a FAIL with the reason, because the link does not start on it.
+A ledger whose row for today does not read back is a WARN: the link still
+starts and meters, but its daily totals are unknown.
+Without
+.B \-\-state\-db
+nothing is printed for this check.
+An
+.B OCP_OPTS
+that cannot be split into words (an unbalanced quote) is a FAIL that says
+so, instead of the check being skipped without a word.
+.PP
+With
+.BR \-\-state\-db ,
+it also compares
+.I PATH
+with the Station's database:
+.B OCEANMAIL_STATE_DB
+from
+.IR /etc/default/oceanmail-station ,
+or the unit's
+.I /var/lib/oceanmail-station/station.db
+when that file does not set it.
+The paths are compared after
+.BR "realpath \-m" ,
+so a doubled
+.B /
+or a
+.B ./
+does not count.
+When they name two files it is a WARN: the link meters its airtime into
+.IR PATH ,
+and the status API reads it from the Station's database, so it shows none.
+The hint is to give both the same path.
+.PP
+To repair a state that cannot be read back, restore the database from a
+backup, or reset the call backoff: stop
+.BR oceanmail-ocp.service ,
+empty the two scheduler tables, for example with
+.B sqlite3
+.I PATH
+.BR "'DELETE FROM scheduler_route_backoff; DELETE FROM scheduler_fairness_usage;'" ,
+and start the service again.
+A reset forgets which peers were failing, so each due call is placed once
+more before any backoff starts again.
+.PP
+To repair a refused airtime ledger, restore the database from a backup, or
+stop
+.BR oceanmail-ocp.service ,
+move the table aside, for example with
+.B sqlite3
+.I PATH
+.BR "'ALTER TABLE ocp_airtime RENAME TO ocp_airtime_old;'" ,
+and start the service again: the link makes a new, empty ledger, so the
+day's totals start again from zero.
 .PP
 Words follow the Station's evidence rules: a message that left the
 Postfix queue for OCP is reported as queued for OCP, not as sent or
