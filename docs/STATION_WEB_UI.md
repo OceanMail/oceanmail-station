@@ -14,7 +14,7 @@ traceability matrix in `OceanMail/oceanmail-project`
 | View | Panels | Source routes |
 |---|---|---|
 | Dashboard (`/#dashboard`, the landing view) | Four tiles (Station, Radio, Outbound queue, Grid), each a link to the detail view behind it, and a "Needs attention" list | same as Overview, plus `/api/v1/status/summary` |
-| Details (`/#overview`) | Station, Radio, OCP link (with today's airtime), Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
+| Details (`/#overview`) | Station, Radio, OCP link (with today's airtime and the last 7 days), Outbound mail, Queue observer, Storage security, Later screens | `/api/v1/health`, `/station`, `/link`, `/link/airtime?days=7` (when opened), `/queues/outbound`, `/queues/outbound/history`, `/queues/outbound/observer`, `/security/storage` |
 | Watch (`/#watch`) | Compact, large-type status: Station up, radio, queued count, oldest queued, observer, last custody given | same |
 | Radio (`/#radio`) | The radio observer in full (State, rigctld address, frequency, mode, passband, PTT, reading age, last successful poll, last attempt, poll interval, failures in a row, last error, Hamlib command errors), Mercury modem (TNC) as NOT YET, and Radio controls (none) | `/api/v1/link` |
 | Status (`/#status`) | One panel per status-bar indicator: what it means, its source, state and age | `/api/v1/status/summary` |
@@ -67,6 +67,27 @@ state database here)", never 0. When the ledger can't be read
 route's error text below the list. Every value is set as text, never as
 HTML. Test: `the_link_panel_shows_todays_airtime` in `src/web_ui.rs` runs
 the panel in Node for each case.
+
+### Last 7 days of airtime (station #761)
+
+Below that row, the OCP link panel has a "Last 7 days" section, closed by
+default. The first time it is opened in a session it reads
+`/api/v1/link/airtime?days=7` (#750), once: opening it again, or a refresh
+that keeps it open, does not read again. A read that failed (the Station
+did not answer, or answered with an error) is tried again the next time
+the section is opened. It needs the same `station_status_read` as the
+panel.
+
+The section shows a table with one row per UTC day, newest first: the day
+(`YYYY-MM-DD`), the placed time and the answered time, in the same `Xm Ys`
+format as the row above. A day with no metered call reads `0m 0s`. With no
+ledger (`airtime` is `null`) it reads "not metered (the link has no state
+database here)", never a table of zeros. When the ledger can't be read
+(`airtime_error` is set) it reads "Unknown: the airtime ledger could not be
+read.", a fixed text: the route's error text is not shown. A failed read
+says "Could not read the last 7 days; open again to retry." Every value is
+set as text. Test: `the_link_panel_shows_the_last_7_days_of_airtime` in
+`src/web_ui.rs`.
 
 ### Watch mode and navigation collapse (SW-17)
 

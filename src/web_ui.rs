@@ -1020,6 +1020,140 @@ process.stdout.write(JSON.stringify(out));
         );
     }
 
+    /// Station #761: the link panel's "Last 7 days", closed by default. It
+    /// reads /api/v1/link/airtime?days=7 once, however often it is opened
+    /// or a refresh reopens it; a failed read is tried again on the next
+    /// opening. Rows are newest day first in the "Xm Ys" format; no ledger
+    /// says "not metered" and an unreadable one a fixed text, never the
+    /// error string. Each value is a text node.
+    #[test]
+    fn the_link_panel_shows_the_last_7_days_of_airtime() {
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+function DomNode() {}
+function make(tag) {
+  return Object.assign(Object.create(DomNode.prototype), { tag, attrs: {}, children: [], className: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    append(...c) { this.children.push(...c); } });
+}
+function text(n) { return n.t !== undefined ? n.t : n.children.map(text).join(""); }
+function find(n, key) {
+  if (!n || !n.children) return null;
+  if (n.attrs && n.attrs["data-key"] === key) return n;
+  for (const c of n.children) { const f = find(c, key); if (f) return f; }
+  return null;
+}
+function all(n, tag) { return !n || !n.children ? [] : (n.tag === tag ? [n] : []).concat(...n.children.map((c) => all(c, tag))); }
+function textOnly(n) { return n.t !== undefined || (n.children.length > 0 && n.children.every(textOnly)); }
+const fetched = [];
+let answer = null;
+const ctx = {
+  document: { getElementById() { return make("x"); }, addEventListener() {}, createElement: make,
+    createTextNode(t) { return { t }; }, body: { classList: { toggle() {} } } },
+  sessionStorage: { getItem() { return "tok"; }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, window: { addEventListener() {} }, setInterval() {},
+  setTimeout() { return 0; }, clearTimeout() {}, AbortController: class { constructor() { this.signal = {}; } abort() {} },
+  fetch(route, opts) { fetched.push([route, opts.headers.Authorization]); return answer(); }, console,
+};
+ctx.Node = DomNode;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const ok = (route, data) => ({ route, status: 200, data });
+const now = 1700000600;
+const reads = { health: ok("/api/v1/health", { status: "ok" }), station: ok("/api/v1/station", { created_at_unix: now - 86400 }),
+  link: ok("/api/v1/link", { radio: {}, note: "n", airtime: null }), queue: ok("/api/v1/queues/outbound", { entries: [] }),
+  history: ok("/api/v1/queues/outbound/history", { jobs: [] }), observer: ok("/api/v1/queues/outbound/observer", null),
+  storage: ok("/api/v1/security/storage", { production_storage_ready: true }) };
+const week = () => find(ctx.renderOverview(reads, now).find((n) => n.attrs && n.attrs["data-key"] === "panel-OCP link"), "airtime-week");
+const body = (d) => d.children[1];
+const show = (d) => {
+  const b = body(d);
+  return { key: b.attrs["data-key"], text: text(b), textOnly: textOnly(b),
+    rows: all(b, "tr").slice(1).map((r) => r.children.map(text)), head: all(b, "th").map(text) };
+};
+const reply = (status, data) => () => Promise.resolve({ ok: status === 200, status, json: () => Promise.resolve(data) });
+(async () => {
+  const out = {};
+  const d0 = week();
+  out.closed = { open: d0.open === true, summary: text(d0.children[0]), body: show(d0), fetched: fetched.length };
+  // A failed read: says so, and the next opening reads again.
+  answer = reply(503, null);
+  d0.open = true; d0.ontoggle();
+  await new Promise((r) => setImmediate(r));
+  out.failed = show(week());
+  // The ledger, out of order on purpose; opened twice and reopened by a
+  // refresh: one more read only.
+  answer = reply(200, { days: 7, airtime: [
+    { utc_day: 19674, placed_s: 0, answered_s: 0 },
+    { utc_day: 19675, placed_s: 125, answered_s: 59 },
+    { utc_day: 19673, placed_s: 3600, answered_s: 1 } ] });
+  const d1 = week(); d1.open = true; d1.ontoggle(); d1.ontoggle();
+  await new Promise((r) => setImmediate(r));
+  const d2 = week(); d2.open = true; d2.ontoggle();
+  await new Promise((r) => setImmediate(r));
+  out.fetched = fetched;
+  out.table = show(week());
+  // The other ledger states, as the read gives them.
+  for (const [name, data] of [["off", { days: 7, airtime: null }],
+      ["error", { days: 7, airtime: null, airtime_error: "unknown: <b>ledger</b> at /var/lib/x" }]]) {
+    vm.runInContext("airtimeWeek.res = " + JSON.stringify({ route: "r", status: 200, data }), ctx);
+    out[name] = show(week());
+  }
+  process.stdout.write(JSON.stringify(out));
+})();
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        assert_eq!(out["closed"]["open"], false, "{out}");
+        assert_eq!(out["closed"]["summary"], "Last 7 days");
+        assert_eq!(out["closed"]["body"]["text"], "Loading…");
+        assert_eq!(out["closed"]["fetched"], 0, "nothing read while closed");
+        assert_eq!(
+            out["failed"]["text"],
+            "Could not read the last 7 days; open again to retry."
+        );
+        // One failed read, then one good read for three openings.
+        assert_eq!(
+            out["fetched"],
+            serde_json::json!([
+                ["/api/v1/link/airtime?days=7", "Bearer tok"],
+                ["/api/v1/link/airtime?days=7", "Bearer tok"]
+            ])
+        );
+        let table = &out["table"];
+        assert_eq!(table["key"], "airtime-week-table");
+        assert_eq!(
+            table["head"],
+            serde_json::json!(["UTC day", "Placed", "Answered"])
+        );
+        assert_eq!(
+            table["rows"],
+            serde_json::json!([
+                ["2023-11-14", "2m 5s", "0m 59s"],
+                ["2023-11-13", "0m 0s", "0m 0s"],
+                ["2023-11-12", "60m 0s", "0m 1s"]
+            ])
+        );
+        assert_eq!(
+            out["off"]["text"],
+            "not metered (the link has no state database here)"
+        );
+        assert_eq!(
+            out["error"]["text"],
+            "Unknown: the airtime ledger could not be read."
+        );
+        for k in ["closed", "failed", "table", "off", "error"] {
+            let v = if k == "closed" {
+                &out[k]["body"]
+            } else {
+                &out[k]
+            };
+            assert_eq!(v["textOnly"], true, "{k}");
+        }
+    }
+
     /// SW-13: runs replaceView and paint in Node against a small DOM stub.
     /// A refresh puts focus back on the element with the same data-key
     /// (the new node, with preventScroll), keeps open <details>, panel

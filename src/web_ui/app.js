@@ -31,6 +31,7 @@ const ROUTES = {
   health: "/api/v1/health",
   station: "/api/v1/station",
   link: "/api/v1/link",
+  airtimeWeek: "/api/v1/link/airtime?days=7",
   queue: "/api/v1/queues/outbound",
   history: "/api/v1/queues/outbound/history",
   observer: "/api/v1/queues/outbound/observer",
@@ -271,6 +272,61 @@ function airtimeText(link) {
   return t("placed {0}, answered {1}", minSec(a.placed_s), minSec(a.answered_s));
 }
 
+// The link panel's "Last 7 days" (station #761): closed by default, it
+// reads /api/v1/link/airtime?days=7 once, the first time it is opened in a
+// session. A failed read is tried again the next time it is opened. The
+// read is kept here, outside the 10-second refresh, which redraws from it.
+const airtimeWeek = { session: null, res: null, loading: false };
+
+function airtimeWeekRes() {
+  return airtimeWeek.session === state.session ? airtimeWeek.res : null;
+}
+
+async function loadAirtimeWeek() {
+  const session = state.session;
+  const had = airtimeWeekRes();
+  if ((had && had.data) || (airtimeWeek.loading && airtimeWeek.session === session)) return;
+  Object.assign(airtimeWeek, { session, res: null, loading: true });
+  const res = await getJson(ROUTES.airtimeWeek, true);
+  if (airtimeWeek.session !== session) return;
+  Object.assign(airtimeWeek, { res, loading: false });
+  if (state.last) paint("overview", () => renderOverview(state.last.d, state.last.now));
+}
+
+// One UTC day number (unix / 86400) as YYYY-MM-DD.
+function utcDate(day) {
+  return new Date(Number(day) * 86400000).toISOString().slice(0, 10);
+}
+
+// What the "Last 7 days" section shows for a read: a table, newest day
+// first; "not metered" with no ledger (never a row of zeros); a fixed text
+// when the ledger can't be read or the read failed (never the error text).
+function airtimeWeekBody(res) {
+  if (!res) return el("p", { "data-key": "airtime-week-loading" }, t("Loading…"));
+  if (!res.data) return el("p", { class: "note", "data-key": "airtime-week-failed" }, t("Could not read the last 7 days; open again to retry."));
+  if (res.data.airtime_error) return el("p", { class: "note", "data-key": "airtime-week-error" }, t("Unknown: the airtime ledger could not be read."));
+  const days = res.data.airtime;
+  if (!Array.isArray(days)) return el("p", { "data-key": "airtime-week-off" }, t("not metered (the link has no state database here)"));
+  const sorted = days.slice().sort((a, b) => b.utc_day - a.utc_day);
+  return el("table", { "data-key": "airtime-week-table" },
+    el("caption", {}, t("Newest day first")),
+    el("thead", {}, el("tr", {}, el("th", {}, t("UTC day")), el("th", {}, t("Placed")), el("th", {}, t("Answered")))),
+    el("tbody", {}, ...sorted.map((d) => el("tr", {},
+      el("td", {}, utcDate(d.utc_day)), el("td", {}, minSec(d.placed_s)), el("td", {}, minSec(d.answered_s))))));
+}
+
+function airtimeWeekDetails() {
+  const details = el("details", { "data-key": "airtime-week" },
+    el("summary", { "data-key": "airtime-week-summary" }, t("Last 7 days")),
+    airtimeWeekBody(airtimeWeekRes()));
+  // A property, not addEventListener: it fires when the operator opens it
+  // and when a refresh reopens it; loadAirtimeWeek reads at most once.
+  details.ontoggle = () => {
+    if (details.open) loadAirtimeWeek();
+  };
+  return details;
+}
+
 // Whole seconds as "Xm Ys".
 function minSec(s) {
   const n = Math.max(0, Math.floor(Number(s) || 0));
@@ -313,6 +369,7 @@ function renderOverview(d, now) {
       rows(kinds.map(([name, k]) => [name, k && k.file_present ? t("{0} records, latest {1}", k.records, age(k.latest_record_at_unix, now)) : t("no file")])
         .concat([[t("Airtime today (UTC)"), airtimeText(l)]])),
       l.airtime_error ? el("p", { class: "note", "data-key": "airtime-error" }, l.airtime_error) : null,
+      airtimeWeekDetails(),
       el("p", { class: "note" }, l.note),
       l.warnings && l.warnings.length ? el("ul", { class: "warn" }, ...l.warnings.map((w) => el("li", {}, w))) : null,
       el("details", { "data-key": "ocp-not-available" }, el("summary", { "data-key": "ocp-not-available-summary" }, t("Not available yet")), el("ul", {}, ...(l.not_available || []).map((g) => el("li", {}, g))))));
