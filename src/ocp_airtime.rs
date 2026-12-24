@@ -275,13 +275,34 @@ impl AirtimeLedger {
         kind: Airtime,
         spent: Duration,
     ) -> Result<Metered, String> {
-        let parts = split_by_utc_day(end_unix_ms, spent);
+        self.add_parts(end_unix_ms, kind, &split_by_utc_day(end_unix_ms, spent))
+    }
+
+    /// Add measured TX already split per UTC day it was keyed on (station
+    /// #755): each `(day, part)` on that day, on the `kind` side, in one
+    /// transaction saved before returning, and give the totals of the day
+    /// the call ended in (`end_unix_ms`).
+    pub fn add_days(
+        &self,
+        end_unix_ms: i64,
+        kind: Airtime,
+        days: &[(i64, Duration)],
+    ) -> Result<Metered, String> {
+        self.add_parts(end_unix_ms, kind, days)
+    }
+
+    fn add_parts(
+        &self,
+        end_unix_ms: i64,
+        kind: Airtime,
+        parts: &[(i64, Duration)],
+    ) -> Result<Metered, String> {
         let today = end_unix_ms.div_euclid(DAY_MS);
         let mut tx = self
             .connection
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
-        for (day, part) in &parts {
+        for (day, part) in parts {
             add_in(&tx, *day, kind, *part)?;
         }
         let mut pruned = false;
@@ -835,6 +856,50 @@ mod tests {
                 (20_000, Duration::from_millis(1000)),
             ]
         );
+    }
+
+    /// Station #755: measured TX goes on the day it was keyed on, not
+    /// back from the call's end. A call that ended 5 minutes after
+    /// midnight, with 120 s keyed before it and 30 s after: `add_ending`
+    /// would put all 150 s on the new day.
+    #[test]
+    fn add_days_charges_each_day_what_was_keyed_on_it() {
+        let l = AirtimeLedger::with_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let midnight = 20_000 * DAY_MS;
+        let t = l
+            .add_days(
+                midnight + 300_000,
+                Airtime::Placed,
+                &[(19_999, secs(120)), (20_000, secs(30))],
+            )
+            .unwrap();
+        assert_eq!(
+            t.today.placed,
+            secs(30),
+            "the totals of the day it ended in"
+        );
+        assert_eq!(l.day(19_999).unwrap().placed, secs(120));
+        assert_eq!(l.day(19_999).unwrap().answered, Duration::ZERO);
+        // Nothing keyed: the day it ended in still gets its totals back.
+        let t = l
+            .add_days(midnight + 400_000, Airtime::Answered, &[])
+            .unwrap();
+        assert_eq!(
+            (t.today.placed, t.today.answered),
+            (secs(30), Duration::ZERO)
+        );
+    }
+
+    /// `add_days` prunes on a new day's first addition, as `add_ending`.
+    #[test]
+    fn add_days_prunes_on_a_new_day() {
+        let l = AirtimeLedger::with_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let today: i64 = 20_500;
+        add_in(&l.connection, today - 401, Airtime::Placed, secs(5)).unwrap();
+        l.add_days(today * DAY_MS + 10, Airtime::Placed, &[(today, secs(1))])
+            .unwrap();
+        assert_eq!(l.day(today - 401).unwrap().placed, Duration::ZERO, "pruned");
+        assert_eq!(l.day(today).unwrap().placed, secs(1));
     }
 
     #[test]
