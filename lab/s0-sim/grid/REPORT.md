@@ -79,7 +79,7 @@ Presence alone takes N × 3.7 s per period on one shared channel (analytic):
 | 1500 s | 1.2 % | 2.5 % | 4.9 % | 9.9 % |
 | 3600 s | 0.5 % | 1.0 % | 2.1 % | 4.1 % |
 
-Each join with a query adds about N answers, plus queries and repeats. At 40 that is about 150 to 200 s of air. Measured in the MODEL over the 35 min around one join at 40 Stations (presence every 1500 s), grid traffic took **22 %** of the air.
+Each join with a query adds about N answers, plus queries and repeats. At 40 that is about **257 s** of air (MODEL mean, p95 292 s, good; about 70 frames over 3 rounds). Measured in the MODEL over the 35 min around one join at 40 Stations (presence every 1500 s), grid traffic took **22 %** of the air.
 
 So at 40, presence needs a period of at least 1480 s to stay under 10 %. That period is too slow for passive discovery (AC 1), and the queries that make discovery fast push the total back over 10 % whenever a Station joins.
 
@@ -125,7 +125,7 @@ Compared with broadcast:
 | | Broadcast grid (MODEL, 40, good) | Addressed-only (Mercury cost × 40) |
 |---|---|---|
 | Learn about 40 Stations | 556 s mean; 86.5 % of runs in 10 min | about 40 × 29 s ≈ 19 min, if all are there |
-| Air per sweep | about 150 to 200 s | about 40 × 30 s ≈ 20 min |
+| Air per sweep | about 257 s (MODEL mean, p95 292 s) | about 40 × 30 s ≈ 20 min |
 | Cost of a Station that's gone | none | 215 s and 74 s of air each |
 | Hidden Stations | collide, 97.8 % with 3 retries at 3 senders | the ARQ session handles it |
 
