@@ -40,8 +40,10 @@ const DB_RECORD = "current";
 // entry per code ("pending:" + code), so the same code with the same key can
 // finish it, and two tabs pairing with two codes never touch each other's key.
 const DB_PENDING = "pending:";
-// A pending key is only good while its code is: 5 minutes (src/devices.rs).
-const PENDING_MS = 5 * 60 * 1000;
+// A pending key is only good while its code is. A code lives 5 minutes by
+// default and at most PAIRING_CODE_SECONDS_MAX (src/devices.rs), so the key
+// is kept that long (Codex P2 on #785).
+const PENDING_MS = 60 * 60 * 1000;
 // Must match TOKEN_DOMAIN in src/devices.rs.
 const TOKEN_DOMAIN = "oceanmail-station-device-token-v1\0";
 // Crockford base32 without I, L, O, U; ten symbols (src/devices.rs).

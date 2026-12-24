@@ -203,6 +203,23 @@ mod tests {
         assert!(!APP_JS.contains("document.cookie"));
     }
 
+    /// Codex P2 on #785: the page keeps a pending key as long as the
+    /// longest code the Station may make, so a lost answer can be resumed.
+    #[test]
+    fn a_pending_key_outlives_the_longest_code() {
+        let line = APP_JS
+            .lines()
+            .find(|l| l.starts_with("const PENDING_MS = "))
+            .expect("PENDING_MS");
+        let ms: i64 = line
+            .trim_start_matches("const PENDING_MS = ")
+            .trim_end_matches(';')
+            .split('*')
+            .map(|n| n.trim().parse::<i64>().unwrap())
+            .product();
+        assert_eq!(ms, crate::devices::PAIRING_CODE_SECONDS_MAX * 1000);
+    }
+
     #[test]
     fn signed_message_domain_matches_the_station() {
         // devices.rs: TOKEN_DOMAIN = b"oceanmail-station-device-token-v1\0".
@@ -1123,13 +1140,20 @@ async function submit() {
     currentKept: data.get("current") === before,
     stored: [...data.keys()].sort(),
   };
-  // 5. A pending key older than the code's 5 minutes is not used again.
+  // 5. A pending key older than the longest code (an hour, #785) is not
+  // used again; at 59 minutes it still is.
   answers = [[500, {}]];
   calls.length = 0;
   $("code").value = "abcde-12345";
   await ctx.pair({ preventDefault() {} });
   const kept = data.get("pending:ABCDE12345");
-  kept.savedAt -= 6 * 60 * 1000;
+  kept.savedAt -= 59 * 60 * 1000;
+  const keptKey = pairCalls()[0].body.public_key;
+  answers = [[500, {}]];
+  calls.length = 0;
+  await ctx.pair({ preventDefault() {} });
+  out.notStale = { first: keptKey, second: pairCalls()[0].body.public_key };
+  data.get("pending:ABCDE12345").savedAt -= 2 * 60 * 1000;
   const staleKey = pairCalls()[0].body.public_key;
   answers = [[500, {}]];
   calls.length = 0;
@@ -1237,7 +1261,10 @@ async function submit() {
             "{out}"
         );
 
-        // A pending key past the code's lifetime is replaced, not reused.
+        // A pending key within the longest code's lifetime is reused.
+        let kept = &out["notStale"];
+        assert_eq!(kept["first"], kept["second"], "{out}");
+        // A pending key past it is replaced, not reused.
         let st = &out["stale"];
         assert_ne!(st["first"], st["second"], "{out}");
         assert_eq!(st["fresh"], true);

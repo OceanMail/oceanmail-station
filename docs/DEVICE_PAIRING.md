@@ -37,7 +37,11 @@ sets, or refuses it.
      (404 once used, cancelled or expired).
    Both take the same callers as the create route: the display on loopback
    without sign-in, or an admin device. On the TLS LAN listener a request
-   without sign-in is refused (401).
+   without sign-in is refused (401). Do not put a proxy in front of the
+   plain loopback listener (`OCEANMAIL_BIND`): a request there without a
+   token counts as the Station's own display. That grants nothing without an
+   admin's approval, but it could fill the pending codes and waiting devices
+   and so hold up pairing until an admin refuses the extra devices.
    A code also vanishes on too many wrong entries (see "Rules").
 2. **Pair.** The device generates an Ed25519 key pair and sends
    `POST /api/v1/devices/pair` `{"code", "public_key" (64 hex), "label"}`.
@@ -69,7 +73,8 @@ sets, or refuses it.
    - `DELETE /api/v1/pairing/request`: withdraw; the pairing is removed.
    A device not approved within 7 days of pairing
    (`OCEANMAIL_PAIRING_WAIT_DAYS`, 1 to 90) can no longer log in and is
-   removed (`device_waiting_expired`). Once approved, these routes refuse
+   removed (`device_waiting_expired`): when it next pairs, is listed by
+   `GET /api/v1/devices/waiting` or is approved. Once approved, these routes refuse
    it (401).
 4. **Approve.** An admin lists the waiting devices, sets each one's
    permissions and approves or refuses it (see "Admin routes"), all in one

@@ -42,6 +42,10 @@ use subtle::ConstantTimeEq;
 pub const ACCESS_TOKEN_SECONDS: i64 = 3600;
 /// Default lifetime of a pairing code (`OCEANMAIL_PAIRING_CODE_SECONDS`).
 pub const PAIRING_CODE_SECONDS: i64 = 300;
+/// The longest `OCEANMAIL_PAIRING_CODE_SECONDS` may set. The pairing page
+/// keeps a key saved for a code this long (`PENDING_MS` in
+/// `pairing_ui/app.js`), so a lost answer can still be resumed.
+pub const PAIRING_CODE_SECONDS_MAX: i64 = 3600;
 /// Default days a paired device may wait for approval before it is removed
 /// (`OCEANMAIL_PAIRING_WAIT_DAYS`).
 pub const PAIRING_WAIT_DAYS: i64 = 7;
@@ -196,7 +200,7 @@ impl PairingLimits {
                 "OCEANMAIL_PAIRING_CODE_SECONDS",
                 code_seconds,
                 60,
-                3600,
+                PAIRING_CODE_SECONDS_MAX,
                 PAIRING_CODE_SECONDS,
             )?,
             waiting_seconds: bounded(
@@ -1131,6 +1135,9 @@ impl DeviceRegistry {
                 .map_err(|_| PairError::Storage)?;
             return Err(PairError::Rejected);
         };
+        // Remove devices past their waiting time first: one of them may hold
+        // this key, and it must not block pairing again (Codex P2 on #785).
+        sweep_waiting(&tx, self.limits, now).map_err(|_| PairError::Storage)?;
         let duplicate: bool = tx
             .query_row(
                 "SELECT 1 FROM paired_devices WHERE public_key_hex = ?1",
@@ -1145,7 +1152,6 @@ impl DeviceRegistry {
         }
         // A new device waits for approval; cap how many may wait. A full
         // queue leaves the code usable once an admin has caught up.
-        sweep_waiting(&tx, self.limits, now).map_err(|_| PairError::Storage)?;
         let waiting: u32 = tx
             .query_row(
                 "SELECT COUNT(*) FROM paired_devices\n\
@@ -1970,6 +1976,32 @@ mod tests {
         assert!(list_waiting_devices(&db, limits, end).unwrap().is_empty());
         assert!(load_device(&db, &d.device_id).unwrap().is_none());
         assert_eq!(events(&db, "device_waiting_expired"), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Codex P2 on #785: a device past its waiting time does not block its
+    /// key from pairing again, even if nothing has swept it yet.
+    #[test]
+    fn a_key_whose_wait_ran_out_can_pair_again() {
+        let (root, db, reg) = setup();
+        let old = waiting_pair(&reg, &db, 1, "a", 100);
+        let end = 100 + reg.limits().waiting_seconds;
+        let again = waiting_pair(&reg, &db, 1, "a again", end);
+        assert_ne!(again.device_id, old.device_id);
+        assert!(again.waiting());
+        assert!(load_device(&db, &old.device_id).unwrap().is_none());
+        // Still within its time, the same key is a duplicate.
+        let code = create_pairing_code(&db, "t", end, reg.limits()).unwrap();
+        assert_eq!(
+            reg.pair(
+                PairOrigin::IN_PROCESS,
+                &code.code,
+                &pub_hex(&key(1)),
+                "b",
+                end + 1
+            ),
+            Err(PairError::Invalid)
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
