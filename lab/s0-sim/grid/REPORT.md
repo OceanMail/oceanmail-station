@@ -62,7 +62,7 @@ Each passive run took one presence period, as expected. Each active run was done
 | MODEL, good, mean / p95 time to hear all | 31.8 s | 67 s | 71 / 128 s | 144 / 224 s | 309 / 416 s | 556 / 595 s, 86.5 % of runs meet |
 | MODEL, poor, mean / p95 | | | 96 / 170 s | 192 / 285 s | 395 / 520 s | 34.5 % of runs meet |
 
-Every Mercury run heard all answers, in 1 to 4 queries. At 4 to 6 Stations the MODEL is a little slower than Mercury (MODEL 67 s mean at 4, Mercury 44 to 114 s), so it does not flatter the larger sizes.
+Every Mercury run heard all answers, in 1 to 4 queries. At 4 Stations the MODEL mean (67 s) is close to the Mercury mean (62 s over 5 runs, 44 to 114 s).
 
 Time grows linearly with N, because the answers queue for one channel at 3.7 s each plus slot spacing. At 40, the answers alone fill 148 s of air, and every lost answer costs another round.
 
