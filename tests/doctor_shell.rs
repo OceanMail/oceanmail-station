@@ -624,6 +624,37 @@ fn station_db_reads_the_environment_systemd_gives_the_service() {
         .0,
         "/srv/my db.db"
     );
+    // systemctl escapes `"`, `\`, `` ` `` and `$` with a backslash inside
+    // the quotes (shell_maybe_quote): each comes back as the service gets
+    // it (Codex P2 on #771).
+    for (name, shown, value) in [
+        (
+            "sdb-esc-quote",
+            r#""OCEANMAIL_STATE_DB=/srv/boat \"A\"/station.db""#,
+            r#"/srv/boat "A"/station.db"#,
+        ),
+        (
+            "sdb-esc-backslash",
+            r#""OCEANMAIL_STATE_DB=/srv/a\\b.db""#,
+            r"/srv/a\b.db",
+        ),
+        (
+            "sdb-esc-dollar",
+            r#"OCEANMAIL_BIND=127.0.0.1:8080 "OCEANMAIL_STATE_DB=/srv/\$x \`y\`.db""#,
+            "/srv/$x `y`.db",
+        ),
+        (
+            "sdb-esc-glob",
+            r#""OCEANMAIL_STATE_DB=/srv/db*.db" OCEANMAIL_BIND=127.0.0.1:8080"#,
+            "/srv/db*.db",
+        ),
+    ] {
+        assert_eq!(
+            station_db(name, None, Some(("loaded", shown))).0,
+            value,
+            "{name}"
+        );
+    }
     // A file setting wins over a drop-in, with the file's quote and blank
     // stripping (#748), and systemctl is not asked.
     assert_eq!(
