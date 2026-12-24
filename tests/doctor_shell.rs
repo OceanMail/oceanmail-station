@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Unit tests for the pure shell helpers of `oceanmail-station-doctor`
-//! (station #711): `state_db()`, `enqueue_limit()` and (station #733)
-//! `state_check_report()`. Each helper is cut
+//! (station #711): `state_db()`, `enqueue_limit()`, (station #733)
+//! `state_check_report()` and (station #739, #762) `station_db()` with
+//! `db_mismatch()`. Each helper is cut
 //! from the script itself, so the test cannot drift from a copy, and run
 //! with `/bin/sh` on a temporary defaults file. No root, no network, no
 //! packaged install.
@@ -417,12 +418,14 @@ fn db_mismatch(test: &str, ocp: &str, station: Option<&str>) -> (String, i32) {
         function("station_db"),
         function("db_mismatch")
     );
+    // No systemctl, so the result is the same on a host with systemd.
     let out = Command::new(SH)
         .arg("-c")
         .arg(&script)
         .arg(SH)
         .arg(&ocp_path)
         .arg(&station_path)
+        .env("PATH", tools(&dir, None))
         .output()
         .expect("run /bin/sh");
     let _ = std::fs::remove_dir_all(&dir);
@@ -503,5 +506,199 @@ fn db_mismatch_warns_only_when_the_link_and_the_station_use_two_databases() {
     assert_eq!(
         db_mismatch("dbm-unbalanced", "OCP_OPTS='--state-db \"/a.db'\n", None).1,
         2
+    );
+}
+
+/// A `bin` directory in `dir` for `PATH`: the tools the helpers use, linked
+/// from the host, and with `systemctl` set, a stub `systemctl` that
+/// answers `show -p LoadState --value UNIT` and `show -p Environment
+/// --value UNIT` with `(load_state, environment)` for any unit and records
+/// the unit it was asked about in `dir/unit` (station #762).
+fn tools(dir: &Path, systemctl: Option<(&str, &str)>) -> PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["sed", "tail", "grep", "xargs", "printf", "awk", "realpath"] {
+        let host = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|d| Path::new(d).join(tool))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| panic!("{tool} not found in /usr/bin or /bin"));
+        std::os::unix::fs::symlink(host, bin.join(tool)).unwrap();
+    }
+    if let Some((load, env)) = systemctl {
+        let stub = bin.join("systemctl");
+        let quote = |v: &str| format!("'{}'", v.replace('\'', "'\\''"));
+        std::fs::write(
+            &stub,
+            format!(
+                "#!{SH}\n\
+                 [ \"$1 $2 $4\" = \"show -p --value\" ] || exit 1\n\
+                 printf '%s' \"$5\" > {unit}\n\
+                 case \"$3\" in\n\
+                 LoadState) printf '%s\\n' {load} ;;\n\
+                 Environment) printf '%s\\n' {env} ;;\n\
+                 *) exit 1 ;;\n\
+                 esac\n",
+                unit = quote(dir.join("unit").to_str().unwrap()),
+                load = quote(load),
+                env = quote(env),
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+/// `station_db` on a settings file holding `file` (`None`: no file), with
+/// `systemctl` as in [`tools`] (`None`: not installed). Its output and the
+/// unit the stub was asked about, if any.
+fn station_db(test: &str, file: Option<&str>, systemctl: Option<(&str, &str)>) -> (String, String) {
+    let dir = std::env::temp_dir().join(format!(
+        "oceanmail-doctor-shell-{test}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("oceanmail-station");
+    if let Some(text) = file {
+        std::fs::write(&settings, text).unwrap();
+    }
+    let script = format!("{}station_db \"$@\"\n", function("station_db"));
+    let out = Command::new(SH)
+        .arg("-c")
+        .arg(&script)
+        .arg(SH)
+        .arg(&settings)
+        .env("PATH", tools(&dir, systemctl))
+        .output()
+        .expect("run /bin/sh");
+    assert!(out.status.success(), "{test}: {out:?}");
+    let unit = std::fs::read_to_string(dir.join("unit")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    (String::from_utf8(out.stdout).unwrap(), unit)
+}
+
+/// Station #762: `station_db` takes the database the service really gets,
+/// with a drop-in's `Environment=` read through `systemctl show`.
+#[test]
+fn station_db_reads_the_environment_systemd_gives_the_service() {
+    if !have_sh() {
+        return;
+    }
+    let packaged = "/var/lib/oceanmail-station/station.db";
+    let unit_env = |db: &str| format!("OCEANMAIL_BIND=127.0.0.1:8080 OCEANMAIL_STATE_DB={db}");
+    // A drop-in value and no file setting: the drop-in's value, asked of
+    // the Station's unit.
+    assert_eq!(
+        station_db(
+            "sdb-dropin",
+            Some("OCEANMAIL_BIND=0.0.0.0:8080\n"),
+            Some(("loaded", &unit_env("/srv/dropin.db")))
+        ),
+        ("/srv/dropin.db".into(), "oceanmail-station.service".into())
+    );
+    // No file at all: the same.
+    assert_eq!(
+        station_db(
+            "sdb-dropin-nofile",
+            None,
+            Some(("loaded", &unit_env("/srv/dropin.db")))
+        )
+        .0,
+        "/srv/dropin.db"
+    );
+    // Later assignments win (a drop-in after the unit's own line), and one
+    // that systemctl quotes for its blank is one word, quotes removed.
+    assert_eq!(
+        station_db(
+            "sdb-dropin-last",
+            None,
+            Some((
+                "loaded",
+                "OCEANMAIL_STATE_DB=/var/lib/oceanmail-station/station.db \
+                 \"OCEANMAIL_STATE_DB=/srv/my db.db\""
+            ))
+        )
+        .0,
+        "/srv/my db.db"
+    );
+    // systemctl escapes `"`, `\`, `` ` `` and `$` with a backslash inside
+    // the quotes (shell_maybe_quote): each comes back as the service gets
+    // it (Codex P2 on #771).
+    for (name, shown, value) in [
+        (
+            "sdb-esc-quote",
+            r#""OCEANMAIL_STATE_DB=/srv/boat \"A\"/station.db""#,
+            r#"/srv/boat "A"/station.db"#,
+        ),
+        (
+            "sdb-esc-backslash",
+            r#""OCEANMAIL_STATE_DB=/srv/a\\b.db""#,
+            r"/srv/a\b.db",
+        ),
+        (
+            "sdb-esc-dollar",
+            r#"OCEANMAIL_BIND=127.0.0.1:8080 "OCEANMAIL_STATE_DB=/srv/\$x \`y\`.db""#,
+            "/srv/$x `y`.db",
+        ),
+        (
+            "sdb-esc-glob",
+            r#""OCEANMAIL_STATE_DB=/srv/db*.db" OCEANMAIL_BIND=127.0.0.1:8080"#,
+            "/srv/db*.db",
+        ),
+    ] {
+        assert_eq!(
+            station_db(name, None, Some(("loaded", shown))).0,
+            value,
+            "{name}"
+        );
+    }
+    // A file setting wins over a drop-in, with the file's quote and blank
+    // stripping (#748), and systemctl is not asked.
+    assert_eq!(
+        station_db(
+            "sdb-file-wins",
+            Some("OCEANMAIL_STATE_DB= \"/srv/file.db\" \n"),
+            Some(("loaded", &unit_env("/srv/dropin.db")))
+        ),
+        ("/srv/file.db".into(), String::new())
+    );
+    // An empty file setting still overrides the drop-in: the unit's default.
+    assert_eq!(
+        station_db(
+            "sdb-file-empty",
+            Some("OCEANMAIL_STATE_DB=\n"),
+            Some(("loaded", &unit_env("/srv/dropin.db")))
+        )
+        .0,
+        packaged
+    );
+    // No systemctl: the #748 behaviour, the file's value or the default.
+    assert_eq!(
+        station_db("sdb-none", Some("OCEANMAIL_STATE_DB=/srv/file.db\n"), None).0,
+        "/srv/file.db"
+    );
+    assert_eq!(station_db("sdb-none-unset", None, None).0, packaged);
+    // An unknown unit: systemctl shows an empty Environment and not-found;
+    // the default, not that empty environment.
+    assert_eq!(
+        station_db(
+            "sdb-unknown",
+            Some("OCEANMAIL_BIND=0.0.0.0:8080\n"),
+            Some(("not-found", ""))
+        ),
+        (packaged.into(), "oceanmail-station.service".into())
+    );
+    // A loaded unit whose environment does not set it: the default.
+    assert_eq!(
+        station_db(
+            "sdb-loaded-unset",
+            None,
+            Some(("loaded", "OCEANMAIL_BIND=127.0.0.1:8080"))
+        )
+        .0,
+        packaged
     );
 }
