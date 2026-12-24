@@ -57,10 +57,12 @@ Each passive run took one presence period, as expected. Each active run was done
 
 | | 2 | 4 | 5 | 10 | 20 | 40 |
 |---|---|---|---|---|---|---|
-| Mercury, good, all heard after | 12.4 to 52.7 s (3 seeds) | 44.2 s (seed 1); 45 to 77 s in early runs | 63.5 s (6 Stations, seed 1) | | | |
-| Mercury, poor, all heard after | 52.8 s (seed 1) | 44.2 s (seed 1) | | | | |
+| Mercury, good, all heard after (per seed) | 52.7, 12.4, 34.9 s | 44.2, 54.1 s | 63.5, 73.2, 73.1 s (6 Stations) | | | |
+| Mercury, poor, all heard after (per seed) | 52.8, 12.5, 34.8 s | 44.2, 113.5, 53.8 s | 100.6, 73.3, 73.1 s (6 Stations) | | | |
 | MODEL, good, mean / p95 time to hear all | 31.8 s | 67 s | 71 / 128 s | 144 / 224 s | 309 / 416 s | 556 / 595 s, 86.5 % of runs meet |
 | MODEL, poor, mean / p95 | | | 96 / 170 s | 192 / 285 s | 395 / 520 s | 34.5 % of runs meet |
+
+Every Mercury run heard all answers, in 1 to 4 queries. At 4 to 6 Stations the MODEL is a little slower than Mercury (MODEL 67 s mean at 4, Mercury 44 to 114 s), so it does not flatter the larger sizes.
 
 Time grows linearly with N, because the answers queue for one channel at 3.7 s each plus slot spacing. At 40, the answers alone fill 148 s of air, and every lost answer costs another round.
 
