@@ -196,6 +196,21 @@ fn valid_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_-.:".contains(&c))
 }
 
+/// The one `Authorization: Bearer <64 hex>` token of a request.
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Result<[u8; 32], AuthError> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next().ok_or(AuthError::Unauthorized)?;
+    if values.next().is_some() {
+        return Err(AuthError::Unauthorized);
+    }
+    let value = value.to_str().map_err(|_| AuthError::Unauthorized)?;
+    let (scheme, token) = value.split_once(' ').ok_or(AuthError::Unauthorized)?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return Err(AuthError::Unauthorized);
+    }
+    token_bytes(token).ok_or(AuthError::Unauthorized)
+}
+
 fn token_bytes(value: &str) -> Option<[u8; 32]> {
     if value.len() != 64
         || !value
@@ -323,17 +338,7 @@ impl LabAuth {
     }
 
     pub fn authenticate(&self, headers: &HeaderMap, now: i64) -> Result<RequestContext, AuthError> {
-        let mut values = headers.get_all(header::AUTHORIZATION).iter();
-        let value = values.next().ok_or(AuthError::Unauthorized)?;
-        if values.next().is_some() {
-            return Err(AuthError::Unauthorized);
-        }
-        let value = value.to_str().map_err(|_| AuthError::Unauthorized)?;
-        let (scheme, token) = value.split_once(' ').ok_or(AuthError::Unauthorized)?;
-        if !scheme.eq_ignore_ascii_case("Bearer") {
-            return Err(AuthError::Unauthorized);
-        }
-        let token = token_bytes(token).ok_or(AuthError::Unauthorized)?;
+        let token = bearer_token(headers)?;
         let mut matched = None;
         // Fixed-length constant-time token comparison; scan all configured entries.
         for credential in self.credentials.iter() {

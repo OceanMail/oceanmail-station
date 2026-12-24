@@ -9,11 +9,14 @@
 //!   re-prove possession.
 //! - Every request re-reads the device row, so revocation or a permission
 //!   change takes effect on the next request, not at token expiry.
-//! - A newly paired device has no permissions unless the pairing code was
-//!   created with explicit ones. Role and device trust grant nothing.
-//!
-//! The listener is still loopback-only in this slice; the TLS LAN listener
-//! is a separate change (ADR-013 §1).
+//! - Code first, approval after (ADR-013 owner amendment 2026-12-23,
+//!   station #769). A code carries no permissions. A newly paired device is
+//!   *waiting*: it names the access it wants, and until an admin approves it
+//!   it can only read its own waiting state, change its request or cancel.
+//!   An admin sets its permissions when approving; `station_admin` only when
+//!   the admin names it. A device not approved in time is removed.
+//! - The Station's own display (the loopback listener, no sign-in) can make
+//!   codes, as can an admin device or the console.
 
 use crate::auth::{private_response, AuthError, LabAuth, RequestContext, StationPermission};
 use axum::{
@@ -37,7 +40,17 @@ use std::{
 use subtle::ConstantTimeEq;
 
 pub const ACCESS_TOKEN_SECONDS: i64 = 3600;
+/// Default lifetime of a pairing code (`OCEANMAIL_PAIRING_CODE_SECONDS`).
 pub const PAIRING_CODE_SECONDS: i64 = 300;
+/// Default days a paired device may wait for approval before it is removed
+/// (`OCEANMAIL_PAIRING_WAIT_DAYS`).
+pub const PAIRING_WAIT_DAYS: i64 = 7;
+/// Codes that may be pending (unused, unexpired, not cancelled) at once.
+pub const MAX_PENDING_PAIRING_CODES: u32 = 8;
+/// Devices that may wait for approval at once.
+pub const MAX_WAITING_DEVICES: u32 = 32;
+/// Who made a code on the Station's own display (loopback, no sign-in).
+pub const STATION_DISPLAY: &str = "station-display";
 pub const CHALLENGE_SECONDS: i64 = 60;
 /// Failed pairing attempts from one network peer within the window before
 /// that peer is refused until the window passes.
@@ -64,7 +77,9 @@ pub fn initialize_device_schema(connection: &Connection) -> rusqlite::Result<()>
              permissions_json TEXT NOT NULL,\n\
              pairing_id TEXT NOT NULL,\n\
              paired_at_unix INTEGER NOT NULL,\n\
-             revoked_at_unix INTEGER\n\
+             revoked_at_unix INTEGER,\n\
+             approved_at_unix INTEGER,\n\
+             requested_permissions_json TEXT NOT NULL DEFAULT '[]'\n\
          );\n\
          CREATE TABLE IF NOT EXISTS device_pairing_codes (\n\
              pairing_id TEXT PRIMARY KEY NOT NULL,\n\
@@ -73,7 +88,8 @@ pub fn initialize_device_schema(connection: &Connection) -> rusqlite::Result<()>
              created_by TEXT NOT NULL,\n\
              created_at_unix INTEGER NOT NULL,\n\
              expires_at_unix INTEGER NOT NULL,\n\
-             used_at_unix INTEGER\n\
+             used_at_unix INTEGER,\n\
+             cancelled_at_unix INTEGER\n\
          );\n\
          CREATE TABLE IF NOT EXISTS device_events (\n\
              event_id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
@@ -84,7 +100,151 @@ pub fn initialize_device_schema(connection: &Connection) -> rusqlite::Result<()>
              actor TEXT NOT NULL,\n\
              detail TEXT\n\
          );",
+    )?;
+    // Databases from before station #769: every device there was paired
+    // with its permissions already set, so it counts as approved.
+    add_column(
+        connection,
+        "paired_devices",
+        "approved_at_unix",
+        "ALTER TABLE paired_devices ADD COLUMN approved_at_unix INTEGER;\n\
+         UPDATE paired_devices SET approved_at_unix = paired_at_unix;",
+    )?;
+    add_column(
+        connection,
+        "paired_devices",
+        "requested_permissions_json",
+        "ALTER TABLE paired_devices ADD COLUMN requested_permissions_json TEXT NOT NULL DEFAULT '[]';",
+    )?;
+    add_column(
+        connection,
+        "device_pairing_codes",
+        "cancelled_at_unix",
+        "ALTER TABLE device_pairing_codes ADD COLUMN cancelled_at_unix INTEGER;",
     )
+}
+
+fn has_column(connection: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names.iter().any(|name| name == column))
+}
+
+/// Run `sql` in one transaction when `table` lacks `column`. Another process
+/// may add it first; that is not an error.
+fn add_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    sql: &str,
+) -> rusqlite::Result<()> {
+    if has_column(connection, table, column)? {
+        return Ok(());
+    }
+    let result = connection.execute_batch(&format!("BEGIN IMMEDIATE;\n{sql}\nCOMMIT;"));
+    if result.is_err() {
+        let _ = connection.execute_batch("ROLLBACK;");
+        if has_column(connection, table, column)? {
+            return Ok(());
+        }
+    }
+    result
+}
+
+/// Pairing limits. The two lifetimes are tunable; the caps are not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairingLimits {
+    pub code_seconds: i64,
+    pub waiting_seconds: i64,
+}
+
+impl Default for PairingLimits {
+    fn default() -> Self {
+        Self {
+            code_seconds: PAIRING_CODE_SECONDS,
+            waiting_seconds: PAIRING_WAIT_DAYS * 86_400,
+        }
+    }
+}
+
+impl PairingLimits {
+    /// `OCEANMAIL_PAIRING_CODE_SECONDS` (60 to 3600) and
+    /// `OCEANMAIL_PAIRING_WAIT_DAYS` (1 to 90); unset means the default.
+    pub fn from_values(
+        code_seconds: Option<&str>,
+        wait_days: Option<&str>,
+    ) -> Result<Self, String> {
+        fn bounded(
+            name: &str,
+            value: Option<&str>,
+            min: i64,
+            max: i64,
+            default: i64,
+        ) -> Result<i64, String> {
+            match value {
+                None => Ok(default),
+                Some(text) => match text.trim().parse::<i64>() {
+                    Ok(n) if (min..=max).contains(&n) => Ok(n),
+                    _ => Err(format!("{name} must be a whole number from {min} to {max}")),
+                },
+            }
+        }
+        Ok(Self {
+            code_seconds: bounded(
+                "OCEANMAIL_PAIRING_CODE_SECONDS",
+                code_seconds,
+                60,
+                3600,
+                PAIRING_CODE_SECONDS,
+            )?,
+            waiting_seconds: bounded(
+                "OCEANMAIL_PAIRING_WAIT_DAYS",
+                wait_days,
+                1,
+                90,
+                PAIRING_WAIT_DAYS,
+            )? * 86_400,
+        })
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        let code = std::env::var("OCEANMAIL_PAIRING_CODE_SECONDS").ok();
+        let wait = std::env::var("OCEANMAIL_PAIRING_WAIT_DAYS").ok();
+        Self::from_values(code.as_deref(), wait.as_deref())
+    }
+}
+
+/// Remove devices that waited past their time without approval.
+fn sweep_waiting(connection: &Connection, limits: PairingLimits, now: i64) -> rusqlite::Result<()> {
+    let cutoff = now - limits.waiting_seconds;
+    let stale: Vec<String> = {
+        let mut statement = connection.prepare(
+            "SELECT device_id FROM paired_devices\n\
+             WHERE approved_at_unix IS NULL AND revoked_at_unix IS NULL AND paired_at_unix <= ?1",
+        )?;
+        let rows = statement
+            .query_map(params![cutoff], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for device_id in stale {
+        connection.execute(
+            "DELETE FROM paired_devices WHERE device_id = ?1 AND approved_at_unix IS NULL",
+            params![device_id],
+        )?;
+        log_event(
+            connection,
+            Some(&device_id),
+            None,
+            now,
+            "device_waiting_expired",
+            "station",
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 fn open(db_path: &Path) -> rusqlite::Result<Connection> {
@@ -229,40 +389,56 @@ pub(crate) fn log_event(
 #[derive(Debug, Serialize)]
 pub struct PairingCode {
     pub pairing_id: String,
-    /// Shown once to the admin; only its SHA-256 is stored.
+    /// Shown once, to whoever made it; only its SHA-256 is stored.
     pub code: String,
     pub expires_at_unix: i64,
-    pub permissions: Vec<StationPermission>,
     /// SHA-256 of the Station CA the device must pin (TLS LAN listener).
     pub ca_sha256: Option<String>,
 }
 
-/// Create a one-time code. Used by the admin API and the console tool.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CodeError {
+    /// `MAX_PENDING_PAIRING_CODES` are already pending.
+    Busy,
+    Storage,
+}
+
+impl From<rusqlite::Error> for CodeError {
+    fn from(_: rusqlite::Error) -> Self {
+        CodeError::Storage
+    }
+}
+
+/// Create a one-time code. It carries no permissions: the device asks for
+/// access once paired, and an admin approves it (station #769). Used by the
+/// Station display, the admin API and the console tool.
 pub fn create_pairing_code(
     db_path: &Path,
-    permissions: &[StationPermission],
     created_by: &str,
     now: i64,
-) -> rusqlite::Result<PairingCode> {
-    let connection = open(db_path)?;
+    limits: PairingLimits,
+) -> Result<PairingCode, CodeError> {
+    let mut connection = open(db_path)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let pending: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM device_pairing_codes\n\
+         WHERE used_at_unix IS NULL AND cancelled_at_unix IS NULL AND expires_at_unix > ?1",
+        params![now],
+        |row| row.get(0),
+    )?;
+    if pending >= MAX_PENDING_PAIRING_CODES {
+        return Err(CodeError::Busy);
+    }
     let code = new_code();
     let pairing_id = uuid::Uuid::new_v4().to_string();
-    let expires = now + PAIRING_CODE_SECONDS;
-    let permissions = dedup(permissions);
-    connection.execute(
+    let expires = now + limits.code_seconds;
+    tx.execute(
         "INSERT INTO device_pairing_codes(pairing_id, code_sha256, permissions_json, created_by,\n\
-         created_at_unix, expires_at_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            pairing_id,
-            code_hash(&code),
-            serde_json::to_string(&permissions).expect("permissions serialize"),
-            created_by,
-            now,
-            expires
-        ],
+         created_at_unix, expires_at_unix) VALUES (?1, ?2, '[]', ?3, ?4, ?5)",
+        params![pairing_id, code_hash(&code), created_by, now, expires],
     )?;
     log_event(
-        &connection,
+        &tx,
         None,
         Some(&pairing_id),
         now,
@@ -270,13 +446,87 @@ pub fn create_pairing_code(
         created_by,
         None,
     )?;
+    tx.commit()?;
     Ok(PairingCode {
         pairing_id,
         code: display_code(&code),
         expires_at_unix: expires,
-        permissions,
         ca_sha256: None,
     })
+}
+
+/// What has become of a code, for whoever shows it: `waiting_for_device`,
+/// `paired` (with the device's name, which the display shows beside the
+/// code), `cancelled` or `expired`. `None` for an unknown pairing id.
+pub fn pairing_code_status(
+    db_path: &Path,
+    pairing_id: &str,
+    now: i64,
+) -> rusqlite::Result<Option<serde_json::Value>> {
+    let connection = open(db_path)?;
+    /// expires, used, cancelled, device id, device label
+    type CodeRow = (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<CodeRow> = connection
+        .query_row(
+            "SELECT c.expires_at_unix, c.used_at_unix, c.cancelled_at_unix, d.device_id, d.label\n\
+             FROM device_pairing_codes c LEFT JOIN paired_devices d ON d.pairing_id = c.pairing_id\n\
+             WHERE c.pairing_id = ?1",
+            params![pairing_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(expires, used, cancelled, device_id, label)| {
+        let state = if used.is_some() {
+            "paired"
+        } else if cancelled.is_some() {
+            "cancelled"
+        } else if expires <= now {
+            "expired"
+        } else {
+            "waiting_for_device"
+        };
+        json!({
+            "pairing_id": pairing_id,
+            "state": state,
+            "expires_at_unix": expires,
+            "device_id": device_id,
+            "device_label": label,
+        })
+    }))
+}
+
+/// Cancel a pending code. False if it was already used, cancelled or expired.
+pub fn cancel_pairing_code(
+    db_path: &Path,
+    pairing_id: &str,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let connection = open(db_path)?;
+    let changed = connection.execute(
+        "UPDATE device_pairing_codes SET cancelled_at_unix = ?2, expires_at_unix = ?2\n\
+         WHERE pairing_id = ?1 AND used_at_unix IS NULL AND cancelled_at_unix IS NULL\n\
+         AND expires_at_unix > ?2",
+        params![pairing_id, now],
+    )?;
+    if changed > 0 {
+        log_event(
+            &connection,
+            None,
+            Some(pairing_id),
+            now,
+            "pairing_code_cancelled",
+            actor,
+            None,
+        )?;
+    }
+    Ok(changed > 0)
 }
 
 fn dedup(permissions: &[StationPermission]) -> Vec<StationPermission> {
@@ -297,10 +547,21 @@ pub struct DeviceRecord {
     pub permissions: Vec<StationPermission>,
     pub paired_at_unix: i64,
     pub revoked_at_unix: Option<i64>,
+    /// `None` while the device waits for an admin (station #769).
+    pub approved_at_unix: Option<i64>,
+    /// The access the device asked for. It grants nothing by itself.
+    pub requested_permissions: Vec<StationPermission>,
+}
+
+impl DeviceRecord {
+    pub fn waiting(&self) -> bool {
+        self.approved_at_unix.is_none()
+    }
 }
 
 fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<(DeviceRecord, String)> {
     let permissions_json: String = row.get(3)?;
+    let requested_json: String = row.get(7)?;
     Ok((
         DeviceRecord {
             device_id: row.get(0)?,
@@ -309,6 +570,9 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<(DeviceRecord, Str
             permissions: Vec::new(),
             paired_at_unix: row.get(4)?,
             revoked_at_unix: row.get(5)?,
+            approved_at_unix: row.get(6)?,
+            // A request that does not parse asks for nothing.
+            requested_permissions: serde_json::from_str(&requested_json).unwrap_or_default(),
         },
         permissions_json,
     ))
@@ -320,8 +584,10 @@ fn finish_device((mut device, json): (DeviceRecord, String)) -> Option<DeviceRec
     Some(device)
 }
 
-const DEVICE_COLUMNS: &str =
-    "device_id, public_key_hex, label, permissions_json, paired_at_unix, revoked_at_unix";
+const DEVICE_COLUMNS: &str = "device_id, public_key_hex, label, permissions_json, paired_at_unix, \
+     revoked_at_unix, approved_at_unix, requested_permissions_json";
+/// Columns of `DEVICE_COLUMNS`; the next index is free for a query's own.
+const DEVICE_COLUMN_COUNT: usize = 8;
 
 /// The live device a used, unexpired pairing code made for `key_hex`, if
 /// any (station #146). A revoked device is never resumed.
@@ -334,7 +600,8 @@ fn resumed_pairing(
     let row = tx
         .query_row(
             "SELECT d.device_id, d.public_key_hex, d.label, d.permissions_json,\n\
-             d.paired_at_unix, d.revoked_at_unix\n\
+             d.paired_at_unix, d.revoked_at_unix, d.approved_at_unix,\n\
+             d.requested_permissions_json\n\
              FROM device_pairing_codes c JOIN paired_devices d ON d.pairing_id = c.pairing_id\n\
              WHERE c.code_sha256 = ?1 AND c.used_at_unix IS NOT NULL\n\
              AND c.expires_at_unix > ?2 AND d.public_key_hex = ?3\n\
@@ -416,7 +683,10 @@ pub fn list_devices_with_fingerprints(db_path: &Path) -> rusqlite::Result<Vec<se
     ))?;
     let rows = statement
         .query_map([], |row| {
-            Ok((row_to_device(row)?, row.get::<_, Option<String>>(6)?))
+            Ok((
+                row_to_device(row)?,
+                row.get::<_, Option<String>>(DEVICE_COLUMN_COUNT)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows
@@ -496,7 +766,7 @@ pub fn set_device_permissions(
     let json = serde_json::to_string(&permissions).expect("permissions serialize");
     let changed = connection.execute(
         "UPDATE paired_devices SET permissions_json = ?2\n\
-         WHERE device_id = ?1 AND revoked_at_unix IS NULL",
+         WHERE device_id = ?1 AND revoked_at_unix IS NULL AND approved_at_unix IS NOT NULL",
         params![device_id, json],
     )?;
     if changed > 0 {
@@ -513,10 +783,170 @@ pub fn set_device_permissions(
     Ok(changed > 0)
 }
 
+/// Devices waiting for approval, oldest first, as an admin sees them:
+/// name, requested access, key fingerprint, pairing record and when the
+/// device will be removed if nobody approves it. Stale ones are removed
+/// first.
+pub fn list_waiting_devices(
+    db_path: &Path,
+    limits: PairingLimits,
+    now: i64,
+) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let connection = open(db_path)?;
+    sweep_waiting(&connection, limits, now)?;
+    let mut statement = connection.prepare(&format!(
+        "SELECT {DEVICE_COLUMNS},\n\
+         (SELECT detail FROM device_events AS e\n\
+          WHERE e.device_id = d.device_id AND e.event_type = 'device_paired'\n\
+          ORDER BY e.event_id LIMIT 1)\n\
+         FROM paired_devices AS d\n\
+         WHERE approved_at_unix IS NULL AND revoked_at_unix IS NULL\n\
+         ORDER BY paired_at_unix, device_id"
+    ))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row_to_device(row)?,
+                row.get::<_, Option<String>>(DEVICE_COLUMN_COUNT)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|((device, _), paired_detail)| {
+            json!({
+                "device_id": device.device_id,
+                "label": device.label,
+                "requested_permissions": device.requested_permissions,
+                "paired_at_unix": device.paired_at_unix,
+                "removed_at_unix": device.paired_at_unix + limits.waiting_seconds,
+                "key_fingerprint": key_fingerprint(&device.public_key_hex),
+                "pairing": pairing_record(paired_detail.as_deref()),
+            })
+        })
+        .collect())
+}
+
+/// Approve a waiting device with the permissions the admin set. These need
+/// not match the request: `station_admin` is given only when named here.
+/// False if the device is not waiting (unknown, approved, revoked or past
+/// its waiting time).
+pub fn approve_device(
+    db_path: &Path,
+    device_id: &str,
+    permissions: &[StationPermission],
+    actor: &str,
+    limits: PairingLimits,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let connection = open(db_path)?;
+    sweep_waiting(&connection, limits, now)?;
+    let permissions = dedup(permissions);
+    let json = serde_json::to_string(&permissions).expect("permissions serialize");
+    let changed = connection.execute(
+        "UPDATE paired_devices SET permissions_json = ?2, approved_at_unix = ?3\n\
+         WHERE device_id = ?1 AND approved_at_unix IS NULL AND revoked_at_unix IS NULL",
+        params![device_id, json, now],
+    )?;
+    if changed > 0 {
+        log_event(
+            &connection,
+            Some(device_id),
+            None,
+            now,
+            "device_approved",
+            actor,
+            Some(&json),
+        )?;
+    }
+    Ok(changed > 0)
+}
+
+/// Remove a waiting device and its pairing: by an admin who refuses it
+/// (`device_refused`), or by the device itself (`device_pairing_withdrawn`).
+fn remove_waiting(
+    db_path: &Path,
+    device_id: &str,
+    event_type: &str,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let connection = open(db_path)?;
+    let changed = connection.execute(
+        "DELETE FROM paired_devices\n\
+         WHERE device_id = ?1 AND approved_at_unix IS NULL AND revoked_at_unix IS NULL",
+        params![device_id],
+    )?;
+    if changed > 0 {
+        log_event(
+            &connection,
+            Some(device_id),
+            None,
+            now,
+            event_type,
+            actor,
+            None,
+        )?;
+    }
+    Ok(changed > 0)
+}
+
+/// An admin refuses a waiting device: its pairing is removed.
+pub fn refuse_device(
+    db_path: &Path,
+    device_id: &str,
+    actor: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    remove_waiting(db_path, device_id, "device_refused", actor, now)
+}
+
+/// A waiting device withdraws its own pairing.
+pub fn withdraw_waiting_device(
+    db_path: &Path,
+    device_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let actor = format!("device:{device_id}");
+    remove_waiting(db_path, device_id, "device_pairing_withdrawn", &actor, now)
+}
+
+/// A waiting device names (or changes) the access it wants. False once it
+/// is no longer waiting.
+pub fn request_access(
+    db_path: &Path,
+    device_id: &str,
+    permissions: &[StationPermission],
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let connection = open(db_path)?;
+    let permissions = dedup(permissions);
+    let json = serde_json::to_string(&permissions).expect("permissions serialize");
+    let changed = connection.execute(
+        "UPDATE paired_devices SET requested_permissions_json = ?2\n\
+         WHERE device_id = ?1 AND approved_at_unix IS NULL AND revoked_at_unix IS NULL",
+        params![device_id, json],
+    )?;
+    if changed > 0 {
+        log_event(
+            &connection,
+            Some(device_id),
+            None,
+            now,
+            "device_access_requested",
+            &format!("device:{device_id}"),
+            Some(&json),
+        )?;
+    }
+    Ok(changed > 0)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PairError {
     Rejected,
     Invalid,
+    /// `MAX_WAITING_DEVICES` already wait for approval; the code stays usable.
+    Busy,
     Storage,
 }
 
@@ -534,6 +964,7 @@ struct Ephemeral {
 pub struct DeviceRegistry {
     db_path: PathBuf,
     station_id: String,
+    limits: PairingLimits,
     ephemeral: Arc<Mutex<Ephemeral>>,
 }
 
@@ -554,8 +985,18 @@ impl DeviceRegistry {
         Ok(Self {
             db_path,
             station_id,
+            limits: PairingLimits::default(),
             ephemeral: Arc::new(Mutex::new(Ephemeral::default())),
         })
+    }
+
+    pub fn with_limits(mut self, limits: PairingLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> PairingLimits {
+        self.limits
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ephemeral> {
@@ -664,17 +1105,18 @@ impl DeviceRegistry {
                 None => Err(PairError::Rejected),
             };
         }
-        let found: Option<(String, String, String)> = tx
+        let found: Option<(String, String)> = tx
             .query_row(
-                "SELECT pairing_id, permissions_json, created_by FROM device_pairing_codes\n\
-                 WHERE code_sha256 = ?1 AND used_at_unix IS NULL AND expires_at_unix > ?2",
+                "SELECT pairing_id, created_by FROM device_pairing_codes\n\
+                 WHERE code_sha256 = ?1 AND used_at_unix IS NULL AND cancelled_at_unix IS NULL\n\
+                 AND expires_at_unix > ?2",
                 params![hash, now],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|_| PairError::Storage)?;
         let key_hex = hex(&key_bytes);
-        let Some((pairing_id, permissions_json, code_created_by)) = found else {
+        let Some((pairing_id, code_created_by)) = found else {
             // Station #146: the browser stores its key before it pairs, so a
             // device whose answer was lost (or whose browser could not save
             // the device id) asks again with the same code and the same key.
@@ -701,8 +1143,21 @@ impl DeviceRegistry {
         if duplicate {
             return Err(PairError::Invalid);
         }
-        let permissions: Vec<StationPermission> =
-            serde_json::from_str(&permissions_json).map_err(|_| PairError::Storage)?;
+        // A new device waits for approval; cap how many may wait. A full
+        // queue leaves the code usable once an admin has caught up.
+        sweep_waiting(&tx, self.limits, now).map_err(|_| PairError::Storage)?;
+        let waiting: u32 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM paired_devices\n\
+                 WHERE approved_at_unix IS NULL AND revoked_at_unix IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| PairError::Storage)?;
+        if waiting >= MAX_WAITING_DEVICES {
+            tx.commit().map_err(|_| PairError::Storage)?;
+            return Err(PairError::Busy);
+        }
         let device_id = uuid::Uuid::new_v4().to_string();
         tx.execute(
             "UPDATE device_pairing_codes SET used_at_unix = ?2 WHERE pairing_id = ?1",
@@ -711,15 +1166,8 @@ impl DeviceRegistry {
         .map_err(|_| PairError::Storage)?;
         tx.execute(
             "INSERT INTO paired_devices(device_id, public_key_hex, label, permissions_json,\n\
-             pairing_id, paired_at_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                device_id,
-                key_hex,
-                label.trim(),
-                permissions_json,
-                pairing_id,
-                now
-            ],
+             pairing_id, paired_at_unix) VALUES (?1, ?2, ?3, '[]', ?4, ?5)",
+            params![device_id, key_hex, label.trim(), pairing_id, now],
         )
         .map_err(|_| PairError::Storage)?;
         // Which key was paired, where the request came from, and who made the
@@ -747,23 +1195,28 @@ impl DeviceRegistry {
             device_id,
             public_key_hex: key_hex,
             label: label.trim().to_string(),
-            permissions,
+            permissions: Vec::new(),
             paired_at_unix: now,
             revoked_at_unix: None,
+            approved_at_unix: None,
+            requested_permissions: Vec::new(),
         })
     }
 
-    fn active_device(&self, device_id: &str) -> Option<DeviceRecord> {
+    /// A device that may log in: not revoked, and approved or still within
+    /// its waiting time.
+    fn active_device(&self, device_id: &str, now: i64) -> Option<DeviceRecord> {
         load_device(&self.db_path, device_id)
             .ok()
             .flatten()
             .filter(|d| d.revoked_at_unix.is_none())
+            .filter(|d| !d.waiting() || now < d.paired_at_unix + self.limits.waiting_seconds)
     }
 
     /// Up to MAX_CHALLENGES_PER_DEVICE outstanding challenges per device; the
     /// oldest is dropped when a new one would exceed the bound.
     pub fn challenge(&self, device_id: &str, now: i64) -> Option<([u8; 32], i64)> {
-        self.active_device(device_id)?;
+        self.active_device(device_id, now)?;
         let challenge: [u8; 32] = random_bytes();
         let expires = now + CHALLENGE_SECONDS;
         let mut eph = self.lock();
@@ -803,7 +1256,7 @@ impl DeviceRegistry {
         if stored.1 <= now {
             return None;
         }
-        let device = self.active_device(device_id)?;
+        let device = self.active_device(device_id, now)?;
         let key_bytes: [u8; 32] = unhex(&device.public_key_hex)?;
         let key = VerifyingKey::from_bytes(&key_bytes).ok()?;
         let signature = Signature::from_bytes(signature);
@@ -832,8 +1285,7 @@ impl DeviceRegistry {
         eph.challenges.remove(device_id);
     }
 
-    /// Token -> context, re-reading the device row on every call.
-    pub fn authenticate(&self, token: &[u8; 32], now: i64) -> Option<RequestContext> {
+    fn token_device(&self, token: &[u8; 32], now: i64) -> Option<(DeviceRecord, i64)> {
         let found = {
             let eph = self.lock();
             let mut found = None;
@@ -846,7 +1298,25 @@ impl DeviceRegistry {
             found
         };
         let (device_id, expires) = found?;
-        let device = self.active_device(&device_id)?;
+        Some((self.active_device(&device_id, now)?, expires))
+    }
+
+    /// A waiting device's own token: the only routes it reaches are its
+    /// waiting state, its request and its withdrawal (station #769).
+    pub fn authenticate_waiting(&self, token: &[u8; 32], now: i64) -> Option<DeviceRecord> {
+        self.token_device(token, now)
+            .map(|(device, _)| device)
+            .filter(DeviceRecord::waiting)
+    }
+
+    /// Token -> context, re-reading the device row on every call. A device
+    /// still waiting for approval gets none: every other route refuses it.
+    pub fn authenticate(&self, token: &[u8; 32], now: i64) -> Option<RequestContext> {
+        let (device, expires) = self.token_device(token, now)?;
+        if device.waiting() {
+            return None;
+        }
+        let device_id = device.device_id.clone();
         // Fail closed: if grants cannot be read, the request fails.
         let grants =
             crate::account_grants::load_account_grants(&self.db_path, &device_id, now).ok()?;
@@ -874,7 +1344,18 @@ pub fn build_device_router(state: DeviceApiState) -> Router {
     Router::new()
         .route("/api/v1/devices", get(list))
         .route("/api/v1/devices/pairings", post(create_pairing))
+        .route(
+            "/api/v1/devices/pairings/{pairing_id}",
+            get(pairing_status).delete(cancel_pairing),
+        )
         .route("/api/v1/devices/pair", post(pair))
+        .route("/api/v1/devices/waiting", get(waiting))
+        .route("/api/v1/devices/{device_id}/approve", post(approve))
+        .route("/api/v1/devices/{device_id}/refuse", post(refuse))
+        .route(
+            "/api/v1/pairing/request",
+            get(own_request).put(change_request).delete(withdraw),
+        )
         .route("/api/v1/devices/{device_id}/challenge", post(challenge))
         .route("/api/v1/devices/{device_id}/token", post(token))
         .route("/api/v1/devices/{device_id}/permissions", put(permissions))
@@ -896,27 +1377,85 @@ fn admin(state: &DeviceApiState, headers: &HeaderMap) -> Result<String, AuthErro
     Ok(context.actor())
 }
 
+/// Who may make, read and cancel codes: the Station's own display (a
+/// request to the loopback listener with no `Authorization` header, so no
+/// sign-in), or an admin device on either listener.
+fn display_or_admin(
+    state: &DeviceApiState,
+    listener: ListenerKind,
+    headers: &HeaderMap,
+) -> Result<String, AuthError> {
+    if listener == ListenerKind::Loopback
+        && !headers.contains_key(axum::http::header::AUTHORIZATION)
+    {
+        return Ok(STATION_DISPLAY.to_string());
+    }
+    admin(state, headers)
+}
+
+/// The body is an empty object: a code carries no permissions (station
+/// #769), so a request that names some is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreatePairing {
-    #[serde(default)]
-    permissions: Vec<StationPermission>,
-}
+struct CreatePairing {}
 
 async fn create_pairing(
     State(state): State<DeviceApiState>,
+    Extension(listener): Extension<ListenerKind>,
     headers: HeaderMap,
-    Json(body): Json<CreatePairing>,
+    Json(CreatePairing {}): Json<CreatePairing>,
 ) -> Response {
-    let actor = match admin(&state, &headers) {
+    let actor = match display_or_admin(&state, listener, &headers) {
         Ok(actor) => actor,
         Err(err) => return err.into_response(),
     };
-    match create_pairing_code(&state.db_path, &body.permissions, &actor, crate::now_unix()) {
+    match create_pairing_code(
+        &state.db_path,
+        &actor,
+        crate::now_unix(),
+        state.registry.limits,
+    ) {
         Ok(mut code) => {
             code.ca_sha256 = state.ca_sha256.clone();
             private_response(code, StatusCode::CREATED)
         }
+        Err(CodeError::Busy) => error(StatusCode::TOO_MANY_REQUESTS, "too_many_pending_codes"),
+        Err(CodeError::Storage) => unavailable(),
+    }
+}
+
+async fn pairing_status(
+    State(state): State<DeviceApiState>,
+    Extension(listener): Extension<ListenerKind>,
+    ApiPath(pairing_id): ApiPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = display_or_admin(&state, listener, &headers) {
+        return err.into_response();
+    }
+    match pairing_code_status(&state.db_path, &pairing_id, crate::now_unix()) {
+        Ok(Some(status)) => private_response(status, StatusCode::OK),
+        Ok(None) => error(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => unavailable(),
+    }
+}
+
+async fn cancel_pairing(
+    State(state): State<DeviceApiState>,
+    Extension(listener): Extension<ListenerKind>,
+    ApiPath(pairing_id): ApiPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let actor = match display_or_admin(&state, listener, &headers) {
+        Ok(actor) => actor,
+        Err(err) => return err.into_response(),
+    };
+    match cancel_pairing_code(&state.db_path, &pairing_id, &actor, crate::now_unix()) {
+        Ok(true) => private_response(
+            json!({ "pairing_id": pairing_id, "cancelled": true }),
+            StatusCode::OK,
+        ),
+        Ok(false) => error(StatusCode::NOT_FOUND, "not_found"),
         Err(_) => unavailable(),
     }
 }
@@ -950,12 +1489,14 @@ async fn pair(
                 "station_id": state.registry.station_id,
                 "label": device.label,
                 "permissions": device.permissions,
+                "state": if device.waiting() { "waiting_for_approval" } else { "approved" },
             }),
             StatusCode::CREATED,
         ),
         // Wrong, used and expired codes are indistinguishable.
         Err(PairError::Rejected) => error(StatusCode::FORBIDDEN, "pairing_rejected"),
         Err(PairError::Invalid) => error(StatusCode::BAD_REQUEST, "invalid_request"),
+        Err(PairError::Busy) => error(StatusCode::TOO_MANY_REQUESTS, "too_many_waiting_devices"),
         Err(PairError::Storage) => unavailable(),
     }
 }
@@ -1042,6 +1583,127 @@ async fn permissions(
     }
 }
 
+async fn waiting(State(state): State<DeviceApiState>, headers: HeaderMap) -> Response {
+    if let Err(err) = admin(&state, &headers) {
+        return err.into_response();
+    }
+    match list_waiting_devices(&state.db_path, state.registry.limits, crate::now_unix()) {
+        Ok(devices) => private_response(json!({ "devices": devices }), StatusCode::OK),
+        Err(_) => unavailable(),
+    }
+}
+
+async fn approve(
+    State(state): State<DeviceApiState>,
+    ApiPath(device_id): ApiPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<PermissionsBody>,
+) -> Response {
+    let actor = match admin(&state, &headers) {
+        Ok(actor) => actor,
+        Err(err) => return err.into_response(),
+    };
+    match approve_device(
+        &state.db_path,
+        &device_id,
+        &body.permissions,
+        &actor,
+        state.registry.limits,
+        crate::now_unix(),
+    ) {
+        Ok(true) => private_response(
+            json!({ "device_id": device_id, "approved": true }),
+            StatusCode::OK,
+        ),
+        Ok(false) => error(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => unavailable(),
+    }
+}
+
+async fn refuse(
+    State(state): State<DeviceApiState>,
+    ApiPath(device_id): ApiPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let actor = match admin(&state, &headers) {
+        Ok(actor) => actor,
+        Err(err) => return err.into_response(),
+    };
+    match refuse_device(&state.db_path, &device_id, &actor, crate::now_unix()) {
+        Ok(true) => {
+            state.registry.drop_tokens(&device_id);
+            private_response(
+                json!({ "device_id": device_id, "refused": true }),
+                StatusCode::OK,
+            )
+        }
+        Ok(false) => error(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => unavailable(),
+    }
+}
+
+/// The waiting device behind a request's bearer token. `None` is a 401.
+fn waiting_device(state: &DeviceApiState, headers: &HeaderMap) -> Option<DeviceRecord> {
+    let token = crate::auth::bearer_token(headers).ok()?;
+    state
+        .registry
+        .authenticate_waiting(&token, crate::now_unix())
+}
+
+fn waiting_view(state: &DeviceApiState, device: &DeviceRecord) -> serde_json::Value {
+    json!({
+        "device_id": device.device_id,
+        "label": device.label,
+        "state": "waiting_for_approval",
+        "requested_permissions": device.requested_permissions,
+        "removed_at_unix": device.paired_at_unix + state.registry.limits.waiting_seconds,
+    })
+}
+
+async fn own_request(State(state): State<DeviceApiState>, headers: HeaderMap) -> Response {
+    match waiting_device(&state, &headers) {
+        Some(device) => private_response(waiting_view(&state, &device), StatusCode::OK),
+        None => AuthError::Unauthorized.into_response(),
+    }
+}
+
+async fn change_request(
+    State(state): State<DeviceApiState>,
+    headers: HeaderMap,
+    Json(body): Json<PermissionsBody>,
+) -> Response {
+    let Some(device) = waiting_device(&state, &headers) else {
+        return AuthError::Unauthorized.into_response();
+    };
+    let now = crate::now_unix();
+    match request_access(&state.db_path, &device.device_id, &body.permissions, now) {
+        Ok(true) => match load_device(&state.db_path, &device.device_id) {
+            Ok(Some(device)) => private_response(waiting_view(&state, &device), StatusCode::OK),
+            _ => unavailable(),
+        },
+        // Approved, refused or removed between the token check and now.
+        Ok(false) => AuthError::Unauthorized.into_response(),
+        Err(_) => unavailable(),
+    }
+}
+
+async fn withdraw(State(state): State<DeviceApiState>, headers: HeaderMap) -> Response {
+    let Some(device) = waiting_device(&state, &headers) else {
+        return AuthError::Unauthorized.into_response();
+    };
+    match withdraw_waiting_device(&state.db_path, &device.device_id, crate::now_unix()) {
+        Ok(true) => {
+            state.registry.drop_tokens(&device.device_id);
+            private_response(
+                json!({ "device_id": device.device_id, "withdrawn": true }),
+                StatusCode::OK,
+            )
+        }
+        Ok(false) => AuthError::Unauthorized.into_response(),
+        Err(_) => unavailable(),
+    }
+}
+
 async fn revoke(
     State(state): State<DeviceApiState>,
     ApiPath(device_id): ApiPath<String>,
@@ -1092,6 +1754,294 @@ mod tests {
             .map(|t| t.0)
     }
 
+    fn waiting_pair(
+        reg: &DeviceRegistry,
+        db: &Path,
+        seed: u8,
+        label: &str,
+        now: i64,
+    ) -> DeviceRecord {
+        let code = create_pairing_code(db, "t", now, reg.limits()).unwrap();
+        reg.pair(
+            PairOrigin::IN_PROCESS,
+            &code.code,
+            &pub_hex(&key(seed)),
+            label,
+            now,
+        )
+        .unwrap()
+    }
+
+    fn events(db: &Path, event_type: &str) -> i64 {
+        Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM device_events WHERE event_type = ?1",
+                params![event_type],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Station #769: the display sees the device's name beside its code once
+    /// it pairs; a cancelled code vanishes; each code pairs one device.
+    #[test]
+    fn a_code_shows_its_device_and_can_be_cancelled() {
+        let (root, db, reg) = setup();
+        let limits = PairingLimits::default();
+        let first = create_pairing_code(&db, STATION_DISPLAY, 100, limits).unwrap();
+        let second = create_pairing_code(&db, STATION_DISPLAY, 100, limits).unwrap();
+        assert_ne!(first.code, second.code, "two taps, two codes");
+        let state = |id: &str, now| pairing_code_status(&db, id, now).unwrap().unwrap();
+        assert_eq!(state(&first.pairing_id, 101)["state"], "waiting_for_device");
+        assert_eq!(state(&first.pairing_id, 101)["device_label"], json!(null));
+        let d = reg
+            .pair(
+                PairOrigin::IN_PROCESS,
+                &first.code,
+                &pub_hex(&key(1)),
+                "Galley tablet",
+                102,
+            )
+            .unwrap();
+        let shown = state(&first.pairing_id, 103);
+        assert_eq!(shown["state"], "paired");
+        assert_eq!(shown["device_label"], "Galley tablet");
+        assert_eq!(shown["device_id"], d.device_id.as_str());
+
+        // Cancel the second: it can no longer pair, and says so.
+        assert!(cancel_pairing_code(&db, &second.pairing_id, STATION_DISPLAY, 104).unwrap());
+        assert!(!cancel_pairing_code(&db, &second.pairing_id, STATION_DISPLAY, 104).unwrap());
+        assert!(
+            !cancel_pairing_code(&db, &first.pairing_id, STATION_DISPLAY, 104).unwrap(),
+            "used"
+        );
+        assert_eq!(state(&second.pairing_id, 105)["state"], "cancelled");
+        assert_eq!(
+            reg.pair(
+                PairOrigin::IN_PROCESS,
+                &second.code,
+                &pub_hex(&key(2)),
+                "b",
+                105
+            ),
+            Err(PairError::Rejected)
+        );
+        let third = create_pairing_code(&db, STATION_DISPLAY, 100, limits).unwrap();
+        assert_eq!(
+            state(&third.pairing_id, 100 + limits.code_seconds)["state"],
+            "expired"
+        );
+        assert!(pairing_code_status(&db, "no-such-code", 105)
+            .unwrap()
+            .is_none());
+        assert_eq!(events(&db, "pairing_code_cancelled"), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_codes_are_capped_and_the_lifetime_is_tunable() {
+        let (root, db, _) = setup();
+        let limits = PairingLimits::from_values(Some("120"), None).unwrap();
+        let mut codes = Vec::new();
+        for _ in 0..MAX_PENDING_PAIRING_CODES {
+            codes.push(create_pairing_code(&db, "t", 100, limits).unwrap());
+        }
+        assert_eq!(codes[0].expires_at_unix, 220);
+        assert_eq!(
+            create_pairing_code(&db, "t", 100, limits).unwrap_err(),
+            CodeError::Busy
+        );
+        // A cancelled or expired code frees its place.
+        assert!(cancel_pairing_code(&db, &codes[0].pairing_id, "t", 101).unwrap());
+        create_pairing_code(&db, "t", 101, limits).unwrap();
+        assert_eq!(
+            create_pairing_code(&db, "t", 101, limits).unwrap_err(),
+            CodeError::Busy
+        );
+        create_pairing_code(&db, "t", 221, limits).unwrap();
+
+        assert_eq!(
+            PairingLimits::from_values(None, None).unwrap(),
+            PairingLimits::default()
+        );
+        assert_eq!(
+            PairingLimits::from_values(None, Some("2"))
+                .unwrap()
+                .waiting_seconds,
+            2 * 86_400
+        );
+        for (code, wait) in [
+            (Some("59"), None),
+            (Some("3601"), None),
+            (Some("x"), None),
+            (None, Some("0")),
+            (None, Some("91")),
+        ] {
+            assert!(
+                PairingLimits::from_values(code, wait).is_err(),
+                "{code:?} {wait:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The device names what it wants; the admin decides. `station_admin`
+    /// only when the admin names it, whatever the device asked for.
+    #[test]
+    fn a_waiting_device_asks_and_the_admin_sets_its_permissions() {
+        let (root, db, reg) = setup();
+        let limits = reg.limits();
+        let d = waiting_pair(&reg, &db, 1, "Nav tablet", 100);
+        let asked = [
+            StationPermission::StationAdmin,
+            StationPermission::StationStatusRead,
+        ];
+        assert!(request_access(&db, &d.device_id, &asked, 101).unwrap());
+        let listed = list_waiting_devices(&db, limits, 102).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["label"], "Nav tablet");
+        assert_eq!(
+            listed[0]["requested_permissions"],
+            json!(["station_admin", "station_status_read"])
+        );
+        assert_eq!(listed[0]["removed_at_unix"], 100 + limits.waiting_seconds);
+        assert!(listed[0]["key_fingerprint"].is_string());
+
+        assert!(approve_device(
+            &db,
+            &d.device_id,
+            &[StationPermission::StationStatusRead],
+            "admin",
+            limits,
+            103
+        )
+        .unwrap());
+        let approved = load_device(&db, &d.device_id).unwrap().unwrap();
+        assert_eq!(
+            approved.permissions,
+            vec![StationPermission::StationStatusRead]
+        );
+        assert_eq!(approved.approved_at_unix, Some(103));
+        // No longer waiting: not listed, not approvable again, its request
+        // is frozen.
+        assert!(list_waiting_devices(&db, limits, 104).unwrap().is_empty());
+        assert!(!approve_device(&db, &d.device_id, &asked, "admin", limits, 104).unwrap());
+        assert!(!request_access(&db, &d.device_id, &asked, 104).unwrap());
+        assert!(!refuse_device(&db, &d.device_id, "admin", 104).unwrap());
+        assert_eq!(events(&db, "device_access_requested"), 1);
+        assert_eq!(events(&db, "device_approved"), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refusing_or_withdrawing_removes_the_pairing() {
+        let (root, db, reg) = setup();
+        let refused = waiting_pair(&reg, &db, 1, "a", 100);
+        let withdrawn = waiting_pair(&reg, &db, 2, "b", 100);
+        let token = login(&reg, &refused.device_id, &key(1), 101).unwrap();
+        assert!(refuse_device(&db, &refused.device_id, "admin", 102).unwrap());
+        assert!(withdraw_waiting_device(&db, &withdrawn.device_id, 102).unwrap());
+        for id in [&refused.device_id, &withdrawn.device_id] {
+            assert!(load_device(&db, id).unwrap().is_none());
+            assert!(reg.challenge(id, 103).is_none());
+        }
+        assert!(reg.authenticate_waiting(&token, 103).is_none());
+        // The key is free again: the device can pair with a new code.
+        waiting_pair(&reg, &db, 1, "a again", 104);
+        assert_eq!(events(&db, "device_refused"), 1);
+        assert_eq!(events(&db, "device_pairing_withdrawn"), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_device_not_approved_in_time_is_removed() {
+        let (root, db, reg) = setup();
+        let limits = reg.limits();
+        let d = waiting_pair(&reg, &db, 1, "a", 100);
+        let token = login(&reg, &d.device_id, &key(1), 101).unwrap();
+        let end = 100 + limits.waiting_seconds;
+        assert!(reg.authenticate_waiting(&token, 102).is_some());
+        assert!(reg.challenge(&d.device_id, end - 1).is_some());
+        // Past its time it can neither log in nor be approved, even before
+        // anything sweeps it away.
+        assert!(reg.challenge(&d.device_id, end).is_none());
+        assert!(!approve_device(&db, &d.device_id, &[], "admin", limits, end).unwrap());
+        assert!(list_waiting_devices(&db, limits, end).unwrap().is_empty());
+        assert!(load_device(&db, &d.device_id).unwrap().is_none());
+        assert_eq!(events(&db, "device_waiting_expired"), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn waiting_devices_are_capped_and_a_full_queue_keeps_the_code() {
+        let (root, db, reg) = setup();
+        for seed in 0..MAX_WAITING_DEVICES {
+            waiting_pair(&reg, &db, seed as u8 + 1, "w", 100);
+        }
+        let code = create_pairing_code(&db, "t", 100, reg.limits()).unwrap();
+        let k = pub_hex(&key(200));
+        assert_eq!(
+            reg.pair(PairOrigin::IN_PROCESS, &code.code, &k, "late", 101),
+            Err(PairError::Busy)
+        );
+        assert_eq!(
+            pairing_code_status(&db, &code.pairing_id, 101)
+                .unwrap()
+                .unwrap()["state"],
+            "waiting_for_device"
+        );
+        let first = list_waiting_devices(&db, reg.limits(), 102).unwrap()[0]["device_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(refuse_device(&db, &first, "admin", 102).unwrap());
+        assert!(reg
+            .pair(PairOrigin::IN_PROCESS, &code.code, &k, "late", 103)
+            .unwrap()
+            .waiting());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A database from before #769 has every device approved already.
+    #[test]
+    fn devices_from_before_the_approval_step_stay_approved() {
+        let root = std::env::temp_dir().join(format!("oceanmail-devices-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("station.db");
+        let old = Connection::open(&db).unwrap();
+        old.execute_batch(
+            "CREATE TABLE paired_devices (device_id TEXT PRIMARY KEY NOT NULL,\n\
+             public_key_hex TEXT NOT NULL UNIQUE, label TEXT NOT NULL,\n\
+             permissions_json TEXT NOT NULL, pairing_id TEXT NOT NULL,\n\
+             paired_at_unix INTEGER NOT NULL, revoked_at_unix INTEGER);\n\
+             CREATE TABLE device_pairing_codes (pairing_id TEXT PRIMARY KEY NOT NULL,\n\
+             code_sha256 TEXT NOT NULL, permissions_json TEXT NOT NULL, created_by TEXT NOT NULL,\n\
+             created_at_unix INTEGER NOT NULL, expires_at_unix INTEGER NOT NULL,\n\
+             used_at_unix INTEGER);",
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO paired_devices VALUES ('old', ?1, 'Old', '[\"station_admin\"]', 'p', 50, NULL)",
+            params![pub_hex(&key(9))],
+        )
+        .unwrap();
+        drop(old);
+        let reg = DeviceRegistry::new(db.clone(), "station-a".into()).unwrap();
+        let device = load_device(&db, "old").unwrap().unwrap();
+        assert_eq!(device.approved_at_unix, Some(50));
+        assert_eq!(device.permissions, vec![StationPermission::StationAdmin]);
+        let token = login(&reg, "old", &key(9), 1_000_000).unwrap();
+        assert!(reg.authenticate(&token, 1_000_001).is_some());
+        // Opening again changes nothing.
+        DeviceRegistry::new(db.clone(), "station-a".into()).unwrap();
+        assert_eq!(
+            load_device(&db, "old").unwrap().unwrap().approved_at_unix,
+            Some(50)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn code_format_and_normalization() {
         for _ in 0..50 {
@@ -1110,9 +2060,9 @@ mod tests {
     }
 
     #[test]
-    fn full_flow_new_device_has_no_permissions_by_default() {
+    fn full_flow_new_device_waits_and_has_only_the_permissions_approved() {
         let (root, db, reg) = setup();
-        let code = create_pairing_code(&db, &[], "test", 100).unwrap();
+        let code = create_pairing_code(&db, "test", 100, PairingLimits::default()).unwrap();
         let k = key(1);
         let device = reg
             .pair(
@@ -1124,8 +2074,26 @@ mod tests {
             )
             .unwrap();
         assert!(device.permissions.is_empty());
+        assert!(device.waiting());
+        // A waiting device logs in, but only for its own waiting routes.
         let token = login(&reg, &device.device_id, &k, 120).unwrap();
+        assert!(reg.authenticate(&token, 121).is_none());
+        assert_eq!(
+            reg.authenticate_waiting(&token, 121).map(|d| d.device_id),
+            Some(device.device_id.clone())
+        );
+        assert!(approve_device(
+            &db,
+            &device.device_id,
+            &[],
+            "device:admin",
+            PairingLimits::default(),
+            121
+        )
+        .unwrap());
+        // Approved with nothing: it has no permissions, whatever it asked.
         let ctx = reg.authenticate(&token, 121).unwrap();
+        assert!(reg.authenticate_waiting(&token, 121).is_none());
         assert_eq!(
             ctx.require_station(StationPermission::StationStatusRead),
             Err(AuthError::Forbidden)
@@ -1237,7 +2205,7 @@ mod tests {
         ];
         for (seed, (origin, created_by, source, stored_peer)) in cases.into_iter().enumerate() {
             let k = key(seed as u8 + 1);
-            let code = create_pairing_code(&db, &[], created_by, 100).unwrap();
+            let code = create_pairing_code(&db, created_by, 100, PairingLimits::default()).unwrap();
             let device = reg
                 .pair(origin, &code.code, &pub_hex(&k), "a", 101)
                 .unwrap();
@@ -1279,7 +2247,8 @@ mod tests {
     fn console_list_shows_each_device_fingerprint() {
         let (root, db, reg) = setup();
         let k = key(1);
-        let code = create_pairing_code(&db, &[], "station-console", 100).unwrap();
+        let code =
+            create_pairing_code(&db, "station-console", 100, PairingLimits::default()).unwrap();
         let device = reg
             .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
             .unwrap();
@@ -1309,7 +2278,8 @@ mod tests {
     fn admin_list_shows_fingerprint_pairing_source_and_unparseable_permissions() {
         let (root, db, reg) = setup();
         let k = key(1);
-        let code = create_pairing_code(&db, &[], "device:admin-1", 100).unwrap();
+        let code =
+            create_pairing_code(&db, "device:admin-1", 100, PairingLimits::default()).unwrap();
         let origin = PairOrigin::network(ListenerKind::LanTls, "192.168.4.23".parse().unwrap());
         let device = reg
             .pair(origin, &code.code, &pub_hex(&k), "a", 101)
@@ -1383,7 +2353,7 @@ mod tests {
                 Err(PairError::Rejected)
             );
         }
-        let code = create_pairing_code(&db, &[], "t", 120).unwrap();
+        let code = create_pairing_code(&db, "t", 120, PairingLimits::default()).unwrap();
         assert_eq!(
             reg.pair(plain, &code.code, &pub_hex(&key(1)), "a", 121),
             Err(PairError::Rejected)
@@ -1403,8 +2373,7 @@ mod tests {
     #[test]
     fn codes_are_single_use_expire_and_store_only_a_hash() {
         let (root, db, reg) = setup();
-        let code =
-            create_pairing_code(&db, &[StationPermission::StationStatusRead], "t", 100).unwrap();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         let stored: String = Connection::open(&db)
             .unwrap()
             .query_row("SELECT code_sha256 FROM device_pairing_codes", [], |r| {
@@ -1421,7 +2390,7 @@ mod tests {
                 101,
             )
             .unwrap();
-        assert_eq!(d.permissions, vec![StationPermission::StationStatusRead]);
+        assert!(d.permissions.is_empty() && d.waiting(), "{d:?}");
         assert_eq!(
             reg.pair(
                 PairOrigin::IN_PROCESS,
@@ -1432,7 +2401,7 @@ mod tests {
             ),
             Err(PairError::Rejected)
         );
-        let late = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let late = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         assert_eq!(
             reg.pair(
                 PairOrigin::IN_PROCESS,
@@ -1455,8 +2424,7 @@ mod tests {
     fn same_code_and_key_resume_the_pairing_and_nothing_else_does() {
         let (root, db, reg) = setup();
         let peer = || PairOrigin::network(ListenerKind::LanTls, "192.168.4.23".parse().unwrap());
-        let code =
-            create_pairing_code(&db, &[StationPermission::StationStatusRead], "t", 100).unwrap();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         let first = reg
             .pair(peer(), &code.code, &pub_hex(&key(1)), "phone", 101)
             .unwrap();
@@ -1494,7 +2462,7 @@ mod tests {
             Err(PairError::Rejected),
             "after the code's lifetime"
         );
-        let code2 = create_pairing_code(&db, &[], "t", 200).unwrap();
+        let code2 = create_pairing_code(&db, "t", 200, PairingLimits::default()).unwrap();
         let d2 = reg
             .pair(peer(), &code2.code, &pub_hex(&key(3)), "tablet", 201)
             .unwrap();
@@ -1510,7 +2478,7 @@ mod tests {
     #[test]
     fn one_peer_is_locked_out_without_harming_other_peers() {
         let (root, db, reg) = setup();
-        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         let noisy = PairOrigin::network(ListenerKind::LanTls, "192.168.1.66".parse().unwrap());
         let honest = PairOrigin::network(ListenerKind::LanTls, "192.168.1.20".parse().unwrap());
         for i in 0..PAIR_PEER_FAILURE_LIMIT {
@@ -1528,7 +2496,7 @@ mod tests {
         reg.pair(honest, &code.code, &pub_hex(&key(1)), "a", 121)
             .unwrap();
         // The lockout ends with the window.
-        let later = create_pairing_code(&db, &[], "t", 800).unwrap();
+        let later = create_pairing_code(&db, "t", 800, PairingLimits::default()).unwrap();
         reg.pair(noisy, &later.code, &pub_hex(&key(2)), "b", 801)
             .unwrap();
         let connection = open(&db).unwrap();
@@ -1546,7 +2514,7 @@ mod tests {
     #[test]
     fn a_locked_out_peer_can_still_resume_its_own_pairing() {
         let (root, db, reg) = setup();
-        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         let phone = PairOrigin::network(ListenerKind::LanTls, "192.168.1.30".parse().unwrap());
         let first = reg
             .pair(phone, &code.code, &pub_hex(&key(1)), "phone", 101)
@@ -1564,7 +2532,7 @@ mod tests {
         assert_eq!(again.device_id, first.device_id);
         // Only the resume gets through: a new code, or the used code with
         // another key, is still refused while the peer is locked out.
-        let fresh = create_pairing_code(&db, &[], "t", 131).unwrap();
+        let fresh = create_pairing_code(&db, "t", 131, PairingLimits::default()).unwrap();
         assert_eq!(
             reg.pair(phone, &fresh.code, &pub_hex(&key(2)), "b", 132),
             Err(PairError::Rejected)
@@ -1580,7 +2548,7 @@ mod tests {
     #[test]
     fn many_failing_peers_invalidate_pending_codes() {
         let (root, db, reg) = setup();
-        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         for i in 0..PAIR_GLOBAL_FAILURE_LIMIT {
             let peer = PairOrigin::network(
                 ListenerKind::LanTls,
@@ -1607,7 +2575,7 @@ mod tests {
     #[test]
     fn a_new_challenge_does_not_cancel_an_outstanding_one() {
         let (root, db, reg) = setup();
-        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         let k = key(1);
         let device = reg
             .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
@@ -1633,7 +2601,7 @@ mod tests {
     #[test]
     fn invalid_keys_labels_and_duplicates_are_rejected() {
         let (root, db, reg) = setup();
-        let c1 = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let c1 = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         assert_eq!(
             reg.pair(PairOrigin::IN_PROCESS, &c1.code, "zz", "a", 101),
             Err(PairError::Invalid)
@@ -1661,7 +2629,7 @@ mod tests {
             101,
         )
         .unwrap();
-        let c2 = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let c2 = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         assert_eq!(
             reg.pair(
                 PairOrigin::IN_PROCESS,
@@ -1678,7 +2646,7 @@ mod tests {
     #[test]
     fn token_needs_the_right_key_fresh_single_use_challenge_and_station() {
         let (root, db, reg) = setup();
-        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         let k = key(1);
         let d = reg
             .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
@@ -1713,12 +2681,23 @@ mod tests {
     #[test]
     fn revocation_and_permission_changes_apply_on_next_request() {
         let (root, db, reg) = setup();
-        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         let k = key(1);
         let d = reg
             .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
             .unwrap();
         let token = login(&reg, &d.device_id, &k, 110).unwrap();
+        // A waiting device's permissions are set by approving it.
+        assert!(!set_device_permissions(&db, &d.device_id, &[], "admin", 110).unwrap());
+        assert!(approve_device(
+            &db,
+            &d.device_id,
+            &[],
+            "admin",
+            PairingLimits::default(),
+            110
+        )
+        .unwrap());
 
         assert!(set_device_permissions(
             &db,
@@ -1746,7 +2725,7 @@ mod tests {
     #[test]
     fn corrupt_stored_permissions_fail_closed() {
         let (root, db, reg) = setup();
-        let code = create_pairing_code(&db, &[], "t", 100).unwrap();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
         let k = key(1);
         let d = reg
             .pair(PairOrigin::IN_PROCESS, &code.code, &pub_hex(&k), "a", 101)
