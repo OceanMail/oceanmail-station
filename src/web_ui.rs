@@ -1020,6 +1020,130 @@ process.stdout.write(JSON.stringify(out));
         );
     }
 
+    /// Station #761: the OCP link panel has a "Last 7 days (UTC)" table,
+    /// closed by default. Opening it reads `/api/v1/link/airtime?days=7`
+    /// once per session and draws the overview again. The table lists the
+    /// days newest first; no ledger, an unreadable ledger and a failed read
+    /// each give a fixed text, never the Station's error string; every
+    /// value is a text node.
+    #[test]
+    fn the_link_panel_shows_the_last_seven_days_of_airtime() {
+        const HARNESS: &str = r#"
+const vm = require("vm");
+const fs = require("fs");
+function DomNode() {}
+function make(tag) {
+  return Object.assign(Object.create(DomNode.prototype), { tag, attrs: {}, children: [], className: "", listeners: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener(k, f) { this.listeners[k] = f; },
+    append(...c) { this.children.push(...c); } });
+}
+function text(n) { return n.t !== undefined ? n.t : n.children.map(text).join(""); }
+function textOnly(n) { return n.t !== undefined || n.children.every(textOnly); }
+function find(n, key) {
+  if (!n || n.t !== undefined) return null;
+  if (n.attrs && n.attrs["data-key"] === key) return n;
+  for (const c of n.children || []) { const f = find(c, key); if (f) return f; }
+  return null;
+}
+const fetched = [];
+const ctx = {
+  document: { getElementById() { return make("x"); }, addEventListener() {}, createElement: make,
+    createTextNode(t) { return { t }; }, body: { classList: { toggle() {} } } },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  location: { hash: "" }, window: { addEventListener() {} }, setInterval() {}, setTimeout, clearTimeout,
+  AbortController,
+  fetch(route) { fetched.push(route); return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ days: 7, airtime: null }) }); },
+  console,
+};
+ctx.Node = DomNode;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const ok = (route, data) => ({ route, status: 200, data });
+const now = 1700000600;
+const reads = { health: ok("/api/v1/health", { status: "ok" }), station: ok("/api/v1/station", { created_at_unix: now - 86400 }),
+  link: ok("/api/v1/link", { radio: {}, note: "n", airtime: null }), queue: ok("/api/v1/queues/outbound", { entries: [] }),
+  history: ok("/api/v1/queues/outbound/history", { jobs: [] }), observer: ok("/api/v1/queues/outbound/observer", null),
+  storage: ok("/api/v1/security/storage", { production_storage_ready: true }) };
+const out = {};
+const p = ctx.renderOverview(reads, now).find((n) => n.attrs && n.attrs["data-key"] === "panel-OCP link");
+const details = find(p, "airtime-week");
+out.closed = details.tag === "details" && details.open !== true && details.attrs.open === undefined;
+out.summary = text(find(details, "airtime-week-summary"));
+out.before = text(find(details, "airtime-week-state"));
+out.fetchedBefore = fetched.length;
+details.open = true;
+details.listeners.toggle();
+details.listeners.toggle();
+const body = (res) => { const b = ctx.airtimeWeekBody(res); return { tag: b.tag, text: text(b), textOnly: textOnly(b) }; };
+const rowsOf = (res) => { const b = ctx.airtimeWeekBody(res);
+  const tbody = b.children.find((c) => c.tag === "tbody");
+  return { caption: text(b.children[0]), rows: tbody.children.map((tr) => tr.children.map(text)), textOnly: textOnly(b) }; };
+out.table = rowsOf(ok("/api/v1/link/airtime?days=7", { days: 3, airtime: [
+  { utc_day: 19673, placed_s: 61, answered_s: 0 },
+  { utc_day: 19675, placed_s: 125, answered_s: 59 },
+  { utc_day: 19674, placed_s: 0, answered_s: 0 } ] }));
+out.off = body(ok("", { days: 7, airtime: null }));
+out.error = body(ok("", { days: 7, airtime: null, airtime_error: "unknown: <b>raw</b> ledger text" }));
+out.failed = body({ route: "", status: 403, data: null });
+out.lost = body({ route: "", status: 0, data: null });
+setTimeout(() => {
+  out.fetched = fetched;
+  // The next draw of the overview shows the answer (this route's link has
+  // no state database), still closed until the operator opens it.
+  const again = find(ctx.renderOverview(reads, now).find((n) => n.attrs && n.attrs["data-key"] === "panel-OCP link"), "airtime-week");
+  out.after = text(find(again, "airtime-week-state"));
+  process.stdout.write(JSON.stringify(out));
+}, 50);
+"#;
+        let Some(out) = run_app_js_in_node(HARNESS) else {
+            return;
+        };
+        assert_eq!(out["closed"], true, "{out}");
+        assert_eq!(out["summary"], "Last 7 days (UTC)");
+        assert_eq!(out["before"], "Loading…");
+        assert_eq!(out["fetchedBefore"], 0, "nothing read until opened");
+        assert_eq!(
+            out["fetched"],
+            serde_json::json!(["/api/v1/link/airtime?days=7"]),
+            "read once, however often it is toggled"
+        );
+        assert_eq!(
+            out["after"],
+            "not metered (the link has no state database here)"
+        );
+        assert_eq!(
+            out["table"],
+            serde_json::json!({
+                "caption": "Last 3 UTC days, newest first",
+                "rows": [
+                    ["2023-11-14", "2m 5s", "0m 59s"],
+                    ["2023-11-13", "0m 0s", "0m 0s"],
+                    ["2023-11-12", "1m 1s", "0m 0s"]
+                ],
+                "textOnly": true
+            })
+        );
+        let fixed = |k: &str| out[k]["text"].as_str().unwrap().to_string();
+        assert_eq!(
+            fixed("off"),
+            "not metered (the link has no state database here)"
+        );
+        assert_eq!(
+            fixed("error"),
+            "unknown: the airtime ledger could not be read"
+        );
+        assert_eq!(
+            fixed("failed"),
+            "Could not read the last 7 days (HTTP 403)."
+        );
+        assert_eq!(fixed("lost"), "Could not read the last 7 days (HTTP 0).");
+        for k in ["off", "error", "failed", "lost"] {
+            assert_eq!(out[k]["tag"], "p", "{k}");
+            assert_eq!(out[k]["textOnly"], true, "{k}");
+        }
+    }
+
     /// SW-13: runs replaceView and paint in Node against a small DOM stub.
     /// A refresh puts focus back on the element with the same data-key
     /// (the new node, with preventScroll), keeps open <details>, panel
@@ -2031,6 +2155,7 @@ process.stdout.write(JSON.stringify(out));
             "/api/v1/queues/outbound/observer",
             "/api/v1/security/storage",
             "/api/v1/status/summary",
+            "/api/v1/link/airtime?days=7",
         ] {
             assert!(APP_JS.contains(&format!("\"{route}\"")), "missing {route}");
         }
