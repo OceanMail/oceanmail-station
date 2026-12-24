@@ -4554,11 +4554,13 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 &peer,
                                 Spent::with_tx(placed, *tx),
                             ),
+                            // A failed control write: the dial's count, read
+                            // before it, is kept (station #754).
                             Err(_) => meter(
                                 airtime.as_ref(),
                                 Airtime::Placed,
                                 &peer,
-                                Spent::since(placed),
+                                Spent::with_tx(placed, t.dial_error_tx().unwrap_or_default()),
                             ),
                             Ok(tnc::Dial::Connected | tnc::Dial::Inbound(_)) => {}
                         }
@@ -10606,5 +10608,18 @@ mod band2_queue_tests {
             assert!(bps == u64::MAX || estimated_airtime(MAX_BATCH_BYTES / 2, bps) <= cap);
         }
         assert_eq!(batch_bytes_airtime(0), batch_bytes_airtime(1));
+    }
+
+    /// Station #749: at the highest rate the policy accepts, the batch cap
+    /// still leaves a placed call real airtime to offer: tens of seconds,
+    /// not 0 ms.
+    #[test]
+    fn batch_bytes_airtime_is_not_zero_at_the_policy_maximum() {
+        use oceanmail_station::station_policy::BAND2_ESTIMATE_BPS_MAX;
+        let cap = batch_bytes_airtime(BAND2_ESTIMATE_BPS_MAX);
+        assert!(cap >= Duration::from_secs(50), "{cap:?}");
+        // One byte over the cap at that rate still does not fit, as above.
+        use oceanmail_station::ocp_scheduler::estimated_airtime;
+        assert!(estimated_airtime(MAX_BATCH_BYTES + 1, BAND2_ESTIMATE_BPS_MAX) > cap);
     }
 }
