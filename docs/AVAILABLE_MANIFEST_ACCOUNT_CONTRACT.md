@@ -1,6 +1,6 @@
 # Available manifest and account authorization boundary
 
-Status: accepted logical architecture/contract foundation, 2026-09-10. This specifies required behavior, not implemented API capabilities. No HTTP endpoints, wire schema, authentication scheme, cryptographic encoding or identifier format is selected here.
+Status: accepted logical architecture/contract foundation, 2026-09-10. Amended 2026-12-24 for owner decision D2, the Wharf (station #196): see [Holders under D2](#holders-under-d2-the-wharf). Text that D2 replaces is kept and marked **Superseded by D2**. This specifies required behavior, not implemented API capabilities. No HTTP endpoints, wire schema, authentication scheme, cryptographic encoding or identifier format is selected here.
 
 Authority: project-lead Available foundation decisions and [Desktop Decision 0009](https://github.com/OceanMail/oceanmail-desktop/blob/main/docs/decisions/0009-ordinary-mail-scheduling-and-importance.md). See [Station product decisions](OCEANMAIL_0_2_PRODUCT_STATION_DECISIONS.md) and [storage security gate](PHASE4_STORAGE_SECURITY.md).
 
@@ -16,14 +16,35 @@ Available is recipient-authorized metadata describing content that exists at ano
 | Recipient Station, when present | Authenticate the client principal; enforce principal → account grants; persist recipient-visible availability and retrieval intent; validate ownership, eligibility and representations; schedule/execute approved retrieval; own local progress/evidence after client disconnect. |
 | Hosted Server/service when no recipient Station exists | In accepted direct-Internet/Lite operation, authenticate the client principal, enforce account grants, own the hosted recipient-visible Available state/retrieval plan, and execute or coordinate permitted hosted retrieval/synchronization without pretending a Station exists. |
 | Source/holder | Be authoritative that the identified payload/components exist; generate or supply trustworthy availability metadata and provenance; bind disclosure to the intended recipient/account and require holder-side authorization or equivalent end-to-end confidentiality before private metadata leaves the holder. |
-| Server | Be authoritative for hosted OceanMail mailbox/account availability, service/account policy and balances/credits. Internet ingress can originate availability metadata for hosted mail. |
-| Sender Station/native OMail holder | Originate availability metadata for decentralized native OMail without requiring central OceanMail infrastructure, while enforcing recipient/account binding before disclosure. |
+| Server | Be authoritative for hosted OceanMail mailbox/account availability, service/account policy and balances/credits. Internet ingress can originate availability metadata for hosted mail. Under D2 the Station-facing role is the **Wharf**, which manages Available and is the authoritative holder; see [Holders under D2](#holders-under-d2-the-wharf). |
+| Sender Station/native OMail holder | **Superseded by D2:** ~~Originate availability metadata for decentralized native OMail without requiring central OceanMail infrastructure, while enforcing recipient/account binding before disclosure.~~ Under D2 the sender's Station may send a manifest directly only for known `To`/`Cc` recipients on a known boat, and is a holder only for a direct pull in direct contact; see [Holders under D2](#holders-under-d2-the-wharf). It still enforces recipient/account binding before disclosure. |
 
 The **active recipient-side plan owner** is the recipient Station when one is present. In accepted Station-less hosted/Lite direct-Internet operation, the hosted Server/service assumes the corresponding authentication, account-grant, durable-plan, and execution-coordination responsibilities. The two modes must expose equivalent privacy/authorization semantics even though their implementation locations differ.
 
-Native boat-to-boat Available must work without the central Server. This does not permit a Station to invent hosted service balances or grant account access. Native account enrollment/trust and applicable local resource authorization remain prerequisites to implementation; central availability is not their mandatory source.
+**Superseded by D2:** ~~Native boat-to-boat Available must work without the central Server.~~ Under D2 every Station-originated message also goes to the Wharf, and there is no serverless mail through v1.0. This does not permit a Station to invent hosted service balances or grant account access. Native account enrollment/trust and applicable local resource authorization remain prerequisites to implementation; central availability is not their mandatory source.
 
 Payloads remain in authoritative stores. Recipient-side metadata, mappings and plans coordinate those stores; this contract does not create a second payload queue. Normal local delivery/retrieval remains SMTP/IMAP around the established constrained transport.
+
+## Holders under D2, the Wharf
+
+Owner decision D2 ([project PR #74](https://github.com/OceanMail/oceanmail-project/pull/74#issuecomment-7541628428)), applied in the PROPOSED [OMail object spec](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/omail-object.md) §5, names two holders for Available. The **Wharf** is the OceanMail service that talks to Stations, resolves public OceanMail addresses in the registry and manages Available. Every Station-originated message sends its full copy to the Wharf.
+
+| Recipient | Who sends the manifest | Who holds the message for the recipient Station |
+| --- | --- | --- |
+| Known `To` or `Cc` recipient on a known boat | The sender's Station, directly, or the Wharf | The sender's Station, **only for a direct pull while the two Stations are in direct contact**; otherwise the Wharf |
+| Unknown OceanMail recipient | The Wharf, after it resolves the registry and places the item in Available | The Wharf |
+| `Bcc` recipient | The Wharf | The Wharf |
+
+- **The Wharf is the authoritative holder.** It is the holder for every recipient it reaches, and the fallback for every other one.
+- **The sender's Station is a holder only for a direct pull in direct contact.** If reaching the sender's Station needs any relay, the recipient Station requests the message from the Wharf. A recipient Station never fetches a body from the sender's Station through a relay.
+- **The sender's Station may stop holding.** It may expunge its copy once the Wharf has confirmed that it holds it. A direct pull that comes later is answered by sending the recipient Station to the Wharf. The manifest flow must not assume that the sender still holds the body.
+- **One manifest can serve several recipients on the same Station.** The holder-side authorization of [Private metadata and authorization](#private-metadata-and-authorization) still applies per recipient. Each recipient's metadata is released only to that recipient's account, never to another account named in the same manifest.
+- **`Bcc` recipients never get a direct manifest from the sender's Station.** Their copy is a separate object that only the Wharf can open ([R4 on project #163](https://github.com/OceanMail/oceanmail-project/issues/163#issuecomment-8026675110)). No `To` or `Cc` recipient's Station learns who the `Bcc` recipients are.
+- **"Known"** has the meaning in the OMail object spec §5: the sender's Station has a valid key record for that boat, and its directory shows the recipient active there. Without both, the recipient is unknown, and only the Wharf reaches them.
+
+Open in the OMail object spec, and **not decided here**:
+- **OPEN-15:** how the recipient split is encoded. This covers the copies the Wharf sends, mail with no `To`, and recipient roles from SMTP.
+- **OPEN-16:** whether a `Cc` recipient named in a direct manifest may pull the body directly from the sender's Station.
 
 ## Identities
 
@@ -110,7 +131,7 @@ Server remains authoritative for hosted service/account balances, credits and po
 
 Until authoritative accounting exists, report it explicitly as unavailable/unknown and fail closed for spending beyond known authorization. Unknown is not zero, unlimited, approved or denied-by-policy; unavailable means the capability/source cannot currently supply a fact. Known zero is a real value. Stale evidence must retain its provenance and cannot silently authorize spending. The eventual representation of these states is not specified here.
 
-Native holder availability does not require a Server balance lookup merely to exist. It also does not imply free/unlimited transfer: execution still requires known applicable authorization/resource policy. The native/offline policy and trust mechanism must be designed without adding a central Server dependency to boat-to-boat availability.
+Native holder availability does not require a Server balance lookup merely to exist. It also does not imply free/unlimited transfer: execution still requires known applicable authorization/resource policy. **Superseded by D2:** ~~The native/offline policy and trust mechanism must be designed without adding a central Server dependency to boat-to-boat availability.~~ Under D2 the Wharf is the authoritative holder, and a direct manifest from the sender's Station adds to it rather than replacing it.
 
 Estimates are not actual debits. Approval is operation/batch-scoped, not a reusable blanket grant; increasing work beyond approved scope requires renewed authorization. Successful recipient-approved constrained-link receipt, incomplete attempts, reservations, actual usage and Server reconciliation remain distinct. Missing accounting must not prevent permitted protective intent such as holding/deferring work, while it must prevent unauthorized new spend.
 
