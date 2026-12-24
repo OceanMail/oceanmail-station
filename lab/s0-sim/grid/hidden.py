@@ -34,6 +34,8 @@ def main():
     prof, k, seed, slot, trials, retries = (sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]),
                                             int(sys.argv[5]), int(sys.argv[6]))
     spread = float(sys.argv[7]) if len(sys.argv) > 7 else 2.0
+    if not 1 <= trials <= 255:
+        sys.exit("TRIALS must be 1 to 255: the trial number goes on air as one byte")
     names = ["r0"] + ["h%d" % i for i in range(1, k + 1)]
     links = [("r0", "h%d" % i) for i in range(1, k + 1)]
     tag = "hid-%s-k%d-r%d-s%d" % (prof, k, retries, seed)

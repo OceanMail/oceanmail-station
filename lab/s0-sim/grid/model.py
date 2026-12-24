@@ -51,10 +51,22 @@ class Channel:
                 if f[2] != node and self.audible(node, f[2]) and f[0] + SENSE_S <= t < f[1]]
         return max(ends) if ends else None
 
+    def own_busy(self, node, t):
+        """End of `node`'s own frame that a frame keyed at t would overlap,
+        else None: one modem sends one frame at a time."""
+        ends = [g[1] for g in self.frames if g[2] == node and g[0] < t + T_FRAME_S and t < g[1]]
+        return max(ends) if ends else None
+
     def send_time(self, node, t):
-        """When Mercury actually keys a frame asked for at t."""
+        """When Mercury actually keys a frame asked for at t: after the
+        Station's own frames (its queue), then after the clear-channel
+        wait, which starts once the frame is next in its queue."""
         t_ask = t
         while True:
+            o = self.own_busy(node, t)
+            if o is not None:
+                t = t_ask = o
+                continue
             b = self.busy_for(node, t)
             if b is None or t - t_ask >= MAX_WAIT_S:
                 return t
@@ -112,10 +124,15 @@ def answers(n, profile, seed, window=None, limit=600.0):
     return summary(n, heard, rounds, ch, limit)
 
 
+def airtime(ch, horizon):
+    """Air the frames take within [0, horizon)."""
+    return sum(max(0.0, min(f[1], horizon) - f[0]) for f in ch.frames if f[0] < horizon)
+
+
 def summary(n, heard, rounds, ch, horizon):
     ts = sorted(heard.values())
     k95 = -(-95 * n // 100)
-    air = sum(f[1] - f[0] for f in ch.frames)
+    air = airtime(ch, horizon)
     return {"n": n, "heard": len(heard), "share": round(len(heard) / n, 3),
             "t95_s": round(ts[k95 - 1], 1) if len(ts) >= k95 else None,
             "t_all_s": round(ts[-1], 1) if len(ts) == n else None, "rounds": rounds,
@@ -130,15 +147,18 @@ def discovery(n, profile, seed, mode, period, run_after=600.0):
     ch = Channel(rng, P_DECODE[profile])
     end = period + run_after
     ev = []
+    seq = iter(range(10 ** 9))
+    def push(t, who, kind, f=None):
+        heapq.heappush(ev, (t, next(seq), who, kind, f))
     for i in range(1, n + 1):
         t = rng.uniform(0, period)
         while t < end:
-            heapq.heappush(ev, (t, i, "P"))
+            push(t, i, "P")
             t += period * rng.uniform(0.9, 1.1)
     join = period
     known = {}
     if mode == "active":
-        heapq.heappush(ev, (join, "j0", "Q"))
+        push(join, "j0", "Q")
     window = max(2, n)
     def learn(upto):
         for f in ch.frames:
@@ -147,24 +167,29 @@ def discovery(n, profile, seed, mode, period, run_after=600.0):
                 known[f[2]] = f[1] - join
 
     while ev:
-        t, who, kind = heapq.heappop(ev)
+        t, _, who, kind, qf = heapq.heappop(ev)
         if t >= end:
             break
         if kind == "Q?":
             # j0 re-queries, with the bitmap of what it has heard, if anyone is missing
             learn(t)
             if len(known) < n:
-                heapq.heappush(ev, (t, "j0", "Q"))
+                push(t, "j0", "Q")
+            continue
+        if kind == "Qrx":
+            # Decided at the query's end, once every frame that overlaps it
+            # is on the channel (Stations that key during it miss it).
+            for i in range(1, n + 1):
+                if i not in known and ch.decoded(qf, i):
+                    push(qf[1] + rng.randrange(window) * SLOT_S + rng.uniform(0, 0.4), i, "A")
             continue
         f = ch.key(who, ch.send_time(who, t), kind)
         if kind == "Q":
-            for i in range(1, n + 1):
-                if i not in known and ch.decoded(f, i):
-                    heapq.heappush(ev, (f[1] + rng.randrange(window) * SLOT_S + rng.uniform(0, 0.4), i, "A"))
-            heapq.heappush(ev, (f[0] + 5 + window * SLOT_S + 8, "j0", "Q?"))
+            push(f[1], "j0", "Qrx", f)
+            push(f[0] + 5 + window * SLOT_S + 8, "j0", "Q?")
     learn(end)
     res = summary(n, known, 0, ch, end)
-    grid_air = sum(f[1] - f[0] for f in ch.frames)
+    grid_air = airtime(ch, end)
     res.update(mode=mode, period_s=period, grid_airtime_share=round(grid_air / end, 4))
     return res
 
@@ -198,7 +223,9 @@ def hidden(k, profile, seed, trials, retries, spread=2.0, timeout=12.0):
                 sent.append((ch.key(h, ch.send_time(h, ta), "M"), h, n_try))
                 tx += 1
             rcpts = []
-            for f, h, n_try in sent:
+            # r0 decides each message in the order they end; a receipt it
+            # keys before a later message ends can cost it that message.
+            for f, h, n_try in sorted(sent, key=lambda x: x[0][1]):
                 if ch.decoded(f, "r0"):
                     rcpts.append((ch.key("r0", ch.send_time("r0", f[1]), "K"), f, h, n_try))
             got = set()
@@ -252,8 +279,10 @@ def agg(rs):
         v = [r[k] for r in rs if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)]
         if v:
             v.sort()
+            # Times are over the runs that got there ("count" of "runs"):
+            # conditional on completion, not over all runs.
             out[k] = {"mean": round(sum(v) / len(v), 3), "p95": v[int(0.95 * (len(v) - 1))], "max": v[-1],
-                      "count": len(v)}
+                      "count": len(v), "runs": len(rs)}
     return out
 
 
