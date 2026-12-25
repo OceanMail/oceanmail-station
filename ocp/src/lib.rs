@@ -30,6 +30,7 @@ pub mod fec;
 pub mod fec_store;
 pub mod keydir;
 pub mod mail_item;
+pub mod omail;
 pub mod relay_retention;
 pub mod session;
 pub mod store;
