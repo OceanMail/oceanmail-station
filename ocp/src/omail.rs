@@ -40,6 +40,11 @@
 //! - **The body** is the RFC 5322 message (R7), xz-compressed as stage C items
 //!   are (OPEN-8). [`MailInner::message`] decompresses it under
 //!   [`MAX_MAIL_BYTES`]; more is an error, never a truncation.
+//! - **No object-level cap here.** A `mail` object is bounded by the OCP item
+//!   limit (a Station setting, station #110; spec §8), which the OCP layer
+//!   applies before the bytes reach `decode`. Inside it, `decode` allocates
+//!   only for what it has read: a declared length or count is checked
+//!   against the bytes left before anything is taken or reserved.
 //! - The inner map is **unsealed** here. ADR-022 sealing of the Band 2 inner
 //!   is slice 2 (station #657).
 //!
@@ -620,11 +625,16 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(self.take(n)?).map_err(|_| OmailError::NotUtf8(at))
     }
 
-    /// An array head; the count is bounded by the bytes left, since every
-    /// element takes at least one.
-    fn array(&mut self, at: &'static str) -> Result<usize, OmailError> {
+    /// An array head whose elements each take at least `min` bytes: a count
+    /// the bytes left can't hold is `Truncated` at once. The caller grows
+    /// its vector as elements arrive and never reserves from the count
+    /// (Boomer's B1 on #792): a declared count is only a claim.
+    fn array(&mut self, at: &'static str, min: usize) -> Result<usize, OmailError> {
         let n = self.expect(ARRAY, at, "an array")?;
-        self.len(n)
+        usize::try_from(n)
+            .ok()
+            .filter(|&n| n <= self.left() / min)
+            .ok_or(OmailError::Truncated)
     }
 
     fn array_of(&mut self, at: &'static str, want: usize) -> Result<(), OmailError> {
@@ -842,16 +852,18 @@ fn read_inner(r: &mut Reader<'_>) -> Result<MailInner, OmailError> {
             "from" => from = Some(read_address(r, "from")?),
             "to" => to = Some(read_address(r, "to")?),
             "cc" => {
-                let n = r.array("cc")?;
-                let mut v = Vec::with_capacity(n);
+                // An address is at least 3 bytes: `[tag, ""]`.
+                let n = r.array("cc", 3)?;
+                let mut v = Vec::new();
                 for _ in 0..n {
                     v.push(read_address(r, "cc")?);
                 }
                 cc = Some(v);
             }
             "components" => {
-                let n = r.array("components")?;
-                let mut v = Vec::with_capacity(n);
+                // A component is at least 1 byte (an empty map, refused).
+                let n = r.array("components", 1)?;
+                let mut v = Vec::new();
                 for _ in 0..n {
                     let mut cm = r.map("component")?;
                     let (mut id, mut media_type, mut size) = (None, None, None);
@@ -1271,6 +1283,30 @@ Message-ID: <abc@bddy>\r\nSubject: hi\r\n\r\nHello.\r\n";
         ]
         .concat();
         assert_eq!(decode(&v), Err(OmailError::Truncated));
+    }
+
+    /// A huge declared `cc` or `components` count is refused at once, and
+    /// nothing is reserved from it (Boomer's B1 on #792).
+    #[test]
+    fn a_huge_declared_count_is_truncated_not_reserved() {
+        for key in ["cc", "components"] {
+            let mut e = inner_entries();
+            let i = e.iter().position(|(k, _)| k == &t(key)).unwrap();
+            // 2^32 - 1 elements, then nothing.
+            e[i].1 = vec![0x9a, 0xff, 0xff, 0xff, 0xff];
+            assert_eq!(decode(&rebuild(&e)), Err(OmailError::Truncated), "{key}");
+            // A count the bytes left could hold only at one byte per
+            // address: still refused before reading, since an address
+            // takes three.
+            let left_after = e[i + 1..]
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>() as u64;
+            if key == "cc" {
+                e[i].1 = h(ARRAY, left_after);
+                assert_eq!(decode(&rebuild(&e)), Err(OmailError::Truncated));
+            }
+        }
     }
 
     #[test]

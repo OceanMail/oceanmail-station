@@ -3,7 +3,8 @@
 //! a Station receives, so a hostile one must not crash it.
 //!
 //! Input: the object bytes. Checks:
-//! - no panic, and a huge declared length never allocates;
+//! - no panic, and a huge declared length or count is refused before
+//!   anything is reserved from it;
 //! - an accepted object encodes back to exactly the input bytes (the decode
 //!   is strict: only canonical CBOR that `encode` writes is accepted);
 //! - an accepted body decompresses under a small cap to an `Ok` no longer
