@@ -341,6 +341,60 @@ fn main() {
             &with_cap(mail_item::MAX_HEAD_BYTES, item),
         );
     }
+    // OMail objects 0.1.0 (station #656): an Ordinary mail object with Cc,
+    // an Internet recipient and a Message-ID; an Emergency one with no Cc
+    // and no Message-ID; and one with several components.
+    let dir = corpus.join("omail");
+    {
+        use oceanmail_ocp::omail::{
+            encode, Address, Class, Component, Compression, MailInner, MailObject, MsgId, Outer,
+        };
+        let m = b"From: joe@bddy.oceanmail.fyi\r\nTo: clark@kslw.oceanmail.fyi\r\n\r\nHi.\r\n";
+        let mut inner = MailInner {
+            msg_id: MsgId {
+                station: "bddy.oceanmail.fyi".into(),
+                random: [7; 16],
+            },
+            created: 1_798_000_000,
+            from: Address::Grid("joe@bddy.oceanmail.fyi".into()),
+            to: Address::Grid("clark@kslw.oceanmail.fyi".into()),
+            cc: vec![
+                Address::Grid("frank@zz9.oceanmail.fyi".into()),
+                Address::Internet("herman@example.com".into()),
+            ],
+            components: vec![Component {
+                id: 0,
+                media_type: "text/plain".into(),
+                size: m.len() as u64,
+            }],
+            body: Vec::new(),
+            compression: Compression::Xz,
+            rfc_message_id: Some("<abc@bddy>".into()),
+        };
+        inner.set_message(m).unwrap();
+        let ordinary = MailObject {
+            outer: Outer {
+                class: Class::Ordinary,
+                dest: "wharf.oceanmail.fyi".into(),
+            },
+            inner: inner.clone(),
+        };
+        put(&dir, "ordinary", &encode(&ordinary).unwrap());
+        let mut emergency = ordinary.clone();
+        emergency.outer.class = Class::Emergency;
+        emergency.inner.cc.clear();
+        emergency.inner.rfc_message_id = None;
+        put(&dir, "emergency", &encode(&emergency).unwrap());
+        let mut parts = ordinary;
+        parts.inner.components = (0..5)
+            .map(|id| Component {
+                id,
+                media_type: "application/octet-stream".into(),
+                size: 300_000 * id,
+            })
+            .collect();
+        put(&dir, "components", &encode(&parts).unwrap());
+    }
     // Broadcast FEC shard frames (station #372): an original and a repair
     // frame at T = 36 (DATAC4), a one-shard item, the last (padded)
     // original, a DATAC3 frame, and a frame whose check is wrong.
