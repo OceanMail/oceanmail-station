@@ -203,8 +203,11 @@ def overhead(n, period, answers_air=0.0, horizon=3600.0):
 def hidden(k, profile, seed, trials, retries, spread=2.0, timeout=12.0):
     """hidden.py's protocol: k senders that cannot hear each other, one
     receiver r0 that answers each message it decodes with a receipt; a
-    sender with no receipt tries again after `timeout` plus a random
-    backoff of 0..3 slots, at most `retries` more times."""
+    sender with no receipt `timeout` after it asked to send tries again,
+    after a random backoff of 0..3 slots, at most `retries` more times.
+    Sends, timeouts and reception decisions run on one clock, so a
+    frame is decided only at its end, once every frame overlapping it
+    is on the channel."""
     rng = random.Random(seed)
     hs = ["h%d" % i for i in range(1, k + 1)]
     hears = {"r0": set(hs)}
@@ -213,30 +216,38 @@ def hidden(k, profile, seed, trials, retries, spread=2.0, timeout=12.0):
     ch = Channel(rng, P_DECODE[profile], hears)
     ok = first = tx = 0
     t = 0.0
+    seq = iter(range(10 ** 9))
     for _ in range(trials):
-        nxt = {h: (t + rng.uniform(0, spread), 1) for h in hs}
-        while nxt:
-            batch = sorted((ta, h, n_try) for h, (ta, n_try) in nxt.items())
-            nxt = {}
-            sent = []
-            for ta, h, n_try in batch:
-                sent.append((ch.key(h, ch.send_time(h, ta), "M"), h, n_try))
+        ev = []
+        def push(at, kind, h, f=None):
+            heapq.heappush(ev, (at, next(seq), kind, h, f))
+        left = {h: retries + 1 for h in hs}
+        tries = {h: 0 for h in hs}
+        got = set()
+        for h in hs:
+            push(t + rng.uniform(0, spread), "S", h)
+        while ev:
+            now, _, kind, h, f = heapq.heappop(ev)
+            if kind == "S":
+                # a send, or a timeout with no receipt yet
+                if h in got or left[h] == 0:
+                    continue
+                left[h] -= 1
+                tries[h] += 1
                 tx += 1
-            rcpts = []
-            # r0 decides each message in the order they end; a receipt it
-            # keys before a later message ends can cost it that message.
-            for f, h, n_try in sorted(sent, key=lambda x: x[0][1]):
+                m = ch.key(h, ch.send_time(h, now), "M")
+                push(m[1], "Mrx", h, m)
+                push(now + timeout + (rng.randrange(4) * SLOT_S if left[h] > 0 else 0), "S", h)
+            elif kind == "Mrx":
                 if ch.decoded(f, "r0"):
-                    rcpts.append((ch.key("r0", ch.send_time("r0", f[1]), "K"), f, h, n_try))
-            got = set()
-            for kf, f, h, n_try in rcpts:
-                if ch.decoded(kf, h):
+                    kf = ch.key("r0", ch.send_time("r0", f[1]), "K")
+                    push(kf[1], "Krx", h, kf)
+            elif kind == "Krx":
+                # a late receipt still counts, as in hidden.py
+                if h not in got and ch.decoded(f, h):
                     got.add(h)
                     ok += 1
-                    first += n_try == 1
-            for f, h, n_try in sent:
-                if h not in got and n_try <= retries:
-                    nxt[h] = (f[0] + timeout + rng.randrange(4) * SLOT_S, n_try + 1)
+                    first += tries[h] == 1
         t = max(f[1] for f in ch.frames) + 4
     m = trials * k
     return {"senders": k, "retries": retries, "messages": m, "delivered_share": round(ok / m, 3),

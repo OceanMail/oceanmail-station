@@ -13,7 +13,7 @@ Results labelled **MODEL** come from `model.py`, not from Mercury. Everything el
 | Grid messages use ≤ 10 % of airtime at 40 | – | – | – | presence every 600 s: 24.7 %; every 1500 s: 9.9 % plus 4 to 5 % per join | **FAIL** when combined with the discovery limit |
 | 99 % delivery with retries when Stations are hidden | (by hidden senders, not Stations; see AC 4) | | | | **FAIL at 3+ hidden senders** (MODEL, and 1 kept Mercury run) |
 
-Hidden Stations, 3 retries: 2 hidden senders pass on Mercury in the 2 kept runs at good (100 % each). 3 hidden senders deliver 97.8 % in the 1 kept Mercury run (poor), which is 1 lost message of 45. In the MODEL, 5 hidden senders deliver 83 % (good) and 71 % (poor).
+Hidden Stations, 3 retries: 2 hidden senders pass on Mercury in the 2 kept runs at good (100 % each). 3 hidden senders deliver 97.8 % in the 1 kept Mercury run (poor), which is 1 lost message of 45. In the MODEL, 5 hidden senders deliver 84 % (good) and 72 % (poor).
 
 "% of runs" is the share of all model runs that met the limit, timed-out runs included. 200 seeds for answers, 50 for discovery and hidden. Mean and p95 times are only over the runs that finished, so the tables give how many those are.
 
@@ -105,11 +105,11 @@ MODEL, 20 messages per sender, 50 seeds, mean delivered (share of runs at ≥ 99
 | Retries | Profile | 2 | 3 | 5 | 10 |
 |---|---|---|---|---|---|
 | 0 | good | 25 % (0 %) | 12 % (0 %) | 7 % (0 %) | 3 % (0 %) |
-| 3 | good | 98.9 % (72 %) | 96.3 % (20 %) | 82.9 % (0 %) | 44.9 % (0 %) |
-| 5 | good | 99.8 % (96 %) | 100 % (98 %) | 98.4 % (54 %) | 72.8 % (0 %) |
+| 3 | good | 99.3 % (80 %) | 97.7 % (34 %) | 83.5 % (0 %) | 40.3 % (0 %) |
+| 5 | good | 100 % (100 %) | 99.9 % (94 %) | 97.5 % (34 %) | 61.0 % (0 %) |
 | 0 | poor | 21 % (0 %) | 10 % (0 %) | 5 % (0 %) | 2 % (0 %) |
-| 3 | poor | 96.5 % (30 %) | 89.8 % (0 %) | 71.0 % (0 %) | 37.8 % (0 %) |
-| 5 | poor | 99.8 % (92 %) | 98.8 % (48 %) | 93.2 % (4 %) | 61.1 % (0 %) |
+| 3 | poor | 96.6 % (34 %) | 91.4 % (0 %) | 71.9 % (0 %) | 33.7 % (0 %) |
+| 5 | poor | 99.8 % (94 %) | 98.9 % (62 %) | 92.6 % (2 %) | 50.6 % (0 %) |
 
 Without retries, hidden senders lose 77 to 100 % of their messages, because their frames overlap at the receiver. With 3 retries, 2 hidden senders meet the limit on Mercury. 3 senders miss it on Mercury and in the MODEL. More retries help only up to about 3 senders, and each retry costs another 3.7 s of air.
 
@@ -140,7 +140,7 @@ Addressed-only fails limits 1 to 3 at 40 by a wide margin. It can't find a Stati
 - **One channel, one hop.** Every Station shares one frequency and either hears another or doesn't. There is no band choice, no propagation that changes over the day, no partial hearing, no multi-hop and no relay.
 - **Other users of the channel.** The simulator has no other traffic, no QRM and no non-Mercury stations. Real overhead and collisions will be higher.
 - **Real radios.** No PTT delay, no AGC, no radio turnaround, no frequency error.
-- **Size.** Mercury ran with up to 5 Stations on this 4-core host, paced slower than real time (`GRID_SPEED` 0.5). 10, 20 and 40 Stations are MODEL only. The model is fitted to Mercury in three places: frame time 3.7 s, decode probability (good 1.0, poor 0.9) and capture (0.23 when two frames overlap, fitted to the 2-sender hidden runs). At poor it is more optimistic than Mercury without retries (3 senders: MODEL 10 %, Mercury 0 to 2 %) and less optimistic with them (2 senders: MODEL 96.5 %, Mercury 100 %). Each Station's frames are sent one after another, and a receiver decides on a frame only once every frame overlapping it is placed.
+- **Size.** Mercury ran with up to 5 Stations on this 4-core host, paced slower than real time (`GRID_SPEED` 0.5, reruns 0.4). 10, 20 and 40 Stations are MODEL only. The model is fitted to Mercury in three places: frame time 3.7 s, decode probability (good 1.0, poor 0.9) and capture (0.23 when two frames overlap, fitted to the 2-sender hidden runs). At poor it is more optimistic than Mercury without retries (3 senders: MODEL 10 %, Mercury 0 to 2 %) and less optimistic with them (2 senders: MODEL 96.6 %, Mercury 100 %). Each Station's frames are sent one after another, and a receiver decides on a frame only at its end, once every frame overlapping it is placed (hidden senders' sends, timeouts and receipts run on one clock).
 - **Late blocks.** SIM-5 discards a run with late blocks, and so does every table here. The first runs that fell behind are in `results/mercury-*.jsonl` with their counts. Their reruns at a slower pace are in `results/mercury-*-rerun.jsonl`. The capture value was fitted to the 2-sender runs before any were left out. The one kept 2-sender run without retries (good, 23.3 %) is close to the MODEL's 25 %.
 - **Small samples.** 15 messages per sender per Mercury run, 2 seeds. One lost message is 2.2 % at 3 senders.
 
