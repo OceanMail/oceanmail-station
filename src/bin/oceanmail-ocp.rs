@@ -133,7 +133,7 @@
 //!     SPOOL/out/PEER older than --stale-tmp-s seconds (default 3600) and
 //!     logs a count per peer: a crash between the write and the rename
 //!     leaves one behind (station #131). A younger one is left alone, as
-//!     `enqueue` may still be writing it.
+//!     `enqueue` may still be writing it. Below 60 is refused (#795).
 //!     Relay retention (station #117): at start and every 10 minutes while
 //!     idle or reconnecting to the TNC (#708), a relay copy (in
 //!     SPOOL/sent/PEER after custody went onward, or still queued in
@@ -3916,6 +3916,26 @@ fn db_setting(db: Option<&Path>) -> String {
     )
 }
 
+/// Station #795: the least `--stale-tmp-s` taken, in seconds. A smaller
+/// value could let the start-up sweep delete the temp file of an
+/// `enqueue` that is still writing it, and Postfix would then defer that
+/// mail. An `enqueue` writes one item and renames it, which takes well
+/// under a minute.
+const MIN_STALE_TMP_S: u64 = 60;
+
+/// `--stale-tmp-s` (default 3600): refused below [`MIN_STALE_TMP_S`].
+fn stale_tmp_age(a: &Args) -> Result<Duration, String> {
+    let s: u64 = a.num("stale-tmp-s", 3600)?;
+    if s < MIN_STALE_TMP_S {
+        return Err(format!(
+            "--stale-tmp-s {s}: must be at least {MIN_STALE_TMP_S}, or the \
+             start-up sweep could delete the temp file of an enqueue that \
+             is still running"
+        ));
+    }
+    Ok(Duration::from_secs(s))
+}
+
 /// Station #131: delete `enqueue` temp files (`.NAME.tmp`, see
 /// `queue_item`) in each `out/PEER` whose mtime is at least `max_age` old.
 /// A crash between the write and the rename leaves one behind for good;
@@ -4513,7 +4533,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let poll = Duration::from_secs(a.num("poll-s", 30u64)?.max(1));
     let pull_s: u64 = a.num("pull-s", 3600u64)?;
     let attempts: u32 = a.num("connect-attempts", 3u32)?;
-    let stale_tmp = Duration::from_secs(a.num("stale-tmp-s", 3600u64)?);
+    let stale_tmp = stale_tmp_age(a)?;
     let retention = relay_retention_policy(a)?;
     let (rcfg, ccfg) = station_configs(a, &mycall)?;
     for d in [
@@ -10399,6 +10419,27 @@ mod stale_enqueue_tmp_tests {
         // A second start finds nothing more to do.
         assert!(sweep_stale_enqueue_tmp(&spool, hour).is_empty());
         fs::remove_dir_all(&spool.root).unwrap();
+    }
+
+    /// Station #795: `--stale-tmp-s` below the minimum is refused, so the
+    /// sweep can't take a running `enqueue`'s temp file.
+    #[test]
+    fn stale_tmp_age_has_a_floor() {
+        let age = |v: Option<&str>| {
+            let argv: Vec<String> = match v {
+                Some(v) => vec!["--stale-tmp-s".into(), v.into()],
+                None => Vec::new(),
+            };
+            stale_tmp_age(&Args::parse(&argv).unwrap())
+        };
+        assert_eq!(age(None), Ok(Duration::from_secs(3600)));
+        assert_eq!(age(Some("60")), Ok(Duration::from_secs(60)));
+        for v in ["0", "59"] {
+            let err = age(Some(v)).unwrap_err();
+            assert!(err.contains(&format!("--stale-tmp-s {v}")), "{err}");
+            assert!(err.contains("at least 60"), "{err}");
+        }
+        assert!(age(Some("-1")).unwrap_err().contains("bad value"));
     }
 }
 
