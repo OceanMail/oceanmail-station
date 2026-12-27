@@ -112,9 +112,10 @@ section "Device pairing console tool"
 test -x /usr/bin/oceanmail-device-pairing || fail "oceanmail-device-pairing missing"
 # As the service user with no flags: must find the packaged state DB.
 setpriv --reuid oceanmail --regid oceanmail --init-groups \
-    env -u OCEANMAIL_STATE_DB /usr/bin/oceanmail-device-pairing start --permission station_status_read \
+    env -u OCEANMAIL_STATE_DB /usr/bin/oceanmail-device-pairing start \
     >"$EV/pairing-start.json" || fail "oceanmail-device-pairing start failed"
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["code"] and d["permissions"] == ["station_status_read"], d' "$EV/pairing-start.json" \
+# Station #769: a code carries no permissions; an admin approves the device.
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["code"] and "permissions" not in d, d' "$EV/pairing-start.json" \
     || fail "pairing code output incomplete"
 # As root it must refuse rather than leave root-owned SQLite side files.
 if /usr/bin/oceanmail-device-pairing list >"$EV/pairing-root.log" 2>&1; then

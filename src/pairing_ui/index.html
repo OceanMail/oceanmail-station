@@ -53,6 +53,26 @@
     <p class="error" id="paired-error" role="alert"></p>
   </section>
 
+  <section id="waiting" class="panel" aria-labelledby="waiting-title" hidden>
+    <h2 id="waiting-title">Waiting for approval</h2>
+    <p>The Station paired this device, but it can do nothing until an administrator
+      approves it. Choose the access you want; the administrator decides what it gets.</p>
+    <form id="waiting-form" autocomplete="off" novalidate>
+      <fieldset>
+        <legend>Access to ask for</legend>
+        <div id="waiting-access" class="choices"></div>
+      </fieldset>
+      <button type="submit" id="waiting-submit">Send request</button>
+    </form>
+    <p id="waiting-state" role="status"></p>
+    <p class="hint" id="waiting-until"></p>
+    <div class="actions">
+      <button type="button" id="waiting-check">Check again</button>
+      <button type="button" id="waiting-withdraw">Withdraw this pairing</button>
+    </div>
+    <p class="error" id="waiting-error" role="alert"></p>
+  </section>
+
   <section id="accounts" class="panel" aria-labelledby="accounts-title" hidden>
     <h2 id="accounts-title">Mail accounts on this device</h2>
     <p id="accounts-empty">No mail account on this device yet. Account screens stay locked until you add one.</p>
