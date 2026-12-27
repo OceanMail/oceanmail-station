@@ -588,8 +588,15 @@ async fn crew_device_on_lan_reaches_no_management_route() {
             .cloned()
             .unwrap()
     };
-    assert_eq!(row(&crew_id)["permissions"], json!(["station_status_read"]));
-    assert_eq!(row(&admin_id)["permissions"], json!(["station_admin"]));
+    // The console approves with the pairing defaults ticked (station #770).
+    assert_eq!(
+        row(&crew_id)["permissions"],
+        json!(["personal_mail", "own_dashboard", "station_status_read"])
+    );
+    assert_eq!(
+        row(&admin_id)["permissions"],
+        json!(["personal_mail", "own_dashboard", "station_admin"])
+    );
     assert_eq!(
         https(&s, &ca, "GET", "/api/v1/devices", Some(&crew), None)
             .await

@@ -308,7 +308,10 @@ DOVECOT
     # permit_mynetworks anywhere. The policy service records the account
     # (ADR-013 section 5) and, at RCPT, refuses a recipient here who has
     # left this Station (station #725); default_action=DUNNO keeps mail
-    # flowing while the Station service is down.
+    # flowing while the Station service is down. In the sender
+    # restrictions it answers OK for an address an admin granted the login
+    # (the vessel or a role address, station #770); anything else falls to
+    # reject_sender_login_mismatch, also while the service is down.
     postconf -e \
         'smtpd_sasl_type = dovecot' \
         'smtpd_sasl_path = private/auth' \
@@ -316,7 +319,7 @@ DOVECOT
         'smtpd_client_restrictions = permit_sasl_authenticated, reject' \
         'smtpd_relay_restrictions = permit_sasl_authenticated, reject' \
         "smtpd_sender_login_maps = regexp:$SENDER_LOGINS" \
-        'smtpd_sender_restrictions = reject_sender_login_mismatch' \
+        'smtpd_sender_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO, policy_context=oceanmail-sender }, reject_sender_login_mismatch' \
         'smtpd_recipient_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }' \
         'smtpd_end_of_data_restrictions = check_policy_service { unix:oceanmail/policy, default_action=DUNNO }'
     postconf -M 'submission/inet=127.0.0.1:submission inet n - n - - smtpd'
