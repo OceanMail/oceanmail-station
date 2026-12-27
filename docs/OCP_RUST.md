@@ -88,7 +88,7 @@ The source header of `src/bin/oceanmail-ocp.rs` is the full usage text; the bina
 | `--connect-attempts N` | `3` | connect tries per call |
 | `--sendmail PATH` | `/usr/sbin/sendmail` | hand-off to Postfix ([Inbound delivery policy](#inbound-delivery-policy)) |
 | `--stop-grace-s N` | `30` | on SIGTERM or SIGINT, how long a running session, or a running hand-off to Postfix, may finish; then the session ends as a link loss and the hand-off is abandoned and recorded as `handoff_in_doubt`. No new hand-off starts once a stop is requested (station #289) |
-| `--stale-tmp-s N` | `3600` | at start, delete `enqueue` temp files (`.NAME.tmp`) in `SPOOL/out/PEER` older than this |
+| `--stale-tmp-s N` | `3600` | at start, delete `enqueue` temp files (`.NAME.tmp`) in `SPOOL/out/PEER` older than this; at least `60`, as a smaller value could delete the temp file of an `enqueue` still running (station #795) |
 | `--max-peer-items`, `--max-peer-bytes`, `--max-total-items`, `--max-total-bytes`, `--min-free-bytes`, `--max-relay-bytes` | see [Inbound spool limits](#inbound-spool-limits) | |
 | `--station-conf FILE`, `--local-domains D,...`, `--accept-rcpt-domains D,...\|*`, `--peer-senders PEER=D+D,...` | see [Inbound delivery policy](#inbound-delivery-policy) | |
 
