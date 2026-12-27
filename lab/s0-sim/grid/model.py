@@ -21,6 +21,7 @@ two at the sizes Mercury was run at):
     model.py answers|discovery|overhead|hidden|check [options]
 """
 import argparse
+import bisect
 import heapq
 import json
 import random
@@ -40,21 +41,31 @@ class Channel:
     def __init__(self, rng, p_decode, hears=None):
         self.rng, self.p, self.hears = rng, p_decode, hears
         self.frames = []
+        self.starts = []  # (start, n) sorted: every frame is T_FRAME_S long
         self.verdicts = {}
+
+    def near(self, lo, hi):
+        """Frames that start in [lo, hi), from the sorted start index."""
+        i = bisect.bisect_left(self.starts, (lo, -1))
+        out = []
+        while i < len(self.starts) and self.starts[i][0] < hi:
+            out.append(self.frames[self.starts[i][1]])
+            i += 1
+        return out
 
     def audible(self, a, b):
         return self.hears is None or b in self.hears.get(a, ())
 
     def busy_for(self, node, t):
         """End of a frame `node` can sense at time t, else None."""
-        ends = [f[1] for f in self.frames
+        ends = [f[1] for f in self.near(t - T_FRAME_S, t + 1e-9)
                 if f[2] != node and self.audible(node, f[2]) and f[0] + SENSE_S <= t < f[1]]
         return max(ends) if ends else None
 
     def own_busy(self, node, t):
         """End of `node`'s own frame that a frame keyed at t would overlap,
         else None: one modem sends one frame at a time."""
-        ends = [g[1] for g in self.frames if g[2] == node and g[0] < t + T_FRAME_S and t < g[1]]
+        ends = [g[1] for g in self.near(t - T_FRAME_S, t + T_FRAME_S) if g[2] == node and g[0] < t + T_FRAME_S and t < g[1]]
         return max(ends) if ends else None
 
     def send_time(self, node, t):
@@ -68,12 +79,27 @@ class Channel:
                 t = t_ask = o
                 continue
             b = self.busy_for(node, t)
-            if b is None or t - t_ask >= MAX_WAIT_S:
+            if b is None or t - t_ask >= MAX_WAIT_S - 1e-9:  # float: t_ask + MAX_WAIT_S - t_ask
                 return t
             t = min(b + 0.2, t_ask + MAX_WAIT_S)
 
+    def next_try(self, node, t_ask, t):
+        """One step of send_time, for event loops that key at the time a
+        frame starts: None if `node` keys at t (asked at t_ask), else
+        (when to look again, the ask time then). Looking again at that
+        event sees frames keyed in between, which send_time, deciding
+        the start ahead of time, cannot."""
+        o = self.own_busy(node, t)
+        if o is not None:
+            return o, o
+        b = self.busy_for(node, t)
+        if b is None or t - t_ask >= MAX_WAIT_S - 1e-9:  # float: t_ask + MAX_WAIT_S - t_ask
+            return None
+        return min(b + 0.2, t_ask + MAX_WAIT_S), t_ask
+
     def key(self, node, t, payload):
         f = (t, t + T_FRAME_S, node, payload)
+        bisect.insort(self.starts, (t, len(self.frames)))
         self.frames.append(f)
         return f
 
@@ -88,12 +114,13 @@ class Channel:
     def _decoded(self, f, rx):
         if f[2] == rx or not self.audible(rx, f[2]):
             return False
-        others = sum(1 for g in self.frames
+        near = self.near(f[0] - T_FRAME_S, f[1])
+        others = sum(1 for g in near
                      if g is not f and g[2] != rx and self.audible(rx, g[2]) and g[0] < f[1] and f[0] < g[1])
         if others and self.rng.random() >= CAPTURE / others:
             return False
         # a station keyed itself during f cannot hear it (half duplex)
-        for g in self.frames:
+        for g in near:
             if g[2] == rx and g[0] < f[1] and f[0] < g[1]:
                 return False
         return self.rng.random() < self.p
@@ -205,9 +232,10 @@ def hidden(k, profile, seed, trials, retries, spread=2.0, timeout=12.0):
     receiver r0 that answers each message it decodes with a receipt; a
     sender with no receipt `timeout` after it asked to send tries again,
     after a random backoff of 0..3 slots, at most `retries` more times.
-    Sends, timeouts and reception decisions run on one clock, so a
-    frame is decided only at its end, once every frame overlapping it
-    is on the channel."""
+    Sends, timeouts, carrier sense and reception decisions run on one
+    clock: a Station senses the channel when it would key, not ahead of
+    time, and a frame is decided only at its end, once every frame
+    overlapping it is on the channel."""
     rng = random.Random(seed)
     hs = ["h%d" % i for i in range(1, k + 1)]
     hears = {"r0": set(hs)}
@@ -235,13 +263,20 @@ def hidden(k, profile, seed, trials, retries, spread=2.0, timeout=12.0):
                 left[h] -= 1
                 tries[h] += 1
                 tx += 1
-                m = ch.key(h, ch.send_time(h, now), "M")
-                push(m[1], "Mrx", h, m)
+                push(now, "T", h, (h, "M", now))
                 push(now + timeout + (rng.randrange(4) * SLOT_S if left[h] > 0 else 0), "S", h)
+            elif kind == "T":
+                # a keying attempt: sense the channel now, key or look again
+                node, what, t_ask = f
+                step = ch.next_try(node, t_ask, now)
+                if step is not None:
+                    push(step[0], "T", h, (node, what, step[1]))
+                    continue
+                fr = ch.key(node, now, what)
+                push(fr[1], "Mrx" if what == "M" else "Krx", h, fr)
             elif kind == "Mrx":
                 if ch.decoded(f, "r0"):
-                    kf = ch.key("r0", ch.send_time("r0", f[1]), "K")
-                    push(kf[1], "Krx", h, kf)
+                    push(f[1], "T", h, ("r0", "K", f[1]))
             elif kind == "Krx":
                 # a late receipt still counts, as in hidden.py
                 if h not in got and ch.decoded(f, h):
