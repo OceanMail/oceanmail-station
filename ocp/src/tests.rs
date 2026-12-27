@@ -144,6 +144,10 @@ async fn resume_from_partial() {
     assert!(c.all_stored());
     assert_eq!(c.item_bytes_sent, 30_000 - 12_345);
     assert_eq!(r.end, SessionEnd::Complete);
+    // Station #788: the same bytes, by item, on both sides.
+    let by_fp = std::collections::BTreeMap::from([(fp_hex(&fp), 30_000 - 12_345)]);
+    assert_eq!(c.item_bytes_sent_by_fp, by_fp);
+    assert_eq!(r.item_bytes_received_by_fp, by_fp);
     assert_eq!(store.read_complete(&fp).unwrap(), it.data);
     cleanup(&dir);
 }
@@ -1296,6 +1300,14 @@ async fn admit_refusal_gives_custody_2_on_both_paths_and_writes_nothing() {
     );
     assert_eq!(r.item_bytes_sent, 70);
     assert_eq!(cstore.have(&wire::fingerprint(&down[1].data)), 0);
+    // Station #788: each way, by item; the refused items moved nothing.
+    let one = |data: &[u8], n: u64| {
+        std::collections::BTreeMap::from([(fp_hex(&wire::fingerprint(data)), n)])
+    };
+    assert_eq!(c.item_bytes_sent_by_fp, one(&up[0].data, 50));
+    assert_eq!(r.item_bytes_received_by_fp, one(&up[0].data, 50));
+    assert_eq!(r.item_bytes_sent_by_fp, one(&down[0].data, 70));
+    assert_eq!(c.item_bytes_received_by_fp, one(&down[0].data, 70));
     assert!(!cstore.is_complete(&wire::fingerprint(&down[1].data)));
     // Both refusals are in the custody-given records.
     assert!(r
@@ -4799,4 +4811,9 @@ async fn preempted_mid_item_resumes_at_0_3() {
     // 0.3 stores only whole, verified ITEMs (8 KiB here): wait for one.
     preempted_mid_item_resumes("667-pre-03", ccfg, rcfg, Duration::from_millis(1000)).await;
     cleanup(&d);
+}
+
+/// A fingerprint in lowercase hex, as the reports' `_by_fp` maps key it.
+fn fp_hex(fp: &wire::Fingerprint) -> String {
+    fp.iter().map(|b| format!("{b:02x}")).collect()
 }
