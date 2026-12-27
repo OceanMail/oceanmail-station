@@ -78,6 +78,27 @@ fails closed but would otherwise say nothing.
 The hint names the fix, or how to turn SMTP AUTH off with
 .BR \-\-no\-submission .
 .PP
+When
+.B OCEANMAIL_SUBMISSION_POLICY_SOCKET
+is set for
+.B oceanmail\-station.service
+(read as for
+.B OCEANMAIL_STATE_DB
+below: the settings file first, then
+.BR "systemctl show" ),
+the Station's submission policy refuses a recipient who has left this
+Station only when it knows the Station's accounts by the
+.B mail_domain=
+line in its
+.I station.conf
+.RB ( OCEANMAIL_STATION_CONF ,
+default
+.IR /etc/oceanmail/station.conf ).
+With a valid one, an OK line names the domain and the file.
+Without one, it is a WARN: such recipients are not refused at submission.
+The hint names the file.
+Without the socket nothing is printed for this check.
+.PP
 When the OCP link gets
 .BI \-\-state\-db " PATH"
 (from
@@ -119,7 +140,11 @@ set empty and no
 .B \-\-state\-db
 in
 .BR OCP_OPTS ,
-nothing is printed for this check.
+the link does not know which accounts have left this Station, so it
+still hands their new mail over; one informational OK line says so
+.RB ( \-\-quiet
+hides it).
+The doctor does not read the departures themselves.
 An
 .B OCP_STATE_DB_OPTS
 or
