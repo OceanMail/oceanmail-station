@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Serializes every approval this API makes in this process: a user
@@ -51,6 +51,17 @@ use std::time::Duration;
 /// listeners each build their own [`ApprovalApiState`]. This API is the
 /// only caller of [`store::user_approve`] and [`store::set_rules`].
 static APPROVALS: Mutex<()> = Mutex::new(());
+
+/// Take [`APPROVALS`]. A poisoned lock fails closed. In tests, first notes
+/// that a request on `state`'s database reached the lock, so a test can
+/// show a request waits there (station #795).
+fn approvals_lock(state: &ApprovalApiState) -> Result<MutexGuard<'static, ()>, ApprovalApiError> {
+    #[cfg(test)]
+    tests::reached_approvals_lock(&state.db_path);
+    #[cfg(not(test))]
+    let _ = state;
+    APPROVALS.lock().map_err(|_| ApprovalApiError::Unavailable)
+}
 
 /// Largest accepted `PUT approval-rules` body. The real body is four
 /// booleans; anything near this is not a rules document.
@@ -315,9 +326,7 @@ async fn decide(
                 // that would overwrite the scheduler's reason with ours and
                 // add a second user approval to the trail. Only a pending
                 // notice can be approved here. A poisoned lock fails closed.
-                let _serial = APPROVALS
-                    .lock()
-                    .map_err(|_| ApprovalApiError::Unavailable)?;
+                let _serial = approvals_lock(&state)?;
                 let current = store::item(&connection, &account, &fp)?.state();
                 if current != ItemState::NoticeReceived {
                     return Err(ApprovalApiError::Conflict {
@@ -450,9 +459,7 @@ async fn put_rules(
         // Re-evaluation approves items, so it takes the same lock as a user
         // approval: a rule cannot approve an item between a user's pending
         // check and the user's write. A poisoned lock fails closed.
-        let _serial = APPROVALS
-            .lock()
-            .map_err(|_| ApprovalApiError::Unavailable)?;
+        let _serial = approvals_lock(&state)?;
         let approved = store::set_rules(
             &mut connection,
             &account,
@@ -485,6 +492,38 @@ mod tests {
     const TOKEN_CAPTAIN: char = 'c';
     const TOKEN_STATUS: char = 'e';
     const TOKEN_READONLY: char = 'b';
+
+    /// Station #795: the databases of requests that reached
+    /// [`APPROVALS`], noted by [`approvals_lock`]. Keyed by database so
+    /// tests running at once in this process don't see each other's.
+    static AT_APPROVALS_LOCK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn reached_approvals_lock(db: &std::path::Path) {
+        AT_APPROVALS_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(db.to_path_buf());
+    }
+
+    /// Wait, up to 10 s, until a request on `db` reaches [`APPROVALS`].
+    async fn until_at_approvals_lock(db: &std::path::Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let reached = AT_APPROVALS_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|d| d == db);
+            if reached {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no request reached the approvals lock"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 
     const FP1: [u8; 16] = [0x11; 16];
     const FP2: [u8; 16] = [0x22; 16];
@@ -965,7 +1004,8 @@ mod tests {
     }
 
     /// `PUT approval-rules` waits for the approvals lock: while another
-    /// approval holds it, the rule change neither answers nor approves.
+    /// approval holds it, the rule change reaches the lock and there
+    /// neither answers nor approves (station #795: shown, not slept on).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rule_change_waits_for_the_approvals_lock() {
         let lab = std::sync::Arc::new(lab().await);
@@ -990,7 +1030,7 @@ mod tests {
                 .await
             })
         };
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        until_at_approvals_lock(&lab.db).await;
         assert!(!put.is_finished());
         assert_eq!(lab.state_of("alice", FP1), "notice_received");
         release_tx.send(()).unwrap();

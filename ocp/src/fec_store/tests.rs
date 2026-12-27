@@ -542,6 +542,56 @@ fn a_one_shard_item_is_held_when_delivery_and_the_write_both_fail() {
 }
 
 #[test]
+fn a_one_shard_item_held_in_memory_gets_its_log_back_when_heard_again() {
+    // Station #793: K = 1, the first write and `deliver` both fail, so the
+    // item is held with no file. Storage recovers, the receiver forgets the
+    // finished key, and the shard is heard again while `deliver` still
+    // fails: that write makes a whole new log, so a restart delivers it.
+    let dir = temp_dir("fecstore-k1-again");
+    let data = item(60, 19);
+    let frames = Encoder::new(&data, T, CAP).unwrap().original_frames();
+    assert_eq!(frames.len(), 1);
+    let name = format!(
+        "{}-60-100.shards",
+        fingerprint(&data)[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    fs::create_dir_all(dir.join(&name).join("x")).unwrap();
+    let mut sink = Sink::default();
+    let mut store = open(&dir, ShardStoreConfig::default(), NOW, &mut sink);
+    assert!(store.ingest(&frames[0], NOW, &mut refuse).is_err());
+    assert_eq!((store.partials(), store.held()), (0, 1));
+
+    // Storage recovers.
+    fs::remove_dir_all(dir.join(&name)).unwrap();
+    // The receiver forgets the oldest finished keys past MAX_DONE.
+    for i in 0..=crate::fec::MAX_DONE {
+        let other = (i as u64).to_be_bytes();
+        let f = Encoder::new(&other, T, CAP).unwrap().original_frames();
+        assert!(matches!(store.rx.ingest(&f[0]), Ingest::Complete(_)));
+    }
+
+    // Heard again, `deliver` still failing: the item stays held, and its
+    // shard is now on disk as a whole log.
+    assert!(store.ingest(&frames[0], NOW + 5, &mut refuse).is_err());
+    assert_eq!((store.partials(), store.held()), (0, 1));
+    assert_eq!(listing(&dir), vec![name.clone()]);
+    assert_eq!(log_frames(&dir.join(&name)), vec![frames[0].clone()]);
+    assert_eq!(log_born(&dir.join(&name)), NOW, "a held key keeps its age");
+
+    // A restart delivers it.
+    drop(store);
+    let store = open(&dir, ShardStoreConfig::default(), NOW + 10, &mut sink);
+    assert_eq!(sink.0.len(), 1);
+    assert_eq!(sink.0[0].data, data);
+    assert_eq!((store.partials(), store.held()), (0, 0));
+    assert!(listing(&dir).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_receiver_limit_is_a_backstop_one_past_the_store_limit() {
     let cfg = ShardStoreConfig {
         max_partials: 3,

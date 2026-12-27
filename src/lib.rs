@@ -33,6 +33,7 @@ pub mod lease;
 pub mod mercury_pin;
 pub mod ocp_airtime;
 pub mod ocp_scheduler;
+pub mod ocp_session_usage;
 pub mod pairing_ui;
 pub mod radio_borrow;
 pub use oceanmail_ocp as ocp;

@@ -203,6 +203,23 @@ mod tests {
         assert!(!APP_JS.contains("document.cookie"));
     }
 
+    /// Codex P2 on #785: the page keeps a pending key as long as the
+    /// longest code the Station may make, so a lost answer can be resumed.
+    #[test]
+    fn a_pending_key_outlives_the_longest_code() {
+        let line = APP_JS
+            .lines()
+            .find(|l| l.starts_with("const PENDING_MS = "))
+            .expect("PENDING_MS");
+        let ms: i64 = line
+            .trim_start_matches("const PENDING_MS = ")
+            .trim_end_matches(';')
+            .split('*')
+            .map(|n| n.trim().parse::<i64>().unwrap())
+            .product();
+        assert_eq!(ms, crate::devices::PAIRING_CODE_SECONDS_MAX * 1000);
+    }
+
     #[test]
     fn signed_message_domain_matches_the_station() {
         // devices.rs: TOKEN_DOMAIN = b"oceanmail-station-device-token-v1\0".
@@ -225,6 +242,7 @@ mod tests {
             "\"/api/v1/devices/pair\"",
             "\"/api/v1/auth/context\"",
             "\"/api/v1/devices/self/accounts\"",
+            "\"/api/v1/pairing/request\"",
             "\"/challenge\"",
             "\"/token\"",
         ] {
@@ -239,19 +257,22 @@ mod tests {
                     "/api/v1/devices/pair",
                     "/api/v1/auth/context",
                     "/api/v1/devices/self/accounts",
+                    "/api/v1/pairing/request",
                     "/api/v1/devices/"
                 ]
                 .contains(&path.as_str()),
                 "unexpected route {path}"
             );
         }
-        // GET and POST, and DELETE only for this device's own grant of one
-        // account (SW-02).
-        for method in ["\"PUT\"", "\"PATCH\""] {
-            assert!(!APP_JS.contains(method), "app.js sends {method}");
-        }
-        assert_eq!(APP_JS.matches("\"DELETE\"").count(), 1);
+        // GET and POST; DELETE only for this device's own grant of one
+        // account (SW-02) and its own waiting pairing; PUT only for its own
+        // access request (#769).
+        assert!(!APP_JS.contains("\"PATCH\""), "app.js sends PATCH");
+        assert_eq!(APP_JS.matches("\"DELETE\"").count(), 2);
         assert!(APP_JS.contains(r#"call("DELETE", accountRoute(account), undefined, token)"#));
+        assert!(APP_JS.contains(r#"call("DELETE", ROUTES.request, undefined, token)"#));
+        assert_eq!(APP_JS.matches("\"PUT\"").count(), 1);
+        assert!(APP_JS.contains(r#"call("PUT", ROUTES.request, { permissions }, token)"#));
     }
 
     #[test]
@@ -621,13 +642,189 @@ vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
                 "{status}"
             );
         }
-        // 401: the token is dropped and the page is signed out.
+        // 401, and not a waiting device (#769: it asks once): the token is
+        // dropped and the page is signed out.
         assert_eq!(
             out["401"],
             serde_json::json!({
                 "text": "Not signed in", "token": false, "signOut": false,
-                "accountsShown": false, "calls": 1,
+                "accountsShown": false, "calls": 2,
             })
+        );
+    }
+
+    /// Station #769: a waiting device's session answers 401 on the context
+    /// route; the page then reads its own request and shows that it waits,
+    /// with the access it asked for ticked, never "Signed in" to accounts.
+    /// Changing the request sends PUT with the ticked access only; Withdraw
+    /// sends DELETE and forgets the key. Station administration is never
+    /// offered. Runs in Node with fetch and the DOM stubbed.
+    #[test]
+    fn a_waiting_device_shows_its_request_and_can_withdraw() {
+        const HARNESS: &str = r##"
+const vm = require("vm");
+const fs = require("fs");
+const nodes = {};
+function make(tag) {
+  return { tag, hidden: false, value: "", textContent: "", checked: false, children: [], listeners: {},
+    addEventListener(t, f) { this.listeners[t] = f; }, append(...c) { this.children.push(...c); },
+    replaceChildren(...c) { this.children = c; } };
+}
+const $ = (id) => nodes[id] || (nodes[id] = make(id));
+const calls = [];
+let answers = [];
+const store = {};
+const ctx = {
+  document: { getElementById: $, createElement: make, addEventListener() {} },
+  sessionStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; }, removeItem: (k) => { delete store[k]; } },
+  fetch: async (route, opts) => {
+    calls.push({ route, method: opts.method, body: opts.body === undefined ? null : JSON.parse(opts.body) });
+    const [status, data] = answers.shift() || [200, {}];
+    return { status, json: async () => data };
+  },
+  window: {}, console, Date, encodeURIComponent, Array, Number,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
+const view = () => ({
+  waiting: !$("waiting").hidden, accounts: !$("accounts").hidden, session: $("session-state").textContent,
+  signOut: !$("sign-out").hidden, token: "oceanmail-station-device-token" in store,
+  boxes: $("waiting-access").children.map((l) => [l.children[0].value, l.children[0].checked, l.children[1].textContent]),
+  state: $("waiting-state").textContent, until: $("waiting-until").textContent !== "",
+});
+const waiting = (asked) => ({ state: "waiting_for_approval", requested_permissions: asked, removed_at_unix: 1700600000 });
+(async () => {
+  const out = {};
+  ctx.showPaired({ label: "Bridge tablet", deviceId: "dev-1" }, "ab");
+  store["oceanmail-station-device-token"] = "tok";
+  answers = [[401, {}], [200, waiting(["station_status_read"])]];
+  await ctx.showSession(1700000000);
+  out.shown = view();
+  out.shownCalls = calls.map((c) => c.route + " " + c.method);
+
+  calls.length = 0;
+  $("waiting-access").children[0].children[0].checked = true;
+  answers = [[200, waiting(["auth_context_read", "station_status_read"])]];
+  await ctx.changeRequest({ preventDefault() {} });
+  out.put = calls.slice();
+  out.changed = view();
+
+  calls.length = 0;
+  answers = [[500, {}]];
+  await ctx.changeRequest({ preventDefault() {} });
+  out.refused = $("waiting-error").textContent;
+
+  // 401 with an answer that is not a waiting state: signed out, as before.
+  calls.length = 0;
+  answers = [[401, {}], [200, { state: "approved" }]];
+  await ctx.showSession();
+  out.notWaiting = view();
+
+  store["oceanmail-station-device-token"] = "tok";
+  answers = [[401, {}], [200, waiting([])]];
+  await ctx.showSession();
+  calls.length = 0;
+  let forgot = false;
+  answers = [[200, { withdrawn: true }]];
+  await ctx.withdraw(async () => { forgot = true; });
+  out.withdraw = { calls: calls.slice(), forgot, token: "oceanmail-station-device-token" in store,
+    pairShown: !$("pair").hidden, waiting: !$("waiting").hidden, said: $("pair-error").textContent };
+  process.stdout.write(JSON.stringify(out));
+})();
+"##;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let child = Command::new("node")
+            .args(["-e", HARNESS])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(err) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "node is required in CI: {err}"
+                );
+                eprintln!("skipping: node not available ({err})");
+                return;
+            }
+        };
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(APP_JS.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let shown = &out["shown"];
+        assert_eq!(shown["waiting"], true, "{out}");
+        assert_eq!(shown["accounts"], false);
+        assert_eq!(shown["session"], "Signed in, waiting for approval.");
+        assert_eq!(shown["signOut"], true);
+        assert_eq!(shown["token"], true);
+        assert_eq!(shown["until"], true);
+        assert_eq!(
+            out["shownCalls"],
+            serde_json::json!(["/api/v1/auth/context GET", "/api/v1/pairing/request GET"])
+        );
+        let boxes = shown["boxes"].as_array().unwrap();
+        let offered: Vec<&str> = boxes.iter().map(|b| b[0].as_str().unwrap()).collect();
+        assert_eq!(
+            offered,
+            [
+                "auth_context_read",
+                "station_status_read",
+                "outbound_evidence_read"
+            ],
+            "administration is never offered"
+        );
+        let ticked: Vec<bool> = boxes.iter().map(|b| b[1].as_bool().unwrap()).collect();
+        assert_eq!(ticked, [false, true, false]);
+        assert_eq!(
+            shown["state"],
+            "Asked for: See the Station's status. An administrator decides what this device gets."
+        );
+
+        assert_eq!(
+            out["put"],
+            serde_json::json!([{ "route": "/api/v1/pairing/request", "method": "PUT",
+                "body": { "permissions": ["auth_context_read", "station_status_read"] } }])
+        );
+        assert_eq!(out["changed"]["boxes"][0][1], true);
+        assert_eq!(
+            out["refused"],
+            "The Station did not take the request (500)."
+        );
+
+        assert_eq!(out["notWaiting"]["waiting"], false);
+        assert_eq!(out["notWaiting"]["token"], false);
+        assert_eq!(out["notWaiting"]["session"], "Not signed in");
+
+        let w = &out["withdraw"];
+        assert_eq!(
+            w["calls"],
+            serde_json::json!([{ "route": "/api/v1/pairing/request", "method": "DELETE", "body": null }])
+        );
+        assert_eq!(
+            (&w["forgot"], &w["token"], &w["pairShown"], &w["waiting"]),
+            (
+                &serde_json::json!(true),
+                &serde_json::json!(false),
+                &serde_json::json!(true),
+                &serde_json::json!(false)
+            )
+        );
+        assert_eq!(
+            w["said"],
+            "This device withdrew its pairing and forgot its key."
         );
     }
 
@@ -943,13 +1140,20 @@ async function submit() {
     currentKept: data.get("current") === before,
     stored: [...data.keys()].sort(),
   };
-  // 5. A pending key older than the code's 5 minutes is not used again.
+  // 5. A pending key older than the longest code (an hour, #785) is not
+  // used again; at 59 minutes it still is.
   answers = [[500, {}]];
   calls.length = 0;
   $("code").value = "abcde-12345";
   await ctx.pair({ preventDefault() {} });
   const kept = data.get("pending:ABCDE12345");
-  kept.savedAt -= 6 * 60 * 1000;
+  kept.savedAt -= 59 * 60 * 1000;
+  const keptKey = pairCalls()[0].body.public_key;
+  answers = [[500, {}]];
+  calls.length = 0;
+  await ctx.pair({ preventDefault() {} });
+  out.notStale = { first: keptKey, second: pairCalls()[0].body.public_key };
+  data.get("pending:ABCDE12345").savedAt -= 2 * 60 * 1000;
   const staleKey = pairCalls()[0].body.public_key;
   answers = [[500, {}]];
   calls.length = 0;
@@ -1057,7 +1261,10 @@ async function submit() {
             "{out}"
         );
 
-        // A pending key past the code's lifetime is replaced, not reused.
+        // A pending key within the longest code's lifetime is reused.
+        let kept = &out["notStale"];
+        assert_eq!(kept["first"], kept["second"], "{out}");
+        // A pending key past it is replaced, not reused.
         let st = &out["stale"];
         assert_ne!(st["first"], st["second"], "{out}");
         assert_eq!(st["fresh"], true);

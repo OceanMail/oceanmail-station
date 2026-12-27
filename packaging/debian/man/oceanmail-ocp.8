@@ -298,6 +298,11 @@ A crash between the write and the rename leaves one behind.
 A younger file is kept, as
 .B enqueue
 may still be writing it.
+.I N
+must be at least 60; a smaller value is refused at start, as the sweep
+could delete the temp file of an
+.B enqueue
+that is still running.
 .TP
 .BI \-\-station-conf " FILE"
 Read this Station's mail domain from the
