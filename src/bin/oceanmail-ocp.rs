@@ -2043,10 +2043,17 @@ impl Spool {
             received: received_by_fp.values().sum(),
             ..Moved::default()
         };
+        // Identical items share a fingerprint and cross once (#789): count
+        // each fingerprint's bytes for the first such item only.
+        let mut counted = BTreeSet::new();
         for item in out {
-            let Some(&bytes) = sent_by_fp.get(&hex(&item.entry().fp)) else {
+            let fp_hex = hex(&item.entry().fp);
+            let Some(&bytes) = sent_by_fp.get(&fp_hex) else {
                 continue;
             };
+            if !counted.insert(fp_hex) {
+                continue;
+            }
             let envelope = match mail_envelope(&item.data) {
                 Ok((sender, rcpts)) => Envelope::Known(sender, rcpts),
                 Err(_) => continue,
@@ -11221,6 +11228,21 @@ mod session_moved_tests {
         let moved = spool.moved(&store, &items, &sent, &BTreeMap::new());
         assert_eq!(moved.sent, 123);
         assert_eq!(moved.received, 0);
+        assert_eq!(
+            moved.by_account,
+            BTreeMap::from([(("alice".to_string(), Direction::Sent), 100)])
+        );
+        fs::remove_dir_all(&spool.root).ok();
+    }
+
+    #[test]
+    fn identical_queued_items_count_their_sent_bytes_once() {
+        let (spool, store) = spool("sent-twice");
+        let data = mail("alice@b.test", &["x@c.test"]);
+        let items = vec![out(data.clone()), out(data)];
+        let sent = BTreeMap::from([(hex(&items[0].entry().fp), 100)]);
+        let moved = spool.moved(&store, &items, &sent, &BTreeMap::new());
+        assert_eq!(moved.sent, 100);
         assert_eq!(
             moved.by_account,
             BTreeMap::from([(("alice".to_string(), Direction::Sent), 100)])
