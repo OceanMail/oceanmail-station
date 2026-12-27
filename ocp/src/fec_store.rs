@@ -277,7 +277,8 @@ impl ShardStore {
     /// still counts toward K until a restart, when it is gone. If
     /// `deliver` fails, its error is returned and the item is held with its
     /// shards, this one included, as the module doc says. If writing those
-    /// fails too, the item is held in memory only. If only the write of a
+    /// fails too, the item is held in memory only, until its shard is heard
+    /// and written again (station #793). If only the write of a
     /// completing shard fails, the item is still delivered and the answer is
     /// [`Ingest::Complete`].
     pub fn ingest(&mut self, frame: &[u8], now: u64, deliver: Deliver<'_>) -> io::Result<Ingest> {
@@ -394,8 +395,8 @@ impl ShardStore {
         Ok(())
     }
 
-    /// Store `frame` in `key`'s log: make the file whole if this is the
-    /// key's first shard, otherwise append. On failure nothing of the frame
+    /// Store `frame` in `key`'s log: make the file whole if the key has no
+    /// file yet, otherwise append. On failure nothing of the frame
     /// stays on disk, and a key the store does not track (a failed first
     /// shard) is forgotten by the [`Receiver`] as well (review F1 on #471:
     /// otherwise its partial would never be dropped).
@@ -413,11 +414,19 @@ impl ShardStore {
         let len = u32::try_from(frame.len()).map_err(|_| io::Error::other("frame too long"))?;
         rec.extend_from_slice(&len.to_be_bytes());
         rec.extend_from_slice(frame);
-        let Some(st) = self.keys.get_mut(key) else {
-            let seq = self.next_seq;
+        // A key with no file yet gets a whole new log. That is a first
+        // shard, or a one-shard item held in memory only after its first
+        // write failed (station #793): appending would need a file that is
+        // not there. A held key keeps its age and place in arrival order.
+        let tracked = self.keys.get(key).map(|st| (st.born, st.seq, st.len));
+        if let None | Some((_, _, 0)) = tracked {
+            let (born, seq) = match tracked {
+                Some((born, seq, _)) => (born, seq),
+                None => (now, self.next_seq),
+            };
             let mut file = Vec::with_capacity(HEADER_LEN + rec.len());
             file.extend_from_slice(MAGIC);
-            file.extend_from_slice(&now.to_be_bytes());
+            file.extend_from_slice(&born.to_be_bytes());
             file.extend_from_slice(&seq.to_be_bytes());
             file.extend_from_slice(&rec);
             let name = path.file_name().expect("file name").to_string_lossy();
@@ -432,20 +441,26 @@ impl ShardStore {
                 let _ = fs::remove_file(&tmp);
                 return Err(e);
             }
-            self.next_seq += 1;
             // The file is in place: track it before the folder sync, so a
             // failed sync still leaves the key's file and state matched.
-            self.keys.insert(
-                *key,
-                KeyState {
-                    born: now,
-                    seq,
-                    len: file.len() as u64,
-                    held: None,
-                },
-            );
+            match self.keys.get_mut(key) {
+                Some(st) => st.len = file.len() as u64,
+                None => {
+                    self.next_seq += 1;
+                    self.keys.insert(
+                        *key,
+                        KeyState {
+                            born,
+                            seq,
+                            len: file.len() as u64,
+                            held: None,
+                        },
+                    );
+                }
+            }
             return sync_dir(&self.dir);
-        };
+        }
+        let st = self.keys.get_mut(key).expect("tracked key");
         let mut f = OpenOptions::new().append(true).open(&path)?;
         match f.write_all(&rec).and_then(|()| f.sync_data()) {
             Ok(()) => {
