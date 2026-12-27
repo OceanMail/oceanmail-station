@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Unit tests for the pure shell helpers of `oceanmail-station-doctor`
 //! (station #711): `state_db()`, `enqueue_limit()`, (station #733)
-//! `state_check_report()` and (station #739, #762) `station_db()` with
-//! `db_mismatch()`. Each helper is cut
+//! `state_check_report()`, (station #739, #762) `station_env()`,
+//! `station_db()` and `db_mismatch()`, and (station #779)
+//! `conf_mail_domain()`, `submission_departure_check()` and
+//! `ocp_departure_line()`. Each helper is cut
 //! from the script itself, so the test cannot drift from a copy, and run
 //! with `/bin/sh` on a temporary defaults file. No root, no network, no
 //! packaged install.
@@ -413,8 +415,9 @@ fn db_mismatch(test: &str, ocp: &str, station: Option<&str>) -> (String, i32) {
         std::fs::write(&station_path, text).unwrap();
     }
     let script = format!(
-        "{}{}{}db_mismatch \"$@\"\n",
+        "{}{}{}{}db_mismatch \"$@\"\n",
         function("state_db"),
+        function("station_env"),
         function("station_db"),
         function("db_mismatch")
     );
@@ -565,7 +568,11 @@ fn station_db(test: &str, file: Option<&str>, systemctl: Option<(&str, &str)>) -
     if let Some(text) = file {
         std::fs::write(&settings, text).unwrap();
     }
-    let script = format!("{}station_db \"$@\"\n", function("station_db"));
+    let script = format!(
+        "{}{}station_db \"$@\"\n",
+        function("station_env"),
+        function("station_db")
+    );
     let out = Command::new(SH)
         .arg("-c")
         .arg(&script)
@@ -701,4 +708,269 @@ fn station_db_reads_the_environment_systemd_gives_the_service() {
         .0,
         packaged
     );
+}
+
+/// Station #779: run `call` after the doctor's functions `fns`, in a
+/// directory of its own holding `files` (name, text), with `ok`, `warn`
+/// and `hint` printing as the doctor does and `systemctl` as in [`tools`].
+/// `DIR` in `files` and `call` is that directory. Its stdout and status.
+fn shell_in(
+    test: &str,
+    fns: &[&str],
+    files: &[(&str, &str)],
+    call: &str,
+    systemctl: Option<(&str, &str)>,
+) -> (String, i32) {
+    let dir = std::env::temp_dir().join(format!(
+        "oceanmail-doctor-shell-{test}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let here = dir.to_str().unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text.replace("DIR", here)).unwrap();
+    }
+    let systemctl = systemctl.map(|(l, e)| (l.to_string(), e.replace("DIR", here)));
+    let mut script = String::from(
+        "QUIET=0\nOCP_DEFAULTS=/etc/default/oceanmail-ocp\n\
+         ok() { [ \"$QUIET\" = 1 ] || printf 'OK    %s\\n' \"$*\"; }\n\
+         warn() { printf 'WARN  %s\\n' \"$*\"; }\n\
+         hint() { printf '      %s\\n' \"$*\"; }\n",
+    );
+    for f in fns {
+        script += &function(f);
+    }
+    script += &call.replace("DIR", here);
+    script += "\n";
+    let out = Command::new(SH)
+        .arg("-c")
+        .arg(&script)
+        .env(
+            "PATH",
+            tools(
+                &dir,
+                systemctl.as_ref().map(|(l, e)| (l.as_str(), e.as_str())),
+            ),
+        )
+        .output()
+        .expect("run /bin/sh");
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        String::from_utf8(out.stdout).unwrap(),
+        out.status.code().expect("exit status"),
+    )
+}
+
+/// `station_env`: set (even to empty) or not, from the file or systemd.
+#[test]
+fn station_env_says_whether_a_setting_is_set() {
+    if !have_sh() {
+        return;
+    }
+    let env = |test, file: &str, systemctl| {
+        shell_in(
+            test,
+            &["station_env"],
+            &[("settings", file)],
+            "v=\"$(station_env DIR/settings OCEANMAIL_STATION_CONF)\"; printf '%s rc=%s' \"$v\" $?",
+            systemctl,
+        )
+        .0
+    };
+    assert_eq!(env("env-unset", "", None), " rc=1");
+    assert_eq!(
+        env("env-file", "OCEANMAIL_STATION_CONF= '/s.conf' \n", None),
+        "/s.conf rc=0"
+    );
+    assert_eq!(env("env-empty", "OCEANMAIL_STATION_CONF=\n", None), " rc=0");
+    // A name that only ends with it is another setting.
+    assert_eq!(
+        env("env-other", "X_OCEANMAIL_STATION_CONF=/x\n", None),
+        " rc=1"
+    );
+    let shown = "OCEANMAIL_BIND=127.0.0.1:8080 \"OCEANMAIL_STATION_CONF=/a b.conf\"";
+    assert_eq!(
+        env("env-unit", "", Some(("loaded", shown))),
+        "/a b.conf rc=0"
+    );
+    assert_eq!(
+        env(
+            "env-unit-unset",
+            "",
+            Some(("loaded", "OCEANMAIL_BIND=127.0.0.1:8080"))
+        ),
+        " rc=1"
+    );
+    assert_eq!(
+        env("env-not-found", "", Some(("not-found", shown))),
+        " rc=1"
+    );
+    // The file wins over the unit, as EnvironmentFile= does.
+    assert_eq!(
+        env(
+            "env-file-wins",
+            "OCEANMAIL_STATION_CONF=/f.conf\n",
+            Some(("loaded", shown))
+        ),
+        "/f.conf rc=0"
+    );
+}
+
+/// `conf_mail_domain` reads station.conf as `station_conf_mail_domain`
+/// in src/submission.rs does (its unit test's cases).
+#[test]
+fn conf_mail_domain_reads_station_conf_as_the_service_does() {
+    if !have_sh() {
+        return;
+    }
+    let domain = |test: &str, text: &str| {
+        shell_in(
+            test,
+            &["conf_mail_domain"],
+            &[("station.conf", text)],
+            "conf_mail_domain DIR/station.conf",
+            None,
+        )
+        .0
+    };
+    assert_eq!(
+        domain("md-plain", "grid_name=x\nmail_domain=B.Test\n"),
+        "b.test\n"
+    );
+    assert_eq!(domain("md-quoted", "mail_domain=\"b.test.\""), "b.test\n");
+    assert_eq!(
+        domain("md-last", "mail_domain=a.test\nmail_domain=b.test"),
+        "b.test\n"
+    );
+    assert_eq!(
+        domain("md-blanks", "  mail_domain= b.test \r\n"),
+        "b.test\n"
+    );
+    assert_eq!(domain("md-empty", "mail_domain=\n"), "");
+    assert_eq!(domain("md-space", "mail_domain=b test"), "");
+    assert_eq!(domain("md-none", "grid_name=x\n"), "");
+    assert_eq!(
+        domain("md-long", &format!("mail_domain={}\n", "a".repeat(254))),
+        ""
+    );
+    // A later bad line wins over a good one, as in the service.
+    assert_eq!(
+        domain("md-last-bad", "mail_domain=a.test\nmail_domain=a_b\n"),
+        ""
+    );
+    // No file: nothing, as when the service cannot read it.
+    assert_eq!(
+        shell_in(
+            "md-missing",
+            &["conf_mail_domain"],
+            &[],
+            "conf_mail_domain DIR/nope; printf 'rc=%s' $?",
+            None
+        )
+        .0,
+        "rc=0"
+    );
+}
+
+/// AC 1 of #779: with the policy socket set, a WARN without a valid
+/// mail domain and an OK naming it with one; nothing without the socket.
+#[test]
+fn submission_departure_check_warns_without_a_mail_domain() {
+    if !have_sh() {
+        return;
+    }
+    let check = |test: &str, settings: &str, conf: &str, systemctl| {
+        shell_in(
+            test,
+            &[
+                "station_env",
+                "conf_mail_domain",
+                "submission_departure_check",
+            ],
+            &[("settings", settings), ("station.conf", conf)],
+            "submission_departure_check DIR/settings",
+            systemctl,
+        )
+    };
+    let socket = "OCEANMAIL_SUBMISSION_POLICY_SOCKET=/var/spool/postfix/oceanmail/policy\n";
+    let with_conf = format!("{socket}OCEANMAIL_STATION_CONF=DIR/station.conf\n");
+    let (got, rc) = check("sub-ok", &with_conf, "mail_domain=B.test\n", None);
+    assert_eq!(rc, 0);
+    assert!(
+        got.starts_with(
+            "OK    submission refuses recipients in b.test who have left this Station (/"
+        ) && got.ends_with("/station.conf)\n"),
+        "{got}"
+    );
+    let (got, _) = check("sub-warn", &with_conf, "grid_name=x\n", None);
+    assert!(
+        got.starts_with(
+            "WARN  submission does not refuse recipients who have left this Station: \
+             no valid mail_domain= in /"
+        ) && got.contains(
+            "      the Station's submission policy knows its accounts by mail_domain= in /"
+        ),
+        "{got}"
+    );
+    // No socket: the check is not in use; nothing to say.
+    assert_eq!(
+        check(
+            "sub-off",
+            "OCEANMAIL_STATION_CONF=DIR/station.conf\n",
+            "",
+            None
+        ),
+        (String::new(), 0)
+    );
+    assert_eq!(
+        check(
+            "sub-empty",
+            "OCEANMAIL_SUBMISSION_POLICY_SOCKET=\n",
+            "",
+            None
+        ),
+        (String::new(), 0)
+    );
+    // Both settings from a drop-in, read through systemctl.
+    let (got, _) = check(
+        "sub-unit",
+        "",
+        "mail_domain=c.test\n",
+        Some((
+            "loaded",
+            "OCEANMAIL_SUBMISSION_POLICY_SOCKET=/p OCEANMAIL_STATION_CONF=DIR/station.conf",
+        )),
+    );
+    assert!(
+        got.starts_with("OK    submission refuses recipients in c.test "),
+        "{got}"
+    );
+    // Without OCEANMAIL_STATION_CONF the service reads the packaged path,
+    // and the line names it.
+    let (got, _) = check(
+        "sub-default",
+        socket,
+        "",
+        Some(("loaded", "OCEANMAIL_BIND=127.0.0.1:8080")),
+    );
+    assert!(got.contains(" /etc/oceanmail/station.conf"), "{got}");
+}
+
+/// AC 2 of #779: the OCP link without --state-db gets one informational
+/// line (OK, so `--quiet` hides it); with one, nothing.
+#[test]
+fn ocp_departure_line_only_without_a_state_db() {
+    if !have_sh() {
+        return;
+    }
+    let line = |test: &str, call: &str| shell_in(test, &["ocp_departure_line"], &[], call, None).0;
+    assert_eq!(
+        line("ocp-dep-off", "ocp_departure_line ''"),
+        "OK    OCP link has no --state-db: new mail for an account that has left this Station \
+         is still handed over\n      add --state-db with the Station database to OCP_OPTS \
+         (/etc/default/oceanmail-ocp) to hold it back\n"
+    );
+    assert_eq!(line("ocp-dep-on", "ocp_departure_line /srv/s.db"), "");
+    assert_eq!(line("ocp-dep-quiet", "QUIET=1; ocp_departure_line ''"), "");
 }
