@@ -71,7 +71,7 @@ use super::wire::{
 };
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex},
     time::Duration,
@@ -442,6 +442,10 @@ pub struct ResponderReport {
     /// Item bytes written to our store from the peer's ITEMs this session,
     /// whole items or not (station #667).
     pub item_bytes_received: u64,
+    /// `item_bytes_sent` per item, by fingerprint in hex (station #788).
+    pub item_bytes_sent_by_fp: BTreeMap<String, u64>,
+    /// `item_bytes_received` per item, by fingerprint in hex (station #788).
+    pub item_bytes_received_by_fp: BTreeMap<String, u64>,
     /// Changes of message direction this side saw: each run of messages
     /// sent, or received, in a row counts one (station #667). See
     /// [`CallerReport::turns`].
@@ -491,6 +495,10 @@ pub struct CallerReport {
     /// Item bytes written to our store from the responder's ITEMs this
     /// session (0.2 return direction), whole items or not (station #667).
     pub item_bytes_received: u64,
+    /// `item_bytes_sent` per item, by fingerprint in hex (station #788).
+    pub item_bytes_sent_by_fp: BTreeMap<String, u64>,
+    /// `item_bytes_received` per item, by fingerprint in hex (station #788).
+    pub item_bytes_received_by_fp: BTreeMap<String, u64>,
     /// Runs of messages in one direction, as this side saw them (station
     /// #667): the first message sent or received starts one, and so does
     /// every change of direction. On a half-duplex link each run is at most
@@ -596,6 +604,8 @@ struct Link<R, W> {
     head: Vec<u8>,
     /// Item bytes written to the store from the peer's ITEMs (station #667).
     item_bytes_received: u64,
+    /// The same, per item fingerprint in hex (station #788).
+    item_bytes_received_by_fp: BTreeMap<String, u64>,
     /// Runs of messages in one direction (station #667): `last_dir` is the
     /// direction of the last message, `true` for sent.
     turns: u64,
@@ -617,6 +627,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
             auth: None,
             head: Vec::with_capacity(11),
             item_bytes_received: 0,
+            item_bytes_received_by_fp: BTreeMap::new(),
             turns: 0,
             last_dir: None,
         }
@@ -1190,6 +1201,10 @@ where
                     let end = end.unwrap_or(0);
                     store.write(&e.fp, c.offset, c.data).map_err(io_stop)?;
                     link.item_bytes_received += c.data.len() as u64;
+                    *link
+                        .item_bytes_received_by_fp
+                        .entry(hex(&e.fp))
+                        .or_default() += c.data.len() as u64;
                     plan.expect.insert(c.index, end);
                     if link.last_tx.elapsed() >= progress_every {
                         let f = link.seal(wire::encode_progress(&[(c.index, end)])).await?;
@@ -1254,6 +1269,10 @@ where
                     link.touch_rx();
                     store.write(&e.fp, at, &buf[..n]).map_err(io_stop)?;
                     link.item_bytes_received += n as u64;
+                    *link
+                        .item_bytes_received_by_fp
+                        .entry(hex(&e.fp))
+                        .or_default() += n as u64;
                     at += n as u64;
                     plan.expect.insert(index, at);
                     if link.version >= wire::V0_2 && link.last_tx.elapsed() >= progress_every {
@@ -1333,6 +1352,7 @@ async fn send_wanted<R, W>(
     items: &[&OutItem],
     wants: &[WantEntry],
     sent: &mut u64,
+    sent_by_fp: &mut BTreeMap<String, u64>,
 ) -> Step<()>
 where
     R: AsyncRead + Unpin,
@@ -1345,6 +1365,7 @@ where
     let mut burst = prefix;
     for w in wants {
         let data = &items[w.index as usize].data;
+        let fp = hex(&items[w.index as usize].entry().fp);
         for r in &w.ranges {
             let start = r.start as usize;
             let end = if r.length == 0 {
@@ -1364,6 +1385,7 @@ where
                 }
                 burst.extend(frame);
                 *sent += (e - o) as u64;
+                *sent_by_fp.entry(fp.clone()).or_default() += (e - o) as u64;
                 o = e;
             }
         }
@@ -1587,6 +1609,8 @@ where
         back_custody: Vec::new(),
         item_bytes_sent: 0,
         item_bytes_received: 0,
+        item_bytes_sent_by_fp: BTreeMap::new(),
+        item_bytes_received_by_fp: BTreeMap::new(),
         turns: 0,
         progress_received: 0,
         progress_sent: 0,
@@ -1621,6 +1645,7 @@ where
     (rep.tx_ms, rep.ptt_keydowns) = (tx.tx_ms, tx.keydowns);
     rep.timeline = std::mem::take(&mut link.timeline);
     rep.item_bytes_received = link.item_bytes_received;
+    rep.item_bytes_received_by_fp = std::mem::take(&mut link.item_bytes_received_by_fp);
     rep.turns = link.turns;
     rep
 }
@@ -1860,7 +1885,15 @@ where
     if v >= wire::V0_2 {
         // Roles swap in the same call: our items follow our CUSTODY.
         link.set_phase("return-items");
-        send_wanted(link, custody, &back, &back_wants, &mut rep.item_bytes_sent).await?;
+        send_wanted(
+            link,
+            custody,
+            &back,
+            &back_wants,
+            &mut rep.item_bytes_sent,
+            &mut rep.item_bytes_sent_by_fp,
+        )
+        .await?;
         link.set_phase("return-custody");
         let sizes: Vec<u64> = back.iter().map(|it| it.data.len() as u64).collect();
         let mut progress = vec![None; back.len()];
@@ -2078,6 +2111,8 @@ where
         custody: vec![None; items.len()],
         item_bytes_sent: 0,
         item_bytes_received: 0,
+        item_bytes_sent_by_fp: BTreeMap::new(),
+        item_bytes_received_by_fp: BTreeMap::new(),
         turns: 0,
         peer_progress: vec![None; items.len()],
         peer_offered: 0,
@@ -2119,6 +2154,7 @@ where
     (rep.tx_ms, rep.ptt_keydowns) = (tx.tx_ms, tx.keydowns);
     rep.timeline = std::mem::take(&mut link.timeline);
     rep.item_bytes_received = link.item_bytes_received;
+    rep.item_bytes_received_by_fp = std::mem::take(&mut link.item_bytes_received_by_fp);
     rep.turns = link.turns;
     Ok(rep)
 }
@@ -2285,7 +2321,15 @@ where
     }
 
     link.set_phase("items");
-    send_wanted(link, prefix, &refs, &wants, &mut rep.item_bytes_sent).await?;
+    send_wanted(
+        link,
+        prefix,
+        &refs,
+        &wants,
+        &mut rep.item_bytes_sent,
+        &mut rep.item_bytes_sent_by_fp,
+    )
+    .await?;
 
     link.set_phase("custody");
     let sizes: Vec<u64> = items.iter().map(|it| it.data.len() as u64).collect();

@@ -2334,7 +2334,13 @@ mod tests {
         /// Pair a device with these Station permissions; returns its id and key.
         fn pair(&self, seed: u8, permissions: &[StationPermission]) -> (String, SigningKey) {
             let key = SigningKey::from_bytes(&[seed; 32]);
-            let code = create_pairing_code(&self.db, permissions, "test", self.now()).unwrap();
+            let code = create_pairing_code(
+                &self.db,
+                "test",
+                self.now(),
+                crate::devices::PairingLimits::default(),
+            )
+            .unwrap();
             let public: String = key
                 .verifying_key()
                 .as_bytes()
@@ -2351,6 +2357,16 @@ mod tests {
                     self.now(),
                 )
                 .unwrap();
+            // Approved with exactly these permissions (station #769).
+            assert!(crate::devices::approve_device(
+                &self.db,
+                &device.device_id,
+                permissions,
+                "test",
+                crate::devices::PairingLimits::default(),
+                self.now(),
+            )
+            .unwrap());
             (device.device_id, key)
         }
 

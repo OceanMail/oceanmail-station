@@ -69,7 +69,11 @@ async fn main() -> Result<(), AnyError> {
     )?;
     let auth = LabAuth::from_runtime_file(station.station_id.clone(), lab_auth_file.as_deref())?;
     // ADR-013 paired devices: public keys in Station SQLite, tokens in memory.
-    let registry = DeviceRegistry::new(db_path.clone(), station.station_id.clone())?;
+    // Code lifetime and waiting time (station #769), tunable by environment.
+    let pairing_limits = oceanmail_station::devices::PairingLimits::from_env()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let registry = DeviceRegistry::new(db_path.clone(), station.station_id.clone())?
+        .with_limits(pairing_limits);
     let auth = auth.with_devices(registry.clone());
 
     let postqueue_path = env::var("OCEANMAIL_POSTQUEUE")
