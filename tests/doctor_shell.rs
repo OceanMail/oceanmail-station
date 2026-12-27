@@ -151,6 +151,17 @@ fn state_db_reads_ocp_opts_as_the_unit_gets_it() {
             "OCP_STATE_DB_OPTS=\nOCP_STATE_DB_OPTS=\"--state-db /b.db\"\n",
             "/b.db",
         ),
+        // Codex P2 on #783: a final empty reset wins over an earlier value.
+        (
+            "reset-db-line",
+            "OCP_STATE_DB_OPTS=\"--state-db /srv/old.db\"\nOCP_STATE_DB_OPTS=\n",
+            "",
+        ),
+        (
+            "reset-opts-line",
+            "OCP_STATE_DB_OPTS=\nOCP_OPTS=\"--state-db /a.db\"\nOCP_OPTS=\n",
+            "",
+        ),
     ];
     for (name, text, want) in cases {
         assert_eq!(

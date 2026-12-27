@@ -107,9 +107,11 @@ state_db() {
     dbopts="--state-db /var/lib/oceanmail-station/station.db"
     opts=""
     for name in OCP_STATE_DB_OPTS OCP_OPTS; do
-        lines="$(sed -n "s/^[[:space:]]*$name=//p" "$1" 2>/dev/null)"
-        [ -n "$(sed -n "/^[[:space:]]*$name=/p" "$1" 2>/dev/null)" ] || continue
-        value="$(printf '%s\n' "$lines" | tail -n 1 \
+        grep -q "^[[:space:]]*$name=" "$1" 2>/dev/null || continue
+        # Pick the last line before the value lands in a variable: $(...)
+        # strips trailing newlines, so a final empty reset would be lost
+        # (Codex P2 on #783).
+        value="$(sed -n "s/^[[:space:]]*$name=//p" "$1" | tail -n 1 \
             | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/")"
         if [ "$name" = OCP_OPTS ]; then opts="$value"; else dbopts="$value"; fi
     done
