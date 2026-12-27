@@ -8,6 +8,10 @@
 // both name this device and the account, and account views stay locked
 // until a grant exists. Every value is written with textContent, never as
 // HTML. The page links to no Station-management route.
+// Station #769: a new device waits for an administrator's approval. While it
+// waits, it shows that, lets the user choose the access to ask for (never
+// Station administration, which only an administrator gives), and can
+// withdraw the pairing.
 "use strict";
 
 const ROUTES = {
@@ -15,7 +19,15 @@ const ROUTES = {
   pair: "/api/v1/devices/pair",
   context: "/api/v1/auth/context",
   accounts: "/api/v1/devices/self/accounts",
+  request: "/api/v1/pairing/request",
 };
+// Station access a device may ask for here, with what each means. The
+// administrator decides what it gets.
+const REQUESTABLE = [
+  ["auth_context_read", "Read this device's own sign-in details"],
+  ["station_status_read", "See the Station's status"],
+  ["outbound_evidence_read", "See the Station's record of all outgoing mail"],
+];
 const accountRoute = (account) => ROUTES.accounts + "/" + encodeURIComponent(account);
 const challengeRoute = (id) => "/api/v1/devices/" + encodeURIComponent(id) + "/challenge";
 const tokenRoute = (id) => "/api/v1/devices/" + encodeURIComponent(id) + "/token";
@@ -28,8 +40,10 @@ const DB_RECORD = "current";
 // entry per code ("pending:" + code), so the same code with the same key can
 // finish it, and two tabs pairing with two codes never touch each other's key.
 const DB_PENDING = "pending:";
-// A pending key is only good while its code is: 5 minutes (src/devices.rs).
-const PENDING_MS = 5 * 60 * 1000;
+// A pending key is only good while its code is. A code lives 5 minutes by
+// default and at most PAIRING_CODE_SECONDS_MAX (src/devices.rs), so the key
+// is kept that long (Codex P2 on #785).
+const PENDING_MS = 60 * 60 * 1000;
 // Must match TOKEN_DOMAIN in src/devices.rs.
 const TOKEN_DOMAIN = "oceanmail-station-device-token-v1\0";
 // Crockford base32 without I, L, O, U; ten symbols (src/devices.rs).
@@ -73,6 +87,7 @@ const PERMISSION_TEXT = {
 
 function show(id) {
   for (const s of ["unsupported", "pair", "paired"]) $(s).hidden = s !== id;
+  if (id !== "paired") $("waiting").hidden = true;
 }
 
 function hex(bytes) {
@@ -244,6 +259,7 @@ async function showSession(expiresAt) {
   const token = sessionStorage.getItem(TOKEN_KEY);
   if (!token) {
     lockAccounts();
+    $("waiting").hidden = true;
     say("session-state", "Not signed in");
     $("sign-in").hidden = false;
     $("sign-out").hidden = true;
@@ -252,9 +268,17 @@ async function showSession(expiresAt) {
   const ctx = await call("GET", ROUTES.context, undefined, token);
   if (stale(token)) return;
   if (ctx.status === 401) {
+    // #769: a device waiting for approval is refused everywhere but its own
+    // request, so a 401 here may mean "waiting", not "signed out".
+    const waiting = await call("GET", ROUTES.request, undefined, token);
+    if (stale(token)) return;
+    if (waiting.status === 200 && waiting.data && waiting.data.state === "waiting_for_approval") {
+      return showWaiting(waiting.data);
+    }
     sessionStorage.removeItem(TOKEN_KEY);
     return showSession();
   }
+  $("waiting").hidden = true;
   $("sign-in").hidden = true;
   $("sign-out").hidden = false;
   // #129: only a 200 or 403 confirms the session. No answer, a 5xx or any
@@ -274,6 +298,72 @@ async function showSession(expiresAt) {
   if (ctx.status === 403) text += " No Station permissions yet.";
   say("session-state", text);
   await showAccounts();
+}
+
+// ------------------------------------------------- waiting for approval (#769)
+
+function accessText(permission) {
+  const known = REQUESTABLE.find((entry) => entry[0] === permission);
+  return known ? known[1] : String(permission);
+}
+
+/** Signed in, but the device waits for an administrator's approval. */
+function showWaiting(data) {
+  lockAccounts();
+  $("sign-in").hidden = true;
+  $("sign-out").hidden = false;
+  say("session-state", "Signed in, waiting for approval.");
+  $("waiting").hidden = false;
+  const asked = Array.isArray(data.requested_permissions) ? data.requested_permissions : [];
+  $("waiting-access").replaceChildren(...REQUESTABLE.map(([value, text]) => {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = value;
+    box.checked = asked.includes(value);
+    const span = document.createElement("span");
+    span.textContent = text;
+    label.append(box, span);
+    return label;
+  }));
+  say("waiting-state", asked.length
+    ? "Asked for: " + asked.map(accessText).join(", ") + ". An administrator decides what this device gets."
+    : "No access asked for yet. An administrator decides what this device gets.");
+  const until = Number(data.removed_at_unix);
+  say("waiting-until", Number.isFinite(until) && until > 0
+    ? "If nobody approves it by " + new Date(until * 1000).toLocaleString() + ", the Station removes this pairing."
+    : "");
+}
+
+async function changeRequest(event) {
+  event.preventDefault();
+  say("waiting-error", "");
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  if (!token) return showSession();
+  const permissions = Array.from($("waiting-access").children)
+    .map((label) => label.children[0])
+    .filter((box) => box.checked)
+    .map((box) => box.value);
+  const r = await call("PUT", ROUTES.request, { permissions }, token);
+  if (stale(token)) return;
+  if (r.status === 200 && r.data) return showWaiting(r.data);
+  if (r.status === 401) return showSession();
+  say("waiting-error", "The Station did not take the request (" + (r.status || "no answer") + ").");
+}
+
+async function withdraw(remove = forgetDevice) {
+  say("waiting-error", "");
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  if (!token) return showSession();
+  const r = await call("DELETE", ROUTES.request, undefined, token);
+  if (stale(token)) return;
+  if (r.status === 200) {
+    await forget(remove);
+    say("pair-error", "This device withdrew its pairing and forgot its key.");
+    return;
+  }
+  if (r.status === 401) return showSession();
+  say("waiting-error", "Could not withdraw the pairing (" + (r.status || "no answer") + ").");
 }
 
 // ---------------------------------------------------------- accounts (SW-02)
@@ -571,5 +661,8 @@ document.addEventListener("DOMContentLoaded", () => {
     showSession();
   });
   $("forget").addEventListener("click", () => forget());
+  $("waiting-form").addEventListener("submit", changeRequest);
+  $("waiting-check").addEventListener("click", () => showSession());
+  $("waiting-withdraw").addEventListener("click", () => withdraw());
   start();
 });
