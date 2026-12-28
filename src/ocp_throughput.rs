@@ -5,8 +5,10 @@
 //! item at `OCEANMAIL_BAND2_ESTIMATE_BPS`. Now each call this Station places
 //! that hands items over leaves a [`ThroughputSample`] for its peer: the
 //! item bytes we sent ([`CallerReport::item_bytes_sent`]) over the time from
-//! the start of the `items` phase until the peer's CUSTODY was read (the
-//! first phase after `custody` in the report's timeline). The span ends at
+//! the start of the `items` phase until the peer's CUSTODY for them was
+//! read: `return-items` at 0.2 and later, or the end of a session that
+//! completed at 0.1. A custody record alone proves nothing, since items the
+//! peer already held are answered before WANT (Codex P2 on #820). The span ends at
 //! the peer's answer, not when our last ITEM was written to the TNC's
 //! buffer, so it counts time on the link and one turnaround: slower than
 //! the link, never faster, which errs toward a higher cost.
@@ -26,7 +28,7 @@
 //! dropped (D2 on #21).
 
 use crate::capacity_tier::ThroughputSample;
-use crate::ocp::session::CallerReport;
+use crate::ocp::session::{CallerReport, SessionEnd};
 use crate::station_policy::BAND2_ESTIMATE_BPS_MAX;
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::collections::{BTreeMap, VecDeque};
@@ -75,24 +77,31 @@ impl Rate {
 }
 
 /// The sample a placed call leaves, if it carries evidence of a rate: we
-/// sent item bytes, the peer's CUSTODY came back, and the span from the
-/// `items` phase to the phase after `custody` took time. `None` otherwise
-/// (nothing sent, no custody, or the session ended before custody).
+/// sent item bytes, the peer's CUSTODY for the items came back, and the
+/// span from the `items` phase to the phase after `custody` took time.
+/// `None` otherwise: nothing sent, no custody, or the session ended while
+/// it waited for the CUSTODY that follows the items. A custody record
+/// alone is no proof of that: an item the peer already held, or refused,
+/// is answered before WANT (Codex P2 on #820).
 pub fn sample_of_call(rep: &CallerReport) -> Option<ThroughputSample> {
     if rep.item_bytes_sent == 0 || !rep.custody.iter().any(Option::is_some) {
         return None;
     }
-    let elapsed = items_span(&rep.timeline)?;
+    let elapsed = items_span(&rep.timeline, rep.end == SessionEnd::Complete)?;
     (!elapsed.is_zero()).then_some(ThroughputSample {
         delivered_bytes: rep.item_bytes_sent,
         elapsed,
     })
 }
 
-/// From the start of `items` to the first mark after `custody` that is a
-/// phase (not a `progress` mark), or `end`. `None` without `items`
-/// followed by `custody` and a later mark.
-fn items_span(timeline: &[(&'static str, u64)]) -> Option<Duration> {
+/// From the start of `items` to the first mark after `custody`, skipping
+/// `progress` marks, when that mark shows the peer's CUSTODY was read
+/// ([`crate::ocp::session::call_exchange`]): at 0.2 and later the caller
+/// starts `return-items` only then; at 0.1 nothing follows `custody` but
+/// `end`, so it counts only for a session that ended `Complete`. An `end`
+/// after `custody` in any other session means it stopped while waiting
+/// for the CUSTODY: nothing confirms the bytes crossed.
+fn items_span(timeline: &[(&'static str, u64)], complete: bool) -> Option<Duration> {
     let items = timeline.iter().position(|(what, _)| *what == "items")?;
     let custody = items
         + 1
@@ -101,7 +110,8 @@ fn items_span(timeline: &[(&'static str, u64)]) -> Option<Duration> {
             .position(|(what, _)| *what == "custody")?;
     let (_, done) = timeline[custody + 1..]
         .iter()
-        .find(|(what, _)| *what != "progress")?;
+        .find(|(what, _)| *what != "progress")
+        .filter(|(what, _)| *what == "return-items" || (complete && *what == "end"))?;
     let (_, start) = timeline[items];
     Some(Duration::from_millis(done.checked_sub(start)?))
 }

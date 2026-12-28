@@ -47,8 +47,15 @@ fn sample(bytes: u64, ms: u64) -> ThroughputSample {
 
 const STORED: Option<CustodyStatus> = Some(CustodyStatus::Stored);
 
-/// The span runs from `items` to the first phase after `custody`, past
-/// any `progress` marks: the peer's CUSTODY ends it, not our last write.
+/// A caller's report as `report`, ended with `end`.
+fn ended(mut rep: CallerReport, end: SessionEnd) -> CallerReport {
+    rep.end = end;
+    rep
+}
+
+/// The span runs from `items` to the first mark after `custody`, past any
+/// `progress` marks: the peer's CUSTODY ends it, not our last write. At
+/// 0.2 the caller starts `return-items` once the CUSTODY is read.
 #[test]
 fn a_call_is_sampled_from_items_until_the_custody_came_back() {
     let timeline = [
@@ -60,23 +67,66 @@ fn a_call_is_sampled_from_items_until_the_custody_came_back() {
         ("custody", 3_000),
         ("progress", 3_500),
         ("return-items", 5_000),
-        ("bye", 6_000),
         ("end", 6_100),
     ];
     assert_eq!(
         sample_of_call(&report(2_000, vec![STORED], &timeline)),
         Some(sample(2_000, 4_000))
     );
-    // At 0.1 there is no return direction: `bye` follows `custody`.
-    let v01 = [
-        ("items", 200),
-        ("custody", 900),
-        ("bye", 1_200),
-        ("end", 1_300),
-    ];
+    // Even when the return direction then breaks: the CUSTODY was read.
+    let broke_later = ended(
+        report(2_000, vec![STORED], &timeline),
+        SessionEnd::LinkClosed {
+            phase: "return-items",
+        },
+    );
+    assert_eq!(sample_of_call(&broke_later), Some(sample(2_000, 4_000)));
+    // At 0.1 there is no return direction: `end` follows `custody`, and a
+    // session that completed read the CUSTODY.
+    let v01 = [("items", 200), ("custody", 900), ("end", 1_200)];
     assert_eq!(
         sample_of_call(&report(500, vec![Some(CustodyStatus::Refused)], &v01)),
         Some(sample(500, 1_000))
+    );
+}
+
+/// Codex P2 on #820: an item the peer already held, or refused, is
+/// answered in a CUSTODY before WANT, so `custody` has a record even when
+/// the link then drops while the CUSTODY for the sent items is awaited.
+/// The `end` after `custody` of a session that did not complete proves
+/// nothing crossed: no sample.
+#[test]
+fn custody_from_before_the_items_is_no_evidence() {
+    let dropped_in_custody = [
+        ("offer", 0),
+        ("want", 300),
+        ("items", 1_000),
+        ("custody", 2_000),
+        ("end", 9_000),
+    ];
+    for end in [
+        SessionEnd::LinkClosed { phase: "custody" },
+        SessionEnd::GuardTimeout { phase: "custody" },
+        SessionEnd::Preempted { phase: "custody" },
+    ] {
+        let rep = ended(
+            report(900, vec![STORED, None], &dropped_in_custody),
+            end.clone(),
+        );
+        assert_eq!(sample_of_call(&rep), None, "{end:?}");
+    }
+    // The same call, with the CUSTODY read: sampled.
+    let read = [
+        ("offer", 0),
+        ("want", 300),
+        ("items", 1_000),
+        ("custody", 2_000),
+        ("return-items", 3_000),
+        ("end", 9_000),
+    ];
+    assert_eq!(
+        sample_of_call(&report(900, vec![STORED, STORED], &read)),
+        Some(sample(900, 2_000))
     );
 }
 
@@ -84,12 +134,7 @@ fn a_call_is_sampled_from_items_until_the_custody_came_back() {
 /// that ended before custody, or a zero-length span.
 #[test]
 fn a_call_without_evidence_of_a_rate_leaves_no_sample() {
-    let full = [
-        ("items", 1_000),
-        ("custody", 2_000),
-        ("bye", 3_000),
-        ("end", 3_000),
-    ];
+    let full = [("items", 1_000), ("custody", 2_000), ("end", 3_000)];
     // Nothing sent.
     assert_eq!(sample_of_call(&report(0, vec![STORED], &full)), None);
     // No custody came back for anything.
@@ -105,7 +150,7 @@ fn a_call_without_evidence_of_a_rate_leaves_no_sample() {
     let instant = [("items", 1_000), ("custody", 1_000), ("end", 1_000)];
     assert_eq!(sample_of_call(&report(900, vec![STORED], &instant)), None);
     // A timeline that runs backward is not trusted.
-    let backward = [("items", 5_000), ("custody", 6_000), ("bye", 4_000)];
+    let backward = [("items", 5_000), ("custody", 6_000), ("end", 4_000)];
     assert_eq!(sample_of_call(&report(900, vec![STORED], &backward)), None);
 }
 
