@@ -33,6 +33,19 @@ struct BufferState {
     saw_nonzero: bool,
 }
 
+/// Reads the TNC's last `BUFFER` line (station #810).
+#[derive(Clone)]
+pub struct TxBacklog(Arc<Mutex<BufferState>>);
+
+impl TxBacklog {
+    /// Bytes the TNC still held for the peer when it last said so: not yet
+    /// confirmed by the peer's ARQ. They include the session's own messages,
+    /// not only item bytes. `None` when it sent no `BUFFER` on this link.
+    pub fn bytes(&self) -> Option<u64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).value
+    }
+}
+
 /// Our own transmit time, summed from Mercury's `PTT ON` and `PTT OFF`
 /// control lines (station #713). Mercury sends them on every key and unkey,
 /// whether or not it drives a radio. The lines carry no timestamp, so each
@@ -612,6 +625,11 @@ impl Control {
         *self.disc.borrow()
     }
 
+    /// The TNC's transmit backlog, for a display.
+    pub fn tx_backlog(&self) -> TxBacklog {
+        TxBacklog(self.buffer.clone())
+    }
+
     /// Link signals for a session on this TNC: ARQ progress (a falling
     /// `BUFFER`), link loss, and our TX time from the PTT lines.
     pub fn signals(&self) -> LinkSignals {
@@ -622,6 +640,7 @@ impl Control {
             // The link of the CONNECTED this session was started on, not
             // the latest one read: the reader runs ahead (station #713).
             ptt: Some(self.ptt.on_link(self.taken_link)),
+            watch: None,
         }
     }
 

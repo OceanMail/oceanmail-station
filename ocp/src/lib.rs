@@ -29,6 +29,7 @@ pub mod auth;
 pub mod fec;
 pub mod fec_store;
 pub mod keydir;
+pub mod live;
 pub mod mail_item;
 pub mod omail;
 pub mod relay_retention;
