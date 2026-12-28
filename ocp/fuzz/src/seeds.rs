@@ -372,20 +372,21 @@ fn main() {
             rfc_message_id: Some("<abc@bddy>".into()),
         };
         inner.set_message(m).unwrap();
-        let ordinary = MailObject {
+        // Band 2 is always sealed (station #657): the plain target gets
+        // Band 0 objects, and `omail_sealed` gets the same object sealed.
+        let emergency = MailObject {
             outer: Outer {
-                class: Class::Ordinary,
+                class: Class::Emergency,
                 dest: "wharf.oceanmail.fyi".into(),
             },
             inner: inner.clone(),
         };
-        put(&dir, "ordinary", &encode(&ordinary).unwrap());
-        let mut emergency = ordinary.clone();
-        emergency.outer.class = Class::Emergency;
-        emergency.inner.cc.clear();
-        emergency.inner.rfc_message_id = None;
-        put(&dir, "emergency", &encode(&emergency).unwrap());
-        let mut parts = ordinary;
+        put(&dir, "emergency-cc", &encode(&emergency).unwrap());
+        let mut bare = emergency.clone();
+        bare.inner.cc.clear();
+        bare.inner.rfc_message_id = None;
+        put(&dir, "emergency", &encode(&bare).unwrap());
+        let mut parts = emergency.clone();
         parts.inner.components = (0..5)
             .map(|id| Component {
                 id,
@@ -394,6 +395,23 @@ fn main() {
             })
             .collect();
         put(&dir, "components", &encode(&parts).unwrap());
+
+        use oceanmail_ocp::seal::{seal, OpenKey, SignKey};
+        use oceanmail_ocp_fuzz::{omail_open_secret, omail_sign_secret};
+        let dir = corpus.join("omail_sealed");
+        let me = OpenKey::from_secret_bytes(omail_open_secret()).recipient();
+        let other = OpenKey::from_secret_bytes([3; 32]).recipient();
+        let signer = SignKey::from_secret_bytes(omail_sign_secret());
+        let mut ordinary = emergency;
+        ordinary.outer.class = Class::Ordinary;
+        put(&dir, "one-wrap", &seal(&ordinary, &signer, std::slice::from_ref(&me)).unwrap());
+        put(&dir, "two-wraps", &seal(&ordinary, &signer, &[me.clone(), other.clone()]).unwrap());
+        put(&dir, "not-ours", &seal(&ordinary, &signer, &[other]).unwrap());
+        put(&dir, "components", &{
+            let mut p = parts;
+            p.outer.class = Class::Ordinary;
+            seal(&p, &signer, &[me]).unwrap()
+        });
     }
     // Broadcast FEC shard frames (station #372): an original and a repair
     // frame at T = 36 (DATAC4), a one-shard item, the last (padded)

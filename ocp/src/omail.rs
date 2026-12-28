@@ -40,13 +40,20 @@
 //! - **The body** is the RFC 5322 message (R7), xz-compressed as stage C items
 //!   are (OPEN-8). [`MailInner::message`] decompresses it under
 //!   [`MAX_MAIL_BYTES`]; more is an error, never a truncation.
-//! - **No object-level cap here.** A `mail` object is bounded by the OCP item
-//!   limit (a Station setting, station #110; spec §8), which the OCP layer
-//!   applies before the bytes reach `decode`. Inside it, `decode` allocates
-//!   only for what it has read: a declared length or count is checked
-//!   against the bytes left before anything is taken or reserved.
-//! - The inner map is **unsealed** here. ADR-022 sealing of the Band 2 inner
-//!   is slice 2 (station #657).
+//! - **Object-level cap** (#792 review N1): a `mail` object over
+//!   [`MAX_MAIL_OBJECT_BYTES`] is refused before anything is read, and
+//!   `encode` never writes one. The OCP item limit (a Station setting,
+//!   station #110; spec §8) still applies first in the OCP layer. Inside the
+//!   cap, `decode` allocates only for what it has read: a declared length or
+//!   count is checked against the bytes left before anything is taken or
+//!   reserved.
+//! - **Band 2 is always sealed** (spec §2, ADR-009, S1). [`encode`] and
+//!   [`decode`] handle the plain form, Band 0 (Emergency) only; an Ordinary
+//!   object is refused with [`OmailError::MustBeSealed`]. Sealing and opening
+//!   the Band 2 inner (ADR-022) is [`crate::seal`] (station #657); the map
+//!   inside the seal is the same inner map as here.
+//! - **Band 0 is not signed yet.** The spec signs unsealed objects too
+//!   (§3); that is left to a later slice and needs its own layout.
 //!
 //! [OMail object spec]: https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/omail-object.md
 
@@ -67,6 +74,11 @@ pub const MAX_NOTICE_BYTES: usize = 4 * 1024;
 /// Format-level cap on a whole `receipt` object (OPEN-13, R3): one
 /// `msg_id`, one fingerprint, a status, an issuer, a time and a signature.
 pub const MAX_RECEIPT_BYTES: usize = 1024;
+/// Format-level cap on a whole `mail` object, sealed or not (#792 review
+/// N1): the largest body [`MailInner::set_message`] takes
+/// ([`MAX_MAIL_BYTES`]) once xz-compressed, which can be slightly larger
+/// than its input, plus 1 MiB for the envelope, components and seal.
+pub const MAX_MAIL_OBJECT_BYTES: usize = MAX_MAIL_BYTES + 1024 * 1024;
 
 /// Longest Grid name (`dest`, a `msg_id` origin): a DNS name.
 pub const MAX_GRID_NAME: usize = 253;
@@ -234,7 +246,8 @@ impl MailInner {
 pub struct MailObject {
     /// The clear outer map.
     pub outer: Outer,
-    /// The inner map, unsealed (sealing is station #657).
+    /// The inner map. On the wire it is plain for Band 0 and sealed for
+    /// Band 2 ([`crate::seal`]).
     pub inner: MailInner,
 }
 
@@ -302,7 +315,8 @@ pub enum OmailError {
     UnknownKind(String),
     /// A kind the format names but this code does not decode yet.
     KindNotSupported(Kind),
-    /// A `notice` or `receipt` over its format-level cap (OPEN-13).
+    /// An object over its kind's format-level cap (OPEN-13; for `mail`,
+    /// [`MAX_MAIL_OBJECT_BYTES`]).
     ObjectTooLarge {
         /// The kind.
         kind: Kind,
@@ -322,6 +336,13 @@ pub enum OmailError {
     BadBody(String),
     /// Out of memory decompressing the body: says nothing about the object.
     NoMemory,
+    /// A Band 2 (Ordinary) object given to the plain [`encode`] or
+    /// [`decode`]: Band 2 is always sealed (ADR-009, S1), so it goes through
+    /// [`crate::seal::seal`] and [`crate::seal::open`].
+    MustBeSealed,
+    /// A Band 0 (Emergency) object given to [`crate::seal`]: Band 0 is
+    /// public under ADR-009 and never sealed.
+    MustNotBeSealed,
 }
 
 impl fmt::Display for OmailError {
@@ -353,6 +374,8 @@ impl fmt::Display for OmailError {
             BodyTooLarge(cap) => write!(f, "body over {cap} bytes decompressed"),
             BadBody(e) => write!(f, "bad body ({e})"),
             NoMemory => write!(f, "out of memory decompressing the body"),
+            MustBeSealed => write!(f, "a Band 2 (ordinary) mail object is always sealed"),
+            MustNotBeSealed => write!(f, "a Band 0 (emergency) mail object is never sealed"),
         }
     }
 }
@@ -363,13 +386,13 @@ impl std::error::Error for OmailError {}
 // Deterministic CBOR, the subset this format uses: unsigned integers (major
 // type 0), byte strings (2), text strings (3), arrays (4) and maps (5).
 
-const UINT: u8 = 0;
-const BYTES: u8 = 2;
-const TEXT: u8 = 3;
-const ARRAY: u8 = 4;
-const MAP: u8 = 5;
+pub(crate) const UINT: u8 = 0;
+pub(crate) const BYTES: u8 = 2;
+pub(crate) const TEXT: u8 = 3;
+pub(crate) const ARRAY: u8 = 4;
+pub(crate) const MAP: u8 = 5;
 
-fn head(out: &mut Vec<u8>, major: u8, n: u64) {
+pub(crate) fn head(out: &mut Vec<u8>, major: u8, n: u64) {
     let m = major << 5;
     if n < 24 {
         out.push(m | n as u8);
@@ -387,23 +410,23 @@ fn head(out: &mut Vec<u8>, major: u8, n: u64) {
     }
 }
 
-fn uint(out: &mut Vec<u8>, n: u64) {
+pub(crate) fn uint(out: &mut Vec<u8>, n: u64) {
     head(out, UINT, n);
 }
 
-fn bytes(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn bytes(out: &mut Vec<u8>, b: &[u8]) {
     head(out, BYTES, b.len() as u64);
     out.extend_from_slice(b);
 }
 
-fn text(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn text(out: &mut Vec<u8>, s: &str) {
     head(out, TEXT, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
 }
 
 /// A map from `(key, encoded value)` pairs, keys sorted by their encoded
 /// bytes (RFC 8949 §4.2.1).
-fn map(out: &mut Vec<u8>, entries: Vec<(&str, Vec<u8>)>) {
+pub(crate) fn map(out: &mut Vec<u8>, entries: Vec<(&str, Vec<u8>)>) {
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = entries
         .into_iter()
         .map(|(k, v)| {
@@ -420,7 +443,7 @@ fn map(out: &mut Vec<u8>, entries: Vec<(&str, Vec<u8>)>) {
     }
 }
 
-fn enc(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+pub(crate) fn enc(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut v = Vec::new();
     f(&mut v);
     v
@@ -438,13 +461,27 @@ fn address(out: &mut Vec<u8>, a: &Address) {
 
 /// Encode `obj` as deterministic CBOR. The same object always gives the same
 /// bytes. Refuses an object `decode` would refuse (a bad address, Grid name
-/// or media type), so nothing it writes fails to read back.
+/// or media type, Band 2, over [`MAX_MAIL_OBJECT_BYTES`]), so nothing it
+/// writes fails to read back. A Band 2 object is sealed with
+/// [`crate::seal::seal`] instead.
 pub fn encode(obj: &MailObject) -> Result<Vec<u8>, OmailError> {
+    if obj.outer.class == Class::Ordinary {
+        return Err(OmailError::MustBeSealed);
+    }
     check(obj)?;
-    let o = &obj.outer;
-    let i = &obj.inner;
     let mut out = Vec::new();
     head(&mut out, ARRAY, 4);
+    out.extend_from_slice(&encode_header(&obj.outer));
+    out.extend_from_slice(&encode_inner(&obj.inner));
+    cap_mail(out.len())?;
+    Ok(out)
+}
+
+/// The object's first three elements, `version`, `kind` and `outer`, as
+/// they follow the 4-element array head. [`crate::seal`] binds these bytes
+/// into the payload, the wraps and the signature.
+pub(crate) fn encode_header(o: &Outer) -> Vec<u8> {
+    let mut out = Vec::new();
     head(&mut out, ARRAY, 2);
     uint(&mut out, FORMAT_MAJOR);
     uint(&mut out, FORMAT_MINOR);
@@ -457,6 +494,13 @@ pub fn encode(obj: &MailObject) -> Result<Vec<u8>, OmailError> {
             ("dest", enc(|v| text(v, &o.dest))),
         ],
     );
+    out
+}
+
+/// The inner map: the whole inner of a Band 0 object, and the plaintext
+/// inside the seal of a Band 2 one.
+pub(crate) fn encode_inner(i: &MailInner) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut inner = vec![
         (
             "msg_id",
@@ -511,23 +555,35 @@ pub fn encode(obj: &MailObject) -> Result<Vec<u8>, OmailError> {
         inner.push(("rfc_message_id", enc(|v| text(v, id))));
     }
     map(&mut out, inner);
-    Ok(out)
+    out
+}
+
+/// [`OmailError::ObjectTooLarge`] for a `mail` object over
+/// [`MAX_MAIL_OBJECT_BYTES`].
+pub(crate) fn cap_mail(len: usize) -> Result<(), OmailError> {
+    if len > MAX_MAIL_OBJECT_BYTES {
+        return Err(OmailError::ObjectTooLarge {
+            kind: Kind::Mail,
+            cap: MAX_MAIL_OBJECT_BYTES,
+        });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Strict decode.
 
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) buf: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn left(&self) -> usize {
+    pub(crate) fn left(&self) -> usize {
         self.buf.len() - self.pos
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], OmailError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], OmailError> {
         if n > self.left() {
             return Err(OmailError::Truncated);
         }
@@ -538,7 +594,7 @@ impl<'a> Reader<'a> {
 
     /// One item head: its major type and argument, which must be in its
     /// shortest form and definite.
-    fn head(&mut self) -> Result<(u8, u64), OmailError> {
+    pub(crate) fn head(&mut self) -> Result<(u8, u64), OmailError> {
         let b = self.take(1)?[0];
         let (major, info) = (b >> 5, b & 0x1f);
         if major >= 6 {
@@ -589,7 +645,7 @@ impl<'a> Reader<'a> {
         Ok((major, n))
     }
 
-    fn expect(
+    pub(crate) fn expect(
         &mut self,
         want: u8,
         at: &'static str,
@@ -602,24 +658,24 @@ impl<'a> Reader<'a> {
         Ok(n)
     }
 
-    fn uint(&mut self, at: &'static str) -> Result<u64, OmailError> {
+    pub(crate) fn uint(&mut self, at: &'static str) -> Result<u64, OmailError> {
         self.expect(UINT, at, "an unsigned integer")
     }
 
-    fn len(&mut self, n: u64) -> Result<usize, OmailError> {
+    pub(crate) fn len(&mut self, n: u64) -> Result<usize, OmailError> {
         usize::try_from(n)
             .ok()
             .filter(|&n| n <= self.left())
             .ok_or(OmailError::Truncated)
     }
 
-    fn bytes(&mut self, at: &'static str) -> Result<&'a [u8], OmailError> {
+    pub(crate) fn bytes(&mut self, at: &'static str) -> Result<&'a [u8], OmailError> {
         let n = self.expect(BYTES, at, "a byte string")?;
         let n = self.len(n)?;
         self.take(n)
     }
 
-    fn text(&mut self, at: &'static str) -> Result<&'a str, OmailError> {
+    pub(crate) fn text(&mut self, at: &'static str) -> Result<&'a str, OmailError> {
         let n = self.expect(TEXT, at, "a text string")?;
         let n = self.len(n)?;
         std::str::from_utf8(self.take(n)?).map_err(|_| OmailError::NotUtf8(at))
@@ -629,7 +685,7 @@ impl<'a> Reader<'a> {
     /// the bytes left can't hold is `Truncated` at once. The caller grows
     /// its vector as elements arrive and never reserves from the count
     /// (Boomer's B1 on #792): a declared count is only a claim.
-    fn array(&mut self, at: &'static str, min: usize) -> Result<usize, OmailError> {
+    pub(crate) fn array(&mut self, at: &'static str, min: usize) -> Result<usize, OmailError> {
         let n = self.expect(ARRAY, at, "an array")?;
         usize::try_from(n)
             .ok()
@@ -637,7 +693,7 @@ impl<'a> Reader<'a> {
             .ok_or(OmailError::Truncated)
     }
 
-    fn array_of(&mut self, at: &'static str, want: usize) -> Result<(), OmailError> {
+    pub(crate) fn array_of(&mut self, at: &'static str, want: usize) -> Result<(), OmailError> {
         let (major, n) = self.head()?;
         if major != ARRAY {
             return Err(OmailError::WrongType {
@@ -657,7 +713,7 @@ impl<'a> Reader<'a> {
 
     /// A map whose keys are text, read one key at a time: each must sort
     /// strictly after the last (no repeats), and be one of `allowed`.
-    fn map(&mut self, at: &'static str) -> Result<MapReader<'a>, OmailError> {
+    pub(crate) fn map(&mut self, at: &'static str) -> Result<MapReader<'a>, OmailError> {
         let n = self.expect(MAP, at, "a map")?;
         // Every entry takes at least two bytes.
         let n = usize::try_from(n)
@@ -672,7 +728,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-struct MapReader<'a> {
+pub(crate) struct MapReader<'a> {
     map: &'static str,
     left: usize,
     last: Option<&'a [u8]>,
@@ -680,7 +736,7 @@ struct MapReader<'a> {
 
 impl<'a> MapReader<'a> {
     /// The next key, or `None` after the last entry.
-    fn key(&mut self, r: &mut Reader<'a>) -> Result<Option<&'a str>, OmailError> {
+    pub(crate) fn key(&mut self, r: &mut Reader<'a>) -> Result<Option<&'a str>, OmailError> {
         if self.left == 0 {
             return Ok(None);
         }
@@ -699,7 +755,7 @@ impl<'a> MapReader<'a> {
     }
 }
 
-fn bad(field: &'static str, why: impl Into<String>) -> OmailError {
+pub(crate) fn bad(field: &'static str, why: impl Into<String>) -> OmailError {
     OmailError::BadValue {
         field,
         why: why.into(),
@@ -733,7 +789,7 @@ fn address_check(field: &'static str, a: &Address) -> Result<(), OmailError> {
     Ok(())
 }
 
-fn check(obj: &MailObject) -> Result<(), OmailError> {
+pub(crate) fn check(obj: &MailObject) -> Result<(), OmailError> {
     let (o, i) = (&obj.outer, &obj.inner);
     if !grid_name_ok(&o.dest) {
         return Err(bad("dest", format!("{:?} is not a Grid name", o.dest)));
@@ -786,11 +842,11 @@ fn read_address(r: &mut Reader<'_>, at: &'static str) -> Result<Address, OmailEr
     }
 }
 
-fn need<T>(v: Option<T>, map: &'static str, key: &'static str) -> Result<T, OmailError> {
+pub(crate) fn need<T>(v: Option<T>, map: &'static str, key: &'static str) -> Result<T, OmailError> {
     v.ok_or(OmailError::MissingKey { map, key })
 }
 
-fn read_outer(r: &mut Reader<'_>) -> Result<Outer, OmailError> {
+pub(crate) fn read_outer(r: &mut Reader<'_>) -> Result<Outer, OmailError> {
     let mut m = r.map("outer")?;
     let (mut band, mut class, mut dest) = (None, None, None);
     while let Some(k) = m.key(r)? {
@@ -830,7 +886,7 @@ fn read_outer(r: &mut Reader<'_>) -> Result<Outer, OmailError> {
     })
 }
 
-fn read_inner(r: &mut Reader<'_>) -> Result<MailInner, OmailError> {
+pub(crate) fn read_inner(r: &mut Reader<'_>) -> Result<MailInner, OmailError> {
     let mut m = r.map("inner")?;
     let mut msg_id = None;
     let mut created = None;
@@ -918,11 +974,31 @@ fn read_inner(r: &mut Reader<'_>) -> Result<MailInner, OmailError> {
     })
 }
 
-/// Decode one OMail object of kind `mail`. Refuses, by name, anything
-/// [`encode`] would not write, so `encode(&decode(b)?)` is `b` for every
-/// `b` it accepts. The body is not decompressed here: see
-/// [`MailInner::message`].
+/// Decode one plain OMail object of kind `mail` (Band 0). Refuses, by
+/// name, anything [`encode`] would not write, so `encode(&decode(b)?)` is
+/// `b` for every `b` it accepts. A Band 2 object is
+/// [`OmailError::MustBeSealed`]: open it with [`crate::seal::open`]. The
+/// body is not decompressed here: see [`MailInner::message`].
 pub fn decode(b: &[u8]) -> Result<MailObject, OmailError> {
+    let (outer, mut r) = decode_header(b)?;
+    if outer.class == Class::Ordinary {
+        return Err(OmailError::MustBeSealed);
+    }
+    let inner = read_inner(&mut r)?;
+    if r.left() > 0 {
+        return Err(OmailError::TrailingBytes(r.left()));
+    }
+    let obj = MailObject { outer, inner };
+    check(&obj)?;
+    Ok(obj)
+}
+
+/// Read a `mail` object's array head, `version`, `kind` and `outer`, and
+/// return the outer map with the reader at the inner. Every cap is checked
+/// here, before the outer map is read: [`MAX_MAIL_OBJECT_BYTES`] for
+/// `mail`, the OPEN-13 caps for `notice` and `receipt` (which are then
+/// refused as not decoded yet). The header bytes are `b[1..r.pos]`.
+pub(crate) fn decode_header(b: &[u8]) -> Result<(Outer, Reader<'_>), OmailError> {
     let mut r = Reader { buf: b, pos: 0 };
     r.array_of("object", 4)?;
     r.array_of("version", 2)?;
@@ -934,7 +1010,7 @@ pub fn decode(b: &[u8]) -> Result<MailObject, OmailError> {
     let kind = r.text("kind")?;
     match Kind::from_name(kind) {
         None => return Err(OmailError::UnknownKind(kind.to_string())),
-        Some(Kind::Mail) => {}
+        Some(Kind::Mail) => cap_mail(b.len())?,
         Some(k) => {
             let cap = match k {
                 Kind::Notice => MAX_NOTICE_BYTES,
@@ -947,13 +1023,7 @@ pub fn decode(b: &[u8]) -> Result<MailObject, OmailError> {
         }
     }
     let outer = read_outer(&mut r)?;
-    let inner = read_inner(&mut r)?;
-    if r.left() > 0 {
-        return Err(OmailError::TrailingBytes(r.left()));
-    }
-    let obj = MailObject { outer, inner };
-    check(&obj)?;
-    Ok(obj)
+    Ok((outer, r))
 }
 
 #[cfg(test)]
@@ -988,7 +1058,7 @@ Message-ID: <abc@bddy>\r\nSubject: hi\r\n\r\nHello.\r\n";
         inner.set_message(MSG).unwrap();
         MailObject {
             outer: Outer {
-                class: Class::Ordinary,
+                class: Class::Emergency,
                 dest: "wharf.oceanmail.fyi".into(),
             },
             inner,
@@ -1072,13 +1142,77 @@ Message-ID: <abc@bddy>\r\nSubject: hi\r\n\r\nHello.\r\n";
         assert_eq!(back, obj);
         assert_eq!(encode(&back).unwrap(), a);
         assert_eq!(back.inner.message().unwrap(), MSG);
-        // Without the optional field, and as Emergency.
+        // Without the optional fields.
         let mut e = obj;
         e.inner.rfc_message_id = None;
-        e.outer.class = Class::Emergency;
         e.inner.cc.clear();
         let b = encode(&e).unwrap();
         assert_eq!(decode(&b).unwrap(), e);
+    }
+
+    #[test]
+    fn band_2_is_never_plain() {
+        // Band 2 is personal and always sealed (ADR-009, S1): the plain
+        // codec refuses it both ways, and crate::seal handles it.
+        let mut obj = sample();
+        obj.outer.class = Class::Ordinary;
+        assert_eq!(encode(&obj), Err(OmailError::MustBeSealed));
+        // The same bytes with band 2 and class "ordinary" written in.
+        let b = encode(&sample()).unwrap();
+        let ordinary = [
+            h(MAP, 3),
+            t("band"),
+            u(2),
+            t("dest"),
+            t("wharf.oceanmail.fyi"),
+            t("class"),
+            t("ordinary"),
+        ]
+        .concat();
+        let emergency = [
+            h(MAP, 3),
+            t("band"),
+            u(0),
+            t("dest"),
+            t("wharf.oceanmail.fyi"),
+            t("class"),
+            t("emergency"),
+        ]
+        .concat();
+        let at = b
+            .windows(emergency.len())
+            .position(|w| w == emergency)
+            .unwrap();
+        let v = [&b[..at], &ordinary[..], &b[at + emergency.len()..]].concat();
+        assert_eq!(decode(&v), Err(OmailError::MustBeSealed));
+    }
+
+    #[test]
+    fn a_mail_object_over_its_cap_is_refused_before_it_is_read() {
+        // A header and then junk: refused on length alone (#792 review N1).
+        let mut v = encode(&sample()).unwrap()[..9].to_vec();
+        v.resize(MAX_MAIL_OBJECT_BYTES + 1, 0xff);
+        assert_eq!(
+            decode(&v),
+            Err(OmailError::ObjectTooLarge {
+                kind: Kind::Mail,
+                cap: MAX_MAIL_OBJECT_BYTES
+            })
+        );
+        // At the cap, the junk is read and refused for what it is.
+        v.truncate(MAX_MAIL_OBJECT_BYTES);
+        assert!(matches!(decode(&v), Err(OmailError::WrongType { .. })));
+        // encode never writes one: many Cc addresses push it over.
+        let mut obj = sample();
+        let a = Address::Internet(format!("{}@example.com", "x".repeat(60)));
+        obj.inner.cc = vec![a; MAX_MAIL_OBJECT_BYTES / 60];
+        assert!(matches!(
+            encode(&obj),
+            Err(OmailError::ObjectTooLarge {
+                kind: Kind::Mail,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1088,15 +1222,15 @@ Message-ID: <abc@bddy>\r\nSubject: hi\r\n\r\nHello.\r\n";
         assert_eq!(&b[..3], &[0x84, 0x82, 0x00]);
         assert_eq!(b[3], 0x01);
         assert_eq!(&b[4..9], &[0x64, b'm', b'a', b'i', b'l']);
-        // The outer map: three keys in canonical order, band 2.
+        // The outer map: three keys in canonical order, band 0.
         let outer = [
             h(MAP, 3),
             t("band"),
-            u(2),
+            u(0),
             t("dest"),
             t("wharf.oceanmail.fyi"),
             t("class"),
-            t("ordinary"),
+            t("emergency"),
         ]
         .concat();
         assert_eq!(&b[9..9 + outer.len()], &outer[..]);
@@ -1394,7 +1528,7 @@ Message-ID: <abc@bddy>\r\nSubject: hi\r\n\r\nHello.\r\n";
         let b = encode(&sample()).unwrap();
         let mut v = b.clone();
         let band = v.windows(5).position(|w| w == t("band")).unwrap() + 5;
-        v[band] = 0x00;
+        v[band] = 0x02;
         assert!(matches!(
             decode(&v),
             Err(OmailError::BadValue { field: "band", .. })

@@ -207,3 +207,18 @@ pub fn first_flight() -> &'static [u8] {
         out
     })
 }
+
+/// The fixed lab encryption secret the `omail_sealed` target opens with,
+/// and its seeds are sealed to.
+pub fn omail_open_secret() -> [u8; 32] {
+    let mut s = [0x5a; 32];
+    s[0] = 1;
+    s
+}
+
+/// The fixed lab signing secret of the `omail_sealed` seeds.
+pub fn omail_sign_secret() -> [u8; 32] {
+    let mut s = [0xa5; 32];
+    s[0] = 2;
+    s
+}
