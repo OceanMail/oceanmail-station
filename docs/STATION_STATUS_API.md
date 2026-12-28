@@ -318,6 +318,34 @@ the ledger can't be read it is `null` with `airtime_error`, as above. `N` is
 including a sign, a space or a word, is a 400 response with the fixed message
 `days must be a whole number 1..=400`. The database is opened read-only.
 
+`session` (station #810) is the OCP session that runs now. The link daemon
+writes it to `live-session.json` in the spool's state directory when a session
+begins and every 10 seconds while it runs, and removes it at the session's end
+and when the daemon starts. It is a display: nothing in it is custody or proof
+of delivery, and it names no callsign, address, subject or fingerprint.
+
+| `session` | Meaning |
+|---|---|
+| `null` | The daemon shows no session. It says nothing about whether the daemon or the radio works. |
+| `null` with `session_error` | The file can't be read or is damaged (fixed text, no path): whether a session runs is unknown. |
+| `{"state": "stale", "updated_unix"}` | The file is 45 seconds old or more, or that far in the future: the daemon stopped without removing it, or the clock was set. Whether a session runs is unknown, so there are no figures. |
+| `{"state": "running", ...}` | The session, with the fields below. |
+
+| Field | Meaning |
+|---|---|
+| `side` | `placed` (this Station called) or `answered`. |
+| `started_unix`, `updated_unix` | When the session began on the connected link, and when these figures were taken. The dial before it is not shown. |
+| `phase` | Where the session is: `hello`, `offer`, `want`, `items`, `custody`, `return-items`, `return-custody` or `bye`. New names may come; show an unknown one as "in progress". |
+| `receiving` | `null` until this Station asked for items. `items`, `wanted_bytes` (what was still missing of an item continued from an earlier session), `received_bytes`, and `elapsed_s` since it asked. |
+| `sending` | `null` until the peer asked for items. `items`, `wanted_bytes`, `elapsed_s`, and the two figures below. |
+| `sending.handed_to_modem_bytes` | Bytes the modem took from the daemon. It takes them long before they are on air. **Never show this as sent.** |
+| `sending.peer_reported_bytes` | Bytes the peer said it holds, in a PROGRESS or CUSTODY message; `null` until it says so. A receiver reports about every 5 minutes, so this figure moves in steps, and an OCP 0.1 peer reports only at the end. |
+| `modem_backlog_bytes` | The modem's own last count of bytes it still holds for the peer, the session's messages included; `null` when it gave none. It can be older than the other figures: do not subtract it from them. |
+
+A client works out the average rate from `received_bytes` or
+`peer_reported_bytes` over `elapsed_s`, and the time left from that. All bytes
+are item bytes: what crosses the air is more.
+
 `/api/v1/link/attempts` returns an empty `attempts` list: the OCP link records
 custody and hand-off, not sessions or attempts. An empty list is not proof that
 no call happened. (The UUCP caller-attempt recorder this view used was removed.)
