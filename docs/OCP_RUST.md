@@ -20,6 +20,7 @@ Analogy: Mercury is the courier van that signs for every box; OCP is the packing
 | `ocp/src/tnc.rs` | Mercury TCP TNC adapter (port of `mercury_tnc.py`), including link progress from falling `BUFFER` (station PR #46) |
 | `ocp/src/lib.rs` | Daemon config switch (`OCEANMAIL_OCP`) and the daemon responder loop |
 | `ocp/src/auth.rs` | OCP 0.3 peer-auth handshake (ADR-026); the session runs it when both HELLOs list 0.3 (#310) |
+| `ocp/src/omail.rs` | OMail object 0.1.0, kind `mail`: deterministic CBOR encode and strict decode, lab only ([OMail objects (lab)](#omail-objects-lab)) |
 | `ocp/src/keydir.rs` | Lab link keys for the handshake: made locally, lab mode only ([Link keys (lab)](#link-keys-lab)) |
 | `src/bin/oceanmail-ocp.rs` | CLI: the Station mail path (`station`, `enqueue`) and the lab sessions with `ocp.py`-compatible arguments (`send`, `recv`, `listen`); see [Command line](#command-line-oceanmail-ocp) |
 | `ocp/src/conformance.rs` | Every band, bounds and framing case of `lab/s0-sim/test_ocp.py`, run against the Rust responder and caller |
@@ -307,6 +308,32 @@ A `NAME.pub` may list several key records for its Station, one after the other, 
 - Two records with the same `key_id`, text before the first record, or a record naming another Station are refused.
 
 There is no tool for a two-record file yet: the remake at expiry writes a single record, so a rotation file is put together by hand (append the new `.pub` record to the old one).
+
+## OMail objects (lab)
+
+`ocp/src/omail.rs` (station #656, slice 1 of #210) encodes and decodes an OMail object 0.1.0 of kind `mail`, following the PROPOSED [OMail object spec](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/omail-object.md) §3 to §5 and §9 with the rulings on OceanMail/oceanmail-project#163. It is lab code. Nothing in the Station sends or reads these objects yet. The spec may change, and the format may change with it, without migration (no backwards compatibility before 1.0).
+
+- **Layout.** A CBOR array: `[ [0, 1], "mail", outer, inner ]`.
+  - The outer map holds only `band`, `class` and `dest`. Band 0 is Emergency and Band 2 is Ordinary, and the two must agree.
+  - The inner map holds `msg_id`, `created`, `from`, `to`, `cc`, `components`, `body`, `compression` and, if there is one, `rfc_message_id`.
+  - `created` is inner (OPEN-5).
+  - `msg_id` is the origin Station's Grid name and 16 random bytes (OPEN-7).
+  - An address is `[0, "mailbox@station"]` for Grid or `[1, "mailbox@domain"]` for Internet.
+  - The module comment has the full layout.
+- **Deterministic.** Definite lengths, shortest-form integers and lengths, and map keys sorted by their encoded bytes (RFC 8949 §4.2.1). The same object gives the same bytes, so the same fingerprint. The CBOR subset is written out in the module, so no CBOR crate is added.
+- **Strict decode.** `decode` refuses, each with a named `OmailError`:
+  - an unknown MAJOR.MINOR or kind;
+  - a duplicate, unsorted, unknown or missing key;
+  - a non-shortest or indefinite length;
+  - a tag, float, simple value or negative integer;
+  - text that is not UTF-8;
+  - trailing bytes;
+  - a `bcc` key, by name: Bcc goes in a separate Wharf-only object (R4).
+
+  So every accepted object encodes back to exactly its bytes. `decline` is not a kind (OPEN-1). `notice` and `receipt` are named but not decoded yet. Over their format-level caps (OPEN-13: `MAX_NOTICE_BYTES` 4 KiB, `MAX_RECEIPT_BYTES` 1 KiB) they are refused before the rest of the object is read.
+- **Body.** The RFC 5322 message (R7), xz-compressed as in stage C (OPEN-8). `MailInner::message` decompresses it under `MAX_MAIL_BYTES` (32 MiB) within the 96 MiB `XZ_DECODER_MEMLIMIT`, the stage C limits. More than that is `BodyTooLarge`, never a truncated message.
+- **Not yet.** The inner map is unsealed. ADR-022 sealing of the Band 2 inner is slice 2 (#657).
+- **Evidence.** Unit tests in `omail.rs` cover round trips, every refusal, and 20,000 fixed mutations. The `omail` fuzz target runs in `ocp-fuzz.yml`. STATIC / UNIT evidence only.
 
 ## Measurement (ADR-014 rule 6)
 
