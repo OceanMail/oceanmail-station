@@ -40,6 +40,32 @@ pub enum StationPermission {
     /// docs/STATION_STATUS_API.md.
     OutboundEvidenceRead,
     StationAdmin,
+    /// A paired device's mail on the accounts signed in on it (ADR-013
+    /// owner amendment D, station #770): those accounts' details and their
+    /// approve-before-transit routes. Ticked by default when an admin
+    /// approves a pairing. Applies to paired devices only.
+    PersonalMail,
+    /// The dashboard views of the accounts signed in on a paired device,
+    /// and of no other: own queue, own budget, own Sent evidence (station
+    /// #770). Ticked by default at approval. Applies to paired devices only.
+    OwnDashboard,
+}
+
+impl AccountPermission {
+    /// The pairing permission a paired device needs before an account grant
+    /// with this permission authorizes it (station #770). Removing that
+    /// permission from the pairing withdraws these on the next request.
+    pub fn pairing_permission(&self) -> StationPermission {
+        match self {
+            AccountPermission::ContextRead
+            | AccountPermission::AvailableRead
+            | AccountPermission::RetrievalPlanRead
+            | AccountPermission::RetrievalPlanWrite => StationPermission::PersonalMail,
+            AccountPermission::AccountingRead | AccountPermission::SentEvidenceRead => {
+                StationPermission::OwnDashboard
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -87,14 +113,22 @@ pub struct RequestContext {
 impl RequestContext {
     /// Context for an ADR-013 paired device. Station permissions come from
     /// the device record; account grants only from the account holder's own
-    /// credential (account_grants.rs), re-read on every request.
+    /// credential (account_grants.rs), re-read on every request. An account
+    /// permission counts only while the pairing has the permission it needs
+    /// ([`AccountPermission::pairing_permission`], station #770).
     pub fn for_device(
         station_id: String,
         device_id: String,
         permissions: Vec<StationPermission>,
-        account_grants: Vec<AccountGrant>,
+        mut account_grants: Vec<AccountGrant>,
         expires_at_unix: i64,
     ) -> Self {
+        for grant in &mut account_grants {
+            grant
+                .permissions
+                .retain(|p| permissions.contains(&p.pairing_permission()));
+        }
+        account_grants.retain(|grant| !grant.permissions.is_empty());
         Self {
             station_id,
             user_id: format!("device:{device_id}"),

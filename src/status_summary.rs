@@ -280,20 +280,26 @@ fn grid(now: i64, ocp: &OcpSpoolScan) -> Indicator {
     }
 }
 
-fn queued(now: i64, queue: &QueueObserverStatus) -> QueuedIndicator {
-    let at = queue.last_success_at_unix;
-    let count = queue.last_observed_entry_count;
-    let (state, note) = if queue.consecutive_failures > 0 {
+/// Whether the background observer's last queue reading is current, and why.
+/// Only [`IndicatorState::Observed`] says that it is.
+pub fn queue_reading(now: i64, queue: &QueueObserverStatus) -> (IndicatorState, &'static str) {
+    if queue.consecutive_failures > 0 {
         (IndicatorState::Failing, QUEUED_FAILING_NOTE)
     } else if queue.at(now).stale {
         // A stuck observer neither succeeds nor fails: without this its
         // last count would read as current (station #627).
         (IndicatorState::Stale, QUEUED_STALE_NOTE)
-    } else if count.is_none() {
+    } else if queue.last_observed_entry_count.is_none() {
         (IndicatorState::NoRecord, QUEUED_WAITING_NOTE)
     } else {
         (IndicatorState::Observed, QUEUED_NOTE)
-    };
+    }
+}
+
+fn queued(now: i64, queue: &QueueObserverStatus) -> QueuedIndicator {
+    let at = queue.last_success_at_unix;
+    let count = queue.last_observed_entry_count;
+    let (state, note) = queue_reading(now, queue);
     QueuedIndicator {
         indicator: Indicator {
             state,
