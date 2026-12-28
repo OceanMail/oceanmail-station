@@ -7,7 +7,8 @@
 // with that account's own credential (SW-02): the request and its result
 // both name this device and the account, and account views stay locked
 // until a grant exists. Every value is written with textContent, never as
-// HTML. The page links to no Station-management route.
+// HTML. The page names no Station-management route; its one link, to the
+// approval page (#784), shows on an administrator's device only.
 // Station #769: a new device waits for an administrator's approval. While it
 // waits, it shows that, lets the user choose the access to ask for (never
 // Station administration, which only an administrator gives), and can
@@ -87,7 +88,7 @@ const PERMISSION_TEXT = {
 
 function show(id) {
   for (const s of ["unsupported", "pair", "paired"]) $(s).hidden = s !== id;
-  if (id !== "paired") $("waiting").hidden = true;
+  if (id !== "paired") $("waiting").hidden = $("admin-link").hidden = true;
 }
 
 function hex(bytes) {
@@ -257,6 +258,7 @@ const stale = (token) => sessionStorage.getItem(TOKEN_KEY) !== token;
 
 async function showSession(expiresAt) {
   const token = sessionStorage.getItem(TOKEN_KEY);
+  $("admin-link").hidden = true;
   if (!token) {
     lockAccounts();
     $("waiting").hidden = true;
@@ -296,6 +298,10 @@ async function showSession(expiresAt) {
   // 403: signed in, but the device has no auth_context_read yet.
   text += ".";
   if (ctx.status === 403) text += " No Station permissions yet.";
+  // #784: the approval page, for an administrator's device only. Showing
+  // the link grants nothing: that page's routes check the permission.
+  const permissions = ctx.data && ctx.data.permissions;
+  $("admin-link").hidden = !(ctx.status === 200 && Array.isArray(permissions) && permissions.includes("station_admin"));
   say("session-state", text);
   await showAccounts();
 }
