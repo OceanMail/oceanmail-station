@@ -266,7 +266,7 @@ def main():
     p.add_argument("--item-kb", type=int, default=16, help="item body size, KiB of base64 text")
     p.add_argument("--poll-s", type=int, default=5, help="caller station --poll-s")
     p.add_argument("--session-timeout-s", type=int, default=1800)
-    p.add_argument("--disconnect-timeout-s", type=int, default=180)
+    p.add_argument("--disconnect-timeout-s", type=int, default=1200)
     p.add_argument("--out", required=True)
     a = p.parse_args()
     # A stopped run must still stop its sim, Mercurys and stations (finally).
