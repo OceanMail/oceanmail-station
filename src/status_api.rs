@@ -23,6 +23,7 @@
 
 use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, StationPermission};
 use crate::ocp::session::PeerAuthStatus;
+use crate::ocp_live_session::LiveState;
 use crate::radio_observer::SharedRadioObservation;
 use crate::status_summary::{queue_reading, IndicatorState, SharedQueueObserverStatus};
 use axum::{
@@ -190,6 +191,13 @@ pub struct LinkSummary {
     /// path or database detail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub airtime_error: Option<&'static str>,
+    /// The OCP session that runs now (station #810), `null` when the
+    /// daemon shows none. See [`session_view`].
+    pub session: Option<Value>,
+    /// Set only when the session file can't be read: a fixed text.
+    /// `session` is then `null`, and whether one runs is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_error: Option<&'static str>,
     pub not_available: Vec<&'static str>,
     /// Things an operator should know about what the counts leave out.
     /// Fixed texts only: no path, peer or message detail.
@@ -229,6 +237,26 @@ pub fn airtime_today(
         ),
         Ok(None) => (None, None),
         Err(_) => (None, Some(AIRTIME_UNREADABLE)),
+    }
+}
+
+/// The running session for the link view, from the file the OCP daemon
+/// refreshes in `ocp_state_dir`. A file that is no longer refreshed gives
+/// `{"state": "stale"}` without figures: it does not show that a session
+/// runs. No peer, address or fingerprint.
+pub fn session_view(ocp_state_dir: &Path, now_unix: i64) -> (Option<Value>, Option<&'static str>) {
+    match crate::ocp_live_session::read(ocp_state_dir, now_unix) {
+        Ok(LiveState::None) => (None, None),
+        Ok(LiveState::Stale { updated_unix }) => (
+            Some(json!({"state": "stale", "updated_unix": updated_unix})),
+            None,
+        ),
+        Ok(LiveState::Running(live)) => {
+            let mut view = json!(live);
+            view["state"] = json!("running");
+            (Some(view), None)
+        }
+        Err(e) => (None, Some(e)),
     }
 }
 
@@ -325,7 +353,8 @@ custody and hand-off in its spool state directory (custody-received.jsonl, custo
 handed-to-postfix.jsonl), not in the Station database. ocp_spool gives aggregate counts from those \
 files only: custody is a fingerprint-verified durable copy at the next hop, and handed_to_postfix is \
 a local hand-off; neither is delivery, mailbox receipt or reading. Session attempts are not recorded, \
-so an empty attempt list is not proof of no link.";
+so an empty attempt list is not proof of no link. session is a display of the OCP session that runs \
+now: bytes handed to the modem are not bytes sent, and no figure in it is custody.";
 
 const LINK_GAPS: &[&str] = &[
     "ocp_session_records: the OCP spool has no session or attempt log; only custody and hand-off counts are shown",
@@ -346,7 +375,8 @@ async fn link_summary(
     authorize(&state, &headers, StationPermission::StationStatusRead)?;
     let now = crate::now_unix();
     let ocp_dir = state.ocp_state_dir.clone();
-    let ocp = blocking(move || Ok(scan_ocp_spool(&ocp_dir))).await?;
+    let (ocp, (session, session_error)) =
+        blocking(move || Ok((scan_ocp_spool(&ocp_dir), session_view(&ocp_dir, now)))).await?;
     let db_path = state.db_path.clone();
     let (airtime, airtime_error) = blocking(move || Ok(airtime_today(&db_path, now))).await?;
     let radio = state.radio.read().await.clone();
@@ -368,6 +398,8 @@ async fn link_summary(
             radio,
             airtime,
             airtime_error,
+            session,
+            session_error,
             not_available: LINK_GAPS.to_vec(),
             warnings: ocp.link_warnings(),
             note: LINK_NOTE,
@@ -3404,6 +3436,71 @@ mod tests {
         let value = body(link_summary(State(state), bearer(&token)).await.unwrap()).await;
         assert_eq!(value["transport_recorder_present"], false);
         assert_eq!(value["ocp_spool"]["state_dir_readable"], false);
+        let _ = fs::remove_dir_all(auth_dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Station #810: the running session in the link view. No file is
+    /// `null`; one no longer refreshed gives no figures; a damaged one is
+    /// unknown, by a fixed text without a path.
+    #[tokio::test]
+    async fn link_view_shows_the_running_session() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        let (mut state, token, auth_dir) = state_with(&["station_status_read"], db);
+        state.ocp_state_dir = dir.clone();
+        let link = || async {
+            body(
+                link_summary(State(state.clone()), bearer(&token))
+                    .await
+                    .unwrap(),
+            )
+            .await
+        };
+        let value = link().await;
+        assert_eq!(value["session"], Value::Null, "{value}");
+        assert!(value.get("session_error").is_none(), "{value}");
+
+        let live = crate::ocp_live_session::LiveDisplay::start(
+            &dir,
+            crate::ocp_session_usage::Side::Placed,
+            crate::ocp::live::SessionWatch::new(),
+            None,
+        )
+        .unwrap();
+        let mut value = link().await;
+        let session = &mut value["session"];
+        assert!(session["started_unix"].is_i64() && session["updated_unix"].is_i64());
+        session["started_unix"] = json!(1);
+        session["updated_unix"] = json!(2);
+        assert_eq!(
+            *session,
+            json!({
+                "state": "running",
+                "side": "placed",
+                "started_unix": 1,
+                "updated_unix": 2,
+                "phase": "hello",
+                "receiving": null,
+                "sending": null,
+                "modem_backlog_bytes": null,
+            })
+        );
+
+        let file = dir.join(crate::ocp_live_session::FILE_NAME);
+        let mut left: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        drop(live);
+        left["updated_unix"] = json!(1_700_000_000);
+        fs::write(&file, left.to_string()).unwrap();
+        assert_eq!(
+            link().await["session"],
+            json!({"state": "stale", "updated_unix": 1_700_000_000})
+        );
+
+        fs::write(&file, "x").unwrap();
+        let value = link().await;
+        assert_eq!(value["session"], Value::Null, "{value}");
+        assert_eq!(value["session_error"], "the live session file is not valid");
         let _ = fs::remove_dir_all(auth_dir);
         let _ = fs::remove_dir_all(root);
     }
