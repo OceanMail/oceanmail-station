@@ -24,6 +24,7 @@
 use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, StationPermission};
 use crate::ocp::session::PeerAuthStatus;
 use crate::radio_observer::SharedRadioObservation;
+use crate::status_summary::{queue_reading, IndicatorState, SharedQueueObserverStatus};
 use axum::{
     extract::{Path as ApiPath, Query, State},
     http::{HeaderMap, StatusCode},
@@ -49,6 +50,9 @@ pub struct StatusApiState {
     pub ocp_state_dir: PathBuf,
     pub auth: LabAuth,
     pub radio: SharedRadioObservation,
+    /// The background Postfix queue observer: says whether the queue flags
+    /// in the database are current.
+    pub queue: SharedQueueObserverStatus,
 }
 
 pub fn build_status_router(state: StatusApiState) -> Router {
@@ -1058,6 +1062,11 @@ async fn account_sent(
 /// grant as [`account_sent`]; on a paired device that grant also needs the
 /// pairing's `own_dashboard`. Counts cover the newest
 /// [`MAX_ATTEMPT_LIMIT`] messages bound to the account.
+///
+/// The queue count comes from flags the background observer keeps in the
+/// database. A failed, stuck or never finished poll leaves them as they were,
+/// so the count is given only while the observer's reading is current. Else
+/// the state is `unknown`, with the reason, and the count is null.
 async fn account_dashboard(
     State(state): State<StatusApiState>,
     ApiPath(account_id): ApiPath<String>,
@@ -1065,6 +1074,10 @@ async fn account_dashboard(
 ) -> Result<Response, StatusError> {
     authorize_account(&state, &headers, &account_id)?;
     let db_path = state.db_path.clone();
+    // Read before the database: a poll in between makes the count newer than
+    // the time given, never older.
+    let observer = state.queue.read().await.clone();
+    let (reading, why) = queue_reading(crate::now_unix(), &observer);
     let body = blocking(move || {
         let connection = open(&db_path)?;
         let ids = db(crate::submission::observations_for_account(
@@ -1084,14 +1097,26 @@ async fn account_dashboard(
                 in_postfix += 1;
             }
         }
+        let queue = if reading == IndicatorState::Observed {
+            json!({
+                "state": "known",
+                "messages_in_postfix": in_postfix,
+                "observed_at_unix": observer.last_success_at_unix,
+            })
+        } else {
+            json!({
+                "state": "unknown",
+                "messages_in_postfix": null,
+                "observed_at_unix": observer.last_success_at_unix,
+                "observer": reading,
+                "reason": why,
+            })
+        };
         Ok(json!({
             "source": "station-sqlite-evidence",
             "account_id": account_id,
             "binding_source": crate::submission::EVIDENCE_SOURCE,
-            "queue": {
-                "state": "known",
-                "messages_in_postfix": in_postfix,
-            },
+            "queue": queue,
             "sent": {
                 "messages": ids.len(),
                 "limit": MAX_ATTEMPT_LIMIT,
@@ -1885,6 +1910,7 @@ mod tests {
         }
     }
     use crate::radio_observer::RadioObservation;
+    use crate::status_summary::QueueObserverStatus;
     use axum::http::{header, HeaderValue};
     use std::{fs, sync::Arc};
     use tokio::sync::RwLock;
@@ -2103,6 +2129,7 @@ mod tests {
                 ocp_state_dir: PathBuf::from("/nonexistent/oceanmail/ocp/state"),
                 auth,
                 radio: Arc::new(RwLock::new(RadioObservation::not_configured())),
+                queue: Arc::new(RwLock::new(QueueObserverStatus::new(30))),
             },
             token,
             dir,
@@ -2353,6 +2380,7 @@ mod tests {
             {"account_id": "bob", "permissions": ["context_read"]}
         ]);
         let (state, token, dir) = state_with_grants(&[], grants, db.clone());
+        polled(&state).await;
         let dashboard = |account: &str| {
             account_dashboard(
                 State(state.clone()),
@@ -2388,6 +2416,76 @@ mod tests {
         // No other account's name or message in the body.
         let text = value.to_string();
         assert!(!text.contains("bob") && !text.contains(OBS), "{text}");
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The queue observer finished a poll just now.
+    async fn polled(state: &StatusApiState) {
+        let mut queue = state.queue.write().await;
+        queue.last_success_at_unix = Some(crate::now_unix());
+        queue.last_observed_entry_count = Some(1);
+        queue.consecutive_failures = 0;
+    }
+
+    /// Station #770: the account's queue count is given only while the queue
+    /// observer's reading is current. A failed, stuck or not yet finished
+    /// poll leaves the flags in the database as they were, so a count from
+    /// them would read as an empty or a full queue that nobody saw.
+    #[tokio::test]
+    async fn account_dashboard_queue_is_unknown_without_a_current_reading() {
+        let (root, db) = temp_db();
+        {
+            let connection = Connection::open(&db).unwrap();
+            full_schema(&connection);
+            insert_job(&connection, 1);
+        }
+        crate::submission::store_record(
+            &db,
+            &crate::submission::SubmissionRecord {
+                queue_id: "ABC123".into(),
+                account_id: "alice".into(),
+                sasl_method: Some("PLAIN".into()),
+            },
+            1_700_000_004,
+        )
+        .unwrap();
+        let grants = json!([{"account_id": "alice", "permissions": ["sent_evidence_read"]}]);
+        let (state, token, dir) = state_with_grants(&[], grants, db);
+        let queue = || async {
+            let answer = account_dashboard(
+                State(state.clone()),
+                ApiPath("alice".to_string()),
+                bearer(&token),
+            );
+            body(answer.await.unwrap()).await["queue"].clone()
+        };
+        let unknown = |value: Value, observer: &str| {
+            assert_eq!(value["state"], "unknown", "{value}");
+            assert_eq!(value["messages_in_postfix"], Value::Null, "{value}");
+            assert_eq!(value["observer"], observer, "{value}");
+            assert!(value["reason"].as_str().is_some_and(|r| !r.is_empty()));
+        };
+
+        let waiting = queue().await;
+        assert_eq!(waiting["observed_at_unix"], Value::Null, "{waiting}");
+        unknown(waiting, "no_record");
+
+        polled(&state).await;
+        let known = queue().await;
+        assert_eq!(known["state"], "known", "{known}");
+        assert_eq!(known["messages_in_postfix"], 1);
+        let at = known["observed_at_unix"].as_i64().unwrap();
+        assert!(crate::now_unix() - at < 60);
+
+        state.queue.write().await.consecutive_failures = 1;
+        let failing = queue().await;
+        assert_eq!(failing["observed_at_unix"], at, "the last good reading");
+        unknown(failing, "failing");
+
+        polled(&state).await;
+        state.queue.write().await.last_success_at_unix = Some(at - 91);
+        unknown(queue().await, "stale");
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(root);
     }

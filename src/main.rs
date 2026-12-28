@@ -221,6 +221,7 @@ async fn main() -> Result<(), AnyError> {
                 ocp_state_dir: ocp_state_dir.clone(),
                 auth: auth.clone(),
                 radio: radio.clone(),
+                queue: observer_status.clone(),
             }))
             .merge(approval_api::build_approval_router(
                 approval_api::ApprovalApiState::new(auth.clone(), db_path.clone()),
