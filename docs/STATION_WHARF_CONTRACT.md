@@ -13,17 +13,17 @@ encrypted. What the Wharf serves today is taken from `oceanmail-server` main at 
 "Station telemetry", and `docs/KEY_DIRECTORY.md`). Where this file and the Wharf disagree, the
 vectors say which side has to change, and the disagreement is reported on the Station issue.
 
-| Area | State | Vectors |
-|---|---|---|
-| Transport and identity (mutual TLS) | Pinned: as served today | `transport` |
-| Registration | Pinned: as served today | `registration` |
-| Identity and certificate renewal | Pinned: as served today | `identity` |
-| Control: crew grants (ADR-015) | Pinned: as served today | `grants` |
-| Control: telemetry | Pinned (the Wharf calls the shape provisional) | `telemetry` |
-| Control: key directory (ADR-016) | Pinned: `KEY_DIRECTORY.md` v1 | `keys` |
-| Item hand-off | **Open**: protocol not chosen (ADR-025 decision 4) | none yet |
-| Wharf receipt | **Open**: waits on project PR #74 (OPEN-11, OPEN-12) | none yet |
-| Balance sync | **Open**: nothing is specified or served | none yet |
+| Area | State | Vectors | Station client |
+|---|---|---|---|
+| Transport and identity (mutual TLS) | Pinned: as served today | `transport` | yes |
+| Registration | Pinned: as served today | `registration` | yes |
+| Identity and certificate renewal | Pinned: as served today | `identity` | yes |
+| Control: crew grants (ADR-015) | Pinned: as served today | `grants` | no |
+| Control: telemetry | Pinned (the Wharf calls the shape provisional) | `telemetry` | no |
+| Control: key directory (ADR-016) | Pinned: `KEY_DIRECTORY.md` v1 | `keys` | no |
+| Item hand-off | **Open**: protocol not chosen (ADR-025 decision 4) | none yet | no |
+| Wharf receipt | **Open**: waits on project PR #74 (OPEN-11, OPEN-12) | none yet | no |
+| Balance sync | **Open**: nothing is specified or served | none yet | no |
 
 Nothing in this file is on-air, bench-RF or field evidence.
 
@@ -60,7 +60,8 @@ No client certificate is needed. The operator approves by hand (ADR-023 decision
    `POST /v0/stations/registrations` with `{"call_sign": "<name>", "csr_pem": "<pem>"}`.
 2. `202`, `Cache-Control: no-store`:
    `{"registration_id": "<uuid>", "poll_token": "<token>", "status": "pending", "csr_sha256": "<hex64>", "server_ca_sha256": "<hex64>", "server_ca_pem": "<pem>"}`.
-   The Station pins `server_ca_sha256` (it must be the SHA-256 of `server_ca_pem`'s DER) and
+   `csr_sha256` is over the text of `csr_pem` as sent, without white space around it (not over
+   its DER). The Station pins `server_ca_sha256` (it must be the SHA-256 of `server_ca_pem`'s DER) and
    shows `csr_sha256` to its operator, who reads it to the Wharf operator out of band.
 3. The Station polls `GET /v0/stations/registrations/<registration_id>` with
    `Authorization: Bearer <poll_token>`: `200 {"id": "<uuid>", "call_sign": "<name>", "status": "pending" | "approved" | "rejected"}`,
@@ -86,6 +87,31 @@ registered.
   - An expired or revoked certificate cannot renew (`403`): register again.
   - The old certificate stays valid until the Station first connects with the new one (then it
     is revoked) or until it expires, so a lost answer does not lock the Station out.
+
+### The Station's client for sections 1 to 3
+
+`src/wharf_client.rs` (station #808). It is a library with one operator command,
+`oceanmail-station-wharf register | status | renew` (manual page in section 8). The daemon does not
+use it yet, and nothing renews a certificate by itself.
+
+- **Trust.** The operator gives the CA fingerprint, received out of band, when registering. The CA
+  itself arrives only with the `202`, so this one connection is judged after the answer: the CA must
+  have that fingerprint and the certificate the Wharf showed must chain to it. Otherwise the
+  answer is dropped. Later connections verify against the pinned CA in the handshake.
+- **State** is one file, `/var/lib/oceanmail-station/wharf.json`, mode 0600, replaced as a whole. It
+  holds the keys, the certificate, the pinned CA and the poll token of a waiting registration.
+- **An issued certificate** is checked against the key and the pinned CA before it is saved, and
+  saved before its first use, because that use retires the old one.
+- **Limits.** One command sends one request, or two when it also confirms a new certificate. After a
+  `429` the wait is kept in the state file, and nothing is sent until it is over: `Retry-After` if
+  the Wharf sends it (at most an hour), otherwise 1 hour for registration and 24 hours for renewal.
+- **Answers** must be HTTP/1.1 with a `Content-Length`, and at most 256 KiB.
+
+Run by hand on 2026-12-28 against `oceanmail-server` at `ba8d01a` with PostgreSQL 16, on one
+computer: registration, approval, `whoami`, a renewal refused as too early, a renewal within 90 days
+(the old certificate was then revoked), a revoked certificate, the registration rate limit, a wrong
+CA fingerprint, and no Wharf. This run showed that `csr_sha256` is over the PEM text, which section
+2 now says; the mock had used the DER.
 
 ## 4. Control: crew grants (ADR-015, ADR-023 decision 7)
 
@@ -166,12 +192,13 @@ and vectors when it does.
 
 `tests/wharf_mock.rs` serves this contract over real mutual TLS (rustls, TLS 1.3 only, a
 throwaway CA from `rcgen`) with in-memory state, and runs every scenario against it with a
-client that holds the certificates the mock issued. The mock is test code only. It is not a
+client that holds the certificates the mock issued. Every request goes through the Station's own
+client (`src/wharf_client`), so its TLS, HTTP and CA pin are tested too. The mock is test code only. It is not a
 Wharf, and passing it proves that the vectors agree with this file and that a Station client
 written to them works against a Wharf that follows it. It does not show that the Wharf does.
 
 Not in the vectors yet: the registration and renewal rate limits (`429`), the 1000-pending and
 50-unconfirmed-join caps, join expiry after 7 days, and the body size limits. The mock's
 Station-name check is narrower than ADR-011's (lowercase letters, digits and `-`, with a digit
-or a `-`). Running these vectors against a lab Wharf, and a Station-side Wharf client, are
+or a `-`). Running these vectors against a lab Wharf, and a client for sections 4 and 5, are
 follow-up work.

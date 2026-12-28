@@ -40,7 +40,7 @@ fi
 # List to a file first: grep -q closing the pipe early kills dpkg-deb's tar.
 for deb in "$DEBS"/*.deb; do dpkg-deb -c "$deb"; done >"$EV/deb-contents.txt"
 for page in oceanmail-station-setup oceanmail-peer oceanmail-station-doctor oceanmail-radio-setup \
-    oceanmail-ocp oceanmail-device-pairing; do
+    oceanmail-ocp oceanmail-device-pairing oceanmail-station-wharf; do
     grep -q "usr/share/man/man8/$page.8.gz" "$EV/deb-contents.txt" \
         || fail "manual page $page(8) not packaged"
 done
@@ -109,6 +109,7 @@ for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8080/api/v1/health >"$EV/hea
 curl -fsS http://127.0.0.1:8080/api/v1/health >"$EV/health.json" || fail "station API not up"
 
 section "Device pairing console tool"
+test -x /usr/bin/oceanmail-station-wharf || fail "oceanmail-station-wharf missing"
 test -x /usr/bin/oceanmail-device-pairing || fail "oceanmail-device-pairing missing"
 # As the service user with no flags: must find the packaged state DB.
 setpriv --reuid oceanmail --regid oceanmail --init-groups \

@@ -3,7 +3,8 @@
 //! (`tests/vectors/wharf/*.json`) run against it over real mutual TLS.
 //!
 //! Evidence class U: this proves the vectors are consistent with the
-//! contract and that a client written to them works against a server that
+//! contract and that the Station's own client (`src/wharf_client`, station
+//! #808), which sends every request here, works against a server that
 //! follows it. It is not the Wharf; nothing here is on-air or field evidence.
 //!
 //! The mock keeps its state in memory. Its own clock (for renewal windows,
@@ -16,17 +17,20 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::{Signer, SigningKey};
+use oceanmail_station::wharf_client::{
+    self, Identity, Link, Registration as Standing, WharfClient, WharfError, WharfStore, WharfUrl,
+};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
     DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData,
     SerialNumber,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 // ---------------------------------------------------------------- helpers
 
@@ -167,6 +171,17 @@ struct State {
     certs: HashMap<String, Cert>,
     offset: Duration,
     directory_key: SigningKey,
+    /// Answer every request with this instead.
+    canned: Option<Canned>,
+    /// Requests that reached `handle`.
+    requests: u32,
+}
+
+#[derive(Clone)]
+struct Canned {
+    status: u16,
+    headers: Vec<(&'static str, &'static str)>,
+    body: Value,
 }
 
 impl State {
@@ -246,6 +261,12 @@ impl State {
     }
 
     fn handle(&mut self, method: &str, path: &str, req: &Request) -> Response {
+        self.requests += 1;
+        if let Some(c) = &self.canned {
+            let mut r = reply(c.status, c.body.clone());
+            r.headers = c.headers.clone();
+            return r;
+        }
         let cert = req.cert_sha.as_deref();
         match (method, path) {
             ("GET", "/healthz") => Response {
@@ -292,7 +313,7 @@ impl State {
         drop(csr);
         let id = new_uuid();
         let token = format!("omp_{}", random_hex(32));
-        let csr_sha = hex(&sha256(&pem_der(csr_pem).unwrap()));
+        let csr_sha = hex(&sha256(csr_pem.trim().as_bytes()));
         self.registrations.insert(
             id.clone(),
             Registration {
@@ -661,6 +682,12 @@ struct Mock {
     state: Arc<Mutex<State>>,
 }
 
+impl Mock {
+    fn url(&self) -> WharfUrl {
+        WharfUrl::parse(&format!("https://{}", self.addr)).unwrap()
+    }
+}
+
 async fn start_mock() -> Mock {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let ca_key = KeyPair::generate().unwrap();
@@ -674,7 +701,7 @@ async fn start_mock() -> Mock {
     let ca_issuer = Issuer::new(ca_params, ca_key);
 
     let server_key = KeyPair::generate().unwrap();
-    let mut sp = CertificateParams::new(vec!["wharf.test".to_string()]).unwrap();
+    let mut sp = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
     sp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let server_cert = sp.signed_by(&server_key, &ca_issuer).unwrap();
 
@@ -710,6 +737,8 @@ async fn start_mock() -> Mock {
         certs: HashMap::new(),
         offset: Duration::ZERO,
         directory_key: SigningKey::from_bytes(&seed),
+        canned: None,
+        requests: 0,
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -830,21 +859,15 @@ async fn write_response<S: AsyncWriteExt + Unpin>(s: &mut S, r: &Response) -> st
 /// A Station's side: its keys, the certificates it was given, and the
 /// values the vectors captured.
 struct Client {
-    addr: SocketAddr,
-    ca_der: CertificateDer<'static>,
+    url: WharfUrl,
+    ca_pem: String,
     keys: HashMap<String, KeyPair>,
-    certs: HashMap<String, CertificateDer<'static>>,
+    /// PEM, by key slot.
+    certs: HashMap<String, String>,
     caps: Map<String, Value>,
 }
 
-enum Answer {
-    Http {
-        status: u16,
-        headers: HashMap<String, String>,
-        body: Vec<u8>,
-    },
-    TlsRefused,
-}
+type Answer = Result<wharf_client::Answer, WharfError>;
 
 impl Client {
     fn key(&mut self, slot: &str) -> &KeyPair {
@@ -889,89 +912,30 @@ impl Client {
         }
     }
 
+    /// Send through the Station's own client (`src/wharf_client`): its TLS,
+    /// its HTTP and its CA pin.
     async fn send(&mut self, who: Option<&str>, req: &Value) -> Answer {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(self.ca_der.clone()).unwrap();
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots);
-        let config = match who {
-            None => builder.with_no_client_auth(),
-            Some("foreign") => {
-                let (cert, key) = foreign_identity();
-                builder.with_client_auth_cert(vec![cert], key).unwrap()
-            }
+        let identity = match who {
+            None => None,
+            Some("foreign") => Some(foreign_identity()),
             Some(slot) => {
-                let cert = self.certs.get(slot).expect("certificate for slot").clone();
-                let key =
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.keys[slot].serialize_der()));
-                builder.with_client_auth_cert(vec![cert], key).unwrap()
+                let cert = self.certs.get(slot).expect("certificate for slot");
+                Some(Identity::from_pem(cert, &self.keys[slot].serialize_pem()).unwrap())
             }
         };
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        let tcp = TcpStream::connect(self.addr).await.unwrap();
-        let name = ServerName::try_from("wharf.test").unwrap();
-        let Ok(mut tls) = connector.connect(name, tcp).await else {
-            return Answer::TlsRefused;
-        };
+        let link = Link::new(&self.url, &self.ca_pem, identity).unwrap();
         let req = self.fill(req);
-        let body = match req.get("body") {
-            Some(b) => b.to_string(),
-            None => String::new(),
-        };
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: wharf.test\r\nConnection: close\r\nContent-Length: {}\r\n",
+        link.send(
             req["method"].as_str().unwrap(),
             req["path"].as_str().unwrap(),
-            body.len()
-        );
-        if !body.is_empty() {
-            head.push_str("Content-Type: application/json\r\n");
-        }
-        if let Some(t) = req["bearer"].as_str() {
-            head.push_str(&format!("Authorization: Bearer {t}\r\n"));
-        }
-        head.push_str("\r\n");
-        // TLS 1.3 reports a refused client certificate on the first read.
-        if tls.write_all(head.as_bytes()).await.is_err()
-            || tls.write_all(body.as_bytes()).await.is_err()
-        {
-            return Answer::TlsRefused;
-        }
-        let mut raw = Vec::new();
-        if tls.read_to_end(&mut raw).await.is_err() && raw.is_empty() {
-            return Answer::TlsRefused;
-        }
-        let end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .expect("HTTP head");
-        let head = String::from_utf8(raw[..end].to_vec()).unwrap();
-        let mut lines = head.split("\r\n");
-        let status = lines
-            .next()
-            .unwrap()
-            .split(' ')
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let headers = lines
-            .filter_map(|l| l.split_once(':'))
-            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-            .collect();
-        Answer::Http {
-            status,
-            headers,
-            body: raw[end + 4..].to_vec(),
-        }
+            req["bearer"].as_str(),
+            req.get("body"),
+        )
+        .await
     }
 }
 
-fn foreign_identity() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+fn foreign_identity() -> Identity {
     let ca_key = KeyPair::generate().unwrap();
     let mut cp = CertificateParams::default();
     cp.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -981,10 +945,7 @@ fn foreign_identity() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     p.distinguished_name.push(DnType::CommonName, "wdx1234");
     p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     let cert = p.signed_by(&key, &ca).unwrap();
-    (
-        cert.der().clone(),
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-    )
+    Identity::from_pem(&cert.pem(), &key.serialize_pem()).unwrap()
 }
 
 // ------------------------------------------------------------ the matcher
@@ -1020,10 +981,7 @@ fn matches(want: &Value, got: &Value, client: &mut Client, at: &str) -> Result<(
             }
             if let Some(n) = name {
                 if kind == "pem:certificate" {
-                    let der = pem_der(s).unwrap();
-                    client
-                        .certs
-                        .insert(n.to_string(), CertificateDer::from(der));
+                    client.certs.insert(n.to_string(), s.to_string());
                 }
                 client.caps.insert(n.to_string(), got.clone());
             }
@@ -1067,10 +1025,9 @@ async fn run_vectors(file: &str) {
     let path = format!("{}/tests/vectors/wharf/{file}", env!("CARGO_MANIFEST_DIR"));
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let mock = start_mock().await;
-    let ca_der = CertificateDer::from(mock.state.lock().unwrap().ca_cert.der().to_vec());
     let mut client = Client {
-        addr: mock.addr,
-        ca_der,
+        url: mock.url(),
+        ca_pem: mock.state.lock().unwrap().ca_pem(),
         keys: HashMap::new(),
         certs: HashMap::new(),
         caps: Map::new(),
@@ -1093,12 +1050,13 @@ async fn run_vectors(file: &str) {
         let answer = client.send(who, &step["request"]).await;
         let want = &step["response"];
         match answer {
-            Answer::TlsRefused => assert_eq!(want["tls"], "refused", "{at}: TLS refused"),
-            Answer::Http {
-                status,
-                headers,
-                body,
-            } => {
+            // The refusal can be cut off by the closing connection.
+            Err(WharfError::Tls(why) | WharfError::Transport(why)) => {
+                assert_eq!(want["tls"], "refused", "{at}: {why}");
+            }
+            Err(other) => panic!("{at}: {other}"),
+            Ok(answer) => {
+                let (status, body) = (answer.status, &answer.body);
                 assert!(
                     want.get("tls").is_none(),
                     "{at}: TLS was not refused ({status})"
@@ -1107,17 +1065,17 @@ async fn run_vectors(file: &str) {
                     Some(u64::from(status)),
                     want["status"].as_u64(),
                     "{at}: {}",
-                    String::from_utf8_lossy(&body)
+                    String::from_utf8_lossy(body)
                 );
                 if let Some(h) = want.get("headers").and_then(Value::as_object) {
                     for (k, v) in h {
-                        assert_eq!(headers.get(k).map(String::as_str), v.as_str(), "{at}: {k}");
+                        assert_eq!(answer.header(k), v.as_str(), "{at}: {k}");
                     }
                 }
                 if let Some(t) = want.get("text") {
-                    assert_eq!(t.as_str(), std::str::from_utf8(&body).ok(), "{at}");
+                    assert_eq!(t.as_str(), std::str::from_utf8(body).ok(), "{at}");
                 } else if let Some(wb) = want.get("body") {
-                    let got: Value = serde_json::from_slice(&body)
+                    let got: Value = serde_json::from_slice(body)
                         .unwrap_or_else(|e| panic!("{at}: not JSON ({e})"));
                     if let Err(e) = matches(wb, &got, &mut client, &at) {
                         panic!("{e}");
@@ -1130,7 +1088,7 @@ async fn run_vectors(file: &str) {
     if let (Some(sha), Some(pem_text)) = (client.caps.get("ca_sha"), client.caps.get("ca_pem")) {
         let der = pem_der(pem_text.as_str().unwrap()).unwrap();
         assert_eq!(sha.as_str().unwrap(), hex(&sha256(&der)));
-        assert_eq!(der, client.ca_der.to_vec());
+        assert_eq!(der, pem_der(&client.ca_pem).unwrap());
     }
 }
 
@@ -1140,28 +1098,20 @@ async fn register(client: &mut Client, mock: &Mock, step: &Value) {
     let slot = step["key"].as_str().unwrap();
     let req = json!({"method": "POST", "path": "/v0/stations/registrations",
                      "body": {"call_sign": step["call_sign"], "csr_pem": format!("<csr:{slot}>")}});
-    let Answer::Http {
-        status: 202, body, ..
-    } = client.send(None, &req).await
-    else {
-        panic!("setup registration refused");
-    };
-    let r: Value = serde_json::from_slice(&body).unwrap();
+    let answer = client.send(None, &req).await.unwrap();
+    assert_eq!(answer.status, 202, "setup registration");
+    let r: Value = serde_json::from_slice(&answer.body).unwrap();
     let id = r["registration_id"].as_str().unwrap();
     mock.state.lock().unwrap().approve(id);
     let poll = json!({"method": "GET", "path": format!("/v0/stations/registrations/{id}"),
                       "bearer": r["poll_token"]});
-    let Answer::Http {
-        status: 200, body, ..
-    } = client.send(None, &poll).await
-    else {
-        panic!("setup poll refused");
-    };
-    let p: Value = serde_json::from_slice(&body).unwrap();
-    let der = pem_der(p["certificate_pem"].as_str().unwrap()).unwrap();
-    client
-        .certs
-        .insert(slot.to_string(), CertificateDer::from(der));
+    let answer = client.send(None, &poll).await.unwrap();
+    assert_eq!(answer.status, 200, "setup poll");
+    let p: Value = serde_json::from_slice(&answer.body).unwrap();
+    client.certs.insert(
+        slot.to_string(),
+        p["certificate_pem"].as_str().unwrap().to_string(),
+    );
 }
 
 #[tokio::test]
@@ -1223,4 +1173,375 @@ fn base64url_round_trips() {
         assert_eq!(unb64url(&b64url(&b)), Some(b));
     }
     assert_eq!(b64url(&[0xff; 32]).len(), 43);
+}
+
+// ------------------------------- the client's own flow (station #808)
+
+/// A Station's state file in a directory of its own.
+struct Boat {
+    dir: std::path::PathBuf,
+}
+
+const NOW: i64 = 1_800_000_000;
+
+impl Boat {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("wharf-client-{}", new_uuid()));
+        std::fs::create_dir(&dir).unwrap();
+        Self { dir }
+    }
+    fn store(&self) -> WharfStore {
+        WharfStore::new(self.dir.join("wharf.json"))
+    }
+    fn client(&self) -> WharfClient {
+        WharfClient::new(self.store())
+    }
+    fn file(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.join("wharf.json")).ok()
+    }
+    async fn register(&self, mock: &Mock) -> Result<wharf_client::Requested, WharfError> {
+        let sha = mock.state.lock().unwrap().ca_sha();
+        self.client()
+            .register(&mock.url(), "wdx1234", &sha, false, NOW)
+            .await
+    }
+    /// Registered, approved and in use.
+    async fn joined(mock: &Mock) -> (Self, wharf_client::Whoami) {
+        let boat = Self::new();
+        let id = boat.register(mock).await.unwrap().registration_id;
+        mock.state.lock().unwrap().approve(&id);
+        match boat.client().poll().await.unwrap() {
+            Standing::Approved(who) => (boat, who),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+impl Drop for Boat {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn answer_with(mock: &Mock, canned: Option<Canned>) {
+    mock.state.lock().unwrap().canned = canned;
+}
+
+fn requests(mock: &Mock) -> u32 {
+    mock.state.lock().unwrap().requests
+}
+
+#[tokio::test]
+async fn a_station_registers_waits_and_is_approved() {
+    let mock = start_mock().await;
+    let boat = Boat::new();
+    let requested = boat.register(&mock).await.unwrap();
+    {
+        // The operator compares this with what the Wharf shows.
+        let state = mock.state.lock().unwrap();
+        let csr = &state.registrations[&requested.registration_id].csr_pem;
+        assert_eq!(requested.csr_sha256, hex(&sha256(csr.trim().as_bytes())));
+    }
+    assert_eq!(
+        boat.client().poll().await.unwrap(),
+        Standing::Pending(requested.clone())
+    );
+    // A second request needs --replace, and none is sent.
+    let before = requests(&mock);
+    let again = boat.register(&mock).await;
+    assert!(matches!(again, Err(WharfError::Local(_))), "{again:?}");
+    assert_eq!(requests(&mock), before);
+
+    mock.state
+        .lock()
+        .unwrap()
+        .approve(&requested.registration_id);
+    let Standing::Approved(who) = boat.client().poll().await.unwrap() else {
+        panic!("not approved");
+    };
+    assert_eq!(who.call_sign, "wdx1234");
+    assert_eq!(boat.client().whoami().await.unwrap(), who);
+    // The poll token is gone with the request.
+    assert!(boat.store().load().unwrap().pending.is_none());
+}
+
+#[tokio::test]
+async fn a_rejected_or_forgotten_registration_is_dropped() {
+    let mock = start_mock().await;
+    let boat = Boat::new();
+    let id = boat.register(&mock).await.unwrap().registration_id;
+    mock.state
+        .lock()
+        .unwrap()
+        .operator(&json!({"operator": "reject", "registration": id}));
+    assert_eq!(boat.client().poll().await.unwrap(), Standing::Rejected);
+    let none = boat.client().poll().await;
+    assert!(matches!(none, Err(WharfError::Local(_))), "{none:?}");
+
+    boat.register(&mock).await.unwrap();
+    mock.state.lock().unwrap().registrations.clear();
+    let gone = boat.client().poll().await;
+    assert!(
+        matches!(gone, Err(WharfError::Refused { status: 404, .. })),
+        "{gone:?}"
+    );
+    boat.register(&mock).await.unwrap();
+}
+
+/// Neither a Wharf with another CA, nor one that repeats the right CA
+/// without holding a certificate from it, gets anything saved.
+#[tokio::test]
+async fn registration_trusts_only_the_ca_the_operator_named() {
+    let (real, impostor) = (start_mock().await, start_mock().await);
+    let real_sha = real.state.lock().unwrap().ca_sha();
+    let boat = Boat::new();
+    let refused = boat
+        .client()
+        .register(&impostor.url(), "wdx1234", &real_sha, false, NOW)
+        .await;
+    assert!(
+        matches!(&refused, Err(WharfError::Untrusted(why)) if why.contains("fingerprint")),
+        "{refused:?}"
+    );
+    let ca_pem = real.state.lock().unwrap().ca_pem();
+    let relayed = json!({
+        "registration_id": new_uuid(), "poll_token": "omp_relayed", "status": "pending",
+        "csr_sha256": "0".repeat(64), "server_ca_sha256": real_sha, "server_ca_pem": ca_pem,
+    });
+    let canned = Canned {
+        status: 202,
+        headers: vec![],
+        body: relayed,
+    };
+    answer_with(&impostor, Some(canned.clone()));
+    let refused = boat
+        .client()
+        .register(&impostor.url(), "wdx1234", &real_sha, false, NOW)
+        .await;
+    assert!(
+        matches!(&refused, Err(WharfError::Untrusted(why)) if why.contains("its certificate")),
+        "{refused:?}"
+    );
+    // The right Wharf, but the CSR it names is not the one sent.
+    answer_with(&real, Some(canned));
+    let refused = boat.register(&real).await;
+    assert!(
+        matches!(refused, Err(WharfError::Protocol(_))),
+        "{refused:?}"
+    );
+    assert_eq!(boat.file(), None);
+}
+
+#[tokio::test]
+async fn an_approval_with_the_wrong_certificate_is_not_taken() {
+    let mock = start_mock().await;
+    let boat = Boat::new();
+    let id = boat.register(&mock).await.unwrap().registration_id;
+    let before = boat.file();
+    let approved = |pem: String| Canned {
+        status: 200,
+        headers: vec![],
+        body: json!({"id": id, "call_sign": "wdx1234", "status": "approved", "certificate_pem": pem}),
+    };
+    // Signed by the right CA, for another key.
+    let other = Boat::joined(&mock).await.0.store().load().unwrap();
+    let ca_pem = mock.state.lock().unwrap().ca_pem();
+    for pem in [other.current.unwrap().certificate_pem, ca_pem, "x".into()] {
+        answer_with(&mock, Some(approved(pem)));
+        let got = boat.client().poll().await;
+        assert!(
+            matches!(got, Err(WharfError::Untrusted(_) | WharfError::Protocol(_))),
+            "{got:?}"
+        );
+        assert_eq!(boat.file(), before, "still waiting");
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_is_renewed_when_due_and_the_old_one_retires() {
+    let mock = start_mock().await;
+    let (boat, who) = Boat::joined(&mock).await;
+    let early = boat.client().renew(NOW).await;
+    assert!(
+        matches!(&early, Err(WharfError::NotDue { renewable_from }) if parse_rfc3339(renewable_from).is_some()),
+        "{early:?}"
+    );
+    let old = boat.store().load().unwrap().current.unwrap();
+    mock.state
+        .lock()
+        .unwrap()
+        .operator(&json!({"operator": "advance_days", "days": 300}));
+    let new = boat.client().renew(NOW).await.unwrap();
+    assert_eq!(new.station_id, who.station_id);
+    assert_ne!(new.certificate_serial, who.certificate_serial);
+    let now = boat.store().load().unwrap().current.unwrap();
+    assert_ne!(now.key_pem, old.key_pem);
+    // The first use of the new certificate retired the old one.
+    let identity = Identity::from_pem(&old.certificate_pem, &old.key_pem).unwrap();
+    let answer = Link::new(&mock.url(), &old.ca_pem, Some(identity))
+        .unwrap()
+        .send("GET", "/v0/station/whoami", None, None)
+        .await
+        .unwrap();
+    assert_eq!(answer.status, 403);
+}
+
+#[tokio::test]
+async fn a_renewal_that_goes_wrong_keeps_the_certificate_in_use() {
+    let mock = start_mock().await;
+    let (boat, who) = Boat::joined(&mock).await;
+    let before = boat.file();
+    let mine = boat.store().load().unwrap().current.unwrap();
+    for (status, body) in [
+        (503, json!(null)),
+        (422, json!({"error": "CSR does not parse or verify"})),
+        (200, json!({"certificate_pem": "x"})),
+        // The old certificate, which is not for the new key.
+        (200, json!({"certificate_pem": mine.certificate_pem})),
+    ] {
+        answer_with(
+            &mock,
+            Some(Canned {
+                status,
+                headers: vec![],
+                body,
+            }),
+        );
+        boat.client().renew(NOW).await.unwrap_err();
+        assert_eq!(boat.file(), before);
+    }
+    answer_with(&mock, None);
+    assert_eq!(boat.client().whoami().await.unwrap(), who);
+}
+
+/// After a 429 nothing is sent until the wait is over, also by a new
+/// process on the same state file.
+#[tokio::test]
+async fn a_rate_limit_is_waited_out() {
+    let mock = start_mock().await;
+    let limited = |headers| Canned {
+        status: 429,
+        headers,
+        body: json!({"error": "try again later"}),
+    };
+    let boat = Boat::new();
+    let sha = mock.state.lock().unwrap().ca_sha();
+    let register = |now| {
+        let (client, url, sha) = (boat.client(), mock.url(), sha.clone());
+        async move { client.register(&url, "wdx1234", &sha, false, now).await }
+    };
+    let wait = |got: Result<_, WharfError>| match got {
+        Err(WharfError::RateLimited { wait }) => wait.as_secs(),
+        Err(other) => panic!("{other}"),
+        Ok(()) => panic!("not limited"),
+    };
+    answer_with(&mock, Some(limited(vec![])));
+    assert_eq!(wait(register(NOW).await.map(drop)), 3600);
+    answer_with(&mock, None);
+    let sent = requests(&mock);
+    assert_eq!(wait(register(NOW + 3599).await.map(drop)), 1);
+    assert_eq!(requests(&mock), sent, "asked during the wait");
+    let id = register(NOW + 3600).await.unwrap().registration_id;
+    mock.state.lock().unwrap().approve(&id);
+    boat.client().poll().await.unwrap();
+
+    answer_with(&mock, Some(limited(vec![("retry-after", "120")])));
+    assert_eq!(wait(boat.client().renew(NOW).await.map(drop)), 120);
+    answer_with(&mock, None);
+    assert_eq!(wait(boat.client().renew(NOW + 60).await.map(drop)), 60);
+    let after = boat.client().renew(NOW + 120).await;
+    assert!(matches!(after, Err(WharfError::NotDue { .. })), "{after:?}");
+}
+
+#[tokio::test]
+async fn replacing_a_registration_keeps_the_old_certificate_until_approval() {
+    let mock = start_mock().await;
+    let (boat, who) = Boat::joined(&mock).await;
+    let sha = mock.state.lock().unwrap().ca_sha();
+    let refused = boat.register(&mock).await;
+    assert!(matches!(refused, Err(WharfError::Local(_))), "{refused:?}");
+    let next = boat
+        .client()
+        .register(&mock.url(), "wdx1234", &sha, true, NOW)
+        .await
+        .unwrap();
+    assert_eq!(boat.client().whoami().await.unwrap(), who);
+    mock.state.lock().unwrap().approve(&next.registration_id);
+    let Standing::Approved(new) = boat.client().poll().await.unwrap() else {
+        panic!("not approved");
+    };
+    assert_eq!(new.station_id, who.station_id);
+    assert_ne!(new.certificate_serial, who.certificate_serial);
+}
+
+#[tokio::test]
+async fn no_wharf_at_the_address_is_a_transport_error() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    let sha = mock.state.lock().unwrap().ca_sha();
+    // A port that was free a moment ago.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let nobody = WharfUrl::parse(&format!("https://127.0.0.1:{port}")).unwrap();
+    let got = boat
+        .client()
+        .register(&nobody, "wdx1234", &sha, true, NOW)
+        .await;
+    assert!(matches!(got, Err(WharfError::Transport(_))), "{got:?}");
+}
+
+/// The command, as an operator runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_command() {
+    let mock = start_mock().await;
+    let boat = Boat::new();
+    let file = boat.dir.join("wharf.json");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_oceanmail-station-wharf"))
+            .args(args)
+            .arg("--state-file")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let line: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (
+            out.status.code().unwrap(),
+            line,
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    assert_eq!(run(&["status"]).1["state"], "not_registered");
+    let (url, sha) = (mock.url().to_string(), mock.state.lock().unwrap().ca_sha());
+    let (code, line, err) = run(&[
+        "register",
+        "--url",
+        &url,
+        "--call-sign",
+        "wdx1234",
+        "--ca-sha256",
+        &sha,
+    ]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(line["state"], "waiting_for_wharf_operator");
+    assert_eq!(run(&["status"]).1, line);
+    mock.state
+        .lock()
+        .unwrap()
+        .approve(line["registration_id"].as_str().unwrap());
+    assert_eq!(run(&["status"]).1["state"], "registered");
+    let (code, _, err) = run(&["renew"]);
+    assert_eq!(code, 75, "{err}");
+    assert!(err.contains("can be renewed from"), "{err}");
+    mock.state
+        .lock()
+        .unwrap()
+        .operator(&json!({"operator": "revoke", "call_sign": "wdx1234"}));
+    let (code, line, err) = run(&["status"]);
+    assert_eq!((code, line), (1, Value::Null));
+    assert!(err.contains("refused this (403)"), "{err}");
+    assert_eq!(run(&["status", "--replace"]).0, 2);
 }

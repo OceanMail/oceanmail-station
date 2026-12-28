@@ -1,0 +1,119 @@
+.TH OCEANMAIL-STATION-WHARF 8 "December 2026" "OceanMail Station" "System Administration"
+.SH NAME
+oceanmail-station-wharf \- register this Station with the Wharf and renew its certificate
+.SH SYNOPSIS
+.B oceanmail-station-wharf register
+.B \-\-url
+.I https://HOST[:PORT]
+.B \-\-call-sign
+.I NAME
+.B \-\-ca-sha256
+.I HEX
+.RB [ \-\-replace ]
+.RB [ \-\-state-file
+.IR PATH ]
+.br
+.B oceanmail-station-wharf status
+.RB [ \-\-state-file
+.IR PATH ]
+.br
+.B oceanmail-station-wharf renew
+.RB [ \-\-state-file
+.IR PATH ]
+.SH DESCRIPTION
+The Wharf is the part of the OceanMail Server that talks to Stations.
+.B oceanmail-station-wharf
+gets this Station a certificate that the Wharf accepts, and renews it.
+.PP
+Each command asks the Wharf once and prints one line of JSON.
+Nothing runs in the background: the Station service does not use the
+certificate yet, no mail moves, and nobody renews the certificate unless
+this command is run.
+.PP
+Run it as the user that owns the directory of the state file: the
+.B oceanmail
+service user on a packaged Station.
+For example:
+.PP
+.RS
+.nf
+runuser \-u oceanmail \-\- oceanmail-station-wharf register \e
+    \-\-url https://wharf.example:8443 \-\-call-sign wdx1234 \e
+    \-\-ca-sha256 FINGERPRINT
+.I "(the Wharf's operator compares csr_sha256 and approves)"
+runuser \-u oceanmail \-\- oceanmail-station-wharf status
+.fi
+.RE
+.SH COMMANDS
+.TP
+.B register
+Make a new key and ask the Wharf to register this Station.
+Read
+.B csr_sha256
+to the Wharf's operator over another channel, such as the telephone, so
+that they approve this request and not someone else's.
+.TP
+.B status
+Say how this Station stands with the Wharf.
+.B state
+is
+.BR not_registered ,
+.BR waiting_for_wharf_operator ,
+.B rejected_by_wharf_operator
+or
+.BR registered .
+When the Wharf's operator has approved, this command fetches the
+certificate.
+.TP
+.B renew
+Get a new certificate for a new key.
+The Wharf allows it in the last 90 days of the current certificate; before
+that, the command says from when.
+An expired or revoked certificate cannot be renewed: use
+.BR "register \-\-replace" .
+.SH OPTIONS
+.TP
+.BI \-\-url " https://HOST[:PORT]"
+The Wharf's Station listener (port 443 unless given).
+.TP
+.BI \-\-call-sign " NAME"
+This Station's name.
+.TP
+.BI \-\-ca-sha256 " HEX"
+The SHA-256 fingerprint of the Server's Station CA, from the Wharf's
+operator over another channel.
+Colons, spaces and capitals are accepted.
+A Wharf that cannot prove this CA is refused.
+.TP
+.B \-\-replace
+Register although a request is waiting or a certificate is held.
+A certificate already held stays in use until the new request is approved.
+.TP
+.BI \-\-state-file " PATH"
+Where the keys and the certificate are kept.
+.SH FILES
+.TP
+.I /var/lib/oceanmail-station/wharf.json
+The default state file.
+It holds private keys: its mode is 0600, and one that others can open is
+refused.
+.SH EXIT STATUS
+.TP
+.B 0
+The command got its answer.
+A request that still waits or was rejected is also an answer.
+.TP
+.B 75
+Not now: no connection, the Wharf is busy, too many requests, or the
+certificate is not due for renewal.
+The same command can succeed later.
+.TP
+.B 2
+Usage error.
+.TP
+.B 1
+Any other failure, with the reason on standard error.
+.SH SEE ALSO
+.BR oceanmail-station-setup (8),
+.BR oceanmail-station-doctor (8),
+.BR runuser (1)
