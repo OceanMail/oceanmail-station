@@ -7,8 +7,9 @@
 //!
 //! - It offers pairing, device sign-in and the device's own mail-account
 //!   grants (SW-02). It names no Station management route (device admin,
-//!   pairing-code creation, account departure, loopback diagnostics) and
-//!   links nowhere else.
+//!   pairing-code creation, account departure, loopback diagnostics). Its one
+//!   link goes to the approval page ([`crate::pairing_screens`]) and shows on
+//!   an administrator's device only.
 //! - The page carries no Station data; every API route it calls keeps its own
 //!   checks. Serving the page is not authorization.
 //! - The Ed25519 device key is made with WebCrypto as non-extractable and
@@ -291,13 +292,20 @@ mod tests {
                 // (password-checked) is not offered here.
                 "/grants",
                 "/ui/",
-                "station_admin",
+                "/approve",
+                "/refuse",
             ] {
                 assert!(!text.contains(bad), "{name} names {bad}");
             }
         }
-        // The page has no links at all.
-        assert!(!INDEX_HTML.contains("<a "));
+        // One link, to the approval page (#784). It starts hidden and shows
+        // only when the Station says the device is an administrator's.
+        assert_eq!(INDEX_HTML.matches("<a ").count(), 1);
+        assert!(INDEX_HTML.contains(r#"<p id="admin-link" hidden><a href="/pair/admin">"#));
+        assert_eq!(APP_JS.matches("station_admin").count(), 1);
+        assert!(APP_JS.contains(
+            r#"!(ctx.status === 200 && Array.isArray(permissions) && permissions.includes("station_admin"))"#
+        ));
         assert!(!INDEX_HTML.contains("<form id=\"pair-form\" action"));
     }
 
