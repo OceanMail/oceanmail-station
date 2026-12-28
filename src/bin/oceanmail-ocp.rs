@@ -4565,6 +4565,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     // Before any spool or TNC work: no session below `require` outside lab
     // mode (ADR-026 §4, station #278 / #340).
     let lab = station_lab_mode(std::env::var_os("OCEANMAIL_LAB_MODE"))?;
+    // Station #688: the radio claim and its lab hook (SIGUSR1/SIGUSR2).
+    stop.claim = RadioClaim::install(lab).map_err(|e| format!("signal handler: {e}"))?;
     let policy = a.peer_auth()?;
     station_peer_auth_allowed(policy, lab)?;
     log(
@@ -4685,6 +4687,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     // Last call per peer; a pull is due pull_s after it (0 = only with mail).
     let mut last_call: HashMap<String, std::time::Instant> = HashMap::new();
     let mut backoff = Duration::from_secs(1);
+    // Station #688: a held radio claim is logged once per hold.
+    let mut claim_noted = false;
     'tnc: loop {
         if stop.reason().is_some() {
             break 'tnc;
@@ -4754,9 +4758,22 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             log("station", &format!("route admission: save failed: {e}"));
                         }
                     }
+                    if stop.claim.held() != claim_noted {
+                        claim_noted = stop.claim.held();
+                        if claim_noted {
+                            log(
+                                "station",
+                                "radio claim held: no calls or answers until it is released",
+                            );
+                        }
+                    }
                     for peer in spool.peers() {
                         if stop.reason().is_some() {
                             break 'tnc;
+                        }
+                        // Station #688: no new call while the radio is claimed.
+                        if stop.claim.held() {
+                            break;
                         }
                         let pull_due = pull_s > 0
                             && last_call
@@ -4923,6 +4940,25 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 CallOutcome::DialFailed,
                             );
                             end_metered(&mut stop, &mut t, Duration::ZERO, &ptt).await
+                        } else if stop.claim.held() {
+                            // Station #688: a dial already under way when the
+                            // radio was claimed finishes its attempt; if it
+                            // connects, no session starts. Not the route's
+                            // fault, so the outcome is Local.
+                            log(
+                                "station",
+                                &format!(
+                                    "call {peer}: connected while the radio is claimed; \
+                                     no session, disconnecting (emergency)"
+                                ),
+                            );
+                            record_call_outcome(
+                                routes.as_mut(),
+                                &peer,
+                                clock.elapsed(),
+                                CallOutcome::Local,
+                            );
+                            end_metered(&mut stop, &mut t, Duration::ZERO, &ptt).await
                         } else {
                             // Band 2 (#645): the session's items are picked
                             // within the payload grant less the teardown
@@ -5003,6 +5039,102 @@ async fn do_station(a: &Args) -> Result<u8, String> {
 struct Stop {
     rx: tokio::sync::watch::Receiver<Option<(&'static str, Instant)>>,
     grace: Duration,
+    /// The radio claim (station #688). It rides with the stop because
+    /// every session and every teardown already takes the stop.
+    claim: RadioClaim,
+}
+
+/// The Station's radio claim (station #688, ADR-030 decision 15): `true`
+/// while the scheduler needs the radio back, for an Emergency frame that
+/// must go out while an OCP session holds it. Every session gets it as
+/// [`LinkSignals::preempt`], placed calls and answered sessions alike, so
+/// a claim ends a running session `Preempted`; its teardown then uses
+/// drain 0 ([`Stop::end_session`]). While the claim is held no new call
+/// starts and inbound calls are not answered.
+///
+/// Whoever sets the claim does so only after the Emergency send path's
+/// voice-busy check (ADR-030 decision 15), so a preempt never leads to a
+/// transmission over a voice user. The `DISCONNECT` that follows belongs
+/// to the running session and needs no check of its own.
+///
+/// The only producer so far is a lab hook ([`RadioClaim::install`]).
+#[derive(Clone)]
+struct RadioClaim {
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl RadioClaim {
+    /// The lab hook: in lab mode `SIGUSR1` sets the claim and `SIGUSR2`
+    /// releases it. Outside lab mode both are ignored (not the default
+    /// action, which would end the process) and logged once.
+    fn install(lab: bool) -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut set = signal(SignalKind::user_defined1())?;
+        let mut release = signal(SignalKind::user_defined2())?;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let mut warned = false;
+            loop {
+                let (claim, name) = tokio::select! {
+                    s = set.recv() => match s { Some(()) => (true, "SIGUSR1"), None => return },
+                    s = release.recv() => match s { Some(()) => (false, "SIGUSR2"), None => return },
+                };
+                if !lab {
+                    if !warned {
+                        log(
+                            "station",
+                            &format!(
+                                "radio claim: {name} ignored: the lab hook runs only in lab \
+                                 mode (OCEANMAIL_LAB_MODE=1); logged once"
+                            ),
+                        );
+                        warned = true;
+                    }
+                    continue;
+                }
+                if tx.send_replace(claim) != claim {
+                    log(
+                        "station",
+                        &if claim {
+                            format!("radio claim: set ({name}, lab hook): sessions are preempted, no calls or answers")
+                        } else {
+                            format!("radio claim: released ({name}, lab hook)")
+                        },
+                    );
+                }
+            }
+        });
+        Ok(Self { rx })
+    }
+
+    /// A claim that is never set.
+    fn none() -> Self {
+        Self {
+            rx: tokio::sync::watch::channel(false).1,
+        }
+    }
+
+    /// A claim that the returned sender sets, with no signal handler
+    /// (tests).
+    #[cfg(test)]
+    fn manual() -> (tokio::sync::watch::Sender<bool>, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (tx, Self { rx })
+    }
+
+    /// Whether the claim is held now.
+    fn held(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Resolves once the claim is held (at once if it is).
+    async fn taken(&self) {
+        let mut rx = self.rx.clone();
+        if rx.wait_for(|v| *v).await.is_err() {
+            // The hook is gone without a claim: never fires.
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 impl Stop {
@@ -5025,7 +5157,11 @@ impl Stop {
             log("station", &format!("second signal ({again}): exiting now"));
             std::process::exit(1);
         });
-        Ok(Self { rx, grace })
+        Ok(Self {
+            rx,
+            grace,
+            claim: RadioClaim::none(),
+        })
     }
 
     /// A stop that the returned sender requests, with no signal handler
@@ -5038,7 +5174,14 @@ impl Stop {
         Self,
     ) {
         let (tx, rx) = tokio::sync::watch::channel(None);
-        (tx, Self { rx, grace })
+        (
+            tx,
+            Self {
+                rx,
+                grace,
+                claim: RadioClaim::none(),
+            },
+        )
     }
 
     /// Why a stop was requested, if one was.
@@ -5092,6 +5235,8 @@ impl Stop {
             let _ = tx.send(true);
         });
         link.lost = Some(rx);
+        // Station #688: the radio claim ends the session `Preempted`.
+        link.preempt = Some(self.claim.rx.clone());
         link
     }
 
@@ -5099,30 +5244,56 @@ impl Stop {
     /// `drain` (capped at what is left of the grace), DISCONNECT, and wait
     /// at most a few more seconds for Mercury to confirm (it may hold
     /// `DISCONNECTED` for minutes).
+    ///
+    /// The radio claim (station #688) cuts the drain here too: held, or set
+    /// while the drain runs, it makes the drain 0.
     async fn disconnect(&self, t: &mut tnc::StationTnc, drain: Duration) {
-        let drain = drain.min(self.remaining());
-        let bound = drain + Duration::from_secs(5);
-        if tokio::time::timeout(bound, t.ctl.drain_and_disconnect(drain))
-            .await
-            .is_err()
-        {
-            log("station", "stopping: no DISCONNECTED confirmation in time");
+        let mut drain = drain.min(self.remaining());
+        loop {
+            if self.claim.held() && !drain.is_zero() {
+                log("station", "radio claim: teardown with drain 0");
+                drain = Duration::ZERO;
+            }
+            let bound = drain + Duration::from_secs(5);
+            let claim = self.claim.clone();
+            tokio::select! {
+                r = tokio::time::timeout(bound, t.ctl.drain_and_disconnect(drain)) => {
+                    if r.is_err() {
+                        log("station", "stopping: no DISCONNECTED confirmation in time");
+                    }
+                    return;
+                }
+                // Cut the drain: go round again with drain 0.
+                _ = claim.taken(), if !drain.is_zero() => {}
+            }
         }
     }
 
     /// `StationTnc::end_session`, unless a stop is or becomes requested:
     /// then the teardown is cut to [`Stop::disconnect`], so a Mercury that
     /// holds `DISCONNECTED` (or a long drain) cannot outlast the bound.
+    ///
+    /// While the radio claim is held the drain is 0: `DISCONNECT` at once,
+    /// with no wait for Mercury's buffer to empty (station #688). A claim
+    /// set during a drain cuts it the same way.
     async fn end_session(&mut self, t: &mut tnc::StationTnc, drain: Duration) -> Ended {
-        if self.reason().is_none() {
+        let mut drain = drain;
+        while self.reason().is_none() {
+            if self.claim.held() && !drain.is_zero() {
+                log("station", "radio claim: teardown with drain 0");
+                drain = Duration::ZERO;
+            }
+            let claim = self.claim.clone();
             let res = tokio::select! {
                 r = t.end_session(drain) => Some(r),
                 _ = self.requested() => None,
+                // Cut the drain: go round again with drain 0.
+                _ = claim.taken(), if !drain.is_zero() => continue,
             };
             match res {
                 Some(Ok(())) => return Ended::Ok,
                 Some(Err(e)) => return Ended::TncLost(e),
-                None => {}
+                None => break,
             }
         }
         self.disconnect(t, drain).await;
@@ -5183,7 +5354,14 @@ async fn answer_link(
     let ptt = link_meter(t);
     let mut moved = None;
     let known = valid_peer(peer) && spool.out(peer).is_dir();
-    let drain = if !known {
+    let drain = if stop.claim.held() {
+        // Station #688: the radio is claimed; take the call down unanswered.
+        log(
+            "station",
+            &format!("answer {peer}: not answered: the radio is claimed (emergency)"),
+        );
+        Duration::ZERO
+    } else if !known {
         log(
             "station",
             &format!("refusing call from unknown peer {peer:?}"),
@@ -5227,6 +5405,9 @@ async fn answer_link(
         let (rep, outbound) =
             Outbox::respond_with_items(Some(&outbox), &rcfg, inbox, signals, r, w).await;
         drop(live);
+        if let SessionEnd::Preempted { phase } = &rep.end {
+            log("station", &preempted_line("answer", peer, phase));
+        }
         // Station #788: whose mail the session moved, read before the
         // hand-off can take received items out of the store.
         moved = Some(spool.moved(
@@ -5255,6 +5436,12 @@ async fn answer_link(
         }
     };
     (r, tx, moved)
+}
+
+/// The log line for a session the radio claim ended (station #688): `what`
+/// is `call` (placed) or `answer`.
+fn preempted_line(what: &str, peer: &str, phase: &str) -> String {
+    format!("{what} {peer}: preempted by the scheduler in phase {phase} (emergency)")
 }
 
 /// Show the session `signals` are for in the status API while the returned
@@ -5811,6 +5998,9 @@ async fn call_peer(
         }
     };
     drop(live);
+    if let SessionEnd::Preempted { phase } = &rep.end {
+        log("station", &preempted_line("call", peer, phase));
+    }
     // Station #788: whose mail the session moved, read before the
     // hand-off can take received items out of the store.
     let moved = spool.moved(
@@ -9131,6 +9321,26 @@ mod handoff_evidence_tests {
             assert_eq!(rec["fp"], fp);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Station #688: every session's signals carry the radio claim as
+    /// `preempt`, and the stop grace's `lost` stays as it was.
+    #[tokio::test]
+    async fn session_signals_carry_the_radio_claim() {
+        let (_stop_tx, mut stop) = Stop::manual(Duration::from_secs(30));
+        let (claim_tx, claim) = RadioClaim::manual();
+        stop.claim = claim;
+        let signals = stop.session_signals(LinkSignals::default());
+        let mut preempt = signals.preempt.expect("preempt is set");
+        assert!(!*preempt.borrow());
+        assert!(!*signals.lost.as_ref().unwrap().borrow());
+        claim_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), preempt.wait_for(|v| *v))
+            .await
+            .expect("the claim reaches the session")
+            .unwrap();
+        assert!(stop.claim.held());
+        assert!(!*signals.lost.as_ref().unwrap().borrow(), "not a link loss");
     }
 
     /// Station #289: once a stop is requested, a running hand-off is
