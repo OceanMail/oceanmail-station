@@ -115,6 +115,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "omail"
+path = "fuzz_targets/omail.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fec_frame"
 path = "fuzz_targets/fec_frame.rs"
 test = false
