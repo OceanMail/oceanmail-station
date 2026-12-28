@@ -5238,14 +5238,28 @@ impl Stop {
     /// `drain` (capped at what is left of the grace), DISCONNECT, and wait
     /// at most a few more seconds for Mercury to confirm (it may hold
     /// `DISCONNECTED` for minutes).
+    ///
+    /// The radio claim (station #688) cuts the drain here too: held, or set
+    /// while the drain runs, it makes the drain 0.
     async fn disconnect(&self, t: &mut tnc::StationTnc, drain: Duration) {
-        let drain = drain.min(self.remaining());
-        let bound = drain + Duration::from_secs(5);
-        if tokio::time::timeout(bound, t.ctl.drain_and_disconnect(drain))
-            .await
-            .is_err()
-        {
-            log("station", "stopping: no DISCONNECTED confirmation in time");
+        let mut drain = drain.min(self.remaining());
+        loop {
+            if self.claim.held() && !drain.is_zero() {
+                log("station", "radio claim: teardown with drain 0");
+                drain = Duration::ZERO;
+            }
+            let bound = drain + Duration::from_secs(5);
+            let claim = self.claim.clone();
+            tokio::select! {
+                r = tokio::time::timeout(bound, t.ctl.drain_and_disconnect(drain)) => {
+                    if r.is_err() {
+                        log("station", "stopping: no DISCONNECTED confirmation in time");
+                    }
+                    return;
+                }
+                // Cut the drain: go round again with drain 0.
+                _ = claim.taken(), if !drain.is_zero() => {}
+            }
         }
     }
 
@@ -5275,9 +5289,6 @@ impl Stop {
                 Some(Err(e)) => return Ended::TncLost(e),
                 None => break,
             }
-        }
-        if self.claim.held() {
-            drain = Duration::ZERO;
         }
         self.disconnect(t, drain).await;
         Ended::Stopping

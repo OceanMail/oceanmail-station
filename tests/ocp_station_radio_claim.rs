@@ -400,3 +400,93 @@ fn the_hook_is_refused_outside_lab_mode() {
     assert_eq!(log.matches("ignored: the lab hook").count(), 1, "{log}");
     assert!(!log.contains("radio claim: set"), "{log}");
 }
+
+/// An answered session from `peerb` that runs to its end: nothing offered
+/// either way. Returns once the station sent its last frame (END after its
+/// CUSTODY); its teardown then drains, and this TNC never sends `BUFFER`.
+fn complete_session(tnc: &FakeTnc, ctl: &mut TcpStream, s: &Station) -> TcpStream {
+    let mut data = next_data(tnc);
+    ctl.write_all(b"CONNECTED peerb testa 2300\r").unwrap();
+    let mut flight = hello(1);
+    flight.extend(wire::encode_offer(&[]));
+    data.write_all(&flight).unwrap();
+    read_until(&mut data, wire::OFFER, s);
+    let mut flight = wire::encode_want(&[]);
+    flight.extend(wire::encode_empty(wire::END));
+    flight.extend(wire::encode_custody(&[]));
+    flight.extend(wire::encode_empty(wire::BYE));
+    data.write_all(&flight).unwrap();
+    read_until(&mut data, wire::CUSTODY, s);
+    read_until(&mut data, wire::END, s);
+    data
+}
+
+/// Set the claim while a teardown drains: `DISCONNECT` within 5 s.
+fn claim_cuts_the_drain(s: &Station, tnc: &FakeTnc) {
+    // Draining: no DISCONNECT yet.
+    while tnc.lines.try_recv().is_ok() {}
+    assert!(
+        !tnc.wait_line("DISCONNECT", Duration::from_secs(1)),
+        "the teardown did not drain\n{}",
+        s.log()
+    );
+    let t0 = Instant::now();
+    kill(s, "-USR1");
+    assert!(
+        tnc.wait_line("DISCONNECT", Duration::from_secs(5)),
+        "the claim did not cut the drain\n{}",
+        s.log()
+    );
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(
+        s.wait_log("radio claim: teardown with drain 0", Duration::from_secs(5)),
+        "{}",
+        s.log()
+    );
+    assert!(
+        !s.log().contains("preempted by the scheduler"),
+        "the session itself ended before the claim\n{}",
+        s.log()
+    );
+}
+
+/// Review of #824 (P2): a claim set while a normal teardown drains cuts
+/// the drain (600 s for an answered session, 7200 s for a placed call).
+#[test]
+fn a_claim_during_a_teardown_drain_disconnects_at_once() {
+    let tnc = FakeTnc::setup().start();
+    let root = root("drain", tnc.port, false);
+    let s = spawn(&root, tnc.port, false);
+    assert!(tnc.wait_line("LISTEN ON", Duration::from_secs(20)));
+    let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _data = complete_session(&tnc, &mut ctl, &s);
+    claim_cuts_the_drain(&s, &tnc);
+    assert!(
+        tnc.wait_line("LISTEN ON", Duration::from_secs(10)),
+        "listening again\n{}",
+        s.log()
+    );
+}
+
+/// Codex P2 on #824: a stop that lands during the drain hands it to the
+/// stop's own teardown (drain up to the grace); a claim set after that
+/// still cuts it.
+#[test]
+fn a_claim_during_a_stop_drain_disconnects_at_once() {
+    let tnc = FakeTnc::setup().start();
+    let root = root("stopdrain", tnc.port, false);
+    let mut s = Spawn::new(&root, tnc.port)
+        .args(["--poll-s", "3600", "--pull-s", "0", "--stop-grace-s", "60"])
+        .args(["--sendmail", "/bin/false"])
+        .owns_root(&root)
+        .spawn();
+    assert!(tnc.wait_line("LISTEN ON", Duration::from_secs(20)));
+    let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _data = complete_session(&tnc, &mut ctl, &s);
+    thread::sleep(Duration::from_millis(300));
+    s.sigterm();
+    claim_cuts_the_drain(&s, &tnc);
+    let (status, took, err) = s.wait_exit(Duration::from_secs(10));
+    assert!(status.success(), "{status}\n{err}");
+    assert!(took < Duration::from_secs(10), "{took:?}\n{err}");
+}
