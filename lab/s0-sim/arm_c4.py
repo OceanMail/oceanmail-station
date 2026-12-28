@@ -1161,6 +1161,9 @@ def main():
         p.error("--drop-hop needs a blackout plan (--drop-at or --blackouts)")
     if not math.isfinite(a.one_way_delay_s) or a.one_way_delay_s < 0:
         p.error("--one-way-delay-s must be a finite number >= 0")
+    if a.one_way_delay_s > 60:
+        # s0sim's MAX_ONE_WAY_DELAY_S (station #794), refused here before any run starts
+        p.error("--one-way-delay-s must be at most 60 s")
     vargs = ["--max-version", a.max_version]
     def make_run_id(pc):
         return "c4-%s-%s-%s-h%d-s%d%s%s%s%s%s%s%s%s%s%s" % (

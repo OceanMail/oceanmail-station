@@ -44,6 +44,9 @@ class DelayLineTest(unittest.TestCase):
         self.assertEqual(s0sim.delay_blocks(2), 100)
         self.assertEqual(s0sim.delay_blocks(10), 500)
         self.assertEqual(s0sim.delay_blocks(0.031), 2)  # rounded to whole blocks
+        self.assertEqual(s0sim.delay_blocks(s0sim.MAX_ONE_WAY_DELAY_S), 3000)
+        with self.assertRaises(ValueError):
+            s0sim.delay_blocks(1e300)  # station #794: no overflow, no huge DelayLine
         with self.assertRaises(ValueError):
             s0sim.delay_blocks(-0.02)
 
@@ -169,6 +172,17 @@ class CliTest(unittest.TestCase):
     def test_rejects_infinite_delay(self):
         r = self.run_cli([], env_delay="inf")
         self.assertEqual(r.returncode, 2)
+
+    def test_rejects_delay_above_max_from_flag(self):
+        r = self.run_cli(["--one-way-delay-s", "1e300"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("must be at most 60 s", r.stderr)
+
+    def test_rejects_delay_above_max_from_env(self):
+        r = self.run_cli([], env_delay="60.02")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("must be at most 60 s", r.stderr)
+        self.assertIn(s0sim.DELAY_ENV, r.stderr)
 
     def test_rejects_bad_env(self):
         r = self.run_cli([], env_delay="ten")
