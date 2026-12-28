@@ -177,7 +177,9 @@ function pairingCodes({ listId, errorId, token, onRefused = () => {}, onPaired =
 
   async function create() {
     say(errorId, "");
+    const mine = round;
     const r = await call("POST", PAIRINGS, {}, token());
+    if (mine !== round) return;
     if (refused(r.status)) return;
     if (r.status === 201 && r.data && r.data.code && r.data.pairing_id) {
       add(r.data);
@@ -188,7 +190,11 @@ function pairingCodes({ listId, errorId, token, onRefused = () => {}, onPaired =
       : "The Station did not make a code (" + (r.status || "no answer") + "). Try again.");
   }
 
+  // Counts the clears, so that a code still being made then is not shown.
+  let round = 0;
+
   function clear() {
+    round++;
     for (const card of cards) card.done = true;
     cards.clear();
     $(listId).replaceChildren();

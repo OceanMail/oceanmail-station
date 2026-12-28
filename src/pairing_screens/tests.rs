@@ -115,7 +115,7 @@ const ctx = {
   setInterval: (fn, ms) => { timers.push({ fn, ms }); },
   fetch: async (route, opts) => {
     calls.push({ route, method: opts.method, auth: opts.headers.Authorization || null, body: opts.body ? JSON.parse(opts.body) : null });
-    const next = answers.shift();
+    const next = await answers.shift();
     if (!next) throw new Error("no answer");
     const [status, data, date] = next;
     return { status, headers: { get: () => date || null }, json: async () => data };
@@ -462,6 +462,49 @@ return { none, busy, ok, refused: seen() };
     assert_eq!(out["busy"], json!([failed("503"), false, false]));
     assert_eq!(out["ok"], json!(["", true, false]));
     assert_eq!(out["refused"], json!(["", false, true]));
+}
+
+#[test]
+fn an_answer_that_comes_after_a_refusal_does_not_bring_the_page_back() {
+    let Some(out) = run_in_node(
+        &[CODES_JS, ADMIN_JS],
+        r##"
+store["oceanmail-station-device-token"] = "tok";
+$("refused").hidden = $("admin").hidden = true;
+const device = { device_id: "d1", label: "Nav", requested_permissions: [], paired_at_unix: 1000000, removed_at_unix: 1604800 };
+const held = () => { let give; const answer = new Promise((r) => { give = r; }); return [answer, give]; };
+answers = [[200, { devices: [device] }]];
+await start();
+const press = (n, label) => find(n, (c) => c.tag === "button" && c.textContent === label)[0].listeners.click();
+answers = [[201, { pairing_id: "p1", code: "AAAAA-11111", expires_at_unix: 1000300 }]];
+await $("pair-device").listeners.click();
+
+// An approval, a new code and the list are on their way when a code's own
+// poll is refused.
+const [list, giveList] = held(), [approval, giveApproval] = held(), [code, giveCode] = held();
+answers = [approval, code, list, [401, {}]];
+press($("devices"), "Approve");
+$("pair-device").listeners.click();
+await tick(10000);
+await tick(3000);
+const seen = () => [!$("admin").hidden, !$("refused").hidden, $("devices").children.length, $("codes").children.length];
+const refused = seen();
+giveList([200, { devices: [device] }]);
+giveApproval([200, { approved: true }]);
+giveCode([201, { pairing_id: "p2", code: "BBBBB-22222", expires_at_unix: 1000300 }]);
+await settle(); await settle();
+calls.length = 0;
+await tick(10000);
+await tick(3000);
+return { refused, late: seen(), result: $("devices-result").textContent, asked: calls.length };
+"##,
+    ) else {
+        return;
+    };
+    assert_eq!(out["refused"], json!([false, true, 0, 0]));
+    assert_eq!(out["late"], json!([false, true, 0, 0]), "{out}");
+    assert_eq!(out["result"], "");
+    assert_eq!(out["asked"], 0);
 }
 
 #[test]

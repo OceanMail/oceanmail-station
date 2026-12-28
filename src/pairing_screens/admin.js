@@ -38,8 +38,13 @@ function accessText(permission) {
   return known ? known[1] : permission;
 }
 
+// Set by the first refusal, for good: only loading the page again asks anew.
+// An answer that was still on its way must not bring the page back.
+let over = false;
+
 /** Names the refusal and leaves nothing on screen from the old session. */
 function refused(status) {
+  over = true;
   shown.clear();
   $("devices").replaceChildren();
   if (codes) codes.clear();
@@ -123,6 +128,7 @@ async function readWaiting() {
   const used = token();
   const r = used ? await call("GET", WAITING, undefined, used) : { status: 401 };
   reading = false;
+  if (over) return;
   if (r.status === 401 || r.status === 403) return refused(r.status);
   const devices = r.status === 200 && r.data && Array.isArray(r.data.devices) ? r.data.devices : null;
   if (!devices) {
@@ -165,6 +171,7 @@ async function decide(device, card, what) {
   const r = await call("POST", decideRoute(device.device_id, what), what === "approve" ? { permissions } : undefined, token());
   card.busy = false;
   card.approve.disabled = card.refuse.disabled = false;
+  if (over) return;
   if (r.status === 401 || r.status === 403) return refused(r.status);
   if (r.status !== 200 && r.status !== 404) {
     card.error.textContent = "The Station did not take this (" + (r.status || "no answer") + "). Nothing is confirmed; try again.";
@@ -190,8 +197,7 @@ document.addEventListener("DOMContentLoaded", () => {
     pairButton.disabled = false;
   });
   setInterval(() => {
-    // Signed out or refused: nothing is asked until the page is loaded again.
-    if ($("refused").hidden) readWaiting();
+    if (!over) readWaiting();
   }, WAITING_POLL_MS);
   return readWaiting();
 });
