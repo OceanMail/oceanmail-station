@@ -1,7 +1,7 @@
 //! Screens for code-first pairing (station #784, ADR-013 owner amendments
 //! 2026-12-22/23, sections A and D).
 //!
-//! Two pages that share one script for codes ([`CODES_JS`]):
+//! Two pages that share one script for codes (`CODES_JS`):
 //!
 //! - **The Station's display**, `/pair-device` on the loopback listener
 //!   only: "Pair device" makes a code and shows it with the time left, then
