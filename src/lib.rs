@@ -32,6 +32,7 @@ pub mod key_directory;
 pub mod lan_tls;
 pub mod lease;
 pub mod mercury_pin;
+pub mod object_store;
 pub mod ocp_airtime;
 pub mod ocp_live_session;
 pub mod ocp_scheduler;
