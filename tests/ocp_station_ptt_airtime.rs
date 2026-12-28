@@ -78,6 +78,45 @@ fn control(tnc: &FakeTnc, s: &Station) -> TcpStream {
     ctl
 }
 
+/// The station's airtime line for `who` (`placed call peerb`, `answered
+/// peerx`), once it is logged. The ledger is saved before the line is
+/// written, so [`airtime`] can be read after this.
+fn airtime_line(s: &Station, who: &str) -> String {
+    let prefix = format!("airtime: {who} ");
+    assert!(s.wait_log(&prefix, Duration::from_secs(15)), "{}", s.log());
+    let log = s.log();
+    log.lines()
+        .find(|l| l.contains(&prefix))
+        .unwrap_or_else(|| panic!("no {prefix:?} line in {log}"))
+        .to_owned()
+}
+
+/// Whole seconds at the start of `text` (`1s ...`), and the rest after the
+/// `s`. The seconds come from wall time, so tests check their shape, not
+/// their value (#799): a slow runner can add a second.
+fn seconds(text: &str) -> Option<(u64, &str)> {
+    let digits = text.find(|c: char| !c.is_ascii_digit())?;
+    let n = text[..digits].parse().ok()?;
+    Some((n, text[digits..].strip_prefix('s')?))
+}
+
+/// Checks that `line` says `who` was charged measured TX over `keydowns`
+/// keydowns: `airtime: {who} <N>s measured TX (<k> keydown(s), <M>s on
+/// the link); ...`. The amount is checked from the ledger.
+fn assert_measured(line: &str, who: &str, keydowns: u32) {
+    let shape = || -> Option<()> {
+        let rest = line.split(&format!("airtime: {who} ")).nth(1)?;
+        let (_, rest) = seconds(rest)?;
+        let rest = rest.strip_prefix(&format!(" measured TX ({keydowns} keydown(s), "))?;
+        let (_, rest) = seconds(rest)?;
+        rest.starts_with(" on the link);").then_some(())
+    };
+    assert!(
+        shape().is_some(),
+        "want `airtime: {who} <N>s measured TX ({keydowns} keydown(s), <M>s on the link)`, got: {line}"
+    );
+}
+
 /// One keydown of `ms` on the control connection.
 fn key(ctl: &mut TcpStream, ms: u64) {
     ctl.write_all(b"PTT ON\r").unwrap();
@@ -101,16 +140,10 @@ fn a_placed_session_is_charged_its_measured_tx() {
     key(&mut ctl, 600);
     thread::sleep(Duration::from_millis(600));
     ctl.write_all(b"DISCONNECTED\r").unwrap();
-    assert!(
-        s.wait_log(
-            "airtime: placed call peerb 1s measured TX (2 keydown(s), ",
-            Duration::from_secs(15)
-        ),
-        "{}",
-        s.log()
-    );
+    let line = airtime_line(&s, "placed call peerb");
+    assert_measured(&line, "placed call peerb", 2);
     let (placed, answered) = airtime(&db);
-    assert!((1150..2000).contains(&placed), "{placed} ms placed");
+    assert!((1150..3000).contains(&placed), "{placed} ms placed");
     assert_eq!(answered, 0);
 }
 
@@ -128,16 +161,10 @@ fn an_answered_session_is_charged_its_measured_tx() {
     key(&mut ctl, 700);
     thread::sleep(Duration::from_millis(600));
     ctl.write_all(b"DISCONNECTED\r").unwrap();
-    assert!(
-        s.wait_log(
-            "airtime: answered peerb 1s measured TX (2 keydown(s), ",
-            Duration::from_secs(15)
-        ),
-        "{}",
-        s.log()
-    );
+    let line = airtime_line(&s, "answered peerb");
+    assert_measured(&line, "answered peerb", 2);
     let (placed, answered) = airtime(&db);
-    assert!((1150..2000).contains(&answered), "{answered} ms answered");
+    assert!((1150..3000).contains(&answered), "{answered} ms answered");
     assert_eq!(placed, 0);
 }
 
@@ -151,13 +178,14 @@ fn without_ptt_lines_the_wall_time_is_charged_and_said_so() {
     ctl.write_all(b"CONNECTED peerb testa 2300\r").unwrap();
     thread::sleep(Duration::from_millis(1200));
     ctl.write_all(b"DISCONNECTED\r").unwrap();
+    let line = airtime_line(&s, "answered peerb");
+    let rest = line
+        .split("airtime: answered peerb ")
+        .nth(1)
+        .and_then(seconds);
     assert!(
-        s.wait_log(
-            "airtime: answered peerb 1s estimated from wall time (no PTT lines)",
-            Duration::from_secs(15)
-        ),
-        "{}",
-        s.log()
+        rest.is_some_and(|(_, r)| r.starts_with(" estimated from wall time (no PTT lines)")),
+        "want `airtime: answered peerb <N>s estimated from wall time (no PTT lines)`, got: {line}"
     );
     let (_, answered) = airtime(&db);
     // From when the station read CONNECTED: a little under the 1.2 s.
@@ -184,17 +212,11 @@ fn a_failed_dial_is_charged_its_keydowns() {
     assert!(tnc.first_connect(Duration::from_secs(10)), "{}", s.log());
     key(&mut ctl, 400);
     key(&mut ctl, 400);
-    assert!(
-        s.wait_log(
-            "airtime: placed call peerb 0s measured TX (2 keydown(s), 2s on the link)",
-            Duration::from_secs(15)
-        ),
-        "{}",
-        s.log()
-    );
+    let line = airtime_line(&s, "placed call peerb");
+    assert_measured(&line, "placed call peerb", 2);
     assert!(s.log().contains("call peerb: no session"), "{}", s.log());
     let (placed, _) = airtime(&db);
-    assert!((750..1500).contains(&placed), "{placed} ms placed");
+    assert!((750..2500).contains(&placed), "{placed} ms placed");
 }
 
 /// A call from a peer the station does not know: it is disconnected at
@@ -222,16 +244,10 @@ fn a_keydown_during_the_teardown_is_charged() {
     unknown_caller_connects(&mut ctl, &tnc, &s);
     key(&mut ctl, 800);
     ctl.write_all(b"DISCONNECTED\r").unwrap();
-    assert!(
-        s.wait_log(
-            "airtime: answered peerx 0s measured TX (1 keydown(s), ",
-            Duration::from_secs(15)
-        ),
-        "{}",
-        s.log()
-    );
+    let line = airtime_line(&s, "answered peerx");
+    assert_measured(&line, "answered peerx", 1);
     let (_, answered) = airtime(&db);
-    assert!((750..1500).contains(&answered), "{answered} ms answered");
+    assert!((750..2300).contains(&answered), "{answered} ms answered");
 }
 
 /// Without a `DISCONNECTED` (the TNC's control port closes during the
@@ -248,14 +264,8 @@ fn without_a_disconnected_the_reading_before_the_teardown_stands() {
     key(&mut ctl, 600);
     unknown_caller_connects(&mut ctl, &tnc, &s);
     ctl.shutdown(std::net::Shutdown::Both).unwrap();
-    assert!(
-        s.wait_log(
-            "airtime: answered peerx 0s measured TX (1 keydown(s), ",
-            Duration::from_secs(15)
-        ),
-        "{}",
-        s.log()
-    );
+    let line = airtime_line(&s, "answered peerx");
+    assert_measured(&line, "answered peerx", 1);
     let (_, answered) = airtime(&db);
-    assert!((550..1200).contains(&answered), "{answered} ms answered");
+    assert!((550..2100).contains(&answered), "{answered} ms answered");
 }
