@@ -105,6 +105,8 @@ function make(tag) {
     append(...c) { this.children.push(...c); }, replaceChildren(...c) { this.children = c; }, focus() { this.focused++; } };
 }
 const $ = (id) => nodes[id] || (nodes[id] = make("#" + id));
+// As fetch does it: an abort ends the wait, for the answer or for its body.
+const unlessAborted = (signal, value) => Promise.race([value, new Promise((_, no) => signal.addEventListener("abort", () => no(signal.reason)))]);
 const store = {}, calls = [], timers = [], ready = [];
 let answers = [];
 let nowMs = 1_000_000_000;
@@ -113,12 +115,15 @@ const ctx = {
   document: { getElementById: $, createElement: make, addEventListener(t, f) { ready.push(f); } },
   sessionStorage: { getItem: (k) => (k in store ? store[k] : null) },
   setInterval: (fn, ms) => { timers.push({ fn, ms }); },
+  setTimeout: (fn, ms) => { const t = { ms, fn: () => { ctx.clearTimeout(t); fn(); } }; timers.push(t); return t; },
+  clearTimeout: (t) => { if (timers.includes(t)) timers.splice(timers.indexOf(t), 1); },
+  AbortController,
   fetch: async (route, opts) => {
     calls.push({ route, method: opts.method, auth: opts.headers.Authorization || null, body: opts.body ? JSON.parse(opts.body) : null });
-    const next = await answers.shift();
+    const next = await unlessAborted(opts.signal, answers.shift());
     if (!next) throw new Error("no answer");
     const [status, data, date] = next;
-    return { status, headers: { get: () => date || null }, json: async () => data };
+    return { status, headers: { get: () => date || null }, json: () => unlessAborted(opts.signal, data) };
   },
   Date: FakeDate, console, encodeURIComponent,
 };
@@ -129,7 +134,7 @@ const find = (n, test) => all(n).filter((c) => !c.hidden && test(c));
 // Text on screen: a hidden node and everything in it is left out.
 const text = (n) => (n.hidden ? "" : [n.textContent, ...n.children.map(text)].filter(Boolean).join(" "));
 const press = async (root, label) => { await find(root, (n) => n.tag === "button" && n.textContent === label)[0].listeners.click(); await settle(); };
-const tick = async (ms) => { for (const t of timers) if (t.ms === ms) t.fn(); await settle(); };
+const tick = async (ms) => { for (const t of [...timers]) if (t.ms === ms) t.fn(); await settle(); };
 const start = async () => { for (const f of ready) await f(); await settle(); };
 let source = "";
 process.stdin.on("data", (d) => { source += d; }).on("end", async () => {
@@ -526,4 +531,80 @@ return { calls: calls.length, admin: !$("admin").hidden, refused: !$("refused").
         .as_str()
         .unwrap()
         .contains("Sign in on the pairing page"));
+}
+
+/// A Station that takes a request and never finishes the answer counts as
+/// no answer after 15 s: the page says so, tries again and frees its buttons.
+#[test]
+fn a_request_that_stalls_is_given_up() {
+    let Some(out) = run_in_node(
+        &[CODES_JS, ADMIN_JS],
+        r##"
+const out = {};
+const never = new Promise(() => {});
+const device = { device_id: "d1", label: "Nav", requested_permissions: [], paired_at_unix: 1000000,
+  removed_at_unix: 1604800, key_fingerprint: "6668 7aad", pairing: { peer: "192.168.4.20" } };
+store["oceanmail-station-device-token"] = "tok";
+$("refused").hidden = $("admin").hidden = true;
+
+// The first read stalls, before the answer and then within its body.
+answers = [never];
+for (const f of ready) f();
+await settle();
+await tick(10000);
+out.waits = calls.length;
+await tick(15000);
+out.first = $("devices-error").textContent;
+answers = [[200, never]];
+await tick(10000);
+$("devices-error").textContent = "";
+await tick(15000);
+out.body = $("devices-error").textContent;
+answers = [[200, { devices: [device] }]];
+await tick(10000);
+out.back = { calls: calls.length, error: $("devices-error").textContent, admin: !$("admin").hidden };
+
+// A new code, and an approval.
+answers = [never];
+$("pair-device").listeners.click();
+await settle();
+out.making = $("pair-device").disabled;
+await tick(15000);
+out.code = [$("pair-device").disabled, $("codes-error").textContent];
+const card = $("devices").children[0];
+const approve = find(card, (n) => n.textContent === "Approve")[0];
+answers = [never];
+approve.listeners.click();
+await settle();
+out.deciding = approve.disabled;
+await tick(15000);
+out.approve = [approve.disabled, text(card).includes("(no answer). Nothing is confirmed")];
+out.left = timers.filter((t) => t.ms === 15000).length;
+return out;
+"##,
+    ) else {
+        return;
+    };
+    assert_eq!(out["waits"], 1, "one read at a time");
+    for stage in ["first", "body"] {
+        assert_eq!(
+            out[stage], "Could not read the waiting devices (no answer). Trying again.",
+            "{stage}"
+        );
+    }
+    assert_eq!(
+        out["back"],
+        json!({ "calls": 3, "error": "", "admin": true })
+    );
+    assert_eq!(out["making"], true);
+    assert_eq!(
+        out["code"],
+        json!([
+            false,
+            "The Station did not make a code (no answer). Try again."
+        ])
+    );
+    assert_eq!(out["deciding"], true);
+    assert_eq!(out["approve"], json!([false, true]));
+    assert_eq!(out["left"], 0, "no timer is left behind");
 }

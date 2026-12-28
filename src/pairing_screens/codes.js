@@ -11,6 +11,8 @@ const PAIRINGS = "/api/v1/devices/pairings";
 const pairingRoute = (id) => PAIRINGS + "/" + encodeURIComponent(id);
 const POLL_MS = 3000;
 const TICK_MS = 1000;
+// A Station that takes the connection and then says nothing is no answer.
+const ANSWER_MS = 15000;
 
 function $(id) {
   return document.getElementById(id);
@@ -39,11 +41,16 @@ function button(text, onClick) {
 let clockOffsetMs = 0;
 const stationNow = () => Math.floor((Date.now() + clockOffsetMs) / 1000);
 
-/** One request. `token` is sent only when there is one. Status 0: no answer. */
+/**
+ * One request. `token` is sent only when there is one. Status 0: no answer,
+ * or not all of it within ANSWER_MS.
+ */
 async function call(method, route, body, token) {
   const headers = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = "Bearer " + token;
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), ANSWER_MS);
   try {
     const r = await fetch(route, {
       method,
@@ -53,6 +60,7 @@ async function call(method, route, body, token) {
       credentials: "omit",
       redirect: "error",
       referrerPolicy: "no-referrer",
+      signal: stop.signal,
     });
     const date = Date.parse((r.headers && r.headers.get("Date")) || "");
     if (Number.isFinite(date)) clockOffsetMs = date - Date.now();
@@ -60,11 +68,14 @@ async function call(method, route, body, token) {
     try {
       data = await r.json();
     } catch (e) {
+      if (stop.signal.aborted) throw e;
       data = null;
     }
     return { status: r.status, data };
   } catch (e) {
     return { status: 0, data: null };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
