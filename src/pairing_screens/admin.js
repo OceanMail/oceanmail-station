@@ -45,6 +45,7 @@ function refused(status) {
   if (codes) codes.clear();
   $("admin").hidden = true;
   $("refused").hidden = false;
+  say("devices-error", "");
   say("refused-reason", status === 403
     ? "This device is not a Station administrator. An administrator can give it that."
     : "This browser tab is not signed in to the Station. Sign in on the pairing page, then come back in the same tab.");

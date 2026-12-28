@@ -12,6 +12,9 @@
 <body>
 <header class="bar"><span class="name">OceanMail Station</span></header>
 <main>
+  <!-- Outside #admin, so a first read that fails is seen too. -->
+  <p class="error" id="devices-error" role="alert"></p>
+
   <section id="refused" class="panel" hidden>
     <h1>Not available here</h1>
     <p id="refused-reason" role="alert"></p>
@@ -25,7 +28,6 @@
         chooses its own name, so the name proves nothing.</p>
       <p id="devices-empty">No device is waiting.</p>
       <p id="devices-result" role="status" tabindex="-1"></p>
-      <p class="error" id="devices-error" role="alert"></p>
       <ul id="devices" class="cards"></ul>
     </section>
 

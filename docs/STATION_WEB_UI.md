@@ -385,8 +385,10 @@ forgets the codes on screen; they still expire on time.
 the administrator signs in there and follows **Approve devices**. Without a
 session it asks the Station for nothing and points to `/pair`. It lists
 every waiting device with its name, key fingerprint, where it paired from,
-when it is removed, and what it asked for. No box is ticked beforehand: what
-the device asked for is marked, and the administrator ticks what to give.
+when it is removed, and what it asked for. The boxes ticked beforehand are the
+ones the Station names in `default_permissions`, never `station_admin`; with
+no defaults, none is. What the device asked for is marked, not ticked, and the
+administrator decides what to give.
 **Approve** with no box ticked approves the device with no Station
 permission. **Refuse** removes the pairing. The page also has its own "Pair
 device" button, for a Station with no screen. A device's name and request

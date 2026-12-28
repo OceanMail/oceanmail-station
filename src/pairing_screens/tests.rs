@@ -429,6 +429,42 @@ return out;
 }
 
 #[test]
+fn a_first_read_that_fails_is_said_outside_the_hidden_page() {
+    // The error node must not be inside #admin, which is hidden until a read
+    // succeeds.
+    let error = ADMIN_HTML.find("id=\"devices-error\"").unwrap();
+    assert!(error < ADMIN_HTML.find("id=\"admin\"").unwrap());
+    let Some(out) = run_in_node(
+        &[CODES_JS, ADMIN_JS],
+        r##"
+store["oceanmail-station-device-token"] = "tok";
+$("refused").hidden = $("admin").hidden = true;
+const seen = () => [$("devices-error").textContent, !$("admin").hidden, !$("refused").hidden];
+await start();
+const none = seen();
+answers = [[503, {}]];
+await tick(10000);
+const busy = seen();
+answers = [[200, { devices: [] }]];
+await tick(10000);
+const ok = seen();
+answers = [[503, {}]];
+await tick(10000);
+answers = [[401, {}]];
+await tick(10000);
+return { none, busy, ok, refused: seen() };
+"##,
+    ) else {
+        return;
+    };
+    let failed = |why: &str| format!("Could not read the waiting devices ({why}). Trying again.");
+    assert_eq!(out["none"], json!([failed("no answer"), false, false]));
+    assert_eq!(out["busy"], json!([failed("503"), false, false]));
+    assert_eq!(out["ok"], json!(["", true, false]));
+    assert_eq!(out["refused"], json!(["", false, true]));
+}
+
+#[test]
 fn without_a_session_the_admin_page_asks_for_nothing_and_points_to_sign_in() {
     let Some(out) = run_in_node(
         &[CODES_JS, ADMIN_JS],
