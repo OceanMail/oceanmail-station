@@ -19,7 +19,10 @@
 //!
 //! Records hold no secret and no personal data. Each is checked again when
 //! it is read back, so a changed database row gives no key, and neither does
-//! a record from a directory key this Station no longer has.
+//! a record from a directory key this Station no longer has. That guards
+//! against a damaged row, not against someone who can write the Station
+//! database: a row deleted, or moved to another call sign, is not seen.
+//! Whoever can write it controls the Station anyway.
 //!
 //! Nothing fetches records yet, and nothing in the daemon seals to one.
 
@@ -224,7 +227,10 @@ pub enum NoKey {
     Conflict,
     /// A stored record of this Station under this directory key no longer
     /// checks out, and it may be the newest. What the directory said is
-    /// unknown, so no key, until a higher serial comes.
+    /// unknown, so no key, until a higher serial comes. This catches a
+    /// damaged row (corruption, a bad edit), not someone who can write the
+    /// database: a deleted row, or one moved to another call sign, leaves
+    /// nothing behind to see.
     Damaged,
 }
 
@@ -428,8 +434,12 @@ impl KeyDirectory {
                         content: checked.content,
                     }),
                 Err(BadRecord::OtherDirectoryKey) => {}
+                // Signed, but its row was changed: the signed serial counts
+                // too, so a lowered `serial` column can't end a conflict or
+                // let an older key back.
+                Ok(checked) => damaged = damaged.max(Some(serial.max(checked.serial))),
                 // Under this key (`verify` checks the key id first).
-                _ => damaged = damaged.max(Some(serial)),
+                Err(_) => damaged = damaged.max(Some(serial)),
             }
         }
         let highest = held.iter().map(|h| h.serial).max();

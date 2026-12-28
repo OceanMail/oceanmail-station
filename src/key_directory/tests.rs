@@ -389,6 +389,54 @@ fn a_damaged_row_gives_no_key_until_a_higher_serial() {
     assert_eq!(key(&db), Ok(5));
 }
 
+/// Codex and the #832 reviews: lowering a row's `serial` column does not
+/// let an older key back, nor end a conflict. The signed serial counts.
+#[test]
+fn a_lowered_serial_column_counts_at_its_signed_serial() {
+    let (signs, directory) = (Signs::new(1), KeyDirectory::new(Signs::new(1).key()));
+    let record = |serial, key| signs.sign(&signs.record("wdx1", serial, key));
+    let key = |db: &Connection| {
+        directory
+            .sealing_key(db, "wdx1", NOW)
+            .unwrap()
+            .map(|k| k.public[0])
+    };
+    let lower = |db: &Connection, signed: &SignedRecord| {
+        let changed = db
+            .execute(
+                "UPDATE station_key_record SET serial = 1 WHERE record = ?1",
+                [&signed.record],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+
+    // The newest record's serial lowered below an older good one.
+    let mut db = database();
+    directory.add(&mut db, &[record(2, 2)], NOW).unwrap();
+    db.execute(
+        "INSERT INTO station_key_record SELECT call_sign, 3, ?1, ?2, \
+         directory_key_id, received_at_unix FROM station_key_record",
+        [record(3, 3).record, record(3, 3).signature],
+    )
+    .unwrap();
+    assert_eq!(key(&db), Ok(3));
+    lower(&db, &record(3, 3));
+    assert_eq!(key(&db), Err(NoKey::Damaged));
+
+    // One row of a conflict lowered.
+    let mut db = database();
+    directory
+        .add(&mut db, &[record(2, 2), record(2, 3)], NOW)
+        .unwrap();
+    assert_eq!(key(&db), Err(NoKey::Conflict));
+    lower(&db, &record(2, 3));
+    assert_eq!(key(&db), Err(NoKey::Damaged));
+    // Only a higher serial gives a key again.
+    directory.add(&mut db, &[record(3, 4)], NOW).unwrap();
+    assert_eq!(key(&db), Ok(4));
+}
+
 #[test]
 fn a_directory_key_is_32_bytes_and_not_a_weak_one() {
     let text = b64(Signs::new(1).0.verifying_key().as_bytes());
