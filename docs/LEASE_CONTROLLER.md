@@ -3,11 +3,14 @@
 `src/lease.rs` implements a deterministic, in-memory GRID/CONTROL policy module.
 `src/classify.rs`, `src/route_admission.rs`, `src/band2_fairness.rs`, and
 `src/scheduling_harness.rs` are the follow-on slices described below. All five
-are exported by the Station library. Route admission and the lease
-controller are wired into a daemon so far: `oceanmail-ocp station
---state-db` asks route admission before each call it places (#625, below)
-and holds one lease per placed call (#643, below). Classification and
-fairness are not yet.
+are exported by the Station library. Route admission, the lease controller
+and Band 2 fair selection are wired into a daemon: `oceanmail-ocp station
+--state-db` asks route admission before each call it places (#625, below),
+holds one lease per placed call (#643, below), and picks what a placed call
+offers with Band 2 fair selection, each queued item classified by its
+sender's Station account (`ocp_scheduler.rs`, #645, below). The ADR-008
+traffic classification in `classify.rs` is not used by the daemon; only the
+scheduling harness runs it.
 
 The initial lease controller and subsequent classification/admission/fairness
 modules are present in public source. Track remaining production integration work
@@ -160,7 +163,9 @@ is still owed after a restart or a power cut, a Band 2 charge survives a
 power cut, fairness usage is not forgiven, a repair in backoff resumes in
 backoff, and a store that can't be read back is state unknown, never
 empty, so nothing is dispatched. This is SIMULATOR evidence on a scripted
-clock: no daemon dispatcher reads these stores yet (#21).
+clock. The daemon now reads the scheduler store for route admission and
+Band 2 selection (#625, #645, below), but not `DurableRepairs` (slice 5,
+#16).
 
 ## Validation and remaining work
 
@@ -320,27 +325,29 @@ save offers nothing that call; the session still pulls. Sessions the link
 answers offer their queue oldest first, as before: they hold no lease.
 Process tests: `tests/ocp_station_band2.rs` and
 `tests/ocp_station_band2_measured.rs`. Still to come (slice 5 of the
-brief): `DurableRepairs`.
+brief): `DurableRepairs`, which needs a receipt recorder first (#16).
 
-Remaining follow-on work, with the open issues:
-- The rest of the wiring in `oceanmail-ocp station` after route admission
-  (#625), the doctor's check (#644), the lease per call (#643) and Band 2
-  selection (#645): repair events, and transport-safe
-  dispatch, interruption and resume beyond the harness's synthetic ticks
-  (#21; tracking #7). The wiring brief (#182) is
-  [on #21](https://github.com/OceanMail/oceanmail-station/issues/21#issuecomment-7895048985).
-- `capacity_tier` eligibility and tier weights in the daemon, and
-  ADR-007's per-message survival relay rule (#19). The daemon measures
-  each route's throughput for Band 2 costs (#805) but does not classify
-  it into tiers yet; the harness models tiers from scripted throughput
-  (#178).
-- Real channel coordination and bounded single-radio Emergency discovery
-  across channels (#20). The harness gates calls on ADR-012 windows in
-  simulation only (#179, Q25).
-- Authenticated Server-promotion and Emergency-authorization
-  implementations, which `classify.rs` deliberately stops short of (it only
-  keeps a client flag from forging them). No Station issue tracks these
-  yet.
+Remaining follow-on work, with the open issues. The trackers #7, #19 and
+#21 were closed into these on 2026-12-28; the wiring brief (#182) is
+[on #21](https://github.com/OceanMail/oceanmail-station/issues/21#issuecomment-7895048985).
+- Capacity-tier eligibility in the daemon, with ADR-007's survival relay
+  rule, from the measured throughput (#817). The daemon measures each
+  route's throughput for Band 2 costs (#805) but does not classify it into
+  tiers yet; the harness models tiers from scripted throughput (#178).
+- Slice 5: repair events (`DurableRepairs`) in the daemon. They need the
+  Wharf receipt recorder first (#16).
+- What may interrupt a running session, and the cut and resume that
+  follow: the write-up #816 (Emergency as the preempt source, ADR-030
+  decision 15), which will rewrite the preemption slices #688 and #690.
+- Real channel coordination, check-in and bounded single-radio Emergency
+  discovery across channels (#20). The harness gates calls on ADR-012
+  windows in simulation only (#179, Q25).
+- Authorization in `classify.rs`, which still stops short of it (it only
+  keeps a client flag from forging Emergency or Server promotion): no
+  Station issue. Emergency authorization is superseded, because under
+  ADR-030 Emergency is a separate app and never mail. Server-promoted
+  control rested on oceanmail-server#3, which is frozen with the old
+  Server (#7, closing comment).
 
 Do not recreate any of these trackers'/ledgers' state on reconnect to mint
 a fresh allowance. None of the modules do, and their tests assert it.
