@@ -614,7 +614,7 @@ impl SymmetricState {
 }
 
 /// HMAC-SHA256 (RFC 2104), as Noise §4.3 uses it.
-fn hmac_sha256(key: &[u8; HASH_LEN], parts: &[&[u8]]) -> [u8; HASH_LEN] {
+pub(crate) fn hmac_sha256(key: &[u8; HASH_LEN], parts: &[&[u8]]) -> [u8; HASH_LEN] {
     let mut block = [0u8; BLOCK_LEN];
     block[..HASH_LEN].copy_from_slice(key);
     let mut ipad = block.map(|b| b ^ 0x36);

@@ -820,6 +820,8 @@ name = "oceanmail-ocp"
 version = "0.1.0"
 dependencies = [
  "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
  "liblzma",
  "reed-solomon-simd",
  "serde",
