@@ -276,6 +276,37 @@ fn the_age_limit_drops_an_old_partial_item() {
     assert_eq!((rx.partials(), rx.counts.expired), (1, 2));
 }
 
+/// #847 review (Tyrol): an item the count limit pushed out starts its age
+/// again on its next pass, even when the key that pushed it out was whole
+/// at once (K = 1).
+#[test]
+fn an_evicted_item_starts_its_age_again() {
+    let limits = Limits {
+        max_partials: 2,
+        max_age: Duration::from_secs(600),
+        ..Limits::default()
+    };
+    let mut rx = BroadcastRx::new(limits);
+    let t0 = Instant::now();
+    let (a, b) = (frames(&item(1024, 30), 0), frames(&item(1024, 31), 0));
+    let c = frames(&item(50, 32), 0);
+    assert_eq!(c.len(), 1, "K = 1");
+    rx.frame(&data(&a[0]), t0).unwrap();
+    rx.frame(&data(&b[0]), t0 + Duration::from_secs(10))
+        .unwrap();
+    // A is pushed out; C is whole at once.
+    let got = rx.frame(&data(&c[0]), t0 + Duration::from_secs(20));
+    assert!(matches!(got, Some(Ingest::Complete(_))));
+    assert_eq!((rx.partials(), rx.born.len()), (1, 1));
+    // A again, 500 s later: its age counts from now.
+    rx.frame(&data(&a[1]), t0 + Duration::from_secs(500))
+        .unwrap();
+    assert_eq!(rx.expire(t0 + Duration::from_secs(600)), 0);
+    assert_eq!(rx.expire(t0 + Duration::from_secs(610)), 1, "only B");
+    assert_eq!(rx.partials(), 1);
+    assert_eq!(rx.expire(t0 + Duration::from_secs(1100)), 1, "A, 600 s on");
+}
+
 #[test]
 fn station_messages_and_other_frames_are_not_ocp() {
     let mut rx = BroadcastRx::new(Limits::default());

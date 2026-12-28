@@ -298,9 +298,11 @@ impl BroadcastRx {
         if let Ingest::Complete(_) = ingest {
             self.counts.items += 1;
         }
-        // The receiver drops its oldest partial past the count limit; keep
-        // `born` to what it still holds.
-        if self.born.len() > self.limits.max_partials {
+        // The receiver drops its oldest partial past the count limit, also
+        // when the new key's shard completes it at once: keep `born` to
+        // exactly the keys it still holds, so an evicted item's next pass
+        // starts its age again.
+        if self.born.len() > self.rx.partials() {
             let rx = &self.rx;
             self.born.retain(|key, _| rx.holds(key));
         }
@@ -376,7 +378,8 @@ pub struct CqHeard {
     /// The sending Station's call sign, as on the air (up to 15
     /// characters).
     pub call: String,
-    /// The bandwidth the CQ advertises: `500`, `2300` or `2750`.
+    /// The bandwidth the CQ advertises, digits as sent. Mercury sends
+    /// `500`, `2300` or `2750`; another value is kept, not judged here.
     pub bandwidth: String,
 }
 
