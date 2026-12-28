@@ -12,6 +12,13 @@
 //! (docs/STATION_STATUS_API.md); a departure that cannot be read is also
 //! DUNNO.
 //!
+//! The same service decides sending beyond personal mail (station #770,
+//! [`crate::sending_grants`]): called from the sender restrictions with
+//! `policy_context=oceanmail-sender`, it answers `OK` for a sender the login
+//! has a grant for and `DUNNO` otherwise, and Postfix's
+//! `reject_sender_login_mismatch` then refuses any address that is not the
+//! login's own.
+//!
 //! Only Postfix may write: the service listens on a Unix socket and accepts a
 //! connection only when the kernel-reported peer uid is the Postfix user. A
 //! loopback TCP port would let any local process forge bindings.
@@ -202,10 +209,13 @@ pub fn record_from_request(attributes: &HashMap<String, String>) -> Option<Submi
 /// A departure that cannot be read is `DUNNO` there. Then, at `RCPT`, a
 /// recipient whose account here (in `local_domains`) has left this Station
 /// is refused (owner ruling Q75, station #725), and one that cannot be
-/// checked is deferred. Everything else is `DUNNO`.
+/// checked is deferred. In the sender restrictions
+/// ([`crate::sending_grants::SENDER_POLICY_CONTEXT`]), a sender the login
+/// has a grant for is `OK` (station #770). Everything else is `DUNNO`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PolicyDecision {
     Dunno,
+    PermitGrantedSender,
     RejectDeparted,
     RejectRecipientDeparted,
     DeferRecipientUnchecked,
@@ -216,6 +226,7 @@ impl PolicyDecision {
     pub fn action(&self) -> &'static str {
         match self {
             PolicyDecision::Dunno => "action=DUNNO",
+            PolicyDecision::PermitGrantedSender => "action=OK",
             PolicyDecision::RejectDeparted => DEPARTED_ACTION,
             PolicyDecision::RejectRecipientDeparted => RECIPIENT_DEPARTED_ACTION,
             PolicyDecision::DeferRecipientUnchecked => RECIPIENT_UNCHECKED_ACTION,
@@ -242,6 +253,16 @@ pub fn decide_for(
         return sender;
     }
     let get = |name: &str| attributes.get(name).map(String::as_str).unwrap_or("");
+    if get("policy_context") == crate::sending_grants::SENDER_POLICY_CONTEXT {
+        // The sender restrictions only: never the recipient checks below,
+        // and an `OK` nowhere else. A grant that cannot be read is DUNNO,
+        // so Postfix's own login check decides (fails closed).
+        return match crate::sending_grants::sender_granted(db, get("sasl_username"), get("sender"))
+        {
+            Ok(true) => PolicyDecision::PermitGrantedSender,
+            _ => PolicyDecision::Dunno,
+        };
+    }
     if get("protocol_state") != "RCPT" {
         return PolicyDecision::Dunno;
     }
@@ -498,7 +519,9 @@ async fn serve_connection(
         if decision != PolicyDecision::Dunno {
             // Refused or deferred mail is not queued (a refused recipient
             // is not queued for that recipient), so there is nothing to
-            // bind.
+            // bind. A granted sender is answered in the sender
+            // restrictions, never at end of data, so its binding is still
+            // recorded there.
             reader
                 .get_mut()
                 .write_all(format!("{}\n\n", decision.action()).as_bytes())

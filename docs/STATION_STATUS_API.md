@@ -54,6 +54,10 @@ laboratory token from `scripts/lab-auth.sh`.
 | `GET /api/v1/accounts/{account_id}/sent?limit=` | account grant `sent_evidence_read` | This account's submitted messages, newest first, with `strongest_recorded_step`. `limit` 1..=500, default 50. |
 | `GET /api/v1/accounts/{account_id}/messages/{observation_id}/evidence` | account grant `sent_evidence_read` | The trail above plus `submission_account`. |
 | `GET /api/v1/accounts/{account_id}/messages/evidence?message_id=` | account grant `sent_evidence_read` | Same, through the Message-ID map. |
+| `GET /api/v1/accounts/{account_id}/dashboard` | account grant `sent_evidence_read` | This account's dashboard (station #770): `queue` (`state: "known"` with `messages_in_postfix` and `observed_at_unix`, the queue observer's last successful poll; or `state: "unknown"` with `messages_in_postfix: null`, `observer` (`no_record`, `failing` or `stale`, as in the status summary) and a `reason`: the count is never given from an old reading), `sent.messages` (with `limit` 500 and the `list` route) and `budget` (`state: "unknown"`: no budget per account yet). Counts cover the newest 500 messages bound to the account. Nothing about any other account. |
+
+On a paired device each of these also needs the pairing's `own_dashboard`
+([DEVICE_PAIRING.md](DEVICE_PAIRING.md), what an approved pairing gets).
 
 The account grant comes only from the account holder's own mail credential
 ([DEVICE_PAIRING.md](DEVICE_PAIRING.md), account grants). It is checked before
