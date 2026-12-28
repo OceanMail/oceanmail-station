@@ -62,11 +62,16 @@
 //! truncated key file (#374 review N1) and a key file is never replaced,
 //! even by a second start at the same moment (#436 review B1).
 //!
+//! The same directory can also hold a Station's lab OMail sealing keys
+//! ([`OmailLabKeys`], station #657): their own encryption and signing
+//! files, kept apart from the link key and never read as one.
+//!
 //! Analogy: before the harbour office prints call sign cards, each boat in
 //! a practice run writes its own card for the day and hands copies round.
 //! The cards are thrown away after the run and never accepted for real mail.
 
 use crate::auth::{LinkKey, KEY_LEN};
+use crate::seal::{enc_key_id, sign_key_id, KeyId, OpenKey, Recipient, SignKey, SignerKey};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -689,6 +694,284 @@ pub fn pub_path(dir: &Path, station: &str) -> PathBuf {
     dir.join(format!("{station}.pub"))
 }
 
+// ---------------------------------------------------------------------------
+// Lab OMail sealing keys (station #657; ruling R5 on oceanmail-project#163).
+//
+// A Station's OMail keys are kept apart from its ADR-026 link key above:
+// their own encryption (X25519) and signing (Ed25519) files, each with a
+// published half and a secret half, never the `NAME.pub`/`NAME.secret`
+// pair. Like link keys they are throwaway, made on the machine that uses
+// them, and load only in lab mode, until the Wharf-signed directory of
+// ADR-029 exists. Unlike link keys they carry no `not_after` and are not
+// rotated: an object sealed to a key must still open after the key would
+// have expired, and the directory will set the real rules.
+//
+// ```text
+// NAME.omail-enc          oceanmail-ocp lab omail encryption key 1
+//                         station NAME / key_id <16 hex> / public <64 hex>
+// NAME.omail-enc-secret   oceanmail-ocp lab omail encryption secret 1    (0600)
+//                         station NAME / secret <64 hex>
+// NAME.omail-sign         oceanmail-ocp lab omail signing key 1
+//                         station NAME / key_id <16 hex> / public <64 hex>
+// NAME.omail-sign-secret  oceanmail-ocp lab omail signing secret 1       (0600)
+//                         station NAME / secret <64 hex>
+// ```
+//
+// `key_id` is [`crate::seal::enc_key_id`] or [`crate::seal::sign_key_id`]
+// in hex. No extension is `pub`, so [`LabKeys::open`] never reads these as
+// link keys, and the two kinds can share one lab key directory.
+
+/// Which of the two OMail key kinds a file holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OmailKind {
+    Enc,
+    Sign,
+}
+
+impl OmailKind {
+    fn ext(self) -> &'static str {
+        match self {
+            OmailKind::Enc => "omail-enc",
+            OmailKind::Sign => "omail-sign",
+        }
+    }
+
+    fn pub_magic(self) -> &'static str {
+        match self {
+            OmailKind::Enc => "oceanmail-ocp lab omail encryption key 1",
+            OmailKind::Sign => "oceanmail-ocp lab omail signing key 1",
+        }
+    }
+
+    fn secret_magic(self) -> &'static str {
+        match self {
+            OmailKind::Enc => "oceanmail-ocp lab omail encryption secret 1",
+            OmailKind::Sign => "oceanmail-ocp lab omail signing secret 1",
+        }
+    }
+
+    /// The public key for a secret.
+    fn public(self, secret: [u8; KEY_LEN]) -> [u8; KEY_LEN] {
+        match self {
+            OmailKind::Enc => OpenKey::from_secret_bytes(secret).recipient().public,
+            OmailKind::Sign => SignKey::from_secret_bytes(secret).verifier().key.to_bytes(),
+        }
+    }
+
+    fn key_id(self, public: &[u8; KEY_LEN]) -> KeyId {
+        match self {
+            OmailKind::Enc => enc_key_id(public),
+            OmailKind::Sign => sign_key_id(public),
+        }
+    }
+}
+
+/// Path of a Station's published OMail encryption key file in `dir`.
+pub fn omail_enc_path(dir: &Path, station: &str) -> PathBuf {
+    dir.join(format!("{station}.{}", OmailKind::Enc.ext()))
+}
+
+/// Path of a Station's published OMail signing key file in `dir`.
+pub fn omail_sign_path(dir: &Path, station: &str) -> PathBuf {
+    dir.join(format!("{station}.{}", OmailKind::Sign.ext()))
+}
+
+/// A Station's own OMail keys and the published OMail keys of the other
+/// Stations in one lab key directory. `Debug` shows names and key ids,
+/// never a secret.
+pub struct OmailLabKeys {
+    station: String,
+    enc: OpenKey,
+    sign: SignKey,
+    peers_enc: HashMap<String, Recipient>,
+    peers_sign: HashMap<String, SignerKey>,
+}
+
+impl fmt::Debug for OmailLabKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OmailLabKeys")
+            .field("station", &self.station)
+            .field("enc", &self.enc)
+            .field("sign", &self.sign)
+            .field("peers_enc", &self.peers_enc.keys().collect::<Vec<_>>())
+            .field("peers_sign", &self.peers_sign.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl OmailLabKeys {
+    /// Load `station`'s OMail keys from the lab key directory `dir`,
+    /// making each missing pair first, and every other Station's published
+    /// OMail keys there. Refused outside lab mode, before anything is read
+    /// or written (#657 criterion 4). A file that does not parse is an
+    /// error, never skipped; a published half without its secret is never
+    /// replaced.
+    pub fn open(dir: &Path, station: &str, mode: LabMode) -> Result<Self, String> {
+        if mode != LabMode::Lab {
+            return Err("lab OMail keys are refused outside lab mode".into());
+        }
+        check_station_name(station)?;
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let enc = OpenKey::from_secret_bytes(own_omail(dir, station, OmailKind::Enc)?);
+        let sign = SignKey::from_secret_bytes(own_omail(dir, station, OmailKind::Sign)?);
+        let (mut peers_enc, mut peers_sign) = (HashMap::new(), HashMap::new());
+        let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let ext = path.extension().and_then(|x| x.to_str());
+            let kind = match ext {
+                Some("omail-enc") => OmailKind::Enc,
+                Some("omail-sign") => OmailKind::Sign,
+                _ => continue,
+            };
+            let (name, public) = read_omail_pub(&path, kind)?;
+            if name == station {
+                continue;
+            }
+            let dup = match kind {
+                OmailKind::Enc => peers_enc.insert(name, Recipient::new(public)).is_some(),
+                OmailKind::Sign => {
+                    let k = SignerKey::from_public_bytes(&public)
+                        .ok_or_else(|| format!("{}: not an Ed25519 public key", path.display()))?;
+                    peers_sign.insert(name, k).is_some()
+                }
+            };
+            if dup {
+                return Err(format!("{}: station listed twice", path.display()));
+            }
+        }
+        Ok(Self {
+            station: station.to_string(),
+            enc,
+            sign,
+            peers_enc,
+            peers_sign,
+        })
+    }
+
+    /// Our own Station name.
+    pub fn station(&self) -> &str {
+        &self.station
+    }
+
+    /// Our encryption key, to open objects sealed to us.
+    pub fn open_key(&self) -> &OpenKey {
+        &self.enc
+    }
+
+    /// Our signing key, to seal objects we send.
+    pub fn sign_key(&self) -> &SignKey {
+        &self.sign
+    }
+
+    /// The published encryption key of `station`, ours included.
+    pub fn recipient(&self, station: &str) -> Option<Recipient> {
+        if station == self.station {
+            return Some(self.enc.recipient());
+        }
+        self.peers_enc.get(station).cloned()
+    }
+
+    /// The Station and published signing key with key id `id`, ours
+    /// included: the lookup [`crate::seal::open`] takes.
+    pub fn signer(&self, id: &KeyId) -> Option<(&str, SignerKey)> {
+        if *id == self.sign.id() {
+            return Some((&self.station, self.sign.verifier()));
+        }
+        self.peers_sign
+            .iter()
+            .find(|(_, k)| k.id == *id)
+            .map(|(s, k)| (s.as_str(), k.clone()))
+    }
+}
+
+/// Our own secret of `kind`, made first if neither half exists, the
+/// published half rebuilt if only the secret exists. A published half
+/// without its secret is refused, and an existing one must match.
+fn own_omail(dir: &Path, station: &str, kind: OmailKind) -> Result<[u8; KEY_LEN], String> {
+    let pub_file = dir.join(format!("{station}.{}", kind.ext()));
+    let secret_file = dir.join(format!("{station}.{}-secret", kind.ext()));
+    if !secret_file.exists() {
+        if pub_file.exists() {
+            return Err(format!(
+                "{}: exists without {}; a lab key is never replaced (move it aside first)",
+                pub_file.display(),
+                secret_file.display()
+            ));
+        }
+        let mut secret = x25519_dalek::StaticSecret::random().to_bytes();
+        let mut text = format!(
+            "{}\nstation {station}\nsecret {}\n",
+            kind.secret_magic(),
+            hex(&secret)
+        );
+        secret.zeroize();
+        let res = write_new(&secret_file, text.as_bytes(), true);
+        text.zeroize();
+        res?;
+    }
+    let secret = read_omail_secret(&secret_file, station, kind)?;
+    let public = kind.public(secret);
+    if !pub_file.exists() {
+        let text = format!(
+            "{}\nstation {station}\nkey_id {}\npublic {}\n",
+            kind.pub_magic(),
+            hex(&kind.key_id(&public)),
+            hex(&public)
+        );
+        write_new(&pub_file, text.as_bytes(), false)?;
+    }
+    let (name, published) = read_omail_pub(&pub_file, kind)?;
+    if name != station || published != public {
+        return Err(format!(
+            "{}: does not match {}",
+            pub_file.display(),
+            secret_file.display()
+        ));
+    }
+    Ok(secret)
+}
+
+/// A published OMail key file: its station and public key. The key id
+/// must match the key, and the file name the station.
+fn read_omail_pub(path: &Path, kind: OmailKind) -> Result<(String, [u8; KEY_LEN]), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bad = |why: &str| format!("{}: {why}", path.display());
+    let f = fields(&text, kind.pub_magic()).ok_or_else(|| bad("not a lab OMail key file"))?;
+    let station = f
+        .get("station")
+        .ok_or_else(|| bad("no station"))?
+        .to_string();
+    check_station_name(&station).map_err(|e| bad(&e))?;
+    let public = parse_key(f.get("public").ok_or_else(|| bad("no public"))?)
+        .ok_or_else(|| bad("public: expected 64 hex digits"))?;
+    if f.get("key_id").copied() != Some(hex(&kind.key_id(&public)).as_str()) {
+        return Err(bad("key_id does not match the public key"));
+    }
+    if path.file_stem().and_then(|s| s.to_str()) != Some(station.as_str()) {
+        return Err(bad("file name does not match its station"));
+    }
+    Ok((station, public))
+}
+
+/// Errors name the file and the field, never the secret value.
+fn read_omail_secret(path: &Path, station: &str, kind: OmailKind) -> Result<[u8; KEY_LEN], String> {
+    let bad = |why: &str| format!("{}: {why}", path.display());
+    check_secret_mode(path)?;
+    let mut text = fs::read_to_string(path).map_err(|e| bad(&e.to_string()))?;
+    let res = (|| {
+        let f =
+            fields(&text, kind.secret_magic()).ok_or_else(|| bad("not a lab OMail secret file"))?;
+        if f.get("station").copied() != Some(station) {
+            return Err(bad("station does not match"));
+        }
+        parse_key(f.get("secret").ok_or_else(|| bad("no secret"))?)
+            .ok_or_else(|| bad("secret: expected 64 hex digits"))
+    })();
+    text.zeroize();
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,5 +1127,164 @@ mod tests {
             assert!(LabKeys::open(&d, bad, LabMode::Lab, 0).is_err(), "{bad:?}");
         }
         let _ = fs::remove_dir_all(d);
+    }
+
+    // ------------------------------------------------ lab OMail keys (#657)
+
+    #[test]
+    fn omail_keys_are_refused_outside_lab_mode() {
+        let d = tmp("omail-notlab");
+        let e = OmailLabKeys::open(&d, "WKRP", LabMode::NotLab).unwrap_err();
+        assert!(e.contains("outside lab mode"), "{e}");
+        assert!(fs::read_dir(&d).unwrap().next().is_none(), "nothing made");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn omail_keys_are_made_once_kept_apart_and_shared_with_link_keys() {
+        let d = tmp("omail-gen");
+        // A link key in the same directory first.
+        LabKeys::open(&d, "WKRP", LabMode::Lab, 1000).unwrap();
+        let a = OmailLabKeys::open(&d, "WKRP", LabMode::Lab).unwrap();
+        let b = OmailLabKeys::open(&d, "WKRP", LabMode::Lab).unwrap();
+        assert_eq!(a.open_key().id(), b.open_key().id());
+        assert_eq!(a.sign_key().id(), b.sign_key().id());
+        // Four files of their own, beside the link pair, and the link key
+        // still loads with them there.
+        let mut names: Vec<String> = fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "WKRP.omail-enc",
+                "WKRP.omail-enc-secret",
+                "WKRP.omail-sign",
+                "WKRP.omail-sign-secret",
+                "WKRP.pub",
+                "WKRP.secret"
+            ]
+        );
+        LabKeys::open(&d, "WKRP", LabMode::Lab, 1000).unwrap();
+        // The OMail keys are not the link key.
+        let link = LabKeys::open(&d, "WKRP", LabMode::Lab, 1000).unwrap();
+        assert_ne!(a.open_key().recipient().public, link.own().public_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in ["WKRP.omail-enc-secret", "WKRP.omail-sign-secret"] {
+                let m = fs::metadata(d.join(f)).unwrap().permissions().mode();
+                assert_eq!(m & 0o777, 0o600, "{f}");
+            }
+        }
+        let dbg = format!("{a:?}");
+        for f in ["WKRP.omail-enc-secret", "WKRP.omail-sign-secret"] {
+            let t = fs::read_to_string(d.join(f)).unwrap();
+            let secret = t.lines().find_map(|l| l.strip_prefix("secret ")).unwrap();
+            assert!(!dbg.contains(secret), "{dbg}");
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn two_lab_stations_seal_and_open_through_their_key_files() {
+        use crate::omail::{
+            Address, Class, Component, Compression, MailInner, MailObject, MsgId, Outer,
+        };
+        let d = tmp("omail-two");
+        OmailLabKeys::open(&d, "WHARF", LabMode::Lab).unwrap();
+        let bddy = OmailLabKeys::open(&d, "BDDY", LabMode::Lab).unwrap();
+        let wharf = OmailLabKeys::open(&d, "WHARF", LabMode::Lab).unwrap();
+        let mut inner = MailInner {
+            msg_id: MsgId {
+                station: "bddy.oceanmail.fyi".into(),
+                random: [1; 16],
+            },
+            created: 1_798_000_000,
+            from: Address::Grid("joe@bddy.oceanmail.fyi".into()),
+            to: Address::Internet("herman@example.com".into()),
+            cc: vec![],
+            components: vec![Component {
+                id: 0,
+                media_type: "text/plain".into(),
+                size: 4,
+            }],
+            body: vec![],
+            compression: Compression::Xz,
+            rfc_message_id: None,
+        };
+        inner.set_message(b"Hi.\n").unwrap();
+        let obj = MailObject {
+            outer: Outer {
+                class: Class::Ordinary,
+                dest: "wharf.oceanmail.fyi".into(),
+            },
+            inner,
+        };
+        let to = wharf_recipient(&bddy);
+        let b = crate::seal::seal(&obj, bddy.sign_key(), &[to]).unwrap();
+        let o =
+            crate::seal::open(&b, wharf.open_key(), |id| wharf.signer(id).map(|(_, k)| k)).unwrap();
+        assert_eq!(o.object, obj);
+        assert_eq!(wharf.signer(&o.signer).unwrap().0, "BDDY");
+        // BDDY cannot open what it sealed to the Wharf alone.
+        assert_eq!(
+            crate::seal::open(&b, bddy.open_key(), |id| bddy.signer(id).map(|(_, k)| k)),
+            Err(crate::seal::SealError::NotSealedToUs)
+        );
+        let _ = fs::remove_dir_all(d);
+    }
+
+    fn wharf_recipient(k: &OmailLabKeys) -> Recipient {
+        k.recipient("WHARF")
+            .expect("WHARF.omail-enc is in the directory")
+    }
+
+    #[test]
+    fn omail_key_files_are_checked() {
+        let d = tmp("omail-bad");
+        OmailLabKeys::open(&d, "AAA", LabMode::Lab).unwrap();
+        // A lone published half is never replaced.
+        fs::remove_file(d.join("AAA.omail-sign-secret")).unwrap();
+        let e = OmailLabKeys::open(&d, "AAA", LabMode::Lab).unwrap_err();
+        assert!(e.contains("never replaced"), "{e}");
+        fs::remove_file(d.join("AAA.omail-sign")).unwrap();
+        OmailLabKeys::open(&d, "AAA", LabMode::Lab).unwrap();
+        // A missing published half is rebuilt from the secret.
+        let before = fs::read_to_string(d.join("AAA.omail-enc")).unwrap();
+        fs::remove_file(d.join("AAA.omail-enc")).unwrap();
+        OmailLabKeys::open(&d, "AAA", LabMode::Lab).unwrap();
+        assert_eq!(fs::read_to_string(d.join("AAA.omail-enc")).unwrap(), before);
+        // A secret group or others can read is refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = d.join("AAA.omail-enc-secret");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            let e = OmailLabKeys::open(&d, "AAA", LabMode::Lab).unwrap_err();
+            assert!(e.contains("chmod 600"), "{e}");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // A published half that does not match its secret.
+        let other = tmp("omail-other");
+        OmailLabKeys::open(&other, "AAA", LabMode::Lab).unwrap();
+        fs::remove_file(d.join("AAA.omail-enc")).unwrap();
+        fs::copy(other.join("AAA.omail-enc"), d.join("AAA.omail-enc")).unwrap();
+        let e = OmailLabKeys::open(&d, "AAA", LabMode::Lab).unwrap_err();
+        assert!(e.contains("does not match"), "{e}");
+        // A peer file whose key id does not match its key.
+        fs::write(
+            d.join("BBB.omail-enc"),
+            "oceanmail-ocp lab omail encryption key 1\nstation BBB\nkey_id 0000000000000000\n\
+             public 0000000000000000000000000000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        fs::remove_file(d.join("AAA.omail-enc")).unwrap();
+        let e = OmailLabKeys::open(&d, "AAA", LabMode::Lab).unwrap_err();
+        assert!(e.contains("key_id does not match"), "{e}");
+        let _ = fs::remove_dir_all(d);
+        let _ = fs::remove_dir_all(other);
     }
 }

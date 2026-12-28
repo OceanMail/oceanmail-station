@@ -32,6 +32,7 @@ pub mod keydir;
 pub mod mail_item;
 pub mod omail;
 pub mod relay_retention;
+pub mod seal;
 pub mod session;
 pub mod store;
 pub mod tnc;
