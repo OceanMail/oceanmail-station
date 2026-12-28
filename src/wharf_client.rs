@@ -337,7 +337,13 @@ impl WharfClient {
                 state.pending = None;
                 state.renew_after = None;
                 self.store.save(&state)?;
-                self.whoami().await.map(Registration::Approved)
+                // The certificate is in place now; a failure from here on
+                // says so, so the next `status` makes sense (Athena, N1 on
+                // #831).
+                self.whoami()
+                    .await
+                    .map(Registration::Approved)
+                    .map_err(certificate_saved)
             }
             other => Err(WharfError::Protocol(format!(
                 "unknown registration status {other:?}"
@@ -473,8 +479,29 @@ fn roots(ca: &CertificateDer<'static>) -> Result<Arc<rustls::RootCertStore>, Wha
     Ok(Arc::new(roots))
 }
 
+/// An error from the first use of a certificate already saved: the text
+/// says it was saved, so no registration is waiting any more.
+fn certificate_saved(err: WharfError) -> WharfError {
+    let saved = |why: String| format!("the certificate is saved, but its first use failed: {why}");
+    match err {
+        WharfError::Transport(why) => WharfError::Transport(saved(why)),
+        WharfError::Tls(why) => WharfError::Tls(saved(why)),
+        WharfError::Untrusted(why) => WharfError::Untrusted(saved(why)),
+        WharfError::Protocol(why) => WharfError::Protocol(saved(why)),
+        WharfError::Local(why) => WharfError::Local(saved(why)),
+        WharfError::Refused { status, reason } => WharfError::Refused {
+            status,
+            reason: saved(reason),
+        },
+        other => other,
+    }
+}
+
 /// Check a certificate the Wharf issued before it replaces anything: it is
 /// for this key, and the pinned CA signed it for client use, valid now.
+/// Its subject is not read: which Station it is for is what the Wharf has on
+/// record, and `poll` and `whoami` check that against this Station's call
+/// sign.
 fn check_issued(certificate_pem: &str, key_pem: &str, ca_pem: &str) -> Result<(), WharfError> {
     let issued = certificate(certificate_pem)?;
     // Building the identity checks that the key and the certificate match.

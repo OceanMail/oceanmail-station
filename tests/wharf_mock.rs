@@ -1357,6 +1357,69 @@ async fn an_approval_with_the_wrong_certificate_is_not_taken() {
     }
 }
 
+/// The call sign binds the certificate to this Station (Helios and Athena
+/// on #831): an approval for another Station is not taken, and nothing is
+/// saved.
+#[tokio::test]
+async fn an_approval_for_another_call_sign_is_not_taken() {
+    let mock = start_mock().await;
+    let boat = Boat::new();
+    let id = boat.register(&mock).await.unwrap().registration_id;
+    let before = boat.file();
+    // A real certificate for this boat's key, from the right CA.
+    mock.state.lock().unwrap().approve(&id);
+    let pem = mock.state.lock().unwrap().registrations[&id]
+        .certificate_pem
+        .clone()
+        .unwrap();
+    answer_with(
+        &mock,
+        Some(Canned {
+            status: 200,
+            headers: vec![],
+            body: json!({"id": id, "call_sign": "wdx9999", "status": "approved", "certificate_pem": pem}),
+        }),
+    );
+    let got = boat.client().poll().await;
+    assert!(
+        matches!(&got, Err(WharfError::Protocol(why)) if why.contains("approved for wdx9999, not wdx1234")),
+        "{got:?}"
+    );
+    assert_eq!(boat.file(), before, "still waiting, nothing taken");
+    // The same approval with this Station's call sign is taken.
+    answer_with(&mock, None);
+    assert!(matches!(
+        boat.client().poll().await,
+        Ok(Standing::Approved(_))
+    ));
+}
+
+/// A Wharf that knows this certificate as another Station is not believed.
+#[tokio::test]
+async fn whoami_for_another_call_sign_is_refused() {
+    let mock = start_mock().await;
+    let (boat, who) = Boat::joined(&mock).await;
+    let before = boat.file();
+    answer_with(
+        &mock,
+        Some(Canned {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "station_id": who.station_id, "call_sign": "wdx9999",
+                "certificate_serial": who.certificate_serial,
+                "certificate_not_after": who.certificate_not_after,
+            }),
+        }),
+    );
+    let got = boat.client().whoami().await;
+    assert!(
+        matches!(&got, Err(WharfError::Protocol(why)) if why.contains("knows this certificate as wdx9999")),
+        "{got:?}"
+    );
+    assert_eq!(boat.file(), before);
+}
+
 #[tokio::test]
 async fn a_certificate_is_renewed_when_due_and_the_old_one_retires() {
     let mock = start_mock().await;
