@@ -29,7 +29,7 @@ pub const END: u8 = 0x05;
 pub const CUSTODY: u8 = 0x06;
 /// Message type BYE, empty: the caller ends the session ([spec §3](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#3-messages-01)).
 pub const BYE: u8 = 0x07;
-/// Message type PROGRESS, 0.2 only: receiver progress (`n`, then `index`,
+/// Message type PROGRESS, 0.2 and 0.3: receiver progress (`n`, then `index`,
 /// `have` per item; [spec §7.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#71-new-message)).
 pub const PROGRESS: u8 = 0x08;
 /// Message type ERROR: `code`, `reason`; the sender closes the session
@@ -737,7 +737,7 @@ pub fn decode_custody(body: &[u8]) -> Result<Vec<(u64, CustodyStatus)>, WireErro
     Ok(out)
 }
 
-/// The framed PROGRESS message (0.2): per item, `(OFFER index, bytes the
+/// The framed PROGRESS message (0.2 and 0.3): per item, `(OFFER index, bytes the
 /// receiver now holds durably)` ([spec §7.1](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/ocp-draft.md#71-new-message)). Never custody.
 pub fn encode_progress(records: &[(u64, u64)]) -> Vec<u8> {
     let mut b = Vec::new();

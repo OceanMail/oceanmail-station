@@ -31,7 +31,10 @@ and fading run in real time; only the signal (and which neighbours a node
 counts as keyed, for the hangover rule above) arrives D later. Airtime is
 still counted when the station keys. A blackout silences what enters the
 channel during the window, which is the delayed signal. Default 0: no delay,
-and the simulator behaves exactly as before.
+and the simulator behaves exactly as before. At most MAX_ONE_WAY_DELAY_S
+(60 s, 3000 blocks; station #794): the gate runs use 2 and 10 s, and a much
+larger value would only hold a huge buffer of delayed blocks. A larger
+value, from the flag or the environment, is a usage error.
 
 Control: a line-oriented UNIX socket (--control) accepts
     blackout <a-b|all> <seconds>   feed silence into the link(s): the far end
@@ -61,6 +64,7 @@ HDR_SIM = 18
 HDR_STA = 11
 HANGOVER_BLOCKS = 10  # keep a link audible 200 ms after its source unkeys
 DELAY_ENV = "S0_ONE_WAY_DELAY_S"
+MAX_ONE_WAY_DELAY_S = 60.0  # station #794: see the header
 
 PROFILES = {
     # name: (watterson preset flag or None, No dB/Hz)
@@ -76,8 +80,8 @@ PROFILES = {
 
 def delay_blocks(delay_s):
     """Whole 20 ms blocks for an added one-way delay in seconds (rounded)."""
-    if delay_s < 0:
-        raise ValueError("one-way delay must be >= 0, got %r" % delay_s)
+    if not 0 <= delay_s <= MAX_ONE_WAY_DELAY_S:
+        raise ValueError("one-way delay must be 0..%g s, got %r" % (MAX_ONE_WAY_DELAY_S, delay_s))
     return int(round(delay_s * 1000.0 / BLOCK_MS))
 
 
@@ -398,8 +402,8 @@ def main():
     p.add_argument("--control", required=True)
     p.add_argument("--accept-timeout", type=float, default=60)
     p.add_argument("--one-way-delay-s", type=float, default=None,
-                   help="added fixed one-way delay in seconds, whole 20 ms blocks "
-                        "(default: $%s, else 0)" % DELAY_ENV)
+                   help="added fixed one-way delay in seconds, whole 20 ms blocks, "
+                        "at most %g (default: $%s, else 0)" % (MAX_ONE_WAY_DELAY_S, DELAY_ENV))
     a = p.parse_args()
     if a.one_way_delay_s is None:
         try:
@@ -408,6 +412,9 @@ def main():
             p.error("%s must be a number of seconds" % DELAY_ENV)
     if not math.isfinite(a.one_way_delay_s) or a.one_way_delay_s < 0:
         p.error("--one-way-delay-s must be a finite number >= 0")
+    if a.one_way_delay_s > MAX_ONE_WAY_DELAY_S:
+        p.error("--one-way-delay-s (or %s) must be at most %g s, got %g"
+                % (DELAY_ENV, MAX_ONE_WAY_DELAY_S, a.one_way_delay_s))
     sim = Sim(a)
     try:
         sim.run()
