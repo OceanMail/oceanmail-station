@@ -365,14 +365,14 @@ Without `--omail-lab-keys`, an offered object is refused with `CUSTODY 2`, as an
 
 1. **Verify.** `seal::open`, with its own order and reasons; then `dest` must be this Station.
 2. **The signer speaks for itself.** The signature proves which Station made the object, not that its `from` is true. So a Station's object must have a Grid `from` in its own name and a `msg_id` of its own. The Wharf's may carry anyone's, because Internet mail and copies of other Stations' mail come through it. Key `bddy` stands for `bddy.oceanmail.fyi` when this Station is `kslw.oceanmail.fyi`: the part after the first dot is shared.
-3. **Unpack** the body, under `MAX_MAIL_BYTES`. A decoder out of memory is retried, not set aside.
+3. **Unpack** the body, under `MAX_MAIL_BYTES`. A decoder out of memory is retried, not set aside. With so many recipients that the held file's first line (step 5) would pass 1 MiB, the longest that is read back, the reason is `too many recipients to hold`.
 4. **Policy.** The sender rule is that of the Postfix path, on `from`. A recipient (`to` and `cc`) is taken when it is in a local domain and has no `%` or `!`. The others are the Wharf's to serve, so they are not recorded as dropped, and `--accept-rcpt-domains` does not count: the object store passes nothing on. With no recipient here, the reason is `no recipient on this Station`. Accounts that have left are left out and recorded as on the Postfix path.
 5. **Hold.** The message goes to `SPOOL/objects/<message>-<fp>.msg`: one line of JSON (`fp`, `msg_id`, `signer`, `created`, `from`, `rcpts`), then the RFC 5322 message, in the clear, mode 0600 in a 0700 directory. The file is synced before it gets its name.
 
 `state/objects.jsonl` then gets one record, `held` (with `rcpts`) or `duplicate` (with `held_fp`), and `delivered/<fp>` marks the item done. After a crash between these steps the next pass finds the held file and records it.
 
 - **Duplicates** go by `msg_id` and recipient. The Wharf's copy of a message is another object with another fingerprint. A recipient who has the message already does not get it again; one who has not does, because a Bcc copy names only its own recipient and can reach the same boat as the `To` copy.
-- **`held` is not delivery.** The message is in no mailbox until slice 4 (#659) puts it there, and nothing shows it to anyone yet. Custody is unchanged: `CUSTODY 0` still means that the item as received is in `SPOOL/in`.
+- **`held` is not delivery.** The message is in no mailbox until slice 4 (#659) puts it there, and nothing shows it to anyone yet. Custody is unchanged: `CUSTODY 0` still means that the item as received is in `SPOOL/in`. So [inbound spool limits](#inbound-spool-limits) still count it, for the peers that sent it, while its held file is there, `delivered/<fp>` or not; a duplicate, with no held file, no longer counts.
 - **Evidence.** Unit tests in `object_store/tests.rs` and in `oceanmail-ocp.rs` (`omail_objects`, through `deliver_pending` with a fake `sendmail`). No radio, no simulator run: the lab sender is slice 5 (#660).
 
 ## Measurement (ADR-014 rule 6)

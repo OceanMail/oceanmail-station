@@ -343,3 +343,30 @@ fn the_keys_must_be_the_stations_own() {
     .unwrap_err();
     assert!(e.contains("bddy"), "{e}");
 }
+
+#[test]
+fn a_recipient_list_too_long_to_hold_is_refused() {
+    let lab = Lab::new();
+    let store = lab.store();
+    let cc = |n: usize| -> Vec<Address> {
+        (0..n)
+            .map(|i| Address::Internet(format!("reader{i:06}@a-long-example-domain.example")))
+            .collect()
+    };
+    // Just under the line: held, and read back whole.
+    let mut obj = mail();
+    obj.inner.cc = cc(20_000);
+    let v = store.verify(&lab.seal("bddy", "kslw", &obj)).unwrap();
+    assert!(
+        header_len(&Held::new(&"0".repeat(64), &v, v.rcpts.clone())) <= MAX_HEADER_BYTES as usize
+    );
+    store.hold(&"ab".repeat(16), &v, &v.rcpts).unwrap();
+    let (held, message) = read_held(&store.list().unwrap()[0]).unwrap();
+    assert_eq!((held.rcpts, message), (v.rcpts, MSG.to_vec()));
+    // Over it: refused, for good.
+    obj.inner.cc = cc(30_000);
+    let e = store.verify(&lab.seal("bddy", "kslw", &obj)).unwrap_err();
+    assert!(matches!(e, Refusal::TooManyRecipients(n) if n > MAX_HEADER_BYTES as usize));
+    assert!(!e.retry());
+    assert!(e.to_string().contains("too many recipients"));
+}

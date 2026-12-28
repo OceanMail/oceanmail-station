@@ -97,6 +97,9 @@ pub enum Refusal {
     },
     /// The body does not unpack, or is over the cap.
     Body(OmailError),
+    /// So many recipients that the first line of its held file would be
+    /// longer than [`read_held`] reads back: this many bytes.
+    TooManyRecipients(usize),
 }
 
 impl Refusal {
@@ -117,6 +120,11 @@ impl fmt::Display for Refusal {
                 value,
             } => write!(f, "OMail object: {signer} may not sign {field} {value:?}"),
             Refusal::Body(e) => write!(f, "OMail object body: {e}"),
+            Refusal::TooManyRecipients(n) => write!(
+                f,
+                "OMail object: too many recipients to hold ({n} bytes of held header, \
+                 at most {MAX_HEADER_BYTES})"
+            ),
         }
     }
 }
@@ -256,14 +264,21 @@ impl ObjectStore {
             .filter(|r| seen.insert(r.to_ascii_lowercase()))
             .map(str::to_string)
             .collect();
-        Ok(Verified {
+        let mail = Verified {
             msg_id,
             signer,
             created: inner.created,
             from: text(&inner.from).to_string(),
             rcpts,
             message,
-        })
+        };
+        // A held file names some of these recipients, never more, so if the
+        // header naming all of them fits, every held header does.
+        let longest = header_len(&Held::new(&"0".repeat(64), &mail, mail.rcpts.clone()));
+        if longest > MAX_HEADER_BYTES as usize {
+            return Err(Refusal::TooManyRecipients(longest));
+        }
+        Ok(mail)
     }
 
     /// Keep `mail` for `rcpts`, those of its recipients that the caller's
@@ -298,16 +313,16 @@ impl ObjectStore {
             from_fps.sort();
             return Ok(Outcome::Duplicate(from_fps));
         }
-        let held = Held {
-            fp: fp.to_string(),
-            msg_id: mail.msg_id.clone(),
-            signer: mail.signer.clone(),
-            created: mail.created,
-            from: mail.from.clone(),
-            rcpts,
-        };
+        let held = Held::new(fp, mail, rcpts);
         let mut head = serde_json::to_vec(&held)?;
         head.push(b'\n');
+        if head.len() > MAX_HEADER_BYTES as usize {
+            // `verify` refuses such mail, so this is not reached.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "held header longer than it can be read back",
+            ));
+        }
         // One process writes here, so one name for the unfinished file is
         // enough, and what a crash leaves of it is written over.
         let tmp = self.dir.join(".new");
@@ -337,6 +352,23 @@ impl ObjectStore {
         found.sort();
         Ok(found)
     }
+
+    /// The fingerprints (hex) of the objects whose messages are held here,
+    /// read from the held file names.
+    pub fn held_fps(&self) -> io::Result<BTreeSet<String>> {
+        let mut fps = BTreeSet::new();
+        for path in self.list()? {
+            let fp = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.split_once('-'))
+                .map(|(_, fp)| fp);
+            if let Some(fp) = fp {
+                fps.insert(fp.to_string());
+            }
+        }
+        Ok(fps)
+    }
 }
 
 /// Read a held file back: who it is for, and the message.
@@ -352,6 +384,24 @@ pub fn read_held(path: &Path) -> io::Result<(Held, Vec<u8>)> {
 /// label.
 pub fn key_name(grid_name: &str) -> &str {
     grid_name.split('.').next().unwrap_or(grid_name)
+}
+
+impl Held {
+    fn new(fp: &str, mail: &Verified, rcpts: Vec<String>) -> Self {
+        Held {
+            fp: fp.to_string(),
+            msg_id: mail.msg_id.clone(),
+            signer: mail.signer.clone(),
+            created: mail.created,
+            from: mail.from.clone(),
+            rcpts,
+        }
+    }
+}
+
+/// The length of `held`'s first line, newline included.
+fn header_len(held: &Held) -> usize {
+    serde_json::to_vec(held).map_or(usize::MAX, |v| v.len() + 1)
 }
 
 fn read_header(r: &mut impl BufRead) -> io::Result<Held> {

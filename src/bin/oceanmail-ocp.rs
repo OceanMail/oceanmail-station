@@ -2502,6 +2502,16 @@ impl Spool {
         let Ok(entries) = fs::read_dir(self.delivered()) else {
             return 0; // nothing recorded yet
         };
+        // Station #658: an OMail object held in the object store is not
+        // handed over yet, marker or not, so its peers keep counting.
+        let in_objects = match self.objects.as_ref().map(ObjectStore::held_fps) {
+            None => BTreeSet::new(),
+            Some(Ok(fps)) => fps,
+            Some(Err(err)) => {
+                log("station", &format!("offer records kept: objects: {err}"));
+                return 0;
+            }
+        };
         let mut removed = 0usize;
         for e in entries.filter_map(|e| e.ok()) {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -2521,6 +2531,9 @@ impl Spool {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
                 Err(_) => None,
             };
+            if in_objects.contains(fp) {
+                continue;
+            }
             let delivered = self.delivered().join(fp).exists();
             if !delivered {
                 match (in_store(&format!("{fp}.part")), in_store(fp)) {
@@ -3254,6 +3267,13 @@ struct HeldItem {
 /// What `SPOOL/in` holds inbound, by fingerprint.
 fn held_inbound(spool: &Spool, store: &ItemStore) -> std::io::Result<HashMap<String, HeldItem>> {
     let mut held = HashMap::new();
+    // Station #658: an OMail object whose message is held in the object
+    // store has its `delivered/` marker, but is not handed over yet, so it
+    // still counts until its held file is gone.
+    let in_objects = match &spool.objects {
+        Some(objects) => objects.held_fps()?,
+        None => BTreeSet::new(),
+    };
     for entry in fs::read_dir(store.dir())? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -3267,7 +3287,7 @@ fn held_inbound(spool: &Spool, store: &ItemStore) -> std::io::Result<HashMap<Str
         if !entry.file_type()?.is_file() {
             continue;
         }
-        if !partial && spool.delivered().join(&fp).exists() {
+        if !partial && spool.delivered().join(&fp).exists() && !in_objects.contains(&fp) {
             continue; // handed to Postfix: no longer held for delivery
         }
         let len = entry.metadata()?.len();
@@ -10449,6 +10469,52 @@ mod inbound_limits_tests {
         // The resume of the partial adds nothing, even with the store full.
         assert!(Admission::new(&sp, &store, "P").admit(&entry(&big)));
         let _ = fs::remove_dir_all(&sp.root);
+    }
+
+    /// Station #658 review: an OMail object whose message is held in the
+    /// object store has its `delivered/` marker but is not handed over, so
+    /// it counts against the limits, for its peer, until its held file goes.
+    #[test]
+    fn a_held_omail_object_counts_until_its_held_file_goes() {
+        let (mut sp, store) = spool("heldobject", only(|l| l.total_items = 100));
+        let keys = OmailLabKeys::open(&sp.root.join("keys"), "kslw", LabMode::Lab).unwrap();
+        sp.objects = Some(
+            ObjectStore::open(&sp.root.join("objects"), "kslw.oceanmail.fyi", keys, None).unwrap(),
+        );
+        let (object, dup) = (data(10, 1), data(20, 2));
+        let adm = Admission::new(&sp, &store, "P");
+        for d in [&object, &dup] {
+            assert!(adm.admit(&entry(d)));
+        }
+        adm.finish("answered", true);
+        for d in [&object, &dup] {
+            let fp = fingerprint(d);
+            store.write(&fp, 0, d).unwrap();
+            store.finish(&fp, d.len() as u64).unwrap();
+            fs::write(sp.delivered().join(hex(&fp)), "").unwrap();
+        }
+        // `object` was held; `dup` was a duplicate, so nothing of it is.
+        let (o, d) = (hex(&fingerprint(&object)), hex(&fingerprint(&dup)));
+        let held_file = sp
+            .root
+            .join("objects")
+            .join(format!("{}-{o}.msg", "cd".repeat(16)));
+        fs::write(&held_file, "{}\n").unwrap();
+
+        assert_eq!(
+            sp.sweep_offer_metadata(&store),
+            1,
+            "only the duplicate's record"
+        );
+        let held = held_inbound(&sp, &store).unwrap();
+        assert_eq!(held.keys().collect::<Vec<_>>(), [&o]);
+        assert_eq!(held[&o].bytes, 10);
+        assert!(held[&o].peers.contains("P"));
+        assert!(!held.contains_key(&d));
+
+        fs::remove_file(&held_file).unwrap();
+        assert!(held_inbound(&sp, &store).unwrap().is_empty());
+        assert_eq!(sp.sweep_offer_metadata(&store), 1);
     }
 
     /// Station #574: an offer record goes once its item is handed to
