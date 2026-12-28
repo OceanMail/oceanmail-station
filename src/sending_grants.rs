@@ -128,7 +128,8 @@ pub fn normalize_address(value: &str) -> Option<String> {
 #[derive(Clone, Copy)]
 pub struct LocalAccounts<'a> {
     /// The Station's own mail domains ([`crate::submission::submission_local_domains`]).
-    /// Empty: no address is taken for an account's.
+    /// Empty (no `mail_domain` in `station.conf`): no address can be told
+    /// from an account's, so no grant is stored or honoured.
     pub domains: &'a BTreeSet<String>,
     /// Whether a login is an account outside the Station database; in
     /// service [`system_account`], as Dovecot's passdb is the system
@@ -139,6 +140,8 @@ pub struct LocalAccounts<'a> {
 /// Whether `login` is a system account (`getpwnam_r`). A lookup that fails
 /// for any reason but "no such user" answers `true`: the address is then
 /// taken for an account's, which refuses a grant rather than allows one.
+/// glibc answers "no such user" with 0 and no entry, so on Debian only a
+/// real NSS error takes that path; a test cannot produce one.
 pub fn system_account(login: &str) -> bool {
     let Ok(name) = CString::new(login) else {
         return false;
@@ -182,19 +185,38 @@ fn table_present(connection: &Connection, table: &str) -> rusqlite::Result<bool>
     )
 }
 
-/// The account that owns `address`, if it is one: `holder` itself, a
-/// system account, or an account the Station database names. Logins
-/// compare without case.
+/// The login part of an address as written: the local part up to the
+/// first `+`, case kept.
+fn written_login(address: &str) -> &str {
+    let local = address
+        .trim()
+        .rsplit_once('@')
+        .map_or("", |(local, _)| local);
+    local.split_once('+').map_or(local, |(login, _)| login)
+}
+
+/// The account that owns `address`, if it is one. Only an address in one
+/// of the local domains can be an account's: there it is `holder` itself,
+/// a system account, or an account the Station database names. The
+/// holder's login in another domain is not its account address, so it is
+/// not refused here. Logins compare without case in the database; system
+/// accounts are case-sensitive, so the login is looked up both lowercased
+/// and as `written` (the address as the admin or the sender gave it).
 fn owning_account(
     connection: &Connection,
     accounts: LocalAccounts<'_>,
     holder: &str,
     address: &str,
+    written: &str,
 ) -> rusqlite::Result<Option<String>> {
     let Some(login) = recipient_account(address, accounts.domains) else {
         return Ok(None);
     };
-    if login.eq_ignore_ascii_case(holder) || (accounts.system)(&login) {
+    let as_written = written_login(written);
+    if login.eq_ignore_ascii_case(holder)
+        || (accounts.system)(&login)
+        || (as_written != login && (accounts.system)(as_written))
+    {
         return Ok(Some(login));
     }
     for table in ACCOUNT_TABLES {
@@ -253,6 +275,9 @@ pub enum SenderGrantError {
     InvalidAddress,
     /// The address is a Station account's own (station #804).
     AccountAddress,
+    /// The Station has no mail domain, so an account's address cannot be
+    /// told apart: no grant is stored.
+    NoMailDomain,
     TooMany,
     Storage,
 }
@@ -280,21 +305,28 @@ pub fn set_sender_grants(
     if grants.len() > MAX_SENDER_GRANTS {
         return Err(SenderGrantError::TooMany);
     }
-    let mut normalized: Vec<SenderGrant> = Vec::with_capacity(grants.len());
+    let mut normalized: Vec<(SenderGrant, &str)> = Vec::with_capacity(grants.len());
     for grant in grants {
         let address = normalize_address(&grant.address).ok_or(SenderGrantError::InvalidAddress)?;
-        if normalized.iter().any(|g| g.address == address) {
+        if normalized.iter().any(|(g, _)| g.address == address) {
             return Err(SenderGrantError::InvalidAddress);
         }
-        normalized.push(SenderGrant {
-            kind: grant.kind,
-            address,
-        });
+        normalized.push((
+            SenderGrant {
+                kind: grant.kind,
+                address,
+            },
+            &grant.address,
+        ));
+    }
+    // Taking grants away is always allowed; adding one needs the domains.
+    if !normalized.is_empty() && accounts.domains.is_empty() {
+        return Err(SenderGrantError::NoMailDomain);
     }
     let mut connection = open(db)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for grant in &normalized {
-        if owning_account(&tx, accounts, account_id, &grant.address)?.is_some() {
+    for (grant, written) in &normalized {
+        if owning_account(&tx, accounts, account_id, &grant.address, written)?.is_some() {
             return Err(SenderGrantError::AccountAddress);
         }
     }
@@ -302,7 +334,7 @@ pub fn set_sender_grants(
         "DELETE FROM account_sender_grants WHERE account_id = ?1",
         params![account_id],
     )?;
-    for grant in &normalized {
+    for (grant, _) in &normalized {
         tx.execute(
             "INSERT INTO account_sender_grants(account_id, address, kind, granted_by, granted_at_unix)\n\
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -319,6 +351,7 @@ pub fn set_sender_grants(
 /// table has no grants. A sender that does not parse, or a grant of a kind
 /// this Station does not know, is never granted; nor is a Station
 /// account's own address, should such a row be stored (station #804).
+/// With no local domain nothing is granted: Postfix's login check decides.
 pub fn sender_granted(
     db: &Path,
     accounts: LocalAccounts<'_>,
@@ -328,7 +361,7 @@ pub fn sender_granted(
     let Some(address) = normalize_address(sender) else {
         return Ok(false);
     };
-    if !valid_account_id(login) {
+    if !valid_account_id(login) || accounts.domains.is_empty() {
         return Ok(false);
     }
     let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -350,7 +383,7 @@ pub fn sender_granted(
     if kind.as_deref().and_then(SenderKind::parse).is_none() {
         return Ok(false);
     }
-    Ok(owning_account(&connection, accounts, login, &address)?.is_none())
+    Ok(owning_account(&connection, accounts, login, &address, sender)?.is_none())
 }
 
 #[derive(Clone)]
@@ -449,6 +482,9 @@ async fn replace(
             | SenderGrantError::AccountAddress
             | SenderGrantError::TooMany,
         )) => error(StatusCode::BAD_REQUEST, "invalid_senders"),
+        Ok(Err(SenderGrantError::NoMailDomain)) => {
+            error(StatusCode::SERVICE_UNAVAILABLE, "no_mail_domain")
+        }
         _ => error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     }
 }

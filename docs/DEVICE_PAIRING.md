@@ -143,9 +143,13 @@ Its `approve` gives the pairing defaults and each permission named;
   which `reject_sender_login_mismatch` already lets send as it. The API
   refuses such a grant with `400 invalid_senders`, the account's own address
   included (it needs none), and a stored one grants nothing at submission.
-  An account is a system account (Dovecot's passdb through PAM, the default)
-  or a login the Station database names: a device's account grant, a
-  departure, a sender grant or a recorded submission.
+  An account is a system account (Dovecot's passdb through PAM, the default,
+  looked up as written and in lower case) or a login the Station database
+  names: a device's account grant, a departure, a sender grant or a
+  recorded submission. Without a `mail_domain` no address can be told from
+  an account's, so sender grants are off: `PUT` with any grant answers
+  `503 no_mail_domain` (`[]` still takes grants away), a stored grant
+  grants nothing, and the Station says so in its start-up log.
 - Devices approved before station #770 got their mail and views from their
   account grants alone. They get `personal_mail` and `own_dashboard` once,
   when the database is opened, so nothing they had is lost.

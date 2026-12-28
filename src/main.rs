@@ -148,6 +148,12 @@ async fn main() -> Result<(), AnyError> {
         .ok()
         .map(|text| oceanmail_station::submission::submission_local_domains(&text))
         .unwrap_or_default();
+    if local_domains.is_empty() {
+        eprintln!(
+            "sender grants: off: no mail_domain in {conf}, so an account's own address \
+             cannot be told apart; the senders API stores none and none is honoured"
+        );
+    }
 
     // ADR-013 §5: Postfix policy service recording the SMTP AUTH account of
     // each submitted message. Unix socket, Postfix uid only; always DUNNO.

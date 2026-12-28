@@ -549,3 +549,144 @@ fn the_system_lookup_finds_real_accounts_only() {
     assert!(!system_account("no-such-oceanmail-login-804"));
     assert!(!system_account("nul\0inside"));
 }
+
+/// #848 review (Gaeta): each table the Station database names accounts
+/// in counts alone, for the store and at submission.
+#[test]
+fn every_account_table_names_an_account() {
+    for table in ACCOUNT_TABLES {
+        let (root, db) = temp_db();
+        let connection = Connection::open(&db).unwrap();
+        initialize_sending_grant_schema(&connection).unwrap();
+        crate::account_grants::initialize_account_grant_schema(&connection).unwrap();
+        crate::submission::initialize_submission_schema(&connection).unwrap();
+        let row = match table {
+            "account_sender_grants" => {
+                "INSERT INTO account_sender_grants VALUES ('Dave', 'ship@b.test', 'vessel', 'x', 1)"
+            }
+            "device_account_grants" => {
+                "INSERT INTO device_account_grants VALUES ('dev-dave', 'Dave', '[]', 1)"
+            }
+            "account_departures" => {
+                "INSERT INTO account_departures VALUES ('Dave', 100, 7, NULL, 'admin', 1)"
+            }
+            "observed_submission_accounts" => {
+                "INSERT INTO observed_submission_accounts(queue_id, account_id, sasl_method, observed_at_unix) VALUES ('4ABC', 'Dave', 'PLAIN', 1)"
+            }
+            other => panic!("no case for {other}"),
+        };
+        connection.execute(row, []).unwrap();
+        assert_eq!(
+            set_sender_grants(
+                &db,
+                here(),
+                "alice",
+                &[grant(SenderKind::Role, "dave@b.test")],
+                "admin",
+                10
+            ),
+            Err(SenderGrantError::AccountAddress),
+            "{table}"
+        );
+        connection
+            .execute(
+                "INSERT INTO account_sender_grants VALUES ('alice', 'dave@b.test', 'role', 'x', 1)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            !sender_granted(&db, here(), "alice", "dave@b.test").unwrap(),
+            "{table}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+/// #848 review (Cally): system accounts are case-sensitive, so a login is
+/// looked up as written as well as lowercased.
+#[test]
+fn a_system_account_is_found_in_the_case_written() {
+    let (root, db) = temp_db();
+    let upper = LocalAccounts {
+        domains: b_test(),
+        system: |login| login == "Alice",
+    };
+    assert_eq!(
+        set_sender_grants(
+            &db,
+            upper,
+            "bob",
+            &[grant(SenderKind::Role, "Alice+x@b.test")],
+            "admin",
+            10
+        ),
+        Err(SenderGrantError::AccountAddress)
+    );
+    // Stored lowercased (by hand, or before): sent as `Alice@`, refused.
+    set_sender_grants(&db, here(), "bob", &[], "admin", 10).unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO account_sender_grants VALUES ('bob', 'alice@b.test', 'role', 'x', 1)",
+            [],
+        )
+        .unwrap();
+    assert!(!sender_granted(&db, upper, "bob", "Alice@b.test").unwrap());
+    let _ = fs::remove_dir_all(root);
+}
+
+/// #848 review (Cally): without a mail domain an account's address cannot
+/// be told apart, so the senders API stores no grant and none is honoured.
+#[tokio::test]
+async fn no_mail_domain_turns_sender_grants_off() {
+    let (root, db) = temp_db();
+    let none = BTreeSet::new();
+    let off = LocalAccounts {
+        domains: &none,
+        system: no_system_account,
+    };
+    assert_eq!(
+        set_sender_grants(
+            &db,
+            off,
+            "alice",
+            &[grant(SenderKind::Vessel, "ship@b.test")],
+            "admin",
+            10
+        ),
+        Err(SenderGrantError::NoMailDomain)
+    );
+    // Taking grants away still works.
+    set_sender_grants(&db, off, "alice", &[], "admin", 10).unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO account_sender_grants VALUES ('alice', 'bob@b.test', 'role', 'x', 1)",
+            [],
+        )
+        .unwrap();
+    assert!(sender_granted(&db, here(), "alice", "bob@b.test").unwrap());
+    assert!(!sender_granted(&db, off, "alice", "bob@b.test").unwrap());
+    assert_eq!(
+        decide_for(&db, &none, &sender_check("alice", "bob@b.test"), 20),
+        PolicyDecision::Dunno
+    );
+
+    let (mut state, dir) = admin_state(&db);
+    state.local_domains = Arc::new(BTreeSet::new());
+    let value = json!({"senders": [{"kind": "vessel", "address": "ship@b.test"}]});
+    let (status, value) = body(
+        replace(
+            State(state),
+            ApiPath("alice".to_string()),
+            bearer('a'),
+            Ok(Json(serde_json::from_value(value).unwrap())),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(value, json!({"error": "no_mail_domain"}));
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(root);
+}
