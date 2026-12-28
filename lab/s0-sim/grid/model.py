@@ -68,27 +68,14 @@ class Channel:
         ends = [g[1] for g in self.near(t - T_FRAME_S, t + T_FRAME_S) if g[2] == node and g[0] < t + T_FRAME_S and t < g[1]]
         return max(ends) if ends else None
 
-    def send_time(self, node, t):
-        """When Mercury actually keys a frame asked for at t: after the
-        Station's own frames (its queue), then after the clear-channel
-        wait, which starts once the frame is next in its queue."""
-        t_ask = t
-        while True:
-            o = self.own_busy(node, t)
-            if o is not None:
-                t = t_ask = o
-                continue
-            b = self.busy_for(node, t)
-            if b is None or t - t_ask >= MAX_WAIT_S - 1e-9:  # float: t_ask + MAX_WAIT_S - t_ask
-                return t
-            t = min(b + 0.2, t_ask + MAX_WAIT_S)
-
     def next_try(self, node, t_ask, t):
-        """One step of send_time, for event loops that key at the time a
-        frame starts: None if `node` keys at t (asked at t_ask), else
-        (when to look again, the ask time then). Looking again at that
-        event sees frames keyed in between, which send_time, deciding
-        the start ahead of time, cannot."""
+        """When Mercury actually keys a frame: after the Station's own
+        frames (its queue), then after the clear-channel wait, which starts
+        once the frame is next in its queue. One step, for an event loop
+        that keys at the time a frame starts: None if `node` keys at t
+        (asked at t_ask), else (when to look again, the ask time then).
+        Looking again at that event sees the frames keyed in between; a
+        start decided ahead of time would miss them."""
         o = self.own_busy(node, t)
         if o is not None:
             return o, o
@@ -128,26 +115,48 @@ class Channel:
 
 def answers(n, profile, seed, window=None, limit=600.0):
     """answers.py's protocol: query, answers in random slots of a window,
-    re-query with the bitmap until all are heard or `limit`."""
+    re-query with the bitmap until all are heard or `limit`. Keying,
+    carrier sense and reception run on one clock, as in hidden()."""
     rng = random.Random(seed)
     ch = Channel(rng, P_DECODE[profile])
     window = window or max(2, n)
-    heard, t, rounds = {}, 0.0, 0
-    while len(heard) < n and t < limit:
-        q = ch.key("q0", ch.send_time("q0", t), "Q")
-        asks = []
-        for i in range(1, n + 1):
-            if i in heard or not ch.decoded(q, i):
+    heard, rounds = {}, 0
+    ev = []
+    seq = iter(range(10 ** 9))
+    def push(t, kind, who, f=None):
+        heapq.heappush(ev, (t, next(seq), kind, who, f))
+    push(0.0, "Q?", "q0")
+    while ev:
+        t, _, kind, who, f = heapq.heappop(ev)
+        if kind == "Q?":
+            # the first query, or the next one if answers are missing
+            if len(heard) == n or t >= limit:
+                break
+            rounds += 1
+            push(t, "T", who, ("Q", t))
+        elif kind == "T":
+            # a keying attempt: sense the channel now, key or look again
+            what, t_ask = f
+            step = ch.next_try(who, t_ask, t)
+            if step is not None:
+                push(step[0], "T", who, (what, step[1]))
                 continue
-            asks.append((q[1] + rng.randrange(window) * SLOT_S + rng.uniform(0, 0.4), i))
-        frames = []
-        for ta, i in sorted(asks):
-            frames.append(ch.key(i, ch.send_time(i, ta), "A"))
-        for f in frames:
-            if f[1] <= limit and ch.decoded(f, "q0"):
-                heard.setdefault(f[2], f[1])
-        t = q[0] + 5 + window * SLOT_S + 8
-        rounds += 1
+            fr = ch.key(who, t, what)
+            if what == "Q":
+                push(fr[1], "Qrx", who, (fr, frozenset(heard)))
+                push(t + 5 + window * SLOT_S + 8, "Q?", who)
+            else:
+                push(fr[1], "Arx", who, fr)
+        elif kind == "Qrx":
+            # Stations missing from the query's bitmap answer
+            q, bitmap = f
+            for i in range(1, n + 1):
+                if i not in bitmap and ch.decoded(q, i):
+                    ta = q[1] + rng.randrange(window) * SLOT_S + rng.uniform(0, 0.4)
+                    push(ta, "T", i, ("A", ta))
+        elif kind == "Arx":
+            if t <= limit and ch.decoded(f, "q0"):
+                heard.setdefault(who, t)
     return summary(n, heard, rounds, ch, limit)
 
 
@@ -169,7 +178,8 @@ def summary(n, heard, rounds, ch, horizon):
 def discovery(n, profile, seed, mode, period, run_after=600.0):
     """discovery.py's protocol: n Stations beacon every `period` (+-10 %),
     a new Station joins after one period; passive listens, active also
-    queries as in answers()."""
+    queries as in answers(). Keying, carrier sense and reception run on
+    one clock, as in hidden()."""
     rng = random.Random(seed)
     ch = Channel(rng, P_DECODE[profile])
     end = period + run_after
@@ -194,7 +204,7 @@ def discovery(n, profile, seed, mode, period, run_after=600.0):
                 known[f[2]] = f[1] - join
 
     while ev:
-        t, _, who, kind, qf = heapq.heappop(ev)
+        t, _, who, kind, qf = heapq.heappop(ev)  # qf: the query's frame, or the time a waiting frame was asked for
         if t >= end:
             break
         if kind == "Q?":
@@ -210,7 +220,13 @@ def discovery(n, profile, seed, mode, period, run_after=600.0):
                 if i not in known and ch.decoded(qf, i):
                     push(qf[1] + rng.randrange(window) * SLOT_S + rng.uniform(0, 0.4), i, "A")
             continue
-        f = ch.key(who, ch.send_time(who, t), kind)
+        # a keying attempt: sense the channel now, key or look again
+        t_ask = t if qf is None else qf
+        step = ch.next_try(who, t_ask, t)
+        if step is not None:
+            push(step[0], who, kind, step[1])
+            continue
+        f = ch.key(who, t, kind)
         if kind == "Q":
             push(f[1], "j0", "Qrx", f)
             push(f[0] + 5 + window * SLOT_S + 8, "j0", "Q?")

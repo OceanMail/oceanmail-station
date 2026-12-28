@@ -8,7 +8,7 @@ Results labelled **MODEL** come from `model.py`, not from Mercury. Everything el
 
 | Limit | 5 | 10 | 20 | 40 | Verdict |
 |---|---|---|---|---|---|
-| A new Station knows 95 % of those in range within 10 min (active query) | pass | pass | pass | good: 86 % of runs; poor: 44 % of runs | **FAIL at 40** (MODEL) |
+| A new Station knows 95 % of those in range within 10 min (active query) | pass | pass | pass | good: 84 % of runs; poor: 44 % of runs | **FAIL at 40** (MODEL) |
 | 95 % of 40 answers heard within 10 min | pass | pass | pass | good: 86.5 % of runs; poor: 34.5 % of runs | **FAIL at 40** (MODEL) |
 | Grid messages use ≤ 10 % of airtime at 40 | – | – | – | presence every 600 s: 24.7 %; every 1500 s: 9.9 % plus 4 to 5 % per join | **FAIL** when combined with the discovery limit |
 | 99 % delivery with retries when Stations are hidden | (by hidden senders, not Stations; see AC 4) | | | | **FAIL at 3+ hidden senders** (MODEL, and 1 kept Mercury run) |
@@ -35,7 +35,7 @@ A new Station joins after one presence period and either only listens (passive) 
 
 | MODEL, share of runs meeting the limit | 5 | 10 | 20 | 40 |
 |---|---|---|---|---|
-| active, presence every 1500 s, good | 100 % | 100 % | 100 % | 86 % |
+| active, presence every 1500 s, good | 100 % | 100 % | 100 % | 84 % |
 | active, presence every 1500 s, poor | 100 % | 100 % | 98 % | 44 % |
 | passive, presence every 600 s, good | 90 % | 68 % | 56 % | 14 % |
 | passive, presence every 600 s, poor | 42 % | 26 % | 18 % | 0 % |
@@ -140,7 +140,7 @@ Addressed-only fails limits 1 to 3 at 40 by a wide margin. It can't find a Stati
 - **One channel, one hop.** Every Station shares one frequency and either hears another or doesn't. There is no band choice, no propagation that changes over the day, no partial hearing, no multi-hop and no relay.
 - **Other users of the channel.** The simulator has no other traffic, no QRM and no non-Mercury stations. Real overhead and collisions will be higher.
 - **Real radios.** No PTT delay, no AGC, no radio turnaround, no frequency error.
-- **Size.** Mercury ran with up to 5 Stations on this 4-core host, paced slower than real time (`GRID_SPEED` 0.5, reruns 0.4). 10, 20 and 40 Stations are MODEL only. The model is fitted to Mercury in three places: frame time 3.7 s, decode probability (good 1.0, poor 0.9) and capture (0.23 when two frames overlap, fitted to the 2-sender hidden runs). At poor it is more optimistic than Mercury without retries (3 senders: MODEL 10 %, Mercury 0 to 2 %) and less optimistic with them (2 senders: MODEL 96.6 %, Mercury 100 %). Each Station's frames are sent one after another, and a receiver decides on a frame only at its end, once every frame overlapping it is placed (hidden senders' sends, timeouts, carrier sense and receipts run on one clock, and a Station senses the channel when it would key).
+- **Size.** Mercury ran with up to 5 Stations on this 4-core host, paced slower than real time (`GRID_SPEED` 0.5, reruns 0.4). 10, 20 and 40 Stations are MODEL only. The model is fitted to Mercury in three places: frame time 3.7 s, decode probability (good 1.0, poor 0.9) and capture (0.23 when two frames overlap, fitted to the 2-sender hidden runs). At poor it is more optimistic than Mercury without retries (3 senders: MODEL 10 %, Mercury 0 to 2 %) and less optimistic with them (2 senders: MODEL 96.6 %, Mercury 100 %). Each Station's frames are sent one after another, and a receiver decides on a frame only at its end, once every frame overlapping it is placed (in every test, sends, timeouts, carrier sense and reception run on one clock, and a Station senses the channel when it would key).
 - **Late blocks.** SIM-5 discards a run with late blocks, and so does every table here. The first runs that fell behind are in `results/mercury-*.jsonl` with their counts. Their reruns at a slower pace are in `results/mercury-*-rerun.jsonl`. The capture value was fitted to the 2-sender runs before any were left out. The one kept 2-sender run without retries (good, 23.3 %) is close to the MODEL's 25 %.
 - **Small samples.** 15 messages per sender per Mercury run, 2 seeds. One lost message is 2.2 % at 3 senders.
 
