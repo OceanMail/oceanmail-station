@@ -222,6 +222,10 @@ pub enum NoKey {
     Expired,
     /// Two different records with the newest serial. Neither is trusted.
     Conflict,
+    /// A stored record of this Station under this directory key no longer
+    /// checks out, and it may be the newest. What the directory said is
+    /// unknown, so no key, until a higher serial comes.
+    Damaged,
 }
 
 impl fmt::Display for NoKey {
@@ -232,6 +236,7 @@ impl fmt::Display for NoKey {
             Self::NotYetValid => "the Station's key is not valid yet",
             Self::Expired => "the Station's key has expired",
             Self::Conflict => "two different key records with one serial: the directory is broken or its key is misused",
+            Self::Damaged => "a stored key record no longer checks out: the Station database was changed",
         })
     }
 }
@@ -276,6 +281,25 @@ struct Held {
     content: Content,
 }
 
+/// What [`KeyDirectory::newest`] found for one call sign.
+struct Newest {
+    /// The records with the highest serial that check out: none, one, or
+    /// more than one when they conflict.
+    held: Vec<Held>,
+    /// The highest stored serial of a row under this directory key that
+    /// does not check out, if it is not below `held`'s. Such a row may be a
+    /// newer record, or one of a conflict, so it is not left out quietly.
+    damaged: Option<i64>,
+}
+
+impl Newest {
+    /// The serial a new record must pass.
+    fn serial(&self) -> i64 {
+        let held = self.held.first().map_or(0, |h| h.serial);
+        self.damaged.map_or(held, |d| d.max(held))
+    }
+}
+
 impl KeyDirectory {
     pub fn new(key: DirectoryKey) -> Self {
         Self { key }
@@ -299,12 +323,15 @@ impl KeyDirectory {
                     continue;
                 }
             };
-            let held = self.newest(&tx, &new.call_sign)?;
-            let serial = held.first().map_or(0, |h| h.serial);
-            // Two rows are the conflict; a third would say nothing more.
+            let newest = self.newest(&tx, &new.call_sign)?;
+            let (held, serial) = (&newest.held, newest.serial());
+            // Two rows are the conflict; a third would say nothing more. A
+            // damaged row with this serial counts as one of the two.
+            let rows = held.iter().filter(|h| h.serial == serial).count()
+                + usize::from(newest.damaged == Some(serial));
             if new.serial < serial
                 || (new.serial == serial
-                    && (held.len() > 1 || held.iter().any(|h| h.record == signed.record)))
+                    && (rows > 1 || held.iter().any(|h| h.record == signed.record)))
             {
                 added.nothing_new += 1;
                 continue;
@@ -353,7 +380,10 @@ impl KeyDirectory {
         call_sign: &str,
         now: i64,
     ) -> rusqlite::Result<Result<SealingKey, NoKey>> {
-        let mut held = self.newest(connection, call_sign)?;
+        let Newest { mut held, damaged } = self.newest(connection, call_sign)?;
+        if damaged.is_some() {
+            return Ok(Err(NoKey::Damaged));
+        }
         Ok(match (held.pop(), held.is_empty()) {
             (None, _) => Err(NoKey::Unknown),
             (Some(_), false) => Err(NoKey::Conflict),
@@ -366,36 +396,48 @@ impl KeyDirectory {
         })
     }
 
-    /// The stored records with the highest serial for `call_sign`: none, one,
-    /// or more than one when they conflict. A row that does not check out
-    /// under this directory key does not count.
-    fn newest(&self, connection: &Connection, call_sign: &str) -> rusqlite::Result<Vec<Held>> {
+    /// The stored records with the highest serial for `call_sign`. A row
+    /// of another directory key does not count: after the key changed, its
+    /// records say nothing. A row under this key that does not check out (a
+    /// changed signature, record or call sign) is reported by its stored
+    /// serial, so it cannot quietly end a conflict or let an older key back.
+    fn newest(&self, connection: &Connection, call_sign: &str) -> rusqlite::Result<Newest> {
         let mut statement = connection.prepare_cached(
-            "SELECT record, signature, directory_key_id FROM station_key_record \
+            "SELECT record, signature, directory_key_id, serial FROM station_key_record \
              WHERE call_sign = ?1",
         )?;
         let rows = statement.query_map([call_sign], |row| {
-            Ok(SignedRecord {
-                record: row.get(0)?,
-                signature: row.get(1)?,
-                directory_key_id: row.get(2)?,
-            })
+            Ok((
+                SignedRecord {
+                    record: row.get(0)?,
+                    signature: row.get(1)?,
+                    directory_key_id: row.get(2)?,
+                },
+                row.get::<_, i64>(3)?,
+            ))
         })?;
         let mut held = Vec::new();
+        let mut damaged = None;
         for row in rows {
-            let signed = row?;
+            let (signed, serial) = row?;
             match signed.verify(&self.key) {
-                Ok(checked) if checked.call_sign == call_sign => held.push(Held {
-                    serial: checked.serial,
-                    record: signed.record,
-                    content: checked.content,
-                }),
-                _ => {}
+                Ok(checked) if checked.call_sign == call_sign && checked.serial == serial => held
+                    .push(Held {
+                        serial: checked.serial,
+                        record: signed.record,
+                        content: checked.content,
+                    }),
+                Err(BadRecord::OtherDirectoryKey) => {}
+                // Under this key (`verify` checks the key id first).
+                _ => damaged = damaged.max(Some(serial)),
             }
         }
         let highest = held.iter().map(|h| h.serial).max();
         held.retain(|h| Some(h.serial) == highest);
-        Ok(held)
+        Ok(Newest {
+            damaged: damaged.filter(|d| highest.is_none_or(|h| *d >= h)),
+            held,
+        })
     }
 }
 

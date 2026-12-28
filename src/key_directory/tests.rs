@@ -302,10 +302,11 @@ fn records_survive_a_restart_but_not_a_changed_row_or_directory_key() {
     };
     assert_eq!(key(&db, &old, "wdx1"), Ok(1));
 
-    // A row moved to another call sign is not that Station's key.
+    // A row moved to another call sign is not that Station's key, and what
+    // that Station's newest record is can't be known.
     db.execute("UPDATE station_key_record SET call_sign = 'wdx2'", [])
         .unwrap();
-    assert_eq!(key(&db, &old, "wdx2"), Err(NoKey::Unknown));
+    assert_eq!(key(&db, &old, "wdx2"), Err(NoKey::Damaged));
     db.execute("UPDATE station_key_record SET call_sign = 'wdx1'", [])
         .unwrap();
 
@@ -319,8 +320,73 @@ fn records_survive_a_restart_but_not_a_changed_row_or_directory_key() {
 
     db.execute("UPDATE station_key_record SET signature = 'AAAA'", [])
         .unwrap();
-    assert_eq!(key(&db, &new, "wdx1"), Err(NoKey::Unknown));
+    assert_eq!(key(&db, &new, "wdx1"), Err(NoKey::Damaged));
     let _ = std::fs::remove_file(path);
+}
+
+/// Codex on #832: a damaged row does not quietly end a conflict, does not
+/// let an older record back, and does not keep a higher serial out.
+#[test]
+fn a_damaged_row_gives_no_key_until_a_higher_serial() {
+    let (signs, mut db) = (Signs::new(1), database());
+    let directory = KeyDirectory::new(signs.key());
+    let record = |serial, key| signs.sign(&signs.record("wdx1", serial, key));
+    let key = |db: &Connection| {
+        directory
+            .sealing_key(db, "wdx1", NOW)
+            .unwrap()
+            .map(|k| k.public[0])
+    };
+    let damage = |db: &Connection, key: u8| {
+        let changed = db
+            .execute(
+                "UPDATE station_key_record SET signature = 'AAAA' WHERE record = ?1",
+                [record(2, key).record],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+
+    // One row of a conflict damaged: still no key.
+    directory
+        .add(&mut db, &[record(2, 2), record(2, 3)], NOW)
+        .unwrap();
+    assert_eq!(key(&db), Err(NoKey::Conflict));
+    damage(&db, 3);
+    assert_eq!(key(&db), Err(NoKey::Damaged));
+    // Nor does the same serial again end it.
+    let added = directory.add(&mut db, &[record(2, 2)], NOW).unwrap();
+    assert_eq!(added.nothing_new, 1);
+    assert_eq!(key(&db), Err(NoKey::Damaged));
+
+    // The newest record damaged: the older one does not step in.
+    let mut db = database();
+    directory.add(&mut db, &[record(1, 1)], NOW).unwrap();
+    db.execute(
+        "INSERT INTO station_key_record SELECT call_sign, 2, ?1, signature, \
+         directory_key_id, received_at_unix FROM station_key_record",
+        [record(2, 2).record],
+    )
+    .unwrap();
+    damage(&db, 2);
+    assert_eq!(key(&db), Err(NoKey::Damaged));
+    // Only a higher serial gives a key again.
+    let added = directory.add(&mut db, &[record(2, 4)], NOW).unwrap();
+    assert_eq!(added.conflicts, ["wdx1"]);
+    assert_eq!(key(&db), Err(NoKey::Damaged));
+    directory.add(&mut db, &[record(3, 5)], NOW).unwrap();
+    assert_eq!(key(&db), Ok(5));
+
+    // A damaged row below the newest one changes nothing: the damaged row
+    // of the old conflict (serial 2) is still there, and one more at 1.
+    db.execute(
+        "INSERT INTO station_key_record SELECT call_sign, 1, 'AAAA', signature, \
+         directory_key_id, received_at_unix FROM station_key_record WHERE serial = 3",
+        [],
+    )
+    .unwrap();
+    assert_eq!(rows(&db), 4);
+    assert_eq!(key(&db), Ok(5));
 }
 
 #[test]
