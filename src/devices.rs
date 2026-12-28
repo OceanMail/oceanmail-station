@@ -17,6 +17,11 @@
 //!   the admin names it. A device not approved in time is removed.
 //! - The Station's own display (the loopback listener, no sign-in) can make
 //!   codes, as can an admin device or the console.
+//! - What an approved pairing gets (ADR-013 owner amendment D, station
+//!   #770): [`DEFAULT_PAIRING_PERMISSIONS`], mail and the dashboard views of
+//!   the accounts signed in on it, are ticked in advance when an admin
+//!   approves it. Vessel-wide views and `station_admin` only when the admin
+//!   ticks them. The admin can untick a default then or later.
 
 use crate::auth::{private_response, AuthError, LabAuth, RequestContext, StationPermission};
 use crate::pairing_pake as pake;
@@ -39,6 +44,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 use subtle::ConstantTimeEq;
+
+/// What an admin's approval gives a pairing unless the admin unticks it
+/// (ADR-013 owner amendment D, station #770): mail on the accounts signed
+/// in on the device, and those accounts' dashboard views. Never a
+/// vessel-wide view or `station_admin`.
+pub const DEFAULT_PAIRING_PERMISSIONS: [StationPermission; 2] = [
+    StationPermission::PersonalMail,
+    StationPermission::OwnDashboard,
+];
 
 pub const ACCESS_TOKEN_SECONDS: i64 = 3600;
 /// Default lifetime of a pairing code (`OCEANMAIL_PAIRING_CODE_SECONDS`).
@@ -87,7 +101,8 @@ pub fn initialize_device_schema(connection: &Connection) -> rusqlite::Result<()>
              paired_at_unix INTEGER NOT NULL,\n\
              revoked_at_unix INTEGER,\n\
              approved_at_unix INTEGER,\n\
-             requested_permissions_json TEXT NOT NULL DEFAULT '[]'\n\
+             requested_permissions_json TEXT NOT NULL DEFAULT '[]',\n\
+             pairing_defaults_v1 INTEGER\n\
          );\n\
          CREATE TABLE IF NOT EXISTS device_pairing_codes (\n\
              pairing_id TEXT PRIMARY KEY NOT NULL,\n\
@@ -142,6 +157,22 @@ pub fn initialize_device_schema(connection: &Connection) -> rusqlite::Result<()>
          ALTER TABLE device_pairing_codes ADD COLUMN slot TEXT NOT NULL DEFAULT '';\n\
          UPDATE device_pairing_codes SET code_w = '',\n\
          expires_at_unix = MIN(expires_at_unix, created_at_unix);",
+    )?;
+    // Station #770: before it, an approved device's account grants
+    // authorized mail and the account's views by themselves. Such a device
+    // keeps them: it gets the pairing defaults once. The column only marks
+    // that this was done.
+    add_column(
+        connection,
+        "paired_devices",
+        "pairing_defaults_v1",
+        "ALTER TABLE paired_devices ADD COLUMN pairing_defaults_v1 INTEGER;\n\
+         UPDATE paired_devices SET permissions_json = (\n\
+             SELECT json_group_array(value) FROM (\n\
+                 SELECT value FROM json_each(paired_devices.permissions_json)\n\
+                 UNION SELECT 'personal_mail' UNION SELECT 'own_dashboard'))\n\
+         WHERE approved_at_unix IS NOT NULL AND json_valid(permissions_json)\n\
+           AND json_type(permissions_json) = 'array';",
     )
 }
 
@@ -923,6 +954,8 @@ pub fn list_waiting_devices(
                 "device_id": device.device_id,
                 "label": device.label,
                 "requested_permissions": device.requested_permissions,
+                // Ticked in advance on the approval screen (station #770).
+                "default_permissions": DEFAULT_PAIRING_PERMISSIONS,
                 "paired_at_unix": device.paired_at_unix,
                 "removed_at_unix": device.paired_at_unix + limits.waiting_seconds,
                 "key_fingerprint": key_fingerprint(&device.public_key_hex),
@@ -934,6 +967,8 @@ pub fn list_waiting_devices(
 
 /// Approve a waiting device with the permissions the admin set. These need
 /// not match the request: `station_admin` is given only when named here.
+/// An approval that names none gives [`DEFAULT_PAIRING_PERMISSIONS`] (see
+/// the `approve` route); an empty list gives nothing.
 /// False if the device is not waiting (unknown, approved, revoked or past
 /// its waiting time).
 pub fn approve_device(
@@ -1962,6 +1997,15 @@ struct PermissionsBody {
     permissions: Vec<StationPermission>,
 }
 
+/// `POST /api/v1/devices/{id}/approve`. Without `permissions` the pairing
+/// gets [`DEFAULT_PAIRING_PERMISSIONS`], as ticked in advance (station
+/// #770); `[]` unticks them all.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveBody {
+    permissions: Option<Vec<StationPermission>>,
+}
+
 async fn permissions(
     State(state): State<DeviceApiState>,
     ApiPath(device_id): ApiPath<String>,
@@ -1999,16 +2043,19 @@ async fn approve(
     State(state): State<DeviceApiState>,
     ApiPath(device_id): ApiPath<String>,
     headers: HeaderMap,
-    Json(body): Json<PermissionsBody>,
+    Json(body): Json<ApproveBody>,
 ) -> Response {
     let actor = match admin(&state, &headers) {
         Ok(actor) => actor,
         Err(err) => return err.into_response(),
     };
+    let permissions = body
+        .permissions
+        .unwrap_or_else(|| DEFAULT_PAIRING_PERMISSIONS.to_vec());
     match approve_device(
         &state.db_path,
         &device_id,
-        &body.permissions,
+        &permissions,
         &actor,
         state.registry.limits,
         crate::now_unix(),
@@ -2463,7 +2510,18 @@ mod tests {
         let reg = DeviceRegistry::new(db.clone(), "station-a".into()).unwrap();
         let device = load_device(&db, "old").unwrap().unwrap();
         assert_eq!(device.approved_at_unix, Some(50));
-        assert_eq!(device.permissions, vec![StationPermission::StationAdmin]);
+        // Station #770: an approved device keeps what its account grants
+        // gave it, so it gets the pairing defaults once.
+        let mut permissions = device.permissions.clone();
+        permissions.sort_by_key(|p| format!("{p:?}"));
+        assert_eq!(
+            permissions,
+            vec![
+                StationPermission::OwnDashboard,
+                StationPermission::PersonalMail,
+                StationPermission::StationAdmin
+            ]
+        );
         // Station #782: a code from before has only a hash; it ends, and the
         // hash goes.
         let code: (String, String, i64) = Connection::open(&db)
@@ -3170,6 +3228,125 @@ mod tests {
         assert!(reg.authenticate(&token, 114).is_none());
         assert!(reg.challenge(&d.device_id, 114).is_none());
         assert!(!set_device_permissions(&db, &d.device_id, &[], "admin", 115).unwrap());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Station #770: an approval ticks the pairing defaults in advance; the
+    /// admin can untick them then or later, and a removed default stops the
+    /// account access it gave on the next request.
+    #[tokio::test]
+    async fn approval_gives_the_pairing_defaults_and_a_removed_default_applies_next_request() {
+        use crate::auth::AccountPermission::{ContextRead, SentEvidenceRead};
+        let (root, db, reg) = setup();
+        let limits = PairingLimits::default();
+        let state = DeviceApiState {
+            auth: LabAuth::from_runtime_file("station-a".into(), None)
+                .unwrap()
+                .with_devices(reg.clone()),
+            registry: reg.clone(),
+            db_path: db.clone(),
+            ca_sha256: None,
+        };
+        let now = crate::now_unix();
+        // An admin device, approved from the console.
+        let admin_dev = waiting_pair(&reg, &db, 1, "admin", now);
+        assert!(approve_device(
+            &db,
+            &admin_dev.device_id,
+            &[StationPermission::StationAdmin],
+            "console",
+            limits,
+            now
+        )
+        .unwrap());
+        let admin_token = login(&reg, &admin_dev.device_id, &key(1), now).unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", hex(&admin_token)).parse().unwrap(),
+        );
+
+        // The waiting list shows the defaults ticked in advance, never a
+        // vessel-wide view or station_admin.
+        let crew = waiting_pair(&reg, &db, 2, "crew", now);
+        let none = waiting_pair(&reg, &db, 3, "none", now);
+        let waiting = list_waiting_devices(&db, limits, now).unwrap();
+        assert_eq!(
+            waiting[0]["default_permissions"],
+            json!(["personal_mail", "own_dashboard"])
+        );
+
+        // Approved as ticked: no `permissions` gives the defaults...
+        let approve_with = |id: &str, permissions: Option<Vec<StationPermission>>| {
+            approve(
+                State(state.clone()),
+                ApiPath(id.to_string()),
+                admin_headers.clone(),
+                Json(ApproveBody { permissions }),
+            )
+        };
+        assert_eq!(
+            approve_with(&crew.device_id, None).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            load_device(&db, &crew.device_id)
+                .unwrap()
+                .unwrap()
+                .permissions,
+            DEFAULT_PAIRING_PERMISSIONS.to_vec()
+        );
+        // ...and an empty list, every default unticked, gives nothing.
+        assert_eq!(
+            approve_with(&none.device_id, Some(vec![])).await.status(),
+            StatusCode::OK
+        );
+        assert!(load_device(&db, &none.device_id)
+            .unwrap()
+            .unwrap()
+            .permissions
+            .is_empty());
+
+        // alice signs in on both devices.
+        for d in [&crew.device_id, &none.device_id] {
+            crate::account_grants::store_grant(
+                &db,
+                d,
+                "alice",
+                &[ContextRead, SentEvidenceRead],
+                now,
+            )
+            .unwrap();
+        }
+        let crew_token = login(&reg, &crew.device_id, &key(2), now).unwrap();
+        let none_token = login(&reg, &none.device_id, &key(3), now).unwrap();
+        let allows = |token: &[u8; 32], permission| {
+            reg.authenticate(token, now)
+                .unwrap()
+                .require_account("alice", permission)
+                .is_ok()
+        };
+        assert!(allows(&crew_token, ContextRead));
+        assert!(allows(&crew_token, SentEvidenceRead));
+        // Without the defaults, alice's grant authorizes nothing there.
+        assert!(!allows(&none_token, ContextRead));
+        assert!(!allows(&none_token, SentEvidenceRead));
+
+        // The admin removes the dashboard default: the next request has no
+        // dashboard view of alice, and mail stays.
+        assert!(set_device_permissions(
+            &db,
+            &crew.device_id,
+            &[StationPermission::PersonalMail],
+            "admin",
+            now
+        )
+        .unwrap());
+        assert!(allows(&crew_token, ContextRead));
+        assert!(!allows(&crew_token, SentEvidenceRead));
+        // And mail too.
+        assert!(set_device_permissions(&db, &crew.device_id, &[], "admin", now).unwrap());
+        assert!(!allows(&crew_token, ContextRead));
         let _ = std::fs::remove_dir_all(root);
     }
 

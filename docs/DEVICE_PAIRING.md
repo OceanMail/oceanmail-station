@@ -82,8 +82,9 @@ sets, or refuses it.
 4. **Approve.** An admin lists the waiting devices, sets each one's
    permissions and approves or refuses it (see "Admin routes"), all in one
    session. `station_admin` is given only when the admin names it; the
-   device's request is shown, never applied. The first admin device is
-   paired and approved from the console:
+   device's request is shown, never applied. The pairing defaults are ticked
+   in advance (see "What an approved pairing gets"). The first admin device
+   is paired and approved from the console:
    `oceanmail-device-pairing start`, then `waiting` and
    `approve --device-id ID --permission station_admin`.
 5. **Log in.** `POST /api/v1/devices/{id}/challenge` returns a 32-byte
@@ -168,14 +169,47 @@ opening it, and must not accept a certificate warning there. Native clients
 | Route | Effect |
 | --- | --- |
 | `GET /api/v1/devices` | List devices: public material, `key_fingerprint`, `pairing` (see below), `approved_at_unix` (`null` while waiting) and `requested_permissions`. |
-| `GET /api/v1/devices/waiting` | Devices waiting for approval, oldest first: `device_id`, `label`, `requested_permissions`, `paired_at_unix`, `removed_at_unix`, `key_fingerprint`, `pairing`. |
-| `POST /api/v1/devices/{id}/approve` `{"permissions": [...]}` | Approve a waiting device with exactly these permissions (404 if it is not waiting). |
+| `GET /api/v1/devices/waiting` | Devices waiting for approval, oldest first: `device_id`, `label`, `requested_permissions`, `default_permissions` (ticked in advance), `paired_at_unix`, `removed_at_unix`, `key_fingerprint`, `pairing`. |
+| `POST /api/v1/devices/{id}/approve` `{"permissions": [...]}` | Approve a waiting device with exactly these permissions (404 if it is not waiting). Without `permissions` (`{}`) it gets the pairing defaults; `[]` gives none. |
 | `POST /api/v1/devices/{id}/refuse` | Refuse a waiting device: its pairing is removed. |
 | `PUT /api/v1/devices/{id}/permissions` `{"permissions": [...]}` | Replace an approved device's Station permissions (404 for a waiting one: approve it instead). |
 | `POST /api/v1/devices/{id}/revoke` | Revoke; its tokens and challenge are dropped. |
 
 The console tool also has `waiting`, `approve --device-id ID [--permission
-P]...`, `refuse --device-id ID`, `list` and `revoke --device-id ID`.
+P]... [--defaults no]`, `refuse --device-id ID`, `list` and `revoke --device-id ID`.
+Its `approve` gives the pairing defaults and each permission named;
+`--defaults no` leaves the defaults out.
+
+## What an approved pairing gets (ADR-013 owner amendment D, station #770)
+
+| | Ticked by default at approval | Only if the admin ticks it |
+| --- | --- | --- |
+| Mail | `personal_mail`: the details and approve-before-transit routes of the accounts signed in on the device | Sending as the vessel or a role address: a grant to the person's account, not the device (below) |
+| Dashboard | `own_dashboard`: those accounts' own queue, own budget and own Sent evidence | `station_status_read`, `outbound_evidence_read` |
+| Administration | none | `station_admin` |
+
+- A device's account grant (below) counts only while its pairing has the
+  permission that grant's permission needs: `context_read`, `available_read`,
+  `retrieval_plan_read` and `retrieval_plan_write` need `personal_mail`;
+  `sent_evidence_read` and `accounting_read` need `own_dashboard`. The admin
+  can untick either at approval, or remove it later with
+  `PUT /api/v1/devices/{id}/permissions`; the next request is refused. This
+  applies to paired devices only, not to laboratory runtime credentials.
+- Own dashboard: `GET /api/v1/accounts/{account_id}/dashboard`
+  ([STATION_STATUS_API.md](STATION_STATUS_API.md)). It shows that account
+  only. The budget is `unknown`: this Station keeps none per account yet.
+- Sending as another address: `GET` and `PUT /api/v1/accounts/{account_id}/senders`
+  `{"senders": [{"kind": "vessel" | "role", "address": "..."}]}`, `station_admin`
+  only. `PUT` replaces the account's list (`[]` takes them all away, at most
+  32). The submission policy service checks it in Postfix's sender
+  restrictions (`policy_context=oceanmail-sender`) and answers `OK` for a
+  granted sender, whichever device the mail comes from. Anything else falls
+  to `reject_sender_login_mismatch`, also while the Station service is down.
+  A kind this Station does not know is refused by the API and grants nothing
+  if stored: a new kind of traffic needs its own grant.
+- Devices approved before station #770 got their mail and views from their
+  account grants alone. They get `personal_mail` and `own_dashboard` once,
+  when the database is opened, so nothing they had is lost.
 
 ## Confirming the right device paired
 

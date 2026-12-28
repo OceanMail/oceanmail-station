@@ -69,6 +69,7 @@ use super::store::ItemStore;
 use super::wire::{
     self, CustodyStatus, Fingerprint, Hello, HelloAuth, OfferEntry, Range, Version, WantEntry,
 };
+use crate::live::SessionWatch;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -296,6 +297,9 @@ pub struct LinkSignals {
     /// Our own TX time from the TNC's PTT lines (station #713), read when
     /// the session ends into the report's `tx_ms` and `ptt_keydowns`.
     pub ptt: Option<crate::tnc::PttMeter>,
+    /// Kept up to date with what the session is doing, for a display
+    /// (station #810).
+    pub watch: Option<SessionWatch>,
 }
 
 /// Our own transmit time on the link (station #713): the summed `PTT ON` to
@@ -610,10 +614,12 @@ struct Link<R, W> {
     /// direction of the last message, `true` for sent.
     turns: u64,
     last_dir: Option<bool>,
+    /// The live view a display reads (station #810).
+    watch: SessionWatch,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
-    fn new(r: R, w: W) -> Self {
+    fn new(r: R, w: W, watch: Option<SessionWatch>) -> Self {
         Self {
             r,
             w,
@@ -630,6 +636,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
             item_bytes_received_by_fp: BTreeMap::new(),
             turns: 0,
             last_dir: None,
+            watch: watch.unwrap_or_default(),
         }
     }
 
@@ -682,6 +689,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Link<R, W> {
 
     fn set_phase(&mut self, p: &'static str) {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = p;
+        self.watch.phase(p);
         self.mark(p);
     }
 
@@ -1111,6 +1119,17 @@ fn plan_wants(
     Ok(p)
 }
 
+impl Plan {
+    /// Tell `watch` what the WANT asks for (station #810).
+    fn show(&self, offer: &[OfferEntry], watch: &SessionWatch) {
+        // The sizes are the peer's word: they may not add up to a u64.
+        let wanted = self.expect.iter().fold(0u64, |sum, (i, have)| {
+            sum.saturating_add(offer[*i as usize].size.saturating_sub(*have))
+        });
+        watch.asked_peer(self.expect.len() as u64, wanted);
+    }
+}
+
 /// 0.3 responder, once the caller's first tagged message verified: settle
 /// the deferred items for the final CUSTODY: verify and store a held but
 /// unverified item, or record the metadata of a held one. Records are
@@ -1201,6 +1220,7 @@ where
                     let end = end.unwrap_or(0);
                     store.write(&e.fp, c.offset, c.data).map_err(io_stop)?;
                     link.item_bytes_received += c.data.len() as u64;
+                    link.watch.received(link.item_bytes_received);
                     *link
                         .item_bytes_received_by_fp
                         .entry(hex(&e.fp))
@@ -1269,6 +1289,7 @@ where
                     link.touch_rx();
                     store.write(&e.fp, at, &buf[..n]).map_err(io_stop)?;
                     link.item_bytes_received += n as u64;
+                    link.watch.received(link.item_bytes_received);
                     *link
                         .item_bytes_received_by_fp
                         .entry(hex(&e.fp))
@@ -1363,6 +1384,8 @@ where
     // can interrupt a stalled transfer.
     const BATCH_BYTES: usize = 64 * 1024;
     let mut burst = prefix;
+    let sizes: Vec<u64> = items.iter().map(|it| it.data.len() as u64).collect();
+    link.watch.asked_of_us(wants, &sizes);
     for w in wants {
         let data = &items[w.index as usize].data;
         let fp = hex(&items[w.index as usize].entry().fp);
@@ -1381,6 +1404,7 @@ where
                     .await?;
                 if burst.len() + frame.len() > BATCH_BYTES {
                     link.send(&burst).await?;
+                    link.watch.handed_to_modem(*sent);
                     burst.clear();
                 }
                 burst.extend(frame);
@@ -1393,6 +1417,7 @@ where
     let end = link.seal(wire::encode_empty(wire::END)).await?;
     burst.extend(end);
     link.send(&burst).await?;
+    link.watch.handed_to_modem(*sent);
     link.flush().await?;
     Ok(())
 }
@@ -1419,6 +1444,7 @@ where
     }
     for (i, st) in recs {
         custody[i as usize] = Some(st);
+        link.watch.peer_custody(i, st);
     }
     Ok(())
 }
@@ -1458,6 +1484,7 @@ where
                 }
                 for (i, have) in recs {
                     progress[i as usize] = Some(have);
+                    link.watch.peer_has(i, have);
                 }
                 *progress_received += 1;
             }
@@ -1594,7 +1621,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut link = Link::new(r, w);
+    let mut link = Link::new(r, w, signals.watch.clone());
     let mut rep = ResponderReport {
         peer_station: None,
         peer_band: None,
@@ -1829,6 +1856,7 @@ where
     }
     link.send(&out).await?;
     link.flush().await?;
+    plan.show(&offer, &link.watch);
 
     rep.back_custody = vec![None; back.len()];
     let mut back_wants = Vec::new();
@@ -2103,7 +2131,7 @@ where
     W: AsyncWrite + Unpin,
 {
     check_items(cfg, items)?;
-    let mut link = Link::new(r, w);
+    let mut link = Link::new(r, w, signals.watch.clone());
     let mut rep = CallerReport {
         peer_station: None,
         version: None,
@@ -2309,6 +2337,7 @@ where
             },
         };
         rep.wanted_from_peer = plan.wants.len();
+        plan.show(&offer, &link.watch);
         rep.declined = plan.declined;
         if !plan.initial.is_empty() {
             let recs: Vec<(u64, CustodyStatus)> =

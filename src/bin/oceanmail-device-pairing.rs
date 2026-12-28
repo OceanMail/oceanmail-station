@@ -8,13 +8,15 @@
 //!
 //!   oceanmail-device-pairing start [--state-db PATH] [--tls-dir PATH]
 //!   oceanmail-device-pairing waiting [--state-db PATH]   (devices waiting for approval)
-//!   oceanmail-device-pairing approve --device-id ID [--permission P]... [--state-db PATH]
+//!   oceanmail-device-pairing approve --device-id ID [--permission P]... [--defaults no] [--state-db PATH]
 //!   oceanmail-device-pairing refuse --device-id ID [--state-db PATH]
 //!   oceanmail-device-pairing list [--state-db PATH]   (devices with key fingerprints)
 //!   oceanmail-device-pairing revoke --device-id ID [--state-db PATH]
 //!
 //! A code carries no permissions (station #769): the device pairs, asks for
-//! access and waits; `approve` sets its permissions.
+//! access and waits; `approve` sets its permissions: the pairing defaults
+//! (`personal_mail`, `own_dashboard`, station #770) and each `--permission`
+//! named. `--defaults no` leaves the defaults out.
 //!
 //! Without --state-db or OCEANMAIL_STATE_DB it uses the packaged Station's
 //! database (/var/lib/oceanmail-station/station.db) when that exists. It never
@@ -31,7 +33,8 @@ use oceanmail_station::{
     default_state_db_path,
     devices::{
         approve_device, create_pairing_code, list_devices_with_fingerprints, list_waiting_devices,
-        refuse_device, revoke_device, CodeError, PairingLimits, MAX_PENDING_PAIRING_CODES,
+        refuse_device, revoke_device, CodeError, PairingLimits, DEFAULT_PAIRING_PERMISSIONS,
+        MAX_PENDING_PAIRING_CODES,
     },
     lan_tls::ca_fingerprint,
     now_unix, AnyError,
@@ -98,7 +101,7 @@ fn check_db_as(path: &Path, euid: u32) -> Result<(), AnyError> {
 fn usage() -> AnyError {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: oceanmail-device-pairing start | waiting | approve --device-id ID [--permission P]... | refuse --device-id ID | list | revoke --device-id ID  [--state-db PATH]",
+        "usage: oceanmail-device-pairing start | waiting | approve --device-id ID [--permission P]... [--defaults no] | refuse --device-id ID | list | revoke --device-id ID  [--state-db PATH]",
     )
     .into()
 }
@@ -109,6 +112,7 @@ fn main() -> Result<(), AnyError> {
     let mut permissions = Vec::new();
     let mut device_id = None;
     let mut tls_dir = None;
+    let mut defaults = None;
     let mut index = 1;
     while index < args.len() {
         let value = args.get(index + 1).ok_or_else(usage)?;
@@ -122,9 +126,19 @@ fn main() -> Result<(), AnyError> {
             ),
             "--device-id" => device_id = Some(value.clone()),
             "--tls-dir" => tls_dir = Some(PathBuf::from(value)),
+            "--defaults" => {
+                defaults = Some(match value.as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err(usage()),
+                })
+            }
             _ => return Err(usage()),
         }
         index += 2;
+    }
+    if defaults.is_some() && args.first().map(String::as_str) != Some("approve") {
+        return Err(usage());
     }
     check_db(&db_path)?;
     let limits =
@@ -164,9 +178,13 @@ fn main() -> Result<(), AnyError> {
             );
         }
         Some("approve") => {
-            // The permissions named here, and only those: a device's request
-            // grants nothing, and `station_admin` only when named.
+            // The pairing defaults, unless `--defaults no`, and the
+            // permissions named here: a device's request grants nothing, and
+            // `station_admin` only when named.
             let id = device_id.ok_or_else(usage)?;
+            if defaults.unwrap_or(true) {
+                permissions.splice(0..0, DEFAULT_PAIRING_PERMISSIONS);
+            }
             let approved = approve_device(
                 &db_path,
                 &id,
