@@ -137,6 +137,15 @@ Its `approve` gives the pairing defaults and each permission named;
   to `reject_sender_login_mismatch`, also while the Station service is down.
   A kind this Station does not know is refused by the API and grants nothing
   if stored: a new kind of traffic needs its own grant.
+  A grant never names a Station account's own address (station #804). In the
+  Station's mail domain (`mail_domain` in `station.conf`), an address whose
+  local part without its `+tag` is an account login belongs to that login,
+  which `reject_sender_login_mismatch` already lets send as it. The API
+  refuses such a grant with `400 invalid_senders`, the account's own address
+  included (it needs none), and a stored one grants nothing at submission.
+  An account is a system account (Dovecot's passdb through PAM, the default)
+  or a login the Station database names: a device's account grant, a
+  departure, a sender grant or a recorded submission.
 - Devices approved before station #770 got their mail and views from their
   account grants alone. They get `personal_mail` and `own_dashboard` once,
   when the database is opened, so nothing they had is lost.

@@ -18,7 +18,14 @@
 //! A grant names its kind ([`SenderKind`]). A kind this Station does not
 //! know authorizes nothing, and the admin API refuses it: a new kind of
 //! traffic is refused until it is built and granted.
-use crate::account_grants::valid_account_id;
+//!
+//! A grant never names a Station account's own address (station #804): in
+//! one of the Station's local domains, an address whose local part without
+//! its `+tag` is an account login belongs to that login, and
+//! `reject_sender_login_mismatch` already lets that login, and only it,
+//! send as it. The admin API refuses such a grant, the account's own
+//! address included, and [`sender_granted`] refuses a stored one.
+use crate::account_grants::{recipient_account, valid_account_id};
 use crate::auth::{private_response, AuthError, LabAuth, StationPermission};
 use axum::{
     extract::{Path as ApiPath, State},
@@ -31,7 +38,10 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    collections::BTreeSet,
+    ffi::CString,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -114,6 +124,95 @@ pub fn normalize_address(value: &str) -> Option<String> {
     (local_ok && domain_ok).then_some(value)
 }
 
+/// Which addresses belong to a Station account (station #804).
+#[derive(Clone, Copy)]
+pub struct LocalAccounts<'a> {
+    /// The Station's own mail domains ([`crate::submission::submission_local_domains`]).
+    /// Empty: no address is taken for an account's.
+    pub domains: &'a BTreeSet<String>,
+    /// Whether a login is an account outside the Station database; in
+    /// service [`system_account`], as Dovecot's passdb is the system
+    /// accounts through PAM by default.
+    pub system: fn(&str) -> bool,
+}
+
+/// Whether `login` is a system account (`getpwnam_r`). A lookup that fails
+/// for any reason but "no such user" answers `true`: the address is then
+/// taken for an account's, which refuses a grant rather than allows one.
+pub fn system_account(login: &str) -> bool {
+    let Ok(name) = CString::new(login) else {
+        return false;
+    };
+    let mut buffer: Vec<libc::c_char> = vec![0; 4096];
+    loop {
+        // SAFETY: zeroed `passwd` is a valid out-parameter; getpwnam_r
+        // writes only into it and `buffer`, both live for the call.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                &mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buffer.len() < 1 << 20 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        return rc != 0 || !result.is_null();
+    }
+}
+
+/// Tables of the Station database whose `account_id` names an account.
+const ACCOUNT_TABLES: [&str; 4] = [
+    "account_sender_grants",
+    "device_account_grants",
+    "account_departures",
+    "observed_submission_accounts",
+];
+
+fn table_present(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |row| row.get(0),
+    )
+}
+
+/// The account that owns `address`, if it is one: `holder` itself, a
+/// system account, or an account the Station database names. Logins
+/// compare without case.
+fn owning_account(
+    connection: &Connection,
+    accounts: LocalAccounts<'_>,
+    holder: &str,
+    address: &str,
+) -> rusqlite::Result<Option<String>> {
+    let Some(login) = recipient_account(address, accounts.domains) else {
+        return Ok(None);
+    };
+    if login.eq_ignore_ascii_case(holder) || (accounts.system)(&login) {
+        return Ok(Some(login));
+    }
+    for table in ACCOUNT_TABLES {
+        if !table_present(connection, table)? {
+            continue;
+        }
+        let named: bool = connection.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE account_id = ?1 COLLATE NOCASE)"),
+            params![login],
+            |row| row.get(0),
+        )?;
+        if named {
+            return Ok(Some(login));
+        }
+    }
+    Ok(None)
+}
+
 fn open(db: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open(db)?;
     connection.busy_timeout(Duration::from_secs(5))?;
@@ -152,6 +251,8 @@ fn read_grants(connection: &Connection, account_id: &str) -> rusqlite::Result<Ve
 pub enum SenderGrantError {
     InvalidAccount,
     InvalidAddress,
+    /// The address is a Station account's own (station #804).
+    AccountAddress,
     TooMany,
     Storage,
 }
@@ -163,9 +264,11 @@ impl From<rusqlite::Error> for SenderGrantError {
 }
 
 /// Replace the account's sender grants with `grants`. An empty list takes
-/// them all away. Each address is normalized and may appear once.
+/// them all away. Each address is normalized and may appear once, and none
+/// may be a Station account's own address, this account's included.
 pub fn set_sender_grants(
     db: &Path,
+    accounts: LocalAccounts<'_>,
     account_id: &str,
     grants: &[SenderGrant],
     actor: &str,
@@ -190,6 +293,11 @@ pub fn set_sender_grants(
     }
     let mut connection = open(db)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for grant in &normalized {
+        if owning_account(&tx, accounts, account_id, &grant.address)?.is_some() {
+            return Err(SenderGrantError::AccountAddress);
+        }
+    }
     tx.execute(
         "DELETE FROM account_sender_grants WHERE account_id = ?1",
         params![account_id],
@@ -209,8 +317,14 @@ pub fn set_sender_grants(
 /// Whether `login` may send as `sender` by a grant here. Read-only: no
 /// write transaction per submitted message, and a database without the
 /// table has no grants. A sender that does not parse, or a grant of a kind
-/// this Station does not know, is never granted.
-pub fn sender_granted(db: &Path, login: &str, sender: &str) -> rusqlite::Result<bool> {
+/// this Station does not know, is never granted; nor is a Station
+/// account's own address, should such a row be stored (station #804).
+pub fn sender_granted(
+    db: &Path,
+    accounts: LocalAccounts<'_>,
+    login: &str,
+    sender: &str,
+) -> rusqlite::Result<bool> {
     let Some(address) = normalize_address(sender) else {
         return Ok(false);
     };
@@ -219,12 +333,7 @@ pub fn sender_granted(db: &Path, login: &str, sender: &str) -> rusqlite::Result<
     }
     let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    let present: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'account_sender_grants')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !present {
+    if !table_present(&connection, "account_sender_grants")? {
         return Ok(false);
     }
     let kind: Option<String> = connection
@@ -238,13 +347,20 @@ pub fn sender_granted(db: &Path, login: &str, sender: &str) -> rusqlite::Result<
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             e => Err(e),
         })?;
-    Ok(kind.as_deref().and_then(SenderKind::parse).is_some())
+    if kind.as_deref().and_then(SenderKind::parse).is_none() {
+        return Ok(false);
+    }
+    Ok(owning_account(&connection, accounts, login, &address)?.is_none())
 }
 
 #[derive(Clone)]
 pub struct SendingGrantState {
     pub auth: LabAuth,
     pub db_path: PathBuf,
+    /// The Station's own mail domains, for refusing an account's address.
+    pub local_domains: Arc<BTreeSet<String>>,
+    /// [`system_account`] in service.
+    pub system_account: fn(&str) -> bool,
 }
 
 /// `GET` and `PUT /api/v1/accounts/{account_id}/senders`, for a
@@ -313,7 +429,11 @@ async fn replace(
     let db = state.db_path.clone();
     let id = account_id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        set_sender_grants(&db, &id, &body.senders, &actor, crate::now_unix())
+        let accounts = LocalAccounts {
+            domains: &state.local_domains,
+            system: state.system_account,
+        };
+        set_sender_grants(&db, accounts, &id, &body.senders, &actor, crate::now_unix())
     })
     .await;
     match result {
@@ -324,9 +444,11 @@ async fn replace(
         Ok(Err(SenderGrantError::InvalidAccount)) => {
             error(StatusCode::BAD_REQUEST, "invalid_account")
         }
-        Ok(Err(SenderGrantError::InvalidAddress | SenderGrantError::TooMany)) => {
-            error(StatusCode::BAD_REQUEST, "invalid_senders")
-        }
+        Ok(Err(
+            SenderGrantError::InvalidAddress
+            | SenderGrantError::AccountAddress
+            | SenderGrantError::TooMany,
+        )) => error(StatusCode::BAD_REQUEST, "invalid_senders"),
         _ => error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     }
 }
