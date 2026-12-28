@@ -19,6 +19,7 @@
 //!   codes, as can an admin device or the console.
 
 use crate::auth::{private_response, AuthError, LabAuth, RequestContext, StationPermission};
+use crate::pairing_pake as pake;
 use axum::{
     extract::{ConnectInfo, Path as ApiPath, State},
     http::{HeaderMap, StatusCode},
@@ -71,6 +72,9 @@ const TOKEN_DOMAIN: &[u8] = b"oceanmail-station-device-token-v1\0";
 /// Crockford base32 without I, L, O, U.
 const CODE_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 10;
+const SLOT_LEN: usize = 2;
+/// Exchanges started and not yet finished, across all codes (station #782).
+pub const MAX_OPEN_EXCHANGES: usize = 32;
 
 pub fn initialize_device_schema(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
@@ -87,7 +91,8 @@ pub fn initialize_device_schema(connection: &Connection) -> rusqlite::Result<()>
          );\n\
          CREATE TABLE IF NOT EXISTS device_pairing_codes (\n\
              pairing_id TEXT PRIMARY KEY NOT NULL,\n\
-             code_sha256 TEXT NOT NULL,\n\
+             code_w TEXT NOT NULL,\n\
+             slot TEXT NOT NULL DEFAULT '',\n\
              permissions_json TEXT NOT NULL,\n\
              created_by TEXT NOT NULL,\n\
              created_at_unix INTEGER NOT NULL,\n\
@@ -125,6 +130,18 @@ pub fn initialize_device_schema(connection: &Connection) -> rusqlite::Result<()>
         "device_pairing_codes",
         "cancelled_at_unix",
         "ALTER TABLE device_pairing_codes ADD COLUMN cancelled_at_unix INTEGER;",
+    )?;
+    // Station #782: a code is kept as its SPAKE2 scalar `w`, found by its
+    // slot. Codes from before have only a hash: they end here (a code lives
+    // minutes, and the Station restarts for the upgrade), and the hashes go.
+    add_column(
+        connection,
+        "device_pairing_codes",
+        "code_w",
+        "ALTER TABLE device_pairing_codes RENAME COLUMN code_sha256 TO code_w;\n\
+         ALTER TABLE device_pairing_codes ADD COLUMN slot TEXT NOT NULL DEFAULT '';\n\
+         UPDATE device_pairing_codes SET code_w = '',\n\
+         expires_at_unix = MIN(expires_at_unix, created_at_unix);",
     )
 }
 
@@ -289,8 +306,29 @@ pub fn normalize_code(value: &str) -> Option<String> {
     (code.len() == CODE_LEN && code.bytes().all(|c| CODE_ALPHABET.contains(&c))).then_some(code)
 }
 
-fn code_hash(normalized: &str) -> String {
-    hex(&Sha256::digest(normalized.as_bytes()))
+/// The first two characters of a normalized code: sent in the clear by
+/// the exchange so the Station knows which pending code is meant. The other
+/// eight (40 bits) are never sent.
+fn code_slot(normalized: &str) -> &str {
+    &normalized[..SLOT_LEN]
+}
+
+/// A slot as a device sends it, normalized, or `None` if no code could
+/// have it.
+fn normalize_slot(value: &str) -> Option<String> {
+    let slot = value.to_ascii_uppercase();
+    (slot.len() == SLOT_LEN && slot.bytes().all(|c| CODE_ALPHABET.contains(&c))).then_some(slot)
+}
+
+/// Forget the scalar of every code that was cancelled or whose lifetime is
+/// over: it is worth what the code is, and nothing needs it any more.
+fn forget_spent_codes(connection: &Connection, now: i64) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE device_pairing_codes SET code_w = ''\n\
+         WHERE code_w != '' AND (cancelled_at_unix IS NOT NULL OR expires_at_unix <= ?1)",
+        params![now],
+    )?;
+    Ok(())
 }
 
 fn new_code() -> String {
@@ -393,7 +431,8 @@ pub(crate) fn log_event(
 #[derive(Debug, Serialize)]
 pub struct PairingCode {
     pub pairing_id: String,
-    /// Shown once, to whoever made it; only its SHA-256 is stored.
+    /// Shown once, to whoever made it. The Station keeps only its SPAKE2
+    /// scalar, for the code's lifetime (station #782).
     pub code: String,
     pub expires_at_unix: i64,
     /// SHA-256 of the Station CA the device must pin (TLS LAN listener).
@@ -433,13 +472,30 @@ pub fn create_pairing_code(
     if pending >= MAX_PENDING_PAIRING_CODES {
         return Err(CodeError::Busy);
     }
-    let code = new_code();
+    forget_spent_codes(&tx, now)?;
+    // No two live codes share a slot (station #782). At most a few dozen
+    // of the 1024 slots are taken, so this ends after a try or two.
+    let code = loop {
+        let code = new_code();
+        let taken: bool = tx
+            .query_row(
+                "SELECT 1 FROM device_pairing_codes WHERE slot = ?1 AND code_w != ''",
+                params![code_slot(&code)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !taken {
+            break code;
+        }
+    };
     let pairing_id = uuid::Uuid::new_v4().to_string();
     let expires = now + limits.code_seconds;
+    let w = hex(&pake::scalar_be(&pake::code_scalar(&code)));
     tx.execute(
-        "INSERT INTO device_pairing_codes(pairing_id, code_sha256, permissions_json, created_by,\n\
-         created_at_unix, expires_at_unix) VALUES (?1, ?2, '[]', ?3, ?4, ?5)",
-        params![pairing_id, code_hash(&code), created_by, now, expires],
+        "INSERT INTO device_pairing_codes(pairing_id, code_w, slot, permissions_json, created_by,\n\
+         created_at_unix, expires_at_unix) VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?6)",
+        params![pairing_id, w, code_slot(&code), created_by, now, expires],
     )?;
     log_event(
         &tx,
@@ -514,7 +570,7 @@ pub fn cancel_pairing_code(
 ) -> rusqlite::Result<bool> {
     let connection = open(db_path)?;
     let changed = connection.execute(
-        "UPDATE device_pairing_codes SET cancelled_at_unix = ?2, expires_at_unix = ?2\n\
+        "UPDATE device_pairing_codes SET cancelled_at_unix = ?2, expires_at_unix = ?2, code_w = ''\n\
          WHERE pairing_id = ?1 AND used_at_unix IS NULL AND cancelled_at_unix IS NULL\n\
          AND expires_at_unix > ?2",
         params![pairing_id, now],
@@ -593,24 +649,68 @@ const DEVICE_COLUMNS: &str = "device_id, public_key_hex, label, permissions_json
 /// Columns of `DEVICE_COLUMNS`; the next index is free for a query's own.
 const DEVICE_COLUMN_COUNT: usize = 8;
 
-/// The live device a used, unexpired pairing code made for `key_hex`, if
-/// any (station #146). A revoked device is never resumed.
+/// A code that can still pair or resume: not cancelled, within its
+/// lifetime, scalar kept. Found by its slot; no two such codes share one.
+struct LiveCode {
+    pairing_id: String,
+    created_by: String,
+    w: [u8; 32],
+    used: bool,
+    expires_at_unix: i64,
+}
+
+fn live_code(
+    connection: &Connection,
+    column: &str,
+    value: &str,
+    now: i64,
+) -> Result<Option<LiveCode>, PairError> {
+    let row: Option<(String, String, String, Option<i64>, i64)> = connection
+        .query_row(
+            &format!(
+                "SELECT pairing_id, created_by, code_w, used_at_unix, expires_at_unix\n\
+                 FROM device_pairing_codes WHERE {column} = ?1 AND code_w != ''\n\
+                 AND cancelled_at_unix IS NULL AND expires_at_unix > ?2"
+            ),
+            params![value, now],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| PairError::Storage)?;
+    let Some((pairing_id, created_by, w, used, expires_at_unix)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(LiveCode {
+        pairing_id,
+        created_by,
+        w: unhex(&w).ok_or(PairError::Storage)?,
+        used: used.is_some(),
+        expires_at_unix,
+    }))
+}
+
+/// The live device the pairing `pairing_id` made for `key_hex`, if any
+/// (station #146). A revoked device is never resumed.
 fn resumed_pairing(
     tx: &rusqlite::Transaction<'_>,
-    code_hash: &str,
+    pairing_id: &str,
     key_hex: &str,
-    now: i64,
 ) -> Result<Option<DeviceRecord>, PairError> {
     let row = tx
         .query_row(
-            "SELECT d.device_id, d.public_key_hex, d.label, d.permissions_json,\n\
-             d.paired_at_unix, d.revoked_at_unix, d.approved_at_unix,\n\
-             d.requested_permissions_json\n\
-             FROM device_pairing_codes c JOIN paired_devices d ON d.pairing_id = c.pairing_id\n\
-             WHERE c.code_sha256 = ?1 AND c.used_at_unix IS NOT NULL\n\
-             AND c.expires_at_unix > ?2 AND d.public_key_hex = ?3\n\
-             AND d.revoked_at_unix IS NULL",
-            params![code_hash, now, key_hex],
+            &format!(
+                "SELECT {DEVICE_COLUMNS} FROM paired_devices\n\
+                 WHERE pairing_id = ?1 AND public_key_hex = ?2 AND revoked_at_unix IS NULL"
+            ),
+            params![pairing_id, key_hex],
             row_to_device,
         )
         .optional()
@@ -627,6 +727,7 @@ fn commit_resume(
     tx: rusqlite::Transaction<'_>,
     device: DeviceRecord,
     origin: PairOrigin,
+    method: &str,
     now: i64,
 ) -> Result<DeviceRecord, PairError> {
     log_event(
@@ -636,7 +737,7 @@ fn commit_resume(
         now,
         "device_pair_resumed",
         "pairing_code",
-        Some(&json!({ "source": origin.source() }).to_string()),
+        Some(&json!({ "source": origin.source(), "method": method }).to_string()),
     )
     .map_err(|_| PairError::Storage)?;
     tx.commit().map_err(|_| PairError::Storage)?;
@@ -962,6 +1063,41 @@ struct Ephemeral {
     tokens: Vec<([u8; 32], String, i64)>,
     /// (peer, time) of failed pairing attempts; None = in-process caller
     pair_failures: Vec<(Option<IpAddr>, i64)>,
+    /// Exchanges started and not finished, oldest first (station #782).
+    exchanges: Vec<OpenExchange>,
+}
+
+/// A started exchange: what the device's `cA` must be, and what to pair.
+struct OpenExchange {
+    exchange_id: [u8; 16],
+    pairing_id: String,
+    key: [u8; 32],
+    label: String,
+    c_a: [u8; 32],
+    c_b: [u8; 32],
+    /// The code's own end: an exchange lives no longer than its code.
+    expires_at_unix: i64,
+}
+
+/// The Station's answer to the first step of the exchange.
+#[derive(Debug, Serialize)]
+pub struct ExchangeStarted {
+    pub exchange_id: String,
+    pub pairing_id: String,
+    /// The Station's share, 64 hex.
+    #[serde(rename = "pB")]
+    pub p_b: String,
+}
+
+/// A device key (64 hex, a valid Ed25519 key that is not weak) and a label.
+fn valid_key(public_key_hex: &str, label: &str) -> Result<[u8; 32], PairError> {
+    let key_bytes: [u8; 32] =
+        unhex(&public_key_hex.to_ascii_lowercase()).ok_or(PairError::Invalid)?;
+    let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| PairError::Invalid)?;
+    if key.is_weak() || !valid_label(label) {
+        return Err(PairError::Invalid);
+    }
+    Ok(key_bytes)
 }
 
 #[derive(Clone)]
@@ -1070,6 +1206,10 @@ impl DeviceRegistry {
         Ok(())
     }
 
+    /// The browser pairing page's way (station #782): the code itself, in
+    /// TLS. The page comes from the Station it pairs with, so it cannot
+    /// prove that Station by itself; native clients use [`Self::pair_start`]
+    /// and [`Self::pair_finish`].
     pub fn pair(
         &self,
         origin: PairOrigin,
@@ -1078,12 +1218,7 @@ impl DeviceRegistry {
         label: &str,
         now: i64,
     ) -> Result<DeviceRecord, PairError> {
-        let key_bytes: [u8; 32] =
-            unhex(&public_key_hex.to_ascii_lowercase()).ok_or(PairError::Invalid)?;
-        let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| PairError::Invalid)?;
-        if key.is_weak() || !valid_label(label) {
-            return Err(PairError::Invalid);
-        }
+        let key_bytes = valid_key(public_key_hex, label)?;
         let peer = origin.peer;
         // A locked-out peer may still resume a pairing it already made
         // (station #146): the lockout stops guessing new codes, and a resume
@@ -1091,50 +1226,211 @@ impl DeviceRegistry {
         // through, and a miss while locked counts no further failure.
         let locked = self.peer_locked(peer, now);
         let mut connection = open(&self.db_path).map_err(|_| PairError::Storage)?;
-        let Some(normalized) = normalize_code(code) else {
-            if !locked {
-                self.note_pair_failure(&connection, peer, now)
-                    .map_err(|_| PairError::Storage)?;
+        forget_spent_codes(&connection, now).map_err(|_| PairError::Storage)?;
+        let proven = match normalize_code(code) {
+            None => None,
+            Some(normalized) => {
+                let w = pake::scalar_be(&pake::code_scalar(&normalized));
+                live_code(&connection, "slot", code_slot(&normalized), now)?
+                    .filter(|live| bool::from(live.w.ct_eq(&w)))
             }
-            return Err(PairError::Rejected);
         };
-        let hash = code_hash(&normalized);
+        let Some(live) = proven else {
+            return self.rejected(&connection, locked, peer, now);
+        };
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| PairError::Storage)?;
-        if locked {
-            let key_hex = hex(&key_bytes);
-            return match resumed_pairing(&tx, &hash, &key_hex, now)? {
-                Some(device) => commit_resume(tx, device, origin, now),
-                None => Err(PairError::Rejected),
-            };
+        let result = self.complete(
+            tx,
+            &live,
+            &key_bytes,
+            label,
+            origin,
+            locked,
+            "browser_code",
+            now,
+        );
+        match result {
+            Err(PairError::Rejected) => self.rejected(&connection, locked, peer, now),
+            other => other,
         }
-        let found: Option<(String, String)> = tx
-            .query_row(
-                "SELECT pairing_id, created_by FROM device_pairing_codes\n\
-                 WHERE code_sha256 = ?1 AND used_at_unix IS NULL AND cancelled_at_unix IS NULL\n\
-                 AND expires_at_unix > ?2",
-                params![hash, now],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
+    }
+
+    /// Count a failed attempt (unless the peer is already locked out) and
+    /// refuse it. Wrong, used and expired codes are indistinguishable.
+    fn rejected<T>(
+        &self,
+        connection: &Connection,
+        locked: bool,
+        peer: Option<IpAddr>,
+        now: i64,
+    ) -> Result<T, PairError> {
+        if !locked {
+            self.note_pair_failure(connection, peer, now)
+                .map_err(|_| PairError::Storage)?;
+        }
+        Err(PairError::Rejected)
+    }
+
+    /// The first step of the exchange (station #782): the device names the
+    /// code by its slot and sends its share `pA`; the Station answers with
+    /// its share `pB` and the pairing id. Nothing is paired yet. An unknown
+    /// slot and a refused point count as failed attempts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_start(
+        &self,
+        origin: PairOrigin,
+        slot: &str,
+        public_key_hex: &str,
+        label: &str,
+        p_a_hex: &str,
+        ca_sha256: &[u8; 32],
+        now: i64,
+    ) -> Result<ExchangeStarted, PairError> {
+        let key_bytes = valid_key(public_key_hex, label)?;
+        let peer = origin.peer;
+        let locked = self.peer_locked(peer, now);
+        let connection = open(&self.db_path).map_err(|_| PairError::Storage)?;
+        forget_spent_codes(&connection, now).map_err(|_| PairError::Storage)?;
+        let p_a: Option<[u8; 32]> =
+            unhex(&p_a_hex.to_ascii_lowercase()).filter(|p| pake::decode_point(p).is_some());
+        let live = match (normalize_slot(slot), p_a) {
+            (Some(slot), Some(_)) => live_code(&connection, "slot", &slot, now)?,
+            _ => None,
+        };
+        let (Some(live), Some(p_a)) = (live, p_a) else {
+            return self.rejected(&connection, locked, peer, now);
+        };
+        let w = pake::scalar_from_be(&live.w).ok_or(PairError::Storage)?;
+        let secret = pake::random_scalar();
+        let p_b = pake::share(pake::Role::Station, &secret, &w);
+        // The AAD has the label as the device sent it; it is trimmed when
+        // stored.
+        let label = label.to_string();
+        let keys = pake::Exchange {
+            role: pake::Role::Station,
+            secret: &secret,
+            w: &w,
+            device_key: &key_bytes,
+            ca_sha256,
+            p_a: &p_a,
+            p_b: &p_b,
+            aad: &pake::aad(&live.pairing_id, &label),
+        }
+        .keys()
+        .ok_or(PairError::Storage)?;
+        let exchange_id: [u8; 16] = random_bytes();
+        let mut eph = self.lock();
+        eph.exchanges.retain(|e| e.expires_at_unix > now);
+        if eph.exchanges.len() >= MAX_OPEN_EXCHANGES {
+            eph.exchanges.remove(0);
+        }
+        eph.exchanges.push(OpenExchange {
+            exchange_id,
+            pairing_id: live.pairing_id.clone(),
+            key: key_bytes,
+            label,
+            c_a: keys.c_a,
+            c_b: keys.c_b,
+            expires_at_unix: live.expires_at_unix,
+        });
+        Ok(ExchangeStarted {
+            exchange_id: hex(&exchange_id),
+            pairing_id: live.pairing_id,
+            p_b: hex(&p_b),
+        })
+    }
+
+    /// The second step: the device's confirmation `cA`. Only when it checks
+    /// out is the device paired (or its pairing resumed), and only then does
+    /// the Station give its own confirmation `cB`. An exchange takes one
+    /// `cA`; a wrong one, or an unknown exchange, counts as a failed attempt.
+    pub fn pair_finish(
+        &self,
+        origin: PairOrigin,
+        exchange_id_hex: &str,
+        c_a_hex: &str,
+        now: i64,
+    ) -> Result<(DeviceRecord, [u8; 32]), PairError> {
+        let peer = origin.peer;
+        let locked = self.peer_locked(peer, now);
+        let mut connection = open(&self.db_path).map_err(|_| PairError::Storage)?;
+        forget_spent_codes(&connection, now).map_err(|_| PairError::Storage)?;
+        let exchange = {
+            let id: Option<[u8; 16]> = unhex(&exchange_id_hex.to_ascii_lowercase());
+            let mut eph = self.lock();
+            eph.exchanges.retain(|e| e.expires_at_unix > now);
+            id.and_then(|id| {
+                let index = eph
+                    .exchanges
+                    .iter()
+                    .position(|e| bool::from(e.exchange_id.ct_eq(&id)))?;
+                Some(eph.exchanges.remove(index))
+            })
+        };
+        let c_a: Option<[u8; 32]> = unhex(&c_a_hex.to_ascii_lowercase());
+        let Some(exchange) =
+            exchange.filter(|e| c_a.is_some_and(|c_a| pake::confirmation_matches(&e.c_a, &c_a)))
+        else {
+            return self.rejected(&connection, locked, peer, now);
+        };
+        // The device knows the code. The code may have been cancelled, or
+        // ended by the failure cap, since the exchange started.
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| PairError::Storage)?;
-        let key_hex = hex(&key_bytes);
-        let Some((pairing_id, code_created_by)) = found else {
+        let Some(live) = live_code(&tx, "pairing_id", &exchange.pairing_id, now)? else {
+            return Err(PairError::Rejected);
+        };
+        let result = self.complete(
+            tx,
+            &live,
+            &exchange.key,
+            &exchange.label,
+            origin,
+            locked,
+            "spake2",
+            now,
+        );
+        match result {
+            Ok(device) => Ok((device, exchange.c_b)),
+            Err(PairError::Rejected) => self.rejected(&connection, locked, peer, now),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Pair `key` with a code its sender has proven, or resume the pairing
+    /// that code already made for this key. A used code with another key is
+    /// `Rejected`, and so is a new pairing from a locked-out peer.
+    #[allow(clippy::too_many_arguments)]
+    fn complete(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        live: &LiveCode,
+        key_bytes: &[u8; 32],
+        label: &str,
+        origin: PairOrigin,
+        locked: bool,
+        method: &str,
+        now: i64,
+    ) -> Result<DeviceRecord, PairError> {
+        let key_hex = hex(key_bytes);
+        let pairing_id = &live.pairing_id;
+        if live.used {
             // Station #146: the browser stores its key before it pairs, so a
             // device whose answer was lost (or whose browser could not save
             // the device id) asks again with the same code and the same key.
             // While the code is still within its lifetime, that gets the
-            // device the code already made, not a refusal. A different key
-            // with a used code is refused as before.
-            if let Some(device) = resumed_pairing(&tx, &hash, &key_hex, now)? {
-                return commit_resume(tx, device, origin, now);
-            }
-            drop(tx);
-            self.note_pair_failure(&connection, peer, now)
-                .map_err(|_| PairError::Storage)?;
+            // device the code already made, not a refusal.
+            return match resumed_pairing(&tx, pairing_id, &key_hex)? {
+                Some(device) => commit_resume(tx, device, origin, method, now),
+                None => Err(PairError::Rejected),
+            };
+        }
+        if locked {
             return Err(PairError::Rejected);
-        };
+        }
         // Remove devices past their waiting time first: one of them may hold
         // this key, and it must not block pairing again (Codex P2 on #785).
         sweep_waiting(&tx, self.limits, now).map_err(|_| PairError::Storage)?;
@@ -1176,20 +1472,21 @@ impl DeviceRegistry {
             params![device_id, key_hex, label.trim(), pairing_id, now],
         )
         .map_err(|_| PairError::Storage)?;
-        // Which key was paired, where the request came from, and who made the
-        // code (`station-console` is the console tool). Same transaction as
-        // the device row: no pairing without this record.
+        // Which key was paired, how, where the request came from, and who
+        // made the code (`station-console` is the console tool). Same
+        // transaction as the device row: no pairing without this record.
         let detail = json!({
-            "key_fingerprint": fingerprint_of(&key_bytes),
+            "key_fingerprint": fingerprint_of(key_bytes),
+            "method": method,
             "source": origin.source(),
-            "peer": peer.map(|address| address.to_string()),
-            "code_created_by": code_created_by,
+            "peer": origin.peer.map(|address| address.to_string()),
+            "code_created_by": live.created_by,
         })
         .to_string();
         log_event(
             &tx,
             Some(&device_id),
-            Some(&pairing_id),
+            Some(pairing_id),
             now,
             "device_paired",
             "pairing_code",
@@ -1354,7 +1651,9 @@ pub fn build_device_router(state: DeviceApiState) -> Router {
             "/api/v1/devices/pairings/{pairing_id}",
             get(pairing_status).delete(cancel_pairing),
         )
-        .route("/api/v1/devices/pair", post(pair))
+        .route("/api/v1/devices/pair/start", post(pair_start))
+        .route("/api/v1/devices/pair/finish", post(pair_finish))
+        .route("/api/v1/devices/pair/browser", post(pair))
         .route("/api/v1/devices/waiting", get(waiting))
         .route("/api/v1/devices/{device_id}/approve", post(approve))
         .route("/api/v1/devices/{device_id}/refuse", post(refuse))
@@ -1474,8 +1773,108 @@ struct PairBody {
     label: String,
 }
 
-/// Both extractors are required: a request without its listener tag or peer
-/// address is refused (500) rather than recorded as `in_process`.
+/// The device's answer once paired, or resumed.
+fn paired_view(state: &DeviceApiState, device: &DeviceRecord) -> serde_json::Value {
+    json!({
+        "device_id": device.device_id,
+        "station_id": state.registry.station_id,
+        "label": device.label,
+        "permissions": device.permissions,
+        "state": if device.waiting() { "waiting_for_approval" } else { "approved" },
+    })
+}
+
+fn pair_error(err: PairError) -> Response {
+    match err {
+        // Wrong, used and expired codes are indistinguishable, and so are
+        // an unknown slot, a refused point and a wrong confirmation.
+        PairError::Rejected => error(StatusCode::FORBIDDEN, "pairing_rejected"),
+        PairError::Invalid => error(StatusCode::BAD_REQUEST, "invalid_request"),
+        PairError::Busy => error(StatusCode::TOO_MANY_REQUESTS, "too_many_waiting_devices"),
+        PairError::Storage => unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairStartBody {
+    slot: String,
+    public_key: String,
+    label: String,
+    #[serde(rename = "pA")]
+    p_a: String,
+}
+
+/// The exchange binds the Station's CA, so it needs one: a Station without
+/// the TLS LAN listener has none, and only the browser way is left there.
+async fn pair_start(
+    State(state): State<DeviceApiState>,
+    Extension(listener): Extension<ListenerKind>,
+    ConnectInfo(crate::lan_tls::PeerAddr(peer)): ConnectInfo<crate::lan_tls::PeerAddr>,
+    Json(body): Json<PairStartBody>,
+) -> Response {
+    let Some((ca_hex, ca)) = state
+        .ca_sha256
+        .as_deref()
+        .and_then(|ca_hex| Some((ca_hex, unhex::<32>(ca_hex)?)))
+    else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "no_station_ca");
+    };
+    match state.registry.pair_start(
+        PairOrigin::network(listener, peer.ip()),
+        &body.slot,
+        &body.public_key,
+        &body.label,
+        &body.p_a,
+        &ca,
+        crate::now_unix(),
+    ) {
+        Ok(started) => private_response(
+            json!({
+                "exchange_id": started.exchange_id,
+                "pairing_id": started.pairing_id,
+                "ca_sha256": ca_hex,
+                "pB": started.p_b,
+            }),
+            StatusCode::OK,
+        ),
+        Err(err) => pair_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairFinishBody {
+    exchange_id: String,
+    #[serde(rename = "cA")]
+    c_a: String,
+}
+
+async fn pair_finish(
+    State(state): State<DeviceApiState>,
+    Extension(listener): Extension<ListenerKind>,
+    ConnectInfo(crate::lan_tls::PeerAddr(peer)): ConnectInfo<crate::lan_tls::PeerAddr>,
+    Json(body): Json<PairFinishBody>,
+) -> Response {
+    match state.registry.pair_finish(
+        PairOrigin::network(listener, peer.ip()),
+        &body.exchange_id,
+        &body.c_a,
+        crate::now_unix(),
+    ) {
+        Ok((device, c_b)) => {
+            let mut view = paired_view(&state, &device);
+            view["cB"] = json!(hex(&c_b));
+            private_response(view, StatusCode::CREATED)
+        }
+        Err(err) => pair_error(err),
+    }
+}
+
+/// The browser pairing page's route: the code itself, inside TLS
+/// (station #782, see `DEVICE_PAIRING.md`). Both extractors are required: a
+/// request without its listener tag or peer address is refused (500) rather
+/// than recorded as `in_process`.
 async fn pair(
     State(state): State<DeviceApiState>,
     Extension(listener): Extension<ListenerKind>,
@@ -1489,21 +1888,8 @@ async fn pair(
         &body.label,
         crate::now_unix(),
     ) {
-        Ok(device) => private_response(
-            json!({
-                "device_id": device.device_id,
-                "station_id": state.registry.station_id,
-                "label": device.label,
-                "permissions": device.permissions,
-                "state": if device.waiting() { "waiting_for_approval" } else { "approved" },
-            }),
-            StatusCode::CREATED,
-        ),
-        // Wrong, used and expired codes are indistinguishable.
-        Err(PairError::Rejected) => error(StatusCode::FORBIDDEN, "pairing_rejected"),
-        Err(PairError::Invalid) => error(StatusCode::BAD_REQUEST, "invalid_request"),
-        Err(PairError::Busy) => error(StatusCode::TOO_MANY_REQUESTS, "too_many_waiting_devices"),
-        Err(PairError::Storage) => unavailable(),
+        Ok(device) => private_response(paired_view(&state, &device), StatusCode::CREATED),
+        Err(err) => pair_error(err),
     }
 }
 
@@ -2058,11 +2444,27 @@ mod tests {
             params![pub_hex(&key(9))],
         )
         .unwrap();
+        old.execute(
+            "INSERT INTO device_pairing_codes VALUES ('c', 'aa', '[]', 't', 60, 360, NULL)",
+            [],
+        )
+        .unwrap();
         drop(old);
         let reg = DeviceRegistry::new(db.clone(), "station-a".into()).unwrap();
         let device = load_device(&db, "old").unwrap().unwrap();
         assert_eq!(device.approved_at_unix, Some(50));
         assert_eq!(device.permissions, vec![StationPermission::StationAdmin]);
+        // Station #782: a code from before has only a hash; it ends, and the
+        // hash goes.
+        let code: (String, String, i64) = Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT code_w, slot, expires_at_unix FROM device_pairing_codes",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(code, (String::new(), String::new(), 60));
         let token = login(&reg, "old", &key(9), 1_000_000).unwrap();
         assert!(reg.authenticate(&token, 1_000_001).is_some());
         // Opening again changes nothing.
@@ -2246,6 +2648,7 @@ mod tests {
                 detail,
                 json!({
                     "key_fingerprint": key_fingerprint(&pub_hex(&k)).unwrap(),
+                    "method": "browser_code",
                     "source": source,
                     "peer": stored_peer,
                     "code_created_by": created_by,
@@ -2403,16 +2806,22 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_single_use_expire_and_store_only_a_hash() {
+    fn codes_are_single_use_expire_and_store_only_their_scalar() {
         let (root, db, reg) = setup();
         let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
-        let stored: String = Connection::open(&db)
+        let normalized = normalize_code(&code.code).unwrap();
+        let (stored, slot): (String, String) = Connection::open(&db)
             .unwrap()
-            .query_row("SELECT code_sha256 FROM device_pairing_codes", [], |r| {
-                r.get(0)
+            .query_row("SELECT code_w, slot FROM device_pairing_codes", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
-        assert!(!stored.contains(&normalize_code(&code.code).unwrap()));
+        assert!(!stored.contains(&normalized));
+        assert_eq!(
+            stored,
+            hex(&pake::scalar_be(&pake::code_scalar(&normalized)))
+        );
+        assert_eq!(slot, normalized[..2]);
         let d = reg
             .pair(
                 PairOrigin::IN_PROCESS,
@@ -2774,3 +3183,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+mod exchange_tests;

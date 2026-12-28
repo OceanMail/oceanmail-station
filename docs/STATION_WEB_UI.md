@@ -292,7 +292,10 @@ pairing code) before the browser will open the page.
    it in IndexedDB (`oceanmail-station-pairing`, entry `pending:<code>`, with
    the Station id and the time) **before** it sends anything. A browser that cannot
    save the key stops there and says the code was not used. Then the page
-   sends only the raw public key to `POST /api/v1/devices/pair`, and on 201
+   sends the code and the raw public key to its own route
+   `POST /api/v1/devices/pair/browser` (station #782: native clients prove
+   the code without sending it; this page can't, see
+   [DEVICE_PAIRING.md](DEVICE_PAIRING.md#the-browser-page)), and on 201
    replaces that code's pending entry with the device record (key pair,
    device id and Station id) in one transaction; another code's pending
    entry (another tab) is left alone. The key is taken or saved in one
