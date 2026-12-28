@@ -15,6 +15,7 @@ use oceanmail_station::ocp::{OcpConfig, OcpMode};
 use oceanmail_station::radio_observer::{
     parse_rigctld_addr, radio_observer_loop, RadioObservation, SharedRadioObservation,
 };
+use oceanmail_station::sending_grants::{build_sending_grant_router, SendingGrantState};
 use oceanmail_station::status_api::{build_status_router, StatusApiState};
 use oceanmail_station::status_summary::{
     build_status_summary_router, QueueObserverReport, QueueObserverStatus, StatusSummaryState,
@@ -220,10 +221,15 @@ async fn main() -> Result<(), AnyError> {
                 ocp_state_dir: ocp_state_dir.clone(),
                 auth: auth.clone(),
                 radio: radio.clone(),
+                queue: observer_status.clone(),
             }))
             .merge(approval_api::build_approval_router(
                 approval_api::ApprovalApiState::new(auth.clone(), db_path.clone()),
             ))
+            .merge(build_sending_grant_router(SendingGrantState {
+                auth: auth.clone(),
+                db_path: db_path.clone(),
+            }))
             .merge(build_device_router(DeviceApiState {
                 auth,
                 registry: registry.clone(),
