@@ -92,6 +92,7 @@ The source header of `src/bin/oceanmail-ocp.rs` is the full usage text; the bina
 | `--stale-tmp-s N` | `3600` | at start, delete `enqueue` temp files (`.NAME.tmp`) in `SPOOL/out/PEER` older than this; at least `60`, as a smaller value could delete the temp file of an `enqueue` still running (station #795) |
 | `--max-peer-items`, `--max-peer-bytes`, `--max-total-items`, `--max-total-bytes`, `--min-free-bytes`, `--max-relay-bytes` | see [Inbound spool limits](#inbound-spool-limits) | |
 | `--station-conf FILE`, `--local-domains D,...`, `--accept-rcpt-domains D,...\|*`, `--peer-senders PEER=D+D,...` | see [Inbound delivery policy](#inbound-delivery-policy) | |
+| `--omail-lab-keys DIR`, `--omail-wharf NAME` | see [Receiving](#receiving-lab) | lab mode only; unset |
 
 At start, `station` logs one line with the settings it runs with, so the journal shows them without reading the unit or `/etc/default/oceanmail-ocp` (station #132):
 
@@ -311,7 +312,7 @@ There is no tool for a two-record file yet: the remake at expiry writes a single
 
 ## OMail objects (lab)
 
-`ocp/src/omail.rs` (station #656, slice 1 of #210) encodes and decodes an OMail object 0.1.0 of kind `mail`, following the PROPOSED [OMail object spec](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/omail-object.md) §3 to §5 and §9 with the rulings on OceanMail/oceanmail-project#163. It is lab code. Nothing in the Station sends or reads these objects yet. The spec may change, and the format may change with it, without migration (no backwards compatibility before 1.0).
+`ocp/src/omail.rs` (station #656, slice 1 of #210) encodes and decodes an OMail object 0.1.0 of kind `mail`, following the PROPOSED [OMail object spec](https://github.com/OceanMail/oceanmail-project/blob/main/docs/specifications/omail-object.md) §3 to §5 and §9 with the rulings on OceanMail/oceanmail-project#163. It is lab code. The Station opens and holds inbound ones in lab mode only ([below](#receiving-lab)); nothing sends them yet. The spec may change, and the format may change with it, without migration (no backwards compatibility before 1.0).
 
 - **Layout.** A CBOR array: `[ [0, 1], "mail", outer, inner ]`.
   - The outer map holds only `band`, `class` and `dest`. Band 0 is Emergency and Band 2 is Ordinary, and the two must agree.
@@ -337,7 +338,7 @@ There is no tool for a two-record file yet: the remake at expiry writes a single
 
 ### Sealing (lab)
 
-`ocp/src/seal.rs` (station #657, slice 2 of #210) seals and opens the inner map of a Band 2 `mail` object as ADR-022 version 1 defines it. Lab keys only (S1, ruling R5); nothing in the Station sends or reads sealed objects yet (slices 3 to 6, #658 to #661).
+`ocp/src/seal.rs` (station #657, slice 2 of #210) seals and opens the inner map of a Band 2 `mail` object as ADR-022 version 1 defines it. Lab keys only (S1, ruling R5); nothing in the Station sends sealed objects yet (slices 4 to 6, #659 to #661).
 
 - **Layout.** `[ [0, 1], "mail", outer, sealed ]`, with `sealed` a map of `ct`, `nonce`, `sig`, `signer` and `wraps`; each wrap is `[kid, enc, wct]`. The module comment has the sizes. The map inside the seal is the plain inner map, byte for byte.
 - **Payload.** ChaCha20-Poly1305 under a random 256-bit content key and a random 96-bit nonce. The associated data is the encoded `version`, `kind` and `outer` (the "header").
@@ -350,6 +351,29 @@ There is no tool for a two-record file yet: the remake at expiry writes a single
 - **Reference vectors.** `ocp/tests/vectors/omail-0.1-sealed.hex`: the public keys and key ids for labelled secrets, one sealed object (S1) with its plaintext inner map, and two tampered copies (S2 `dest`, S3 a ciphertext bit) that fail the signature. `vectors_file_is_what_the_sealer_makes` regenerates the file (`OCP_WRITE_VECTORS=1` rewrites it), and `vectors_open_as_documented` opens it from the file and the labels alone. Another implementation can check against them.
 - **Lab keys.** `keydir::OmailLabKeys::open(dir, station, LabMode::Lab)` makes and loads a Station's OMail keys: `NAME.omail-enc` and `NAME.omail-enc-secret` (X25519), `NAME.omail-sign` and `NAME.omail-sign-secret` (Ed25519), secrets mode 0600, never the ADR-026 link key, and they share a lab key directory with it. Every other Station's `*.omail-enc` and `*.omail-sign` there are its peers. `LabMode::NotLab` is refused before anything is read or written. They have no `not_after` and no rotation: an object sealed to a key must still open later, and the Wharf-signed directory of ADR-029 will set the real rules.
 - **Evidence.** Unit tests in `seal.rs` and `keydir.rs`; the `omail_sealed` fuzz target runs in `ocp-fuzz.yml`. A crypto review is #657 criterion 5. STATIC / UNIT evidence only.
+
+### Receiving (lab)
+
+`oceanmail-ocp station` gives an inbound item that is an OMail object to the Station object store, `src/object_store.rs` (station #658, slice 3 of #210), never to `sendmail`. Stage C items (`OCEANMAIL-MAIL 1` and `2`) go to Postfix as before.
+
+| Option | Meaning |
+|---|---|
+| `--omail-lab-keys DIR` | Lab key directory with this Station's OMail keys and its peers' published ones, read once at start. Refused outside lab mode. The Station's Grid name is its local mail domain (it needs exactly one), and its key name is the first label of that: `kslw` for `kslw.oceanmail.fyi`. Missing keys of its own are made. |
+| `--omail-wharf NAME` | The key name that may sign mail from anyone. |
+
+Without `--omail-lab-keys`, an offered object is refused with `CUSTODY 2`, as any item that is not mail, and the sender keeps it. (One already in the store is set aside: `OMail object, and this Station has no OMail keys`.) With it, the Station takes custody of an object like any item, and then takes these steps. One that fails is set aside with that reason, as in [Inbound delivery policy](#inbound-delivery-policy), and can be released the same way:
+
+1. **Verify.** `seal::open`, with its own order and reasons; then `dest` must be this Station.
+2. **The signer speaks for itself.** The signature proves which Station made the object, not that its `from` is true. So a Station's object must have a Grid `from` in its own name and a `msg_id` of its own. The Wharf's may carry anyone's, because Internet mail and copies of other Stations' mail come through it. Key `bddy` stands for `bddy.oceanmail.fyi` when this Station is `kslw.oceanmail.fyi`: the part after the first dot is shared.
+3. **Unpack** the body, under `MAX_MAIL_BYTES`. A decoder out of memory is retried, not set aside.
+4. **Policy.** The sender rule is that of the Postfix path, on `from`. A recipient (`to` and `cc`) is taken when it is in a local domain and has no `%` or `!`. The others are the Wharf's to serve, so they are not recorded as dropped, and `--accept-rcpt-domains` does not count: the object store passes nothing on. With no recipient here, the reason is `no recipient on this Station`. Accounts that have left are left out and recorded as on the Postfix path.
+5. **Hold.** The message goes to `SPOOL/objects/<message>-<fp>.msg`: one line of JSON (`fp`, `msg_id`, `signer`, `created`, `from`, `rcpts`), then the RFC 5322 message, in the clear, mode 0600 in a 0700 directory. The file is synced before it gets its name.
+
+`state/objects.jsonl` then gets one record, `held` (with `rcpts`) or `duplicate` (with `held_fp`), and `delivered/<fp>` marks the item done. After a crash between these steps the next pass finds the held file and records it.
+
+- **Duplicates** go by `msg_id` and recipient. The Wharf's copy of a message is another object with another fingerprint. A recipient who has the message already does not get it again; one who has not does, because a Bcc copy names only its own recipient and can reach the same boat as the `To` copy.
+- **`held` is not delivery.** The message is in no mailbox until slice 4 (#659) puts it there, and nothing shows it to anyone yet. Custody is unchanged: `CUSTODY 0` still means that the item as received is in `SPOOL/in`.
+- **Evidence.** Unit tests in `object_store/tests.rs` and in `oceanmail-ocp.rs` (`omail_objects`, through `deliver_pending` with a fake `sendmail`). No radio, no simulator run: the lab sender is slice 5 (#660).
 
 ## Measurement (ADR-014 rule 6)
 
