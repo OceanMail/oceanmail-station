@@ -214,7 +214,8 @@ once with `--item-format mail-v2`. SIMULATOR evidence only.
 
 Added one-way delay (station #326, gate OCP-5): `arm_c4.py
 --one-way-delay-s D` passes D to s0sim (`S0_ONE_WAY_DELAY_S`, gate SIM-2), so
-every link carries an extra D seconds one way (whole 20 ms blocks); the run
+every link carries an extra D seconds one way (whole 20 ms blocks, at most
+60 s: a larger value is a usage error, station #794); the run
 id gets `-owdD` and the result `one_way_delay_s` (the sim's own figure is
 `sim_final.added_one_way_delay_s`). Every run records `guard_timeouts`: Rust
 sessions per side that ended on the idle guard, from the session-summary
