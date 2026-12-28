@@ -180,6 +180,7 @@ use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as appr
 use oceanmail_station::lease::LeasePolicy;
 use oceanmail_station::ocp::keydir::LabMode;
 use oceanmail_station::ocp::{
+    live::SessionWatch,
     relay_retention::{
         Action as RetentionAction, Event as RetentionEvent, LogEntry, Origin, RelayRetention,
         RetentionPolicy, Timestamp, WharfConfirmations,
@@ -196,6 +197,7 @@ use oceanmail_station::ocp_airtime::{
     check_ledger, utc_day, Airtime, AirtimeLedger, CallLease, LedgerCheck, DIAL_ATTEMPT_LIMIT,
     KEEP_DAYS,
 };
+use oceanmail_station::ocp_live_session::{self, LiveDisplay};
 use oceanmail_station::ocp_scheduler::{
     band2_item, check_store, CallGate, CallOutcome, OcpScheduler, SenderClass, StoreCheck,
 };
@@ -4666,6 +4668,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let mut retention_timer = RetentionTimer::new(relay_retention_every(lab));
     run_relay_retention(&spool, &retention, &mut wharf);
     let store = ItemStore::open(spool.inbox()).map_err(|e| e.to_string())?;
+    // A crash can leave the display of a session that no longer runs.
+    if let Err(e) = ocp_live_session::clear(&spool.state()) {
+        log("station", &format!("session display: {e}"));
+    }
     spool.replay_transit();
     spool.deliver_pending(&store).await;
     // Route admission (station #21 slice 1, #625): with --state-db, every
@@ -5371,7 +5377,8 @@ async fn answer_link(
                 peer: peer.to_string(),
             }),
         };
-        let signals = stop.session_signals(t.ctl.signals());
+        let mut signals = stop.session_signals(t.ctl.signals());
+        let live = show_session(spool, UsageSide::Answered, &t.ctl, &mut signals);
         let data = match t.data() {
             Ok(d) => d,
             Err(e) => {
@@ -5397,6 +5404,7 @@ async fn answer_link(
         };
         let (rep, outbound) =
             Outbox::respond_with_items(Some(&outbox), &rcfg, inbox, signals, r, w).await;
+        drop(live);
         if let SessionEnd::Preempted { phase } = &rep.end {
             log("station", &preempted_line("answer", peer, phase));
         }
@@ -5434,6 +5442,26 @@ async fn answer_link(
 /// is `call` (placed) or `answer`.
 fn preempted_line(what: &str, peer: &str, phase: &str) -> String {
     format!("{what} {peer}: preempted by the scheduler in phase {phase} (emergency)")
+}
+
+/// Show the session `signals` are for in the status API while the returned
+/// value is held (station #810). A display that can't be written is logged,
+/// and the session runs without it.
+fn show_session(
+    spool: &Spool,
+    side: UsageSide,
+    ctl: &tnc::Control,
+    signals: &mut LinkSignals,
+) -> Option<LiveDisplay> {
+    let watch = SessionWatch::new();
+    signals.watch = Some(watch.clone());
+    match LiveDisplay::start(&spool.state(), side, watch, Some(ctl.tx_backlog())) {
+        Ok(live) => Some(live),
+        Err(e) => {
+            log("station", &format!("session display: {e}"));
+            None
+        }
+    }
 }
 
 /// The `custody-received.jsonl` record for outbound item `name` in `queue`
@@ -5947,7 +5975,8 @@ async fn call_peer(
         log("station", &format!("queue {peer}: {e}"));
         return (64, CallOutcome::Local, None);
     }
-    let signals = stop.session_signals(t.ctl.signals());
+    let mut signals = stop.session_signals(t.ctl.signals());
+    let live = show_session(spool, UsageSide::Placed, &t.ctl, &mut signals);
     let Ok(data) = t.data() else {
         return (2, CallOutcome::Local, None);
     };
@@ -5968,6 +5997,7 @@ async fn call_peer(
             return (2, CallOutcome::Local, None);
         }
     };
+    drop(live);
     if let SessionEnd::Preempted { phase } = &rep.end {
         log("station", &preempted_line("call", peer, phase));
     }
