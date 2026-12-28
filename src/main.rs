@@ -255,13 +255,16 @@ async fn main() -> Result<(), AnyError> {
             material.ca_sha256
         );
         // SW-01: the crew-device pairing screen is served here only, so it is
-        // reached over TLS and never over plain HTTP. It names no
-        // Station-management route; the M0 operator UI stays loopback only.
+        // reached over TLS and never over plain HTTP. Its page names
+        // no Station-management route; the M0 operator UI stays loopback only.
         // Station #192: tag the listener, so a pairing records `lan_tls`
         // from the listener and not from the peer address.
         let lan_app = build_health_router(state.clone())
             .merge(authenticated_router(lan_auth))
             .merge(oceanmail_station::pairing_ui::build_pairing_ui_router())
+            // Station #784: the administrator's page. It names management
+            // routes, which are admin-only here as everywhere.
+            .merge(oceanmail_station::pairing_screens::build_admin_router())
             .layer(Extension(ListenerKind::LanTls));
         let mut stop = lan_stop.clone();
         lan_task = Some(tokio::spawn(async move {
@@ -300,6 +303,8 @@ async fn main() -> Result<(), AnyError> {
         // above with the operator's credential. Loopback only, never on the
         // LAN listener; serving the page grants nothing.
         .merge(oceanmail_station::web_ui::build_web_ui_router())
+        // Station #784: "Pair device" on the Station's own display.
+        .merge(oceanmail_station::pairing_screens::build_display_router())
         .layer(Extension(observer_status))
         .layer(Extension(ListenerKind::Loopback))
         // Host/Origin guard for the loopback listener (station #11). Not

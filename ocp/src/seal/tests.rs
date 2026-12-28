@@ -291,10 +291,16 @@ fn a_changed_dest_band_or_ciphertext_byte_fails_the_signature() {
         }))
     ));
 
-    // A ciphertext byte, a nonce byte, a wrap byte, the signer's own
+    // A ciphertext byte, a key commitment byte, a nonce byte, a wrap byte, the signer's own
     // signature bytes.
     let mut s2 = s.clone();
     s2.ct[3] ^= 0x01;
+    assert_eq!(
+        open(&build(&header, &s2, sig, None), &k.wharf, signers(&k)),
+        Err(SealError::BadSignature)
+    );
+    let mut s2 = s.clone();
+    s2.kc[0] ^= 0x01;
     assert_eq!(
         open(&build(&header, &s2, sig, None), &k.wharf, signers(&k)),
         Err(SealError::BadSignature)
@@ -379,10 +385,49 @@ fn a_payload_that_does_not_open_is_named() {
     let i = s.wraps.iter().position(|w| w.kid == k.wharf.id()).unwrap();
     s.wraps[i].enc = enc;
     s.wraps[i].wct = wct.try_into().unwrap();
+    s.kc = key_commitment(&[9; 32]);
     let v = build(&header, &s, [0; 64], Some(&k.bddy));
     assert_eq!(
         open(&v, &k.wharf, signers(&k)),
         Err(SealError::PayloadDidNotOpen)
+    );
+}
+
+/// Station #803: a dishonest sender wraps a different content key for each
+/// recipient and signs it all. Whatever `kc` says, no two recipients get
+/// past it with different keys.
+#[test]
+fn recipients_with_different_content_keys_are_refused() {
+    let k = keys();
+    let (header, mut s, _) = parts(&sealed(&k));
+    let ceks = [(&k.wharf, [1u8; 32]), (&k.kslw, [2u8; 32])];
+    for (me, cek) in &ceks {
+        let (enc, wct) = hpke_seal(&me.public, secret("e"), WRAP_INFO, &header, cek).unwrap();
+        let w = s.wraps.iter_mut().find(|w| w.kid == me.id()).unwrap();
+        (w.enc, w.wct) = (enc, wct.try_into().unwrap());
+    }
+    // `kc` as the honest seal left it, and as SHA-256 of some third key.
+    for kc in [s.kc, key_commitment(&[3; 32])] {
+        s.kc = kc;
+        let v = build(&header, &s, [0; 64], Some(&k.bddy));
+        for (me, _) in &ceks {
+            assert_eq!(
+                open(&v, me, signers(&k)),
+                Err(SealError::KeyCommitmentMismatch)
+            );
+        }
+    }
+    // Committed to one of the two: the other recipient is refused before
+    // the payload is touched.
+    s.kc = key_commitment(&ceks[0].1);
+    let v = build(&header, &s, [0; 64], Some(&k.bddy));
+    assert_eq!(
+        open(&v, &k.wharf, signers(&k)),
+        Err(SealError::PayloadDidNotOpen)
+    );
+    assert_eq!(
+        open(&v, &k.kslw, signers(&k)),
+        Err(SealError::KeyCommitmentMismatch)
     );
 }
 
@@ -420,6 +465,7 @@ fn the_inner_map_inside_the_seal_is_read_strictly() {
     let (enc, wct) = hpke_seal(&k.wharf.public, secret("e"), WRAP_INFO, &header, &cek).unwrap();
     let s = Sealed {
         ct,
+        kc: key_commitment(&cek),
         nonce,
         signer: k.bddy.id(),
         wraps: vec![Wrap {
@@ -458,16 +504,17 @@ fn the_sealed_map_is_canonical_and_strict() {
     let (header, s, sig) = parts(&b);
     let reopen = |s: &Sealed| open(&build(&header, s, sig, None), &k.wharf, signers(&k));
 
-    // Keys in canonical order: "ct", "sig", "nonce", "wraps", "signer".
+    // Keys in canonical order: "ct", "kc", "sig", "nonce", "wraps",
+    // "signer".
     let m = s.encode(Some(&sig));
-    assert_eq!(m[0], 0xa5);
+    assert_eq!(m[0], 0xa6);
     let mut r = Reader { buf: &m, pos: 1 };
     let mut keys_seen = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         keys_seen.push(r.text("k").unwrap().to_string());
         skip(&mut r);
     }
-    assert_eq!(keys_seen, ["ct", "sig", "nonce", "wraps", "signer"]);
+    assert_eq!(keys_seen, ["ct", "kc", "sig", "nonce", "wraps", "signer"]);
 
     // No wraps, and wraps out of order or repeated.
     let mut s2 = s.clone();
@@ -508,7 +555,7 @@ fn the_sealed_map_is_canonical_and_strict() {
         // Shorter keys sort first; put it after the 2- or 3-letter ones.
         let mut r = Reader { buf: &m, pos: 1 };
         let mut at = m.len();
-        for _ in 0..5 {
+        for _ in 0..6 {
             let start = r.pos;
             let k = r.text("k").unwrap().to_string();
             if (k.len(), k.as_str()) > (key.len(), key) {
@@ -629,12 +676,12 @@ fn debug_never_shows_a_secret() {
 /// ADR-022 asks the implementing PR to measure the overhead: the sealed
 /// object less the same object with its inner map in the clear. Each wrap
 /// is 94 bytes (array head, 8-byte key id, 32-byte enc, 48-byte wrapped key
-/// with tag, each with its head). The rest is 135 bytes for an inner map of
+/// with tag, each with its head). The rest is 172 bytes for an inner map of
 /// 256 to 65,535 bytes: the sealed map's head and keys (27), the
-/// ciphertext's own byte-string head (3) and tag (16), the nonce (13), the
-/// signer key id (9), the signature (66) and the wraps array head (1).
+/// ciphertext's own byte-string head (3) and tag (16), the key commitment
+/// with its key (37, station #803), the nonce (13), the signer key id (9), the signature (66) and the wraps array head (1).
 #[test]
-fn overhead_is_135_bytes_plus_94_a_wrap() {
+fn overhead_is_172_bytes_plus_94_a_wrap() {
     let k = keys();
     let inner_len = encode_inner(&sample().inner).len();
     assert!((256..65_536).contains(&inner_len));
@@ -645,7 +692,7 @@ fn overhead_is_135_bytes_plus_94_a_wrap() {
         let b = seal(&sample(), &k.bddy, &rs).unwrap();
         assert_eq!(
             b.len() - (1 + header_len + inner_len),
-            135 + 94 * n,
+            172 + 94 * n,
             "{n} wraps"
         );
     }
@@ -663,7 +710,8 @@ fn vectors_text() -> String {
         "# OMail object 0.1 sealed mail test vectors (oceanmail-station #657).\n\
          # ADR-022 version 1 suite: HPKE base mode DHKEM(X25519, HKDF-SHA256) /\n\
          # HKDF-SHA256 / ChaCha20-Poly1305 wraps, ChaCha20-Poly1305 payload,\n\
-         # Ed25519 signature. Layout: ocp/src/seal.rs module docs.\n\
+         # Ed25519 signature; content key commitment (oceanmail-station #803).\n\
+         # Layout: ocp/src/seal.rs module docs.\n\
          # Every secret is SHA-256 of the quoted label. Random bytes are drawn\n\
          # from SHA-256(\"omail 0.1 vector random\" || n), n a 4-byte big-endian\n\
          # counter from 0, one 32-byte block per draw, truncated: the content\n\

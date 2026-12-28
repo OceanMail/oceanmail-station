@@ -263,6 +263,11 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
         ("/pair", "text/html"),
         ("/pair/app.js", "text/javascript"),
         ("/pair/style.css", "text/css"),
+        // Station #784: the administrator's approval page.
+        ("/pair/admin", "text/html"),
+        ("/pair/admin/codes.js", "text/javascript"),
+        ("/pair/admin/admin.js", "text/javascript"),
+        ("/pair/admin/style.css", "text/css"),
     ] {
         let (status, raw) = https_raw(&s, &ca, "GET", path, None, None).await.unwrap();
         assert_eq!(status, 200, "{path}");
@@ -286,6 +291,12 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
         !page.contains("/ui/app.js"),
         "operator UI script on LAN page"
     );
+
+    // The Station's own display is never served on LAN (station #784).
+    for path in ["/pair-device", "/pair-device/display.js"] {
+        let (status, _) = https_raw(&s, &ca, "GET", path, None, None).await.unwrap();
+        assert_eq!(status, 404, "{path} on LAN");
+    }
 
     // Console code carries the CA fingerprint the device must pin.
     let out = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))

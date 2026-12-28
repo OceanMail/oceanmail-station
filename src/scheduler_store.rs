@@ -31,9 +31,11 @@
 //!
 //! `oceanmail-station` only creates the tables and loads them once at start
 //! ([`crate::scheduling_state`]). `oceanmail-ocp station --state-db` uses a
-//! [`DurableScheduler`] for route admission on the calls it places
-//! ([`crate::ocp_scheduler`], #625); Band 2 selection is not wired yet (see
-//! `docs/LEASE_CONTROLLER.md`).
+//! [`DurableScheduler`] for the calls it places ([`crate::ocp_scheduler`]):
+//! route admission (#625) and Band 2 fair selection of what each call
+//! offers ([`DurableScheduler::select_band2`], #645). Item costs there are
+//! still size estimates until measured throughput is wired (#805). See
+//! `docs/LEASE_CONTROLLER.md`.
 
 use crate::band2_fairness::{
     self, FairnessLedger, FairnessSnapshot, FairnessSnapshotEntry, Group, Item, Scope, Selection,
