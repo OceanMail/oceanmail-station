@@ -1227,20 +1227,23 @@ impl DeviceRegistry {
         let locked = self.peer_locked(peer, now);
         let mut connection = open(&self.db_path).map_err(|_| PairError::Storage)?;
         forget_spent_codes(&connection, now).map_err(|_| PairError::Storage)?;
+        // Read the code inside the write transaction: two requests with one
+        // code must not both see it unused (Codex P2 on #821).
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| PairError::Storage)?;
         let proven = match normalize_code(code) {
             None => None,
             Some(normalized) => {
                 let w = pake::scalar_be(&pake::code_scalar(&normalized));
-                live_code(&connection, "slot", code_slot(&normalized), now)?
+                live_code(&tx, "slot", code_slot(&normalized), now)?
                     .filter(|live| bool::from(live.w.ct_eq(&w)))
             }
         };
         let Some(live) = proven else {
+            drop(tx);
             return self.rejected(&connection, locked, peer, now);
         };
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| PairError::Storage)?;
         let result = self.complete(
             tx,
             &live,
@@ -1461,11 +1464,18 @@ impl DeviceRegistry {
             return Err(PairError::Busy);
         }
         let device_id = uuid::Uuid::new_v4().to_string();
-        tx.execute(
-            "UPDATE device_pairing_codes SET used_at_unix = ?2 WHERE pairing_id = ?1",
-            params![pairing_id, now],
-        )
-        .map_err(|_| PairError::Storage)?;
+        // Callers read `live` in this transaction; the guard keeps a code
+        // single use even if one did not.
+        let claimed = tx
+            .execute(
+                "UPDATE device_pairing_codes SET used_at_unix = ?2\n\
+                 WHERE pairing_id = ?1 AND used_at_unix IS NULL",
+                params![pairing_id, now],
+            )
+            .map_err(|_| PairError::Storage)?;
+        if claimed != 1 {
+            return Err(PairError::Rejected);
+        }
         tx.execute(
             "INSERT INTO paired_devices(device_id, public_key_hex, label, permissions_json,\n\
              pairing_id, paired_at_unix) VALUES (?1, ?2, ?3, '[]', ?4, ?5)",

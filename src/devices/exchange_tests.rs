@@ -365,3 +365,38 @@ fn the_browser_route_checks_the_code_against_the_scalar() {
     assert!(device.waiting());
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Codex P2 on #821: browsers sending one code at the same moment pair one
+/// device, never more. Each request reads the code in its own write
+/// transaction.
+#[test]
+fn one_code_pairs_one_device_under_concurrent_browser_requests() {
+    for _ in 0..3 {
+        let (root, db, reg) = setup();
+        let code = create_pairing_code(&db, "t", 100, PairingLimits::default()).unwrap();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (1..=4u8)
+            .map(|seed| {
+                let (reg, code, start) = (reg.clone(), code.code.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    reg.pair(
+                        from(seed),
+                        &code,
+                        &hex(&key(seed).verifying_key().to_bytes()),
+                        "a",
+                        101,
+                    )
+                })
+            })
+            .collect();
+        let paired = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(paired, 1);
+        assert_eq!(list_devices(&db).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
