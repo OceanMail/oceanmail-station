@@ -454,6 +454,11 @@ fn web_ui_is_served_on_loopback_without_station_data() {
         ("/", "text/html"),
         ("/ui/app.js", "text/javascript"),
         ("/ui/style.css", "text/css"),
+        // Station #784: "Pair device" on the Station's own display.
+        ("/pair-device", "text/html"),
+        ("/pair-device/codes.js", "text/javascript"),
+        ("/pair-device/display.js", "text/javascript"),
+        ("/pair-device/style.css", "text/css"),
     ] {
         let raw = get_raw(s.port, path, "");
         let lower = raw.to_ascii_lowercase();
@@ -467,7 +472,8 @@ fn web_ui_is_served_on_loopback_without_station_data() {
         assert!(!raw.contains(&station_id), "{path} leaks the station id");
     }
     // SW-01: the crew pairing screen is TLS-only; plain HTTP never serves it.
-    for path in ["/pair", "/pair/app.js", "/pair/style.css"] {
+    // Nor the administrator's approval page (station #784).
+    for path in ["/pair", "/pair/app.js", "/pair/style.css", "/pair/admin"] {
         let raw = get_raw(s.port, path, "");
         assert!(raw.starts_with("HTTP/1.1 404"), "{path} on loopback: {raw}");
     }

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Pair a device - OceanMail Station</title>
+<link rel="stylesheet" href="/pair-device/style.css">
+<script src="/pair-device/codes.js" defer></script>
+<script src="/pair-device/display.js" defer></script>
+</head>
+<body>
+<header class="bar"><span class="name">OceanMail Station</span></header>
+<main>
+  <section class="panel" aria-labelledby="title">
+    <h1 id="title">Pair a device</h1>
+    <p>Press the button, then type the code on the phone or computer you want to
+      pair. Each code pairs one device. An administrator approves it afterward.</p>
+    <button type="button" id="pair-device" class="main-button">Pair device</button>
+    <p class="error" id="codes-error" role="alert"></p>
+    <ul id="codes" class="cards"></ul>
+  </section>
+</main>
+</body>
+</html>
