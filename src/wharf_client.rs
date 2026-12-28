@@ -64,6 +64,8 @@ pub enum WharfError {
     Local(String),
     /// The state file could not be read or written.
     Store(io::Error),
+    /// Another run holds the state file for a change. Nothing was sent.
+    Busy,
 }
 
 impl WharfError {
@@ -75,6 +77,7 @@ impl WharfError {
                 | Self::NotDue { .. }
                 | Self::Unavailable { .. }
                 | Self::Transport(_)
+                | Self::Busy
         )
     }
 }
@@ -102,6 +105,9 @@ impl fmt::Display for WharfError {
             Self::Protocol(why) => write!(f, "the Wharf's answer is not in the contract: {why}"),
             Self::Local(why) => f.write_str(why),
             Self::Store(err) => write!(f, "Wharf state file: {err}"),
+            Self::Busy => f.write_str(
+                "another oceanmail-station-wharf is changing the state file; try again when it is done",
+            ),
         }
     }
 }
@@ -208,6 +214,7 @@ impl WharfClient {
         let ca_sha256 = parse_fingerprint(ca_sha256).ok_or_else(|| {
             WharfError::Local("the CA fingerprint must be a SHA-256, 64 hex digits".into())
         })?;
+        let _held = self.store.lock()?;
         let mut state = self.store.load()?;
         if !replace && state.pending.is_some() {
             return Err(WharfError::Local(
@@ -275,6 +282,7 @@ impl WharfClient {
     /// Ask once how the waiting registration stands. When it is approved,
     /// the certificate is checked, saved, and then used for the first time.
     pub async fn poll(&self) -> Result<Registration, WharfError> {
+        let _held = self.store.lock()?;
         let mut state = self.store.load()?;
         let pending = state
             .pending
@@ -361,6 +369,7 @@ impl WharfClient {
     /// that use is what makes the Wharf retire the old certificate. If the
     /// answer is lost, the old certificate still works: renew again.
     pub async fn renew(&self, now: i64) -> Result<Whoami, WharfError> {
+        let _held = self.store.lock()?;
         let mut state = self.store.load()?;
         let current = registered(&state)?.clone();
         waited(state.renew_after, RENEWAL_WAIT, now)?;

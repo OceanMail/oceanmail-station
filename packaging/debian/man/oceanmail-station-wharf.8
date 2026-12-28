@@ -97,6 +97,17 @@ Where the keys and the certificate are kept.
 The default state file.
 It holds private keys: its mode is 0600, and one that others can open is
 refused.
+.TP
+.I /var/lib/oceanmail-station/wharf.json.lock
+Held while
+.B register
+or
+.B renew
+(and
+.B status
+with a waiting request) changes the state file, so two runs never
+overwrite each other's keys.
+A run that finds it held stops at once with exit status 75.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -104,8 +115,9 @@ The command got its answer.
 A request that still waits or was rejected is also an answer.
 .TP
 .B 75
-Not now: no connection, the Wharf is busy, too many requests, or the
-certificate is not due for renewal.
+Not now: no connection, the Wharf is busy, too many requests, the
+certificate is not due for renewal, or another run is changing the state
+file.
 The same command can succeed later.
 .TP
 .B 2

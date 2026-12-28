@@ -45,6 +45,11 @@ pub struct State {
     pub renew_after: Option<i64>,
 }
 
+/// The state file held for one change; see [`WharfStore::lock`].
+pub struct StoreLock {
+    _file: fs::File,
+}
+
 /// The state file at a path. The directory must exist and belong to the
 /// user that runs this; the file must be that user's alone.
 #[derive(Clone, Debug)]
@@ -111,6 +116,34 @@ impl WharfStore {
             .and_then(|d| d.sync_all())
             .map_err(at(dir))?;
         Ok(())
+    }
+
+    /// Hold the state file for one whole change: load, the Wharf's answer
+    /// and save. Another process that holds it makes this
+    /// [`WharfError::Busy`] at once, rather than wait or overwrite what that
+    /// process saves (Codex P2 on #831). The lock is on a file beside the
+    /// state, `<state>.lock`, mode 0600, and ends when the guard is dropped
+    /// or the process exits.
+    pub fn lock(&self) -> Result<StoreLock, WharfError> {
+        let dir = self.dir();
+        check_owner(&fs::metadata(dir).map_err(at(dir))?).map_err(at(dir))?;
+        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
+        name.push(".lock");
+        let path = dir.join(name);
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(at(&path))?;
+        check_owner(&file.metadata()?).map_err(at(&path))?;
+        match file.try_lock() {
+            Ok(()) => Ok(StoreLock { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(WharfError::Busy),
+            Err(fs::TryLockError::Error(err)) => Err(at(&path)(err).into()),
+        }
     }
 
     fn dir(&self) -> &Path {
@@ -247,5 +280,29 @@ mod tests {
         write_private(&path, b"{\"version\": 9}").unwrap();
         let err = WharfStore::new(&path).load().err().unwrap().to_string();
         assert!(err.contains("unknown version 9"), "{err}");
+    }
+
+    /// Codex P2 on #831: one change at a time. A second holder, in this
+    /// process or another (the lock is the operating system's, on an open
+    /// file), is turned away until the first lets go.
+    #[test]
+    fn one_change_at_a_time() {
+        let dir = Dir::new();
+        let store = WharfStore::new(dir.0.join("wharf.json"));
+        let held = store.lock().unwrap();
+        assert!(matches!(store.lock(), Err(WharfError::Busy)));
+        assert!(WharfError::Busy.is_temporary());
+        drop(held);
+        let again = store.lock().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.0.join("wharf.json.lock"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(again);
     }
 }
