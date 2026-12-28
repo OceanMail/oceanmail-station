@@ -14,6 +14,7 @@ use std::{
 };
 
 use oceanmail_ocp::wire::{self, Hello, V0_1, V0_2};
+use oceanmail_station::ocp_live_session::{self, LiveState, FILE_NAME};
 use support::{FakeTnc, Spawn, Station};
 
 /// Fake TNC: answers `DISCONNECT` with `DISCONNECTED` (unless told to
@@ -174,6 +175,40 @@ fn sigterm_during_a_session_ends_it_within_the_grace_and_disconnects() {
         "stop reason logged:\n{err}"
     );
     spool_is_whole(s.root());
+}
+
+/// Station #810: the running session is in `state/live-session.json` while
+/// it runs and gone when it has ended, and one a crash left is removed at
+/// start. No callsign is in it.
+#[test]
+fn a_running_session_is_shown_only_while_it_runs() {
+    let tnc = fake_tnc(true);
+    let left = r#"{"side":"placed","started_unix":1,"updated_unix":9000000000,"phase":"items",
+        "receiving":null,"sending":null,"modem_backlog_bytes":null}"#;
+    let mut s = spawn_with("live", tnc.port, &["--sendmail", "/bin/false"], |root| {
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(root.join("state").join(FILE_NAME), left).unwrap();
+    });
+    let state = s.root().join("state");
+    let shown = || ocp_live_session::read(&state, oceanmail_station::now_unix()).unwrap();
+    assert!(matches!(shown(), LiveState::Stale { .. } | LiveState::None));
+    assert!(
+        tnc.wait_line("LISTEN ON", Duration::from_secs(20)),
+        "station listening"
+    );
+    assert_eq!(shown(), LiveState::None, "the file left behind is gone");
+    let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _session = start_session(&tnc, &mut ctl);
+    let LiveState::Running(live) = shown() else {
+        panic!("the session is running: {:?}", shown());
+    };
+    assert_eq!(live.side, "answered");
+    let text = std::fs::read_to_string(state.join(FILE_NAME)).unwrap();
+    assert!(!text.contains("peerb") && !text.contains("testa"), "{text}");
+    s.sigterm();
+    let (status, _, err) = s.wait_exit(Duration::from_secs(20));
+    assert!(status.success(), "exit after SIGTERM: {status}\n{err}");
+    assert_eq!(shown(), LiveState::None, "the session ended");
 }
 
 /// Review of #241: a stop that lands while a session is being torn down

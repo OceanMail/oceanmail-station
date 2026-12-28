@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Session tests over in-memory byte streams. No Mercury, no network.
 
+use super::live::{SessionView, SessionWatch};
 use super::session::{
     call, call_exchange, respond, respond_exchange, CallerConfig, Inbox, LinkProgress, LinkSignals,
     OfferRefused, OutItem, ResponderConfig, SessionEnd,
@@ -4816,4 +4817,144 @@ async fn preempted_mid_item_resumes_at_0_3() {
 /// A fingerprint in lowercase hex, as the reports' `_by_fp` maps key it.
 fn fp_hex(fp: &wire::Fingerprint) -> String {
     fp.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// --- the live view (station #810) ----------------------------------------------
+
+/// A slow uplink of `items`, with both ends' views read every 50 ms.
+async fn watched_uplink(
+    items: &[OutItem],
+    store: &ItemStore,
+) -> (Vec<SessionView>, Vec<SessionView>) {
+    let (caller_end, mid_a) = duplex(1 << 20);
+    let (mid_b, resp_end) = duplex(1 << 20);
+    let (ar, aw) = split(caller_end);
+    let (ma_r, ma_w) = split(mid_a);
+    let (mb_r, mb_w) = split(mid_b);
+    let (br, bw) = split(resp_end);
+    throttle(ma_r, mb_w, 256, Duration::from_millis(20), None);
+    throttle(mb_r, ma_w, 1 << 16, Duration::ZERO, None);
+    let ccfg = CallerConfig::new("N0", 1, false);
+    let mut rcfg = ResponderConfig::new("N1", 1, false);
+    rcfg.progress_every = Duration::from_millis(100);
+    let (cw, rw) = (SessionWatch::new(), SessionWatch::new());
+    let signals = |w: &SessionWatch| LinkSignals {
+        watch: Some(w.clone()),
+        ..Default::default()
+    };
+    let (mut cv, mut rv) = (vec![cw.view()], vec![rw.view()]);
+    let session = async {
+        tokio::join!(
+            call(&ccfg, items, signals(&cw), ar, aw),
+            respond(&rcfg, store, signals(&rw), br, bw)
+        )
+    };
+    tokio::pin!(session);
+    let (c, r) = loop {
+        tokio::select! {
+            done = &mut session => break done,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                cv.push(cw.view());
+                rv.push(rw.view());
+            }
+        }
+    };
+    let c = c.unwrap();
+    assert_eq!(c.end, SessionEnd::Complete);
+    assert_eq!(r.end, SessionEnd::Complete);
+    cv.push(cw.view());
+    rv.push(rw.view());
+    (cv, rv)
+}
+
+/// Station #810: while items cross a slow link, the receiver's view counts
+/// what arrived, and the sender's keeps the three figures apart: asked for,
+/// handed to the modem (at once, here) and reported by the peer.
+#[tokio::test(start_paused = true)]
+async fn the_live_view_follows_a_transfer_from_both_ends() {
+    let dir = temp_dir("live");
+    let store = ItemStore::open(&dir).unwrap();
+    let items = [item(16_000, 9, 1), item(500, 3, 1)];
+    let (cv, rv) = watched_uplink(&items, &store).await;
+    assert_eq!(
+        (cv[0].phase, cv[0].sending, cv[0].receiving),
+        ("hello", None, None)
+    );
+
+    let sent: Vec<_> = cv.iter().filter_map(|v| v.sending).collect();
+    assert!(sent.iter().all(|s| (s.items, s.wanted) == (2, 16_500)));
+    // The modem has it all long before the peer reports any of it.
+    assert!(sent
+        .iter()
+        .any(|s| s.handed_to_modem == 16_500 && s.peer_reported.is_none()));
+    let reports: Vec<u64> = sent.iter().filter_map(|s| s.peer_reported).collect();
+    assert!(
+        reports.iter().any(|b| (1..16_000).contains(b)),
+        "{reports:?}"
+    );
+    assert!(reports.windows(2).all(|w| w[0] <= w[1]), "{reports:?}");
+    assert_eq!(reports.last(), Some(&16_500), "by CUSTODY");
+    assert!(
+        cv.iter().all(|v| v.receiving.is_none()),
+        "nothing was offered back"
+    );
+
+    let got: Vec<_> = rv.iter().filter_map(|v| v.receiving).collect();
+    assert!(got.iter().all(|r| (r.items, r.wanted) == (2, 16_500)));
+    assert!(got.iter().any(|r| (1..16_000).contains(&r.received)));
+    assert!(got.windows(2).all(|w| w[0].received <= w[1].received));
+    assert_eq!(got.last().unwrap().received, 16_500);
+    assert!(rv.iter().all(|v| v.sending.is_none()));
+    assert!(rv.iter().any(|v| v.phase == "items"));
+    assert_eq!(rv.last().unwrap().phase, "bye");
+    cleanup(&dir);
+}
+
+/// An item continued from an earlier session counts only what was missing,
+/// at both ends, and an item the receiver holds counts nothing.
+#[tokio::test(start_paused = true)]
+async fn the_live_view_counts_a_continued_item_from_where_it_was() {
+    let dir = temp_dir("live-resume");
+    let store = ItemStore::open(&dir).unwrap();
+    let (partial, held) = (item(16_000, 9, 1), item(500, 3, 1));
+    store
+        .write(&wire::fingerprint(&partial.data), 0, &partial.data[..6_000])
+        .unwrap();
+    watched_uplink(std::slice::from_ref(&held), &store).await;
+    let (cv, rv) = watched_uplink(&[held, partial], &store).await;
+    let s = cv.last().unwrap().sending.unwrap();
+    assert_eq!(
+        (s.items, s.wanted, s.handed_to_modem, s.peer_reported),
+        (1, 10_000, 10_000, Some(10_000))
+    );
+    assert!(cv
+        .iter()
+        .filter_map(|v| v.sending?.peer_reported)
+        .all(|b| b <= 10_000));
+    let r = rv.last().unwrap().receiving.unwrap();
+    assert_eq!((r.items, r.wanted, r.received), (1, 10_000, 10_000));
+    cleanup(&dir);
+}
+
+/// Offered sizes are the peer's word and may not add up to a u64.
+#[tokio::test]
+async fn the_live_view_survives_absurd_offered_sizes() {
+    let dir = temp_dir("live-huge");
+    let store = ItemStore::open(&dir).unwrap();
+    let entry = |seed: u8| OfferEntry {
+        size: u64::MAX - 1,
+        ..item(5, seed, 1).entry()
+    };
+    let mut input = hello("N0", 1, false);
+    input.extend(wire::encode_offer(&[entry(1), entry(2)]));
+    let mut out: Vec<u8> = Vec::new();
+    let watch = SessionWatch::new();
+    let signals = LinkSignals {
+        watch: Some(watch.clone()),
+        ..Default::default()
+    };
+    let rcfg = ResponderConfig::new("N1", 1, false);
+    respond(&rcfg, &store, signals, &input[..], &mut out).await;
+    assert_eq!(watch.view().receiving.unwrap().wanted, u64::MAX);
+    cleanup(&dir);
 }
