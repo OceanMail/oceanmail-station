@@ -18,6 +18,12 @@ liblzma = { version = "=0.4.9", default-features = false, features = ["static"] 
 # Fallback if it is abandoned: reed-solomon-novelpoly (docs/OCP_RUST.md).
 reed-solomon-simd = "=3.1.0"
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+# Station #657: OMail sender signatures (ADR-022 decision 3). The same major
+# as the Station crate (src/devices.rs), so Cargo.lock keeps one version.
+ed25519-dalek = "=3.0.0"
+# Station #657: content keys, nonces and ephemeral keys for sealing. The
+# same major as the Station crate.
+getrandom = "=0.4.4"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"
