@@ -17,17 +17,17 @@ liblzma = { version = "=0.4.9", default-features = false, features = ["static"] 
 # crate's own tests on x86_64 and aarch64 (Neon) in rust-cross-arch.yml.
 # Fallback if it is abandoned: reed-solomon-novelpoly (docs/OCP_RUST.md).
 reed-solomon-simd = "=3.1.0"
-chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-time = "0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
-uuid = { version = "1", features = ["v4"] }
-x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets", "zeroize"] }
-zeroize = "1"
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+time = "=0.3.55"
+tokio = { version = "=1.54.2", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+uuid = { version = "=1.29.3", features = ["v4"] }
+x25519-dalek = { version = "=3.0.0", features = ["getrandom", "static_secrets", "zeroize"] }
+zeroize = "=1.9.2"
 
 [dev-dependencies]
 # Paused tokio clock for timing tests (`#[tokio::test(start_paused = true)]`),
 # so guard and PROGRESS timing never depends on runner load.
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "=1.54.2", features = ["test-util"] }
