@@ -253,6 +253,8 @@ Not in this preview: gateway and relay policy, queue actions, traffic by
 band and lease split, diagnostics detail and identity/users/devices screens.
 Crew devices pair over the ADR-013 TLS listener with a separate page (see
 "Crew-device pairing screen" below); the operator UI is not served there.
+Making codes and approving devices have their own pages too (see "Pair
+device on the display, and approval" below).
 
 ## Security
 
@@ -282,8 +284,8 @@ does not serve it (404), so the page and the device key are only reached over
 TLS. The phone must trust the Station CA (`ca_sha256` comes with every
 pairing code) before the browser will open the page.
 
-1. The operator creates a code (`oceanmail-device-pairing start` or the admin
-   API) and gives it to the crew member.
+1. Someone makes a code: "Pair device" on the Station's display, an
+   administrator's device, or `oceanmail-device-pairing start`.
 2. The page checks for a secure context, IndexedDB and WebCrypto Ed25519. If
    the browser can't make a non-extractable Ed25519 key, it says so and stops;
    there is no fallback to an exportable key.
@@ -323,7 +325,8 @@ pairing code) before the browser will open the page.
 
 Security: same CSP, `no-store`, `nosniff`, `no-referrer` and
 `X-Frame-Options` as the operator UI, plus `Strict-Transport-Security`. Text
-only (`textContent`), no links, fetches with `credentials: "omit"` and
+only (`textContent`), one link (to `/pair/admin`, shown only while the
+Station says this session holds `station_admin`), fetches with `credentials: "omit"` and
 `redirect: "error"`. The script calls only health, pair, challenge, token,
 auth context and the device's own account grants (below), with GET and POST,
 and DELETE for one of its own grants; it names no Station-management route
@@ -362,6 +365,39 @@ There is no operator approval step. Since the owner decision of
 2026-12-08 the account's own credential is the authority
 (`docs/DEVICE_PAIRING.md`), so the Station has no approval to show.
 Lock and unlock detail waits on owner question Q9.
+
+## Pair device on the display, and approval (station #784)
+
+Two pages, one per listener. They share `style.css` and `codes.js`.
+
+**`/pair-device`, loopback only.** For the Station's own screen; it needs no
+sign-in. "Pair device" makes a code and shows it with the minutes left. Each
+tap makes another code, and each has its own card with **Cancel**. Every few
+seconds a card asks what became of its code and says so: the name of the
+device that paired, expired, or cancelled. The page sends no `Authorization`
+header, because the Station takes a loopback request without one as its
+display. It can make, read and cancel codes and nothing else: it can't list
+or approve devices. The LAN listener doesn't serve it (404). A reload
+forgets the codes on screen; they still expire on time.
+
+**`/pair/admin`, TLS LAN listener only.** For a device that holds
+`station_admin`. It uses the session of the `/pair` page in the same tab, so
+the administrator signs in there and follows **Approve devices**. Without a
+session it asks the Station for nothing and points to `/pair`. It lists
+every waiting device with its name, key fingerprint, where it paired from,
+when it is removed, and what it asked for. No box is ticked beforehand: what
+the device asked for is marked, and the administrator ticks what to give.
+**Approve** with no box ticked approves the device with no Station
+permission. **Refuse** removes the pairing. The page also has its own "Pair
+device" button, for a Station with no screen. A device's name and request
+are its own words and are written as text only.
+
+The first administrator device is still approved on the Station console
+(`oceanmail-device-pairing approve --device-id ID --permission
+station_admin --permission auth_context_read`); see
+`docs/DEVICE_PAIRING.md`. `/pair` learns that a device is an administrator
+from `/api/v1/auth/context`, so without `auth_context_read` it shows no
+link; opening `/pair/admin` in the same tab still works.
 
 ## Preview on a lab host (for example HAL 9000)
 
@@ -425,5 +461,8 @@ sources truthfully; pairing screen 404 on loopback), `tests/lan_tls.rs`
 (operator UI not served on the LAN listener; pairing screen served there with
 CSP and HSTS, `/` redirects to it). `src/pairing_ui.rs` tests: non-extractable
 Ed25519 key generation, public key only exported, IndexedDB, signed-message
-domain matches `devices.rs`, only pairing/sign-in routes, no management routes
-or links. No LIVE/PRODUCT or RF evidence.
+domain matches `devices.rs`, only pairing/sign-in routes, no management routes,
+and the one link to `/pair/admin`. `src/pairing_screens/tests.rs` runs both
+pages' scripts in Node (codes, approve, refuse, no session); the two
+INTEGRATION tests above also check that each page is on its own listener only.
+No LIVE/PRODUCT or RF evidence.

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Approve devices - OceanMail Station</title>
+<link rel="stylesheet" href="/pair/admin/style.css">
+<script src="/pair/admin/codes.js" defer></script>
+<script src="/pair/admin/admin.js" defer></script>
+</head>
+<body>
+<header class="bar"><span class="name">OceanMail Station</span></header>
+<main>
+  <section id="refused" class="panel" hidden>
+    <h1>Not available here</h1>
+    <p id="refused-reason" role="alert"></p>
+    <p><a href="/pair">Open the pairing page</a></p>
+  </section>
+
+  <div id="admin" hidden>
+    <section class="panel" aria-labelledby="devices-title">
+      <h1 id="devices-title">Devices waiting for approval</h1>
+      <p>Compare each key fingerprint with the one shown on the device. A device
+        chooses its own name, so the name proves nothing.</p>
+      <p id="devices-empty">No device is waiting.</p>
+      <p id="devices-result" role="status" tabindex="-1"></p>
+      <p class="error" id="devices-error" role="alert"></p>
+      <ul id="devices" class="cards"></ul>
+    </section>
+
+    <section class="panel" aria-labelledby="codes-title">
+      <h2 id="codes-title">Pair a device</h2>
+      <p>For a Station without a screen of its own. Each code pairs one device.</p>
+      <button type="button" id="pair-device" class="main-button">Pair device</button>
+      <p class="error" id="codes-error" role="alert"></p>
+      <ul id="codes" class="cards"></ul>
+    </section>
+  </div>
+</main>
+</body>
+</html>
