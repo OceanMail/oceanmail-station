@@ -8,6 +8,7 @@
 //! ```text
 //! object = [ version, kind, outer, sealed ]      ; outer.band 2, class "ordinary"
 //! sealed = { "ct":     bytes,                     ; ChaCha20-Poly1305(inner map) || tag
+//!            "kc":     bytes .size 32,            ; commitment to the content key
 //!            "nonce":  bytes .size 12,
 //!            "sig":    bytes .size 64,            ; Ed25519
 //!            "signer": bytes .size 8,             ; signing key id
@@ -27,10 +28,17 @@
 //!   single-shot seal of the content key per recipient, with info
 //!   [`WRAP_INFO`] and associated data `header`. Each wrap is 94 encoded
 //!   bytes. Wraps are sorted by key id, and a key id appears once.
+//! - **Key commitment** (station #803): `kc` is SHA-256 over a label and
+//!   the content key. ChaCha20-Poly1305 does not commit to its key: a
+//!   dishonest sender can make one ciphertext that opens to two different
+//!   messages under two keys, and wrap a different key for each recipient,
+//!   so the Wharf would check one message and the Station deliver another
+//!   ("invisible salamanders", Len, Grubbs and Ristenpart 2021). `kc`
+//!   names one key, so at most one of them opens.
 //! - **Signature** (decision 3, spec §3 "Signature coverage"): Ed25519 by
 //!   the sending Station's signing key over [`SIG_CONTEXT`], `header` and
 //!   the sealed map without `sig`. So it covers `version`, `kind`, `outer`,
-//!   the wraps, the nonce, the signer key id and the ciphertext. `created`
+//!   the wraps, the key commitment, the nonce, the signer key id and the ciphertext. `created`
 //!   is in the inner map (OPEN-5), so the signature covers it through the
 //!   ciphertext.
 //! - **Key ids** are the first 8 bytes of SHA-256 over a domain label and
@@ -40,7 +48,8 @@
 //! - **[`open`] checks before it uses any plaintext**, in this order, each
 //!   failure with its own [`SealError`]: the object's form and caps, the
 //!   signer key id is one the caller knows, the signature, a wrap for our
-//!   key id, the wrap opens, the payload opens. Only then is the inner map
+//!   key id, the wrap opens, its key is the one `kc` commits to, the payload
+//!   opens. Only then is the inner map
 //!   read, as strictly as [`crate::omail::decode`] reads a Band 0 one.
 //! - **No Wharf-only section.** Bcc recipients travel in a separate
 //!   Wharf-only object (R4); a `bcc` key inside the seal is refused, as in
@@ -91,6 +100,8 @@ pub const TAG_LEN: usize = 16;
 pub const SIG_LEN: usize = 64;
 /// HPKE ciphertext of a content key: the key and its tag.
 pub const WRAP_CT_LEN: usize = CONTENT_KEY_LEN + TAG_LEN;
+/// Length of the content key commitment (SHA-256).
+pub const COMMIT_LEN: usize = 32;
 /// Most wraps one object carries: the Wharf and the known boats that get a
 /// direct manifest (spec §5 "Wraps").
 pub const MAX_WRAPS: usize = 64;
@@ -100,6 +111,8 @@ pub const WRAP_INFO: &[u8] = b"OceanMail omail-object 0.1 content key";
 /// Signed before the header and the sealed map, so an OMail signature is
 /// never valid for anything else signed with the same key.
 pub const SIG_CONTEXT: &[u8] = b"OceanMail omail-object 0.1 signature\0";
+/// Hashed before the content key in the key commitment `kc`.
+pub const COMMIT_LABEL: &[u8] = b"OceanMail omail-object 0.1 key commitment\0";
 const ENC_KEY_ID_LABEL: &[u8] = b"OceanMail omail encryption key id\0";
 const SIGN_KEY_ID_LABEL: &[u8] = b"OceanMail omail signing key id\0";
 
@@ -119,6 +132,15 @@ fn key_id(label: &[u8], public: &[u8; PUBLIC_LEN]) -> KeyId {
         .chain_update(public)
         .finalize();
     d[..KEY_ID_LEN].try_into().expect("8 of 32 bytes")
+}
+
+/// The commitment to content key `cek` that travels as `kc`.
+fn key_commitment(cek: &[u8; CONTENT_KEY_LEN]) -> [u8; COMMIT_LEN] {
+    Sha256::new()
+        .chain_update(COMMIT_LABEL)
+        .chain_update(cek)
+        .finalize()
+        .into()
 }
 
 /// A Station's encryption key pair: opens objects sealed to it. `Debug`
@@ -270,6 +292,9 @@ pub enum SealError {
     /// Our wrap did not open: the wrong secret for that key id, or a wrap
     /// changed after signing.
     WrapDidNotOpen,
+    /// The content key in our wrap is not the one the object commits to
+    /// (`kc`): the sender gave recipients different keys.
+    KeyCommitmentMismatch,
     /// The payload did not open under the content key.
     PayloadDidNotOpen,
     /// An X25519 result was all zero (RFC 9180 §7.1.4): a low-order key.
@@ -290,6 +315,9 @@ impl fmt::Display for SealError {
             BadSignature => write!(f, "the sender signature does not verify"),
             NotSealedToUs => write!(f, "not sealed to this Station's key"),
             WrapDidNotOpen => write!(f, "the content key wrap did not open"),
+            KeyCommitmentMismatch => {
+                write!(f, "the content key is not the one the object commits to")
+            }
             PayloadDidNotOpen => write!(f, "the payload did not open"),
             LowOrderKey => write!(f, "low-order X25519 key"),
             Random(e) => write!(f, "random source failed: {e}"),
@@ -368,6 +396,7 @@ pub(crate) fn seal_with(
 
     let body = Sealed {
         ct,
+        kc: key_commitment(&cek),
         nonce,
         signer: signer.id,
         wraps,
@@ -384,7 +413,7 @@ pub(crate) fn seal_with(
 /// Open a sealed `mail` object with our key `me`. `signers` maps a signer
 /// key id to its published key, or `None` if unknown. Checks, in this
 /// order, before any plaintext is used: the form and caps, a known signer,
-/// the signature, a wrap for `me`, the wrap, the payload. Then the inner
+/// the signature, a wrap for `me`, the wrap, the key commitment, the payload. Then the inner
 /// map is read strictly.
 pub fn open(
     b: &[u8],
@@ -421,6 +450,14 @@ pub fn open(
     })?;
     let cek: Zeroizing<[u8; CONTENT_KEY_LEN]> =
         Zeroizing::new(cek[..].try_into().map_err(|_| SealError::WrapDidNotOpen)?);
+    // Compared without a data-dependent exit.
+    let diff = key_commitment(&cek)
+        .iter()
+        .zip(&body.kc)
+        .fold(0u8, |d, (a, b)| d | (a ^ b));
+    if diff != 0 {
+        return Err(SealError::KeyCommitmentMismatch);
+    }
     let split = body
         .ct
         .len()
@@ -465,6 +502,7 @@ struct Wrap {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Sealed {
     ct: Vec<u8>,
+    kc: [u8; COMMIT_LEN],
     nonce: [u8; NONCE_LEN],
     signer: KeyId,
     wraps: Vec<Wrap>,
@@ -475,6 +513,7 @@ impl Sealed {
     fn encode(&self, sig: Option<&[u8; SIG_LEN]>) -> Vec<u8> {
         let mut entries = vec![
             ("ct", enc(|v| bytes(v, &self.ct))),
+            ("kc", enc(|v| bytes(v, &self.kc))),
             ("nonce", enc(|v| bytes(v, &self.nonce))),
             ("signer", enc(|v| bytes(v, &self.signer))),
             (
@@ -503,10 +542,12 @@ impl Sealed {
     /// [`MAX_WRAPS`].
     fn read(r: &mut Reader<'_>) -> Result<(Sealed, [u8; SIG_LEN]), OmailError> {
         let mut m = r.map("sealed")?;
-        let (mut ct, mut nonce, mut sig, mut signer, mut wraps) = (None, None, None, None, None);
+        let (mut ct, mut kc, mut nonce) = (None, None, None);
+        let (mut sig, mut signer, mut wraps) = (None, None, None);
         while let Some(k) = m.key(r)? {
             match k {
                 "ct" => ct = Some(r.bytes("ct")?.to_vec()),
+                "kc" => kc = Some(fixed::<COMMIT_LEN>(r, "kc")?),
                 "nonce" => nonce = Some(fixed::<NONCE_LEN>(r, "nonce")?),
                 "sig" => sig = Some(fixed::<SIG_LEN>(r, "sig")?),
                 "signer" => signer = Some(fixed::<KEY_ID_LEN>(r, "signer")?),
@@ -546,6 +587,7 @@ impl Sealed {
         Ok((
             Sealed {
                 ct: need(ct, "sealed", "ct")?,
+                kc: need(kc, "sealed", "kc")?,
                 nonce: need(nonce, "sealed", "nonce")?,
                 signer: need(signer, "sealed", "signer")?,
                 wraps: need(wraps, "sealed", "wraps")?,
