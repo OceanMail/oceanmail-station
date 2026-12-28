@@ -142,7 +142,7 @@ pub fn load_account_grants(
     Ok(grants)
 }
 
-fn store_grant(
+pub(crate) fn store_grant(
     db: &Path,
     device_id: &str,
     account_id: &str,
@@ -2357,11 +2357,14 @@ mod tests {
                     self.now(),
                 )
                 .unwrap();
-            // Approved with exactly these permissions (station #769).
+            // Approved with these permissions and the pairing defaults, as
+            // ticked in advance (stations #769, #770).
+            let mut permissions = permissions.to_vec();
+            permissions.extend(crate::devices::DEFAULT_PAIRING_PERMISSIONS);
             assert!(crate::devices::approve_device(
                 &self.db,
                 &device.device_id,
-                permissions,
+                &permissions,
                 "test",
                 crate::devices::PairingLimits::default(),
                 self.now(),
