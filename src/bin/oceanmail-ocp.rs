@@ -5168,7 +5168,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         };
                         let (ended, tx) = ended;
                         let mut spent = Spent::with_tx(placed, tx);
-                        spent.moved = moved;
+                        spent.ran = moved;
                         if let Some(over) = lease.as_ref().and_then(|l| l.overrun(spent.took)) {
                             log(
                                 "station",
@@ -5551,7 +5551,7 @@ async fn answer(
     let started = Instant::now();
     let (r, tx, moved) = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
     let mut spent = Spent::with_tx(started, tx);
-    spent.moved = moved;
+    spent.ran = moved;
     if r.is_ok() {
         spool.deliver_pending(store).await;
     }
@@ -5673,8 +5673,10 @@ fn preempted_line(what: &str, peer: &str, phase: &str, at_claim: &Preempted) -> 
 }
 
 /// For a session the radio claim ended, Mercury's last `BUFFER` (station
-/// #850): the bytes it still held to send. The session ends as soon as the
-/// claim is set, so this is read at the claim. `None` for any other end.
+/// #850): the bytes it still held to send. It is read as the session ends
+/// on the claim, before the teardown: a moment after the claim, so a
+/// `BUFFER` line Mercury sent in between is the one given. `None` for any
+/// other end.
 fn preempted_at_claim(end: &SessionEnd, backlog: &tnc::TxBacklog) -> Option<Preempted> {
     matches!(end, SessionEnd::Preempted { .. }).then(|| Preempted {
         tnc_buffered: backlog.bytes(),
@@ -5982,7 +5984,7 @@ struct Spent {
     /// What the session moved, per account (station #788), and its preempt
     /// (station #850); `None` when no session ran (a failed dial, a refused
     /// caller).
-    moved: Option<Ran>,
+    ran: Option<Ran>,
 }
 
 /// A reading of our TX time, and the same figure per UTC day it was keyed
@@ -6010,7 +6012,7 @@ impl Spent {
             took: started.elapsed(),
             ended_unix_ms: now_unix_ms(),
             tx,
-            moved: None,
+            ran: None,
         }
     }
 
@@ -6128,7 +6130,7 @@ fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
     // Station #788: the session itself, with the bytes it moved per
     // account, charged the same airtime. Counting only: a failed save is
     // logged and nothing is refused.
-    if let Some(Ran { moved, preempted }) = spent.moved {
+    if let Some(Ran { moved, preempted }) = spent.ran {
         let side = match kind {
             Airtime::Placed => UsageSide::Placed,
             Airtime::Answered => UsageSide::Answered,
