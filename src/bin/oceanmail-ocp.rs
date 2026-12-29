@@ -82,6 +82,7 @@
 //!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
 //!                       [--approval-db PATH] [--state-db PATH]
 //!                       [--relay-retry-s 43200] [--relay-unconfirmed-s 259200]
+//!                       [--omail-lab-keys DIR [--omail-wharf NAME]]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
@@ -105,6 +106,12 @@
 //!     address outside the Station's own domains; --peer-senders sets the
 //!     domains per peer, `*` as peer is the fallback). Other items are set
 //!     aside and recorded; see docs/OCP_RUST.md.
+//!     An inbound OMail object never goes to Postfix (station #658, lab).
+//!     With --omail-lab-keys DIR, in lab mode only, it is verified, opened
+//!     and unpacked, and its message is held in SPOOL/objects for local
+//!     recipients; --omail-wharf NAME is the key that may send for anyone.
+//!     When a check fails the object is set aside. Without the option an
+//!     offered object is refused (CUSTODY 2), so the sender keeps it.
 //!     With --approval-db PATH (the Station state database), only items
 //!     the approval store has approved are wanted; waiting, declined and
 //!     unknown items get no WANT and stay on offer (ADR-016, station #345).
@@ -178,7 +185,8 @@ use oceanmail_station::account_grants::{departed_among, recipient_account};
 use oceanmail_station::band2_fairness::{AirtimeCost, SelectionPolicy};
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::lease::LeasePolicy;
-use oceanmail_station::ocp::keydir::LabMode;
+use oceanmail_station::object_store::{self, ObjectStore, Outcome};
+use oceanmail_station::ocp::keydir::{LabMode, OmailLabKeys};
 use oceanmail_station::ocp::{
     live::SessionWatch,
     relay_retention::{
@@ -1969,6 +1977,10 @@ struct Spool {
     /// database), no new mail is handed to Postfix for an account whose
     /// departure time has passed, until a restore. `None`: off.
     departures_db: Option<PathBuf>,
+    /// Station #658 (lab): with `--omail-lab-keys`, where inbound OMail
+    /// objects are opened and their messages held. `None`: an object that
+    /// arrives is set aside.
+    objects: Option<ObjectStore>,
     /// Station #289: the service's stop request. Once a stop is requested,
     /// `deliver_pending` starts no new hand-off, and a running one is
     /// abandoned when the stop grace runs out. `None` (tests, one-shot
@@ -2492,6 +2504,16 @@ impl Spool {
         let Ok(entries) = fs::read_dir(self.delivered()) else {
             return 0; // nothing recorded yet
         };
+        // Station #658: an OMail object held in the object store is not
+        // handed over yet, marker or not, so its peers keep counting.
+        let in_objects = match self.objects.as_ref().map(ObjectStore::held_fps) {
+            None => BTreeSet::new(),
+            Some(Ok(fps)) => fps,
+            Some(Err(err)) => {
+                log("station", &format!("offer records kept: objects: {err}"));
+                return 0;
+            }
+        };
         let mut removed = 0usize;
         for e in entries.filter_map(|e| e.ok()) {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -2511,6 +2533,9 @@ impl Spool {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
                 Err(_) => None,
             };
+            if in_objects.contains(fp) {
+                continue;
+            }
             let delivered = self.delivered().join(fp).exists();
             if !delivered {
                 match (in_store(&format!("{fp}.part")), in_store(fp)) {
@@ -2678,6 +2703,101 @@ impl Spool {
         }
     }
 
+    /// Station #658 (slice 3 of #210, lab): take one inbound OMail object
+    /// into the object store: verify and unpack it, apply the delivery
+    /// policy, and hold the message for delivery. An object that fails any
+    /// step is set aside with its reason. `delivered/<fp>` says it is held
+    /// or was a duplicate; `SPOOL/state/objects.jsonl` says which.
+    fn take_object(&self, fp: &str, data: &[u8]) {
+        let Some(objects) = &self.objects else {
+            self.set_aside(fp, "OMail object, and this Station has no OMail keys");
+            return;
+        };
+        let mail = match objects.verify(data) {
+            Ok(mail) => mail,
+            Err(e) if e.retry() => {
+                log("deliver", &format!("{fp}: {e}; will retry"));
+                return;
+            }
+            Err(e) => {
+                self.set_aside(fp, &e.to_string());
+                return;
+            }
+        };
+        let givers = self.givers(fp);
+        if let Err(reason) = self.policy.sender_ok(&mail.from, &givers) {
+            self.set_aside_with(
+                fp,
+                reason,
+                serde_json::json!({"sender": mail.from, "peers": givers, "msg_id": mail.msg_id}),
+            );
+            return;
+        }
+        // The other recipients are the Wharf's to serve (OMail object spec
+        // §5), so leaving them out here is not a drop to record.
+        let ours: Vec<String> = mail
+            .rcpts
+            .iter()
+            .filter(|r| self.policy.has_local_rcpt(std::slice::from_ref(r)))
+            .cloned()
+            .collect();
+        if ours.is_empty() {
+            self.set_aside_with(
+                fp,
+                "no recipient on this Station",
+                serde_json::json!({"rcpts": mail.rcpts, "msg_id": mail.msg_id}),
+            );
+            return;
+        }
+        // Owner ruling Q75, as for the Postfix path below.
+        let recorded = self.left_out_listed(fp, "departed");
+        let (rcpts, departed) = match self.departed_split(ours, &recorded) {
+            Ok(split) => split,
+            Err(e) => {
+                log(
+                    "deliver",
+                    &format!("{fp}: cannot read departures ({e}); item waits"),
+                );
+                return;
+            }
+        };
+        if rcpts.is_empty() {
+            self.set_aside_with(fp, DEPARTED_REASON, serde_json::json!({"rcpts": departed}));
+            return;
+        }
+        if !departed.is_empty() && !self.record_left_out(fp, "departed", &departed, DEPARTED_REASON)
+        {
+            return;
+        }
+        let mut rec = serde_json::json!({"fp": fp, "msg_id": mail.msg_id, "signer": mail.signer});
+        match objects.hold(fp, &mail, &rcpts) {
+            Ok(Outcome::Held(rcpts) | Outcome::Already(rcpts)) => {
+                rec["evidence"] = serde_json::json!("held");
+                rec["rcpts"] = serde_json::json!(rcpts);
+            }
+            Ok(Outcome::Duplicate(of)) => {
+                rec["evidence"] = serde_json::json!("duplicate");
+                rec["held_fp"] = serde_json::json!(of);
+            }
+            Err(e) => {
+                log("deliver", &format!("{fp}: cannot hold ({e}); will retry"));
+                return;
+            }
+        }
+        let evidence = rec["evidence"].clone();
+        // The record comes before the marker: without either, the next pass
+        // finds the held file again and writes them.
+        let done = try_jlog(&self.state().join("objects.jsonl"), rec)
+            .and_then(|()| write_synced(&self.delivered().join(fp), &self.delivered(), b""));
+        match done {
+            Ok(()) => log(
+                "deliver",
+                &format!("{fp}: OMail object {}", evidence.as_str().unwrap_or("?")),
+            ),
+            Err(e) => log("deliver", &format!("{fp}: not recorded ({e}); will retry")),
+        }
+    }
+
     /// Hand every received item not yet handed over to Postfix. A marker
     /// file per fingerprint keeps the item in the store (so a re-offer is
     /// answered "already stored" instead of delivering twice).
@@ -2822,6 +2942,12 @@ impl Spool {
                     continue;
                 }
             };
+            // Station #658: an OMail object goes to the object store, never to
+            // Postfix.
+            if object_store::is_object(&data) {
+                self.take_object(&fp, &data);
+                continue;
+            }
             let (sender, all_rcpts, msg) = match parse_mail_item(&data) {
                 Ok(x) => x,
                 Err(MailItemError::Retry(e)) => {
@@ -3143,6 +3269,13 @@ struct HeldItem {
 /// What `SPOOL/in` holds inbound, by fingerprint.
 fn held_inbound(spool: &Spool, store: &ItemStore) -> std::io::Result<HashMap<String, HeldItem>> {
     let mut held = HashMap::new();
+    // Station #658: an OMail object whose message is held in the object
+    // store has its `delivered/` marker, but is not handed over yet, so it
+    // still counts until its held file is gone.
+    let in_objects = match &spool.objects {
+        Some(objects) => objects.held_fps()?,
+        None => BTreeSet::new(),
+    };
     for entry in fs::read_dir(store.dir())? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -3156,7 +3289,7 @@ fn held_inbound(spool: &Spool, store: &ItemStore) -> std::io::Result<HashMap<Str
         if !entry.file_type()?.is_file() {
             continue;
         }
-        if !partial && spool.delivered().join(&fp).exists() {
+        if !partial && spool.delivered().join(&fp).exists() && !in_objects.contains(&fp) {
             continue; // handed to Postfix: no longer held for delivery
         }
         let len = entry.metadata()?.len();
@@ -3532,7 +3665,15 @@ impl<'a> Admission<'a> {
     /// (so #525 does not remember it as relay mail). The cap stays a hard
     /// limit; local mail is refused only when the decoder runs out of memory
     /// while the share is full.
+    ///
+    /// Station #658: an OMail object is taken when this Station has an
+    /// object store, which then holds it or sets it aside with a reason.
+    /// Without one it is refused as any item that is not mail, so the sender
+    /// keeps it. It is never relay mail: the object store passes nothing on.
     fn check(&self, e: &wire::OfferEntry, data: &[u8]) -> bool {
+        if self.spool.objects.is_some() && object_store::is_object(data) {
+            return true;
+        }
         self.check_parsed(e, parse_mail_item(data))
     }
 
@@ -4558,6 +4699,34 @@ impl WharfConfirmations for FixedConfirmations {
     }
 }
 
+/// Station #658: the object store of `--omail-lab-keys DIR`, in
+/// `SPOOL/objects`. Lab mode only. This Station's Grid name is its one
+/// local mail domain, and its key name the first label of that.
+/// `--omail-wharf NAME` names the Wharf's key.
+fn open_objects(a: &Args, spool: &Spool, lab: bool) -> Result<Option<ObjectStore>, String> {
+    let Some(dir) = a.get("omail-lab-keys") else {
+        if a.get("omail-wharf").is_some() {
+            return Err("--omail-wharf needs --omail-lab-keys".into());
+        }
+        return Ok(None);
+    };
+    let mut local = spool.policy.local.iter();
+    let (Some(name), None) = (local.next(), local.next()) else {
+        return Err(
+            "--omail-lab-keys: this Station needs exactly one local mail domain, its Grid name"
+                .into(),
+        );
+    };
+    let mode = if lab { LabMode::Lab } else { LabMode::NotLab };
+    OmailLabKeys::open(Path::new(dir), object_store::key_name(name), mode)
+        .and_then(|keys| {
+            let wharf = a.get("omail-wharf").map(str::to_string);
+            ObjectStore::open(&spool.root.join("objects"), name, keys, wharf)
+        })
+        .map(Some)
+        .map_err(|e| format!("--omail-lab-keys: {e}"))
+}
+
 async fn do_station(a: &Args) -> Result<u8, String> {
     // Before any work, so a stop during start-up is not the default kill.
     let grace = Duration::from_secs(a.num("stop-grace-s", 30u64)?);
@@ -4576,7 +4745,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             if lab { "lab mode" } else { "not lab mode" }
         ),
     );
-    let spool = Spool {
+    let mut spool = Spool {
         root: PathBuf::from(a.req("spool")?),
         sendmail: a
             .get("sendmail")
@@ -4588,6 +4757,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         sendmail_timeout: Duration::from_secs(120),
         approval: approval_select(a.get("approval-db"))?,
         departures_db: a.get("state-db").map(PathBuf::from),
+        objects: None,
         stop: Some(stop.clone()),
     };
     log(
@@ -4643,6 +4813,14 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     ] {
         fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    spool.objects = open_objects(a, &spool, lab)?;
+    log(
+        "station",
+        &match &spool.objects {
+            Some(o) => format!("OMail objects: held for {} (lab keys)", o.name()),
+            None => "OMail objects: refused (no --omail-lab-keys)".to_string(),
+        },
+    );
     // Station #132: one line with what this service runs with, so the
     // journal shows it without reading the unit and the defaults file.
     log(
@@ -6780,6 +6958,7 @@ mod mail_item_tests {
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
                 departures_db: None,
+                objects: None,
                 stop: None,
                 limits: InboundLimits::OFF,
             };
@@ -6873,6 +7052,7 @@ mod mail_item_tests {
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
                 departures_db: None,
+                objects: None,
                 stop: None,
                 // The production default: with limits off, `admit` keeps no
                 // offers, so the `.offered` check below could not fail.
@@ -7459,6 +7639,7 @@ mod station_custody_given_tests {
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
             departures_db: None,
+            objects: None,
             stop: None,
         };
         for d in [spool.out(peer), spool.inbox(), spool.state()] {
@@ -7965,6 +8146,7 @@ mod handoff_evidence_tests {
                 sendmail_timeout: Self::SENDMAIL_TIMEOUT,
                 approval: None,
                 departures_db: None,
+                objects: None,
                 stop: None,
             };
             for d in [spool.inbox(), spool.state(), spool.delivered()] {
@@ -8420,6 +8602,273 @@ mod handoff_evidence_tests {
 
     /// Station #134: the delivery policy in front of the Postfix hand-off.
     /// This Station is `b.test`; `testa` and `testc` are peers.
+    /// Station #658 (slice 3 of #210): an OMail object goes to the object
+    /// store, never to `sendmail`.
+    mod omail_objects {
+        use super::*;
+        use oceanmail_station::object_store::read_held;
+        use oceanmail_station::ocp::omail::{
+            Address, Class, Component, Compression, MailInner, MailObject, MsgId, Outer,
+        };
+        use oceanmail_station::ocp::seal;
+
+        const MSG: &[u8] = b"Subject: sealed\n\nhello\n";
+
+        fn policy() -> DeliveryPolicy {
+            let argv = ["--local-domains", "b.test"].map(String::from);
+            DeliveryPolicy::from_args(&Args::parse(&argv).unwrap()).unwrap()
+        }
+
+        fn options(f: &Fixture, opts: &[&str], lab: bool) -> Result<Option<ObjectStore>, String> {
+            let keys = f.spool.root.join("keys");
+            let mut argv = vec![
+                "--omail-lab-keys".to_string(),
+                keys.to_string_lossy().into_owned(),
+            ];
+            argv.extend(opts.iter().map(|s| s.to_string()));
+            open_objects(&Args::parse(&argv).unwrap(), &f.spool, lab)
+        }
+
+        fn keys(f: &Fixture, station: &str) -> OmailLabKeys {
+            OmailLabKeys::open(&f.spool.root.join("keys"), station, LabMode::Lab).unwrap()
+        }
+
+        /// Station `b.test`, which knows the keys of `a` and `wharf`.
+        fn fixture(tag: &str) -> Fixture {
+            let mut f = Fixture::with_policy(tag, policy());
+            keys(&f, "a");
+            keys(&f, "wharf");
+            f.spool.objects = options(&f, &["--omail-wharf", "wharf"], true).unwrap();
+            f
+        }
+
+        /// A sealed object to `b.test`, signed by `signer`, message id
+        /// `id` of `a.test`.
+        fn object(f: &Fixture, signer: &str, id: u8, from: &str, rcpts: &[&str]) -> Vec<u8> {
+            let address = |a: &&str| match a.ends_with(".test") {
+                true => Address::Grid(a.to_string()),
+                false => Address::Internet(a.to_string()),
+            };
+            let mut inner = MailInner {
+                msg_id: MsgId {
+                    station: "a.test".into(),
+                    random: [id; 16],
+                },
+                created: 1_798_000_000,
+                from: address(&from),
+                to: address(&rcpts[0]),
+                cc: rcpts[1..].iter().map(address).collect(),
+                components: vec![Component {
+                    id: 0,
+                    media_type: "text/plain".into(),
+                    size: MSG.len() as u64,
+                }],
+                body: Vec::new(),
+                compression: Compression::Xz,
+                rfc_message_id: None,
+            };
+            inner.set_message(MSG).unwrap();
+            let obj = MailObject {
+                outer: Outer {
+                    class: Class::Ordinary,
+                    dest: "b.test".into(),
+                },
+                inner,
+            };
+            let k = keys(f, signer);
+            seal::seal(&obj, k.sign_key(), &[k.recipient("b").unwrap()]).unwrap()
+        }
+
+        fn reason(f: &Fixture, fp: &str) -> String {
+            let recs = f.exceptions();
+            let of: Vec<_> = recs.iter().filter(|r| r["fp"] == fp).collect();
+            assert_eq!(of.len(), 1, "one record for {fp}, not one per pass");
+            assert_eq!(of[0]["evidence"], "set_aside");
+            assert!(f.marker(&format!("{fp}.rejected")).is_file());
+            assert!(!f.marker(fp).exists());
+            of[0]["reason"].as_str().unwrap().to_string()
+        }
+
+        #[tokio::test]
+        async fn an_object_is_held_and_a_stage_c_item_still_goes_to_postfix() {
+            let _serial = SERIAL.lock().await;
+            let f = fixture("omail-held");
+            // carol is another Station's: her copy is the Wharf's to send.
+            let sealed = object(&f, "a", 1, "ann@a.test", &["bob@b.test", "carol@c.test"]);
+            let fp = f.hold(&sealed);
+            let stage_c = f.mail();
+            f.pass().await;
+            f.pass().await;
+
+            let recs = f.jsonl("objects.jsonl");
+            assert_eq!(recs.len(), 1, "one record, not one per pass");
+            assert_eq!(recs[0]["fp"], fp);
+            assert_eq!(recs[0]["evidence"], "held");
+            assert_eq!(recs[0]["signer"], "a");
+            assert_eq!(recs[0]["rcpts"], serde_json::json!(["bob@b.test"]));
+            assert_eq!(recs[0]["msg_id"], format!("{}@a.test", "01".repeat(16)));
+            let files = f.spool.objects.as_ref().unwrap().list().unwrap();
+            assert_eq!(files.len(), 1);
+            let (held, message) = read_held(&files[0]).unwrap();
+            assert_eq!((held.fp, held.from), (fp.clone(), "ann@a.test".into()));
+            assert_eq!(message, MSG);
+
+            assert_eq!(f.calls(), 1, "sendmail ran for the stage C item only");
+            let handed = f.jsonl("handed-to-postfix.jsonl");
+            assert_eq!(handed.len(), 1);
+            assert_eq!(handed[0]["fp"], stage_c);
+            assert!(f.exceptions().is_empty());
+            // Custody is the store's durable copy of the item, still there.
+            let kept = f.store.complete_fingerprints().unwrap();
+            assert!(kept.iter().any(|k| hex(k) == fp));
+            assert!(f.marker(&fp).is_file());
+        }
+
+        #[tokio::test]
+        async fn the_same_message_by_another_route_is_a_duplicate() {
+            let _serial = SERIAL.lock().await;
+            let f = fixture("omail-dup");
+            let first = f.hold(&object(&f, "a", 1, "ann@a.test", &["bob@b.test"]));
+            f.pass().await;
+            let again = f.hold(&object(&f, "wharf", 1, "ann@a.test", &["bob@b.test"]));
+            f.pass().await;
+            f.pass().await;
+            let recs = f.jsonl("objects.jsonl");
+            assert_eq!(recs.len(), 2);
+            assert_eq!(recs[1]["fp"], again);
+            assert_eq!(recs[1]["evidence"], "duplicate");
+            assert_eq!(recs[1]["held_fp"], serde_json::json!([first]));
+            assert!(f.marker(&again).is_file());
+            assert_eq!(f.spool.objects.as_ref().unwrap().list().unwrap().len(), 1);
+            assert_eq!(f.calls(), 0);
+        }
+
+        /// Each check that fails sets the object aside under its own name,
+        /// once, and `sendmail` never runs.
+        #[tokio::test]
+        async fn an_object_that_fails_a_check_is_set_aside() {
+            let _serial = SERIAL.lock().await;
+            let f = fixture("omail-aside");
+            let mut bent = object(&f, "a", 1, "ann@a.test", &["bob@b.test"]);
+            *bent.last_mut().unwrap() ^= 1;
+            let bent = f.hold(&bent);
+            let mut version = object(&f, "a", 2, "ann@a.test", &["bob@b.test"]);
+            version[3] = 9;
+            let version = f.hold(&version);
+            let neighbour = f.hold(&object(&f, "a", 3, "dan@d.test", &["bob@b.test"]));
+            let own = f.hold(&object(&f, "wharf", 4, "bob@b.test", &["bob@b.test"]));
+            let elsewhere = f.hold(&object(&f, "a", 5, "ann@a.test", &["carol@c.test"]));
+            let routed = f.hold(&object(&f, "a", 6, "ann@a.test", &["x%c.test@b.test"]));
+            f.pass().await;
+            f.pass().await;
+            for (fp, why) in [
+                (&version, "version"),
+                (&neighbour, "a may not sign from \"dan@d.test\""),
+                (&own, "sender not permitted for the sending peer"),
+                (&elsewhere, "no recipient on this Station"),
+                (&routed, "no recipient on this Station"),
+            ] {
+                let r = reason(&f, fp);
+                assert!(r.contains(why), "{r}");
+            }
+            assert!(reason(&f, &bent).starts_with("OMail object"));
+            assert_eq!(f.calls(), 0);
+            assert!(f.jsonl("objects.jsonl").is_empty());
+            assert!(f.spool.objects.as_ref().unwrap().list().unwrap().is_empty());
+        }
+
+        /// Without keys the sender keeps the object (`CUSTODY 2`); one taken
+        /// before the keys went is set aside.
+        #[tokio::test]
+        async fn without_keys_an_object_is_refused_or_set_aside() {
+            let _serial = SERIAL.lock().await;
+            let mut f = fixture("omail-nokeys");
+            let item = object(&f, "a", 1, "ann@a.test", &["bob@b.test"]);
+            let entry = wire::OfferEntry {
+                fp: fingerprint(&item),
+                size: item.len() as u64,
+                band: 2,
+                flags: wire::FLAG_SEALED,
+            };
+            let taken = |f: &Fixture| Admission::new(&f.spool, &f.store, "a").check(&entry, &item);
+            assert!(taken(&f));
+            let store = f.spool.objects.take();
+            assert!(!taken(&f));
+            let fp = f.hold(&item);
+            f.pass().await;
+            assert_eq!(
+                reason(&f, &fp),
+                "OMail object, and this Station has no OMail keys"
+            );
+            assert_eq!(f.calls(), 0);
+            // Released as any set-aside item, once the keys are there.
+            f.spool.objects = store;
+            fs::remove_file(f.marker(&format!("{fp}.rejected"))).unwrap();
+            f.pass().await;
+            assert_eq!(f.jsonl("objects.jsonl")[0]["evidence"], "held");
+        }
+
+        /// A record that cannot be written: nothing is marked, and the next
+        /// pass writes it without holding the message twice.
+        #[tokio::test]
+        async fn a_held_message_is_recorded_when_the_log_can_be_written() {
+            let _serial = SERIAL.lock().await;
+            let f = fixture("omail-owed");
+            let fp = f.hold(&object(&f, "a", 1, "ann@a.test", &["bob@b.test"]));
+            let log_path = f.spool.state().join("objects.jsonl");
+            fs::create_dir(&log_path).unwrap();
+            f.pass().await;
+            assert!(!f.marker(&fp).exists());
+            fs::remove_dir(&log_path).unwrap();
+            f.pass().await;
+            assert!(f.marker(&fp).is_file());
+            let recs = f.jsonl("objects.jsonl");
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0]["evidence"], "held");
+            assert_eq!(f.spool.objects.as_ref().unwrap().list().unwrap().len(), 1);
+        }
+
+        /// Owner ruling Q75 holds for objects too.
+        #[tokio::test]
+        async fn an_account_that_has_left_gets_nothing() {
+            let _serial = SERIAL.lock().await;
+            let mut f = fixture("omail-departed");
+            let gone = oceanmail_station::now_unix() - 1;
+            super::delivery_policy::departures(&mut f, &[("bob", gone)]);
+            let both = f.hold(&object(
+                &f,
+                "a",
+                1,
+                "ann@a.test",
+                &["bob@b.test", "eve@b.test"],
+            ));
+            let only = f.hold(&object(&f, "a", 2, "ann@a.test", &["bob@b.test"]));
+            f.pass().await;
+            let recs = f.jsonl("objects.jsonl");
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0]["fp"], both);
+            assert_eq!(recs[0]["rcpts"], serde_json::json!(["eve@b.test"]));
+            assert_eq!(reason(&f, &only), DEPARTED_REASON);
+            assert!(f
+                .exceptions()
+                .iter()
+                .any(|r| r["fp"] == both && r["evidence"] == "recipients_dropped"));
+        }
+
+        #[test]
+        fn the_keys_need_lab_mode_and_one_name() {
+            let mut f = Fixture::with_policy("omail-opts", policy());
+            assert!(options(&f, &[], false).unwrap_err().contains("lab mode"));
+            assert!(!f.spool.root.join("keys").exists(), "nothing was made");
+            f.spool.policy.local.insert("c.test".into());
+            assert!(options(&f, &[], true).unwrap_err().contains("exactly one"));
+            let bare = Args::parse(&["--omail-wharf".into(), "wharf".into()]).unwrap();
+            assert!(open_objects(&bare, &f.spool, true).is_err());
+            let none = Args::parse(&[]).unwrap();
+            assert!(open_objects(&none, &f.spool, false).unwrap().is_none());
+        }
+    }
+
     mod delivery_policy {
         use super::*;
 
@@ -8596,7 +9045,7 @@ mod handoff_evidence_tests {
 
         /// Owner ruling Q75 (station #725): a Station database with the
         /// given departures (account, departure time), for `--state-db`.
-        fn departures(f: &mut Fixture, rows: &[(&str, i64)]) -> PathBuf {
+        pub(super) fn departures(f: &mut Fixture, rows: &[(&str, i64)]) -> PathBuf {
             let db = f.spool.root.join("station.db");
             let c = rusqlite::Connection::open(&db).unwrap();
             oceanmail_station::account_grants::initialize_account_grant_schema(&c).unwrap();
@@ -9504,6 +9953,7 @@ mod inbound_limits_tests {
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
             departures_db: None,
+            objects: None,
             stop: None,
         };
         for d in [spool.inbox(), spool.state(), spool.delivered()] {
@@ -10261,6 +10711,52 @@ mod inbound_limits_tests {
         let _ = fs::remove_dir_all(&sp.root);
     }
 
+    /// Station #658 review: an OMail object whose message is held in the
+    /// object store has its `delivered/` marker but is not handed over, so
+    /// it counts against the limits, for its peer, until its held file goes.
+    #[test]
+    fn a_held_omail_object_counts_until_its_held_file_goes() {
+        let (mut sp, store) = spool("heldobject", only(|l| l.total_items = 100));
+        let keys = OmailLabKeys::open(&sp.root.join("keys"), "kslw", LabMode::Lab).unwrap();
+        sp.objects = Some(
+            ObjectStore::open(&sp.root.join("objects"), "kslw.oceanmail.fyi", keys, None).unwrap(),
+        );
+        let (object, dup) = (data(10, 1), data(20, 2));
+        let adm = Admission::new(&sp, &store, "P");
+        for d in [&object, &dup] {
+            assert!(adm.admit(&entry(d)));
+        }
+        adm.finish("answered", true);
+        for d in [&object, &dup] {
+            let fp = fingerprint(d);
+            store.write(&fp, 0, d).unwrap();
+            store.finish(&fp, d.len() as u64).unwrap();
+            fs::write(sp.delivered().join(hex(&fp)), "").unwrap();
+        }
+        // `object` was held; `dup` was a duplicate, so nothing of it is.
+        let (o, d) = (hex(&fingerprint(&object)), hex(&fingerprint(&dup)));
+        let held_file = sp
+            .root
+            .join("objects")
+            .join(format!("{}-{o}.msg", "cd".repeat(16)));
+        fs::write(&held_file, "{}\n").unwrap();
+
+        assert_eq!(
+            sp.sweep_offer_metadata(&store),
+            1,
+            "only the duplicate's record"
+        );
+        let held = held_inbound(&sp, &store).unwrap();
+        assert_eq!(held.keys().collect::<Vec<_>>(), [&o]);
+        assert_eq!(held[&o].bytes, 10);
+        assert!(held[&o].peers.contains("P"));
+        assert!(!held.contains_key(&d));
+
+        fs::remove_file(&held_file).unwrap();
+        assert!(held_inbound(&sp, &store).unwrap().is_empty());
+        assert_eq!(sp.sweep_offer_metadata(&store), 1);
+    }
+
     /// Station #574: an offer record goes once its item is handed to
     /// Postfix or no longer in `SPOOL/in`; a resumable partial and a complete
     /// item not yet handed over keep theirs, so limits still count them.
@@ -10787,6 +11283,7 @@ mod stale_enqueue_tmp_tests {
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
             departures_db: None,
+            objects: None,
             stop: None,
         }
     }
@@ -10987,6 +11484,7 @@ mod relay_retention_store_tests {
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
             departures_db: None,
+            objects: None,
             stop: None,
         };
         for d in [spool.state(), spool.out("testb"), spool.sent("testb")] {
@@ -11472,6 +11970,7 @@ mod session_moved_tests {
             approval: None,
             stop: None,
             departures_db: None,
+            objects: None,
         };
         fs::create_dir_all(spool.inbox()).unwrap();
         let store = ItemStore::open(spool.inbox()).unwrap();
