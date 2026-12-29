@@ -19,8 +19,8 @@ fn item(len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn lab() -> LabMode {
-    LabMode::from_env(Some(OsString::from("1").as_os_str())).unwrap()
+fn lab() -> LabOnly {
+    LabOnly::from_env(Some(OsString::from("1").as_os_str())).unwrap()
 }
 
 fn indices(frames: &[Vec<u8>]) -> Vec<usize> {
@@ -35,7 +35,7 @@ fn only_lab_mode_exactly_1_may_send() {
     for v in [None, Some("0"), Some("true"), Some("1 "), Some("")] {
         let v = v.map(OsString::from);
         assert!(
-            matches!(LabMode::from_env(v.as_deref()), Err(SendError::NotLab)),
+            matches!(LabOnly::from_env(v.as_deref()), Err(SendError::NotLab)),
             "{v:?} must be refused"
         );
     }

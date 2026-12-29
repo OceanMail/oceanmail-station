@@ -154,6 +154,19 @@
 //!     recipients, no local recipient) is ever deleted; see
 //!     docs/OCP_RUST.md.
 //!
+//! oceanmail-ocp broadcast-send --tnc-port P [--bc-port 8100] --mycall CALL
+//!                      --item FILE [--shard 104] [--repairs 10] [--passes 1]
+//!                      [--start-pass 0] [--pass-gap-s 0] [--bandwidth 2300]
+//!     Lab mode only (OCEANMAIL_LAB_MODE=1; refused otherwise). Sends one
+//!     item to every Station in range: per pass one CQFRAME, then the
+//!     item's OCP broadcast FEC frames (ocp-draft §10) on Mercury's
+//!     broadcast port, originals first, then repair indices not sent
+//!     before (station #840).
+//! oceanmail-ocp broadcast-listen [--bc-port 8100] --out DIR [--items 1]
+//!                      [--timeout-s 0]
+//!     Writes each item rebuilt from the broadcast port to DIR/<fp>.
+//!     Transmits nothing. Exit 0 after --items items, 1 at the timeout.
+//!
 //! oceanmail-ocp state-check --state-db PATH
 //!     Station #644: whether the link's scheduler state in the Station
 //!     state database reads back, without changing it (opened read-only).
@@ -269,9 +282,12 @@ where
     (out, r.reunite(w).expect("same socket"))
 }
 
+#[path = "oceanmail-ocp/broadcast_cmd.rs"]
+mod broadcast_cmd;
+
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: oceanmail-ocp send|recv|listen|station|enqueue|mercury-check|state-check [options]; see the source header"
+        "usage: oceanmail-ocp send|recv|listen|station|enqueue|mercury-check|state-check|broadcast-send|broadcast-listen [options]; see the source header"
     );
     ExitCode::from(64)
 }
@@ -507,6 +523,8 @@ async fn main() -> ExitCode {
         "listen" => do_listen(&args).await,
         "station" => do_station(&args).await,
         "state-check" => do_state_check(&args),
+        "broadcast-send" => broadcast_cmd::do_broadcast_send(&args).await,
+        "broadcast-listen" => broadcast_cmd::do_broadcast_listen(&args).await,
         _ => return usage(),
     };
     match res {

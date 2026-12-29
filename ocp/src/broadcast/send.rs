@@ -17,7 +17,7 @@
 //! message; each later round flashes new spare pieces, so a ship that missed
 //! some can fill the gaps.
 //!
-//! Nothing keys a radio outside lab mode before E10: [`LabMode`] is the
+//! Nothing keys a radio outside lab mode before E10: [`LabOnly`] is the
 //! only way to get a [`Sender`], and it exists only when
 //! `OCEANMAIL_LAB_MODE` is exactly `1`. Tested against a fake Mercury and
 //! in the S0 simulator only: no RF claim.
@@ -94,12 +94,14 @@ impl From<io::Error> for SendError {
     }
 }
 
-/// Proof that this process runs in lab mode. The only way to make one is
-/// [`LabMode::from_env`].
+/// Proof that this process runs in lab mode, as a value no code can make
+/// without the environment ([`crate::keydir::LabMode`] is a plain flag for
+/// lab keys). The only way to make one is
+/// [`LabOnly::from_env`].
 #[derive(Debug, Clone, Copy)]
-pub struct LabMode(());
+pub struct LabOnly(());
 
-impl LabMode {
+impl LabOnly {
     /// Lab mode from the value of `OCEANMAIL_LAB_MODE`: exactly `1`, or
     /// refused.
     pub fn from_env(value: Option<&OsStr>) -> Result<Self, SendError> {
@@ -202,7 +204,7 @@ impl<C: AsyncWrite + Unpin, B: AsyncWrite + Unpin> Sender<C, B> {
     /// `bandwidth` (Hz) as its argument. Refused outside lab mode, which
     /// `_lab` proves.
     pub fn new(
-        _lab: LabMode,
+        _lab: LabOnly,
         ctl: C,
         bc: B,
         call: &str,
