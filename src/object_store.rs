@@ -40,7 +40,8 @@
 //!
 //! **Mailboxes** (ruling R1 on oceanmail-project#163): one Maildir per
 //! account, written by the store itself, `MAILBOXES/<account>/{tmp,new,cur}`.
-//! The account is the recipient's local part, lowercase. A message gets the
+//! The account is the recipient's login: its local part up to the first
+//! `+`, lowercase, as everywhere on the Station. A message gets the
 //! same file name in every pass, `omail-<fp>-<recipient key>`, so a pass
 //! after a crash finds a file it wrote before (in `new/`, or in `cur/` once
 //! a reader has seen it) and does not write it again.
@@ -49,8 +50,10 @@
 //! and held file, written and synced after the mailbox write, with an
 //! outcome of `delivered` (in the mailbox; never "read"), `duplicate` (that
 //! recipient has this `msg_id` from another object) or `set_aside` (with a
-//! reason). The held file goes once each of its recipients has a record.
+//! reason). The held file goes once each of its recipients is delivered or
+//! a duplicate; a `set_aside` recipient is tried again in each pass.
 
+use crate::account_grants::recipient_account;
 use crate::ocp::keydir::OmailLabKeys;
 use crate::ocp::omail::{Address, OmailError};
 use crate::ocp::seal::{self, SealError};
@@ -424,15 +427,19 @@ impl ObjectStore {
     /// that file:
     /// - a recipient with a `delivered` record for the same `msg_id` (from
     ///   another object) gets a `duplicate` record and nothing else;
-    /// - a local part that cannot name an account ([`account`]) gets a
-    ///   `set_aside` record with the reason;
+    /// - a recipient that names no account ([`account`]) gets a
+    ///   `set_aside` record with the reason, once, and is tried again in
+    ///   every later pass: a Station that can deliver it later does;
     /// - otherwise the message goes into the Maildir (`tmp/`, synced, then
     ///   renamed into `new/`, and `new/` synced), and then gets its
     ///   `delivered` record, synced. A file of that name already in `new/`
     ///   or `cur/` is not written again.
     ///
-    /// When every recipient of a held file has a record, the file goes. An
-    /// I/O error stops the pass; the next one goes on where it stopped.
+    /// When every recipient of a held file is `delivered` or `duplicate`,
+    /// the file goes. While one is `set_aside` it stays, and still counts
+    /// against the inbound limits; removing it by hand drops the message
+    /// for those left. An I/O error stops the pass; the next one goes on
+    /// where it stopped.
     pub fn deliver_with(
         &self,
         evidence: &Path,
@@ -459,8 +466,9 @@ impl ObjectStore {
                 Some(log) => log,
                 None => log.insert(EvidenceLog::read(evidence)?),
             };
+            let mut waiting = false;
             for rcpt in &held.rcpts {
-                if log.has(&held.fp, rcpt) {
+                if log.settled(&held.fp, rcpt) {
                     continue;
                 }
                 let mut rec = json!({
@@ -475,9 +483,14 @@ impl ObjectStore {
                     rec["of_fp"] = json!(of);
                     "duplicate"
                 } else {
-                    match account(rcpt) {
+                    match account(rcpt, &self.name) {
+                        Err(_) if log.aside(&held.fp, rcpt) => {
+                            waiting = true;
+                            continue;
+                        }
                         Err(why) => {
                             rec["reason"] = json!(why);
+                            waiting = true;
                             "set_aside"
                         }
                         Ok(name) => {
@@ -498,6 +511,9 @@ impl ObjectStore {
                 log.append(rec)?;
                 *done.records.entry(outcome).or_default() += 1;
                 fault(Step::Recorded)?;
+            }
+            if waiting {
+                continue;
             }
             fs::remove_file(&path)?;
             sync_dir(&self.dir)?;
@@ -528,23 +544,18 @@ pub struct Delivered {
     pub finished: usize,
 }
 
-/// The account a local recipient's mail goes to: its local part,
-/// lowercase. Refused, with the reason on record, when the local part could
-/// not name a Maildir safely: empty, over 64 bytes, starting with a dot, or
-/// with a character outside `a-z 0-9 . _ + -`.
-pub fn account(rcpt: &str) -> Result<String, String> {
-    let local = rcpt.rsplit_once('@').map_or(rcpt, |(l, _)| l);
-    let name = local.to_ascii_lowercase();
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._+-".contains(&b));
-    if ok {
-        Ok(name)
-    } else {
-        Err(format!("no mailbox for the local part {local:?}"))
+/// The account a recipient of the Station with Grid name `grid_name` names,
+/// by the Station's one rule ([`recipient_account`], station #725): the
+/// login is the local part up to the first `+`, lowercased, so
+/// `Bob+sails@` goes to `bob`. Refused, with the reason on record, when it
+/// names no account, or one whose name could not be a Maildir under the
+/// mailbox directory (it starts with a dot: `.` and `..` are account ids
+/// there).
+pub fn account(rcpt: &str, grid_name: &str) -> Result<String, String> {
+    let ours = BTreeSet::from([grid_name.to_ascii_lowercase()]);
+    match recipient_account(rcpt, &ours) {
+        Some(login) if !login.starts_with('.') => Ok(login),
+        _ => Err(format!("no mailbox for {rcpt:?}")),
     }
 }
 
@@ -598,8 +609,10 @@ fn write_maildir(maildir: &Path, file: &str, message: &[u8]) -> io::Result<()> {
 /// What `object-delivered.jsonl` already says, and appends to it.
 struct EvidenceLog {
     path: PathBuf,
-    /// (fp, recipient) with a record of any outcome.
-    recorded: BTreeSet<(String, String)>,
+    /// (fp, recipient) `delivered` or `duplicate`: nothing more to do.
+    settled: BTreeSet<(String, String)>,
+    /// (fp, recipient) with a `set_aside` record.
+    set_aside: BTreeSet<(String, String)>,
     /// (msg_id, recipient) delivered, and by which fp.
     delivered: BTreeMap<(String, String), String>,
 }
@@ -610,7 +623,8 @@ impl EvidenceLog {
     fn read(path: &Path) -> io::Result<Self> {
         let mut log = EvidenceLog {
             path: path.to_path_buf(),
-            recorded: BTreeSet::new(),
+            settled: BTreeSet::new(),
+            set_aside: BTreeSet::new(),
             delivered: BTreeMap::new(),
         };
         let text = match fs::read(path) {
@@ -633,7 +647,11 @@ impl EvidenceLog {
             return;
         };
         let rcpt = rcpt.to_ascii_lowercase();
-        self.recorded.insert((fp.to_string(), rcpt.clone()));
+        let key = (fp.to_string(), rcpt.clone());
+        match outcome {
+            "set_aside" => self.set_aside.insert(key),
+            _ => self.settled.insert(key),
+        };
         if let (Some(msg_id), "delivered") = (field("msg_id"), outcome) {
             self.delivered
                 .entry((msg_id.to_string(), rcpt))
@@ -641,8 +659,13 @@ impl EvidenceLog {
         }
     }
 
-    fn has(&self, fp: &str, rcpt: &str) -> bool {
-        self.recorded
+    fn settled(&self, fp: &str, rcpt: &str) -> bool {
+        self.settled
+            .contains(&(fp.to_string(), rcpt.to_ascii_lowercase()))
+    }
+
+    fn aside(&self, fp: &str, rcpt: &str) -> bool {
+        self.set_aside
             .contains(&(fp.to_string(), rcpt.to_ascii_lowercase()))
     }
 
@@ -655,11 +678,18 @@ impl EvidenceLog {
     /// Append `rec` as one line and sync it. A torn line left by an earlier
     /// failed append is ended first, so only that line is unreadable.
     fn append(&mut self, rec: serde_json::Value) -> io::Result<()> {
+        let new = !self.path.exists();
         let mut f = fs::OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .open(&self.path)?;
+        if new {
+            // The log's name must be durable before a record in it counts.
+            if let Some(dir) = self.path.parent() {
+                sync_dir(dir)?;
+            }
+        }
         let len = f.metadata()?.len();
         let mut line = Vec::new();
         if len > 0 {
@@ -686,20 +716,30 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Make `dir` if missing, mode 0700.
+/// Make `dir` and any missing parent, mode 0700, and sync the parent of
+/// each one made, so its name survives a power loss.
 fn private_dir(dir: &Path) -> io::Result<()> {
     match fs::metadata(dir) {
         Ok(m) if m.is_dir() => return Ok(()),
         _ => {}
     }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        private_dir(parent)?;
+    }
     let mut b = fs::DirBuilder::new();
-    b.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         b.mode(0o700);
     }
-    b.create(dir)
+    match b.create(dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => return Ok(()),
+        r => r?,
+    }
+    match dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => sync_dir(parent),
+        None => Ok(()),
+    }
 }
 
 /// Read a held file back: who it is for, and the message.

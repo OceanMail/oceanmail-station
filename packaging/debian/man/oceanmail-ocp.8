@@ -351,7 +351,9 @@ that may sign mail from anyone.
 .BI \-\-omail-mailboxes " DIR"
 Where the object store delivers held messages: one Maildir per account,
 .IR DIR / ACCOUNT ,
-the account being the recipient's local part in lower case.
+the account being the recipient's local part up to the first
+.BR + ,
+in lower case.
 Default:
 .IR SPOOL /mailboxes.
 Each recipient gets one record in

@@ -581,36 +581,102 @@ fn only_a_ready_message_is_delivered() {
 }
 
 #[test]
-fn a_local_part_that_names_no_mailbox_is_set_aside() {
-    for bad in ["../x", ".hidden", "a/b", "", "caf\u{e9}"] {
+fn a_recipient_goes_to_its_login() {
+    let us = "kslw.oceanmail.fyi";
+    assert_eq!(account("Bob+Sails@KSLW.oceanmail.fyi", us).unwrap(), "bob");
+    assert_eq!(
+        account("clark.kent@kslw.oceanmail.fyi", us).unwrap(),
+        "clark.kent"
+    );
+    for bad in ["../x", ".hidden", "..", ".", "a/b", "", "+tag", "caf\u{e9}"] {
         assert!(
-            account(&format!("{bad}@kslw.oceanmail.fyi")).is_err(),
+            account(&format!("{bad}@kslw.oceanmail.fyi"), us).is_err(),
             "{bad:?}"
         );
     }
-    assert_eq!(
-        account("Clark.Kent+news@kslw.oceanmail.fyi").unwrap(),
-        "clark.kent+news"
-    );
+    assert!(account("bob@bddy.oceanmail.fyi", us).is_err(), "not ours");
+
+    let lab = Lab::new();
+    let store = lab.store();
+    lab.held(&store, "aa", 1, &["bob+sails@kslw.oceanmail.fyi"]);
+    pass(&lab, &store);
+    assert_eq!(lab.maildir("bob", "new").len(), 1);
+    assert!(!lab.mailboxes().join("bob+sails").exists());
+    let recs = lab.records();
+    assert_eq!(recs[0]["mailbox"], "bob");
+    assert_eq!(recs[0]["rcpt"], "bob+sails@kslw.oceanmail.fyi");
+}
+
+/// A recipient set aside is recorded once, keeps the held file, and is
+/// tried again in every pass; the others are delivered meanwhile.
+#[test]
+fn a_recipient_with_no_mailbox_is_set_aside_and_tried_again() {
     let lab = Lab::new();
     let store = lab.store();
     lab.held(
         &store,
         "aa",
         1,
-        &["../etc@kslw.oceanmail.fyi", "clark@kslw.oceanmail.fyi"],
+        &["..@kslw.oceanmail.fyi", "clark@kslw.oceanmail.fyi"],
     );
     let done = pass(&lab, &store);
     assert_eq!(done.records["set_aside"], 1);
     assert_eq!(done.records["delivered"], 1);
+    assert_eq!(done.finished, 0);
     let recs = lab.records();
     assert_eq!(recs[0]["outcome"], "set_aside");
     assert_eq!(
         recs[0]["reason"],
-        "no mailbox for the local part \"../etc\""
+        "no mailbox for \"..@kslw.oceanmail.fyi\""
     );
-    assert!(!lab.root.join("etc").exists());
+    assert!(recs[0].get("mailbox").is_none());
+    assert_eq!(store.list().unwrap().len(), 1, "the held file stays");
+    // Nothing new in the next pass: no second record, no second copy.
+    assert_eq!(pass(&lab, &store), Delivered::default());
+    assert_eq!(lab.records().len(), 2);
+    assert_eq!(lab.maildir("clark", "new").len(), 1);
+    assert!(fs::read_dir(lab.mailboxes()).unwrap().count() == 1);
+}
+
+/// A `set_aside` record does not end a recipient: one that can be delivered
+/// now (an older Station set it aside) is, and then the held file goes.
+#[test]
+fn a_recipient_set_aside_before_is_delivered_when_it_can_be() {
+    let lab = Lab::new();
+    let store = lab.store();
+    lab.held(&store, "aa", 1, &["clark@kslw.oceanmail.fyi"]);
+    fs::write(
+        lab.evidence(),
+        "{\"fp\":\"aa\",\"rcpt\":\"clark@kslw.oceanmail.fyi\",\"outcome\":\"set_aside\",\"at\":1}\n",
+    )
+    .unwrap();
+    let done = pass(&lab, &store);
+    assert_eq!((done.records["delivered"], done.finished), (1, 1));
+    assert_eq!(lab.maildir("clark", "new").len(), 1);
     assert!(store.list().unwrap().is_empty());
+}
+
+/// Every directory the store makes for a new Maildir is there, mode 0700,
+/// whatever was missing (the parents' entries are synced as they are made).
+#[test]
+fn a_new_maildir_is_made_whole() {
+    let lab = Lab::new();
+    let store = lab
+        .store()
+        .with_mailboxes(&lab.root.join("deep/er/mailboxes"));
+    lab.held(&store, "aa", 1, &["clark@kslw.oceanmail.fyi"]);
+    store.deliver(&lab.evidence(), &|_| true).unwrap();
+    let maildir = lab.root.join("deep/er/mailboxes/clark");
+    for sub in ["tmp", "new", "cur"] {
+        assert!(maildir.join(sub).is_dir(), "{sub}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&lab.root.join("deep")), 0o700);
+        assert_eq!(mode(&maildir), 0o700);
+    }
 }
 
 /// A torn last line (full disk) is ended before the next record, so only it
