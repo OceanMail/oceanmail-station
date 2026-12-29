@@ -333,10 +333,16 @@ python3 lab/s0-sim/arm_preempt.py --table results
   release). `n0` calls again on its next poll (`--poll-s 5`), and the arm
   waits for custody.
 - **Each row** gives the end and the phase `n0` named, and Mercury's last
-  `BUFFER` before the claim. It gives the claim to the `DISCONNECT` that
-  `n0` sent, and to `DISCONNECTED`, in wall and in virtual time. It says
+  `BUFFER` before the claim. `hangup_commands` lists the commands `n0` sent
+  to end the link after the claim: `ABORT` since #852 (twice if Mercury
+  stays silent), `DISCONNECT` before it. The row gives the claim to the
+  first of them, and to `DISCONNECTED`, in wall and in virtual time. It says
   whether `n1` handed the item to `sendmail` before the next call, the
-  partial left, and how the next session got the item. `deliveries` counts
+  partial left, and how the next session got the item. A resume counts
+  only on the air: the next session's first `ITEM` for the item starts at
+  an offset above 0 that `n1` held, read from `n1`'s data capture
+  (`resume_offset`, `resume_points`). A session that sends it from 0 with
+  a partial on disk fails the run. `deliveries` counts
   `n1`'s hand-offs of that item, and 1 is wanted. `answered_sessions` is
   `n1`'s summary line for each session.
 - **The phase is `custody`, not `items`.** The caller hands the whole item
@@ -354,12 +360,18 @@ runs: four levels, seeds 1 to 3, `--max-version` 0.2 and 0.3. Every run
 has `late_blocks` 0. Rows: `preempt-690-2026-12-28.jsonl`. **SIMULATOR
 results only, never on-air evidence:**
 
-| Level (SIMULATOR) | Runs | Claim to DISCONNECTED, s: min / median / max | Item whole before DISCONNECTED | Resumed from a stored offset | Delivered twice |
+| Level (SIMULATOR) | Runs | Claim to DISCONNECTED, s: min / median / max | Handed off before the next call | Resumed from a stored offset | Delivered twice |
 |---|---|---|---|---|---|
 | good | 6 | 86 / 98 / 138 | 6 | 0 | 0 |
 | moderate | 6 | 140 / 176 / 188 | 2 | 4 | 0 |
 | poor | 6 | 160 / 182 / 200 | 0 | 6 | 0 |
 | tier01 | 6 | 175 / 180 / 192 | 0 | 6 | 0 |
+
+These 24 rows predate #852 and the on-air resume check. `n0` sent
+`DISCONNECT`, and their `resume` says only that `n1` held a partial when the
+next call began. "Handed off before the next call" counts `n1`'s hand-offs
+to `sendmail` before `n0` dialled again, after `DISCONNECTED`. #851 runs
+the matrix again with `ABORT` and the on-air check.
 
 What the runs show:
 - **The claim does not free the radio in seconds.** Every run ends

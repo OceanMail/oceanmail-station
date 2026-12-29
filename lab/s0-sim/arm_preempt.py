@@ -10,7 +10,8 @@ Two `oceanmail-ocp station` processes in lab mode (OCEANMAIL_LAB_MODE=1),
 one per simulated Mercury: n0 (the caller) has one mail item queued for n1
 (the answering Station). When the item is moving, the arm fires the #688 lab
 hook on the caller: SIGUSR1 sets the radio claim. The caller ends the session
-`Preempted` with drain 0 and sends DISCONNECT. When its Mercury reports
+`Preempted` with drain 0 and ends the link: `ABORT` since #852 (a second
+`ABORT` if Mercury stays silent), `DISCONNECT` before it. When its Mercury reports
 DISCONNECTED the arm releases the claim (SIGUSR2); the caller calls again on
 its next poll, and n1 resumes the item from the partial it stored.
 
@@ -28,15 +29,22 @@ One JSON file per run goes to --out, schema oceanmail-s0-preempt-1:
   phase                     the phase the caller named
   mercury_buffer_at_claim   the caller Mercury's last BUFFER before the claim
                             (bytes it still holds to send)
-  claim_to_disconnect_cmd_s SIGUSR1 to the DISCONNECT the caller sent
+  hangup_commands           the caller's link-ending commands after the
+                            claim, in order: DISCONNECT or ABORT (#852)
+  claim_to_disconnect_cmd_s SIGUSR1 to the first of them
   claim_to_disconnected_s   SIGUSR1 to the caller Mercury's DISCONNECTED
                             line, wall clock (the sim is paced to it), and
                             claim_to_disconnected_virtual_s in sim time
   stored_offset_at_claim    n1's partial when the claim was set
   delivered_by_preempted_session  n1's hand-offs before the caller dials
                             again; stored_offset_at_next_call the partial left
-  resume                    how the next session got the item: whole already,
-                            from the stored offset, or from 0
+  resume                    how the next session got the item: handed off
+                            already, from a stored offset, or from 0. The
+                            offset is the one the next session's first ITEM
+                            for the item carried on the air (n1's data capture,
+                            arm_c4.resume_points), not the partial on disk;
+                            resume_offset is that offset, resume_points the
+                            capture's detail
   answered_sessions         n1's summary of each session it answered
   deliveries                times n1 handed the item to sendmail (1 wanted)
   negotiated_version        the OCP version the sessions spoke
@@ -62,10 +70,12 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import arm_c4  # noqa: E402  (resume_points)
 import s0lib  # noqa: E402
 
 SCHEMA = "oceanmail-s0-preempt-1"
 CALLER, ANSWER = "n0", "n1"  # station peer names are lower case
+HANGUP = ("DISCONNECT", "ABORT")  # the caller's link-ending commands (#852 sends ABORT)
 SENDMAIL = """#!/bin/sh
 # S0 preempt arm: record each hand-off to Postfix instead of mailing it.
 d="$(dirname "$0")/delivered"
@@ -135,6 +145,30 @@ def ctl_lines(lab, node, since, direction, prefix):
             if w >= since and d == direction and line.startswith(prefix)]
 
 
+def hangups(lab, node, since):
+    """(time, command) of each link-ending command `node` sent to its
+    Mercury from `since` on: exactly DISCONNECT or ABORT."""
+    return [(w, line) for (w, d, line) in list(lab.proxies[node]["ctl"].lines)
+            if w >= since and d == "up" and line in HANGUP]
+
+
+def classify_resume(result, rp):
+    """(resume, resume_offset) for a run: `rp` is arm_c4.resume_points of
+    n1's captured sessions. A resume counts only when a session sent the
+    item's first ITEM from an offset above 0 that n1 held (on the air), not
+    just because a partial was on disk when the next call began."""
+    if result.get("delivered_by_preempted_session"):
+        return "not needed: the preempted session got the item handed off", None
+    mids = rp.get("mid_item_resumes") or []
+    if mids:
+        return "from stored offset %d" % mids[0]["offset"], mids[0]["offset"]
+    if rp.get("parse_errors"):
+        return "not established: %d capture(s) did not parse" % rp["parse_errors"], None
+    if result.get("stored_offset_at_next_call"):
+        return "from 0: the stored partial of %d bytes was not used" % result["stored_offset_at_next_call"], 0
+    return "from 0: no partial stored", 0
+
+
 def run(a):
     run_id = "preempt-%s-v%s-at%g-s%d" % (a.profile, a.max_version, a.preempt_at, a.seed)
     run_dir = os.path.join("/tmp/s0runs", run_id)
@@ -151,7 +185,7 @@ def run(a):
     item = mail_item(a.item_kb, a.seed)
     result["item_bytes"] = len(item)
     lab = s0lib.Lab(run_dir, [CALLER, ANSWER], [(CALLER, ANSWER)], a.profile, seed=1000 * a.seed + 69,
-                    slot=a.slot)
+                    slot=a.slot, capture_data=True)
     procs = {}
     try:
         lab.start()
@@ -183,8 +217,9 @@ def run(a):
         result["item_done_before_claim"] = done_before
         w = wait_for(lambda: ctl_lines(lab, CALLER, t_claim, "down", "DISCONNECTED"), a.disconnect_timeout_s, 0.02)
         st_disc = lab.stats()
-        cmd = ctl_lines(lab, CALLER, t_claim, "up", "DISCONNECT")
-        result["claim_to_disconnect_cmd_s"] = round(cmd[0] - t_claim, 2) if cmd else None
+        cmd = hangups(lab, CALLER, t_claim)
+        result["hangup_commands"] = [c for (_, c) in cmd]
+        result["claim_to_disconnect_cmd_s"] = round(cmd[0][0] - t_claim, 2) if cmd else None
         result["claim_to_disconnected_s"] = round(w[0] - t_claim, 2) if w else None
         result["claim_to_disconnected_virtual_s"] = (round(st_disc["virtual_s"] - st_claim["virtual_s"], 2)
                                                      if w else None)
@@ -224,13 +259,12 @@ def run(a):
         vers = sorted({x["version"] for x in sessions})
         result["negotiated_version"] = vers[-1] if vers else None
         # OCP-2 resume: when the preempted session left a partial, the next
-        # session must WANT the item and n1 continue it from that offset.
-        if result.get("delivered_by_preempted_session"):
-            result["resume"] = "not needed: the preempted session delivered the item whole"
-        elif result.get("stored_offset_at_next_call"):
-            result["resume"] = "from stored offset %d" % result["stored_offset_at_next_call"]
-        else:
-            result["resume"] = "from 0: no partial stored"
+        # session must WANT the item and n0 send it on from that offset. The
+        # captures are whole once the sessions have ended (wait_quiet above).
+        rp = arm_c4.resume_points(lab.proxies[ANSWER]["data"].captures())
+        result["resume_points"] = {k: rp[k] for k in ("sessions", "mid_item_resumes", "first_items",
+                                                      "parse_errors")}
+        result["resume"], result["resume_offset"] = classify_resume(result, rp)
         result["preempted_line_count"] = len(PREEMPT_RE.findall(ctext))
         result["total"] = s0lib.delta(snap0, lab.snapshot(), run_dir)
     finally:
@@ -259,7 +293,8 @@ def run(a):
                     and 0 < result.get("stored_offset_at_claim", 0) < result.get("item_bytes", 0)
                     and not result.get("item_done_before_claim")
                     and result.get("claim_to_disconnected_s") is not None and result.get("custody")
-                    and result.get("deliveries") == 1)
+                    and result.get("deliveries") == 1
+                    and not str(result.get("resume", "")).startswith(("from 0: the stored", "not established")))
     return result
 
 
@@ -280,7 +315,7 @@ def table(results_dir):
             continue
         rows.setdefault(r["profile"], []).append(r)
     out = ["| Level (SIMULATOR) | Runs | Claim to DISCONNECTED, s: min / median / max | "
-           "Item whole before DISCONNECTED | Resumed from a stored offset | Delivered twice |",
+           "Handed off before the next call | Resumed from a stored offset | Delivered twice |",
            "|---|---|---|---|---|---|"]
     order = [p for p in ("good", "moderate", "poor", "tier01") if p in rows] + sorted(set(rows) - {
         "good", "moderate", "poor", "tier01"})
@@ -331,7 +366,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
         json.dump(result, f, indent=1)
-    keys = ("run_id", "end", "phase", "claim_to_disconnected_s", "mercury_buffer_at_claim", "resume",
+    keys = ("run_id", "end", "phase", "hangup_commands", "claim_to_disconnected_s", "mercury_buffer_at_claim", "resume",
             "deliveries", "negotiated_version", "late_blocks", "ok")
     print(json.dumps({k: result.get(k) for k in keys}))
     return 0 if result["ok"] else 1

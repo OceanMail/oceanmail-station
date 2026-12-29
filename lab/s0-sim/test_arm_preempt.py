@@ -37,6 +37,51 @@ class Logs(unittest.TestCase):
         self.assertNotEqual(a, arm_preempt.mail_item(16, 2))
 
 
+class FakeCtl:
+    def __init__(self, lines):
+        self.lines = lines
+
+
+class Hangup(unittest.TestCase):
+    def test_abort_and_disconnect_exactly(self):
+        lab = type("Lab", (), {})()
+        lab.proxies = {"n0": {"ctl": FakeCtl([
+            (9.0, "up", "DISCONNECT"),           # before the claim
+            (10.0, "down", "BUFFER 16671"),
+            (10.1, "up", "ABORT"),
+            (10.2, "up", "ABORTED"),             # not a command of ours: not matched
+            (20.1, "up", "ABORT"),               # #852's second ABORT
+            (21.0, "down", "DISCONNECTED")])}}
+        self.assertEqual(arm_preempt.hangups(lab, "n0", 10.0), [(10.1, "ABORT"), (20.1, "ABORT")])
+        self.assertEqual(arm_preempt.hangups(lab, "n0", 0.0)[0], (9.0, "DISCONNECT"))
+
+
+class Resume(unittest.TestCase):
+    def test_handed_off_already(self):
+        self.assertEqual(arm_preempt.classify_resume({"delivered_by_preempted_session": 1}, {})[1], None)
+
+    def test_from_the_wire_offset_not_the_file(self):
+        rp = {"mid_item_resumes": [{"offset": 2048, "size": 16671}], "parse_errors": 0}
+        self.assertEqual(arm_preempt.classify_resume({"stored_offset_at_next_call": 2772}, rp),
+                         ("from stored offset 2048", 2048))
+
+    def test_restart_from_zero_with_a_partial_is_not_a_resume(self):
+        r = {"stored_offset_at_next_call": 2772}
+        text, off = arm_preempt.classify_resume(r, {"mid_item_resumes": [], "parse_errors": 0})
+        self.assertEqual(off, 0)
+        self.assertTrue(text.startswith("from 0: the stored partial"))
+
+    def test_unparsed_capture_is_not_established(self):
+        text, off = arm_preempt.classify_resume({"stored_offset_at_next_call": 5},
+                                                {"mid_item_resumes": [], "parse_errors": 1})
+        self.assertIsNone(off)
+        self.assertTrue(text.startswith("not established"))
+
+    def test_no_partial(self):
+        self.assertEqual(arm_preempt.classify_resume({}, {"mid_item_resumes": [], "parse_errors": 0}),
+                         ("from 0: no partial stored", 0))
+
+
 class Table(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
