@@ -214,6 +214,7 @@ use oceanmail_station::ocp_session_usage::{
     Direction, Moved, SessionUsage, SessionUsageLog, Side as UsageSide,
 };
 use oceanmail_station::ocp_throughput::{sample_of_call, MeasuredRates, Rate};
+use oceanmail_station::relay_lock::{self, Lock, RelayStore, Staffing};
 use oceanmail_station::station_policy::StationPolicy;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -742,6 +743,13 @@ fn read_queue(dir: &Path, band: u8) -> Result<(Vec<String>, Vec<OutItem>), Strin
 /// most that many, so the OFFER stays far below the 1 MiB frame limit; the
 /// rest go next call.
 fn queue_names(dir: &Path) -> Result<Vec<String>, String> {
+    let mut names = all_queue_names(dir)?;
+    names.truncate(MAX_BATCH);
+    Ok(names)
+}
+
+/// Every visible file in queue `dir`, oldest first.
+fn all_queue_names(dir: &Path) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|e| e.ok())
@@ -750,8 +758,129 @@ fn queue_names(dir: &Path) -> Result<Vec<String>, String> {
         .filter(|n| !n.starts_with('.'))
         .collect();
     names.sort();
-    names.truncate(MAX_BATCH);
     Ok(names)
+}
+
+/// The relay lock as one Station applies it (station #868, ADR-031): the
+/// lock from `OCEANMAIL_RELAY_LOCK`, and the Station database that holds
+/// the staffing setting and the taps (`--state-db`).
+#[derive(Clone, Debug)]
+struct RelayGate {
+    lock: Lock,
+    db: Option<PathBuf>,
+}
+
+impl Default for RelayGate {
+    /// Off: every queued item goes (tests and lab tools).
+    fn default() -> Self {
+        RelayGate {
+            lock: Lock::Off,
+            db: None,
+        }
+    }
+}
+
+/// The relay lock from `OCEANMAIL_RELAY_LOCK` (station #868): `on` or
+/// `off`. Unset or empty, it is on, and off in lab mode (ADR-031: lab mode
+/// and the simulator run with the lock off).
+fn relay_lock_setting(value: Option<std::ffi::OsString>, lab: bool) -> Result<Lock, String> {
+    match value.as_ref().map(|v| v.to_str()) {
+        None | Some(Some("")) => Ok(if lab { Lock::Off } else { Lock::On }),
+        Some(Some(v)) => {
+            Lock::parse(v).ok_or_else(|| format!("OCEANMAIL_RELAY_LOCK: {v:?}: expected on or off"))
+        }
+        Some(None) => Err("OCEANMAIL_RELAY_LOCK: not UTF-8: expected on or off".into()),
+    }
+}
+
+/// The relay lock's choice among the items queued for `peer` (station
+/// #868, ADR-031): of `names` (the whole queue in `dir`, oldest first), at
+/// most [`MAX_BATCH`] that may go by radio now. With the lock on and
+/// nobody aboard (Unattended), mail this Station carries for another one
+/// waits until someone taps it; mail from this Station's own accounts
+/// always goes. A held item is recorded as waiting and stays queued: its
+/// custody and retries don't change. Fail-closed: an item whose sender
+/// can't be read, a staffing setting or a tap that can't be read, or no
+/// Station database at all, all count as Unattended and untapped.
+fn relay_admit(
+    gate: &RelayGate,
+    policy: &DeliveryPolicy,
+    peer: &str,
+    dir: &Path,
+    mut names: Vec<String>,
+) -> Vec<String> {
+    use relay_lock::Path as Link;
+    if gate.lock == Lock::Off {
+        names.truncate(MAX_BATCH);
+        return names;
+    }
+    let mut store = gate.db.as_deref().and_then(|db| {
+        RelayStore::open(db)
+            .map_err(|e| log("station", &format!("relay lock: {}: {e}", db.display())))
+            .ok()
+    });
+    let staffing = match store.as_ref().map(RelayStore::staffing) {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => {
+            log("station", &format!("relay lock: staffing: {e}; unattended"));
+            Staffing::Unattended
+        }
+        None => Staffing::Unattended,
+    };
+    if relay_lock::may_relay(gate.lock, staffing, Link::Radio, false) {
+        names.truncate(MAX_BATCH);
+        return names;
+    }
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX);
+    let mut kept = Vec::new();
+    let mut held = 0usize;
+    for name in names {
+        if kept.len() == MAX_BATCH {
+            break;
+        }
+        let own = match queued_envelope(&dir.join(&name)) {
+            Ok((envelope, _)) => matches!(policy.sender_class(envelope), SenderClass::Local { .. }),
+            Err(e) => {
+                log("station", &format!("relay lock: {peer}: {e}"));
+                false
+            }
+        };
+        let tapped = !own
+            && match store.as_ref().map(|s| s.tapped(peer, &name)) {
+                Some(Ok(t)) => t,
+                Some(Err(e)) => {
+                    log("station", &format!("relay lock: {peer} {name}: {e}"));
+                    false
+                }
+                None => false,
+            };
+        if own || relay_lock::may_relay(gate.lock, staffing, Link::Radio, tapped) {
+            kept.push(name);
+            continue;
+        }
+        if let Some(s) = store.as_mut() {
+            if let Err(e) = s.hold(peer, &name, now) {
+                log("station", &format!("relay lock: {peer} {name}: {e}"));
+            }
+        }
+        held += 1;
+    }
+    if held > 0 {
+        log(
+            "station",
+            &format!(
+                "relay lock: {peer}: {held} carried item(s) wait for a tap \
+                 (lock on, nobody aboard)"
+            ),
+        );
+    }
+    kept
 }
 
 /// Read the items `names` in queue `dir`, in that order, up to
@@ -810,10 +939,17 @@ fn select_queue(
     turn: Option<Band2Turn<'_>>,
 ) -> Result<(Vec<String>, Vec<OutItem>), String> {
     let dir = spool.out(peer);
+    // Station #868: what the relay lock holds is no candidate.
+    let names = relay_admit(
+        &spool.relay,
+        &spool.policy,
+        peer,
+        &dir,
+        all_queue_names(&dir)?,
+    );
     let Some(turn) = turn else {
-        return read_queue(&dir, band);
+        return load_items(&dir, names, band);
     };
-    let names = queue_names(&dir)?;
     // What is charged must be what goes: the selection's bytes stay within
     // MAX_BATCH_BYTES, so load_items never drops a charged item (Codex P2
     // on #737). An item whose cost was capped at the budget goes alone.
@@ -931,6 +1067,10 @@ struct Outbox {
     /// Station mode: where custody the peer gave for an outbound item is
     /// recorded, and that peer (station #553). `None` for lab `recv`/`listen`.
     received: Option<ReceivedLog>,
+    /// Station #868: the relay lock on what this answer offers back, and
+    /// the delivery policy that tells carried mail from our own. `None`:
+    /// every queued item is offered (lab `recv`/`listen`).
+    relay: Option<(RelayGate, DeliveryPolicy)>,
 }
 
 /// A Station's `custody-received.jsonl` and the peer whose outbox it is.
@@ -947,9 +1087,21 @@ impl Outbox {
                 dir: d.into(),
                 sent: s.into(),
                 received: None,
+                relay: None,
             })),
             _ => Err("--outbox and --outbox-sent go together".into()),
         }
+    }
+
+    /// The items this answer offers back: the queue, less what the relay
+    /// lock holds (station #868).
+    fn queue(&self, band: u8) -> Result<(Vec<String>, Vec<OutItem>), String> {
+        let Some((gate, policy)) = &self.relay else {
+            return read_queue(&self.dir, band);
+        };
+        let peer = self.received.as_ref().map_or("", |r| r.peer.as_str());
+        let names = relay_admit(gate, policy, peer, &self.dir, all_queue_names(&self.dir)?);
+        load_items(&self.dir, names, band)
     }
 
     /// Run one responder session, offering the outbox back at 0.2.
@@ -984,7 +1136,7 @@ impl Outbox {
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
-        let (names, items) = match this.map(|o| read_queue(&o.dir, cfg.band)) {
+        let (names, items) = match this.map(|o| o.queue(cfg.band)) {
             Some(Ok(q)) => q,
             Some(Err(e)) => {
                 log("recv", &format!("outbox: {e}"));
@@ -1980,6 +2132,8 @@ struct Spool {
     /// database), no new mail is handed to Postfix for an account whose
     /// departure time has passed, until a restore. `None`: off.
     departures_db: Option<PathBuf>,
+    /// Station #868 (ADR-031): the relay lock on what goes by radio.
+    relay: RelayGate,
     /// Station #658 (lab): with `--omail-lab-keys`, where inbound OMail
     /// objects are opened and their messages held. `None`: an object that
     /// arrives is set aside.
@@ -4760,6 +4914,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         sendmail_timeout: Duration::from_secs(120),
         approval: approval_select(a.get("approval-db"))?,
         departures_db: a.get("state-db").map(PathBuf::from),
+        relay: RelayGate {
+            lock: relay_lock_setting(std::env::var_os("OCEANMAIL_RELAY_LOCK"), lab)?,
+            db: a.get("state-db").map(PathBuf::from),
+        },
         objects: None,
         stop: Some(stop.clone()),
     };
@@ -4774,6 +4932,20 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             None => "departed accounts: off (no --state-db): mail is handed over for every \
                      accepted recipient"
                 .to_string(),
+        },
+    );
+    log(
+        "station",
+        &match (spool.relay.lock, &spool.relay.db) {
+            (Lock::Off, _) => "relay lock: off: carried mail goes by radio without a tap".into(),
+            (Lock::On, Some(db)) => format!(
+                "relay lock: on ({}): while nobody is aboard, carried mail waits for a tap \
+                 before it goes by radio",
+                db.display()
+            ),
+            (Lock::On, None) => "relay lock: on, but no --state-db: nobody can be aboard and \
+                                 nothing can be tapped, so carried mail never goes by radio"
+                .into(),
         },
     );
     log(
@@ -5595,6 +5767,7 @@ async fn answer_link(
                 log: spool.state().join("custody-received.jsonl"),
                 peer: peer.to_string(),
             }),
+            relay: Some((spool.relay.clone(), spool.policy.clone())),
         };
         let mut signals = stop.session_signals(t.ctl.signals());
         let live = show_session(spool, UsageSide::Answered, &t.ctl, &mut signals);
@@ -7029,6 +7202,7 @@ mod mail_item_tests {
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
                 departures_db: None,
+                relay: RelayGate::default(),
                 objects: None,
                 stop: None,
                 limits: InboundLimits::OFF,
@@ -7123,6 +7297,7 @@ mod mail_item_tests {
                 sendmail_timeout: Duration::from_secs(120),
                 approval: None,
                 departures_db: None,
+                relay: RelayGate::default(),
                 objects: None,
                 stop: None,
                 // The production default: with limits off, `admit` keeps no
@@ -7170,6 +7345,7 @@ mod mail_item_tests {
             dir: b.out("A"),
             sent: b.sent("A"),
             received: None,
+            relay: None,
         };
         let (x, y) = tokio::io::duplex(1 << 16);
         let (xr, xw) = tokio::io::split(x);
@@ -7710,6 +7886,7 @@ mod station_custody_given_tests {
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
             departures_db: None,
+            relay: RelayGate::default(),
             objects: None,
             stop: None,
         };
@@ -7762,6 +7939,7 @@ mod station_custody_given_tests {
             dir: b.out("A"),
             sent: b.sent("A"),
             received: None,
+            relay: None,
         };
         let (x, y) = tokio::io::duplex(1 << 16);
         let (xr, xw) = tokio::io::split(x);
@@ -7831,6 +8009,7 @@ mod station_custody_given_tests {
                 log: b.state().join("custody-received.jsonl"),
                 peer: "A".into(),
             }),
+            relay: None,
         };
         let (x, y) = tokio::io::duplex(1 << 16);
         let (xr, xw) = tokio::io::split(x);
@@ -7939,6 +8118,7 @@ mod station_custody_given_tests {
             dir: b.out("A"),
             sent: b.sent("A"),
             received: None,
+            relay: None,
         };
 
         let (x, y) = tokio::io::duplex(1 << 16);
@@ -8091,6 +8271,7 @@ mod station_custody_given_tests {
             dir: b.out("A"),
             sent: b.sent("A"),
             received: None,
+            relay: None,
         };
 
         let (x, y) = tokio::io::duplex(1 << 16);
@@ -8217,6 +8398,7 @@ mod handoff_evidence_tests {
                 sendmail_timeout: Self::SENDMAIL_TIMEOUT,
                 approval: None,
                 departures_db: None,
+                relay: RelayGate::default(),
                 objects: None,
                 stop: None,
             };
@@ -10024,6 +10206,7 @@ mod inbound_limits_tests {
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
             departures_db: None,
+            relay: RelayGate::default(),
             objects: None,
             stop: None,
         };
@@ -10980,6 +11163,7 @@ mod inbound_limits_tests {
             dir: b.out("A"),
             sent: b.sent("A"),
             received: None,
+            relay: None,
         };
         let (adm_a, adm_b) = (
             Admission::new(&a, &store_a, "B"),
@@ -11354,6 +11538,7 @@ mod stale_enqueue_tmp_tests {
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
             departures_db: None,
+            relay: RelayGate::default(),
             objects: None,
             stop: None,
         }
@@ -11555,6 +11740,7 @@ mod relay_retention_store_tests {
             sendmail_timeout: Duration::from_secs(120),
             approval: None,
             departures_db: None,
+            relay: RelayGate::default(),
             objects: None,
             stop: None,
         };
@@ -12041,6 +12227,7 @@ mod session_moved_tests {
             approval: None,
             stop: None,
             departures_db: None,
+            relay: RelayGate::default(),
             objects: None,
         };
         fs::create_dir_all(spool.inbox()).unwrap();
@@ -12151,5 +12338,25 @@ mod session_moved_tests {
             ])
         );
         fs::remove_dir_all(&spool.root).ok();
+    }
+}
+
+#[cfg(test)]
+mod relay_lock_setting_tests {
+    use super::*;
+
+    /// Station #868 (ADR-031): the lock is on unless set off, and off in
+    /// lab mode unless set on; any other value stops the start.
+    #[test]
+    fn the_lock_defaults_on_and_off_in_lab_mode() {
+        assert_eq!(relay_lock_setting(None, false), Ok(Lock::On));
+        assert_eq!(relay_lock_setting(Some("".into()), false), Ok(Lock::On));
+        assert_eq!(relay_lock_setting(None, true), Ok(Lock::Off));
+        assert_eq!(relay_lock_setting(Some("on".into()), true), Ok(Lock::On));
+        assert_eq!(relay_lock_setting(Some("off".into()), false), Ok(Lock::Off));
+        for bad in ["1", "yes", "ON", " on"] {
+            let e = relay_lock_setting(Some(bad.into()), false).unwrap_err();
+            assert!(e.starts_with("OCEANMAIL_RELAY_LOCK: "), "{e}");
+        }
     }
 }

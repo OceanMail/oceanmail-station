@@ -589,6 +589,28 @@ ADR-030 decision 15: Emergency overrides everything except voice. `oceanmail-ocp
 
 Tests: `tests/ocp_station_radio_claim.rs` (process tests with a fake TNC that never reports `BUFFER`, so a drained teardown would wait out its limit). They assert `ABORT`, and no `DISCONNECT`, on the claim, and `DISCONNECT`, and no `ABORT`, on a stop with no claim (`a_stop_without_the_claim_disconnects`). `a_claim_during_the_wait_for_disconnected_aborts` covers a claim during a held `DISCONNECT`. `an_abort_hangs_up_at_once` and `an_unanswered_abort_is_sent_once_more` in `ocp/src/tnc.rs` cover the command, and the second `ABORT` and its timing. INTEGRATION evidence only; no RF claim. The re-measure is #690's S0 arm, run again after this (#851).
 
+## Relay lock (station #868)
+
+ADR-031: a Station is built to run with nobody aboard, but while the law on unattended relaying is unclear, a person agrees before this Station relays someone else's mail by radio.
+
+**In plain words.** Mail that this Station carries for another Station waits in the spool until someone aboard taps it, unless someone aboard has said they are there. Mail from this boat's own people never waits. Handing mail to the Wharf over the Internet never waits.
+
+| Staffing | Lock on | Lock off |
+|---|---|---|
+| **Attended** | relays by itself | relays by itself |
+| **Unattended** | holds each carried message; one tap relays it | relays by itself |
+
+- **The lock** is `OCEANMAIL_RELAY_LOCK=on` or `off`, set in `/etc/default/oceanmail-ocp` (or `station.conf`, which the service also reads). Unset, it is **on**; with `OCEANMAIL_LAB_MODE=1` it is **off** unless set on, so labs and the simulator run as before. Any other value stops the start. No page changes it. The start-up log says `relay lock: on (...)` or `relay lock: off`.
+- **Staffing** (Attended or Unattended) and **taps** are kept in the Station database (`--state-db`; tables `relay_staffing`, `relay_staffing_changes`, `relay_held`, `relay_taps`), with who changed or tapped and when. Staffing starts Unattended. One tap covers that queued item with all its retries, also after a restart. The admin API and page that set them come next (station #868 point 4); until then a Station with the lock on relays no carried mail.
+- **Carried or own.** The item's envelope sender decides, as for Band 2: a sender in `--local-domains` is this Station's own account and always goes. Every other item, including one whose sender can't be read, is carried mail.
+- **Holding.** Each placed call and each answered call leaves a held item out of what it offers (`relay lock: PEER: N carried item(s) wait for a tap (lock on, nobody aboard)`), and records it as waiting. It stays in `SPOOL/out/PEER` as it was: no custody changes and no retry is counted. Held items don't take places in a call's batch of 1000.
+- **Fail-closed.** Without `--state-db`, with a database that can't be opened, or a staffing or tap that can't be read, the Station counts as Unattended and the item as untapped, and the log says why. With the lock on and no `--state-db`, the start-up line says carried mail never goes by radio.
+- `oceanmail_station::relay_lock::may_relay(lock, staffing, path, tapped)` is the one answer; the Emergency engine (station #842) calls it too.
+
+Not in this slice (open in ADR-031): who lifts the lock and how, a lock by region, Attended ending by itself, and whether the lock covers the Station's own calls and answers.
+
+Tests: `src/relay_lock/tests.rs` (the four cells, the Internet path, a tap across a restart, the staffing history, the waiting list) and `tests/ocp_station_relay_lock.rs` (two Station processes over a fake Mercury pair: with the lock on and Unattended, own mail goes both ways at once, carried mail on neither side goes until it is tapped, then it goes; lab mode relays without a tap). INTEGRATION evidence; no RF claim.
+
 ## Lease per call and airtime (station #643)
 
 With `--state-db PATH`, each call the Station places also holds one lease (slice 2 of #21, Primary's D5 ruling), and the Station meters its airtime in the same database.
