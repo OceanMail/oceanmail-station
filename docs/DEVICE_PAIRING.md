@@ -25,7 +25,8 @@ sets, or refuses it.
    answer is `{"pairing_id", "code", "expires_at_unix", "ca_sha256"}`. The
    code is ten Crockford base32 characters shown as `XXXXX-XXXXX`, single
    use, valid 5 minutes (`OCEANMAIL_PAIRING_CODE_SECONDS`, 60 to 3600).
-   Only its SHA-256 is stored. A body that names permissions is refused
+   The Station keeps only its SPAKE2 scalar (see "The pairing exchange"),
+   for the code's lifetime. A body that names permissions is refused
    (422). Each tap makes another code, and each code pairs one device; at
    most `MAX_PENDING_PAIRING_CODES` (8) are pending at once (429
    `too_many_pending_codes`). The Station never shows a code to the device
@@ -43,18 +44,20 @@ sets, or refuses it.
    admin's approval, but it could fill the pending codes and waiting devices
    and so hold up pairing until an admin refuses the extra devices.
    A code also vanishes on too many wrong entries (see "Rules").
-2. **Pair.** The device generates an Ed25519 key pair and sends
-   `POST /api/v1/devices/pair` `{"code", "public_key" (64 hex), "label"}`.
-   The Station stores device id, public key and label. The device is
-   **waiting** and has **no permissions**. The 201 answer is
+2. **Pair.** The device generates an Ed25519 key pair and proves the code
+   without sending it, by the exchange below (station #782):
+   `POST /api/v1/devices/pair/start`, then `POST /api/v1/devices/pair/finish`.
+   The browser pairing page has its own route that takes the code (see
+   "The browser page"). The Station stores device id, public key and label.
+   The device is **waiting** and has **no permissions**. The 201 answer is
    `{"device_id", "station_id", "label", "permissions": [], "state":
-   "waiting_for_approval"}`. At most `MAX_WAITING_DEVICES` (32) wait at
+   "waiting_for_approval"}`, with `cB` from the exchange. At most `MAX_WAITING_DEVICES` (32) wait at
    once; past that the pairing is refused with 429
    `too_many_waiting_devices` and the code stays usable.
    The `device_paired` event records which key was paired and where the
    request came from (see "Confirming the right device paired").
    **Resuming (station #146).** The same code with the same public key,
-   while the code is still within its 5 minutes, answers 201 with the device
+   while the code is still within its 5 minutes, in a new exchange, answers 201 with the device
    that code already made (same device id, label and permissions) and writes
    a `device_pair_resumed` event; it is not counted as a failure. This lets a
    device whose answer was lost, or that could not save the device id,
@@ -93,6 +96,73 @@ sets, or refuses it.
 6. **Use.** `Authorization: Bearer <token>` on any authenticated route. The
    context has `authentication: "device_key_token"`, `role: "device"`,
    `user_id: "device:<id>"` and no account grants.
+
+## The pairing exchange (station #782)
+
+The code proves the Station and the device to each other, and binds the
+Station's CA, without the code crossing the network: SPAKE2 (RFC 9382) on
+edwards25519 with SHA-256, HKDF-SHA256 and HMAC-SHA256, and the RFC's `M`
+and `N` for that curve. A relay that has its own certificate accepted by
+the device, or anyone guessing the code, gets keys that do not match; it
+learns nothing it can test offline, and each try costs one failed attempt.
+The code in `src/pairing_pake.rs`; the contract vectors, which the Desktop
+is tested against too, in `tests/vectors/pairing/spake2.json`, made by an
+independent implementation (`spake2.mjs` beside them, Node, no packages).
+
+| Value | What it is |
+| --- | --- |
+| slot | The code's first two characters, normalized. Sent in the clear, so the Station knows which pending code is meant; no two live codes share one. The other eight characters (40 bits) are never sent. |
+| `w` | SHA-512(`oceanmail-pairing-1`, a zero byte, the normalized ten characters), read as a big-endian number, modulo the group order. Big-endian in the transcript. |
+| `A` | The device's Ed25519 public key, 32 bytes. |
+| `B` | The SHA-256 of the Station CA, 32 bytes. The device uses the CA **it received** (the one its TLS connection checked), never the `ca_sha256` the Station answers with. |
+| AAD | `oceanmail-pairing-1`, the pairing id and the label exactly as sent, each with its 8-byte little-endian length in front. |
+
+1. `POST /api/v1/devices/pair/start` `{"slot", "public_key" (64 hex),
+   "label", "pA" (64 hex)}`: `pA = x·G + w·M` for a fresh secret `x`. The
+   Station answers 200 `{"exchange_id", "pairing_id", "ca_sha256", "pB"}`,
+   `pB = y·G + w·N`. Nothing is paired yet.
+2. Both sides compute `K = 8·x·(pB − w·N)` (the device) or `8·y·(pA − w·M)`
+   (the Station), the transcript `TT` = `A`, `B`, `pA`, `pB`, `K`, `w`, each
+   length prefixed, and `Ke || Ka = SHA-256(TT)`,
+   `KcA || KcB = HKDF(salt none, Ka, "ConfirmationKeys" || AAD)`,
+   `cA = HMAC(KcA, TT)`, `cB = HMAC(KcB, TT)`.
+3. `POST /api/v1/devices/pair/finish` `{"exchange_id", "cA"}`. Only when
+   `cA` checks out is the device paired (or its pairing resumed), and only
+   then does the Station answer, 201, with `cB`. The device checks `cB`
+   before it trusts the pairing. If the Station sent `cB` first, a guesser
+   could test a code and leave without being counted.
+
+What the Station refuses, all with the same `403 pairing_rejected` and each
+counted toward the cap in "Rules": an unknown slot, a share that is not a
+canonical encoding of a point in the prime-order group (the identity and the
+small-order points included), a wrong `cA`, and an unknown, finished or
+expired exchange. An exchange takes one `cA`. Exchanges that are not
+finished end with their code, and at most `MAX_OPEN_EXCHANGES` (32) are open
+at once; past that the oldest is dropped. A malformed public key or label is
+`400 invalid_request`. A Station without the TLS LAN listener has no CA to
+bind: `pair/start` answers 503 `no_station_ca`, and only the browser route
+is left there.
+
+No memory-hard function stretches the code: it is random (50 bits), single
+use and lives 5 minutes, and the exchange allows no offline test of a guess.
+The Station keeps `w` instead of a hash of the code, which is worth exactly
+as much to someone who steals the database; it is deleted when the code is
+cancelled or its lifetime is over. After the code is used, `w` stays for
+the rest of that lifetime so the same key can resume (station #146).
+
+### The browser page
+
+The browser pairing page (`/pair`, [STATION_WEB_UI.md](STATION_WEB_UI.md))
+sends the code itself, inside TLS, to its own route
+`POST /api/v1/devices/pair/browser` `{"code", "public_key", "label"}`: the
+same answers, rules, resume and cap as above, recorded with method
+`browser_code`. The page cannot do better. It is served by the Station it
+pairs with, so a relay whose certificate the browser accepted would serve its
+own page too, and that page could send the code anywhere. The page's
+protection is the TLS certificate alone: the crew member must have installed
+and trusted the Station CA (`ca_sha256` comes with every code) before
+opening it, and must not accept a certificate warning there. Native clients
+(the Desktop) use the exchange; the old `POST /api/v1/devices/pair` is gone.
 
 ## Admin routes (`station_admin`)
 
@@ -178,6 +248,7 @@ same transaction as the device row, with this JSON in `detail`:
 | Field | Meaning |
 | --- | --- |
 | `key_fingerprint` | The paired key's fingerprint, in the format above. |
+| `method` | `spake2` for the exchange, `browser_code` for the browser page's route (station #782). A `device_pair_resumed` row records it too. |
 | `source` | The listener that took the request: `loopback` (plain HTTP, `OCEANMAIL_BIND`) or `lan_tls` (`OCEANMAIL_LAN_TLS_BIND`). `in_process` only for a caller inside the Station process with no listener (unit tests). |
 | `peer` | The requesting peer's IP address; an IPv4-mapped IPv6 address is stored in IPv4 form. `null` for `in_process`. |
 | `code_created_by` | Who created the code: `station-console` for the console tool, `station-display` for the Station's display, otherwise the admin principal that called `POST /api/v1/devices/pairings`. |
@@ -195,9 +266,10 @@ where the request came from; it does not prove who was holding the device.
 - Every request re-reads the device row: revocation or a permission change
   takes effect on the next request, including changes made by the console
   tool while the daemon runs.
-- Wrong, used and expired codes all return the same `403 pairing_rejected`.
-  Ten failed pairing attempts within ten minutes invalidate every pending
-  code.
+- Wrong, used and expired codes all return the same `403 pairing_rejected`,
+  and so does every refusal of the exchange. Ten failed attempts from one
+  peer within ten minutes lock that peer out for the rest of the window, and
+  a hundred from all peers invalidate every pending code.
 - Weak or duplicate public keys and control characters in labels are refused.
   A label is at most 64 bytes and is plain text: every page shows it as
   text, never as markup.
@@ -216,10 +288,12 @@ where the request came from; it does not prove who was holding the device.
 
 ## Storage
 
-Station SQLite holds device public keys, labels, permissions, code hashes and
-audit events: no private key, token or plaintext code. A pairing code hash is
-short enough to brute-force offline, but codes expire after 5 minutes and are
-single use. A waiting device's request is stored as data; it grants nothing.
+Station SQLite holds device public keys, labels, permissions, the SPAKE2
+scalar `w` of each live code, and audit events: no private key, token or
+plaintext code. A code's `w`, like a hash, is short enough to brute-force
+offline, but it is kept only for the code's 5 minutes, and codes are single
+use. Codes from before station #782 had only a hash; opening the database
+with this version ends them and drops the hash. A waiting device's request is stored as data; it grants nothing.
 
 ## Validation
 
@@ -235,9 +309,19 @@ paired device's name, cancel, the cap on pending codes and the tunable
 lifetimes, a waiting device's request and the admin's own permissions on
 approval, refuse and withdraw remove the pairing, a device past its waiting
 time can neither log in nor be approved, the cap on waiting devices keeps the
-code usable, devices from before #769 stay approved.
+code usable, devices from before #769 stay approved. Station #782
+(`pairing_pake::tests`, `devices::exchange_tests`): the four contract
+vectors, both sides, every intermediate value; the seven refused points;
+HMAC and HKDF against RFC 4231 and RFC 5869; pairing and resuming by the
+exchange; a relay through a fake Station (another CA), a wrong code and a
+second `cA` fail and count, and the code still pairs the right device after;
+unknown slots and refused points count; a locked-out peer can only resume;
+unique slots, the cap on open exchanges, an exchange ending with its code,
+`w` deleted on cancel and expiry, and codes from before #782 ended.
 
-INTEGRATION: `cargo test --locked --test device_pairing` runs the real Station
+INTEGRATION: `cargo test --locked --test lan_tls` pairs by the exchange over
+the TLS listener, binding the CA the client checked, and finds the old route
+gone. `cargo test --locked --test device_pairing` runs the real Station
 and console binaries over loopback HTTP: console-bootstrapped and approved
 admin pairs a crew device, which waits with no permissions and reaches only
 its own request, asks, is approved with status read only, then has access; the
