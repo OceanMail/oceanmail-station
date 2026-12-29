@@ -151,6 +151,11 @@ for the key already in the Station's newest record, `200 {"status": "current"}`;
 with `Cache-Control: no-cache`. Record format, signature and the Station's selection rules are
 that file's.
 
+The Station's side of those rules is `src/key_directory.rs` (station #812). It checks a record
+whoever handed it over, keeps the newest one of each Station in the Station database, and gives a
+sealing key or the reason why there is none. It is tested with records that `oceanmail-server`
+at `ba8d01a` signed. Nothing fetches records yet, and nothing seals to these keys yet.
+
 ### 5.2 Telemetry (provisional shape)
 
 `POST /v0/station/telemetry` with `{"events": [{"seq": <n>, "occurred_at": "<rfc3339>", "kind": "<kind>", "data": {…}}]}`,
