@@ -15,8 +15,9 @@ two at the sizes Mercury was run at):
   (docs/TNC.md, BEACONMODE).
 - CAPTURE: the share of frames a receiver still decodes when one other
   frame it hears overlaps them (fading lets one of two win at times); with
-  m others overlapping, CAPTURE / m. Fitted to the Mercury hidden-Station
-  runs (two senders, no retry).
+  m others overlapping, CAPTURE / m. Fitted to the kept Mercury
+  hidden-Station runs (two senders, no retry) by fit_capture.py: 0.25,
+  one-sigma range 0.22 to 0.28 (#827; the first fit was 0.23).
 
     model.py answers|discovery|overhead|hidden|check [options]
 """
@@ -31,7 +32,7 @@ SENSE_S = 1.0
 MAX_WAIT_S = 10.0
 SLOT_S = 4.8
 P_DECODE = {"good": 1.0, "poor": 0.9}
-CAPTURE = 0.23
+CAPTURE = 0.25
 
 
 class Channel:
