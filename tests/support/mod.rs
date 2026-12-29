@@ -40,7 +40,7 @@ pub enum OnConnect {
 }
 
 /// The fake TNC's settings, from [`FakeTnc::setup`]. The defaults answer
-/// `DISCONNECT` with `DISCONNECTED`, leave `CONNECT` unanswered, and keep
+/// `DISCONNECT` and `ABORT` with `DISCONNECTED`, leave `CONNECT` unanswered, and keep
 /// every data connection open until the test ends.
 #[derive(Clone, Copy, Debug)]
 pub struct TncSetup {
@@ -51,7 +51,8 @@ pub struct TncSetup {
 }
 
 impl TncSetup {
-    /// Never answer `DISCONNECT`, as Mercury can hold it for minutes.
+    /// Never answer `DISCONNECT` (or `ABORT`), as Mercury can hold
+    /// `DISCONNECT` for minutes.
     pub fn hold_disconnect(mut self) -> Self {
         self.answer_disconnect = false;
         self
@@ -199,7 +200,7 @@ impl TncSetup {
 
     /// The answer to control `line`, the `connects`-th `CONNECT` so far.
     fn reply(&self, line: &str, connects: u32) -> &'static [u8] {
-        if line == "DISCONNECT" {
+        if line == "DISCONNECT" || line == "ABORT" {
             return if self.answer_disconnect {
                 b"DISCONNECTED\r"
             } else {
