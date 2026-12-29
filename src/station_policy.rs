@@ -78,10 +78,12 @@ pub const LEASE_CONTROL_CAP_SECS: Setting =
 /// (custody, END, BYE), so Band 2 never fills the lease to its edge.
 pub const LEASE_TEARDOWN_RESERVE_SECS: Setting =
     setting("OCEANMAIL_LEASE_TEARDOWN_RESERVE_SECS", "30", "ADR-008");
-/// The link rate Band 2 assumes to turn an item's bytes into airtime
-/// until measured throughput feeds the scheduler (#21, slice 4).
+/// The link rate Band 2 assumes to turn an item's bytes into airtime on a
+/// route with no measured throughput yet ([`crate::ocp_throughput`],
+/// station #805, slice 4 of #21).
 pub const BAND2_ESTIMATE_BPS: Setting = setting("OCEANMAIL_BAND2_ESTIMATE_BPS", "1000", "ADR-007");
-/// The highest [`BAND2_ESTIMATE_BPS`] accepted (station #749): 10 Mbit/s,
+/// The highest [`BAND2_ESTIMATE_BPS`] accepted (station #749), and the
+/// highest measured rate a route is costed at (station #805): 10 Mbit/s,
 /// far above any HF modem, so a larger value is a typo. Far below the
 /// rate (about 5·10¹¹ bit/s) at which a call's Band 2 budget, capped at
 /// the batch limit's worth of airtime in whole ms, would round to 0 and
