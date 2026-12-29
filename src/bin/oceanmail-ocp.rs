@@ -5227,13 +5227,14 @@ struct Stop {
 /// must go out while an OCP session holds it. Every session gets it as
 /// [`LinkSignals::preempt`], placed calls and answered sessions alike, so
 /// a claim ends a running session `Preempted`; its teardown then uses
-/// drain 0 ([`Stop::end_session`]). While the claim is held no new call
-/// starts and inbound calls are not answered.
+/// drain 0 and `ABORT` ([`Stop::end_session`], station #849). While the
+/// claim is held no new call starts and inbound calls are not answered.
 ///
 /// Whoever sets the claim does so only after the Emergency send path's
 /// voice-busy check (ADR-030 decision 15), so a preempt never leads to a
-/// transmission over a voice user. The `DISCONNECT` that follows belongs
-/// to the running session and needs no check of its own.
+/// transmission over a voice user. The `ABORT` that follows, and the one
+/// `DISCONNECT` frame Mercury sends for it, belong to the running session
+/// and need no check of their own.
 ///
 /// The only producer so far is a lab hook ([`RadioClaim::install`]).
 #[derive(Clone)]
@@ -5424,7 +5425,8 @@ impl Stop {
     /// `DISCONNECTED` for minutes).
     ///
     /// The radio claim (station #688) cuts the drain here too: held, or set
-    /// while the drain runs, it makes the drain 0.
+    /// while the drain runs, it makes the drain 0. Set while this waits for
+    /// `DISCONNECTED` after a `DISCONNECT`, it sends `ABORT` (station #849).
     async fn disconnect(&self, t: &mut tnc::StationTnc, drain: Duration) {
         let mut drain = drain.min(self.remaining());
         loop {
@@ -5433,17 +5435,32 @@ impl Stop {
                 drain = Duration::ZERO;
             }
             let bound = drain + Duration::from_secs(5);
+            let how = self.hangup();
             let claim = self.claim.clone();
             tokio::select! {
-                r = tokio::time::timeout(bound, t.ctl.drain_and_disconnect(drain)) => {
+                r = tokio::time::timeout(bound, t.ctl.drain_and_hang_up(drain, how)) => {
                     if r.is_err() {
                         log("station", "stopping: no DISCONNECTED confirmation in time");
                     }
                     return;
                 }
-                // Cut the drain: go round again with drain 0.
-                _ = claim.taken(), if !drain.is_zero() => {}
+                // Cut the drain, or the wait for `DISCONNECTED` after a
+                // `DISCONNECT` (station #849): go round again, with drain 0
+                // and `ABORT`.
+                _ = claim.taken(), if how == tnc::Hangup::Disconnect => claim_cuts(drain),
             }
+        }
+    }
+
+    /// How a teardown ends the link (station #849): `ABORT` while the
+    /// radio claim is held, so Mercury drops what its buffer still holds
+    /// instead of sending it all first; `DISCONNECT` otherwise (a stop, a
+    /// lost link, a normal end).
+    fn hangup(&self) -> tnc::Hangup {
+        if self.claim.held() {
+            tnc::Hangup::Abort
+        } else {
+            tnc::Hangup::Disconnect
         }
     }
 
@@ -5451,9 +5468,11 @@ impl Stop {
     /// then the teardown is cut to [`Stop::disconnect`], so a Mercury that
     /// holds `DISCONNECTED` (or a long drain) cannot outlast the bound.
     ///
-    /// While the radio claim is held the drain is 0: `DISCONNECT` at once,
-    /// with no wait for Mercury's buffer to empty (station #688). A claim
-    /// set during a drain cuts it the same way.
+    /// While the radio claim is held the drain is 0: `ABORT` at once, with
+    /// no wait for Mercury's buffer to empty (stations #688 and #849). A claim
+    /// set during a drain cuts it the same way, and so does one set while
+    /// the teardown waits for `DISCONNECTED` after a `DISCONNECT`: Mercury
+    /// may still be sending its whole buffer then.
     async fn end_session(&mut self, t: &mut tnc::StationTnc, drain: Duration) -> Ended {
         let mut drain = drain;
         while self.reason().is_none() {
@@ -5461,12 +5480,18 @@ impl Stop {
                 log("station", "radio claim: teardown with drain 0");
                 drain = Duration::ZERO;
             }
+            let how = self.hangup();
             let claim = self.claim.clone();
             let res = tokio::select! {
-                r = t.end_session(drain) => Some(r),
+                r = t.end_session_with(drain, how) => Some(r),
                 _ = self.requested() => None,
-                // Cut the drain: go round again with drain 0.
-                _ = claim.taken(), if !drain.is_zero() => continue,
+                // Cut the drain, or the wait for `DISCONNECTED` after a
+                // `DISCONNECT` (station #849): go round again, with drain 0
+                // and `ABORT`.
+                _ = claim.taken(), if how == tnc::Hangup::Disconnect => {
+                    claim_cuts(drain);
+                    continue;
+                }
             };
             match res {
                 Some(Ok(())) => return Ended::Ok,
@@ -5476,6 +5501,17 @@ impl Stop {
         }
         self.disconnect(t, drain).await;
         Ended::Stopping
+    }
+}
+
+/// Log a claim that cut a teardown with drain 0 already (station #849); a
+/// drain the claim cuts is logged where the drain is set to 0.
+fn claim_cuts(drain: Duration) {
+    if drain.is_zero() {
+        log(
+            "station",
+            "radio claim: the wait for DISCONNECTED is cut: ABORT",
+        );
     }
 }
 
