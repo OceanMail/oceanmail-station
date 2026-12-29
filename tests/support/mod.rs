@@ -48,6 +48,7 @@ pub struct TncSetup {
     on_connect: OnConnect,
     hold_data: bool,
     close_at_listen: bool,
+    hold_call: bool,
 }
 
 impl TncSetup {
@@ -75,6 +76,14 @@ impl TncSetup {
     /// that accepts and hangs up (station #760, from retention).
     pub fn close_at_listen(mut self) -> Self {
         self.close_at_listen = true;
+        self
+    }
+
+    /// With [`OnConnect::ReadOffer`]: keep each call up after its OFFER is
+    /// read, until the test sends on [`FakeTnc::hang_up`] (or 20 s pass),
+    /// then send `DISCONNECTED` (station #834).
+    pub fn hold_call(mut self) -> Self {
+        self.hold_call = true;
         self
     }
 
@@ -114,6 +123,8 @@ impl TncSetup {
         let (ctl_tx, control) = mpsc::channel();
         let (line_tx, lines) = mpsc::channel();
         let (offer_tx, offers) = mpsc::channel();
+        let (hang_up, hang_up_rx) = mpsc::channel::<()>();
+        let hang_up_rx = Arc::new(Mutex::new(hang_up_rx));
         let closed = Arc::new(AtomicUsize::new(0));
         let closed_by = closed.clone();
         thread::spawn(move || {
@@ -123,6 +134,7 @@ impl TncSetup {
                 let line_tx = line_tx.clone();
                 let offer_tx = offer_tx.clone();
                 let (newest, closed) = (newest.clone(), closed_by.clone());
+                let hang_up_rx = hang_up_rx.clone();
                 thread::spawn(move || {
                     let mut r = BufReader::new(s);
                     let mut buf = Vec::new();
@@ -179,6 +191,12 @@ impl TncSetup {
                                     break;
                                 }
                             }
+                            if self.hold_call {
+                                let _ = hang_up_rx
+                                    .lock()
+                                    .unwrap()
+                                    .recv_timeout(Duration::from_secs(20));
+                            }
                             let _ = w.write_all(b"DISCONNECTED\r");
                             continue;
                         }
@@ -194,6 +212,7 @@ impl TncSetup {
             data: data_rx,
             lines,
             offers,
+            hang_up,
             closed,
         }
     }
@@ -229,6 +248,8 @@ pub struct FakeTnc {
     /// With [`OnConnect::ReadOffer`]: each call's OFFER, its fingerprints
     /// in offer order.
     pub offers: mpsc::Receiver<Vec<oceanmail_ocp::wire::Fingerprint>>,
+    /// With [`TncSetup::hold_call`]: a send ends the call being held.
+    pub hang_up: mpsc::Sender<()>,
     /// With [`TncSetup::close_at_listen`]: the control connections closed.
     pub closed: Arc<AtomicUsize>,
 }
@@ -240,6 +261,7 @@ impl FakeTnc {
             on_connect: OnConnect::Nothing,
             hold_data: true,
             close_at_listen: false,
+            hold_call: false,
         }
     }
 
