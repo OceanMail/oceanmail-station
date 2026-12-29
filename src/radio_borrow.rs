@@ -466,55 +466,57 @@ pub trait RadioClaim {
 
 /// One Emergency pass that may key. Only [`claim_for_emergency`] makes one,
 /// after the checks passed and the claim was set, so a pass cannot start
-/// any other way. The caller sends (`CQFRAME`, then the FEC pass) and
-/// releases the claim after it.
+/// any other way. The caller tunes the rig to `data_channel`, sends
+/// (`CQFRAME`, then the FEC pass), releases the claim, and does what the
+/// pass's [`Release`] says to the rig.
+///
+/// On a shared radio it is a [`BorrowSession`]: the crew's setting at the
+/// check is what rule 5 restores, and a setting other than `data_channel`
+/// during the pass is the crew's (rule 2), so it is left to them. On a
+/// radio of the Station's own no setting is the crew's, so only a rig that
+/// stops answering ends the pass early.
 #[derive(Debug)]
 pub struct EmergencyPass {
     radio: RadioShare,
-    channel: RigSetting,
-}
-
-/// Why a pass ended before it was sent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PassAbort {
-    /// Rule 2: the crew retuned the shared radio. The crew wins; the next
-    /// pass goes through [`claim_for_emergency`] again.
-    CrewOverride { found: RigSetting },
-    /// The rig stopped answering.
-    RadioNotAnswering,
+    session: BorrowSession,
 }
 
 impl EmergencyPass {
-    /// Check a reading taken during the pass. On a shared radio anything
-    /// other than the setting at the check is the crew's doing (rule 2).
-    pub fn check(&self, reading: &RigReading) -> Result<(), PassAbort> {
-        match reading {
-            RigReading::NotAnswering => Err(PassAbort::RadioNotAnswering),
-            RigReading::Answered(setting)
-                if self.radio == RadioShare::Shared && *setting != self.channel =>
-            {
-                Err(PassAbort::CrewOverride {
-                    found: setting.clone(),
-                })
-            }
-            RigReading::Answered(_) => Ok(()),
+    /// Check a reading taken during the pass. `Ended` ends it: the next
+    /// pass goes through [`claim_for_emergency`] again.
+    pub fn check(&self, reading: &RigReading) -> Step {
+        match (self.radio, reading) {
+            (RadioShare::Own, RigReading::Answered(_)) => Step::Continue,
+            _ => self.session.check(reading),
         }
+    }
+
+    /// The pass was sent: restore the setting found at the check (rule 5).
+    pub fn finish(self) -> Release {
+        self.session.finish()
+    }
+
+    /// The caller's own error ends the pass; still restore (rule 5).
+    pub fn fail(self) -> (Abort, Release) {
+        self.session.fail()
     }
 }
 
 /// The fixed order of ADR-030 decision 15 (station #841):
-/// [`before_emergency`], then set the radio claim, then send. The claim is
-/// set only when the checks pass, and then once.
+/// [`before_emergency`], then set the radio claim, then send on
+/// `data_channel`. The claim is set only when the checks pass, and then
+/// once.
 pub fn claim_for_emergency(
     policy: &EmergencyPolicy,
     facts: &BeforeEmergency<'_>,
+    data_channel: &RigSetting,
     claim: &mut impl RadioClaim,
 ) -> Result<EmergencyPass, EmergencyHold> {
-    let channel = before_emergency(policy, facts)?;
+    let restore_to = before_emergency(policy, facts)?;
     claim.set();
     Ok(EmergencyPass {
         radio: facts.radio,
-        channel,
+        session: BorrowSession::start(restore_to, data_channel.clone()),
     })
 }
 
@@ -820,7 +822,7 @@ mod tests {
         f.listened = Duration::from_secs(3_600);
         assert_eq!(check(&f), skipped(EmergencySkip::NoVoiceReading));
         let mut claim = Claim::default();
-        assert!(claim_for_emergency(&emergency_policy(), &f, &mut claim).is_err());
+        assert!(claim_for_emergency(&emergency_policy(), &f, &em(), &mut claim).is_err());
         assert_eq!(claim.sets, 0);
     }
 
@@ -936,49 +938,89 @@ mod tests {
         ];
         for f in &held {
             let mut claim = Claim::default();
-            let got = claim_for_emergency(&emergency_policy(), f, &mut claim);
+            let got = claim_for_emergency(&emergency_policy(), f, &em(), &mut claim);
             assert_eq!(got.unwrap_err(), check(f).unwrap_err());
             assert_eq!(claim.sets, 0, "{f:?}");
         }
         let mut claim = Claim::default();
-        let pass =
-            claim_for_emergency(&emergency_policy(), &emergency(Some(&recorded)), &mut claim);
+        let pass = claim_for_emergency(
+            &emergency_policy(),
+            &emergency(Some(&recorded)),
+            &em(),
+            &mut claim,
+        );
         assert!(pass.is_ok());
         assert_eq!(claim.sets, 1);
     }
 
-    /// A crew retune mid-pass aborts it (rule 2); the next pass runs the
-    /// check again and does not key while the crew has the radio.
+    /// The channel an Emergency pass goes out on in these tests.
+    fn em() -> RigSetting {
+        rig(4_125_000, "USB")
+    }
+
+    /// Adama on #864: on a shared radio the pass tunes to the data channel
+    /// and, sent or failed, restores the crew's setting found at the check
+    /// (rule 5). The Station's own retune is not an override.
+    #[test]
+    fn a_pass_on_a_shared_radio_restores_the_crew_setting() {
+        let recorded = crew();
+        let f = emergency(Some(&recorded));
+        let mut claim = Claim::default();
+        let pass = claim_for_emergency(&emergency_policy(), &f, &em(), &mut claim).unwrap();
+        assert_eq!(pass.check(&RigReading::Answered(em())), Step::Continue);
+        assert_eq!(pass.finish(), Release::RestoreTo(crew()));
+        let pass = claim_for_emergency(&emergency_policy(), &f, &em(), &mut claim).unwrap();
+        assert_eq!(pass.fail(), (Abort::Error, Release::RestoreTo(crew())));
+        let pass = claim_for_emergency(&emergency_policy(), &f, &em(), &mut claim).unwrap();
+        assert_eq!(
+            pass.check(&RigReading::NotAnswering),
+            Step::Ended(Abort::RadioNotAnswering, Release::RestoreTo(crew()))
+        );
+    }
+
+    /// A crew retune mid-pass aborts it and leaves the rig to the crew
+    /// (rule 2); the next pass runs the check again and does not key while
+    /// the crew has the radio.
     #[test]
     fn a_crew_retune_mid_pass_aborts_and_the_next_pass_checks_again() {
         let recorded = crew();
         let mut claim = Claim::default();
-        let pass =
-            claim_for_emergency(&emergency_policy(), &emergency(Some(&recorded)), &mut claim)
-                .unwrap();
-        assert_eq!(pass.check(&RigReading::Answered(crew())), Ok(()));
+        let pass = claim_for_emergency(
+            &emergency_policy(),
+            &emergency(Some(&recorded)),
+            &em(),
+            &mut claim,
+        )
+        .unwrap();
         assert_eq!(
             pass.check(&RigReading::Answered(data())),
-            Err(PassAbort::CrewOverride { found: data() })
-        );
-        assert_eq!(
-            pass.check(&RigReading::NotAnswering),
-            Err(PassAbort::RadioNotAnswering)
+            Step::Ended(
+                Abort::CrewOverride { found: data() },
+                Release::LeaveForCrew {
+                    crew_setting: data()
+                }
+            )
         );
         drop(pass);
         let next = BeforeEmergency {
             reading: RigReading::Answered(data()),
             ..emergency(Some(&recorded))
         };
-        assert!(claim_for_emergency(&emergency_policy(), &next, &mut claim).is_err());
+        assert!(claim_for_emergency(&emergency_policy(), &next, &em(), &mut claim).is_err());
         assert_eq!(claim.sets, 1, "the next pass did not set the claim again");
 
-        // On a radio of the Station's own, a retune is not the crew's.
+        // On a radio of the Station's own, no setting is the crew's: only
+        // a rig that stops answering ends the pass, and it restores.
         let own = BeforeEmergency {
             radio: RadioShare::Own,
             ..emergency(Some(&recorded))
         };
-        let pass = claim_for_emergency(&emergency_policy(), &own, &mut claim).unwrap();
-        assert_eq!(pass.check(&RigReading::Answered(data())), Ok(()));
+        let pass = claim_for_emergency(&emergency_policy(), &own, &em(), &mut claim).unwrap();
+        assert_eq!(pass.check(&RigReading::Answered(data())), Step::Continue);
+        assert_eq!(
+            pass.check(&RigReading::NotAnswering),
+            Step::Ended(Abort::RadioNotAnswering, Release::RestoreTo(crew()))
+        );
+        assert_eq!(pass.finish(), Release::RestoreTo(crew()));
     }
 }
