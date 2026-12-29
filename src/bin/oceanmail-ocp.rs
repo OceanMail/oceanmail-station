@@ -183,6 +183,7 @@
 
 use oceanmail_station::account_grants::{departed_among, recipient_account};
 use oceanmail_station::band2_fairness::{AirtimeCost, SelectionPolicy};
+use oceanmail_station::capacity_tier::ThroughputSample;
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::lease::LeasePolicy;
 use oceanmail_station::object_store::{self, ObjectStore, Outcome};
@@ -212,6 +213,7 @@ use oceanmail_station::ocp_scheduler::{
 use oceanmail_station::ocp_session_usage::{
     Direction, Moved, SessionUsage, SessionUsageLog, Side as UsageSide,
 };
+use oceanmail_station::ocp_throughput::{sample_of_call, MeasuredRates, Rate};
 use oceanmail_station::station_policy::StationPolicy;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -783,13 +785,15 @@ fn load_items(
 }
 
 /// One placed call's Band 2 turn (station #645): the scheduler that charges
-/// it, its settings, the scheduler's `now`, and the payload budget (the
-/// lease's grant after the dial, less the teardown reserve).
+/// it, its settings, the scheduler's `now`, the payload budget (the
+/// lease's grant after the dial, less the teardown reserve), and the rate
+/// the route's items are costed at (station #805).
 struct Band2Turn<'a> {
     routes: &'a mut OcpScheduler,
     policy: Band2Policy,
     now: Duration,
     budget: Duration,
+    rate: Rate,
 }
 
 /// The items one placed call offers `peer`. Without a Band 2 turn (no
@@ -813,9 +817,7 @@ fn select_queue(
     // What is charged must be what goes: the selection's bytes stay within
     // MAX_BATCH_BYTES, so load_items never drops a charged item (Codex P2
     // on #737). An item whose cost was capped at the budget goes alone.
-    let budget = turn
-        .budget
-        .min(batch_bytes_airtime(turn.policy.estimate_bps));
+    let budget = turn.budget.min(batch_bytes_airtime(turn.rate.bps()));
     let mut candidates = Vec::with_capacity(names.len());
     for (order, name) in names.iter().enumerate() {
         let (envelope, bytes) = queued_envelope(&dir.join(name))?;
@@ -825,7 +827,7 @@ fn select_queue(
             u32::try_from(order).unwrap_or(u32::MAX),
             &class,
             bytes,
-            turn.policy.estimate_bps,
+            turn.rate,
             budget,
         ));
     }
@@ -847,10 +849,11 @@ fn select_queue(
     log(
         "station",
         &format!(
-            "call {peer}: band 2 offers {} of {queued} queued, {}s of {}s payload budget (estimated)",
+            "call {peer}: band 2 offers {} of {queued} queued, {}s of {}s payload budget ({})",
             selection.selected.len(),
             selection.used.as_secs(),
-            budget.as_secs()
+            budget.as_secs(),
+            turn.rate.describe()
         ),
     );
     load_items(&dir, selection.selected, band)
@@ -4857,7 +4860,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let clock = Instant::now();
     let mut routes = route_admission(a.get("state-db"), clock.elapsed())?;
     // Lease per call and airtime metering (station #21 slice 2, #643).
-    let airtime = airtime_select(a.get("state-db"))?;
+    let mut airtime = airtime_select(a.get("state-db"))?;
     // The retry time last logged per denied peer, so a backoff is logged
     // once, not at every idle pass.
     let mut denied_logged: HashMap<String, Duration> = HashMap::new();
@@ -5148,12 +5151,14 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                     policy: m.band2,
                                     now,
                                     budget: grant.saturating_sub(m.band2.teardown_reserve),
+                                    rate: m.rates.rate(&peer, m.band2.estimate_bps),
                                 }),
                                 _ => None,
                             };
-                            let (code, outcome, session) =
+                            let (code, outcome, session, sample) =
                                 call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop, band2).await;
                             moved = session;
+                            record_throughput(airtime.as_mut(), &peer, sample);
                             log("station", &format!("call {peer}: rc={code}"));
                             record_call_outcome(routes.as_mut(), &peer, clock.elapsed(), outcome);
                             // The 7200 s is the drain bound after the
@@ -5839,6 +5844,8 @@ struct Metering {
     ledger: AirtimeLedger,
     /// Per-session account bytes and airtime (station #788).
     sessions: SessionUsageLog,
+    /// Each route's measured Band 2 throughput (station #805).
+    rates: MeasuredRates,
     lease: LeasePolicy,
     band2: Band2Policy,
 }
@@ -5884,6 +5891,11 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
             &format!("session usage: pruned {pruned} session(s) older than {KEEP_DAYS} days"),
         );
     }
+    // Station #805: the routes' measured throughput, the last
+    // OCEANMAIL_TIER_WINDOW_SAMPLES calls each.
+    let rates = MeasuredRates::open(Path::new(db), policy.tier_window_samples)
+        .map_err(|e| format!("--state-db {db}: {e}"))?;
+    log("station", &rates.summary());
     let today = ledger
         .day(today_utc())
         .map(|d| d.summary())
@@ -5901,7 +5913,7 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
         "station",
         &format!(
             "band 2 selection: on, up to {} item(s) per call, {}s teardown reserve, \
-             cost estimated at {} bit/s",
+             cost at each route's measured rate, else estimated at {} bit/s",
             policy.band2.max_turns,
             policy.teardown_reserve.as_secs(),
             policy.band2_estimate_bps
@@ -5910,6 +5922,7 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
     Ok(Some(Metering {
         ledger,
         sessions,
+        rates,
         lease: policy.lease,
         band2: Band2Policy {
             selection: policy.band2,
@@ -6167,8 +6180,25 @@ fn record_call_outcome(
     }
 }
 
+/// Save the throughput a placed call measured for its route (station #805).
+/// A failed save is logged and the sample dropped: the route keeps its
+/// rate (D2 on #21).
+fn record_throughput(
+    metering: Option<&mut Metering>,
+    peer: &str,
+    sample: Option<ThroughputSample>,
+) {
+    let (Some(m), Some(sample)) = (metering, sample) else {
+        return;
+    };
+    if let Err(e) = m.rates.record(peer, sample) {
+        log("station", &format!("measured throughput: {peer}: {e}"));
+    }
+}
+
 /// One caller session on an established link: offer the peer's queue,
-/// pull everything it offers back.
+/// pull everything it offers back, and the throughput it measured when it
+/// handed items over ([`sample_of_call`]).
 async fn call_peer(
     spool: &Spool,
     cfg: &CallerConfig,
@@ -6177,22 +6207,22 @@ async fn call_peer(
     t: &mut tnc::StationTnc,
     stop: &Stop,
     band2: Option<Band2Turn<'_>>,
-) -> (u8, CallOutcome, Option<Moved>) {
+) -> (u8, CallOutcome, Option<Moved>, Option<ThroughputSample>) {
     let (names, items) = match select_queue(spool, peer, cfg.band, band2) {
         Ok(q) => q,
         Err(e) => {
             log("station", &format!("queue {peer}: {e}"));
-            return (64, CallOutcome::Local, None);
+            return (64, CallOutcome::Local, None, None);
         }
     };
     if let Err(e) = session::check_items(cfg, &items) {
         log("station", &format!("queue {peer}: {e}"));
-        return (64, CallOutcome::Local, None);
+        return (64, CallOutcome::Local, None, None);
     }
     let mut signals = stop.session_signals(t.ctl.signals());
     let live = show_session(spool, UsageSide::Placed, &t.ctl, &mut signals);
     let Ok(data) = t.data() else {
-        return (2, CallOutcome::Local, None);
+        return (2, CallOutcome::Local, None, None);
     };
     let (r, w) = data.split();
     let adm = Admission::new(spool, store, peer);
@@ -6208,7 +6238,7 @@ async fn call_peer(
         Ok(rep) => rep,
         Err(e) => {
             log("station", &format!("call {peer}: {e}"));
-            return (2, CallOutcome::Local, None);
+            return (2, CallOutcome::Local, None, None);
         }
     };
     drop(live);
@@ -6241,7 +6271,12 @@ async fn call_peer(
             rep.custody_given.len()
         ),
     );
-    (send_exit(&rep), CallOutcome::of_session(&rep), Some(moved))
+    (
+        send_exit(&rep),
+        CallOutcome::of_session(&rep),
+        Some(moved),
+        sample_of_call(&rep),
+    )
 }
 
 #[cfg(test)]

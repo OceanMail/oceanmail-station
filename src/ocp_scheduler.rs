@@ -32,9 +32,10 @@
 //! within the lease's payload grant less the teardown reserve. Each item's
 //! scope is its sender's Station account (Primary's D6 ruling on #21):
 //! [`SenderClass`] says how the daemon read the envelope, and
-//! [`band2_item`] makes the candidate. Its cost is an estimate from its
-//! size at `OCEANMAIL_BAND2_ESTIMATE_BPS` ([`estimated_airtime`]) until
-//! measured throughput is wired in (slice 4). Items not selected stay
+//! [`band2_item`] makes the candidate. Its cost is its size at the route's
+//! rate (slice 4, station #805): measured over the route's last calls
+//! ([`crate::ocp_throughput`]), or `OCEANMAIL_BAND2_ESTIMATE_BPS` while it
+//! has none ([`estimated_airtime`]). Items not selected stay
 //! queued for the next call: there is no second queue. Every selection
 //! that charges a scope is saved before it returns, so a restart keeps the
 //! charges.
@@ -47,6 +48,7 @@ use crate::band2_fairness::{
 };
 use crate::ocp::session::{CallerReport, SessionEnd};
 use crate::ocp::wire::CustodyStatus;
+use crate::ocp_throughput::Rate;
 use crate::route_admission::{Admission, AttemptOutcome, AttemptPolicy};
 use crate::scheduler_store::{self, DurableScheduler};
 use rusqlite::Connection;
@@ -246,8 +248,9 @@ impl SenderClass {
 }
 
 /// The airtime `bytes` take at `bps` bits per second, rounded up to whole
-/// milliseconds. An estimate (`OCEANMAIL_BAND2_ESTIMATE_BPS`), never a
-/// measurement. `bps` is never 0 (the policy refuses it); 0 is read as 1.
+/// milliseconds: at `OCEANMAIL_BAND2_ESTIMATE_BPS`, or at a route's
+/// measured rate ([`crate::ocp_throughput`]). `bps` is never 0 (the policy
+/// refuses it, and a measured rate is at least 1); 0 is read as 1.
 pub fn estimated_airtime(bytes: u64, bps: u64) -> Duration {
     let bits = u128::from(bytes) * 8 * 1000;
     let ms = bits.div_ceil(u128::from(bps.max(1)));
@@ -256,23 +259,29 @@ pub fn estimated_airtime(bytes: u64, bps: u64) -> Duration {
 
 /// One queued item as a Band 2 candidate. `name` is its queue file name
 /// (and id), `order` its place in the queue (oldest first). Each item is a
-/// whole message, so it is a `Body` of its own. Its cost is the estimate,
-/// but never more than `budget`: an item too big for one call's budget can
-/// still go, alone, when its scope is due, instead of waiting for ever.
+/// whole message, so it is a `Body` of its own. Its cost is its bytes at
+/// the route's `rate` ([`crate::ocp_throughput`], station #805): measured
+/// when the route has samples, the estimate otherwise. Never more than
+/// `budget`: an item too big for one call's budget can still go, alone,
+/// when its scope is due, instead of waiting for ever.
 pub fn band2_item(
     name: &str,
     order: u32,
     class: &SenderClass,
     bytes: u64,
-    bps: u64,
+    rate: Rate,
     budget: Duration,
 ) -> Item {
+    let airtime = estimated_airtime(bytes, rate.bps()).min(budget);
     Item {
         id: name.to_string(),
         scope: class.scope(),
         message_id: name.to_string(),
         kind: ItemKind::Body,
-        cost: AirtimeCost::Estimated(estimated_airtime(bytes, bps).min(budget)),
+        cost: match rate {
+            Rate::Measured(_) => AirtimeCost::Measured(airtime),
+            Rate::Estimated(_) => AirtimeCost::Estimated(airtime),
+        },
         recipient_order: order,
         important: false,
         body_already_present: false,
@@ -425,15 +434,43 @@ mod tests {
         assert_eq!(estimated_airtime(0, 1000), Duration::ZERO);
         assert_eq!(estimated_airtime(1, 0), Duration::from_secs(8));
         let class = SenderClass::Unbound;
-        let item = band2_item("n1", 7, &class, 1250, 1000, Duration::from_secs(60));
+        let item = band2_item(
+            "n1",
+            7,
+            &class,
+            1250,
+            Rate::Estimated(1000),
+            Duration::from_secs(60),
+        );
         assert_eq!(item.id, "n1");
         assert_eq!(item.recipient_order, 7);
         assert_eq!(item.kind, ItemKind::Body);
         assert_eq!(item.cost, AirtimeCost::Estimated(Duration::from_secs(10)));
         // Too big for the whole budget: it costs the budget, so it can
         // still go on its own.
-        let big = band2_item("n2", 0, &class, 1_000_000, 1000, Duration::from_secs(60));
+        let big = band2_item(
+            "n2",
+            0,
+            &class,
+            1_000_000,
+            Rate::Estimated(1000),
+            Duration::from_secs(60),
+        );
         assert_eq!(big.cost, AirtimeCost::Estimated(Duration::from_secs(60)));
+    }
+
+    /// Station #805: at a route's measured rate the cost is marked
+    /// measured, with the same rounding and the same cap at the budget.
+    #[test]
+    fn band2_cost_at_a_measured_rate_is_marked_measured() {
+        let class = SenderClass::Unbound;
+        let item = band2_item("n1", 0, &class, 1250, Rate::Measured(4000), secs(60));
+        assert_eq!(
+            item.cost,
+            AirtimeCost::Measured(Duration::from_millis(2500))
+        );
+        let big = band2_item("n2", 0, &class, 1_000_000, Rate::Measured(4000), secs(60));
+        assert_eq!(big.cost, AirtimeCost::Measured(secs(60)));
     }
 
     /// The wrapper charges and saves through the durable store; an unknown
@@ -449,7 +486,14 @@ mod tests {
             .select_band2(
                 &SelectionPolicy::new(1, 1, 4).unwrap(),
                 secs(0),
-                vec![band2_item("n1", 0, &class, 125, 1000, secs(60))],
+                vec![band2_item(
+                    "n1",
+                    0,
+                    &class,
+                    125,
+                    Rate::Estimated(1000),
+                    secs(60),
+                )],
                 secs(60),
             )
             .unwrap();
