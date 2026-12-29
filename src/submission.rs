@@ -257,8 +257,16 @@ pub fn decide_for(
         // The sender restrictions only: never the recipient checks below,
         // and an `OK` nowhere else. A grant that cannot be read is DUNNO,
         // so Postfix's own login check decides (fails closed).
-        return match crate::sending_grants::sender_granted(db, get("sasl_username"), get("sender"))
-        {
+        let accounts = crate::sending_grants::LocalAccounts {
+            domains: local_domains,
+            system: crate::sending_grants::system_account,
+        };
+        return match crate::sending_grants::sender_granted(
+            db,
+            accounts,
+            get("sasl_username"),
+            get("sender"),
+        ) {
             Ok(true) => PolicyDecision::PermitGrantedSender,
             _ => PolicyDecision::Dunno,
         };

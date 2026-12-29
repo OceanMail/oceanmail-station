@@ -70,10 +70,11 @@ jobs:
           printf '%s  %s\n' "$CARGO_DENY_SHA256" "$RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check --strict
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$CARGO_HOME/bin" --strip-components=1 "$name/cargo-deny"
       - name: Licences, advisories, bans and sources (ADR-028, deny.toml)
-        # Root workspace only. ocp/fuzz (its own lock) is not checked yet:
-        # libfuzzer-sys is under "(MIT OR Apache-2.0) AND NCSA", and NCSA needs
-        # an owner exception (ADR-028 rule 7), asked on oceanmail-project #182.
         run: cargo deny --locked check
+      - name: Licences, advisories, bans and sources of ocp/fuzz
+        # Its own workspace and lock, same deny.toml. libfuzzer-sys (NCSA) is
+        # the one owner exception (ADR-028 rule 7, oceanmail-project #182).
+        run: cargo deny --locked --config deny.toml --manifest-path ocp/fuzz/Cargo.toml check
       - name: Install pinned cargo-audit
         run: cargo install --locked cargo-audit --version 0.22.2
       - name: Audit Cargo.lock, warnings denied
