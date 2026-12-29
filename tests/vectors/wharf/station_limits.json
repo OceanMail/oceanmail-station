@@ -1,0 +1,315 @@
+{
+  "contract": "docs/STATION_WHARF_CONTRACT.md sections 1, 3 and 4 (limits); values from oceanmail-server main at 23e0141: stations/api.rs, stations/telemetry.rs, stations/renew.rs, home/store.rs, home/api.rs",
+  "steps": [
+    {
+      "setup": "register",
+      "call_sign": "wdx1234",
+      "key": "key1"
+    },
+    {
+      "name": "a body over 16 KiB is refused with the limit",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/grant-events",
+        "body": {
+          "event_id": "<pad:16400>"
+        }
+      },
+      "response": {
+        "status": 413,
+        "body": {
+          "error": "<text>",
+          "limit_bytes": 16384
+        }
+      }
+    },
+    {
+      "name": "a body under 16 KiB is read, and refused for what it says",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/grant-events",
+        "body": {
+          "event_id": "<pad:16000>"
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "name": "telemetry may be over 16 KiB",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/telemetry",
+        "body": {
+          "events": [
+            {
+              "seq": 1,
+              "kind": "link.session",
+              "occurred_at": "2026-12-10T10:00:00Z",
+              "data": {
+                "note": "<pad:20000>"
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "name": "a telemetry body over 1 MiB is refused with the limit",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/telemetry",
+        "body": {
+          "events": [],
+          "note": "<pad:1048600>"
+        }
+      },
+      "response": {
+        "status": 413,
+        "body": {
+          "error": "<text>",
+          "limit_bytes": 1048576
+        }
+      }
+    },
+    {
+      "operator": "advance_days",
+      "days": 300
+    },
+    {
+      "name": "renewing with the same key is refused, and counts",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/certificate/renew",
+        "body": {
+          "csr_pem": "<csr:key1>"
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "name": "renewal 2 of 5 in a day",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/certificate/renew",
+        "body": {
+          "csr_pem": "<csr:key2>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "certificate_pem": "<pem:certificate>",
+          "certificate_serial": "<hex>",
+          "certificate_not_before": "<rfc3339>",
+          "certificate_not_after": "<rfc3339>",
+          "previous_certificate_serial": "<hex>",
+          "previous_certificate_not_after": "<rfc3339>"
+        }
+      }
+    },
+    {
+      "name": "a CSR that does not parse is refused, and does not count",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/certificate/renew",
+        "body": {
+          "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\nAAAA\n-----END CERTIFICATE REQUEST-----\n"
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "name": "renewal 3 of 5",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/certificate/renew",
+        "body": {
+          "csr_pem": "<csr:key3>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "certificate_pem": "<pem:certificate>",
+          "certificate_serial": "<hex>",
+          "certificate_not_before": "<rfc3339>",
+          "certificate_not_after": "<rfc3339>",
+          "previous_certificate_serial": "<hex>",
+          "previous_certificate_not_after": "<rfc3339>"
+        }
+      }
+    },
+    {
+      "name": "renewal 4 of 5",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/certificate/renew",
+        "body": {
+          "csr_pem": "<csr:key4>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "certificate_pem": "<pem:certificate>",
+          "certificate_serial": "<hex>",
+          "certificate_not_before": "<rfc3339>",
+          "certificate_not_after": "<rfc3339>",
+          "previous_certificate_serial": "<hex>",
+          "previous_certificate_not_after": "<rfc3339>"
+        }
+      }
+    },
+    {
+      "name": "renewal 5 of 5",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/certificate/renew",
+        "body": {
+          "csr_pem": "<csr:key5>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "certificate_pem": "<pem:certificate>",
+          "certificate_serial": "<hex>",
+          "certificate_not_before": "<rfc3339>",
+          "certificate_not_after": "<rfc3339>",
+          "previous_certificate_serial": "<hex>",
+          "previous_certificate_not_after": "<rfc3339>"
+        }
+      }
+    },
+    {
+      "name": "a sixth in 24 hours is rate limited, with the wait",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/certificate/renew",
+        "body": {
+          "csr_pem": "<csr:key6>"
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "86400"
+        },
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "operator": "advance_hours",
+      "hours": 24
+    },
+    {
+      "name": "24 hours later the certificate may renew again",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/certificate/renew",
+        "body": {
+          "csr_pem": "<csr:key6>"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "certificate_pem": "<pem:certificate>",
+          "certificate_serial": "<hex>",
+          "certificate_not_before": "<rfc3339>",
+          "certificate_not_after": "<rfc3339>",
+          "previous_certificate_serial": "<hex>",
+          "previous_certificate_not_after": "<rfc3339>"
+        }
+      }
+    },
+    {
+      "setup": "pending_joins",
+      "call_sign": "wdx1234",
+      "count": 50
+    },
+    {
+      "name": "with 50 unconfirmed joins open, another join is rate limited",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/grant-events",
+        "body": {
+          "event_id": "0b6c4b2e-4f0e-4c8e-9a51-2d1f6f0c1001",
+          "account": "ann",
+          "kind": "joined",
+          "occurred_at": "2026-12-10T10:00:00Z"
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "3600"
+        },
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "operator": "advance_days",
+      "days": 7
+    },
+    {
+      "name": "after 7 days unconfirmed joins have expired and no longer count",
+      "as": "key1",
+      "request": {
+        "method": "POST",
+        "path": "/v0/station/grant-events",
+        "body": {
+          "event_id": "0b6c4b2e-4f0e-4c8e-9a51-2d1f6f0c1002",
+          "account": "ann",
+          "kind": "joined",
+          "occurred_at": "2026-12-10T10:00:00Z"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "event_id": "0b6c4b2e-4f0e-4c8e-9a51-2d1f6f0c1002",
+          "result": "pending_confirmation"
+        }
+      }
+    }
+  ]
+}

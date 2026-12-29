@@ -122,6 +122,42 @@ fn no_store(mut r: Response) -> Response {
     r
 }
 
+fn rate_limited(msg: &str, retry_after: &'static str) -> Response {
+    let mut r = error(429, msg);
+    r.headers.push(("retry-after", retry_after));
+    r
+}
+
+// The Wharf's limits, from `oceanmail-server` main at `23e0141`
+// (crates/oceanmail-server/src/...).
+/// `stations/limit.rs` `PER_SOURCE` and `WINDOW`; `Retry-After: 3600`.
+const REGISTRATIONS_PER_WINDOW: u32 = 10;
+const REGISTRATION_WINDOW: Duration = Duration::hours(1);
+/// `stations/store.rs` `MAX_PENDING` (then `503`) and `MAX_CSR_PEM`.
+const MAX_PENDING_REGISTRATIONS: usize = 1000;
+const MAX_CSR_PEM: usize = 8 * 1024;
+/// `stations/renew.rs` `MAX_RENEWALS_PER_DAY`, per certificate in 24 hours,
+/// renewals and refused key reuses alike; `Retry-After: 86400`.
+const MAX_RENEWALS_PER_DAY: usize = 5;
+/// `home/store.rs` `MAX_PENDING_GRANTS_PER_STATION` and
+/// `PENDING_GRANT_TTL`; `home/api.rs` `PENDING_RETRY` gives
+/// `Retry-After: 3600`.
+const MAX_PENDING_JOINS: usize = 50;
+const JOIN_EXPIRY: Duration = Duration::days(7);
+/// `stations/api.rs` `MAX_BODY_BYTES` and `stations/telemetry.rs`
+/// `MAX_BODY_BYTES`: a larger body is `413` with `limit_bytes`.
+const MAX_BODY: usize = 16 * 1024;
+const MAX_TELEMETRY_BODY: usize = 1024 * 1024;
+
+/// The body limit of the route at `path`.
+fn body_limit(path: &str) -> usize {
+    if path == "/v0/station/telemetry" {
+        MAX_TELEMETRY_BODY
+    } else {
+        MAX_BODY
+    }
+}
+
 struct Registration {
     call_sign: String,
     csr_pem: String,
@@ -138,7 +174,9 @@ struct Cert {
     key_sha: Vec<u8>,
     /// A renewal whose predecessor is retired on first use.
     predecessor: Option<String>,
-    renewals_today: u32,
+    /// Renewals and refused key reuses from this certificate, by time:
+    /// the Wharf counts both against its daily limit.
+    renewals: Vec<OffsetDateTime>,
 }
 
 struct Station {
@@ -175,6 +213,9 @@ struct State {
     canned: Option<Canned>,
     /// Requests that reached `handle`.
     requests: u32,
+    /// Registration requests in the current window, all from one source
+    /// (every client here is 127.0.0.1): when the window began, and how many.
+    registration_window: Option<(OffsetDateTime, u32)>,
 }
 
 #[derive(Clone)]
@@ -227,7 +268,7 @@ impl State {
                 revoked: false,
                 key_sha: key_sha.into_bytes(),
                 predecessor: None,
-                renewals_today: 0,
+                renewals: Vec::new(),
             },
         );
         (cert.pem(), serial)
@@ -304,13 +345,32 @@ impl State {
         else {
             return error(422, "call_sign and csr_pem are required");
         };
-        if !valid_station_name(call_sign) {
-            return error(422, "not a Station name");
-        }
-        let Ok(csr) = CertificateSigningRequestParams::from_pem(csr_pem) else {
-            return error(422, "CSR does not parse or verify");
+        let now = self.now();
+        let window = match self.registration_window {
+            Some((start, n)) if now - start < REGISTRATION_WINDOW => (start, n),
+            _ => (now, 0),
         };
-        drop(csr);
+        if window.1 >= REGISTRATIONS_PER_WINDOW {
+            return rate_limited("try again later", "3600");
+        }
+        self.registration_window = Some((window.0, window.1 + 1));
+        let Some(call_sign) = station_name(call_sign) else {
+            return error(422, "not a Station name");
+        };
+        let call_sign = call_sign.as_str();
+        if csr_pem.len() > MAX_CSR_PEM
+            || CertificateSigningRequestParams::from_pem(csr_pem).is_err()
+        {
+            return error(422, "CSR does not parse or verify");
+        }
+        let pending = self
+            .registrations
+            .values()
+            .filter(|r| r.status == "pending")
+            .count();
+        if pending >= MAX_PENDING_REGISTRATIONS {
+            return error(503, "try again later");
+        }
         let id = new_uuid();
         let token = format!("omp_{}", random_hex(32));
         let csr_sha = hex(&sha256(csr_pem.trim().as_bytes()));
@@ -380,19 +440,22 @@ impl State {
             );
         }
         let c = self.certs.get_mut(cert).unwrap();
-        if c.renewals_today >= 5 {
-            return error(429, "try again later");
+        c.renewals.retain(|t| now - *t < Duration::days(1));
+        if c.renewals.len() >= MAX_RENEWALS_PER_DAY {
+            return rate_limited("try again later", "86400");
         }
-        c.renewals_today += 1;
         let Some(csr) = req.body["csr_pem"]
             .as_str()
+            .filter(|p| p.len() <= MAX_CSR_PEM)
             .and_then(|p| CertificateSigningRequestParams::from_pem(p).ok())
         else {
             return error(422, "CSR does not parse or verify");
         };
         if hex(&sha256(csr.public_key.der_bytes())).into_bytes() == key_sha {
+            c.renewals.push(now);
             return error(422, "renewal needs a new key pair");
         }
+        c.renewals.push(now);
         let (pem_text, new_serial) = self.issue(csr, &call_sign);
         let new_sha = hex(&sha256(&pem_der(&pem_text).unwrap()));
         let new = self.certs.get_mut(&new_sha).unwrap();
@@ -435,9 +498,9 @@ impl State {
             }
             return reply(200, json!({"event_id": event_id, "result": result}));
         }
-        // Unconfirmed joins expire after 7 days.
+        // Unconfirmed joins expire.
         st.grants.retain(|_, g| {
-            g.status != "pending" || g.claimed_at.is_some_and(|c| c + Duration::days(7) > now)
+            g.status != "pending" || g.claimed_at.is_some_and(|c| c + JOIN_EXPIRY > now)
         });
         let result = match (st.grants.get_mut(account), kind) {
             (Some(g), _) if at <= g.last_event => "stale",
@@ -450,8 +513,9 @@ impl State {
                 "pending_confirmation"
             }
             (_, "joined") => {
-                if st.grants.values().filter(|g| g.status == "pending").count() >= 50 {
-                    return error(429, "too many unconfirmed joins");
+                if st.grants.values().filter(|g| g.status == "pending").count() >= MAX_PENDING_JOINS
+                {
+                    return rate_limited("too many unconfirmed joins", "3600");
                 }
                 st.grants.insert(
                     account.to_string(),
@@ -614,6 +678,50 @@ impl State {
         r.certificate_pem = Some(pem_text);
     }
 
+    /// State a scenario starts from, put in directly rather than by many
+    /// requests: `pending_registrations` (`count` more waiting requests,
+    /// not counted by the rate limit) and `pending_joins` (`count`
+    /// unconfirmed joins on `call_sign`).
+    fn setup(&mut self, step: &Value) {
+        let count = step["count"].as_u64().unwrap();
+        match step["setup"].as_str().unwrap() {
+            "pending_registrations" => {
+                for i in 0..count {
+                    self.registrations.insert(
+                        new_uuid(),
+                        Registration {
+                            call_sign: format!("wdx{i}"),
+                            csr_pem: String::new(),
+                            token_sha: Vec::new(),
+                            status: "pending",
+                            certificate_pem: None,
+                        },
+                    );
+                }
+            }
+            "pending_joins" => {
+                let now = self.now();
+                let st = self
+                    .stations
+                    .get_mut(step["call_sign"].as_str().unwrap())
+                    .unwrap();
+                for i in 0..count {
+                    st.grants.insert(
+                        format!("crew{i}"),
+                        Grant {
+                            status: "pending",
+                            claimed_at: Some(now),
+                            confirmed_at: None,
+                            departed_at: None,
+                            last_event: now,
+                        },
+                    );
+                }
+            }
+            other => panic!("unknown setup step {other}"),
+        }
+    }
+
     fn operator(&mut self, step: &Value) {
         let s = |k: &str| step[k].as_str().unwrap().to_string();
         match step["operator"].as_str().unwrap() {
@@ -633,6 +741,7 @@ impl State {
             "disable" => self.stations.get_mut(&s("call_sign")).unwrap().enabled = false,
             "enable" => self.stations.get_mut(&s("call_sign")).unwrap().enabled = true,
             "advance_days" => self.offset += Duration::days(step["days"].as_i64().unwrap()),
+            "advance_hours" => self.offset += Duration::hours(step["hours"].as_i64().unwrap()),
             "confirm" => {
                 let now = self.now();
                 let st = self.stations.get_mut(&s("call_sign")).unwrap();
@@ -652,12 +761,54 @@ impl State {
     }
 }
 
-fn valid_station_name(s: &str) -> bool {
-    let ok = !s.is_empty()
-        && s.len() <= 32
-        && s.bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-    ok && (s.bytes().any(|c| c.is_ascii_digit()) || s.contains('-'))
+/// A Station name as the Wharf takes it (ADR-011, server
+/// `accounts/names.rs` `AccountName::vessel` at `23e0141`), normalized:
+/// trimmed and lowercased, 1 to 32 of `a-z 0-9 . - _`, starting and ending
+/// with a letter or digit, no two separators in a row, not reserved, and a
+/// call sign, a four-letter ship call or an interim Grid name.
+fn station_name(raw: &str) -> Option<String> {
+    const RESERVED: &[&str] = &[
+        "abuse",
+        "admin",
+        "administrator",
+        "hostmaster",
+        "mailer-daemon",
+        "noc",
+        "noreply",
+        "no-reply",
+        "postmaster",
+        "root",
+        "security",
+        "ship",
+        "support",
+        "webmaster",
+    ];
+    let n = raw.trim().to_ascii_lowercase();
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let sep = |c: u8| matches!(c, b'.' | b'-' | b'_');
+    let b = n.as_bytes();
+    let syntax = (1..=32).contains(&b.len())
+        && b.iter().all(|&c| alnum(c) || sep(c))
+        && alnum(b[0])
+        && alnum(b[b.len() - 1])
+        && !b.windows(2).any(|w| sep(w[0]) && sep(w[1]))
+        && !RESERVED.contains(&n.as_str());
+    // ITU-style call sign: 3 to 7 letters and digits, a digit at index 1 to
+    // 3 after a prefix with a letter, and at least one character after it.
+    let call_sign = (3..=7).contains(&b.len())
+        && b.iter().all(u8::is_ascii_alphanumeric)
+        && (1..=3).any(|i| {
+            i + 1 < b.len() && b[i].is_ascii_digit() && b[..i].iter().any(u8::is_ascii_alphabetic)
+        });
+    let ship_call = b.len() == 4 && b.iter().all(u8::is_ascii_lowercase);
+    let grid = n.rsplit_once('-').is_some_and(|(boat, suffix)| {
+        const SAFE: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+        !boat.is_empty()
+            && boat.bytes().all(alnum)
+            && suffix.len() == 4
+            && suffix.bytes().all(|c| SAFE.contains(&c))
+    });
+    (syntax && (call_sign || ship_call || grid)).then_some(n)
 }
 
 fn valid_kind(k: &str) -> bool {
@@ -739,6 +890,7 @@ async fn start_mock() -> Mock {
         directory_key: SigningKey::from_bytes(&seed),
         canned: None,
         requests: 0,
+        registration_window: None,
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -768,6 +920,16 @@ async fn start_mock() -> Mock {
                     .and_then(|v| v.split_once(' '))
                     .filter(|(s, _)| s.eq_ignore_ascii_case("bearer"))
                     .map(|(_, t)| t.trim().to_string());
+                let limit = body_limit(&path);
+                if body.len() > limit {
+                    let too_large = reply(
+                        413,
+                        json!({"error": format!("the body is over {limit} bytes"), "limit_bytes": limit}),
+                    );
+                    st.lock().unwrap().requests += 1;
+                    let _ = write_response(&mut tls, &too_large).await;
+                    return;
+                }
                 let body = if body.is_empty() {
                     Value::Null
                 } else {
@@ -885,13 +1047,22 @@ impl Client {
         params.serialize_request(key).unwrap().pem().unwrap()
     }
 
-    /// Fill `{name}` from the captures and `<csr:slot>` with a fresh CSR.
+    /// Fill `{name}` from the captures, `<csr:slot>` with a fresh CSR and
+    /// `<pad:N>` with `N` spaces. A CSR may be padded: `<csr:slot><pad:N>`.
     fn fill(&mut self, v: &Value) -> Value {
         match v {
             Value::String(s) => {
+                let (s, pad) = match s.rsplit_once("<pad:") {
+                    Some((head, n)) => {
+                        let n: usize = n.strip_suffix('>').unwrap().parse().unwrap();
+                        (head.to_string(), " ".repeat(n))
+                    }
+                    None => (s.clone(), String::new()),
+                };
                 if let Some(slot) = s.strip_prefix("<csr:").and_then(|r| r.strip_suffix('>')) {
-                    return json!(self.csr(slot));
+                    return json!(self.csr(slot) + &pad);
                 }
+                let s = &(s + &pad);
                 let mut out = s.clone();
                 for (k, cap) in &self.caps {
                     let pat = format!("{{{k}}}");
@@ -1046,6 +1217,10 @@ async fn run_vectors(file: &str) {
             register(&mut client, &mock, step).await;
             continue;
         }
+        if step.get("setup").is_some() {
+            mock.state.lock().unwrap().setup(step);
+            continue;
+        }
         let who = step["as"].as_str();
         let answer = client.send(who, &step["request"]).await;
         let want = &step["response"];
@@ -1115,6 +1290,16 @@ async fn register(client: &mut Client, mock: &Mock, step: &Value) {
 }
 
 #[tokio::test]
+async fn registration_limit_vectors() {
+    run_vectors("registration_limits.json").await;
+}
+
+#[tokio::test]
+async fn station_limit_vectors() {
+    run_vectors("station_limits.json").await;
+}
+
+#[tokio::test]
 async fn transport_vectors() {
     run_vectors("transport.json").await;
 }
@@ -1160,6 +1345,8 @@ fn every_vector_file_runs() {
             "identity.json",
             "keys.json",
             "registration.json",
+            "registration_limits.json",
+            "station_limits.json",
             "telemetry.json",
             "transport.json"
         ]
@@ -1514,6 +1701,30 @@ async fn a_rate_limit_is_waited_out() {
     assert_eq!(wait(boat.client().renew(NOW + 60).await.map(drop)), 60);
     let after = boat.client().renew(NOW + 120).await;
     assert!(matches!(after, Err(WharfError::NotDue { .. })), "{after:?}");
+}
+
+/// The Wharf's renewal limit answers `Retry-After: 86400`; the client keeps
+/// that whole day, and no more than a day.
+#[tokio::test]
+async fn a_day_long_wait_is_kept() {
+    let mock = start_mock().await;
+    for (sent, kept) in [("86400", 86400), ("999999", 86400)] {
+        // A fresh Station each time: a kept wait stops the next request.
+        let (boat, _) = Boat::joined(&mock).await;
+        answer_with(
+            &mock,
+            Some(Canned {
+                status: 429,
+                headers: vec![("retry-after", sent)],
+                body: json!({"error": "try again later"}),
+            }),
+        );
+        match boat.client().renew(NOW).await {
+            Err(WharfError::RateLimited { wait }) => assert_eq!(wait.as_secs(), kept, "{sent}"),
+            other => panic!("{other:?}"),
+        }
+        answer_with(&mock, None);
+    }
 }
 
 #[tokio::test]
