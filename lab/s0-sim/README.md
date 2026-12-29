@@ -360,7 +360,7 @@ runs: four levels, seeds 1 to 3, `--max-version` 0.2 and 0.3. Every run
 has `late_blocks` 0. Rows: `preempt-690-2026-12-28.jsonl`. **SIMULATOR
 results only, never on-air evidence:**
 
-| Level (SIMULATOR) | Runs | Claim to DISCONNECTED, s: min / median / max | Handed off before the next call | Resumed from a stored offset | Delivered twice |
+| Level (SIMULATOR) | Runs | Claim to DISCONNECTED, s: min / median / max | Handed off before the next call | Resumed from a stored offset | Delivered twice (all runs) |
 |---|---|---|---|---|---|
 | good | 6 | 86 / 98 / 138 | 6 | 0 | 0 |
 | moderate | 6 | 140 / 176 / 188 | 2 | 4 | 0 |

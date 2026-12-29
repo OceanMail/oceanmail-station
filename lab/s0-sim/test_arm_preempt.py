@@ -100,11 +100,15 @@ class Table(unittest.TestCase):
         self.put("d.json", row("t2", "tier01", 999.0, late=3))
         self.put("e.json", row("p1", "poor", None, ok=False))
         self.put("f.json", {"schema": "oceanmail-s0-result-1"})
+        # A double hand-off fails the run, and still shows as delivered twice.
+        self.put("g.json", row("t3", "tier01", 190.0, ok=False, deliveries=2))
+        self.put("h.json", row("m1", "moderate", 150.0, ok=False, deliveries=2))
         text = arm_preempt.table(self.tmp)
         self.assertIn("| good | 2 | 86 / 112 / 138 | 2 | 0 | 0 |", text)
-        self.assertIn("| tier01 | 1 | 183 / 183 / 183 | 0 | 1 | 0 |", text)
-        self.assertNotIn("| poor |", text)
-        self.assertIn("Left out (late_blocks > 0, SIM-5, or the run failed): p1, t2.", text)
+        self.assertIn("| tier01 | 1 | 183 / 183 / 183 | 0 | 1 | 1 |", text)
+        self.assertIn("| moderate | 0 | - | - | - | 1 |", text)
+        self.assertIn("| poor | 0 | - | - | - | 0 |", text)
+        self.assertIn("Left out (late_blocks > 0, SIM-5, or the run failed): m1, p1, t2, t3.", text)
 
 
 if __name__ == "__main__":

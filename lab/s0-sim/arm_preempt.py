@@ -300,8 +300,11 @@ def run(a):
 
 def table(results_dir):
     """Markdown table of the preempt rows in `results_dir`, per level. Rows
-    with late_blocks > 0 are left out and counted (SIM-5)."""
-    rows, dropped = {}, []
+    with late_blocks > 0 are left out and named (SIM-5). Failed rows are
+    left out of the times and named, but "Delivered twice" counts every row
+    with late_blocks 0, failed or not: a double hand-off fails the run, and
+    the column is there to show it."""
+    rows, dropped, twice, levels = {}, [], {}, set()
     for path in sorted(glob.glob(os.path.join(results_dir, "*.json"))):
         try:
             with open(path) as f:
@@ -310,24 +313,31 @@ def table(results_dir):
             continue
         if not isinstance(r, dict) or r.get("schema") != SCHEMA:
             continue
-        if r.get("late_blocks") or not r.get("ok"):
+        if r.get("late_blocks"):
+            dropped.append(r.get("run_id", path))
+            continue
+        levels.add(r["profile"])
+        twice[r["profile"]] = twice.get(r["profile"], 0) + ((r.get("deliveries") or 0) > 1)
+        if not r.get("ok"):
             dropped.append(r.get("run_id", path))
             continue
         rows.setdefault(r["profile"], []).append(r)
     out = ["| Level (SIMULATOR) | Runs | Claim to DISCONNECTED, s: min / median / max | "
-           "Handed off before the next call | Resumed from a stored offset | Delivered twice |",
+           "Handed off before the next call | Resumed from a stored offset | Delivered twice (all runs) |",
            "|---|---|---|---|---|---|"]
-    order = [p for p in ("good", "moderate", "poor", "tier01") if p in rows] + sorted(set(rows) - {
+    order = [p for p in ("good", "moderate", "poor", "tier01") if p in levels] + sorted(levels - {
         "good", "moderate", "poor", "tier01"})
     for prof in order:
-        rs = rows[prof]
+        rs = rows.get(prof, [])
+        if not rs:
+            out.append("| %s | 0 | - | - | - | %d |" % (prof, twice[prof]))
+            continue
         t = sorted(r["claim_to_disconnected_s"] for r in rs)
         whole = sum(1 for r in rs if r.get("delivered_by_preempted_session"))
         resumed = sum(1 for r in rs if str(r.get("resume", "")).startswith("from stored offset"))
-        twice = sum(1 for r in rs if r.get("deliveries", 0) > 1)
         out.append("| %s | %d | %.0f / %.0f / %.0f | %d | %d | %d |" % (
             prof, len(rs), t[0], t[len(t) // 2] if len(t) % 2 else (t[len(t) // 2 - 1] + t[len(t) // 2]) / 2,
-            t[-1], whole, resumed, twice))
+            t[-1], whole, resumed, twice[prof]))
     if dropped:
         out.append("")
         out.append("Left out (late_blocks > 0, SIM-5, or the run failed): %s." % ", ".join(sorted(dropped)))
