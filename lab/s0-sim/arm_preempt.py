@@ -208,7 +208,12 @@ def run(a):
         lab.wait_quiet(4, 120)
         time.sleep(2)
         delivered = glob.glob(os.path.join(run_dir, "delivered", "*"))
-        same = [p for p in delivered if open(p, "rb").read().endswith(item.split(b"\n\n", 1)[1])]
+        body = item.split(b"\n\n", 1)[1]
+        same = []
+        for path in delivered:
+            with open(path, "rb") as f:
+                if f.read().endswith(body):
+                    same.append(path)
         result["deliveries"] = len(same)
         result["deliveries_other"] = len(delivered) - len(same)
         result["custody"] = not os.path.exists(os.path.join(croot, "out", ANSWER, "m1"))
@@ -248,8 +253,11 @@ def run(a):
             pass
         lab.stop()
     result["discard"] = bool(result.get("late_blocks"))
+    # Mid-transfer: n1 held a partial at the claim (a finished item has
+    # none, so 0 is "too late" as well as "too early").
     result["ok"] = (result.get("end") == "Preempted" and result.get("phase") in ("items", "custody")
-                    and result.get("stored_offset_at_claim", 0) < result.get("item_bytes", 0)
+                    and 0 < result.get("stored_offset_at_claim", 0) < result.get("item_bytes", 0)
+                    and not result.get("item_done_before_claim")
                     and result.get("claim_to_disconnected_s") is not None and result.get("custody")
                     and result.get("deliveries") == 1)
     return result
