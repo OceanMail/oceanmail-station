@@ -46,11 +46,13 @@ Nothing in this file is on-air, bench-RF or field evidence.
 |---|---|
 | `401` | No client certificate (`client certificate required`). |
 | `403` | Certificate not registered, revoked or of a disabled Station (`certificate not registered or revoked`). |
+| `413` | The body is over the route's limit; the body also has `limit_bytes`. |
 | `422` | The request is well-formed JSON but not acceptable; the text says why. |
-| `429` | Rate limit; try again later. |
+| `429` | Rate limit; try again later, after `Retry-After` (seconds) when it is sent. |
 | `503` | The Wharf cannot answer now (database); retry with backoff. |
 
-Request bodies are at most 16 KiB, except telemetry (section 5.2).
+Request bodies are at most 16 KiB (16384 bytes), except telemetry, 1 MiB (1048576 bytes,
+section 5.2).
 
 ## 2. Registration
 
@@ -68,8 +70,16 @@ No client certificate is needed. The operator approves by hand (ADR-023 decision
    plus `"certificate_pem": "<pem>"` once approved. An unknown id and a wrong token are the same
    `404`; no token is `401`.
 4. Refusals: `422` for a call sign that is not a Station name (ADR-011) or a CSR that does not
-   parse or verify; `429` after 10 requests an hour from one source address (IPv6 per /64);
-   `503` with 1000 requests pending. A request still pending after the Wharf's retention period
+   parse or verify or is over 8 KiB; `429` with `Retry-After: 3600` after 10 requests an hour
+   from one source address (IPv6 per /64); `503` with 1000 requests pending.
+
+   A Station name is the call sign trimmed and lowercased (so `WDX1234` registers as
+   `wdx1234`): 1 to 32 of `a-z 0-9 . - _`, beginning and ending with a letter or digit, no two
+   separators in a row, not a reserved name (`ship`, `postmaster` and the others the Wharf reserves),
+   and either a call sign (3 to 7 letters and digits with a digit after a 1 to 3 character
+   prefix that has a letter, such as `wdx1234` or `9v1xx`), a four-letter ship call with no
+   digit (`wkrp`), or an interim Grid name (`seabird-k7mn`: letters and digits, `-`, four
+   characters with no `0 o 1 l i`). A request still pending after the Wharf's retention period
    is removed, and its poll is `404`: register again.
 
 The Wharf uses only the CSR's public key; the certificate's subject is the call sign as
@@ -83,7 +93,8 @@ registered.
   - Only within 90 days of the current certificate's expiry; earlier is
     `409 {"error": "...", "renewable_from": "<rfc3339>"}`.
   - A CSR for the current key, or one that does not parse, is `422`.
-  - At most 5 renewals or refused reuses per certificate a day, then `429`.
+  - At most 5 renewals or refused key reuses per certificate in 24 hours, then `429` with
+    `Retry-After: 86400`. A CSR that does not parse is not counted.
   - An expired or revoked certificate cannot renew (`403`): register again.
   - The old certificate stays valid until the Station first connects with the new one (then it
     is revoked) or until it expires, so a lost answer does not lock the Station out.
@@ -104,7 +115,7 @@ use it yet, and nothing renews a certificate by itself.
   saved before its first use, because that use retires the old one.
 - **Limits.** One command sends one request, or two when it also confirms a new certificate. After a
   `429` the wait is kept in the state file, and nothing is sent until it is over: `Retry-After` if
-  the Wharf sends it (at most an hour), otherwise 1 hour for registration and 24 hours for renewal.
+  the Wharf sends it (at most 24 hours), otherwise 1 hour for registration and 24 hours for renewal.
 - **Answers** must be HTTP/1.1 with a `Content-Length`, and at most 256 KiB.
 
 Run by hand on 2026-12-28 against `oceanmail-server` at `ba8d01a` with PostgreSQL 16, on one
@@ -139,6 +150,11 @@ for the key already in the Station's newest record, `200 {"status": "current"}`;
 `422`. `GET /v0/station/key-directory` is `200 {"records": [{"record": "<base64url>", "signature": "<base64url, 64 bytes>", "directory_key_id": "<hex32>"}]}`
 with `Cache-Control: no-cache`. Record format, signature and the Station's selection rules are
 that file's.
+
+The Station's side of those rules is `src/key_directory.rs` (station #812). It checks a record
+whoever handed it over, keeps the newest one of each Station in the Station database, and gives a
+sealing key or the reason why there is none. It is tested with records that `oceanmail-server`
+at `ba8d01a` signed. Nothing fetches records yet, and nothing seals to these keys yet.
 
 ### 5.2 Telemetry (provisional shape)
 
@@ -197,8 +213,22 @@ client (`src/wharf_client`), so its TLS, HTTP and CA pin are tested too. The moc
 Wharf, and passing it proves that the vectors agree with this file and that a Station client
 written to them works against a Wharf that follows it. It does not show that the Wharf does.
 
-Not in the vectors yet: the registration and renewal rate limits (`429`), the 1000-pending and
-50-unconfirmed-join caps, join expiry after 7 days, and the body size limits. The mock's
-Station-name check is narrower than ADR-011's (lowercase letters, digits and `-`, with a digit
-or a `-`). Running these vectors against a lab Wharf, and a client for sections 4 and 5, are
-follow-up work.
+The limits have their own scenarios (station #806): `registration_limits` (the Station-name
+check, the 8 KiB CSR, 10 registrations an hour, 1000 pending) and `station_limits` (the 16 KiB
+and 1 MiB bodies, 5 renewals in 24 hours, 50 unconfirmed joins and their expiry after 7 days).
+Their values are from `oceanmail-server` main at `23e0141`, in
+`crates/oceanmail-server/src/`: `stations/limit.rs`, `stations/store.rs`, `stations/renew.rs`,
+`stations/api.rs`, `stations/telemetry.rs`, `home/store.rs`, `home/api.rs` and
+`accounts/names.rs`. They need three more kinds of step: the operator's `advance_hours`, and
+`{"setup": "pending_registrations", "count": N}` and
+`{"setup": "pending_joins", "call_sign": ..., "count": N}`, which put that many waiting
+requests or unconfirmed joins in place without sending them. In requests, `<pad:N>` adds `N`
+spaces, also after a CSR (`<csr:key1><pad:100>`).
+
+**Open:** at `23e0141` the Wharf's error bodies also carry a `code`, plus `reason` on `422`
+(gateway API 0.1, section 2.4). The mock and these vectors still use `{"error": "<text>"}`
+(and `limit_bytes` on `413`), so against that Wharf every error step would fail on its extra
+keys. Its status changes too for a body of the wrong shape (a field missing or of the wrong
+type): the Wharf answers `400` (`malformed`), where the mock and some vectors have `422`, and
+the table in section 1 has no `400`. Both belong to the gateway API work (station #814). Running these vectors against a lab
+Wharf, and a client for sections 4 and 5, are follow-up work.

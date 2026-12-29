@@ -1,0 +1,21 @@
+{
+  "made_by": "oceanmail-server main at ba8d01a, 2026-12-28, with a throwaway lab directory key: key-directory init, then keys sign, keys sign after a second key, and keys revoke; each record as GET /v0/station/key-directory served it",
+  "directory_public_key": "IL1fB-SPlyk2EUSexjFKBphH6FnVXCK-Jz0GEJwWtug",
+  "records": [
+    {
+      "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtc3RhdGlvbi1rZXktcmVjb3JkIiwidiI6MSwia2luZCI6ImtleSIsImNhbGxfc2lnbiI6IndkeDEyMzQiLCJzZXJpYWwiOjEsImtleV9pZCI6ImZlOGQ3YTg3M2RjNDg5NjFhNmFmMzM0Yzk5NmIyY2IzIiwic2VhbGluZ19rZXkiOnsiYWxnIjoieDI1NTE5IiwicHVibGljX2tleSI6ImRwTERyVFZBdTRBOEFnczY3bWJOaUljU01qVHFERzV4UThDdDF6XzBNZTAifSwidGxzX2NlcnRfc2hhMjU2IjoiNzM3NWFlYjkxMDQ2YzY2Zjg2MzYxODc3ODVmZGY1Y2ZhMTkzMGI5YmZmNTFjNDQ1NjczYjFjNTMxNDIyZDczMSIsIm9jcF9saW5rX2tleSI6bnVsbCwiaXNzdWVkX2F0IjoiMjAyNi0xMi0yOFQwNzozNjozN1oiLCJub3RfYmVmb3JlIjoiMjAyNi0xMi0yOFQwNzozNjozN1oiLCJub3RfYWZ0ZXIiOiIyMDI3LTEyLTI4VDA3OjM2OjM2WiIsImRpcmVjdG9yeV9rZXlfaWQiOiI2YTJiMzQyYzkyYTAyMmVkNjBmMGU4MzkwNzdiN2I2ZSJ9",
+      "signature": "nziMspjzHmIyte0463DLdWzTImKSh951QoL-DToCwHNRcMpNPyRhL3pRY46EOwNe8bNCCgoufo4tovV6HEkrCg",
+      "directory_key_id": "6a2b342c92a022ed60f0e839077b7b6e"
+    },
+    {
+      "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtc3RhdGlvbi1rZXktcmVjb3JkIiwidiI6MSwia2luZCI6ImtleSIsImNhbGxfc2lnbiI6IndkeDEyMzQiLCJzZXJpYWwiOjIsImtleV9pZCI6IjMxM2RiNjNlMDI4M2FiMmE5YmM3MmU5YTBhYzc0OWRhIiwic2VhbGluZ19rZXkiOnsiYWxnIjoieDI1NTE5IiwicHVibGljX2tleSI6IlA4VE1fblJZY09MQTJaOXg4d193Wld5TjdkUWN3ZGZUMDNhdzItYUY0dk0ifSwidGxzX2NlcnRfc2hhMjU2IjoiNzM3NWFlYjkxMDQ2YzY2Zjg2MzYxODc3ODVmZGY1Y2ZhMTkzMGI5YmZmNTFjNDQ1NjczYjFjNTMxNDIyZDczMSIsIm9jcF9saW5rX2tleSI6bnVsbCwiaXNzdWVkX2F0IjoiMjAyNi0xMi0yOFQwNzozNjozN1oiLCJub3RfYmVmb3JlIjoiMjAyNi0xMi0yOFQwNzozNjozN1oiLCJub3RfYWZ0ZXIiOiIyMDI3LTEyLTI4VDA3OjM2OjM2WiIsImRpcmVjdG9yeV9rZXlfaWQiOiI2YTJiMzQyYzkyYTAyMmVkNjBmMGU4MzkwNzdiN2I2ZSJ9",
+      "signature": "Tq-W2B0cZIVxvUNOVcGeGzXwzqKrAYamUAcz3T_IzcROsRb3mGleeF83e-T5FBw-AYnJQoiJjK_jFeYttJfICQ",
+      "directory_key_id": "6a2b342c92a022ed60f0e839077b7b6e"
+    },
+    {
+      "record": "eyJmb3JtYXQiOiJvY2Vhbm1haWwtc3RhdGlvbi1rZXktcmVjb3JkIiwidiI6MSwia2luZCI6InJldm9jYXRpb24iLCJjYWxsX3NpZ24iOiJ3ZHgxMjM0Iiwic2VyaWFsIjozLCJrZXlfaWQiOm51bGwsInNlYWxpbmdfa2V5IjpudWxsLCJ0bHNfY2VydF9zaGEyNTYiOm51bGwsIm9jcF9saW5rX2tleSI6bnVsbCwiaXNzdWVkX2F0IjoiMjAyNi0xMi0yOFQwNzozNjozN1oiLCJub3RfYmVmb3JlIjoiMjAyNi0xMi0yOFQwNzozNjozN1oiLCJub3RfYWZ0ZXIiOm51bGwsImRpcmVjdG9yeV9rZXlfaWQiOiI2YTJiMzQyYzkyYTAyMmVkNjBmMGU4MzkwNzdiN2I2ZSJ9",
+      "signature": "-_aEWsIP8kWDBNlvHdxAYuuMCWegcfJZgD14m-JDVn5ubAhC9-mJjLxPIou03-yaMBagJEHudPzM_EkO9QUSDg",
+      "directory_key_id": "6a2b342c92a022ed60f0e839077b7b6e"
+    }
+  ]
+}

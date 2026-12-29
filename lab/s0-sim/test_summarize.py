@@ -128,6 +128,23 @@ class Main(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertIn("| l1 | 1 | 40.0 |", md)
 
+    def test_all_runs_late_removes_an_older_csv(self):
+        # station #861: an older CSV at --csv must not pass for this result.
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "l1.json"), "w") as f:
+                json.dump(result("l1", 1), f)
+            out_csv = os.path.join(d, "out.csv")
+            with open(out_csv, "w") as f:
+                f.write("run_id,completion\nold-run,1.0\n")
+            p = subprocess.run([sys.executable, os.path.join(HERE, "summarize.py"), d, "--csv", out_csv],
+                               capture_output=True, text=True, check=True)
+            self.assertFalse(os.path.exists(out_csv))
+            self.assertIn("no kept runs, so %s was removed" % out_csv, p.stderr)
+            self.assertIn("| l1 | 1 | 40.0 |", p.stdout)
+            p = subprocess.run([sys.executable, os.path.join(HERE, "summarize.py"), d, "--csv", out_csv],
+                               capture_output=True, text=True, check=True)
+            self.assertIn("no kept runs, so no CSV was written to %s" % out_csv, p.stderr)
+
 
 
 ARM = {"schema": "oceanmail-s0-result-1", "evidence_level": "SIMULATOR", "run_id": "c4-good-small-s1",
