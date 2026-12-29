@@ -28,6 +28,7 @@ pub mod delivery_approval;
 pub mod delivery_repair;
 pub mod devices;
 pub mod gateway_policy;
+pub mod key_directory;
 pub mod lan_tls;
 pub mod lease;
 pub mod mercury_pin;

@@ -18,6 +18,7 @@ use std::{
 };
 
 use oceanmail_ocp::wire::{self, Hello, OfferEntry, ITEM_CHUNK, V0_1, V0_2};
+use oceanmail_station::ocp_session_usage::{Preempted, SessionUsageLog};
 use support::{read_frame, FakeTnc, Spawn, Station};
 
 /// The fake peer's item: three ITEM chunks and a bit.
@@ -215,12 +216,21 @@ fn release(s: &Station) {
 /// AC1: a placed call is preempted while the peer's item comes in (the
 /// station's own partial is made in `return-items`). The partial is kept,
 /// no call goes out while the claim is held, and after release the next
-/// call's WANT resumes at the stored offset.
+/// call's WANT resumes at the stored offset. Station #850: the preempted
+/// line and the session's usage row give Mercury's last `BUFFER` at the
+/// claim.
 #[test]
 fn a_placed_call_preempted_mid_items_keeps_its_partial_and_resumes() {
     let tnc = FakeTnc::setup().start();
     let root = root("placed", tnc.port, true);
-    let s = spawn(&root, tnc.port, true);
+    let db = root.join("station.db");
+    let s = Spawn::new(&root, tnc.port)
+        .args(["--poll-s", "1", "--pull-s", "0", "--stop-grace-s", "2"])
+        .args(["--sendmail", "/bin/false"])
+        .arg("--state-db")
+        .arg(&db)
+        .owns_root(&root)
+        .spawn();
     let item = big_item();
     let mut ctl = tnc.control.recv_timeout(Duration::from_secs(20)).unwrap();
     let mut data = next_data(&tnc);
@@ -242,13 +252,33 @@ fn a_placed_call_preempted_mid_items_keeps_its_partial_and_resumes() {
     flight.extend(two_chunks(&item));
     data.write_all(&flight).unwrap();
     wait_partial(&s, &item, 2 * ITEM_CHUNK as u64);
+    // Mercury still holds bytes of ours (the station's CUSTODY and more).
+    ctl.write_all(b"BUFFER 4321\r").unwrap();
+    thread::sleep(Duration::from_millis(300));
 
     preempt(
         &s,
         &tnc,
-        "call peerb: preempted by the scheduler in phase return-items (emergency)",
+        "call peerb: preempted by the scheduler in phase return-items (emergency), \
+         tnc_buffered=4321",
     );
     assert_eq!(partial(s.root(), &item), 2 * ITEM_CHUNK as u64, "kept");
+    assert!(
+        s.wait_log("session usage: placed call peerb #", Duration::from_secs(5)),
+        "{}",
+        s.log()
+    );
+    let now = 1_000 * i64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()).unwrap();
+    let (usage, _) = SessionUsageLog::open(&db, now).unwrap();
+    let rows = usage.sessions().unwrap();
+    assert_eq!(rows.len(), 1, "{}", s.log());
+    assert_eq!(
+        rows[0].1.preempted,
+        Some(Preempted {
+            tnc_buffered: Some(4321)
+        })
+    );
+    drop(usage);
     // Held: the station would call every second; it does not.
     assert_eq!(
         tnc.connects_within(Duration::from_secs(3)),
@@ -308,10 +338,12 @@ fn an_answered_session_preempted_mid_items_keeps_its_partial_and_resumes() {
     data.write_all(&flight).unwrap();
     wait_partial(&s, &item, 2 * ITEM_CHUNK as u64);
 
+    // Station #850: Mercury sent no BUFFER on this link.
     preempt(
         &s,
         &tnc,
-        "answer peerb: preempted by the scheduler in phase items (emergency)",
+        "answer peerb: preempted by the scheduler in phase items (emergency), \
+         tnc_buffered=unknown",
     );
     assert_eq!(partial(s.root(), &item), 2 * ITEM_CHUNK as u64, "kept");
 

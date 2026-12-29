@@ -63,9 +63,13 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels that PR's older run. Each manual dispatch gets its
+# own group (run_id), so two dispatches on one ref never cancel each other
+# (fleet #53: a 37-minute poor-attach run was lost that way). The event name
+# keeps the scheduled run and dispatches apart. Only PR runs cancel.
 concurrency:
-  group: s0-sim-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: s0-sim-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ocp-unit:
