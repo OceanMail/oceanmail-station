@@ -1,8 +1,9 @@
 //! `oceanmail-ocp station --state-db` applies each route's ADR-007
-//! capacity tier from its measured throughput (station #817): with no
-//! fresh sample the tier is unknown and applied as survival, so another
-//! Station's mail waits unless it is small; with fresh fast samples the
-//! same queue goes whole. Real process against a fake Mercury TNC on
+//! capacity tier from its measured throughput (station #817): in a
+//! measured Tier 0 another Station's mail waits unless it is small or
+//! stranded, and mail that waits places no call; with no fresh sample the
+//! tier is unknown, so the oldest held item goes to measure the route; with
+//! fresh fast samples the same queue goes whole. Real process against a fake Mercury TNC on
 //! loopback that connects every call, reads the OFFER and hangs up. No
 //! modem, no radio: INTEGRATION evidence, not RF.
 mod support;
@@ -47,7 +48,12 @@ fn spool(
 /// `station` with `--state-db` and `a.test` as its local domain; a poll
 /// every second. Tier costs are flat, so only eligibility differs.
 fn spawn(root: &Path, port: u16) -> Station {
-    Spawn::new(root, port)
+    spawn_with(root, port, &[])
+}
+
+/// [`spawn`] with more settings in the environment.
+fn spawn_with(root: &Path, port: u16, env: &[(&str, &str)]) -> Station {
+    let mut spawn = Spawn::new(root, port)
         .args(["--poll-s", "1", "--pull-s", "0", "--connect-attempts", "1"])
         .args(["--stop-grace-s", "1", "--sendmail", "/bin/false"])
         .args(["--local-domains", "a.test"])
@@ -59,12 +65,16 @@ fn spawn(root: &Path, port: u16) -> Station {
         .env_remove("OCEANMAIL_TIER_MIN_SAMPLE_BYTES")
         .env_remove("OCEANMAIL_TIER_SURVIVAL_SMALL_BYTES")
         .env_remove("OCEANMAIL_TIER_SURVIVAL_STRANDED_SECS")
+        .env_remove("OCEANMAIL_TIER_MIN_BPS")
         .env("OCEANMAIL_RELAY_LOCK", "off")
         .env("OCEANMAIL_ROUTE_BACKOFF_BASE_SECS", "1")
         .env("OCEANMAIL_ROUTE_BACKOFF_CAP_SECS", "1")
         .env("OCEANMAIL_TIER_PAYLOAD_PCT", "100,100,100,100,100")
-        .env("OCEANMAIL_TIER_RELAY_PCT", "100,100,100,100,100")
-        .spawn()
+        .env("OCEANMAIL_TIER_RELAY_PCT", "100,100,100,100,100");
+    for (k, v) in env {
+        spawn = spawn.env(k, v);
+    }
+    spawn.spawn()
 }
 
 fn first_offer(
@@ -83,6 +93,25 @@ fn first_offer(
     offered.sort();
     offered
 }
+
+/// Two fresh samples of 40000 bytes in 10 s (32000 bit/s) for `peerb`.
+fn fast_samples(root: &Path, now_ms: u128) {
+    let db = rusqlite::Connection::open(root.join("station.db")).unwrap();
+    let at = i64::try_from(now_ms / 1000).unwrap();
+    for seq in 1..=2 {
+        db.execute(
+            "INSERT INTO ocp_route_throughput \
+             (peer, seq, delivered_bytes, elapsed_ms, sampled_at_unix) \
+             VALUES ('peerb', ?1, 40000, 10000, ?2)",
+            [seq, at],
+        )
+        .unwrap();
+    }
+}
+
+/// Tier thresholds above the fast samples: those measure Tier 0, with a
+/// rate fast enough that the whole queue fits the budget.
+const TIER_0: (&str, &str) = ("OCEANMAIL_TIER_MIN_BPS", "40000,50000,60000,70000");
 
 fn now_ms() -> u128 {
     std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()
@@ -108,11 +137,29 @@ fn survival_holds_large_relay_mail_until_the_route_measures_fast() {
     let mut all = vec![own.clone(), relay.clone(), small.clone(), stranded.clone()];
     all.sort();
 
-    // No sample: the tier is unknown and applied as survival. Our own
-    // mail goes, and so do another Station's small and stranded items;
-    // its fresh large item waits for a better link.
+    // No sample: the tier is unknown, costed as survival, and the oldest
+    // item survival would hold goes too, so the call measures the route.
     let tnc = fake_tnc();
     let s = spawn(&root, tnc.port);
+    assert_eq!(first_offer(&tnc, &names, &s), all, "{}", s.log());
+    assert!(
+        s.wait_log("band 2 offers 4 of 4 queued", Duration::from_secs(10)),
+        "{}",
+        s.log()
+    );
+    assert!(
+        s.log().contains("tier unknown, survival applied)"),
+        "{}",
+        s.log()
+    );
+    drop(s);
+
+    // Fresh samples that measure Tier 0: our own mail goes, and so do
+    // another Station's small and stranded items; its fresh large item
+    // waits for a better link.
+    fast_samples(&root, now);
+    let tnc = fake_tnc();
+    let s = spawn_with(&root, tnc.port, &[TIER_0]);
     let mut want = vec![own.clone(), small.clone(), stranded.clone()];
     want.sort();
     assert_eq!(first_offer(&tnc, &names, &s), want, "{}", s.log());
@@ -123,25 +170,14 @@ fn survival_holds_large_relay_mail_until_the_route_measures_fast() {
     );
     assert!(
         s.log()
-            .contains("tier unknown, survival applied, 1 relay item(s) wait for a better link"),
+            .contains("tier 0, 1 relay item(s) wait for a better link"),
         "{}",
         s.log()
     );
     drop(s);
 
-    // Fresh fast samples for the route (Tier 4): the same queue goes whole.
-    let db = rusqlite::Connection::open(root.join("station.db")).unwrap();
-    let at = i64::try_from(now / 1000).unwrap();
-    for seq in 1..=2 {
-        db.execute(
-            "INSERT INTO ocp_route_throughput \
-             (peer, seq, delivered_bytes, elapsed_ms, sampled_at_unix) \
-             VALUES ('peerb', ?1, 40000, 10000, ?2)",
-            [seq, at],
-        )
-        .unwrap();
-    }
-    drop(db);
+    // The same samples under ADR-007's thresholds are Tier 4: the queue
+    // goes whole.
     let tnc = fake_tnc();
     let s = spawn(&root, tnc.port);
     assert_eq!(first_offer(&tnc, &names, &s), all, "{}", s.log());
@@ -156,16 +192,54 @@ fn survival_holds_large_relay_mail_until_the_route_measures_fast() {
         s.log()
     );
     drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
 
-    // The samples go stale (here: removed, as a cleared database): back to
-    // survival, never to a fast or free route.
-    rusqlite::Connection::open(root.join("station.db"))
-        .unwrap()
-        .execute("DELETE FROM ocp_route_throughput", [])
-        .unwrap();
+/// Adama on #880: mail that waits must not place calls. A queue of only
+/// another Station's fresh large mail: with no sample (unknown tier), a
+/// call offers its oldest item alone, to measure the route; on a route
+/// measured at Tier 0 it places no call over several polls.
+#[test]
+fn held_relay_mail_places_no_call_and_an_unknown_route_is_probed() {
+    let now = now_ms();
+    let older = format!("{:013}-older", now - 2);
+    let newer = format!("{:013}-newer", now - 1);
+    let (root, names) = spool(
+        "relay-only",
+        &[(&older, "x@c.test", 3000), (&newer, "y@d.test", 3000)],
+    );
+    // No sample: one call offers the oldest item alone, to measure the
+    // route (the fake TNC hangs up, so no sample is made).
     let tnc = fake_tnc();
     let s = spawn(&root, tnc.port);
-    assert_eq!(first_offer(&tnc, &names, &s), want, "{}", s.log());
+    assert_eq!(
+        first_offer(&tnc, &names, &s),
+        vec![older.clone()],
+        "{}",
+        s.log()
+    );
+    assert!(
+        s.wait_log("band 2 offers 1 of 2 queued", Duration::from_secs(10)),
+        "{}",
+        s.log()
+    );
+    drop(s);
+
+    // Measured Tier 0: nothing may go, so no call over several polls.
+    fast_samples(&root, now);
+    let tnc = fake_tnc();
+    let s = spawn_with(&root, tnc.port, &[TIER_0]);
+    assert!(
+        s.wait_log("route admission: on", Duration::from_secs(10)),
+        "{}",
+        s.log()
+    );
+    assert_eq!(
+        tnc.connects_within(Duration::from_secs(5)),
+        0,
+        "{}",
+        s.log()
+    );
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }

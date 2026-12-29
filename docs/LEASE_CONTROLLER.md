@@ -347,6 +347,17 @@ link is never treated as fast, and never as free. The tier then:
   yet, so they don't lift the rule. This Station's own mail, and mail with
   no account binding, always stay eligible; queued mail is ordinary
   payload, which `tier_allows` never defers.
+- with an unknown tier, also lets through the oldest item the survival
+  rule would hold (`tier_eligible` in the daemon): only a call that moves
+  mail makes a sample, so without it a route whose queue is relay mail
+  would stay unknown until that mail is stranded, after every quiet spell.
+  A measured Tier 0 keeps the rule as written.
+
+Mail that waits places no call: the poll calls a peer only when an item
+may go under the route's tier (or a pull is due), so held relay mail
+alone never keys the radio. The tier applies to placed calls only: on a
+call the peer places, this Station answers with what it has queued,
+since the peer chose to spend the airtime.
 
 The call's log line names the rate and the tier (`tier 3`, or `tier
 unknown, survival applied`) and how many relay items wait. The rate that

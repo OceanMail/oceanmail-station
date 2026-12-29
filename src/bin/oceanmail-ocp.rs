@@ -183,7 +183,7 @@
 
 use oceanmail_station::account_grants::{departed_among, recipient_account};
 use oceanmail_station::band2_fairness::{AirtimeCost, SelectionPolicy};
-use oceanmail_station::capacity_tier::{ThroughputSample, TierWeights};
+use oceanmail_station::capacity_tier::{CapacityTier, ThroughputSample, TierWeights};
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::lease::LeasePolicy;
 use oceanmail_station::object_store::{self, ObjectStore, Outcome};
@@ -825,28 +825,28 @@ fn select_queue(
     let budget = turn.budget.min(batch_bytes_airtime(turn.rate.bps()));
     // Station #817 (ADR-007): the route's tier scales each item's cost,
     // and in survival defers other Stations' mail unless it is small or
-    // stranded. An unknown tier is applied as survival.
-    let tier = turn.tier.applied();
+    // stranded. An unknown tier is costed as survival, and lets one relay
+    // item through to measure the route ([`tier_eligible`]).
     let tier_cost = TierCost {
-        tier,
+        tier: turn.tier.applied(),
         weights: &turn.policy.tier_weights,
     };
-    let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
+    let queued = queued_facts(spool, &dir, &names)?;
+    let eligible = tier_eligible(turn.tier, &queued, &turn.policy.tier_use);
     let mut candidates = Vec::with_capacity(names.len());
     let mut deferred = 0usize;
-    for (order, name) in names.iter().enumerate() {
-        let (envelope, bytes) = queued_envelope(&dir.join(name))?;
-        let class = spool.policy.sender_class(envelope);
-        let queued_for =
-            queued_at_ms(name).map(|at| Duration::from_millis(now_ms.saturating_sub(at)));
-        if !tier_admits(tier, &class, bytes, queued_for, &turn.policy.tier_use) {
+    for (order, ((name, (class, bytes, _)), ok)) in
+        names.iter().zip(&queued).zip(eligible).enumerate()
+    {
+        let bytes = *bytes;
+        if !ok {
             deferred += 1;
             continue;
         }
         candidates.push(band2_item(
             name,
             u32::try_from(order).unwrap_or(u32::MAX),
-            &class,
+            class,
             bytes,
             turn.rate,
             tier_cost,
@@ -885,6 +885,63 @@ fn select_queue(
         ),
     );
     load_items(&dir, selection.selected, band)
+}
+
+/// What the tier rule reads of each queued item `names` in `dir`: its
+/// sender class, its size, and how long it has been queued.
+fn queued_facts(
+    spool: &Spool,
+    dir: &Path,
+    names: &[String],
+) -> Result<Vec<(SenderClass, u64, Option<Duration>)>, String> {
+    let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
+    names
+        .iter()
+        .map(|name| {
+            let (envelope, bytes) = queued_envelope(&dir.join(name))?;
+            let queued_for =
+                queued_at_ms(name).map(|at| Duration::from_millis(now_ms.saturating_sub(at)));
+            Ok((spool.policy.sender_class(envelope), bytes, queued_for))
+        })
+        .collect()
+}
+
+/// Which of `queued` (oldest first) may go on a placed call to a route in
+/// `tier` (station #817): [`tier_admits`] with the applied tier, except
+/// that an unknown tier also lets through the oldest item the rule holds.
+/// A route is unknown when it has no fresh sample, and only a call that
+/// moves mail makes one: without that item, a route whose queue is relay
+/// mail would wait for it to be stranded after every quiet spell (Adama
+/// on #880). A measured Tier 0 keeps ADR-007's rule as written.
+fn tier_eligible(
+    tier: RouteTier,
+    queued: &[(SenderClass, u64, Option<Duration>)],
+    rules: &TierUse,
+) -> Vec<bool> {
+    let mut probe = matches!(tier, RouteTier::Unknown);
+    queued
+        .iter()
+        .map(|(class, bytes, queued_for)| {
+            tier_admits(tier.applied(), class, *bytes, *queued_for, rules)
+                || std::mem::replace(&mut probe, false)
+        })
+        .collect()
+}
+
+/// Whether a placed call to `peer` would have mail to offer: any queued
+/// item, or with a tier (`--state-db`), any item [`tier_eligible`] lets
+/// go. A queue that can't be read counts as mail, so the call reports it.
+fn has_mail_to_offer(spool: &Spool, peer: &str, tier: Option<(RouteTier, &TierUse)>) -> bool {
+    // Only a measured Tier 0 holds any item back: any item goes otherwise.
+    let Some((tier @ RouteTier::Measured(CapacityTier::Survival), rules)) = tier else {
+        return spool.has_mail(peer);
+    };
+    let dir = spool.out(peer);
+    let facts = queue_names(&dir).and_then(|names| queued_facts(spool, &dir, &names));
+    match facts {
+        Ok(queued) => tier_eligible(tier, &queued, rules).contains(&true),
+        Err(_) => spool.has_mail(peer),
+    }
 }
 
 /// When the queued item `name` was queued, from the Unix milliseconds that
@@ -4997,7 +5054,20 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                             && last_call
                                 .get(&peer)
                                 .is_none_or(|t0| t0.elapsed() >= Duration::from_secs(pull_s));
-                        if !spool.has_mail(&peer) && !pull_due {
+                        // Station #817: only mail the route's tier lets go
+                        // places a call (Adama on #880).
+                        let tier = match (&airtime, routes.as_ref()) {
+                            (Some(m), Some(_)) => Some((
+                                m.rates.tier(
+                                    &peer,
+                                    now_unix_ms().div_euclid(1000),
+                                    &m.band2.tier_rules,
+                                ),
+                                &m.band2.tier_use,
+                            )),
+                            _ => None,
+                        };
+                        if !pull_due && !has_mail_to_offer(&spool, &peer, tier) {
                             continue;
                         }
                         if !call_admitted(
@@ -12071,6 +12141,47 @@ mod relay_retention_store_tests {
 #[cfg(test)]
 mod band2_queue_tests {
     use super::*;
+
+    /// Station #817, Adama on #880: in a measured Tier 0 another Station's
+    /// fresh large mail waits; with no fresh sample (unknown) the oldest
+    /// such item goes, and only that one, so the call measures the route.
+    #[test]
+    fn an_unknown_tier_lets_the_oldest_held_item_through() {
+        let rules = TierUse {
+            sample_max_age: Duration::from_secs(21_600),
+            min_sample_bytes: 4096,
+            survival_small_bytes: 1024,
+            survival_stranded: Duration::from_secs(86_400),
+        };
+        let relay = || SenderClass::Relay {
+            domain: "c.test".into(),
+        };
+        let fresh = Some(Duration::from_secs(60));
+        let queued = [
+            (SenderClass::Unbound, 9000, fresh),
+            (relay(), 9000, fresh),
+            (relay(), 100, fresh),
+            (relay(), 9000, fresh),
+        ];
+        let survival = RouteTier::Measured(CapacityTier::Survival);
+        assert_eq!(
+            tier_eligible(survival, &queued, &rules),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            tier_eligible(RouteTier::Unknown, &queued, &rules),
+            [true, true, true, false]
+        );
+        assert_eq!(
+            tier_eligible(RouteTier::Measured(CapacityTier::Severe), &queued, &rules),
+            [true; 4]
+        );
+        // Nothing held: no probe is needed, and none is taken.
+        assert_eq!(
+            tier_eligible(RouteTier::Unknown, &queued[..1], &rules),
+            [true]
+        );
+    }
 
     /// Codex P2 on #737: a queued item's Band 2 envelope and size come
     /// from its first bytes and its metadata; a body that would not even
