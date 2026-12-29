@@ -108,7 +108,10 @@ pub(super) async fn do_broadcast_listen(a: &Args) -> Result<u8, String> {
                     std::fs::write(Path::new(out).join(&fp), &item.data)
                         .map_err(|e| format!("{out}/{fp}: {e}"))?;
                     got += 1;
-                    log("broadcast", &format!("rebuilt {fp} size={}", item.data.len()));
+                    log(
+                        "broadcast",
+                        &format!("rebuilt {fp} size={}", item.data.len()),
+                    );
                 }
                 Ok(None) => return Err("broadcast port closed".to_string()),
                 Err(e) => return Err(format!("broadcast port: {e}")),

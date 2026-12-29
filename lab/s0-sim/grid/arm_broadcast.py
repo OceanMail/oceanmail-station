@@ -100,7 +100,7 @@ class Ctl:
 
 
 def run(a):
-    run_id = "broadcast-%s-s%d" % (a.profile, a.seed)
+    run_id = "broadcast-%s-r%d-s%d" % (a.profile, a.repairs, a.seed)
     run_dir = os.path.join("/tmp/s0runs", run_id)
     shutil.rmtree(run_dir, ignore_errors=True)
     os.makedirs(run_dir)

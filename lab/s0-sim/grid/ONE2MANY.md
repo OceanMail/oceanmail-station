@@ -145,6 +145,39 @@ Recommendations (simulator evidence only):
 - **Grid status:** a short signed status as one KISS broadcast message, or as a station message on MFSK if only listening Stations need it. A status longer than one frame goes as OCP FEC. Send it at announced times, because neither KISS broadcast nor `CQFRAME` waits for a clear channel.
 - **Emergency:** an addressed session to a Station known to be in range when there is one, because only a session gives a receipt. One-to-many, use OCP FEC, not plain messages. FEC was the only broadcast that got 2 KiB through at 0 dB. Precede it with a `CQFRAME` and repeat it while no receipt arrives.
 
+## 8. OCP broadcast send from the Station binary (station #840)
+
+The `fec` rows above counted shards; the OCP encoder was not run. #840 sends the real thing: `oceanmail-ocp broadcast-send` (lab mode only, `OCEANMAIL_LAB_MODE=1`) sets `MYCALL`, then per pass one `CQFRAME STA 2300` on the control port and the item's OCP FEC frames (ocp-draft §10.3) as KISS `0x00` frames on the broadcast port. The first pass sends the K originals, then `--repairs` repair frames. Each later pass sends repair indices that no earlier pass used, below the repair window W (§10.5), and wraps to repair index 0 once all W have gone. Each listener runs `oceanmail-ocp broadcast-listen` on its Mercury's broadcast port and writes the item it rebuilds, checked against its fingerprint.
+
+```sh
+sudo -E python3 lab/s0-sim/grid/arm_broadcast.py --ocp-bin target/release/oceanmail-ocp \
+    --profile tier01 --seed 1 --out results/broadcast-tier01-s1.json
+python3 lab/s0-sim/grid/arm_broadcast.py --table results
+```
+
+`arm_broadcast.py` uses the stations of section 1: A sends; B (`LISTEN ON`), C (`LISTEN OFF`) and D (`LISTEN ON`, `MONITOR ON`) listen. The item is 2 KiB (2048 random bytes, seeded), T = 104, so K = 20 and W = 992. When the channel is quiet and a listener lacks the item, A sends the next pass (`--start-pass`), up to `--max-passes`. A listener's `heard_cq` says whether its Mercury reported A's `CQFRAME`. Measured 2026-12-29, Mercury v1.9.27 (`2433fa0d`), one run at a time under `nice -n -15`. Rows, discarded runs included: `broadcast-840-2026-12-29.jsonl`. **SIMULATOR results only, never on-air evidence:**
+
+20 originals and 10 repairs in the first pass (`--repairs 10`):
+
+| Level (SIMULATOR) | Runs | Listeners that rebuilt it | After pass 1 / 2 / 3+ | CQFRAME heard | A's airtime, s: min / max |
+|---|---|---|---|---|---|
+| good | 3 | 9 of 9 | 9 / 0 / 0 | 9 of 9 | 118 / 118 |
+| moderate | 3 | 9 of 9 | 9 / 0 / 0 | 9 of 9 | 118 / 118 |
+| poor | 3 | 9 of 9 | 9 / 0 / 0 | 9 of 9 | 118 / 118 |
+| tier01 | 3 | 9 of 9 | 9 / 0 / 0 | 9 of 9 | 118 / 118 |
+
+To make the later passes do the work, tier01 again with 2 repairs a pass (`--repairs 2 --max-passes 6`):
+
+| Level (SIMULATOR) | Runs | Listeners that rebuilt it | After pass 1 / 2 / 3+ | CQFRAME heard | A's airtime, s: min / max |
+|---|---|---|---|---|---|
+| tier01 | 3 | 7 of 9 | 3 / 1 / 3 | 9 of 9 | 110 / 144 |
+
+What the runs show:
+- **Every listener rebuilt the 2 KiB item in one pass at every level**, with 30 frames and 118 s of A's airtime, as the counted `fec` row in section 4 predicted (115 s). Each listener had it 84 to 118 s after the pass began, after 20 to 30 of its frames.
+- **Later passes carry new indices that complete a listener.** With 2 repairs a pass at tier01, four listeners finished only after pass 2 to 6: a repeated index would have been a duplicate and changed nothing (§10.4 rule 6). In one run (seed 3) B and C still lacked the item after 6 passes, 32 frames: at 0 dB a listener misses many frames, and 2 repairs a pass is far less than the 10 of the first table. The pass policy (how many repairs per pass) is the band's, and out of scope here (§10.5).
+- **Every listener heard the `CQFRAME`**, C with `LISTEN OFF` included, so a pass names its sender first.
+- **5 runs were discarded** (`late_blocks` > 0: poor seed 3 and tier01 seed 1 twice each, and tier01 2-repair seed 1 once) and run again. They are in the rows file, marked `discard`.
+
 ## Anders's questions
 
 ### 1. Addressed calls in turn against one broadcast
