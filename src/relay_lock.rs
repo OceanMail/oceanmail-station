@@ -16,8 +16,8 @@
 //! never waits, and neither does mail for this boat's own people: only
 //! carried mail is asked about at all.
 //!
-//! The lock is a config value (`oceanmail-ocp station --relay-lock`),
-//! which no user page changes. The staffing is a setting in the Station
+//! The lock is a config value (`OCEANMAIL_RELAY_LOCK`, read by
+//! `oceanmail-ocp station`), which no user page changes. The staffing is a setting in the Station
 //! state database, `Unattended` until someone sets it, with who set it and
 //! when. A tap is kept there too, by the item's queue entry, so one tap
 //! covers that item with all its retries, also after a restart.
@@ -38,7 +38,7 @@ pub enum Lock {
 }
 
 impl Lock {
-    /// `on` or `off`, as `--relay-lock` takes it.
+    /// `on` or `off`, as `OCEANMAIL_RELAY_LOCK` takes it.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "on" => Some(Lock::On),

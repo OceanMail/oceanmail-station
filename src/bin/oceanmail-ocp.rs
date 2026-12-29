@@ -793,15 +793,78 @@ fn relay_lock_setting(value: Option<std::ffi::OsString>, lab: bool) -> Result<Lo
     }
 }
 
+/// The relay lock for one look at a queue (station #868, ADR-031), when
+/// it can hold anything: `None` when the lock is off or someone is aboard
+/// (every item goes). Fail-closed: no Station database, one that can't be
+/// opened, or a staffing setting that can't be read count as Unattended.
+struct RelayCheck {
+    lock: Lock,
+    staffing: Staffing,
+    store: Option<RelayStore>,
+}
+
+impl RelayCheck {
+    fn open(gate: &RelayGate) -> Option<Self> {
+        if gate.lock == Lock::Off {
+            return None;
+        }
+        let store = gate.db.as_deref().and_then(|db| {
+            RelayStore::open(db)
+                .map_err(|e| log("station", &format!("relay lock: {}: {e}", db.display())))
+                .ok()
+        });
+        let staffing = match store.as_ref().map(RelayStore::staffing) {
+            Some(Ok(s)) => s,
+            Some(Err(e)) => {
+                log("station", &format!("relay lock: staffing: {e}; unattended"));
+                Staffing::Unattended
+            }
+            None => Staffing::Unattended,
+        };
+        if relay_lock::may_relay(gate.lock, staffing, relay_lock::Path::Radio, false) {
+            return None;
+        }
+        Some(RelayCheck {
+            lock: gate.lock,
+            staffing,
+            store,
+        })
+    }
+
+    /// Whether the item `name` queued in `dir` for `peer` may go by radio
+    /// now: mail from this Station's own accounts always may; carried mail
+    /// once it is tapped. An item whose sender can't be read, or whose tap
+    /// can't be read, is carried and untapped.
+    fn may_go(&self, policy: &DeliveryPolicy, peer: &str, dir: &Path, name: &str) -> bool {
+        let own = match queued_envelope(&dir.join(name)) {
+            Ok((envelope, _)) => matches!(policy.sender_class(envelope), SenderClass::Local { .. }),
+            Err(e) => {
+                log("station", &format!("relay lock: {peer}: {e}"));
+                false
+            }
+        };
+        if own {
+            return true;
+        }
+        let tapped = match self.store.as_ref().map(|s| s.tapped(peer, name)) {
+            Some(Ok(t)) => t,
+            Some(Err(e)) => {
+                log("station", &format!("relay lock: {peer} {name}: {e}"));
+                false
+            }
+            None => false,
+        };
+        relay_lock::may_relay(self.lock, self.staffing, relay_lock::Path::Radio, tapped)
+    }
+}
+
 /// The relay lock's choice among the items queued for `peer` (station
 /// #868, ADR-031): of `names` (the whole queue in `dir`, oldest first), at
-/// most [`MAX_BATCH`] that may go by radio now. With the lock on and
-/// nobody aboard (Unattended), mail this Station carries for another one
-/// waits until someone taps it; mail from this Station's own accounts
-/// always goes. A held item is recorded as waiting and stays queued: its
-/// custody and retries don't change. Fail-closed: an item whose sender
-/// can't be read, a staffing setting or a tap that can't be read, or no
-/// Station database at all, all count as Unattended and untapped.
+/// most [`MAX_BATCH`] that may go by radio now ([`RelayCheck::may_go`]).
+/// With the lock on and nobody aboard (Unattended), mail this Station
+/// carries for another one waits until someone taps it; mail from this
+/// Station's own accounts always goes. A held item is recorded as waiting
+/// and stays queued: its custody and retries don't change.
 fn relay_admit(
     gate: &RelayGate,
     policy: &DeliveryPolicy,
@@ -809,28 +872,10 @@ fn relay_admit(
     dir: &Path,
     mut names: Vec<String>,
 ) -> Vec<String> {
-    use relay_lock::Path as Link;
-    if gate.lock == Lock::Off {
+    let Some(mut check) = RelayCheck::open(gate) else {
         names.truncate(MAX_BATCH);
         return names;
-    }
-    let mut store = gate.db.as_deref().and_then(|db| {
-        RelayStore::open(db)
-            .map_err(|e| log("station", &format!("relay lock: {}: {e}", db.display())))
-            .ok()
-    });
-    let staffing = match store.as_ref().map(RelayStore::staffing) {
-        Some(Ok(s)) => s,
-        Some(Err(e)) => {
-            log("station", &format!("relay lock: staffing: {e}; unattended"));
-            Staffing::Unattended
-        }
-        None => Staffing::Unattended,
     };
-    if relay_lock::may_relay(gate.lock, staffing, Link::Radio, false) {
-        names.truncate(MAX_BATCH);
-        return names;
-    }
     let now = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -844,27 +889,11 @@ fn relay_admit(
         if kept.len() == MAX_BATCH {
             break;
         }
-        let own = match queued_envelope(&dir.join(&name)) {
-            Ok((envelope, _)) => matches!(policy.sender_class(envelope), SenderClass::Local { .. }),
-            Err(e) => {
-                log("station", &format!("relay lock: {peer}: {e}"));
-                false
-            }
-        };
-        let tapped = !own
-            && match store.as_ref().map(|s| s.tapped(peer, &name)) {
-                Some(Ok(t)) => t,
-                Some(Err(e)) => {
-                    log("station", &format!("relay lock: {peer} {name}: {e}"));
-                    false
-                }
-                None => false,
-            };
-        if own || relay_lock::may_relay(gate.lock, staffing, Link::Radio, tapped) {
+        if check.may_go(policy, peer, dir, &name) {
             kept.push(name);
             continue;
         }
-        if let Some(s) = store.as_mut() {
+        if let Some(s) = check.store.as_mut() {
             if let Err(e) = s.hold(peer, &name, now) {
                 log("station", &format!("relay lock: {peer} {name}: {e}"));
             }
@@ -2452,15 +2481,25 @@ impl Spool {
         v
     }
 
+    /// Whether anything queued for `peer` may go by radio now: the call
+    /// loop places a call for it. Station #868: what the relay lock holds
+    /// doesn't count, so held carried mail alone never dials the peer
+    /// (Tyrol on #870); a pull that is due still does.
     fn has_mail(&self, peer: &str) -> bool {
-        fs::read_dir(self.out(peer))
+        let dir = self.out(peer);
+        let mut names = fs::read_dir(&dir)
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok())
-            .any(|e| {
+            .filter(|e| {
                 e.file_type().map(|t| t.is_file()).unwrap_or(false)
                     && !e.file_name().to_string_lossy().starts_with('.')
             })
+            .map(|e| e.file_name().to_string_lossy().into_owned());
+        match RelayCheck::open(&self.relay) {
+            None => names.next().is_some(),
+            Some(check) => names.any(|n| check.may_go(&self.policy, peer, &dir, &n)),
+        }
     }
 
     /// Station #123: what `deliver_pending` did with an item when it did

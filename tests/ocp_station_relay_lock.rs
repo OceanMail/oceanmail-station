@@ -229,3 +229,57 @@ fn lab_mode_runs_with_the_lock_off() {
     );
     wait_sent(&a_root, "peerb", "2000-carried", &a, &b);
 }
+
+/// Tyrol on #870: carried mail that waits for a tap is no reason to call.
+/// With only such mail queued, the Station places no call at all, so it
+/// keys nothing for an empty session; after the tap it calls and the item
+/// goes.
+#[test]
+fn held_mail_alone_places_no_call() {
+    let [port_a, port_b] = mercury_pair();
+    let a_root = temp_root("idle-a");
+    let b_root = temp_root("idle-b");
+    fs::create_dir_all(a_root.join("spool").join("out").join("peerb")).unwrap();
+    queue(
+        &a_root,
+        "peerb",
+        "2000-carried",
+        "carol@c.test",
+        "bob@b.test",
+    );
+    let b = spawn(
+        &b_root,
+        "peerb",
+        "b.test",
+        "testa",
+        port_b,
+        Some("on"),
+        false,
+    );
+    let a = spawn(
+        &a_root,
+        "testa",
+        "a.test",
+        "peerb",
+        port_a,
+        Some("on"),
+        true,
+    );
+    assert!(
+        a.wait_log("relay lock: on (", Duration::from_secs(10)),
+        "{}",
+        a.log()
+    );
+    // Several polls (one a second) with nothing that may go.
+    thread::sleep(Duration::from_secs(5));
+    let log = a.log();
+    assert!(!log.contains("session usage: placed call"), "{log}");
+    assert!(!log.contains("CONNECTED"), "{log}");
+    assert!(queued(&a_root, "peerb", "2000-carried"));
+
+    RelayStore::open(&a_root.join("station.db"))
+        .unwrap()
+        .tap("peerb", "2000-carried", "skipper", now())
+        .unwrap();
+    wait_sent(&a_root, "peerb", "2000-carried", &a, &b);
+}

@@ -399,6 +399,9 @@ fn the_hook_is_refused_outside_lab_mode() {
         .args(["--poll-s", "1", "--pull-s", "0", "--stop-grace-s", "2"])
         .args(["--sendmail", "/bin/false", "--peer-auth", "require"])
         .env_remove("OCEANMAIL_LAB_MODE")
+        // Outside lab mode the relay lock is on (station #868), and m1 is
+        // carried mail; this test is about the hook, so the lock is off.
+        .env("OCEANMAIL_RELAY_LOCK", "off")
         .owns_root(&root)
         .spawn();
     assert!(tnc.wait_line("LISTEN ON", Duration::from_secs(20)));
