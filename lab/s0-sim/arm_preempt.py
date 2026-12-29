@@ -4,6 +4,7 @@
 
     arm_preempt.py --ocp-bin BIN --profile P --seed S --out FILE
                    [--max-version 0.2|0.3] [--preempt-at SECONDS] [--item-kb N]
+    arm_preempt.py --table RESULTS_DIR     (the README table, per level)
 
 Two `oceanmail-ocp station` processes in lab mode (OCEANMAIL_LAB_MODE=1),
 one per simulated Mercury: n0 (the caller) has one mail item queued for n1
@@ -254,7 +255,46 @@ def run(a):
     return result
 
 
+def table(results_dir):
+    """Markdown table of the preempt rows in `results_dir`, per level. Rows
+    with late_blocks > 0 are left out and counted (SIM-5)."""
+    rows, dropped = {}, []
+    for path in sorted(glob.glob(os.path.join(results_dir, "*.json"))):
+        try:
+            with open(path) as f:
+                r = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(r, dict) or r.get("schema") != SCHEMA:
+            continue
+        if r.get("late_blocks") or not r.get("ok"):
+            dropped.append(r.get("run_id", path))
+            continue
+        rows.setdefault(r["profile"], []).append(r)
+    out = ["| Level (SIMULATOR) | Runs | Claim to DISCONNECTED, s: min / median / max | "
+           "Item whole before DISCONNECTED | Resumed from a stored offset | Delivered twice |",
+           "|---|---|---|---|---|---|"]
+    order = [p for p in ("good", "moderate", "poor", "tier01") if p in rows] + sorted(set(rows) - {
+        "good", "moderate", "poor", "tier01"})
+    for prof in order:
+        rs = rows[prof]
+        t = sorted(r["claim_to_disconnected_s"] for r in rs)
+        whole = sum(1 for r in rs if r.get("delivered_by_preempted_session"))
+        resumed = sum(1 for r in rs if str(r.get("resume", "")).startswith("from stored offset"))
+        twice = sum(1 for r in rs if r.get("deliveries", 0) > 1)
+        out.append("| %s | %d | %.0f / %.0f / %.0f | %d | %d | %d |" % (
+            prof, len(rs), t[0], t[len(t) // 2] if len(t) % 2 else (t[len(t) // 2 - 1] + t[len(t) // 2]) / 2,
+            t[-1], whole, resumed, twice))
+    if dropped:
+        out.append("")
+        out.append("Left out (late_blocks > 0, SIM-5, or the run failed): %s." % ", ".join(sorted(dropped)))
+    return "\n".join(out)
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--table":
+        print(table(sys.argv[2]))
+        return 0
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ocp-bin", required=True, help="the Rust oceanmail-ocp binary")
     p.add_argument("--profile", default="good", choices=sorted(s0lib.PROFILES))
