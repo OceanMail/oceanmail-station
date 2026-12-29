@@ -309,24 +309,31 @@ for its envelope. Each item's scope is its sender's Station account
 (Primary's D6 ruling): a sender in a local mail domain is a `Group::Local`
 scope per account (lowercase); any other sender is `Group::Relay`, one
 scope per sending domain; a null sender or an unreadable envelope goes to
-one `Unbound` local scope. An item's cost is an estimate, its size at
-`OCEANMAIL_BAND2_ESTIMATE_BPS` (1000 bit/s), capped at the budget so an
-item bigger than a whole call still goes, alone, when its scope is due.
+one `Unbound` local scope. An item's cost is its size at the route's
+rate, capped at the budget so an item bigger than a whole call still
+goes, alone, when its scope is due. The rate is measured (slice 4,
+station #805, `src/ocp_throughput.rs`) once a placed call to that peer
+has handed items over: item bytes sent over the time from the `items`
+phase until the peer's CUSTODY came back, taken together over the last
+`OCEANMAIL_TIER_WINDOW_SAMPLES` (5) calls, capped at 10 Mbit/s, saved in
+`ocp_route_throughput` before it is used. Until then, or if the samples
+can't be read back, it is the estimate, `OCEANMAIL_BAND2_ESTIMATE_BPS`
+(1000 bit/s); a lost sample falls back to the estimate, never to a free
+cost.
 Items not picked stay queued for the next call (no second queue). A failed
 save offers nothing that call; the session still pulls. Sessions the link
 answers offer their queue oldest first, as before: they hold no lease.
-Process tests: `tests/ocp_station_band2.rs`. Still to come (slices 4 and 5
-of the brief): measured throughput in place of the estimate (#805), and
-`DurableRepairs`, which needs a receipt recorder first (#16).
+Process tests: `tests/ocp_station_band2.rs` and
+`tests/ocp_station_band2_measured.rs`. Still to come (slice 5 of the
+brief): `DurableRepairs`, which needs a receipt recorder first (#16).
 
 Remaining follow-on work, with the open issues. The trackers #7, #19 and
 #21 were closed into these on 2026-12-28; the wiring brief (#182) is
 [on #21](https://github.com/OceanMail/oceanmail-station/issues/21#issuecomment-7895048985).
-- Slice 4: Band 2 costs from measured throughput in place of the size
-  estimate (#805).
 - Capacity-tier eligibility in the daemon, with ADR-007's survival relay
-  rule, from that measurement (#817, after #805). Today `capacity_tier`
-  runs only in the harness, from scripted throughput (#178).
+  rule, from the measured throughput (#817). The daemon measures each
+  route's throughput for Band 2 costs (#805) but does not classify it into
+  tiers yet; the harness models tiers from scripted throughput (#178).
 - Slice 5: repair events (`DurableRepairs`) in the daemon. They need the
   Wharf receipt recorder first (#16).
 - What may interrupt a running session, and the cut and resume that

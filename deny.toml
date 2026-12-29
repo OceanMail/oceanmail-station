@@ -43,6 +43,9 @@ allow = [
 exceptions = [
     # Owner-approved per-crate licence exceptions (ADR-028 rule 7), e.g.
     # { allow = ["Unicode-3.0"], crate = "unicode-ident" },  # owner, <date>, <link>
+    # Fuzz tests only (ocp/fuzz), never shipped. Owner Q85, 2026-12-29,
+    # OceanMail/oceanmail-project#182. A new version needs a fresh look.
+    { allow = ["NCSA"], crate = "libfuzzer-sys@0.4.13" },
 ]
 
 [licenses.private]
