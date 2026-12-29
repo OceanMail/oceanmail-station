@@ -534,3 +534,42 @@ fn a_stop_without_the_claim_disconnects() {
     );
     assert_eq!(hang_up(&tnc, Duration::from_secs(1)), None, "{err}");
 }
+
+/// Review of #852 (Cally, item 2): a claim set while a teardown that
+/// already sent `DISCONNECT` (drain 0, here an unknown peer refused) waits
+/// for `DISCONNECTED` cuts that wait with `ABORT`. Mercury may be sending
+/// its whole buffer then, which is the #690 case.
+#[test]
+fn a_claim_during_the_wait_for_disconnected_aborts() {
+    let tnc = FakeTnc::setup().hold_disconnect().start();
+    let root = root("heldwait", tnc.port, false);
+    let s = spawn(&root, tnc.port, false);
+    assert!(tnc.wait_line("LISTEN ON", Duration::from_secs(20)));
+    let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
+    ctl.write_all(b"CONNECTED stranger testa 2300\r").unwrap();
+    assert_eq!(
+        hang_up(&tnc, Duration::from_secs(10)).as_deref(),
+        Some("DISCONNECT"),
+        "an unknown peer refused with DISCONNECT\n{}",
+        s.log()
+    );
+    // Held: no DISCONNECTED comes, and nothing else is sent.
+    assert_eq!(hang_up(&tnc, Duration::from_secs(1)), None, "{}", s.log());
+    let t0 = Instant::now();
+    kill(&s, "-USR1");
+    assert_eq!(
+        hang_up(&tnc, Duration::from_secs(5)).as_deref(),
+        Some("ABORT"),
+        "the claim cuts the wait with ABORT\n{}",
+        s.log()
+    );
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(
+        s.wait_log(
+            "radio claim: the wait for DISCONNECTED is cut: ABORT",
+            Duration::from_secs(5)
+        ),
+        "{}",
+        s.log()
+    );
+}

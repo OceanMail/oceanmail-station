@@ -657,12 +657,13 @@ impl Control {
             .await;
     }
 
-    /// [`Control::drain_and_disconnect`], ending the link with `how`. After
-    /// an `ABORT` with no `DISCONNECTED` in [`HANGUP_WAIT`], `ABORT` is sent
-    /// once more (Mercury: a second `ABORT` stops its own `DISCONNECT`
-    /// frames) and waited for up to [`ABORT_AGAIN_WAIT`] (station #849).
+    /// [`Control::drain_and_disconnect`], ending the link with `how`. The
+    /// wait for `DISCONNECTED` is [`HANGUP_WAIT`] either way. After an
+    /// `ABORT` with no `DISCONNECTED` in [`ABORT_RETRY_AFTER`], `ABORT` is
+    /// sent once more, inside Mercury's "ABORT again" window, so that it
+    /// stops our `DISCONNECT` frame at once (station #849).
     pub async fn drain_and_hang_up(&mut self, drain_limit: Duration, how: Hangup) {
-        self.drain_and_hang_up_within(drain_limit, how, HANGUP_WAIT)
+        self.drain_and_hang_up_within(drain_limit, how, ABORT_RETRY_AFTER, HANGUP_WAIT)
             .await;
     }
 
@@ -670,6 +671,7 @@ impl Control {
         &mut self,
         drain_limit: Duration,
         how: Hangup,
+        retry_after: Duration,
         wait: Duration,
     ) {
         let t0 = Instant::now();
@@ -685,24 +687,36 @@ impl Control {
             sleep(Duration::from_millis(500)).await;
         }
         let drained_at = t0.elapsed();
+        let mut sent = 0;
         if !self.disconnected() {
+            let asked = Instant::now();
             let _ = self.send(how.command()).await;
-            self.wait_disconnected(wait).await;
-            if how == Hangup::Abort && !self.disconnected() {
-                eprintln!(
-                    "[ocp tnc {}] teardown: no DISCONNECTED after ABORT: ABORT again",
-                    ts()
-                );
-                let _ = self.send(how.command()).await;
-                self.wait_disconnected(ABORT_AGAIN_WAIT).await;
+            sent = 1;
+            if how == Hangup::Abort {
+                self.wait_disconnected(retry_after.min(wait)).await;
+                if !self.disconnected() && asked.elapsed() < wait {
+                    eprintln!(
+                        "[ocp tnc {}] teardown: no DISCONNECTED {:.1}s after ABORT: ABORT again",
+                        ts(),
+                        asked.elapsed().as_secs_f64()
+                    );
+                    let _ = self.send(how.command()).await;
+                    sent = 2;
+                }
             }
+            self.wait_disconnected(wait.saturating_sub(asked.elapsed()))
+                .await;
         }
+        let command = match sent {
+            0 => "none sent".to_string(),
+            1 => how.command().to_string(),
+            n => format!("{} x{n}", how.command()),
+        };
         eprintln!(
-            "[ocp tnc {}] teardown: drain {:.1}s, disconnected after {:.1}s ({})",
+            "[ocp tnc {}] teardown: drain {:.1}s, disconnected after {:.1}s ({command})",
             ts(),
             drained_at.as_secs_f64(),
             t0.elapsed().as_secs_f64(),
-            how.command()
         );
     }
 }
@@ -729,12 +743,22 @@ impl Hangup {
     }
 }
 
-/// How long a teardown waits for `DISCONNECTED` after its `DISCONNECT` or
-/// `ABORT`.
+/// How long a teardown waits for `DISCONNECTED` after its first
+/// `DISCONNECT` or `ABORT`, in all.
 pub const HANGUP_WAIT: Duration = Duration::from_secs(180);
 
-/// How long a teardown waits after its second `ABORT`.
-pub const ABORT_AGAIN_WAIT: Duration = Duration::from_secs(5);
+/// When a teardown sends its second `ABORT`, with no `DISCONNECTED` yet.
+/// Mercury v1.9.27 reads an `ABORT` as "ABORT again: our DISCONNECT stops
+/// now" only within `ABORT_AGAIN_MS` (30 s, `datalink_arq/arq.c`) of the
+/// one that left our `DISCONNECT` frame on the air; later, it is a fresh
+/// `ABORT` and the frame plays out. Mercury writes `DISCONNECTED` before it
+/// touches the keydown, so a silence this long means it is not answering,
+/// and waiting longer buys nothing.
+pub const ABORT_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// Mercury's `ABORT_AGAIN_MS` at the S0 pin (v1.9.27).
+const MERCURY_ABORT_AGAIN: Duration = Duration::from_secs(30);
+const _: () = assert!(ABORT_RETRY_AFTER.as_millis() < MERCURY_ABORT_AGAIN.as_millis());
 
 async fn read_control(
     mut r: OwnedReadHalf,
@@ -2262,38 +2286,69 @@ mod tests {
         );
     }
 
-    /// Station #849: no `DISCONNECTED` after an `ABORT`: one more `ABORT`,
-    /// then the teardown gives up after [`ABORT_AGAIN_WAIT`]. A
-    /// `DISCONNECT` that goes unanswered is not sent again.
+    /// A fake Station TNC that answers nothing and returns each command it
+    /// read with the time it read it, once the client hangs up.
+    async fn fake_silent() -> (u16, tokio::task::JoinHandle<Vec<(Instant, String)>>) {
+        let (ctl_l, data_l) = fake_tnc_ports().await;
+        let port = ctl_l.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ctl_l.accept().await.unwrap();
+            let (_data, _) = data_l.accept().await.unwrap();
+            let mut control = tokio::io::BufReader::new(c);
+            let mut log = Vec::new();
+            loop {
+                let mut line = Vec::new();
+                let n = tokio::io::AsyncBufReadExt::read_until(&mut control, b'\r', &mut line)
+                    .await
+                    .unwrap_or(0);
+                if n == 0 {
+                    return log;
+                }
+                let cmd = String::from_utf8_lossy(&line)
+                    .trim_end_matches('\r')
+                    .to_string();
+                log.push((Instant::now(), cmd));
+            }
+        });
+        (port, fake)
+    }
+
+    /// Station #849, review of #852: no `DISCONNECTED` after an `ABORT`:
+    /// one more `ABORT` after `retry_after`, inside Mercury's 30 s "ABORT
+    /// again" window, and the whole wait is still `wait`. A `DISCONNECT`
+    /// that goes unanswered is not sent again.
     #[tokio::test]
     async fn an_unanswered_abort_is_sent_once_more() {
+        assert!(ABORT_RETRY_AFTER < MERCURY_ABORT_AGAIN);
+        assert!(ABORT_RETRY_AFTER < HANGUP_WAIT);
+        let (retry_after, wait) = (Duration::from_millis(300), Duration::from_secs(1));
         for (how, sent) in [(Hangup::Abort, 2), (Hangup::Disconnect, 1)] {
-            let (port, fake) = fake_station(Vec::new()).await;
+            let (port, fake) = fake_silent().await;
             let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
-            let wait = Duration::from_millis(500);
             let t0 = Instant::now();
             tnc.ctl
-                .drain_and_hang_up_within(Duration::ZERO, how, wait)
+                .drain_and_hang_up_within(Duration::ZERO, how, retry_after, wait)
                 .await;
             let took = t0.elapsed();
-            let again = if sent == 2 {
-                ABORT_AGAIN_WAIT
-            } else {
-                Duration::ZERO
-            };
-            assert!(took >= wait + again, "{how:?}: returned early: {took:?}");
+            assert!(took >= wait, "{how:?}: returned early: {took:?}");
             assert!(
-                took < wait + again + Duration::from_secs(1),
+                took < wait + Duration::from_millis(500),
                 "{how:?}: {took:?}"
             );
             drop(tnc);
             let log = fake.await.unwrap();
-            assert_eq!(
-                log.iter().filter(|c| *c == how.command()).count(),
-                sent,
-                "{how:?}: {log:?}"
-            );
+            let at: Vec<Instant> = log
+                .iter()
+                .filter(|(_, c)| c == how.command())
+                .map(|(t, _)| *t)
+                .collect();
+            assert_eq!(at.len(), sent, "{how:?}: {log:?}");
             assert_eq!(log.len(), 2 + sent, "{how:?}: {log:?}");
+            if let [first, second] = at[..] {
+                let gap = second - first;
+                assert!(gap >= retry_after, "{gap:?}");
+                assert!(gap < retry_after + Duration::from_millis(300), "{gap:?}");
+            }
         }
     }
 
