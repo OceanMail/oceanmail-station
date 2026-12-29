@@ -17,7 +17,7 @@
 
 const ROUTES = {
   health: "/api/v1/health",
-  pair: "/api/v1/devices/pair",
+  pair: "/api/v1/devices/pair/browser",
   context: "/api/v1/auth/context",
   accounts: "/api/v1/devices/self/accounts",
   request: "/api/v1/pairing/request",

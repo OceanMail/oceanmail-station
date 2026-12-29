@@ -36,6 +36,7 @@ pub mod ocp_airtime;
 pub mod ocp_live_session;
 pub mod ocp_scheduler;
 pub mod ocp_session_usage;
+pub mod pairing_pake;
 pub mod pairing_screens;
 pub mod pairing_ui;
 pub mod radio_borrow;
@@ -53,6 +54,7 @@ pub mod status_api;
 pub mod status_summary;
 pub mod submission;
 pub mod web_ui;
+pub mod wharf_client;
 
 #[cfg(test)]
 mod loopback_guard_tests {

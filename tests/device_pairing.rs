@@ -184,7 +184,7 @@ fn pair(station: &Station, code: &str, key: &SigningKey, label: &str) -> (u16, V
     request(
         station,
         "POST",
-        "/api/v1/devices/pair",
+        "/api/v1/devices/pair/browser",
         None,
         Some(json!({"code": code, "public_key": public, "label": label})),
     )
@@ -1192,18 +1192,19 @@ fn console_start_prints_a_code_and_the_ca_fingerprint() {
     assert!(code["expires_at_unix"].as_i64().unwrap() > 0);
     assert_eq!(code["ca_sha256"], hexs(&sha2::Sha256::digest(&ca_der)));
 
-    // Only the code's SHA-256 is stored, by this console.
-    let (stored_hash, created_by): (String, String) = rusqlite::Connection::open(&state_db)
+    // Only the code's SPAKE2 scalar is stored (station #782), by this console.
+    let (stored_w, created_by): (String, String) = rusqlite::Connection::open(&state_db)
         .unwrap()
         .query_row(
-            "SELECT code_sha256, created_by FROM device_pairing_codes WHERE pairing_id = ?1",
+            "SELECT code_w, created_by FROM device_pairing_codes WHERE pairing_id = ?1",
             [code["pairing_id"].as_str().unwrap()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
+    use oceanmail_station::pairing_pake as pake;
     assert_eq!(
-        stored_hash,
-        hexs(&sha2::Sha256::digest(normalized.as_bytes()))
+        stored_w,
+        hexs(&pake::scalar_be(&pake::code_scalar(&normalized)))
     );
     assert_eq!(created_by, "station-console");
     assert!(!std::fs::read(&state_db)
