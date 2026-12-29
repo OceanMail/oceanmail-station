@@ -220,7 +220,7 @@ public <64 hex>
 not_after <unix seconds>
 ```
 
-- `<station>.secret` is our own secret half, written first, mode 0600. On Unix one that group or others can read (any of the bits `0o077`) is refused, and the error names the file and the `chmod 600` that fixes it (`secret_file_mode_is_checked`). The secret never appears in logs, errors or `Debug` output (`secret_never_in_debug_or_errors`).
+- `<station>.secret` is our own secret half, written first, mode 0600. On Unix one that group or others can read (any of the bits `0o077`) is refused, and the error names the file and the `chmod 600 -- '<path>'` that fixes it, quoted for a POSIX shell so that a space, a single quote or a leading `-` in the path is safe; a path that is not UTF-8 gets no command (`secret_file_mode_is_checked`, `the_suggested_chmod_names_exactly_the_file`, station #865). The secret never appears in logs, errors or `Debug` output (`secret_never_in_debug_or_errors`).
 - `<station>.pub` is our published half. Every other `*.pub` in the directory is a peer's published key.
 - `key_id` is `lab-` and the first 8 bytes of SHA-256 over the public key, in hex. A file whose `key_id` does not match its key, whose name does not match its `station`, or that does not parse fails startup (`bad_peer_files_are_errors`). Station names are letters, digits, `-` and `_` (`station_names_are_file_safe`).
 - `not_after` is one week after the key was made. An expired peer key counts as unknown: the session ends with `ERROR 6` (`peers_are_found_and_expiry_is_checked`, `v0_3_unknown_or_expired_peer_key`).

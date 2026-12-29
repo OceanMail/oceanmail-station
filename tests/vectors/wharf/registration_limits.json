@@ -1,0 +1,288 @@
+{
+  "contract": "docs/STATION_WHARF_CONTRACT.md sections 1 and 2 (limits); values from oceanmail-server main at 23e0141: stations/limit.rs, stations/store.rs, accounts/names.rs",
+  "steps": [
+    {
+      "name": "an upper-case call sign is a Station name, lowercased (ADR-011)",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "WDX1234",
+          "csr_pem": "<csr:key1>"
+        }
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "registration_id": "<uuid as reg1>",
+          "poll_token": "<token as reg1_poll>",
+          "status": "pending",
+          "csr_sha256": "<hex64>",
+          "server_ca_sha256": "<hex64>",
+          "server_ca_pem": "<pem:ca>"
+        }
+      }
+    },
+    {
+      "name": "the Wharf keeps the call sign in lower case",
+      "request": {
+        "method": "GET",
+        "path": "/v0/stations/registrations/{reg1}",
+        "bearer": "{reg1_poll}"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "id": "{reg1}",
+          "call_sign": "wdx1234",
+          "status": "pending"
+        }
+      }
+    },
+    {
+      "name": "a four-letter ship call with no digit is a Station name",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "wkrp",
+          "csr_pem": "<csr:key2>"
+        }
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "registration_id": "<uuid>",
+          "poll_token": "<token>",
+          "status": "pending",
+          "csr_sha256": "<hex64>",
+          "server_ca_sha256": "<hex64>",
+          "server_ca_pem": "<pem:ca>"
+        }
+      }
+    },
+    {
+      "name": "an interim Grid name is a Station name",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "seabird-k7mn",
+          "csr_pem": "<csr:key3>"
+        }
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "registration_id": "<uuid>",
+          "poll_token": "<token>",
+          "status": "pending",
+          "csr_sha256": "<hex64>",
+          "server_ca_sha256": "<hex64>",
+          "server_ca_pem": "<pem:ca>"
+        }
+      }
+    },
+    {
+      "name": "a name with a digit and a '-' that is neither a call sign nor a Grid name is refused",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "boat-1",
+          "csr_pem": "<csr:key4>"
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "name": "a reserved name is refused, though it has the shape of a ship call",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "ship",
+          "csr_pem": "<csr:key4>"
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "name": "two separators in a row are refused",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "sea--bird-k7mn",
+          "csr_pem": "<csr:key4>"
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "name": "a CSR over 8 KiB is refused",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "wdx5678",
+          "csr_pem": "<csr:key4><pad:8192>"
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "name": "a CSR under 8 KiB with white space around it is taken",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "wdx5678",
+          "csr_pem": "<csr:key5><pad:100>"
+        }
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "registration_id": "<uuid>",
+          "poll_token": "<token>",
+          "status": "pending",
+          "csr_sha256": "<hex64>",
+          "server_ca_sha256": "<hex64>",
+          "server_ca_pem": "<pem:ca>"
+        }
+      }
+    },
+    {
+      "name": "the ninth request from this address",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "wdx9012",
+          "csr_pem": "<csr:key6>"
+        }
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "registration_id": "<uuid>",
+          "poll_token": "<token>",
+          "status": "pending",
+          "csr_sha256": "<hex64>",
+          "server_ca_sha256": "<hex64>",
+          "server_ca_pem": "<pem:ca>"
+        }
+      }
+    },
+    {
+      "name": "the tenth request from this address",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "wdx3456",
+          "csr_pem": "<csr:key7>"
+        }
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "registration_id": "<uuid>",
+          "poll_token": "<token>",
+          "status": "pending",
+          "csr_sha256": "<hex64>",
+          "server_ca_sha256": "<hex64>",
+          "server_ca_pem": "<pem:ca>"
+        }
+      }
+    },
+    {
+      "name": "the eleventh request in the hour is rate limited, with the wait",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "wdx7890",
+          "csr_pem": "<csr:key8>"
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "retry-after": "3600"
+        },
+        "body": {
+          "error": "<text>"
+        }
+      }
+    },
+    {
+      "operator": "advance_hours",
+      "hours": 1
+    },
+    {
+      "name": "an hour later the address may register again",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "wdx7890",
+          "csr_pem": "<csr:key8>"
+        }
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "registration_id": "<uuid>",
+          "poll_token": "<token>",
+          "status": "pending",
+          "csr_sha256": "<hex64>",
+          "server_ca_sha256": "<hex64>",
+          "server_ca_pem": "<pem:ca>"
+        }
+      }
+    },
+    {
+      "setup": "pending_registrations",
+      "count": 1000
+    },
+    {
+      "name": "with 1000 requests pending the Wharf takes no more",
+      "request": {
+        "method": "POST",
+        "path": "/v0/stations/registrations",
+        "body": {
+          "call_sign": "wdx2345",
+          "csr_pem": "<csr:key9>"
+        }
+      },
+      "response": {
+        "status": 503,
+        "body": {
+          "error": "<text>"
+        }
+      }
+    }
+  ]
+}
