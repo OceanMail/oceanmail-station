@@ -224,7 +224,7 @@ use oceanmail_station::ocp_scheduler::{
     band2_item, check_store, CallGate, CallOutcome, OcpScheduler, SenderClass, StoreCheck,
 };
 use oceanmail_station::ocp_session_usage::{
-    Direction, Moved, SessionUsage, SessionUsageLog, Side as UsageSide,
+    Direction, Moved, Preempted, SessionUsage, SessionUsageLog, Side as UsageSide,
 };
 use oceanmail_station::ocp_throughput::{sample_of_call, MeasuredRates, Rate};
 use oceanmail_station::station_policy::StationPolicy;
@@ -5186,7 +5186,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         };
                         let (ended, tx) = ended;
                         let mut spent = Spent::with_tx(placed, tx);
-                        spent.moved = moved;
+                        spent.ran = moved;
                         if let Some(over) = lease.as_ref().and_then(|l| l.overrun(spent.took)) {
                             log(
                                 "station",
@@ -5569,7 +5569,7 @@ async fn answer(
     let started = Instant::now();
     let (r, tx, moved) = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
     let mut spent = Spent::with_tx(started, tx);
-    spent.moved = moved;
+    spent.ran = moved;
     if r.is_ok() {
         spool.deliver_pending(store).await;
     }
@@ -5586,7 +5586,7 @@ async fn answer_link(
     peer: &str,
     last_call: &mut HashMap<String, std::time::Instant>,
     stop: &Stop,
-) -> (Result<(), ()>, Tx, Option<Moved>) {
+) -> (Result<(), ()>, Tx, Option<Ran>) {
     let mut stop = stop.clone();
     let ptt = link_meter(t);
     let mut moved = None;
@@ -5616,6 +5616,7 @@ async fn answer_link(
         };
         let mut signals = stop.session_signals(t.ctl.signals());
         let live = show_session(spool, UsageSide::Answered, &t.ctl, &mut signals);
+        let backlog = t.ctl.tx_backlog();
         let data = match t.data() {
             Ok(d) => d,
             Err(e) => {
@@ -5642,17 +5643,21 @@ async fn answer_link(
         let (rep, outbound) =
             Outbox::respond_with_items(Some(&outbox), &rcfg, inbox, signals, r, w).await;
         drop(live);
-        if let SessionEnd::Preempted { phase } = &rep.end {
-            log("station", &preempted_line("answer", peer, phase));
+        let preempted = preempted_at_claim(&rep.end, &backlog);
+        if let (SessionEnd::Preempted { phase }, Some(p)) = (&rep.end, &preempted) {
+            log("station", &preempted_line("answer", peer, phase, p));
         }
         // Station #788: whose mail the session moved, read before the
         // hand-off can take received items out of the store.
-        moved = Some(spool.moved(
-            store,
-            &outbound,
-            &rep.item_bytes_sent_by_fp,
-            &rep.item_bytes_received_by_fp,
-        ));
+        moved = Some(Ran {
+            moved: spool.moved(
+                store,
+                &outbound,
+                &rep.item_bytes_sent_by_fp,
+                &rep.item_bytes_received_by_fp,
+            ),
+            preempted,
+        });
         adm.finish("answered", admission_commits(rep.version, &rep.peer_auth));
         record_answer(spool, &rep);
         spool.note_givers(peer, &rep.custody_given);
@@ -5676,9 +5681,32 @@ async fn answer_link(
 }
 
 /// The log line for a session the radio claim ended (station #688): `what`
-/// is `call` (placed) or `answer`.
-fn preempted_line(what: &str, peer: &str, phase: &str) -> String {
-    format!("{what} {peer}: preempted by the scheduler in phase {phase} (emergency)")
+/// is `call` (placed) or `answer`. It ends with Mercury's backlog at the
+/// claim, `tnc_buffered=N` or `tnc_buffered=unknown` (station #850).
+fn preempted_line(what: &str, peer: &str, phase: &str, at_claim: &Preempted) -> String {
+    format!(
+        "{what} {peer}: preempted by the scheduler in phase {phase} (emergency), {}",
+        at_claim.log_field()
+    )
+}
+
+/// For a session the radio claim ended, Mercury's last `BUFFER` (station
+/// #850): the bytes it still held to send. It is read as the session ends
+/// on the claim, before the teardown: a moment after the claim, so a
+/// `BUFFER` line Mercury sent in between is the one given. `None` for any
+/// other end.
+fn preempted_at_claim(end: &SessionEnd, backlog: &tnc::TxBacklog) -> Option<Preempted> {
+    matches!(end, SessionEnd::Preempted { .. }).then(|| Preempted {
+        tnc_buffered: backlog.bytes(),
+    })
+}
+
+/// What a session that ran leaves for its usage row: the bytes it moved
+/// (station #788) and, if the radio claim ended it, the TNC's backlog at
+/// the claim (station #850).
+struct Ran {
+    moved: Moved,
+    preempted: Option<Preempted>,
 }
 
 /// Show the session `signals` are for in the status API while the returned
@@ -5971,9 +5999,10 @@ struct Spent {
     took: Duration,
     ended_unix_ms: i64,
     tx: Tx,
-    /// What the session moved, per account (station #788); `None` when no
-    /// session ran (a failed dial, a refused caller).
-    moved: Option<Moved>,
+    /// What the session moved, per account (station #788), and its preempt
+    /// (station #850); `None` when no session ran (a failed dial, a refused
+    /// caller).
+    ran: Option<Ran>,
 }
 
 /// A reading of our TX time, and the same figure per UTC day it was keyed
@@ -6001,7 +6030,7 @@ impl Spent {
             took: started.elapsed(),
             ended_unix_ms: now_unix_ms(),
             tx,
-            moved: None,
+            ran: None,
         }
     }
 
@@ -6119,7 +6148,7 @@ fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
     // Station #788: the session itself, with the bytes it moved per
     // account, charged the same airtime. Counting only: a failed save is
     // logged and nothing is refused.
-    if let Some(moved) = spent.moved {
+    if let Some(Ran { moved, preempted }) = spent.ran {
         let side = match kind {
             Airtime::Placed => UsageSide::Placed,
             Airtime::Answered => UsageSide::Answered,
@@ -6131,6 +6160,7 @@ fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
             airtime: cost.duration(),
             airtime_measured: matches!(cost, AirtimeCost::Measured(_)),
             moved,
+            preempted,
         };
         match m.sessions.record(&usage) {
             Ok(id) => log(
@@ -6225,7 +6255,7 @@ async fn call_peer(
     t: &mut tnc::StationTnc,
     stop: &Stop,
     band2: Option<Band2Turn<'_>>,
-) -> (u8, CallOutcome, Option<Moved>, Option<ThroughputSample>) {
+) -> (u8, CallOutcome, Option<Ran>, Option<ThroughputSample>) {
     let (names, items) = match select_queue(spool, peer, cfg.band, band2) {
         Ok(q) => q,
         Err(e) => {
@@ -6239,6 +6269,7 @@ async fn call_peer(
     }
     let mut signals = stop.session_signals(t.ctl.signals());
     let live = show_session(spool, UsageSide::Placed, &t.ctl, &mut signals);
+    let backlog = t.ctl.tx_backlog();
     let Ok(data) = t.data() else {
         return (2, CallOutcome::Local, None, None);
     };
@@ -6260,8 +6291,9 @@ async fn call_peer(
         }
     };
     drop(live);
-    if let SessionEnd::Preempted { phase } = &rep.end {
-        log("station", &preempted_line("call", peer, phase));
+    let preempted = preempted_at_claim(&rep.end, &backlog);
+    if let (SessionEnd::Preempted { phase }, Some(p)) = (&rep.end, &preempted) {
+        log("station", &preempted_line("call", peer, phase, p));
     }
     // Station #788: whose mail the session moved, read before the
     // hand-off can take received items out of the store.
@@ -6292,9 +6324,46 @@ async fn call_peer(
     (
         send_exit(&rep),
         CallOutcome::of_session(&rep),
-        Some(moved),
+        Some(Ran { moved, preempted }),
         sample_of_call(&rep),
     )
+}
+
+#[cfg(test)]
+mod preempted_line_tests {
+    use super::*;
+
+    /// Station #850: the preempted line ends with Mercury's backlog at the
+    /// claim, or `unknown` when it sent no `BUFFER` on this link.
+    #[test]
+    fn the_preempted_line_gives_the_backlog_or_unknown() {
+        let known = Preempted {
+            tnc_buffered: Some(16_671),
+        };
+        assert_eq!(
+            preempted_line("call", "peerb", "custody", &known),
+            "call peerb: preempted by the scheduler in phase custody (emergency), \
+             tnc_buffered=16671"
+        );
+        let unknown = Preempted { tnc_buffered: None };
+        assert_eq!(
+            preempted_line("answer", "peerb", "items", &unknown),
+            "answer peerb: preempted by the scheduler in phase items (emergency), \
+             tnc_buffered=unknown"
+        );
+    }
+
+    /// Only a preempted session gets a backlog: any other end has none, so
+    /// its usage row says not preempted.
+    #[test]
+    fn only_a_preempted_end_reads_the_backlog() {
+        let ctl_less = tnc::TxBacklog::default();
+        assert_eq!(
+            preempted_at_claim(&SessionEnd::Preempted { phase: "items" }, &ctl_less),
+            Some(Preempted { tnc_buffered: None })
+        );
+        assert_eq!(preempted_at_claim(&SessionEnd::Complete, &ctl_less), None);
+    }
 }
 
 #[cfg(test)]
