@@ -334,6 +334,20 @@ is the fallback for peers not listed, and
 as the domain list allows any sender.
 Default: any address outside this Station's own domains.
 .TP
+.BI \-\-omail-lab-keys " DIR"
+Lab mode only.
+Open inbound OMail objects with this Station's keys in
+.I DIR
+and hold their messages in
+.IR SPOOL /objects.
+Without it an offered OMail object is refused, and the sender keeps it.
+An OMail object never goes to Postfix.
+.TP
+.BI \-\-omail-wharf " NAME"
+The key in
+.B \-\-omail-lab-keys
+that may sign mail from anyone.
+.TP
 .BI \-\-state-db " PATH"
 The Station state database
 .RI ( /var/lib/oceanmail-station/station.db
