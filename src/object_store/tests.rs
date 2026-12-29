@@ -40,6 +40,7 @@ impl Lab {
             Some("wharf".into()),
         )
         .unwrap()
+        .with_mailboxes(&self.mailboxes())
     }
 
     fn seal(&self, signer: &str, to: &str, obj: &MailObject) -> Vec<u8> {
@@ -107,6 +108,7 @@ fn a_good_object_is_unpacked() {
             from: "joe@bddy.oceanmail.fyi".into(),
             // The Cc line repeats the To recipient in capitals.
             rcpts: rcpts(&["clark@kslw.oceanmail.fyi", "herman@example.com"]),
+            rfc_message_id: None,
             message: MSG.to_vec(),
         }
     );
@@ -299,6 +301,7 @@ fn a_message_is_held_once_for_each_recipient() {
             created: v.created,
             from: v.from.clone(),
             rcpts: clark.clone(),
+            rfc_message_id: None,
         }
     );
     #[cfg(unix)]
@@ -369,4 +372,267 @@ fn a_recipient_list_too_long_to_hold_is_refused() {
     assert!(matches!(e, Refusal::TooManyRecipients(n) if n > MAX_HEADER_BYTES as usize));
     assert!(!e.retry());
     assert!(e.to_string().contains("too many recipients"));
+}
+
+// ------------------------------------------------------------ delivery (#659)
+
+impl Lab {
+    fn mailboxes(&self) -> PathBuf {
+        self.root.join("mailboxes")
+    }
+
+    fn evidence(&self) -> PathBuf {
+        self.root.join("object-delivered.jsonl")
+    }
+
+    fn records(&self) -> Vec<serde_json::Value> {
+        fs::read_to_string(self.evidence())
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// The files in `account`'s Maildir `sub` directory.
+    fn maildir(&self, account: &str, sub: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.mailboxes().join(account).join(sub))
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// Hold a message with id byte `id` for `to` as object `fp`.
+    fn held(&self, store: &ObjectStore, fp: &str, id: u8, to: &[&str]) -> Verified {
+        let mut m = mail();
+        m.inner.msg_id.random = [id; 16];
+        m.inner.rfc_message_id = Some(format!("<m{id}@bddy>"));
+        let v = store.verify(&self.seal("bddy", "kslw", &m)).unwrap();
+        store.hold(fp, &v, &rcpts(to)).unwrap();
+        v
+    }
+}
+
+fn pass(lab: &Lab, store: &ObjectStore) -> Delivered {
+    store.deliver(&lab.evidence(), &|_| true).unwrap()
+}
+
+#[test]
+fn each_recipient_gets_the_message_once_and_a_record() {
+    let lab = Lab::new();
+    let store = lab.store();
+    let v = lab.held(
+        &store,
+        "aa",
+        1,
+        &["clark@kslw.oceanmail.fyi", "Lois@kslw.oceanmail.fyi"],
+    );
+    let done = pass(&lab, &store);
+    assert_eq!(done.written, 2);
+    assert_eq!(done.finished, 1);
+    assert_eq!(done.records["delivered"], 2);
+    for account in ["clark", "lois"] {
+        let new = lab.maildir(account, "new");
+        assert_eq!(new.len(), 1, "{account}");
+        assert!(new[0].starts_with("omail-aa-"));
+        let path = lab.mailboxes().join(account).join("new").join(&new[0]);
+        assert_eq!(fs::read(&path).unwrap(), MSG);
+        assert!(lab.maildir(account, "tmp").is_empty());
+        assert!(lab.mailboxes().join(account).join("cur").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+        }
+    }
+    let recs = lab.records();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0]["fp"], "aa");
+    assert_eq!(recs[0]["msg_id"], v.msg_id);
+    assert_eq!(recs[0]["message_id"], "<m1@bddy>");
+    assert_eq!(recs[0]["rcpt"], "clark@kslw.oceanmail.fyi");
+    assert_eq!(recs[0]["mailbox"], "clark");
+    assert_eq!(recs[0]["outcome"], "delivered");
+    assert!(recs[0]["at"].as_u64().unwrap() > 1_700_000_000);
+    assert_eq!(recs[1]["mailbox"], "lois");
+    // The held file is gone, so another pass does nothing.
+    assert!(store.list().unwrap().is_empty());
+    assert_eq!(pass(&lab, &store), Delivered::default());
+    assert_eq!(lab.records().len(), 2);
+}
+
+/// AC 1: a crash at any step between two recipients, or between one's
+/// mailbox write and its record, delivers neither twice nor zero times.
+#[test]
+fn a_crash_at_any_step_delivers_each_once() {
+    let to = ["clark@kslw.oceanmail.fyi", "lois@kslw.oceanmail.fyi"];
+    // Each step of the pass, in order: (step, how many times seen before).
+    let steps = [
+        (Step::InMailbox, 0),
+        (Step::Recorded, 0),
+        (Step::InMailbox, 1),
+        (Step::Recorded, 1),
+    ];
+    for (at, nth) in steps {
+        let lab = Lab::new();
+        let store = lab.store();
+        lab.held(&store, "aa", 1, &to);
+        let mut seen = 0;
+        let crashed = store.deliver_with(&lab.evidence(), &|_| true, &mut |s| {
+            if s == at {
+                seen += 1;
+                if seen > nth {
+                    return Err(io::Error::other("crash"));
+                }
+            }
+            Ok(())
+        });
+        assert!(crashed.is_err(), "{at:?} {nth}");
+        // A new process: a new store on the same directories.
+        let store = lab.store();
+        pass(&lab, &store);
+        assert!(store.list().unwrap().is_empty(), "{at:?} {nth}");
+        for account in ["clark", "lois"] {
+            assert_eq!(
+                lab.maildir(account, "new").len(),
+                1,
+                "{at:?} {nth} {account}"
+            );
+        }
+        let recs = lab.records();
+        assert_eq!(recs.len(), 2, "{at:?} {nth}: one record a recipient");
+        assert!(recs.iter().all(|r| r["outcome"] == "delivered"));
+    }
+}
+
+/// A message read before the pass after a crash has moved to `cur/` with
+/// flags; it is not written again.
+#[test]
+fn a_message_a_reader_has_seen_is_not_written_again() {
+    let lab = Lab::new();
+    let store = lab.store();
+    lab.held(&store, "aa", 1, &["clark@kslw.oceanmail.fyi"]);
+    let crashed = store.deliver_with(&lab.evidence(), &|_| true, &mut |s| match s {
+        Step::InMailbox => Err(io::Error::other("crash")),
+        Step::Recorded => Ok(()),
+    });
+    assert!(crashed.is_err());
+    assert!(
+        lab.records().is_empty(),
+        "no record claims more than happened"
+    );
+    let dir = lab.mailboxes().join("clark");
+    let name = lab.maildir("clark", "new").remove(0);
+    fs::rename(
+        dir.join("new").join(&name),
+        dir.join("cur").join(format!("{name}:2,S")),
+    )
+    .unwrap();
+    let done = pass(&lab, &store);
+    assert_eq!((done.written, done.records["delivered"]), (0, 1));
+    assert!(lab.maildir("clark", "new").is_empty());
+    assert_eq!(lab.maildir("clark", "cur").len(), 1);
+}
+
+/// The Wharf's copy of a message held after the first was delivered (so
+/// `hold` no longer sees it) is a duplicate for the recipient who has it,
+/// and delivered to one who does not.
+#[test]
+fn the_same_message_again_is_a_duplicate_for_who_has_it() {
+    let lab = Lab::new();
+    let store = lab.store();
+    lab.held(&store, "aa", 1, &["clark@kslw.oceanmail.fyi"]);
+    pass(&lab, &store);
+    lab.held(
+        &store,
+        "bb",
+        1,
+        &["Clark@kslw.oceanmail.fyi", "lois@kslw.oceanmail.fyi"],
+    );
+    let done = pass(&lab, &store);
+    assert_eq!(done.records["duplicate"], 1);
+    assert_eq!(done.records["delivered"], 1);
+    assert_eq!(lab.maildir("clark", "new").len(), 1);
+    assert_eq!(lab.maildir("lois", "new").len(), 1);
+    let recs = lab.records();
+    assert_eq!(recs[1]["outcome"], "duplicate");
+    assert_eq!(recs[1]["fp"], "bb");
+    assert_eq!(recs[1]["of_fp"], "aa");
+    assert!(recs[1].get("mailbox").is_none());
+}
+
+#[test]
+fn only_a_ready_message_is_delivered() {
+    let lab = Lab::new();
+    let store = lab.store();
+    lab.held(&store, "aa", 1, &["clark@kslw.oceanmail.fyi"]);
+    lab.held(&store, "bb", 2, &["clark@kslw.oceanmail.fyi"]);
+    let done = store.deliver(&lab.evidence(), &|fp| fp == "bb").unwrap();
+    assert_eq!((done.written, done.finished), (1, 1));
+    let left = store.list().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(read_held(&left[0]).unwrap().0.fp, "aa");
+    assert!(store.deliver(&lab.evidence(), &|_| false).unwrap() == Delivered::default());
+}
+
+#[test]
+fn a_local_part_that_names_no_mailbox_is_set_aside() {
+    for bad in ["../x", ".hidden", "a/b", "", "caf\u{e9}"] {
+        assert!(
+            account(&format!("{bad}@kslw.oceanmail.fyi")).is_err(),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        account("Clark.Kent+news@kslw.oceanmail.fyi").unwrap(),
+        "clark.kent+news"
+    );
+    let lab = Lab::new();
+    let store = lab.store();
+    lab.held(
+        &store,
+        "aa",
+        1,
+        &["../etc@kslw.oceanmail.fyi", "clark@kslw.oceanmail.fyi"],
+    );
+    let done = pass(&lab, &store);
+    assert_eq!(done.records["set_aside"], 1);
+    assert_eq!(done.records["delivered"], 1);
+    let recs = lab.records();
+    assert_eq!(recs[0]["outcome"], "set_aside");
+    assert_eq!(
+        recs[0]["reason"],
+        "no mailbox for the local part \"../etc\""
+    );
+    assert!(!lab.root.join("etc").exists());
+    assert!(store.list().unwrap().is_empty());
+}
+
+/// A torn last line (full disk) is ended before the next record, so only it
+/// is lost; and a file held before #659 has no `rfc_message_id`.
+#[test]
+fn a_torn_line_and_an_old_held_file_are_read() {
+    let lab = Lab::new();
+    let store = lab.store();
+    let v = lab.held(&store, "aa", 1, &["clark@kslw.oceanmail.fyi"]);
+    let path = store.list().unwrap().remove(0);
+    let (mut held, message) = read_held(&path).unwrap();
+    held.rfc_message_id = None;
+    let mut old = serde_json::to_vec(&held).unwrap();
+    assert!(!String::from_utf8_lossy(&old).contains("rfc_message_id"));
+    old.push(b'\n');
+    old.extend_from_slice(&message);
+    fs::write(&path, old).unwrap();
+    fs::write(lab.evidence(), b"{\"fp\":\"zz\",\"rc").unwrap();
+    pass(&lab, &store);
+    let text = fs::read_to_string(lab.evidence()).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(rec["msg_id"], v.msg_id);
+    assert_eq!(rec["outcome"], "delivered");
+    assert!(rec.get("message_id").is_none());
 }

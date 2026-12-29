@@ -372,9 +372,21 @@ Without `--omail-lab-keys`, an offered object is refused with `CUSTODY 2`, as an
 
 `state/objects.jsonl` then gets one record, `held` (with `rcpts`) or `duplicate` (with `held_fp`), and `delivered/<fp>` marks the item done. After a crash between these steps the next pass finds the held file and records it.
 
+6. **Deliver** (station #659, slice 4; ruling R1: a per-account Maildir written by the store). At the end of each delivery pass, each held message whose item is marked done goes into each recipient's Maildir, `MAILBOXES/<account>/new/`, where `MAILBOXES` is `--omail-mailboxes DIR` or `SPOOL/mailboxes` and the account is the recipient's local part in lower case. That is where Dovecot (`mail_location = maildir:MAILBOXES/%n`) and the Station client API are to read it; the packaged Station does not set that up yet, and the files belong to the `oceanmail-ocp` user. The file is written in `tmp/`, synced, renamed into `new/`, and `new/` is synced; directories are mode 0700 and the file 0600. Its name is the same in every pass, `omail-<fp>-<recipient key>`, so a pass after a crash finds a file it wrote before, in `new/` or with a reader's flags in `cur/`, and does not write it again.
+
+Then `state/object-delivered.jsonl` gets one record for that recipient, synced: `fp`, `msg_id`, `message_id` (when the object names one), `rcpt`, `mailbox`, `at` and `outcome`:
+
+| Outcome | When |
+|---|---|
+| `delivered` | The message is in the mailbox. That is all it says: not read, not seen by a person (the rule of OCP-9). |
+| `duplicate` | The recipient already has this `msg_id` from another object (`of_fp`). Nothing is written. This catches a copy that arrives after the first was delivered, when its held file has gone and the hold step can no longer see it. |
+| `set_aside` | The local part can name no Maildir (empty, over 64 bytes, a leading dot, or a character outside `a-z 0-9 . _ + -`), with that `reason`. Nothing is written. |
+
+Once every recipient of a held file has a record, the held file goes, and with it the item's count against the inbound limits. A crash, or an I/O error, between two recipients or between one's mailbox write and its record, leaves the rest to the next pass: each recipient gets the message once and one record. The Status API shows `delivered` as its own trail step, `delivered_to_station_mailbox`, never as `handed_to_postfix` ([Station status API](STATION_STATUS_API.md)). A Maildir is made for any account the delivery policy accepts; the Station does not yet check that the account exists. A reader that deletes the message between a crash and the next pass gets it again, the one case where the store writes it twice.
+
 - **Duplicates** go by `msg_id` and recipient. The Wharf's copy of a message is another object with another fingerprint. A recipient who has the message already does not get it again; one who has not does, because a Bcc copy names only its own recipient and can reach the same boat as the `To` copy.
-- **`held` is not delivery.** The message is in no mailbox until slice 4 (#659) puts it there, and nothing shows it to anyone yet. Custody is unchanged: `CUSTODY 0` still means that the item as received is in `SPOOL/in`. So [inbound spool limits](#inbound-spool-limits) still count it, for the peers that sent it, while its held file is there, `delivered/<fp>` or not; a duplicate, with no held file, no longer counts.
-- **Evidence.** Unit tests in `object_store/tests.rs` and in `oceanmail-ocp.rs` (`omail_objects`, through `deliver_pending` with a fake `sendmail`). No radio, no simulator run: the lab sender is slice 5 (#660).
+- **`held` is not delivery.** The message is in no mailbox until step 6 puts it there. Custody is unchanged: `CUSTODY 0` still means that the item as received is in `SPOOL/in`. So [inbound spool limits](#inbound-spool-limits) still count it, for the peers that sent it, while its held file is there, `delivered/<fp>` or not; a duplicate, with no held file, no longer counts.
+- **Evidence.** Unit tests in `object_store/tests.rs` (delivery: a fault hook at each step, `a_crash_at_any_step_delivers_each_once`) and in `oceanmail-ocp.rs` (`omail_objects`, through `deliver_pending` with a fake `sendmail`), and the trail in `status_api.rs`. No radio, no simulator run: the lab sender is slice 5 (#660).
 
 ## Measurement (ADR-014 rule 6)
 

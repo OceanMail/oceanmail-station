@@ -10,9 +10,10 @@
 //! [`ObjectStore::verify`] opens a sealed `mail` object and answers who sent
 //! what to whom, or a named [`Refusal`]. The caller applies its delivery
 //! policy to that. [`ObjectStore::hold`] then keeps the message in a file of
-//! its own until a mailbox takes it (slice 4, #659). Nothing here runs
-//! `sendmail`, and nothing here is delivery evidence: a held message is not
-//! in a mailbox yet.
+//! its own until a mailbox takes it, and [`ObjectStore::deliver`] puts it in
+//! each recipient's mailbox (slice 4, #659). Nothing here runs `sendmail`.
+//! A held message is not in a mailbox yet: only a `delivered` record in
+//! `object-delivered.jsonl` says it is.
 //!
 //! **Names.** A lab key file is named after a Station (`bddy`); an object
 //! names Grid names (`bddy.oceanmail.fyi`). All Stations of one Grid share
@@ -36,13 +37,27 @@
 //! `msg_id` (spec §5 "Identity across routes"). A second object is held only
 //! for recipients that no held one names. That happens: a Bcc recipient's
 //! copy names only them, and can reach the same boat as the `To` copy.
+//!
+//! **Mailboxes** (ruling R1 on oceanmail-project#163): one Maildir per
+//! account, written by the store itself, `MAILBOXES/<account>/{tmp,new,cur}`.
+//! The account is the recipient's local part, lowercase. A message gets the
+//! same file name in every pass, `omail-<fp>-<recipient key>`, so a pass
+//! after a crash finds a file it wrote before (in `new/`, or in `cur/` once
+//! a reader has seen it) and does not write it again.
+//!
+//! **Delivery evidence**, `object-delivered.jsonl`: one record a recipient
+//! and held file, written and synced after the mailbox write, with an
+//! outcome of `delivered` (in the mailbox; never "read"), `duplicate` (that
+//! recipient has this `msg_id` from another object) or `set_aside` (with a
+//! reason). The held file goes once each of its recipients has a record.
 
 use crate::ocp::keydir::OmailLabKeys;
 use crate::ocp::omail::{Address, OmailError};
 use crate::ocp::seal::{self, SealError};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -74,6 +89,8 @@ pub struct Verified {
     pub from: String,
     /// The `To` recipient, then the `Cc` recipients, each once.
     pub rcpts: Vec<String>,
+    /// The message's own Message-ID, if the object names one.
+    pub rfc_message_id: Option<String>,
     /// The RFC 5322 message.
     pub message: Vec<u8>,
 }
@@ -146,6 +163,9 @@ pub struct Held {
     pub from: String,
     /// The recipients on this Station it is held for.
     pub rcpts: Vec<String>,
+    /// See [`Verified::rfc_message_id`]. Absent in files held before #659.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rfc_message_id: Option<String>,
 }
 
 /// What [`ObjectStore::hold`] did.
@@ -170,12 +190,16 @@ pub struct ObjectStore {
     keys: OmailLabKeys,
     /// The key name whose objects may carry anyone's mail.
     wharf: Option<String>,
+    /// Where the Maildirs are: `MAILBOXES/<account>`.
+    mailboxes: PathBuf,
 }
 
 impl ObjectStore {
     /// A store in `dir` (made if missing, mode 0700) for the Station whose
     /// Grid name is `name`. `keys` must be that Station's: its key name is
-    /// the first label of `name` ([`key_name`]).
+    /// the first label of `name` ([`key_name`]). The mailboxes are in
+    /// `mailboxes` beside `dir` until [`ObjectStore::with_mailboxes`] says
+    /// otherwise.
     pub fn open(
         dir: &Path,
         name: &str,
@@ -201,7 +225,19 @@ impl ObjectStore {
             name,
             keys,
             wharf,
+            mailboxes: dir.with_file_name("mailboxes"),
         })
+    }
+
+    /// The same store, delivering to the Maildirs under `dir`.
+    pub fn with_mailboxes(mut self, dir: &Path) -> Self {
+        self.mailboxes = dir.to_path_buf();
+        self
+    }
+
+    /// Where the Maildirs are.
+    pub fn mailboxes(&self) -> &Path {
+        &self.mailboxes
     }
 
     /// Our Grid name.
@@ -270,6 +306,7 @@ impl ObjectStore {
             created: inner.created,
             from: text(&inner.from).to_string(),
             rcpts,
+            rfc_message_id: inner.rfc_message_id.clone(),
             message,
         };
         // A held file names some of these recipients, never more, so if the
@@ -369,6 +406,300 @@ impl ObjectStore {
         }
         Ok(fps)
     }
+
+    /// Put each held message whose object `ready` names (by hex
+    /// fingerprint) in each of its recipients' mailboxes, and record what
+    /// happened in `evidence` (`object-delivered.jsonl`). See
+    /// [`ObjectStore::deliver_with`].
+    pub fn deliver(&self, evidence: &Path, ready: &dyn Fn(&str) -> bool) -> io::Result<Delivered> {
+        self.deliver_with(evidence, ready, &mut |_| Ok(()))
+    }
+
+    /// As [`ObjectStore::deliver`], with `fault` called at each [`Step`]: an
+    /// error from it stops the pass there, as a crash would.
+    ///
+    /// The caller says which held files are `ready`: the station delivers a
+    /// message only once its `held` record is written. For each such held
+    /// file, in name order, and each of its recipients without a record for
+    /// that file:
+    /// - a recipient with a `delivered` record for the same `msg_id` (from
+    ///   another object) gets a `duplicate` record and nothing else;
+    /// - a local part that cannot name an account ([`account`]) gets a
+    ///   `set_aside` record with the reason;
+    /// - otherwise the message goes into the Maildir (`tmp/`, synced, then
+    ///   renamed into `new/`, and `new/` synced), and then gets its
+    ///   `delivered` record, synced. A file of that name already in `new/`
+    ///   or `cur/` is not written again.
+    ///
+    /// When every recipient of a held file has a record, the file goes. An
+    /// I/O error stops the pass; the next one goes on where it stopped.
+    pub fn deliver_with(
+        &self,
+        evidence: &Path,
+        ready: &dyn Fn(&str) -> bool,
+        fault: &mut dyn FnMut(Step) -> io::Result<()>,
+    ) -> io::Result<Delivered> {
+        let mut done = Delivered::default();
+        let mut log = None;
+        for path in self.list()? {
+            // The name says the fingerprint, so a file not ready is not read.
+            let named = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.split_once('-'))
+                .map(|(_, fp)| fp);
+            if !named.is_some_and(ready) {
+                continue;
+            }
+            let (held, message) = read_held(&path)?;
+            if !ready(&held.fp) {
+                continue;
+            }
+            let log = match &mut log {
+                Some(log) => log,
+                None => log.insert(EvidenceLog::read(evidence)?),
+            };
+            for rcpt in &held.rcpts {
+                if log.has(&held.fp, rcpt) {
+                    continue;
+                }
+                let mut rec = json!({
+                    "fp": held.fp,
+                    "msg_id": held.msg_id,
+                    "rcpt": rcpt,
+                });
+                if let Some(id) = &held.rfc_message_id {
+                    rec["message_id"] = json!(id);
+                }
+                let outcome = if let Some(of) = log.delivered_by(&held.msg_id, rcpt) {
+                    rec["of_fp"] = json!(of);
+                    "duplicate"
+                } else {
+                    match account(rcpt) {
+                        Err(why) => {
+                            rec["reason"] = json!(why);
+                            "set_aside"
+                        }
+                        Ok(name) => {
+                            let maildir = self.mailboxes.join(&name);
+                            rec["mailbox"] = json!(name);
+                            let file = format!("omail-{}-{}", held.fp, rcpt_key(rcpt));
+                            if !in_maildir(&maildir, &file)? {
+                                write_maildir(&maildir, &file, &message)?;
+                                done.written += 1;
+                            }
+                            fault(Step::InMailbox)?;
+                            "delivered"
+                        }
+                    }
+                };
+                rec["outcome"] = json!(outcome);
+                rec["at"] = json!(unix_now());
+                log.append(rec)?;
+                *done.records.entry(outcome).or_default() += 1;
+                fault(Step::Recorded)?;
+            }
+            fs::remove_file(&path)?;
+            sync_dir(&self.dir)?;
+            done.finished += 1;
+        }
+        Ok(done)
+    }
+}
+
+/// Where [`ObjectStore::deliver_with`] calls its fault hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The message is in one recipient's mailbox; its record is not written.
+    InMailbox,
+    /// One recipient's record is written and synced.
+    Recorded,
+}
+
+/// What one [`ObjectStore::deliver`] pass did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Delivered {
+    /// Records written, by outcome.
+    pub records: BTreeMap<&'static str, usize>,
+    /// Mailbox files written. A file found from an earlier pass is not
+    /// counted.
+    pub written: usize,
+    /// Held files finished and removed.
+    pub finished: usize,
+}
+
+/// The account a local recipient's mail goes to: its local part,
+/// lowercase. Refused, with the reason on record, when the local part could
+/// not name a Maildir safely: empty, over 64 bytes, starting with a dot, or
+/// with a character outside `a-z 0-9 . _ + -`.
+pub fn account(rcpt: &str) -> Result<String, String> {
+    let local = rcpt.rsplit_once('@').map_or(rcpt, |(l, _)| l);
+    let name = local.to_ascii_lowercase();
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._+-".contains(&b));
+    if ok {
+        Ok(name)
+    } else {
+        Err(format!("no mailbox for the local part {local:?}"))
+    }
+}
+
+/// The recipient's part of a mailbox file name.
+fn rcpt_key(rcpt: &str) -> String {
+    hex(&Sha256::digest(rcpt.to_ascii_lowercase().as_bytes())[..8])
+}
+
+/// Is `file` in the Maildir already: in `new/`, or in `cur/` with or
+/// without the flags a reader adds (`:2,S`)?
+fn in_maildir(maildir: &Path, file: &str) -> io::Result<bool> {
+    if maildir.join("new").join(file).exists() {
+        return Ok(true);
+    }
+    let flagged = format!("{file}:");
+    match fs::read_dir(maildir.join("cur")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                if name == file || name.starts_with(&flagged) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Write `message` into the Maildir as `new/<file>`: whole and synced, or
+/// not at all. The Maildir is made if missing, its directories mode 0700.
+fn write_maildir(maildir: &Path, file: &str, message: &[u8]) -> io::Result<()> {
+    for sub in ["tmp", "new", "cur"] {
+        private_dir(&maildir.join(sub))?;
+    }
+    let tmp = maildir.join("tmp").join(file);
+    let written = private_file(&tmp).and_then(|mut f| {
+        f.write_all(message)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, maildir.join("new").join(file))?;
+    sync_dir(&maildir.join("new"))
+}
+
+/// What `object-delivered.jsonl` already says, and appends to it.
+struct EvidenceLog {
+    path: PathBuf,
+    /// (fp, recipient) with a record of any outcome.
+    recorded: BTreeSet<(String, String)>,
+    /// (msg_id, recipient) delivered, and by which fp.
+    delivered: BTreeMap<(String, String), String>,
+}
+
+impl EvidenceLog {
+    /// Read the log. A line that is not a record (a torn last line after a
+    /// full disk) is skipped.
+    fn read(path: &Path) -> io::Result<Self> {
+        let mut log = EvidenceLog {
+            path: path.to_path_buf(),
+            recorded: BTreeSet::new(),
+            delivered: BTreeMap::new(),
+        };
+        let text = match fs::read(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(log),
+            Err(e) => return Err(e),
+        };
+        for line in text.split(|b| *b == b'\n') {
+            if let Ok(rec) = serde_json::from_slice::<serde_json::Value>(line) {
+                log.note(&rec);
+            }
+        }
+        Ok(log)
+    }
+
+    fn note(&mut self, rec: &serde_json::Value) {
+        let field = |k: &str| rec.get(k).and_then(|v| v.as_str());
+        let (Some(fp), Some(rcpt), Some(outcome)) = (field("fp"), field("rcpt"), field("outcome"))
+        else {
+            return;
+        };
+        let rcpt = rcpt.to_ascii_lowercase();
+        self.recorded.insert((fp.to_string(), rcpt.clone()));
+        if let (Some(msg_id), "delivered") = (field("msg_id"), outcome) {
+            self.delivered
+                .entry((msg_id.to_string(), rcpt))
+                .or_insert_with(|| fp.to_string());
+        }
+    }
+
+    fn has(&self, fp: &str, rcpt: &str) -> bool {
+        self.recorded
+            .contains(&(fp.to_string(), rcpt.to_ascii_lowercase()))
+    }
+
+    fn delivered_by(&self, msg_id: &str, rcpt: &str) -> Option<&str> {
+        self.delivered
+            .get(&(msg_id.to_string(), rcpt.to_ascii_lowercase()))
+            .map(String::as_str)
+    }
+
+    /// Append `rec` as one line and sync it. A torn line left by an earlier
+    /// failed append is ended first, so only that line is unreadable.
+    fn append(&mut self, rec: serde_json::Value) -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        let len = f.metadata()?.len();
+        let mut line = Vec::new();
+        if len > 0 {
+            use std::io::{Seek, SeekFrom};
+            let mut last = [0u8];
+            f.seek(SeekFrom::Start(len - 1))?;
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                line.push(b'\n');
+            }
+        }
+        serde_json::to_writer(&mut line, &rec)?;
+        line.push(b'\n');
+        f.write_all(&line)?;
+        f.sync_all()?;
+        self.note(&rec);
+        Ok(())
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Make `dir` if missing, mode 0700.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    match fs::metadata(dir) {
+        Ok(m) if m.is_dir() => return Ok(()),
+        _ => {}
+    }
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
 }
 
 /// Read a held file back: who it is for, and the message.
@@ -395,6 +726,7 @@ impl Held {
             created: mail.created,
             from: mail.from.clone(),
             rcpts,
+            rfc_message_id: mail.rfc_message_id.clone(),
         }
     }
 }
