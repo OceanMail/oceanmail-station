@@ -554,7 +554,15 @@ fn the_system_lookup_finds_real_accounts_only() {
 /// in counts alone, for the store and at submission.
 #[test]
 fn every_account_table_names_an_account() {
-    for table in ACCOUNT_TABLES {
+    // A literal list, so dropping a table from ACCOUNT_TABLES fails here.
+    let tables = [
+        "account_sender_grants",
+        "device_account_grants",
+        "account_departures",
+        "observed_submission_accounts",
+    ];
+    assert_eq!(ACCOUNT_TABLES, tables);
+    for table in tables {
         let (root, db) = temp_db();
         let connection = Connection::open(&db).unwrap();
         initialize_sending_grant_schema(&connection).unwrap();
