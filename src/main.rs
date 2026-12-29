@@ -139,20 +139,27 @@ async fn main() -> Result<(), AnyError> {
         }
     }
 
+    // Station #725 and #804: which addresses are accounts here, for the
+    // recipient check and the sender grants: the mail domain in
+    // station.conf (OCEANMAIL_STATION_CONF, default /etc/oceanmail/station.conf).
+    let conf = env::var("OCEANMAIL_STATION_CONF")
+        .unwrap_or_else(|_| "/etc/oceanmail/station.conf".to_string());
+    let local_domains: std::collections::BTreeSet<String> = std::fs::read_to_string(&conf)
+        .ok()
+        .map(|text| oceanmail_station::submission::submission_local_domains(&text))
+        .unwrap_or_default();
+    if local_domains.is_empty() {
+        eprintln!(
+            "sender grants: off: no mail_domain in {conf}, so an account's own address \
+             cannot be told apart; the senders API stores none and none is honoured"
+        );
+    }
+
     // ADR-013 §5: Postfix policy service recording the SMTP AUTH account of
     // each submitted message. Unix socket, Postfix uid only; always DUNNO.
     if let Some(value) = env::var_os("OCEANMAIL_SUBMISSION_POLICY_SOCKET") {
         let allowed_uid = oceanmail_station::submission::postfix_uid()?;
         let listener = oceanmail_station::submission::bind_policy_socket(&PathBuf::from(value))?;
-        // Station #725: which recipients are accounts here, for the
-        // recipient check: the mail domain in station.conf
-        // (OCEANMAIL_STATION_CONF, default /etc/oceanmail/station.conf).
-        let conf = env::var("OCEANMAIL_STATION_CONF")
-            .unwrap_or_else(|_| "/etc/oceanmail/station.conf".to_string());
-        let local_domains: std::collections::BTreeSet<String> = std::fs::read_to_string(&conf)
-            .ok()
-            .map(|text| oceanmail_station::submission::submission_local_domains(&text))
-            .unwrap_or_default();
         if local_domains.is_empty() {
             eprintln!(
                 "submission policy: no mail_domain in {conf}: recipients who have left this \
@@ -168,7 +175,7 @@ async fn main() -> Result<(), AnyError> {
             listener,
             allowed_uid,
             db_path.clone(),
-            local_domains,
+            local_domains.clone(),
         ));
     }
 
@@ -209,6 +216,7 @@ async fn main() -> Result<(), AnyError> {
     };
     // Read-only: the status API reads the OCP spool records, never writes.
     let ocp_state_dir = oceanmail_station::status_api::ocp_state_dir_from_env();
+    let sender_local_domains = std::sync::Arc::new(local_domains);
     let authenticated_router = |auth: LabAuth| {
         build_auth_router(auth.clone())
             .merge(build_account_grant_router(AccountGrantState::new(
@@ -229,6 +237,8 @@ async fn main() -> Result<(), AnyError> {
             .merge(build_sending_grant_router(SendingGrantState {
                 auth: auth.clone(),
                 db_path: db_path.clone(),
+                local_domains: sender_local_domains.clone(),
+                system_account: oceanmail_station::sending_grants::system_account,
             }))
             .merge(build_device_router(DeviceApiState {
                 auth,
