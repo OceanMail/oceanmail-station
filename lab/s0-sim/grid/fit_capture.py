@@ -4,8 +4,10 @@ runs with 2 senders and no retry. MODEL input, not a Mercury result.
 
     fit_capture.py results/mercury-hidden-rerun.jsonl results/mercury-hidden-827.jsonl
 
-Pass only files of runs at GRID_SPEED 0.4 or slower; runs with late
-blocks are skipped. For each CAPTURE from 0.10 to 0.50 it runs the model's
+Runs with late blocks are skipped, and so are runs whose `grid_speed` is
+faster than 0.4. The #777 reruns (`mercury-*-rerun.jsonl`) went at 0.4
+but carry no `grid_speed`; a row without it counts, so pass only files of
+runs at 0.4 or slower. For each CAPTURE from 0.10 to 0.50 it runs the model's
 hidden test (2 senders, 20 messages, 0 retries, 200 seeds) per profile and
 prints its mean delivered share and the chi-square against Mercury's
 pooled share. The best fit has the least chi-square; values within 1 of it
@@ -23,13 +25,19 @@ def main():
     for path in sys.argv[1:]:
         for line in open(path):
             d = json.loads(line)
-            if d.get("senders") == 2 and d.get("retries") == 0 and d["late_blocks"] == 0:
-                runs[d["tag"]] = d
+            if d.get("senders") != 2 or d.get("retries") != 0 or d["late_blocks"] != 0:
+                continue
+            if d.get("grid_speed") is not None and d["grid_speed"] > 0.4:
+                print("skipped %s: GRID_SPEED %s" % (d["tag"], d["grid_speed"]), file=sys.stderr)
+                continue
+            runs[d["tag"]] = d
     obs = {}
     for p in ["good", "poor"]:
         rs = [d for d in runs.values() if d["profile"] == p]
         ok = sum(d["delivered_with_receipt"] for d in rs)
         n = sum(d["messages"] for d in rs)
+        if n == 0 or ok in (0, n):
+            sys.exit("cannot fit %s: %d of %d delivered (the fit needs some delivered and some lost)" % (p, ok, n))
         obs[p] = (ok, n)
         print(json.dumps({"MERCURY": True, "profile": p, "runs": len(rs), "delivered": ok, "messages": n}))
     fits = []
