@@ -633,6 +633,12 @@ impl Receiver {
         self.partials.len()
     }
 
+    /// Whether a partial item for `key` is held now (station #839: the
+    /// broadcast listener keeps its age records to these).
+    pub fn holds(&self, key: &ItemKey) -> bool {
+        self.partials.contains_key(key)
+    }
+
     /// Drop the partial item for `key`, if any; true if one was held. The
     /// durable shard store ([`crate::fec_store`]) uses this to expire and
     /// evict on its own terms.

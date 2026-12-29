@@ -168,6 +168,12 @@ makes SMTP AUTH required for every SMTP client, on the submission port
   `permit_sasl_authenticated, reject`: no `permit_mynetworks`.
 - A login sends only as itself (`login@DOMAIN` or `login+tag@DOMAIN`):
   `reject_sender_login_mismatch` with `/etc/postfix/oceanmail-sender-logins`.
+  The one exception is an address an admin granted that login on this
+  Station, such as the vessel or a role address (station #770,
+  `PUT /api/v1/accounts/{account_id}/senders`). The Station's policy service
+  runs first in `smtpd_sender_restrictions` (`policy_context=oceanmail-sender`)
+  and answers `OK` for such a sender. Anything else falls through to the
+  login check, also while the Station service is down.
 - The Station's policy service records the login of each message at end of
   data (`OCEANMAIL_SUBMISSION_POLICY_SOCKET`), and the per-account Sent routes
   read that binding. If the Station service is down, mail still flows

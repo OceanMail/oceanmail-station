@@ -310,8 +310,12 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
     assert_eq!(code["ca_sha256"], hexs(&sha2::Sha256::digest(&ca_der)));
 
     let key = SigningKey::from_bytes(&[4; 32]);
-    let (status, dev) = https(&s, &ca, "POST", "/api/v1/devices/pair", None,
+    // Station #782: the old route that took the code is gone for devices.
+    let (status, _) = https(&s, &ca, "POST", "/api/v1/devices/pair", None,
         Some(json!({"code": code["code"], "public_key": hexs(key.verifying_key().as_bytes()), "label": "Crew phone"}))).await.unwrap();
+    assert!(status == 404 || status == 405, "{status}");
+    let (status, dev) =
+        pake_pair(&s, &ca, code["code"].as_str().unwrap(), &key, "Crew phone").await;
     assert_eq!(status, 201);
     let id = dev["device_id"].as_str().unwrap().to_string();
     console_approve(&s, &id, "station_status_read");
@@ -370,6 +374,73 @@ async fn crew_device_pairs_and_reads_status_over_pinned_tls() {
     );
 }
 
+/// Pair `key` by the SPAKE2 exchange (station #782), as a native device
+/// does: the code is never sent, and the CA bound is the one this client
+/// was given, never the hash the Station answers with. Checks the Station's
+/// confirmation; returns the finishing status and body.
+async fn pake_pair(
+    s: &Station,
+    ca_pem: &str,
+    code: &str,
+    key: &SigningKey,
+    label: &str,
+) -> (u16, Value) {
+    use oceanmail_station::pairing_pake as pake;
+    use sha2::Digest;
+    let ca: [u8; 32] = sha2::Sha256::digest(pem::parse(ca_pem).unwrap().contents()).into();
+    let normalized = oceanmail_station::devices::normalize_code(code).unwrap();
+    let w = pake::code_scalar(&normalized);
+    let secret = pake::random_scalar();
+    let p_a = pake::share(pake::Role::Device, &secret, &w);
+    let device_key = key.verifying_key().to_bytes();
+    let (status, started) = https(s, ca_pem, "POST", "/api/v1/devices/pair/start", None,
+        Some(json!({"slot": &normalized[..2], "public_key": hexs(&device_key), "label": label, "pA": hexs(&p_a)})))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(started["ca_sha256"], hexs(&ca));
+    assert!(started.get("code").is_none());
+    let unhex32 = |v: &Value| -> [u8; 32] {
+        let v = v.as_str().unwrap();
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&v[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        out
+    };
+    let p_b = unhex32(&started["pB"]);
+    let keys = pake::Exchange {
+        role: pake::Role::Device,
+        secret: &secret,
+        w: &w,
+        device_key: &device_key,
+        ca_sha256: &ca,
+        p_a: &p_a,
+        p_b: &p_b,
+        aad: &pake::aad(started["pairing_id"].as_str().unwrap(), label),
+    }
+    .keys()
+    .unwrap();
+    let (status, paired) = https(
+        s,
+        ca_pem,
+        "POST",
+        "/api/v1/devices/pair/finish",
+        None,
+        Some(json!({"exchange_id": started["exchange_id"], "cA": hexs(&keys.c_a)})),
+    )
+    .await
+    .unwrap();
+    if status == 201 {
+        assert_eq!(
+            unhex32(&paired["cB"]),
+            keys.c_b,
+            "the Station proves the code"
+        );
+    }
+    (status, paired)
+}
+
 /// Pair `key` over TLS with a console code and log it in; returns
 /// (device_id, access token).
 async fn tls_pair_and_login(
@@ -385,10 +456,7 @@ async fn tls_pair_and_login(
         .output()
         .unwrap();
     let code: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let body = json!({"code": code["code"], "public_key": hexs(key.verifying_key().as_bytes()), "label": "d"});
-    let (status, dev) = https(s, ca, "POST", "/api/v1/devices/pair", None, Some(body))
-        .await
-        .unwrap();
+    let (status, dev) = pake_pair(s, ca, code["code"].as_str().unwrap(), key, "d").await;
     assert_eq!(status, 201);
     let id = dev["device_id"].as_str().unwrap().to_string();
     console_approve(s, &id, permission);
@@ -599,8 +667,15 @@ async fn crew_device_on_lan_reaches_no_management_route() {
             .cloned()
             .unwrap()
     };
-    assert_eq!(row(&crew_id)["permissions"], json!(["station_status_read"]));
-    assert_eq!(row(&admin_id)["permissions"], json!(["station_admin"]));
+    // The console approves with the pairing defaults ticked (station #770).
+    assert_eq!(
+        row(&crew_id)["permissions"],
+        json!(["personal_mail", "own_dashboard", "station_status_read"])
+    );
+    assert_eq!(
+        row(&admin_id)["permissions"],
+        json!(["personal_mail", "own_dashboard", "station_admin"])
+    );
     assert_eq!(
         https(&s, &ca, "GET", "/api/v1/devices", Some(&crew), None)
             .await

@@ -26,9 +26,11 @@
 // `keydir`, `mail_item`, `relay_retention` and `store` by station #692, and
 // `session` by station #693.
 pub mod auth;
+pub mod broadcast;
 pub mod fec;
 pub mod fec_store;
 pub mod keydir;
+pub mod live;
 pub mod mail_item;
 pub mod omail;
 pub mod relay_retention;
