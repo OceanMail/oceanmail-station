@@ -19,7 +19,9 @@
 //! ([`ThroughputSample`]), not a modem's nominal rate. A span with no
 //! elapsed time carries no evidence and classifies to nothing: an unknown
 //! link is reported as unknown, never as a normal one. Nothing here
-//! measures a link, keys a radio or is called by the daemon yet.
+//! measures a link or keys a radio. The daemon makes [`ThroughputSample`]s
+//! for Band 2 costs ([`crate::ocp_throughput`], station #805) but does not
+//! classify them into tiers yet.
 
 use crate::classify::TrafficClass;
 use std::collections::VecDeque;
