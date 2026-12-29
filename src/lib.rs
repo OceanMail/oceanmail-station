@@ -54,6 +54,7 @@ pub mod status_api;
 pub mod status_summary;
 pub mod submission;
 pub mod web_ui;
+pub mod wharf_client;
 
 #[cfg(test)]
 mod loopback_guard_tests {

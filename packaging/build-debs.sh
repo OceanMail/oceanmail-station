@@ -143,10 +143,10 @@ section "oceanmail-station $STATION_VERSION-$DEB_REVISION ($ARCH, git $GIT_REV)"
 cargo build --release --locked --manifest-path "$REPO_ROOT/Cargo.toml"
 R="$WORK/oceanmail-station"
 install_common "$R" oceanmail-station
-for bin in oceanmail-station oceanmail-ocp oceanmail-device-pairing; do
+for bin in oceanmail-station oceanmail-ocp oceanmail-device-pairing oceanmail-station-wharf; do
     install -D -m 0755 "$REPO_ROOT/target/release/$bin" "$R/usr/bin/$bin"
 done
-for page in oceanmail-ocp oceanmail-device-pairing; do
+for page in oceanmail-ocp oceanmail-device-pairing oceanmail-station-wharf; do
     install_man8 "$R" "$page"
 done
 install -D -m 0644 "$PKG_DIR/units/oceanmail-station.service" "$R/usr/lib/systemd/system/oceanmail-station.service"
