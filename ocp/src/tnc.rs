@@ -653,6 +653,25 @@ impl Control {
     /// Wait for the buffer to drain (BUFFER 0 after it was non-zero) before
     /// tearing down, then DISCONNECT and wait for DISCONNECTED.
     pub async fn drain_and_disconnect(&mut self, drain_limit: Duration) {
+        self.drain_and_hang_up(drain_limit, Hangup::Disconnect)
+            .await;
+    }
+
+    /// [`Control::drain_and_disconnect`], ending the link with `how`. After
+    /// an `ABORT` with no `DISCONNECTED` in [`HANGUP_WAIT`], `ABORT` is sent
+    /// once more (Mercury: a second `ABORT` stops its own `DISCONNECT`
+    /// frames) and waited for up to [`ABORT_AGAIN_WAIT`] (station #849).
+    pub async fn drain_and_hang_up(&mut self, drain_limit: Duration, how: Hangup) {
+        self.drain_and_hang_up_within(drain_limit, how, HANGUP_WAIT)
+            .await;
+    }
+
+    async fn drain_and_hang_up_within(
+        &mut self,
+        drain_limit: Duration,
+        how: Hangup,
+        wait: Duration,
+    ) {
         let t0 = Instant::now();
         let end = t0 + drain_limit;
         while !self.disconnected() && Instant::now() < end {
@@ -667,17 +686,55 @@ impl Control {
         }
         let drained_at = t0.elapsed();
         if !self.disconnected() {
-            let _ = self.send("DISCONNECT").await;
-            self.wait_disconnected(Duration::from_secs(180)).await;
+            let _ = self.send(how.command()).await;
+            self.wait_disconnected(wait).await;
+            if how == Hangup::Abort && !self.disconnected() {
+                eprintln!(
+                    "[ocp tnc {}] teardown: no DISCONNECTED after ABORT: ABORT again",
+                    ts()
+                );
+                let _ = self.send(how.command()).await;
+                self.wait_disconnected(ABORT_AGAIN_WAIT).await;
+            }
         }
         eprintln!(
-            "[ocp tnc {}] teardown: drain {:.1}s, disconnected after {:.1}s",
+            "[ocp tnc {}] teardown: drain {:.1}s, disconnected after {:.1}s ({})",
             ts(),
             drained_at.as_secs_f64(),
-            t0.elapsed().as_secs_f64()
+            t0.elapsed().as_secs_f64(),
+            how.command()
         );
     }
 }
+
+/// How a teardown ends the link with Mercury (station #849).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hangup {
+    /// `DISCONNECT`: Mercury first sends everything its ARQ buffer holds,
+    /// then reports `DISCONNECTED`. A stop, a lost link and a normal end.
+    Disconnect,
+    /// `ABORT`: Mercury clears its buffers, cuts the keydown it is in,
+    /// sends one `DISCONNECT` frame with no retries so the peer is told, and
+    /// reports `DISCONNECTED` at once. A session the radio claim ended.
+    Abort,
+}
+
+impl Hangup {
+    /// The control command.
+    pub fn command(self) -> &'static str {
+        match self {
+            Hangup::Disconnect => "DISCONNECT",
+            Hangup::Abort => "ABORT",
+        }
+    }
+}
+
+/// How long a teardown waits for `DISCONNECTED` after its `DISCONNECT` or
+/// `ABORT`.
+pub const HANGUP_WAIT: Duration = Duration::from_secs(180);
+
+/// How long a teardown waits after its second `ABORT`.
+pub const ABORT_AGAIN_WAIT: Duration = Duration::from_secs(5);
 
 async fn read_control(
     mut r: OwnedReadHalf,
@@ -1248,7 +1305,12 @@ impl StationTnc {
     /// `drain_limit`), DISCONNECT, open a fresh data connection and listen
     /// again. An error means the data port could not be reopened.
     pub async fn end_session(&mut self, drain_limit: Duration) -> io::Result<()> {
-        self.ctl.drain_and_disconnect(drain_limit).await;
+        self.end_session_with(drain_limit, Hangup::Disconnect).await
+    }
+
+    /// [`StationTnc::end_session`], ending the link with `how`.
+    pub async fn end_session_with(&mut self, drain_limit: Duration, how: Hangup) -> io::Result<()> {
+        self.ctl.drain_and_hang_up(drain_limit, how).await;
         // The next attempt's PTT count starts here, before the data port is
         // reopened: after an inbound session Mercury is still listening, and
         // a call that arrives meanwhile keys its ACCEPT before our LISTEN ON
@@ -2082,7 +2144,7 @@ mod tests {
 
     /// A fake Station TNC for session teardown. Once the client listens, it
     /// reports `CONNECTED` and then `report` (BUFFER lines). It answers
-    /// `DISCONNECT` with `DISCONNECTED`, accepts fresh data connections, and
+    /// `DISCONNECT` and `ABORT` with `DISCONNECTED`, accepts fresh data connections, and
     /// stops when the client hangs up the control port. With `hang_up`,
     /// it closes the control connection instead, once the test fires it,
     /// and then only accepts data connections for a few seconds.
@@ -2127,7 +2189,7 @@ mod tests {
                             w.write_all(b"CONNECTED TESTB TESTA 2300\r").await.unwrap();
                             w.write_all(report.as_bytes()).await.unwrap();
                             reported = true;
-                        } else if cmd == "DISCONNECT" {
+                        } else if cmd == "DISCONNECT" || cmd == "ABORT" {
                             control.get_mut().write_all(b"DISCONNECTED\r").await.unwrap();
                         }
                         log.commands.push(cmd);
@@ -2179,6 +2241,59 @@ mod tests {
                 Some("DISCONNECT"),
                 "{report:?}"
             );
+        }
+    }
+
+    /// Station #849: `ABORT` ends the link with no drain wait, and one
+    /// `ABORT` is enough when Mercury answers it.
+    #[tokio::test]
+    async fn an_abort_hangs_up_at_once() {
+        let (port, fake) = fake_drainer("BUFFER 9000\r", None).await;
+        let mut tnc = open_reported(port, "BUFFER 9000").await;
+        let t0 = Instant::now();
+        tnc.end_session_with(Duration::ZERO, Hangup::Abort)
+            .await
+            .expect("data port reopened");
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        drop(tnc);
+        assert_eq!(
+            fake.await.unwrap().commands,
+            ["MYCALL TESTA", "LISTEN ON", "ABORT", "LISTEN ON"]
+        );
+    }
+
+    /// Station #849: no `DISCONNECTED` after an `ABORT`: one more `ABORT`,
+    /// then the teardown gives up after [`ABORT_AGAIN_WAIT`]. A
+    /// `DISCONNECT` that goes unanswered is not sent again.
+    #[tokio::test]
+    async fn an_unanswered_abort_is_sent_once_more() {
+        for (how, sent) in [(Hangup::Abort, 2), (Hangup::Disconnect, 1)] {
+            let (port, fake) = fake_station(Vec::new()).await;
+            let mut tnc = StationTnc::open(port, "TESTA").await.unwrap();
+            let wait = Duration::from_millis(500);
+            let t0 = Instant::now();
+            tnc.ctl
+                .drain_and_hang_up_within(Duration::ZERO, how, wait)
+                .await;
+            let took = t0.elapsed();
+            let again = if sent == 2 {
+                ABORT_AGAIN_WAIT
+            } else {
+                Duration::ZERO
+            };
+            assert!(took >= wait + again, "{how:?}: returned early: {took:?}");
+            assert!(
+                took < wait + again + Duration::from_secs(1),
+                "{how:?}: {took:?}"
+            );
+            drop(tnc);
+            let log = fake.await.unwrap();
+            assert_eq!(
+                log.iter().filter(|c| *c == how.command()).count(),
+                sent,
+                "{how:?}: {log:?}"
+            );
+            assert_eq!(log.len(), 2 + sent, "{how:?}: {log:?}");
         }
     }
 

@@ -158,16 +158,18 @@ fn next_data(tnc: &FakeTnc) -> TcpStream {
     d
 }
 
-/// Set the claim and check the session went down at once: `DISCONNECT`
-/// within a few seconds (a drain would wait 600 s or more for a `BUFFER 0`
-/// this TNC never sends), and the log line naming the phase.
+/// Set the claim and check the session went down at once: `ABORT`
+/// (station #849) within a few seconds (a drain would wait 600 s or more
+/// for a `BUFFER 0` this TNC never sends), with no `DISCONNECT`, and the
+/// log line naming the phase.
 fn preempt(s: &Station, tnc: &FakeTnc, line: &str) {
     while tnc.lines.try_recv().is_ok() {}
     let t0 = Instant::now();
     kill(s, "-USR1");
-    assert!(
-        tnc.wait_line("DISCONNECT", Duration::from_secs(5)),
-        "no DISCONNECT after the claim\n{}",
+    assert_eq!(
+        hang_up(tnc, Duration::from_secs(5)).as_deref(),
+        Some("ABORT"),
+        "the claim ends the session with ABORT\n{}",
         s.log()
     );
     assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
@@ -186,6 +188,19 @@ fn preempt(s: &Station, tnc: &FakeTnc, line: &str) {
         "listening again\n{}",
         s.log()
     );
+}
+
+/// The next `DISCONNECT` or `ABORT` the TNC reads within `limit`.
+fn hang_up(tnc: &FakeTnc, limit: Duration) -> Option<String> {
+    let end = Instant::now() + limit;
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        match tnc.lines.recv_timeout(left) {
+            Ok(l) if l == "DISCONNECT" || l == "ABORT" => return Some(l),
+            Ok(_) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn release(s: &Station) {
@@ -345,8 +360,9 @@ fn a_held_claim_blocks_calls_and_answers_until_release() {
     let mut flight = hello(1);
     flight.extend(wire::encode_offer(&[]));
     data.write_all(&flight).unwrap();
-    assert!(
-        tnc.wait_line("DISCONNECT", Duration::from_secs(5)),
+    assert_eq!(
+        hang_up(&tnc, Duration::from_secs(5)).as_deref(),
+        Some("ABORT"),
         "{}",
         s.log()
     );
@@ -421,20 +437,22 @@ fn complete_session(tnc: &FakeTnc, ctl: &mut TcpStream, s: &Station) -> TcpStrea
     data
 }
 
-/// Set the claim while a teardown drains: `DISCONNECT` within 5 s.
+/// Set the claim while a teardown drains: `ABORT` within 5 s.
 fn claim_cuts_the_drain(s: &Station, tnc: &FakeTnc) {
-    // Draining: no DISCONNECT yet.
+    // Draining: no DISCONNECT or ABORT yet.
     while tnc.lines.try_recv().is_ok() {}
-    assert!(
-        !tnc.wait_line("DISCONNECT", Duration::from_secs(1)),
+    assert_eq!(
+        hang_up(tnc, Duration::from_secs(1)),
+        None,
         "the teardown did not drain\n{}",
         s.log()
     );
     let t0 = Instant::now();
     kill(s, "-USR1");
-    assert!(
-        tnc.wait_line("DISCONNECT", Duration::from_secs(5)),
-        "the claim did not cut the drain\n{}",
+    assert_eq!(
+        hang_up(tnc, Duration::from_secs(5)).as_deref(),
+        Some("ABORT"),
+        "the claim did not cut the drain with ABORT\n{}",
         s.log()
     );
     assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
@@ -489,4 +507,30 @@ fn a_claim_during_a_stop_drain_disconnects_at_once() {
     let (status, took, err) = s.wait_exit(Duration::from_secs(10));
     assert!(status.success(), "{status}\n{err}");
     assert!(took < Duration::from_secs(10), "{took:?}\n{err}");
+}
+
+/// Station #849: a stop with no claim keeps `DISCONNECT`, so Mercury still
+/// sends what it holds; `ABORT` is only for the claim.
+#[test]
+fn a_stop_without_the_claim_disconnects() {
+    let tnc = FakeTnc::setup().start();
+    let root = root("stopplain", tnc.port, false);
+    let mut s = Spawn::new(&root, tnc.port)
+        .args(["--poll-s", "3600", "--pull-s", "0", "--stop-grace-s", "2"])
+        .args(["--sendmail", "/bin/false"])
+        .owns_root(&root)
+        .spawn();
+    assert!(tnc.wait_line("LISTEN ON", Duration::from_secs(20)));
+    let mut ctl = tnc.control.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _data = complete_session(&tnc, &mut ctl, &s);
+    while tnc.lines.try_recv().is_ok() {}
+    s.sigterm();
+    let (status, _, err) = s.wait_exit(Duration::from_secs(15));
+    assert!(status.success(), "{status}\n{err}");
+    assert_eq!(
+        hang_up(&tnc, Duration::from_secs(1)).as_deref(),
+        Some("DISCONNECT"),
+        "{err}"
+    );
+    assert_eq!(hang_up(&tnc, Duration::from_secs(1)), None, "{err}");
 }

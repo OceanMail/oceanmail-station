@@ -5227,13 +5227,14 @@ struct Stop {
 /// must go out while an OCP session holds it. Every session gets it as
 /// [`LinkSignals::preempt`], placed calls and answered sessions alike, so
 /// a claim ends a running session `Preempted`; its teardown then uses
-/// drain 0 ([`Stop::end_session`]). While the claim is held no new call
-/// starts and inbound calls are not answered.
+/// drain 0 and `ABORT` ([`Stop::end_session`], station #849). While the
+/// claim is held no new call starts and inbound calls are not answered.
 ///
 /// Whoever sets the claim does so only after the Emergency send path's
 /// voice-busy check (ADR-030 decision 15), so a preempt never leads to a
-/// transmission over a voice user. The `DISCONNECT` that follows belongs
-/// to the running session and needs no check of its own.
+/// transmission over a voice user. The `ABORT` that follows, and the one
+/// `DISCONNECT` frame Mercury sends for it, belong to the running session
+/// and need no check of their own.
 ///
 /// The only producer so far is a lab hook ([`RadioClaim::install`]).
 #[derive(Clone)]
@@ -5433,9 +5434,10 @@ impl Stop {
                 drain = Duration::ZERO;
             }
             let bound = drain + Duration::from_secs(5);
+            let how = self.hangup();
             let claim = self.claim.clone();
             tokio::select! {
-                r = tokio::time::timeout(bound, t.ctl.drain_and_disconnect(drain)) => {
+                r = tokio::time::timeout(bound, t.ctl.drain_and_hang_up(drain, how)) => {
                     if r.is_err() {
                         log("station", "stopping: no DISCONNECTED confirmation in time");
                     }
@@ -5447,12 +5449,24 @@ impl Stop {
         }
     }
 
+    /// How a teardown ends the link (station #849): `ABORT` while the
+    /// radio claim is held, so Mercury drops what its buffer still holds
+    /// instead of sending it all first; `DISCONNECT` otherwise (a stop, a
+    /// lost link, a normal end).
+    fn hangup(&self) -> tnc::Hangup {
+        if self.claim.held() {
+            tnc::Hangup::Abort
+        } else {
+            tnc::Hangup::Disconnect
+        }
+    }
+
     /// `StationTnc::end_session`, unless a stop is or becomes requested:
     /// then the teardown is cut to [`Stop::disconnect`], so a Mercury that
     /// holds `DISCONNECTED` (or a long drain) cannot outlast the bound.
     ///
-    /// While the radio claim is held the drain is 0: `DISCONNECT` at once,
-    /// with no wait for Mercury's buffer to empty (station #688). A claim
+    /// While the radio claim is held the drain is 0: `ABORT` at once, with
+    /// no wait for Mercury's buffer to empty (stations #688 and #849). A claim
     /// set during a drain cuts it the same way.
     async fn end_session(&mut self, t: &mut tnc::StationTnc, drain: Duration) -> Ended {
         let mut drain = drain;
@@ -5461,9 +5475,10 @@ impl Stop {
                 log("station", "radio claim: teardown with drain 0");
                 drain = Duration::ZERO;
             }
+            let how = self.hangup();
             let claim = self.claim.clone();
             let res = tokio::select! {
-                r = t.end_session(drain) => Some(r),
+                r = t.end_session_with(drain, how) => Some(r),
                 _ = self.requested() => None,
                 // Cut the drain: go round again with drain 0.
                 _ = claim.taken(), if !drain.is_zero() => continue,
