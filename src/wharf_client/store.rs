@@ -6,9 +6,14 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const VERSION: u32 = 1;
+
+/// How long [`WharfStore::lock`] tries before it answers
+/// [`WharfError::Busy`].
+pub const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// A registration the Wharf's operator has not decided yet.
 #[derive(Clone, Serialize, Deserialize)]
@@ -120,11 +125,19 @@ impl WharfStore {
 
     /// Hold the state file for one whole change: load, the Wharf's answer
     /// and save. Another process that holds it makes this
-    /// [`WharfError::Busy`] at once, rather than wait or overwrite what that
-    /// process saves (Codex P2 on #831). The lock is on a file beside the
-    /// state, `<state>.lock`, mode 0600, and ends when the guard is dropped
-    /// or the process exits.
+    /// [`WharfError::Busy`] after 2 seconds (`LOCK_WAIT`), rather than wait for that
+    /// change or overwrite what that process saves (Codex P2 on #831). The
+    /// lock is on a file beside the state, `<state>.lock`, mode 0600, and
+    /// ends when the guard is dropped or the process exits.
+    ///
+    /// The short wait is for a lock that is only just being let go: a
+    /// child that this process forks keeps the lock's open file until it
+    /// execs, so a lock dropped a moment before can still look held.
     pub fn lock(&self) -> Result<StoreLock, WharfError> {
+        self.lock_within(LOCK_WAIT)
+    }
+
+    fn lock_within(&self, wait: Duration) -> Result<StoreLock, WharfError> {
         let dir = self.dir();
         check_owner(&fs::metadata(dir).map_err(at(dir))?).map_err(at(dir))?;
         let mut name = self.path.file_name().unwrap_or_default().to_os_string();
@@ -139,10 +152,16 @@ impl WharfStore {
         }
         let file = options.open(&path).map_err(at(&path))?;
         check_owner(&file.metadata()?).map_err(at(&path))?;
-        match file.try_lock() {
-            Ok(()) => Ok(StoreLock { _file: file }),
-            Err(fs::TryLockError::WouldBlock) => Err(WharfError::Busy),
-            Err(fs::TryLockError::Error(err)) => Err(at(&path)(err).into()),
+        let until = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(StoreLock { _file: file }),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(fs::TryLockError::WouldBlock) => return Err(WharfError::Busy),
+                Err(fs::TryLockError::Error(err)) => return Err(at(&path)(err).into()),
+            }
         }
     }
 
@@ -290,7 +309,10 @@ mod tests {
         let dir = Dir::new();
         let store = WharfStore::new(dir.0.join("wharf.json"));
         let held = store.lock().unwrap();
-        assert!(matches!(store.lock(), Err(WharfError::Busy)));
+        let t0 = Instant::now();
+        let busy = store.lock_within(Duration::from_millis(200));
+        assert!(matches!(busy, Err(WharfError::Busy)));
+        assert!(t0.elapsed() >= Duration::from_millis(200));
         assert!(WharfError::Busy.is_temporary());
         drop(held);
         let again = store.lock().unwrap();
@@ -304,5 +326,21 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         drop(again);
+    }
+
+    /// A lock let go during the wait is taken, as when a forked child
+    /// closes the lock's file at its exec (the #848 CI failure).
+    #[test]
+    fn a_lock_let_go_during_the_wait_is_taken() {
+        let dir = Dir::new();
+        let store = WharfStore::new(dir.0.join("wharf.json"));
+        let held = store.lock().unwrap();
+        let letgo = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        let got = store.lock_within(Duration::from_secs(5));
+        assert!(got.is_ok(), "{:?}", got.err());
+        letgo.join().unwrap();
     }
 }
