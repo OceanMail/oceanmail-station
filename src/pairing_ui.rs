@@ -240,7 +240,7 @@ mod tests {
     fn script_calls_only_pairing_sign_in_and_own_account_routes() {
         for route in [
             "\"/api/v1/health\"",
-            "\"/api/v1/devices/pair\"",
+            "\"/api/v1/devices/pair/browser\"",
             "\"/api/v1/auth/context\"",
             "\"/api/v1/devices/self/accounts\"",
             "\"/api/v1/pairing/request\"",
@@ -255,7 +255,7 @@ mod tests {
             assert!(
                 [
                     "/api/v1/health",
-                    "/api/v1/devices/pair",
+                    "/api/v1/devices/pair/browser",
                     "/api/v1/auth/context",
                     "/api/v1/devices/self/accounts",
                     "/api/v1/pairing/request",
@@ -1092,7 +1092,7 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(0, "utf8"), ctx);
 vm.runInContext('stationId = "station-a";', ctx);
-const pairCalls = () => calls.filter((c) => c.route === "/api/v1/devices/pair");
+const pairCalls = () => calls.filter((c) => c.route === "/api/v1/devices/pair/browser");
 async function submit() {
   $("code").value = "abcde-12345";
   $("label").value = "Bridge tablet";
