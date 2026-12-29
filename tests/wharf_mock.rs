@@ -149,7 +149,10 @@ const JOIN_EXPIRY: Duration = Duration::days(7);
 const MAX_BODY: usize = 16 * 1024;
 const MAX_TELEMETRY_BODY: usize = 1024 * 1024;
 
-/// The body limit of the route at `path`.
+/// The body limit of the route at `path`. The mock checks it before the
+/// client certificate; the Wharf checks the certificate first, so there a
+/// body too large without a valid certificate is `401` or `403`. No vector
+/// may depend on that order.
 fn body_limit(path: &str) -> usize {
     if path == "/v0/station/telemetry" {
         MAX_TELEMETRY_BODY

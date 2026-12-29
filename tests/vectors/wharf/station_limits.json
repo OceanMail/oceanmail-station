@@ -25,13 +25,16 @@
       }
     },
     {
-      "name": "a body under 16 KiB is read, and refused for what it says",
+      "name": "a body under 16 KiB is read, and refused for what it says (an event far in the future)",
       "as": "key1",
       "request": {
         "method": "POST",
         "path": "/v0/station/grant-events",
         "body": {
-          "event_id": "<pad:16000>"
+          "event_id": "0b6c4b2e-4f0e-4c8e-9a51-2d1f6f0c1000",
+          "account": "ann<pad:16000>",
+          "kind": "joined",
+          "occurred_at": "2099-01-01T00:00:00Z"
         }
       },
       "response": {

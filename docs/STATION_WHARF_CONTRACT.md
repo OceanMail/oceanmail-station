@@ -223,5 +223,7 @@ spaces, also after a CSR (`<csr:key1><pad:100>`).
 **Open:** at `23e0141` the Wharf's error bodies also carry a `code`, plus `reason` on `422`
 (gateway API 0.1, section 2.4). The mock and these vectors still use `{"error": "<text>"}`
 (and `limit_bytes` on `413`), so against that Wharf every error step would fail on its extra
-keys. That belongs to the gateway API work (station #814). Running these vectors against a lab
+keys. Its status changes too for a body of the wrong shape (a field missing or of the wrong
+type): the Wharf answers `400` (`malformed`), where the mock and some vectors have `422`, and
+the table in section 1 has no `400`. Both belong to the gateway API work (station #814). Running these vectors against a lab
 Wharf, and a client for sections 4 and 5, are follow-up work.
