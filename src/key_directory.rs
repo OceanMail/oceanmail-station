@@ -357,11 +357,15 @@ impl KeyDirectory {
             )?;
             if new.serial == serial {
                 // Only the latest conflict is kept, so that a directory key
-                // in the wrong hands cannot fill the disk.
-                tx.execute(
-                    "DELETE FROM station_key_record WHERE call_sign = ?1 AND serial < ?2",
-                    params![new.call_sign, serial],
-                )?;
+                // in the wrong hands cannot fill the disk. A damaged row stays
+                // until a higher serial arrives: its stored serial may be
+                // lower than the serial it was signed at.
+                if newest.damaged.is_none() {
+                    tx.execute(
+                        "DELETE FROM station_key_record WHERE call_sign = ?1 AND serial < ?2",
+                        params![new.call_sign, serial],
+                    )?;
+                }
                 added.conflicts.push(new.call_sign);
             } else {
                 // Everything older goes, except the records of a conflict.

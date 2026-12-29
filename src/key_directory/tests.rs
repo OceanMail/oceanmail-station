@@ -435,6 +435,22 @@ fn a_lowered_serial_column_counts_at_its_signed_serial() {
     // Only a higher serial gives a key again.
     directory.add(&mut db, &[record(3, 4)], NOW).unwrap();
     assert_eq!(key(&db), Ok(4));
+
+    // A lowered row, then a different record at its signed serial: the
+    // lowered row is not cleaned away as older, so there is still no key.
+    let mut db = database();
+    directory.add(&mut db, &[record(2, 2)], NOW).unwrap();
+    lower(&db, &record(2, 2));
+    assert_eq!(key(&db), Err(NoKey::Damaged));
+    let added = directory.add(&mut db, &[record(2, 3)], NOW).unwrap();
+    assert_eq!(added.conflicts, ["wdx1"]);
+    assert_eq!(key(&db), Err(NoKey::Damaged));
+    // A third record at that serial is nothing new.
+    let added = directory.add(&mut db, &[record(2, 5)], NOW).unwrap();
+    assert_eq!(added.nothing_new, 1);
+    assert_eq!(key(&db), Err(NoKey::Damaged));
+    directory.add(&mut db, &[record(3, 4)], NOW).unwrap();
+    assert_eq!(key(&db), Ok(4));
 }
 
 #[test]
