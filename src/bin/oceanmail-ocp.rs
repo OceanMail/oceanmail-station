@@ -183,7 +183,7 @@
 
 use oceanmail_station::account_grants::{departed_among, recipient_account};
 use oceanmail_station::band2_fairness::{AirtimeCost, SelectionPolicy};
-use oceanmail_station::capacity_tier::ThroughputSample;
+use oceanmail_station::capacity_tier::{ThroughputSample, TierWeights};
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::lease::LeasePolicy;
 use oceanmail_station::object_store::{self, ObjectStore, Outcome};
@@ -208,13 +208,16 @@ use oceanmail_station::ocp_airtime::{
 };
 use oceanmail_station::ocp_live_session::{self, LiveDisplay};
 use oceanmail_station::ocp_scheduler::{
-    band2_item, check_store, CallGate, CallOutcome, OcpScheduler, SenderClass, StoreCheck,
+    band2_item, check_store, tier_admits, CallGate, CallOutcome, OcpScheduler, SenderClass,
+    StoreCheck, TierCost,
 };
 use oceanmail_station::ocp_session_usage::{
     Direction, Moved, Preempted, SessionUsage, SessionUsageLog, Side as UsageSide,
 };
-use oceanmail_station::ocp_throughput::{sample_of_call, MeasuredRates, Rate};
-use oceanmail_station::station_policy::StationPolicy;
+use oceanmail_station::ocp_throughput::{
+    sample_of_call, MeasuredRates, Rate, RouteTier, TierRules,
+};
+use oceanmail_station::station_policy::{StationPolicy, TierUse};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
@@ -794,6 +797,8 @@ struct Band2Turn<'a> {
     now: Duration,
     budget: Duration,
     rate: Rate,
+    /// The route's capacity tier (station #817), from its fresh samples.
+    tier: RouteTier,
 }
 
 /// The items one placed call offers `peer`. Without a Band 2 turn (no
@@ -818,20 +823,37 @@ fn select_queue(
     // MAX_BATCH_BYTES, so load_items never drops a charged item (Codex P2
     // on #737). An item whose cost was capped at the budget goes alone.
     let budget = turn.budget.min(batch_bytes_airtime(turn.rate.bps()));
+    // Station #817 (ADR-007): the route's tier scales each item's cost,
+    // and in survival defers other Stations' mail unless it is small or
+    // stranded. An unknown tier is applied as survival.
+    let tier = turn.tier.applied();
+    let tier_cost = TierCost {
+        tier,
+        weights: &turn.policy.tier_weights,
+    };
+    let now_ms = u64::try_from(now_unix_ms()).unwrap_or(0);
     let mut candidates = Vec::with_capacity(names.len());
+    let mut deferred = 0usize;
     for (order, name) in names.iter().enumerate() {
         let (envelope, bytes) = queued_envelope(&dir.join(name))?;
         let class = spool.policy.sender_class(envelope);
+        let queued_for =
+            queued_at_ms(name).map(|at| Duration::from_millis(now_ms.saturating_sub(at)));
+        if !tier_admits(tier, &class, bytes, queued_for, &turn.policy.tier_use) {
+            deferred += 1;
+            continue;
+        }
         candidates.push(band2_item(
             name,
             u32::try_from(order).unwrap_or(u32::MAX),
             &class,
             bytes,
             turn.rate,
+            tier_cost,
             budget,
         ));
     }
-    let queued = candidates.len();
+    let queued = candidates.len() + deferred;
     let selection =
         match turn
             .routes
@@ -849,14 +871,29 @@ fn select_queue(
     log(
         "station",
         &format!(
-            "call {peer}: band 2 offers {} of {queued} queued, {}s of {}s payload budget ({})",
+            "call {peer}: band 2 offers {} of {queued} queued, {}s of {}s payload budget ({}, {}{})",
             selection.selected.len(),
             selection.used.as_secs(),
             budget.as_secs(),
-            turn.rate.describe()
+            turn.rate.describe(),
+            turn.tier.describe(),
+            if deferred > 0 {
+                format!(", {deferred} relay item(s) wait for a better link")
+            } else {
+                String::new()
+            }
         ),
     );
     load_items(&dir, selection.selected, band)
+}
+
+/// When the queued item `name` was queued, from the Unix milliseconds that
+/// start its name ([`queue_item`]); `None` for a name that doesn't.
+fn queued_at_ms(name: &str) -> Option<u64> {
+    let (ms, _) = name.split_once('-')?;
+    (ms.len() == 13 && ms.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| ms.parse().ok())
+        .flatten()
 }
 
 /// The most airtime, in whole ms rounded down, whose estimate at `bps`
@@ -5152,6 +5189,11 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                     now,
                                     budget: grant.saturating_sub(m.band2.teardown_reserve),
                                     rate: m.rates.rate(&peer, m.band2.estimate_bps),
+                                    tier: m.rates.tier(
+                                        &peer,
+                                        now_unix_ms().div_euclid(1000),
+                                        &m.band2.tier_rules,
+                                    ),
                                 }),
                                 _ => None,
                             };
@@ -5885,6 +5927,11 @@ struct Band2Policy {
     selection: SelectionPolicy,
     teardown_reserve: Duration,
     estimate_bps: u64,
+    /// Station #817: what counts toward a route's tier, the per-tier cost
+    /// multipliers, and the survival relay rule's limits.
+    tier_rules: TierRules,
+    tier_weights: TierWeights,
+    tier_use: TierUse,
 }
 
 /// Open the lease per call and the airtime ledger for `--state-db PATH`
@@ -5956,6 +6003,13 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
             selection: policy.band2,
             teardown_reserve: policy.teardown_reserve,
             estimate_bps: policy.band2_estimate_bps,
+            tier_rules: TierRules {
+                thresholds: policy.tier_thresholds,
+                max_age: policy.tier_use.sample_max_age,
+                min_sample_bytes: policy.tier_use.min_sample_bytes,
+            },
+            tier_weights: policy.tier_weights,
+            tier_use: policy.tier_use,
         },
     }))
 }
@@ -6221,7 +6275,7 @@ fn record_throughput(
     let (Some(m), Some(sample)) = (metering, sample) else {
         return;
     };
-    if let Err(e) = m.rates.record(peer, sample) {
+    if let Err(e) = m.rates.record(peer, sample, now_unix_ms().div_euclid(1000)) {
         log("station", &format!("measured throughput: {peer}: {e}"));
     }
 }

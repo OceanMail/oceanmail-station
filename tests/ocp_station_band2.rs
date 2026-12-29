@@ -72,6 +72,11 @@ fn spawn(root: &Path, port: u16, max_turns: u32) -> Station {
         .env("OCEANMAIL_ROUTE_BACKOFF_CAP_SECS", "1")
         .env("OCEANMAIL_BAND2_ESTIMATE_BPS", "8")
         .env("OCEANMAIL_BAND2_MAX_TURNS", &max_turns.to_string())
+        // Station #817: with no throughput sample the route's tier is
+        // unknown and applied as survival, which multiplies each item's
+        // cost. These tests are about fairness, so the tier costs are flat.
+        .env("OCEANMAIL_TIER_PAYLOAD_PCT", "100,100,100,100,100")
+        .env("OCEANMAIL_TIER_RELAY_PCT", "100,100,100,100,100")
         .spawn()
 }
 

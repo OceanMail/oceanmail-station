@@ -2,6 +2,9 @@ use super::*;
 use crate::ocp::session::{PeerAuthStatus, SessionEnd};
 use crate::ocp::wire::CustodyStatus;
 
+/// When the tests' samples are taken.
+const NOW: i64 = 1_800_000_000;
+
 fn temp_db(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
         "oceanmail-throughput-{tag}-{}.sqlite",
@@ -163,16 +166,16 @@ fn a_route_is_measured_over_its_window_and_estimated_without_one() {
     let mut rates = MeasuredRates::open(&path, 3).unwrap();
     assert_eq!(rates.rate("peerb", 1_000), Rate::Estimated(1_000));
     // 1 000 bytes in 4 s: 2 000 bit/s.
-    rates.record("peerb", sample(1_000, 4_000)).unwrap();
+    rates.record("peerb", sample(1_000, 4_000), NOW).unwrap();
     assert_eq!(rates.rate("peerb", 1_000), Rate::Measured(2_000));
     // Plus 9 000 bytes in 1 s: 10 000 bytes in 5 s, 16 000 bit/s.
-    rates.record("peerb", sample(9_000, 1_000)).unwrap();
+    rates.record("peerb", sample(9_000, 1_000), NOW).unwrap();
     assert_eq!(rates.rate("peerb", 1_000), Rate::Measured(16_000));
     // Another route is not affected.
     assert_eq!(rates.rate("peerc", 1_000), Rate::Estimated(1_000));
     // Past the window, the oldest sample goes.
-    rates.record("peerb", sample(100, 1_000)).unwrap();
-    rates.record("peerb", sample(100, 1_000)).unwrap();
+    rates.record("peerb", sample(100, 1_000), NOW).unwrap();
+    rates.record("peerb", sample(100, 1_000), NOW).unwrap();
     // 9 000 + 100 + 100 bytes in 3 s.
     assert_eq!(rates.rate("peerb", 1_000), Rate::Measured(9_200 * 8 / 3));
     let _ = std::fs::remove_file(&path);
@@ -184,12 +187,12 @@ fn a_route_is_measured_over_its_window_and_estimated_without_one() {
 fn a_measured_rate_stays_within_the_policy_bounds() {
     let path = temp_db("bounds");
     let mut rates = MeasuredRates::open(&path, 4).unwrap();
-    rates.record("fast", sample(u64::MAX / 2, 1)).unwrap();
+    rates.record("fast", sample(u64::MAX / 2, 1), NOW).unwrap();
     assert_eq!(
         rates.rate("fast", 1_000),
         Rate::Measured(BAND2_ESTIMATE_BPS_MAX)
     );
-    rates.record("slow", sample(1, 3_600_000)).unwrap();
+    rates.record("slow", sample(1, 3_600_000), NOW).unwrap();
     assert_eq!(rates.rate("slow", 1_000), Rate::Measured(1));
     let _ = std::fs::remove_file(&path);
 }
@@ -202,9 +205,9 @@ fn samples_survive_a_restart_and_keep_to_the_window() {
     {
         let mut rates = MeasuredRates::open(&path, 2).unwrap();
         for ms in [1_000, 2_000, 4_000] {
-            rates.record("peerb", sample(1_000, ms)).unwrap();
+            rates.record("peerb", sample(1_000, ms), NOW).unwrap();
         }
-        rates.record("peerc", sample(500, 1_000)).unwrap();
+        rates.record("peerc", sample(500, 1_000), NOW).unwrap();
     }
     let rates = MeasuredRates::open(&path, 2).unwrap();
     // The last two of peerb: 2 000 bytes in 6 s.
@@ -235,7 +238,9 @@ fn cleared_samples_fall_back_to_the_estimate() {
     let path = temp_db("cleared");
     {
         let mut rates = MeasuredRates::open(&path, 4).unwrap();
-        rates.record("peerb", sample(1_000_000, 1_000)).unwrap();
+        rates
+            .record("peerb", sample(1_000_000, 1_000), NOW)
+            .unwrap();
         assert!(rates.rate("peerb", 1_000).is_measured());
     }
     Connection::open(&path)
@@ -257,7 +262,8 @@ fn unreadable_samples_cost_at_the_estimate_and_save_nothing() {
         connection.execute_batch(CREATE).unwrap();
         connection
             .execute(
-                "INSERT INTO ocp_route_throughput VALUES ('peerb', 1, -5, 1000)",
+                "INSERT INTO ocp_route_throughput (peer, seq, delivered_bytes, elapsed_ms) \
+                 VALUES ('peerb', 1, -5, 1000)",
                 [],
             )
             .unwrap();
@@ -269,7 +275,7 @@ fn unreadable_samples_cost_at_the_estimate_and_save_nothing() {
         rates.summary()
     );
     assert_eq!(rates.rate("peerb", 1_000), Rate::Estimated(1_000));
-    assert!(rates.record("peerb", sample(1_000, 1_000)).is_err());
+    assert!(rates.record("peerb", sample(1_000, 1_000), NOW).is_err());
     assert_eq!(rates.rate("peerb", 1_000), Rate::Estimated(1_000));
     let _ = std::fs::remove_file(&path);
 }
@@ -279,7 +285,7 @@ fn unreadable_samples_cost_at_the_estimate_and_save_nothing() {
 fn a_sample_that_cannot_be_saved_is_not_used() {
     let path = temp_db("failed-save");
     let mut rates = MeasuredRates::open(&path, 4).unwrap();
-    rates.record("peerb", sample(1_000, 8_000)).unwrap();
+    rates.record("peerb", sample(1_000, 8_000), NOW).unwrap();
     // Another connection holds the write lock past the busy timeout.
     rates
         .connection
@@ -287,8 +293,156 @@ fn a_sample_that_cannot_be_saved_is_not_used() {
         .unwrap();
     let blocker = Connection::open(&path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
-    assert!(rates.record("peerb", sample(1_000_000, 1_000)).is_err());
+    assert!(rates
+        .record("peerb", sample(1_000_000, 1_000), NOW)
+        .is_err());
     blocker.execute_batch("ROLLBACK;").unwrap();
     assert_eq!(rates.rate("peerb", 1_000), Rate::Measured(1_000));
+    let _ = std::fs::remove_file(&path);
+}
+
+// Station #817: a route's capacity tier from its samples.
+
+fn rules() -> TierRules {
+    TierRules {
+        thresholds: crate::capacity_tier::TierThresholds::adr007_initial(),
+        max_age: Duration::from_secs(21_600),
+        min_sample_bytes: 4096,
+    }
+}
+
+/// A sample of `bytes` moved at `bps`.
+fn at_bps(bytes: u64, bps: u64) -> ThroughputSample {
+    sample(bytes, bytes * 8 * 1000 / bps)
+}
+
+/// A deterministic trace: the tier follows the window up and down as
+/// calls measure the route, and each step is the window taken together.
+#[test]
+fn the_tier_moves_up_and_down_with_the_route() {
+    let path = temp_db("tier-trace");
+    let mut rates = MeasuredRates::open(&path, 3).unwrap();
+    let tier = |r: &MeasuredRates, now| r.tier("peerb", now, &rules());
+    assert_eq!(tier(&rates, NOW), RouteTier::Unknown);
+    assert_eq!(RouteTier::Unknown.applied(), CapacityTier::Survival);
+    let mut now = NOW;
+    let mut trace = Vec::new();
+    for bps in [500, 500, 4_000, 4_000, 4_000, 150, 150, 150, 50] {
+        rates.record("peerb", at_bps(40_000, bps), now).unwrap();
+        trace.push(tier(&rates, now).applied().number());
+        now += 600;
+    }
+    // Window of 3, total bytes over total time: 500 bit/s is Tier 2; one
+    // fast call does not lift it (about 857 bit/s), two lift it to Tier 3,
+    // three to Tier 4; slow calls bring it down a step at a time (418,
+    // 214, 150 bit/s) and a slower one to survival.
+    assert_eq!(trace, [2, 2, 2, 3, 4, 2, 1, 1, 0]);
+    // A restart reads the same tier back.
+    drop(rates);
+    let rates = MeasuredRates::open(&path, 3).unwrap();
+    assert_eq!(
+        tier(&rates, now - 600),
+        RouteTier::Measured(CapacityTier::Survival)
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Only stale samples: unknown, applied as survival, never as the tier
+/// they once showed. A sample stamped in the future is no evidence either.
+#[test]
+fn stale_samples_give_no_tier() {
+    let path = temp_db("tier-stale");
+    let mut rates = MeasuredRates::open(&path, 3).unwrap();
+    rates.record("peerb", at_bps(40_000, 4_000), NOW).unwrap();
+    let max = 21_600;
+    assert_eq!(
+        rates.tier("peerb", NOW + max - 1, &rules()),
+        RouteTier::Measured(CapacityTier::Unrestricted)
+    );
+    assert_eq!(rates.tier("peerb", NOW + max, &rules()), RouteTier::Unknown);
+    assert_eq!(rates.tier("peerb", NOW - 1, &rules()), RouteTier::Unknown);
+    // The rate still uses the sample: cost is not tier.
+    assert!(rates.rate("peerb", 1_000).is_measured());
+    // A fresh slow sample is the only evidence: the stale fast one doesn't
+    // lift it.
+    rates
+        .record("peerb", at_bps(40_000, 150), NOW + max)
+        .unwrap();
+    assert_eq!(
+        rates.tier("peerb", NOW + max, &rules()),
+        RouteTier::Measured(CapacityTier::Severe)
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A sample with too few bytes is mostly turnaround: it doesn't count
+/// toward the tier, though it still costs Band 2 items.
+#[test]
+fn small_samples_do_not_count_toward_the_tier() {
+    let path = temp_db("tier-small");
+    let mut rates = MeasuredRates::open(&path, 3).unwrap();
+    rates.record("peerb", sample(100, 10_000), NOW).unwrap();
+    assert_eq!(rates.tier("peerb", NOW, &rules()), RouteTier::Unknown);
+    assert_eq!(rates.rate("peerb", 1_000), Rate::Measured(80));
+    rates.record("peerb", at_bps(4096, 2_000), NOW).unwrap();
+    assert_eq!(
+        rates.tier("peerb", NOW, &rules()),
+        RouteTier::Measured(CapacityTier::Normal)
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A cleared database, or samples that can't be read back: unknown, so
+/// survival, never a free or fast route.
+#[test]
+fn cleared_or_unreadable_samples_give_no_tier() {
+    let path = temp_db("tier-cleared");
+    {
+        let mut rates = MeasuredRates::open(&path, 3).unwrap();
+        rates.record("peerb", at_bps(40_000, 4_000), NOW).unwrap();
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM ocp_route_throughput", [])
+        .unwrap();
+    let rates = MeasuredRates::open(&path, 3).unwrap();
+    assert_eq!(rates.tier("peerb", NOW, &rules()), RouteTier::Unknown);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO ocp_route_throughput VALUES ('peerb', 1, -1, 1000, ?1)",
+            [NOW],
+        )
+        .unwrap();
+    let rates = MeasuredRates::open(&path, 3).unwrap();
+    assert_eq!(rates.tier("peerb", NOW, &rules()), RouteTier::Unknown);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A table from before `sampled_at_unix` gets the column; its rows count
+/// as stale, and new samples are stamped.
+#[test]
+fn a_table_without_sample_times_is_upgraded_and_stale() {
+    let path = temp_db("tier-upgrade");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE ocp_route_throughput (peer TEXT NOT NULL, seq INTEGER NOT NULL, \
+             delivered_bytes INTEGER NOT NULL, elapsed_ms INTEGER NOT NULL, \
+             PRIMARY KEY (peer, seq)); \
+             INSERT INTO ocp_route_throughput VALUES ('peerb', 1, 40000, 80);",
+        )
+        .unwrap();
+    }
+    let mut rates = MeasuredRates::open(&path, 3).unwrap();
+    assert!(rates.rate("peerb", 1_000).is_measured());
+    assert_eq!(rates.tier("peerb", NOW, &rules()), RouteTier::Unknown);
+    rates.record("peerb", at_bps(40_000, 500), NOW).unwrap();
+    drop(rates);
+    let rates = MeasuredRates::open(&path, 3).unwrap();
+    assert_eq!(
+        rates.tier("peerb", NOW, &rules()),
+        RouteTier::Measured(CapacityTier::Constrained)
+    );
     let _ = std::fs::remove_file(&path);
 }
