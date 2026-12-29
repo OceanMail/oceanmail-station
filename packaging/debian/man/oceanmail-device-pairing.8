@@ -43,8 +43,9 @@ Station's state database, so it is how the first administrator device is
 paired.
 .PP
 It never prints or stores a device secret.
-Devices keep their private keys, and only a SHA-256 of each pairing code is
-stored.
+Devices keep their private keys, and the Station keeps only each pairing
+code's SPAKE2 scalar, for the code's lifetime; a device proves the code
+without sending it (see DEVICE_PAIRING.md).
 .PP
 Run it as the owner of the state database: the
 .B oceanmail

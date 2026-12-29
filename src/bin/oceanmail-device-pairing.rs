@@ -3,7 +3,8 @@
 //! Whoever can run this as the Station service user already controls the
 //! Station's state database, so it is the bootstrap path for the first admin
 //! device. It never prints or stores a device secret: devices keep their
-//! private keys, and only a SHA-256 of each pairing code is stored.
+//! private keys, and only each pairing code's SPAKE2 scalar is stored, for
+//! the code's lifetime (station #782).
 //!
 //!   oceanmail-device-pairing start [--state-db PATH] [--tls-dir PATH]
 //!   oceanmail-device-pairing waiting [--state-db PATH]   (devices waiting for approval)
