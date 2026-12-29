@@ -33,8 +33,9 @@ struct BufferState {
     saw_nonzero: bool,
 }
 
-/// Reads the TNC's last `BUFFER` line (station #810).
-#[derive(Clone)]
+/// Reads the TNC's last `BUFFER` line (station #810). The default has seen
+/// none.
+#[derive(Clone, Default)]
 pub struct TxBacklog(Arc<Mutex<BufferState>>);
 
 impl TxBacklog {
