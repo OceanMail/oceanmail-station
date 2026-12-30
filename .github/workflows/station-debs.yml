@@ -61,17 +61,25 @@ jobs:
             head_before="$(current_head)"
             printf 'event head %s; pull request head %s\n' "$EVENT_HEAD_SHA" "${head_before:-(read failed)}"
             if [ -n "$EVENT_HEAD_SHA" ] && [ "$head_before" = "$EVENT_HEAD_SHA" ]; then
-              gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
-                --jq '.[] | {filename, previous_filename}' > files.jsonl
-              listed="$(jq -s 'length' files.jsonl)"
-              printf 'pull request reports %s changed files; listed %s\n' "$PR_CHANGED_FILES" "$listed"
-              jq -r '.filename, (.previous_filename // empty) | @json' files.jsonl
-              head_after="$(current_head)"
-              if [ "$head_after" != "$EVENT_HEAD_SHA" ]; then
-                printf 'pull request head moved to %s while listing files: full run\n' "${head_after:-(read failed)}"
-              elif [ "$listed" -gt 0 ] && [ "$listed" = "$PR_CHANGED_FILES" ]; then
-                docs_only="$(jq -s '[.[] | .filename, (.previous_filename // empty)]
-                  | all(test("^docs/.|^[^/]+\\.md$"))' files.jsonl)"
+              # A failed or partial page read must never be taken as the
+              # whole list (station #866): any error here means full run.
+              if ! gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
+                --jq '.[] | {filename, previous_filename}' > files.jsonl; then
+                echo "reading the changed-file list failed: full run"
+              elif ! listed="$(jq -s 'length' files.jsonl)"; then
+                echo "the changed-file list could not be parsed: full run"
+              else
+                printf 'pull request reports %s changed files; listed %s\n' "$PR_CHANGED_FILES" "$listed"
+                jq -r '.filename, (.previous_filename // empty) | @json' files.jsonl
+                head_after="$(current_head)"
+                if [ "$head_after" != "$EVENT_HEAD_SHA" ]; then
+                  printf 'pull request head moved to %s while listing files: full run\n' "${head_after:-(read failed)}"
+                elif [ "$listed" -gt 0 ] && [ "$listed" = "$PR_CHANGED_FILES" ]; then
+                  docs_only="$(jq -s '[.[] | .filename, (.previous_filename // empty)]
+                    | all(test("^docs/.|^[^/]+\\.md$"))' files.jsonl)" || docs_only=false
+                else
+                  echo "the changed-file list is not complete: full run"
+                fi
               fi
             else
               echo "pull request head is not this run's commit, or the read failed: full run"
