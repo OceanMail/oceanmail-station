@@ -17,6 +17,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::{Signer, SigningKey};
+use oceanmail_station::key_directory::{self, DirectoryKey, KeyDirectory, NoKey};
+use oceanmail_station::wharf_client::control::{
+    Change, GrantEvent, GrantResult, GrantStatus, KeyStanding, TelemetryEvent,
+};
 use oceanmail_station::wharf_client::{
     self, Identity, Link, Registration as Standing, WharfClient, WharfError, WharfStore, WharfUrl,
 };
@@ -635,8 +639,9 @@ impl State {
                     "call_sign": n, "serial": st.key_serial,
                     "key_id": hex(&sha256(key)[..16]),
                     "sealing_key": {"alg": "x25519", "public_key": b64url(key)},
-                    "tls_cert_sha256": null, "ocp_link_key": null,
-                    "directory_key_id": key_id,
+                    "tls_cert_sha256": "ab".repeat(32), "ocp_link_key": null,
+                    "issued_at": "2026-12-28T00:00:00Z", "not_before": "2026-12-28T00:00:00Z",
+                    "not_after": "2027-12-28T00:00:00Z", "directory_key_id": key_id,
                 })
                 .to_string();
                 let mut signed = b"OceanMail station key record v1\0".to_vec();
@@ -1821,4 +1826,361 @@ async fn the_operator_command() {
     assert_eq!((code, line), (1, Value::Null));
     assert!(err.contains("refused this (403)"), "{err}");
     assert_eq!(run(&["status", "--replace"]).0, 2);
+}
+
+// --------------------------------------- the control calls (station #813)
+
+fn unix(text: &Value) -> i64 {
+    parse_rfc3339(text.as_str().unwrap())
+        .unwrap()
+        .unix_timestamp()
+}
+
+/// One vector request as the typed call that a Station makes, and its
+/// answer back in the contract's words. `Err` is the status the Wharf
+/// refuses with, or 422 for what the client does not send at all.
+async fn typed(client: &WharfClient, request: &Value) -> Result<Value, u16> {
+    let body = &request["body"];
+    let refused = |err: WharfError| match err {
+        WharfError::Refused { status, .. } => status,
+        WharfError::Local(_) => 422,
+        other => panic!("{request}: {other}"),
+    };
+    match request["path"].as_str().unwrap() {
+        "/v0/station/grant-events" => {
+            let event = GrantEvent {
+                event_id: body["event_id"].as_str().unwrap().parse().unwrap(),
+                account: body["account"].as_str().unwrap().into(),
+                change: match body["kind"].as_str().unwrap() {
+                    "joined" => Change::Joined,
+                    _ => Change::Departed,
+                },
+                occurred_at: unix(&body["occurred_at"]),
+            };
+            let result = client.report_grant(&event, NOW).await.map_err(refused)?;
+            let result = match result {
+                GrantResult::PendingConfirmation => "pending_confirmation",
+                GrantResult::AlreadyActive => "already_active",
+                GrantResult::Departed => "departed",
+                GrantResult::NotOnStation => "not_on_station",
+                GrantResult::Stale => "stale",
+            };
+            Ok(json!({"event_id": event.event_id, "result": result}))
+        }
+        "/v0/station/grants" => {
+            let list = client.grants(NOW).await.map_err(refused)?;
+            Ok(list
+                .into_iter()
+                .map(|g| {
+                    let status = match g.status {
+                        GrantStatus::Active => "active",
+                        GrantStatus::Departed => "departed",
+                    };
+                    json!({"account": g.account, "call_sign": g.call_sign, "status": status,
+                           "claimed_at": g.claimed_at, "confirmed_at": g.confirmed_at,
+                           "departed_at": g.departed_at})
+                })
+                .collect())
+        }
+        "/v0/station/telemetry" => {
+            let mut events = Vec::new();
+            for event in body["events"].as_array().unwrap() {
+                let Some(data) = event["data"].as_object() else {
+                    // The type has no room for it.
+                    return Err(422);
+                };
+                events.push(TelemetryEvent {
+                    seq: event["seq"].as_u64().unwrap(),
+                    occurred_at: unix(&event["occurred_at"]),
+                    kind: event["kind"].as_str().unwrap().into(),
+                    data: data.clone(),
+                });
+            }
+            let ack = client.send_telemetry(&events, NOW).await.map_err(refused)?;
+            Ok(
+                json!({"accepted": ack.accepted, "duplicates": ack.duplicates,
+                      "acked_through": ack.acked_through}),
+            )
+        }
+        other => panic!("no typed call for {other}"),
+    }
+}
+
+/// The `grants` and `telemetry` vectors through the typed calls. `keys` has
+/// its own test below, because its answer goes into the key directory.
+#[tokio::test]
+async fn the_typed_calls_follow_the_vectors() {
+    for file in ["grants.json", "telemetry.json"] {
+        let path = format!("{}/tests/vectors/wharf/{file}", env!("CARGO_MANIFEST_DIR"));
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mock = start_mock().await;
+        let (boat, _) = Boat::joined(&mock).await;
+        // Only for the matcher's captures; these vectors keep none.
+        let mut matcher = Client {
+            url: mock.url(),
+            ca_pem: String::new(),
+            keys: HashMap::new(),
+            certs: HashMap::new(),
+            caps: Map::new(),
+        };
+        let mut asked = 0;
+        for (i, step) in doc["steps"].as_array().unwrap().iter().enumerate() {
+            if step.get("operator").is_some() {
+                mock.state.lock().unwrap().operator(step);
+            }
+            let Some(request) = step.get("request") else {
+                continue;
+            };
+            asked += 1;
+            let want = &step["response"];
+            match typed(&boat.client(), request).await {
+                Ok(got) => {
+                    assert_eq!(want["status"], 200, "{file} step {i}");
+                    matches(
+                        &want["body"],
+                        &got,
+                        &mut matcher,
+                        &format!("{file} step {i}"),
+                    )
+                    .unwrap();
+                }
+                Err(status) => assert_eq!(want["status"], status, "{file} step {i}"),
+            }
+        }
+        assert!(asked >= 8, "{file}");
+    }
+}
+
+#[tokio::test]
+async fn a_sealing_key_is_handed_in_signed_and_read_back() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    let client = boat.client();
+    let signer = mock.state.lock().unwrap().directory_key.verifying_key();
+    let directory = KeyDirectory::new(DirectoryKey::parse(&b64url(signer.as_bytes())).unwrap());
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    key_directory::initialize(&db).unwrap();
+    // 2026-12-29, inside the mock's records.
+    let now = 1_798_500_000;
+
+    let refused = client.submit_sealing_key(&[0; 32], now).await;
+    assert!(
+        matches!(refused, Err(WharfError::Refused { status: 422, .. })),
+        "{refused:?}"
+    );
+    let key = [7; 32];
+    let handed_in = client.submit_sealing_key(&key, now).await.unwrap();
+    assert_eq!(handed_in, KeyStanding::Pending);
+    client.fetch_keys(&directory, &mut db, now).await.unwrap();
+    let found = |db: &_| directory.sealing_key(db, "wdx1234", now).unwrap();
+    assert_eq!(found(&db), Err(NoKey::Unknown));
+
+    mock.state
+        .lock()
+        .unwrap()
+        .operator(&json!({"operator": "sign_key", "call_sign": "wdx1234"}));
+    let again = client.submit_sealing_key(&key, now).await.unwrap();
+    assert_eq!(again, KeyStanding::Current);
+    let added = client.fetch_keys(&directory, &mut db, now).await.unwrap();
+    assert_eq!(added.changed, ["wdx1234"]);
+    assert_eq!(found(&db).unwrap().public, key);
+
+    // A Wharf that serves nothing, or records of its own making, takes
+    // nothing away and adds nothing.
+    for body in [
+        json!({"records": []}),
+        json!({"records": [{"record": "e30", "signature": b64url(&[1; 64]),
+                            "directory_key_id": hex(&sha256(signer.as_bytes())[..16])}]}),
+    ] {
+        answer_with(
+            &mock,
+            Some(Canned {
+                status: 200,
+                headers: vec![],
+                body,
+            }),
+        );
+        let added = client.fetch_keys(&directory, &mut db, now).await.unwrap();
+        assert!(added.changed.is_empty());
+        assert_eq!(found(&db).unwrap().public, key);
+    }
+}
+
+/// Too many open joins must not stop the departure that frees a place. The
+/// wait outlives the process, and does not put an old certificate back.
+#[tokio::test]
+async fn a_control_rate_limit_holds_only_its_own_kind_of_request() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    let event = |change| GrantEvent {
+        event_id: uuid::Uuid::new_v4(),
+        account: "ann".into(),
+        change,
+        occurred_at: OffsetDateTime::now_utc().unix_timestamp(),
+    };
+    answer_with(
+        &mock,
+        Some(Canned {
+            status: 429,
+            headers: vec![],
+            body: json!({"error": "too many unconfirmed joins"}),
+        }),
+    );
+    let limited = boat
+        .client()
+        .report_grant(&event(Change::Joined), NOW)
+        .await;
+    assert!(
+        matches!(limited, Err(WharfError::RateLimited { wait }) if wait.as_secs() == 3600),
+        "{limited:?}"
+    );
+    answer_with(&mock, None);
+    let sent = requests(&mock);
+    let waits = boat
+        .client()
+        .report_grant(&event(Change::Joined), NOW + 10)
+        .await;
+    assert!(
+        matches!(waits, Err(WharfError::RateLimited { .. })),
+        "{waits:?}"
+    );
+    assert_eq!(requests(&mock), sent, "asked during the wait");
+
+    let left = boat
+        .client()
+        .report_grant(&event(Change::Departed), NOW + 10)
+        .await;
+    assert_eq!(left.unwrap(), GrantResult::NotOnStation);
+    boat.client().grants(NOW + 10).await.unwrap();
+    let later = boat
+        .client()
+        .report_grant(&event(Change::Joined), NOW + 3600)
+        .await;
+    assert_eq!(later.unwrap(), GrantResult::PendingConfirmation);
+}
+
+#[tokio::test]
+async fn answers_that_do_not_fit_the_question_are_not_taken() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    let client = boat.client();
+    let say = |status, body| {
+        answer_with(
+            &mock,
+            Some(Canned {
+                status,
+                headers: vec![],
+                body,
+            }),
+        )
+    };
+    let protocol = |what: &str, err: Option<WharfError>| {
+        assert!(
+            matches!(err, Some(WharfError::Protocol(_))),
+            "{what}: {err:?}"
+        )
+    };
+    let event = GrantEvent {
+        event_id: uuid::Uuid::new_v4(),
+        account: "ann".into(),
+        change: Change::Joined,
+        occurred_at: NOW,
+    };
+    say(200, json!({"event_id": new_uuid(), "result": "stale"}));
+    protocol(
+        "another event",
+        client.report_grant(&event, NOW).await.err(),
+    );
+    say(200, json!({"event_id": event.event_id, "result": "maybe"}));
+    protocol("a new result", client.report_grant(&event, NOW).await.err());
+    say(
+        200,
+        json!([{"account": "ann", "call_sign": "kx9zz", "status": "active",
+                "claimed_at": null, "confirmed_at": null, "departed_at": null}]),
+    );
+    protocol("another Station's grant", client.grants(NOW).await.err());
+    say(202, json!({"status": "current"}));
+    protocol(
+        "202 but current",
+        client.submit_sealing_key(&[7; 32], NOW).await.err(),
+    );
+    let one = [TelemetryEvent {
+        seq: 1,
+        occurred_at: NOW,
+        kind: "link.up".into(),
+        data: Map::new(),
+    }];
+    say(
+        200,
+        json!({"accepted": 0, "duplicates": 0, "acked_through": 1}),
+    );
+    protocol(
+        "an event lost",
+        client.send_telemetry(&one, NOW).await.err(),
+    );
+
+    // Not registered: nothing is sent.
+    let nobody = Boat::new();
+    let sent = requests(&mock);
+    let got = nobody.client().send_telemetry(&one, NOW).await;
+    assert!(matches!(got, Err(WharfError::Local(_))), "{got:?}");
+    assert_eq!(requests(&mock), sent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_keys_command_fills_the_station_database() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    boat.client()
+        .submit_sealing_key(&[7; 32], NOW)
+        .await
+        .unwrap();
+    mock.state
+        .lock()
+        .unwrap()
+        .operator(&json!({"operator": "sign_key", "call_sign": "wdx1234"}));
+    let key = b64url(
+        mock.state
+            .lock()
+            .unwrap()
+            .directory_key
+            .verifying_key()
+            .as_bytes(),
+    );
+    let db = boat.dir.join("station.db");
+    let run = |key: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_oceanmail-station-wharf"))
+            .args(["keys", "--directory-key", key, "--state-db"])
+            .arg(&db)
+            .arg("--state-file")
+            .arg(boat.dir.join("wharf.json"))
+            .output()
+            .unwrap();
+        let line: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        let err = String::from_utf8(out.stderr).unwrap();
+        (out.status.code().unwrap(), line, err)
+    };
+    // It does not make a database that the Station would never read.
+    let (code, _, err) = run(&key);
+    assert_eq!(code, 1, "{err}");
+    assert!(!db.exists());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x)")
+        .unwrap();
+
+    let (code, line, err) = run(&key);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let none: [&str; 0] = [];
+    assert_eq!(
+        line,
+        json!({"changed": ["wdx1234"], "conflicts": none, "nothing_new": 0, "refused": 0})
+    );
+    assert_eq!(run(&key).1["nothing_new"], 1);
+    // Another directory key: the record is not its own.
+    let other = SigningKey::from_bytes(&[9; 32]).verifying_key();
+    let (code, line, err) = run(&b64url(other.as_bytes()));
+    assert_eq!((code, &line["refused"]), (0, &json!(1)));
+    assert!(err.contains("signed by another directory key"), "{err}");
+    assert_eq!(run("nonsense").0, 1);
 }
