@@ -541,7 +541,75 @@ async fn crew_device_on_lan_reaches_no_management_route() {
         200
     );
     let escalate = json!({"permissions": ["station_admin"]});
-    let departure = json!({"departure_at_unix": 4_102_444_800_i64});
+    // Station #862: alice has a departure the admin set. The crew device's
+    // own write below would be accepted if it were checked only after
+    // writing: a time in range, unlike a far one that is refused as invalid
+    // whoever sends it. After the refusals the admin reads the same record.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let alice_departure = || async {
+        let (status, body) = https(
+            &s,
+            &ca,
+            "GET",
+            "/api/v1/accounts/alice/departure",
+            Some(&admin),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "admin reads alice's departure on LAN");
+        body
+    };
+    let (status, _) = https(
+        &s,
+        &ca,
+        "PUT",
+        "/api/v1/accounts/alice/departure",
+        Some(&admin),
+        Some(json!({"departure_at_unix": now + 30 * 86_400})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "admin sets alice's departure on LAN");
+    let alice_before = alice_departure().await;
+    assert_eq!(
+        alice_before["departure"]["departure_at_unix"],
+        now + 30 * 86_400
+    );
+    // A restore is refused while the departure has not passed, whoever
+    // asks, so it needs an account whose departure has passed and whose
+    // grace has not ended: bob, departed a day ago with 30 days of grace.
+    // The Station takes no past time over HTTP, so the test writes it as
+    // of a minute before that day.
+    oceanmail_station::account_grants::set_departure(
+        &s.root.join("station.db"),
+        "bob",
+        now - 86_400,
+        Some(30),
+        "test",
+        now - 86_400 - 60,
+    )
+    .unwrap();
+    let bob_departure = || async {
+        let (status, body) = https(
+            &s,
+            &ca,
+            "GET",
+            "/api/v1/accounts/bob/departure",
+            Some(&admin),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "admin reads bob's departure on LAN");
+        body
+    };
+    let bob_before = bob_departure().await;
+    assert_eq!(bob_before["departure"]["departed"], true);
+    let departure = json!({"departure_at_unix": now + 60 * 86_400, "grace_days": 30});
     for (method, path, body) in [
         ("GET", "/api/v1/devices".to_string(), None),
         (
@@ -588,7 +656,7 @@ async fn crew_device_on_lan_reaches_no_management_route() {
         ),
         (
             "POST",
-            "/api/v1/accounts/alice/departure/restore".to_string(),
+            "/api/v1/accounts/bob/departure/restore".to_string(),
             None,
         ),
     ] {
@@ -658,6 +726,11 @@ async fn crew_device_on_lan_reaches_no_management_route() {
     // Nothing moved: same devices, same permissions, nobody revoked, and the
     // crew device still cannot list devices after its escalation attempt.
     assert_eq!(devices().await, before);
+    // Station #862: the refused PUT and DELETE left alice's departure as
+    // the admin set it, and the refused restore left bob departed (the
+    // policy is checked below).
+    assert_eq!(alice_departure().await, alice_before);
+    assert_eq!(bob_departure().await, bob_before);
     let row = |id: &str| {
         before["devices"]
             .as_array()
@@ -694,7 +767,22 @@ async fn crew_device_on_lan_reaches_no_management_route() {
     .await
     .unwrap();
     assert_eq!(status, 200, "admin control: departure routes are on LAN");
+    // The refused policy write (60 days) changed nothing (station #862).
     assert_eq!(policy["default_grace_days"], 7, "ADR-015 Q75 default");
+    // Admin control for the restore case: bob can be restored, so a
+    // restore that wrote before its check would have shown above.
+    let (status, restored) = https(
+        &s,
+        &ca,
+        "POST",
+        "/api/v1/accounts/bob/departure/restore",
+        Some(&admin),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "admin restores bob on LAN");
+    assert_eq!(restored["restored"], true);
     // Station #139: a device reads its own pre-purge warnings on LAN.
     let (status, warnings) = https(
         &s,

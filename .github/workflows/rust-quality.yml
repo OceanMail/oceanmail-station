@@ -43,6 +43,11 @@ jobs:
           printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
           printf 'CARGO_HOME=%s\n' "$CARGO_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+      - name: Direct dependencies are exact versions (ADR-028 rule 2)
+        # Every direct dependency in Cargo.toml, ocp/Cargo.toml and
+        # ocp/fuzz/Cargo.toml is =x.y.z; path dependencies are exempt
+        # (station #811).
+        run: python3 scripts/check-exact-deps.py
       - name: Clippy, all targets, warnings denied
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Rustdoc, whole workspace, warnings denied
