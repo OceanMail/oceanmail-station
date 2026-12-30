@@ -202,24 +202,27 @@ fn survival_holds_large_relay_mail_until_the_route_measures_fast() {
 #[test]
 fn held_relay_mail_places_no_call_and_an_unknown_route_is_probed() {
     let now = now_ms();
-    let older = format!("{:013}-older", now - 2);
+    let older = format!("{:013}-older", now - 3);
+    let middle = format!("{:013}-middle", now - 2);
     let newer = format!("{:013}-newer", now - 1);
     let (root, names) = spool(
         "relay-only",
-        &[(&older, "x@c.test", 3000), (&newer, "y@d.test", 3000)],
+        &[
+            (&older, "x@c.test", 3000),
+            (&middle, "y@d.test", 3000),
+            (&newer, "z@d.test", 3000),
+        ],
     );
-    // No sample: one call offers the oldest item alone, to measure the
-    // route (the fake TNC hangs up, so no sample is made).
+    // No sample: one call offers the oldest items until they carry the
+    // 4096 bytes a sample needs, here two, to measure the route (the fake
+    // TNC hangs up, so no sample is made).
     let tnc = fake_tnc();
     let s = spawn(&root, tnc.port);
-    assert_eq!(
-        first_offer(&tnc, &names, &s),
-        vec![older.clone()],
-        "{}",
-        s.log()
-    );
+    let mut want = vec![older.clone(), middle.clone()];
+    want.sort();
+    assert_eq!(first_offer(&tnc, &names, &s), want, "{}", s.log());
     assert!(
-        s.wait_log("band 2 offers 1 of 2 queued", Duration::from_secs(10)),
+        s.wait_log("band 2 offers 2 of 3 queued", Duration::from_secs(10)),
         "{}",
         s.log()
     );
@@ -237,6 +240,46 @@ fn held_relay_mail_places_no_call_and_an_unknown_route_is_probed() {
     assert_eq!(
         tnc.connects_within(Duration::from_secs(5)),
         0,
+        "{}",
+        s.log()
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Codex on #880: held relay mail fills the queue's first MAX_BATCH (1000)
+/// names, and this Station's own mail is behind it. On a route measured at
+/// Tier 0, the own item still places a call and is offered.
+#[test]
+fn held_relay_mail_does_not_hide_the_mail_behind_it() {
+    let now = now_ms();
+    let relay: Vec<String> = (0..1001u128)
+        .map(|i| format!("{:013}-relay{i:04}", now - 5000 + i))
+        .collect();
+    let own = format!("{:013}-own", now - 1);
+    let mut items: Vec<(&str, &str, usize)> = relay
+        .iter()
+        .map(|name| (name.as_str(), "x@c.test", 1100))
+        .collect();
+    items.push((&own, "a1@a.test", 100));
+    let (root, names) = spool("behind", &items);
+    // The database exists once the station has run; then the samples.
+    let tnc = fake_tnc();
+    let s = spawn(&root, tnc.port);
+    let _ = first_offer(&tnc, &names, &s);
+    drop(s);
+    fast_samples(&root, now);
+
+    let tnc = fake_tnc();
+    let s = spawn_with(&root, tnc.port, &[TIER_0]);
+    assert_eq!(
+        first_offer(&tnc, &names, &s),
+        vec![own.clone()],
+        "{}",
+        s.log()
+    );
+    assert!(
+        s.wait_log("band 2 offers 1 of 1002 queued", Duration::from_secs(10)),
         "{}",
         s.log()
     );

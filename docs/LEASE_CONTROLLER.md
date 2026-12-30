@@ -347,11 +347,14 @@ link is never treated as fast, and never as free. The tier then:
   yet, so they don't lift the rule. This Station's own mail, and mail with
   no account binding, always stay eligible; queued mail is ordinary
   payload, which `tier_allows` never defers.
-- with an unknown tier, also lets through the oldest item the survival
-  rule would hold (`tier_eligible` in the daemon): only a call that moves
-  mail makes a sample, so without it a route whose queue is relay mail
-  would stay unknown until that mail is stranded, after every quiet spell.
-  A measured Tier 0 keeps the rule as written.
+- with an unknown tier, also lets through the oldest items the survival
+  rule would hold, until they carry `OCEANMAIL_TIER_MIN_SAMPLE_BYTES` (at
+  least one item; `TierGate` in the daemon): only a call that moves that
+  much mail makes a sample that counts, so without them a route whose
+  queue is relay mail would stay unknown until that mail is stranded,
+  after every quiet spell. A measured Tier 0 keeps the rule as written.
+- filters before the session's 1000-item limit, so held relay mail at the
+  front of a queue never hides the mail behind it.
 
 Mail that waits places no call: the poll calls a peer only when an item
 may go under the route's tier (or a pull is due), so held relay mail
