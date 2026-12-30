@@ -18,9 +18,13 @@ updates:
         # (rcgen 0.13 -> 0.14) as major, so breaking updates that need code
         # changes come as their own PRs instead of failing the group (#566).
         update-types: ["minor", "patch"]
-        # Exact pins are upgraded deliberately (Cargo.toml, ocp/Cargo.toml):
-        # liblzma keeps xz bytes stable (ADR-014), reed-solomon-simd has one
-        # maintainer (ADR-028). They come as their own PRs, outside the group.
+        # Every direct dependency is an exact pin, =x.y.z (ADR-028 rule 2,
+        # station #811; CI checks it). Dependabot's cargo default,
+        # bump-if-necessary, rewrites such a pin to the new version and keeps
+        # the "=", so the group still updates them. Two are upgraded
+        # deliberately instead: liblzma keeps xz bytes stable (ADR-014),
+        # reed-solomon-simd has one maintainer (ADR-028). They come as their
+        # own PRs, outside the group.
         # liblzma* also covers liblzma-sys, which carries the bundled xz
         # sources under a caret requirement (Tigh on #563).
         exclude-patterns:
