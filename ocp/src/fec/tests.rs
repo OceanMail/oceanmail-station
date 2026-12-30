@@ -468,6 +468,29 @@ fn a_key_is_given_up_when_no_new_set_of_k_can_form() {
     );
 }
 
+/// Station #882, the boundary (Gaeta's N1 on #884): with K = 4 and W = 4,
+/// a failed set of originals leaves exactly K untaken indices, the
+/// repairs. That is still a set, so the key is kept and they rebuild it.
+#[test]
+fn a_key_with_exactly_k_untaken_indices_left_is_kept() {
+    let data = item(120, 5);
+    let enc = Encoder::new(&data, 36, 120).unwrap();
+    let k = enc.k();
+    assert_eq!((k, repair_window(k, 36, 120)), (4, 4));
+    let mut originals = enc.original_frames();
+    originals[1][14] ^= 1;
+    originals[1] = reseal(originals[1].clone());
+    let mut rx = Receiver::new(120, DEFAULT_MAX_PARTIALS);
+    assert_eq!(feed(&mut rx, &originals, k), Ingest::Mismatch { have: 4 });
+    assert_eq!(
+        feed(&mut rx, &enc.repair_frames(0, 4).unwrap(), k),
+        Ingest::Complete(Rebuilt {
+            fp: fingerprint(&data),
+            data
+        })
+    );
+}
+
 /// N1: rule 9's memory is bounded; the oldest key is forgotten first.
 #[test]
 fn rebuilt_keys_are_remembered_up_to_the_limit() {
