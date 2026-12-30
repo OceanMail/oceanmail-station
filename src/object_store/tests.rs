@@ -702,3 +702,32 @@ fn a_torn_line_and_an_old_held_file_are_read() {
     assert_eq!(rec["outcome"], "delivered");
     assert!(rec.get("message_id").is_none());
 }
+
+/// Codex on #860: a file found from an earlier pass is named with the
+/// directory it is in, `new/` or `cur/`, which the pass syncs before the
+/// record (the earlier pass may have stopped between rename and sync).
+#[test]
+fn a_file_found_again_names_its_directory() {
+    let lab = Lab::new();
+    let maildir = lab.mailboxes().join("clark");
+    assert_eq!(in_maildir(&maildir, "omail-aa-01").unwrap(), None);
+    write_maildir(&maildir, "omail-aa-01", MSG).unwrap();
+    assert_eq!(
+        in_maildir(&maildir, "omail-aa-01").unwrap(),
+        Some(maildir.join("new"))
+    );
+    fs::rename(
+        maildir.join("new/omail-aa-01"),
+        maildir.join("cur/omail-aa-01:2,S"),
+    )
+    .unwrap();
+    assert_eq!(
+        in_maildir(&maildir, "omail-aa-01").unwrap(),
+        Some(maildir.join("cur"))
+    );
+    assert_eq!(
+        in_maildir(&maildir, "omail-aa-0").unwrap(),
+        None,
+        "a prefix is not the file"
+    );
+}

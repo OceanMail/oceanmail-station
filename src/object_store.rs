@@ -497,9 +497,15 @@ impl ObjectStore {
                             let maildir = self.mailboxes.join(&name);
                             rec["mailbox"] = json!(name);
                             let file = format!("omail-{}-{}", held.fp, rcpt_key(rcpt));
-                            if !in_maildir(&maildir, &file)? {
-                                write_maildir(&maildir, &file, &message)?;
-                                done.written += 1;
+                            match in_maildir(&maildir, &file)? {
+                                // Written by an earlier pass, which may have
+                                // stopped before it synced the directory: its
+                                // name must be durable before the record.
+                                Some(dir) => sync_dir(&dir)?,
+                                None => {
+                                    write_maildir(&maildir, &file, &message)?;
+                                    done.written += 1;
+                                }
                             }
                             fault(Step::InMailbox)?;
                             "delivered"
@@ -564,25 +570,27 @@ fn rcpt_key(rcpt: &str) -> String {
     hex(&Sha256::digest(rcpt.to_ascii_lowercase().as_bytes())[..8])
 }
 
-/// Is `file` in the Maildir already: in `new/`, or in `cur/` with or
-/// without the flags a reader adds (`:2,S`)?
-fn in_maildir(maildir: &Path, file: &str) -> io::Result<bool> {
-    if maildir.join("new").join(file).exists() {
-        return Ok(true);
+/// The directory that holds `file` if it is in the Maildir already: `new/`,
+/// or `cur/` with or without the flags a reader adds (`:2,S`).
+fn in_maildir(maildir: &Path, file: &str) -> io::Result<Option<PathBuf>> {
+    let new = maildir.join("new");
+    if new.join(file).exists() {
+        return Ok(Some(new));
     }
+    let cur = maildir.join("cur");
     let flagged = format!("{file}:");
-    match fs::read_dir(maildir.join("cur")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+    match fs::read_dir(&cur) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
         Ok(entries) => {
             for entry in entries {
                 let name = entry?.file_name();
                 let name = name.to_string_lossy();
                 if name == file || name.starts_with(&flagged) {
-                    return Ok(true);
+                    return Ok(Some(cur));
                 }
             }
-            Ok(false)
+            Ok(None)
         }
     }
 }
