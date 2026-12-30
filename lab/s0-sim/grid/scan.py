@@ -59,6 +59,11 @@ HOLD_S = float(os.environ.get("SCAN_HOLD_S", "12"))
 ENERGY_DB = float(os.environ.get("SCAN_ENERGY_DB", "1.0"))
 POLL_S = 0.1
 IDLE_S = float(os.environ.get("SCAN_IDLE_S", "600"))
+# SCAN_SETTLE=1: after a retune, keep LISTEN OFF until the retune time is
+# over (and 0.1 s more), so Mercury's decoders never see the step from the
+# radio's mute back to noise
+SETTLE = os.environ.get("SCAN_SETTLE") == "1"
+RETUNE_S = 0.2  # set from the command line
 RETRIES = int(os.environ.get("SCAN_RETRIES", "0"))  # caller's RETRIES; 0 = Mercury's default
 SESSION_BYTES = int(os.environ.get("SCAN_SESSION_BYTES", "4000"))
 
@@ -129,6 +134,8 @@ class Scanner(threading.Thread):
     def tune(self, ch):
         self.cmd("LISTEN OFF")
         self.lab.sim_cmd("tune %s %d" % (self.node.name, ch))
+        if SETTLE:
+            gridlab.sleep(RETUNE_S + 0.1)
         self.cmd("LISTEN ON")
         self.chan = ch
         self.hops += 1
@@ -349,9 +356,13 @@ def main():
     profile, nch, mode, dwell, stop, kind = a[0], int(a[1]), a[2], float(a[3]), a[4], a[5]
     seed, slot, calls = int(a[6]), int(a[7]), int(a[8])
     retune = float(a[9]) if len(a) > 9 else 0.2
+    global RETUNE_S
+    RETUNE_S = retune
     voice = os.environ.get("VOICE") == "1"
     edb = "-e%g" % ENERGY_DB if stop == "energy" and ENERGY_DB != 1.0 else ""
     edb += "-rt%d" % RETRIES if kind == "call" and RETRIES else ""
+    edb += "-fnoise" if os.environ.get("SCAN_RETUNE_FILL") == "noise" else ""
+    edb += "-settle" if SETTLE else ""
     tag = "scan-%s-n%d-%s-d%g-%s%s-%s-r%g-s%d%s" % (profile, nch, mode, dwell, stop, edb, kind, retune, seed,
                                                    "-voice" if voice else "")
     run_dir = os.path.join(os.environ.get("GRID_OUT", "/tmp/grid"), tag)

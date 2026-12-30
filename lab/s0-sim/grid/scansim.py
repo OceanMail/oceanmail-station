@@ -5,7 +5,8 @@
 SIMULATOR ONLY: never on-air evidence. This is `s0sim.Sim` with one
 change: every node is on a channel, and a node hears a link only while
 the link's sender is on the node's own channel. A node that changes
-channel hears silence (zeros) for `--retune-s`, the radio's retune time.
+channel hears silence (zeros) for `--retune-s`, the radio's retune time
+(SCAN_RETUNE_FILL=noise: its own noise instead, with no step).
 Everything else is s0sim's: Mercury on the virtual-clock socket, a
 Watterson channel per link direction, collisions as summed audio, pacing
 and the late-block count (gate SIM-5).
@@ -91,6 +92,7 @@ class ScanSim(s0sim.Sim):
                 n, c = spec.split(":")
                 self.chan[n] = int(c)
         self.retune_blocks = int(round(a.retune_s * 1000 / BLOCK_MS))
+        self.retune_fill = os.environ.get("SCAN_RETUNE_FILL", "zero")
         self.deaf_until = {n: 0 for n in self.nodes}
         self.tunes = {n: 0 for n in self.nodes}
         self.power = {n: deque(maxlen=POWER_HISTORY_BLOCKS) for n in self.nodes}
@@ -150,6 +152,7 @@ class ScanSim(s0sim.Sim):
         st["chan"] = dict(self.chan)
         st["tunes"] = dict(self.tunes)
         st["retune_s"] = self.retune_blocks * BLOCK_MS / 1000.0
+        st["retune_fill"] = self.retune_fill
         st["voice"] = list(self.voice_log)
         return st
 
@@ -175,7 +178,9 @@ class ScanSim(s0sim.Sim):
                 rx = {}
                 for n in self.nodes:
                     if k < self.deaf_until[n]:
-                        rx[n] = zero
+                        # SCAN_RETUNE_FILL=noise: the node's own noise
+                        # goes on through the retune (no step to silence)
+                        rx[n] = self.noise[n].last_out if self.retune_fill == "noise" else zero
                         self.power[n].append(None)
                         continue
                     c = self.chan[n]
