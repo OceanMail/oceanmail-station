@@ -78,7 +78,7 @@ jobs:
                   docs_only="$(jq -s '[.[] | .filename, (.previous_filename // empty)]
                     | all(test("^docs/.|^[^/]+\\.md$"))' files.jsonl)" || docs_only=false
                 else
-                  echo "the changed-file list is not complete: full run"
+                  echo "the changed-file list does not match the pull request's file count: full run"
                 fi
               fi
             else
