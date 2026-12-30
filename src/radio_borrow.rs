@@ -27,6 +27,14 @@
 //!    with a reason for the UI ([`Skip::RadioNotAnswering`]); there is no
 //!    power-on action to return.
 //!
+//! An Emergency pass (ADR-030 decision 15, station #841) has its own check,
+//! [`before_emergency`]: rules 1, 2, 4 and 6, but not rule 3, and rule 4
+//! listens for a bounded time and then sends. On a shared radio (R1, R2)
+//! with no voice reading nothing keys; a radio of the Station's own (R3,
+//! R4) carries no crew voice and passes rules 1 and 2.
+//! [`claim_for_emergency`] fixes the order: the check, then the radio
+//! claim, then the pass.
+//!
 //! The look-back for recent voice activity is tuning (ADR-012 leaves
 //! numeric values to measurement), so it is a required input.
 
@@ -304,6 +312,214 @@ impl BorrowSession {
     }
 }
 
+/// Whether the radio also carries the crew's voice traffic (ADR-012
+/// radio profiles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioShare {
+    /// R1 and R2: the boat's own SSB, shared with the crew. The voice rules
+    /// apply, and they fail closed.
+    Shared,
+    /// R3 and R4: a radio of the Station's own that carries no crew voice,
+    /// so the voice rules (1 and 2) pass.
+    Own,
+}
+
+/// What the receive-audio monitor on the crew's channel says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceMonitor {
+    /// No reading: no monitor, or it gave nothing. On a shared radio
+    /// nothing keys (station #841).
+    NoReading,
+    /// The monitor works and has heard nothing above its threshold.
+    Quiet,
+    /// The last activity above the threshold, Unix seconds.
+    HeardAt(i64),
+}
+
+/// Inputs gathered just before an Emergency pass (ADR-030 decision 15).
+#[derive(Clone, Debug)]
+pub struct BeforeEmergency<'a> {
+    pub now_unix: i64,
+    pub radio: RadioShare,
+    pub reading: RigReading,
+    /// The frequency/mode the Station last recorded for this rig.
+    pub recorded: Option<&'a RigSetting>,
+    pub voice: VoiceMonitor,
+    /// The rig's busy/DCD indication where the control protocol has one.
+    pub busy_indication: Option<bool>,
+    /// Mercury's busy report for the channel the pass goes out on; `None`
+    /// when it cannot say (rule 4).
+    pub mercury_channel_busy: Option<bool>,
+    /// How long this pass has already listened for a clear channel.
+    pub listened: Duration,
+}
+
+/// Tuning for [`before_emergency`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmergencyPolicy {
+    /// Crew-channel activity this recent holds the pass (rule 1).
+    pub voice_lookback: Duration,
+    /// Rule 4: the longest a pass listens for a clear channel before it
+    /// sends anyway, as Mercury bounds its station messages.
+    pub listen_bound: Duration,
+}
+
+/// Rule 4's bound in the #823 write-up: about 10 seconds.
+pub const EMERGENCY_LISTEN_BOUND: Duration = Duration::from_secs(10);
+
+/// Why an Emergency pass does not key now. Every reason is for the log and
+/// the helm, as with [`Skip`]. A skipped pass is tried again at the next
+/// pass; nothing here gives up on the Emergency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmergencySkip {
+    /// Rule 6: the rig did not answer; the Station never powers it on.
+    RadioNotAnswering,
+    /// Rule 2: the rig is not where the Station last recorded it: the crew
+    /// is using it.
+    CrewChangedSetting {
+        recorded: RigSetting,
+        found: RigSetting,
+    },
+    /// Rule 2, first sighting: nothing recorded to compare with. The caller
+    /// records `found`, and the next pass can go.
+    NoRecordedSetting { found: RigSetting },
+    /// Rule 1 on a shared radio with no voice reading: fail closed.
+    NoVoiceReading,
+    /// Rule 1: crew-channel activity within the look-back.
+    RecentVoiceActivity { seconds_ago: u64 },
+    /// Rule 1: the rig's own busy/DCD indication.
+    ChannelBusy,
+}
+
+/// Why [`claim_for_emergency`] did not start a pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmergencyHold {
+    /// Rule 4: the channel is not clear yet. Check again within `left`;
+    /// once the bound has passed, the pass goes.
+    Listen {
+        left: Duration,
+    },
+    Skip(EmergencySkip),
+}
+
+/// Rules 1, 2, 4 and 6 before an Emergency pass (station #841, ADR-030
+/// decision 15). Rule 3, the quiet calendar, does not apply: an Emergency
+/// may go out in a net or weather time, so this takes no calendar.
+///
+/// Checked in this order: rig answering (6), then on a shared radio the
+/// crew override (2) and the voice rules (1), then listen before transmit
+/// (4). `Ok` means the pass may key, on the rig setting it gives.
+pub fn before_emergency(
+    policy: &EmergencyPolicy,
+    facts: &BeforeEmergency<'_>,
+) -> Result<RigSetting, EmergencyHold> {
+    let skip = |s| Err(EmergencyHold::Skip(s));
+    let found = match &facts.reading {
+        RigReading::Answered(setting) => setting,
+        RigReading::NotAnswering => return skip(EmergencySkip::RadioNotAnswering),
+    };
+    if facts.radio == RadioShare::Shared {
+        match facts.recorded {
+            None => {
+                return skip(EmergencySkip::NoRecordedSetting {
+                    found: found.clone(),
+                })
+            }
+            Some(recorded) if recorded != found => {
+                return skip(EmergencySkip::CrewChangedSetting {
+                    recorded: recorded.clone(),
+                    found: found.clone(),
+                })
+            }
+            Some(_) => {}
+        }
+        match facts.voice {
+            VoiceMonitor::NoReading => return skip(EmergencySkip::NoVoiceReading),
+            VoiceMonitor::Quiet => {}
+            VoiceMonitor::HeardAt(at) => {
+                // Activity stamped in the future (clock step) counts as now.
+                let ago = facts.now_unix.saturating_sub(at).max(0) as u64;
+                if Duration::from_secs(ago) < policy.voice_lookback {
+                    return skip(EmergencySkip::RecentVoiceActivity { seconds_ago: ago });
+                }
+            }
+        }
+        if facts.busy_indication == Some(true) {
+            return skip(EmergencySkip::ChannelBusy);
+        }
+    }
+    if facts.mercury_channel_busy != Some(false) && facts.listened < policy.listen_bound {
+        return Err(EmergencyHold::Listen {
+            left: policy.listen_bound - facts.listened,
+        });
+    }
+    Ok(found.clone())
+}
+
+/// The Station's radio claim (station #688), as [`claim_for_emergency`]
+/// sees it: the daemon's claim, or a test double.
+pub trait RadioClaim {
+    /// Set the claim: a running OCP session ends `Preempted`, and no call
+    /// or answer starts while it is held.
+    fn set(&mut self);
+}
+
+/// One Emergency pass that may key. Only [`claim_for_emergency`] makes one,
+/// after the checks passed and the claim was set, so a pass cannot start
+/// any other way. The caller tunes the rig to `data_channel`, sends
+/// (`CQFRAME`, then the FEC pass), releases the claim, and does what the
+/// pass's [`Release`] says to the rig.
+///
+/// On a shared radio it is a [`BorrowSession`]: the crew's setting at the
+/// check is what rule 5 restores, and a setting other than `data_channel`
+/// during the pass is the crew's (rule 2), so it is left to them. On a
+/// radio of the Station's own no setting is the crew's, so only a rig that
+/// stops answering ends the pass early.
+#[derive(Debug)]
+pub struct EmergencyPass {
+    radio: RadioShare,
+    session: BorrowSession,
+}
+
+impl EmergencyPass {
+    /// Check a reading taken during the pass. `Ended` ends it: the next
+    /// pass goes through [`claim_for_emergency`] again.
+    pub fn check(&self, reading: &RigReading) -> Step {
+        match (self.radio, reading) {
+            (RadioShare::Own, RigReading::Answered(_)) => Step::Continue,
+            _ => self.session.check(reading),
+        }
+    }
+
+    /// The pass was sent: restore the setting found at the check (rule 5).
+    pub fn finish(self) -> Release {
+        self.session.finish()
+    }
+
+    /// The caller's own error ends the pass; still restore (rule 5).
+    pub fn fail(self) -> (Abort, Release) {
+        self.session.fail()
+    }
+}
+
+/// The fixed order of ADR-030 decision 15 (station #841):
+/// [`before_emergency`], then set the radio claim, then send on
+/// `data_channel`. The claim is set only when the checks pass, and then
+/// once.
+pub fn claim_for_emergency(
+    policy: &EmergencyPolicy,
+    facts: &BeforeEmergency<'_>,
+    data_channel: &RigSetting,
+    claim: &mut impl RadioClaim,
+) -> Result<EmergencyPass, EmergencyHold> {
+    let restore_to = before_emergency(policy, facts)?;
+    claim.set();
+    Ok(EmergencyPass {
+        radio: facts.radio,
+        session: BorrowSession::start(restore_to, data_channel.clone()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +729,298 @@ mod tests {
         assert!(session.may_transmit(Some(false)));
         assert!(!session.may_transmit(Some(true)));
         assert!(!session.may_transmit(None));
+    }
+
+    // Station #841: the Emergency check before the radio claim.
+
+    fn emergency_policy() -> EmergencyPolicy {
+        EmergencyPolicy {
+            voice_lookback: Duration::from_secs(600),
+            listen_bound: EMERGENCY_LISTEN_BOUND,
+        }
+    }
+
+    fn emergency(recorded: Option<&RigSetting>) -> BeforeEmergency<'_> {
+        BeforeEmergency {
+            now_unix: 10 * DAY + 3_600,
+            radio: RadioShare::Shared,
+            reading: RigReading::Answered(crew()),
+            recorded,
+            voice: VoiceMonitor::Quiet,
+            busy_indication: Some(false),
+            mercury_channel_busy: Some(false),
+            listened: Duration::ZERO,
+        }
+    }
+
+    fn check(f: &BeforeEmergency<'_>) -> Result<RigSetting, EmergencyHold> {
+        before_emergency(&emergency_policy(), f)
+    }
+
+    fn skipped(s: EmergencySkip) -> Result<RigSetting, EmergencyHold> {
+        Err(EmergencyHold::Skip(s))
+    }
+
+    #[test]
+    fn a_clear_shared_radio_sends_on_its_setting() {
+        assert_eq!(check(&emergency(Some(&crew()))), Ok(crew()));
+    }
+
+    /// Done-when 1: every skip reason, each with all else clear.
+    #[test]
+    fn every_emergency_skip_reason() {
+        let recorded = crew();
+        let mut f = emergency(Some(&recorded));
+        f.reading = RigReading::NotAnswering;
+        assert_eq!(check(&f), skipped(EmergencySkip::RadioNotAnswering));
+
+        let f = emergency(None);
+        assert_eq!(
+            check(&f),
+            skipped(EmergencySkip::NoRecordedSetting { found: crew() })
+        );
+
+        let mut f = emergency(Some(&recorded));
+        f.reading = RigReading::Answered(data());
+        assert_eq!(
+            check(&f),
+            skipped(EmergencySkip::CrewChangedSetting {
+                recorded: crew(),
+                found: data()
+            })
+        );
+
+        let mut f = emergency(Some(&recorded));
+        f.voice = VoiceMonitor::HeardAt(f.now_unix - 599);
+        assert_eq!(
+            check(&f),
+            skipped(EmergencySkip::RecentVoiceActivity { seconds_ago: 599 })
+        );
+        f.voice = VoiceMonitor::HeardAt(f.now_unix - 600);
+        assert_eq!(check(&f), Ok(crew()), "outside the look-back");
+        f.voice = VoiceMonitor::HeardAt(f.now_unix + 30);
+        assert_eq!(
+            check(&f),
+            skipped(EmergencySkip::RecentVoiceActivity { seconds_ago: 0 }),
+            "activity in the future counts as now"
+        );
+
+        let mut f = emergency(Some(&recorded));
+        f.busy_indication = Some(true);
+        assert_eq!(check(&f), skipped(EmergencySkip::ChannelBusy));
+        f.busy_indication = None;
+        assert_eq!(check(&f), Ok(crew()), "no busy indication is not busy");
+    }
+
+    /// Done-when 3: on R1 or R2 with no voice reading, nothing keys, even
+    /// past the listen bound with a clear data channel.
+    #[test]
+    fn no_voice_reading_on_a_shared_radio_keys_nothing() {
+        let recorded = crew();
+        let mut f = emergency(Some(&recorded));
+        f.voice = VoiceMonitor::NoReading;
+        f.listened = Duration::from_secs(3_600);
+        assert_eq!(check(&f), skipped(EmergencySkip::NoVoiceReading));
+        let mut claim = Claim::default();
+        assert!(claim_for_emergency(&emergency_policy(), &f, &em(), &mut claim).is_err());
+        assert_eq!(claim.sets, 0);
+    }
+
+    /// R3 and R4 carry no crew voice: the voice rules pass there, and a rig
+    /// that does not answer still skips (rule 6).
+    #[test]
+    fn an_own_radio_passes_the_voice_rules() {
+        let mut f = emergency(None);
+        f.radio = RadioShare::Own;
+        f.voice = VoiceMonitor::NoReading;
+        f.busy_indication = Some(true);
+        f.reading = RigReading::Answered(data());
+        assert_eq!(check(&f), Ok(data()));
+        f.voice = VoiceMonitor::HeardAt(f.now_unix);
+        assert_eq!(check(&f), Ok(data()));
+        f.reading = RigReading::NotAnswering;
+        assert_eq!(check(&f), skipped(EmergencySkip::RadioNotAnswering));
+    }
+
+    /// Done-when 2: a quiet-calendar entry that keeps a borrowed window
+    /// off the air does not hold an Emergency at the same time.
+    #[test]
+    fn the_quiet_calendar_does_not_block_an_emergency() {
+        let recorded = crew();
+        let f = emergency(Some(&recorded));
+        let mut calendar = QuietCalendar::new();
+        calendar.add_daily(0, 24 * 60).unwrap();
+        let mut w = facts(Some(&recorded));
+        w.now_unix = f.now_unix;
+        w.window = window(f.now_unix, 10);
+        assert_eq!(
+            before_window(&policy(), &w, &calendar),
+            Decision::Skip(Skip::QuietCalendar)
+        );
+        assert_eq!(check(&f), Ok(crew()));
+    }
+
+    /// Rule 4: a busy or unknown data channel holds the pass for the rest
+    /// of the bound; at the bound it goes.
+    #[test]
+    fn listen_before_transmit_is_bounded() {
+        let recorded = crew();
+        for busy in [Some(true), None] {
+            let mut f = emergency(Some(&recorded));
+            f.mercury_channel_busy = busy;
+            assert_eq!(
+                check(&f),
+                Err(EmergencyHold::Listen {
+                    left: EMERGENCY_LISTEN_BOUND
+                })
+            );
+            f.listened = Duration::from_secs(4);
+            assert_eq!(
+                check(&f),
+                Err(EmergencyHold::Listen {
+                    left: Duration::from_secs(6)
+                })
+            );
+            f.listened = EMERGENCY_LISTEN_BOUND;
+            assert_eq!(check(&f), Ok(crew()), "{busy:?}");
+        }
+        // The voice rules are not bounded: past the bound a voice user
+        // still holds the pass.
+        let mut f = emergency(Some(&recorded));
+        f.listened = Duration::from_secs(3_600);
+        f.busy_indication = Some(true);
+        assert_eq!(check(&f), skipped(EmergencySkip::ChannelBusy));
+    }
+
+    /// A test double for the radio claim: counts the sets.
+    #[derive(Default)]
+    struct Claim {
+        sets: u32,
+    }
+
+    impl RadioClaim for Claim {
+        fn set(&mut self) {
+            self.sets += 1;
+        }
+    }
+
+    /// Done-when 4: the claim is never set before the check passes, and is
+    /// set once when it does.
+    #[test]
+    fn the_claim_is_set_only_after_the_check_passes() {
+        let recorded = crew();
+        let held: Vec<BeforeEmergency<'_>> = vec![
+            BeforeEmergency {
+                reading: RigReading::NotAnswering,
+                ..emergency(Some(&recorded))
+            },
+            emergency(None),
+            BeforeEmergency {
+                reading: RigReading::Answered(data()),
+                ..emergency(Some(&recorded))
+            },
+            BeforeEmergency {
+                voice: VoiceMonitor::NoReading,
+                ..emergency(Some(&recorded))
+            },
+            BeforeEmergency {
+                voice: VoiceMonitor::HeardAt(10 * DAY + 3_600),
+                ..emergency(Some(&recorded))
+            },
+            BeforeEmergency {
+                busy_indication: Some(true),
+                ..emergency(Some(&recorded))
+            },
+            BeforeEmergency {
+                mercury_channel_busy: None,
+                ..emergency(Some(&recorded))
+            },
+        ];
+        for f in &held {
+            let mut claim = Claim::default();
+            let got = claim_for_emergency(&emergency_policy(), f, &em(), &mut claim);
+            assert_eq!(got.unwrap_err(), check(f).unwrap_err());
+            assert_eq!(claim.sets, 0, "{f:?}");
+        }
+        let mut claim = Claim::default();
+        let pass = claim_for_emergency(
+            &emergency_policy(),
+            &emergency(Some(&recorded)),
+            &em(),
+            &mut claim,
+        );
+        assert!(pass.is_ok());
+        assert_eq!(claim.sets, 1);
+    }
+
+    /// The channel an Emergency pass goes out on in these tests.
+    fn em() -> RigSetting {
+        rig(4_125_000, "USB")
+    }
+
+    /// Adama on #864: on a shared radio the pass tunes to the data channel
+    /// and, sent or failed, restores the crew's setting found at the check
+    /// (rule 5). The Station's own retune is not an override.
+    #[test]
+    fn a_pass_on_a_shared_radio_restores_the_crew_setting() {
+        let recorded = crew();
+        let f = emergency(Some(&recorded));
+        let mut claim = Claim::default();
+        let pass = claim_for_emergency(&emergency_policy(), &f, &em(), &mut claim).unwrap();
+        assert_eq!(pass.check(&RigReading::Answered(em())), Step::Continue);
+        assert_eq!(pass.finish(), Release::RestoreTo(crew()));
+        let pass = claim_for_emergency(&emergency_policy(), &f, &em(), &mut claim).unwrap();
+        assert_eq!(pass.fail(), (Abort::Error, Release::RestoreTo(crew())));
+        let pass = claim_for_emergency(&emergency_policy(), &f, &em(), &mut claim).unwrap();
+        assert_eq!(
+            pass.check(&RigReading::NotAnswering),
+            Step::Ended(Abort::RadioNotAnswering, Release::RestoreTo(crew()))
+        );
+    }
+
+    /// A crew retune mid-pass aborts it and leaves the rig to the crew
+    /// (rule 2); the next pass runs the check again and does not key while
+    /// the crew has the radio.
+    #[test]
+    fn a_crew_retune_mid_pass_aborts_and_the_next_pass_checks_again() {
+        let recorded = crew();
+        let mut claim = Claim::default();
+        let pass = claim_for_emergency(
+            &emergency_policy(),
+            &emergency(Some(&recorded)),
+            &em(),
+            &mut claim,
+        )
+        .unwrap();
+        assert_eq!(
+            pass.check(&RigReading::Answered(data())),
+            Step::Ended(
+                Abort::CrewOverride { found: data() },
+                Release::LeaveForCrew {
+                    crew_setting: data()
+                }
+            )
+        );
+        drop(pass);
+        let next = BeforeEmergency {
+            reading: RigReading::Answered(data()),
+            ..emergency(Some(&recorded))
+        };
+        assert!(claim_for_emergency(&emergency_policy(), &next, &em(), &mut claim).is_err());
+        assert_eq!(claim.sets, 1, "the next pass did not set the claim again");
+
+        // On a radio of the Station's own, no setting is the crew's: only
+        // a rig that stops answering ends the pass, and it restores.
+        let own = BeforeEmergency {
+            radio: RadioShare::Own,
+            ..emergency(Some(&recorded))
+        };
+        let pass = claim_for_emergency(&emergency_policy(), &own, &em(), &mut claim).unwrap();
+        assert_eq!(pass.check(&RigReading::Answered(data())), Step::Continue);
+        assert_eq!(
+            pass.check(&RigReading::NotAnswering),
+            Step::Ended(Abort::RadioNotAnswering, Release::RestoreTo(crew()))
+        );
+        assert_eq!(pass.finish(), Release::RestoreTo(crew()));
     }
 }
