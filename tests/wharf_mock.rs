@@ -2184,3 +2184,68 @@ async fn the_keys_command_fills_the_station_database() {
     assert!(err.contains("signed by another directory key"), "{err}");
     assert_eq!(run("nonsense").0, 1);
 }
+
+/// Codex on #887: a `Retry-After` past the 1 h default is kept, not taken
+/// for a clock that went back and ignored.
+#[tokio::test]
+async fn a_long_retry_after_is_waited_out() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    answer_with(
+        &mock,
+        Some(Canned {
+            status: 429,
+            headers: vec![("retry-after", "7200")],
+            body: json!({"error": "slow down"}),
+        }),
+    );
+    let limited = boat.client().grants(NOW).await;
+    assert!(
+        matches!(limited, Err(WharfError::RateLimited { wait }) if wait.as_secs() == 7200),
+        "{limited:?}"
+    );
+    answer_with(&mock, None);
+    let sent = requests(&mock);
+    for at in [NOW + 10, NOW + 3700] {
+        let waits = boat.client().grants(at).await;
+        assert!(
+            matches!(waits, Err(WharfError::RateLimited { .. })),
+            "{waits:?}"
+        );
+    }
+    assert_eq!(requests(&mock), sent, "asked during the wait");
+    boat.client().grants(NOW + 7200).await.unwrap();
+}
+
+/// Codex on #887: the wait after a `429` is written under the state file's
+/// lock, so it can never undo a renewal saved meanwhile. With the lock
+/// held elsewhere, nothing is written.
+#[tokio::test]
+async fn a_control_wait_is_written_under_the_lock() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    answer_with(
+        &mock,
+        Some(Canned {
+            status: 429,
+            headers: vec![],
+            body: json!({"error": "slow down"}),
+        }),
+    );
+    let held = boat.store().lock().unwrap();
+    let got = boat.client().grants(NOW).await;
+    assert!(matches!(got, Err(WharfError::Busy)), "{got:?}");
+    assert!(boat.store().load().unwrap().control_after.is_empty());
+    drop(held);
+    let got = boat.client().grants(NOW).await;
+    assert!(
+        matches!(got, Err(WharfError::RateLimited { .. })),
+        "{got:?}"
+    );
+    assert!(boat
+        .store()
+        .load()
+        .unwrap()
+        .control_after
+        .contains_key("grants"));
+}

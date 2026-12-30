@@ -11,8 +11,13 @@ use std::time::Duration;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 
-/// The longest wait after a `429` here. The contract names no time.
+/// The wait after a `429` here without `Retry-After`. The contract names no
+/// time.
 pub const CONTROL_WAIT: Duration = Duration::from_secs(3600);
+/// The longest wait a stored deadline may hold: the longest `Retry-After`
+/// taken. A deadline further ahead is a clock that went back, and is
+/// ignored (Codex on #887: a `Retry-After` of 2 h was taken, then ignored).
+const CONTROL_LONGEST: Duration = Duration::from_secs(super::http::MAX_RETRY_AFTER);
 /// Events in one telemetry batch.
 pub const MAX_EVENTS: usize = 500;
 /// JSON text of one event's data.
@@ -249,13 +254,16 @@ impl WharfClient {
         now: i64,
     ) -> Result<Answer, WharfError> {
         let state = self.store.load()?;
-        waited(state.control_after.get(wait).copied(), CONTROL_WAIT, now)?;
+        waited(state.control_after.get(wait).copied(), CONTROL_LONGEST, now)?;
         let answer = link(registered(&state)?)?
             .send(method, path, None, body)
             .await?;
         if answer.status == 429 {
             let time = answer.retry_after().unwrap_or(CONTROL_WAIT);
-            // Read again: a renewal may have put a new key there meanwhile.
+            // Under the state file's lock, as every other change to it, and
+            // read again inside it: a renewal may have put a new key there
+            // meanwhile, and must not be undone (Codex on #887).
+            let _held = self.store.lock()?;
             let mut state = self.store.load()?;
             state
                 .control_after
