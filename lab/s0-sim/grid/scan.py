@@ -24,6 +24,10 @@ decodes, so the time a call sign is heard comes from `MONITOR ... FROM=STC`.
   scanner hears it, or CALL_MAX_S. `call`: `CONNECT STC STS` with Mercury's
   own CALL schedule; heard when the scanner decodes a CALL from STC,
   answered when the scanner reports `CONNECTED`.
+- KIND `session` (a busy channel): STA calls STB on channel 0 again and
+  again, and sends SESSION_BYTES on each session, for IDLE_S. The scanner
+  hops past; each stop on channel 0 records what it decoded there and how
+  long it stayed. The scanner must never key.
 - KIND `idle`: no caller. False stops on noise alone, and with VOICE=1 on a
   voice-like signal that comes and goes on random channels.
 
@@ -35,6 +39,7 @@ import json
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -52,6 +57,7 @@ HOLD_S = float(os.environ.get("SCAN_HOLD_S", "12"))
 ENERGY_DB = float(os.environ.get("SCAN_ENERGY_DB", "1.0"))
 POLL_S = 0.1
 IDLE_S = float(os.environ.get("SCAN_IDLE_S", "600"))
+SESSION_BYTES = int(os.environ.get("SCAN_SESSION_BYTES", "4000"))
 
 
 def start_lab(run_dir, nodes, links, profile, seed, slot, chan, retune_s):
@@ -142,7 +148,7 @@ class Scanner(threading.Thread):
     def hold(self, why, t0):
         """Stay for HOLD_S, longer while PENDING or a session lasts."""
         ch, decoded = self.chan, False
-        rec = {"t": round(t0, 2), "chan": ch, "why": why, "held_s": None, "decoded": False}
+        rec = {"t": round(t0, 2), "chan": ch, "why": why, "held_s": None, "decoded": False, "heard": []}
         self.log.write("%.2f stop on ch%d (%s)\n" % (t0, ch, why))
         self.stops.append(rec)
         end = t0 + HOLD_S
@@ -150,6 +156,9 @@ class Scanner(threading.Thread):
             new = self.lines()
             decoded = decoded or self.decoded(new)
             rec["decoded"] = decoded
+            for _, ln in new:
+                if ln.startswith("MONITOR"):
+                    rec["heard"].append(ln[8:60])
             now = self.node.now()
             if self.pending or self.connected:
                 end = max(end, now + 1.0)
@@ -185,6 +194,89 @@ class Scanner(threading.Thread):
                 gridlab.sleep(POLL_S)
 
 
+class Pair(threading.Thread):
+    """STA calls STB again and again on channel 0 and sends SESSION_BYTES
+    on each session's data port: the busy channel of AC 6."""
+
+    def __init__(self, lab, t0):
+        super().__init__(daemon=True)
+        self.t, self.t0 = {}, t0
+        for n in ("a", "b"):
+            p = lab.ports[n]["mercury"]
+            c = socket.create_connection(("127.0.0.1", p))
+            d = socket.create_connection(("127.0.0.1", p + 1))
+            self.t[n] = {"c": c, "d": d, "lines": []}
+            threading.Thread(target=self._ctl, args=(n,), daemon=True).start()
+            threading.Thread(target=self._drain, args=(d,), daemon=True).start()
+            for x in ("MYCALL ST%s" % n.upper(), "LISTEN ON"):
+                c.sendall((x + "\r").encode())
+                time.sleep(0.05)
+        self.halt = False
+        self.sessions = []   # [t_connected, t_disconnected]
+
+    def now(self):
+        return (time.time() - self.t0[0]) * gridlab.SPEED
+
+    def _ctl(self, n):
+        b = b""
+        c = self.t[n]["c"]
+        while True:
+            try:
+                d = c.recv(4096)
+            except OSError:
+                return
+            if not d:
+                return
+            b += d.replace(b"\n", b"\r")
+            while b"\r" in b:
+                ln, b = b.split(b"\r", 1)
+                ln = ln.decode(errors="replace")
+                if ln and not ln.startswith(("IAMALIVE", "BUFFER", "SN ", "BITRATE")):
+                    self.t[n]["lines"].append((self.now(), ln))
+
+    @staticmethod
+    def _drain(d):
+        while True:
+            try:
+                if not d.recv(4096):
+                    return
+            except OSError:
+                return
+
+    def wait(self, n, pred, limit):
+        end = self.now() + limit
+        i = 0
+        while self.now() < end and not self.halt:
+            lines = self.t[n]["lines"]
+            for t, ln in lines[i:]:
+                if pred(ln):
+                    return t
+            i = len(lines)
+            gridlab.sleep(0.1)
+        return None
+
+    def run(self):
+        a = self.t["a"]
+        while not self.halt:
+            a["lines"].clear()
+            a["c"].sendall(b"CONNECT STA STB\r")
+            tc = self.wait("a", lambda ln: ln.startswith(("CONNECTED", "DISCONNECTED")), 400)
+            if tc is None or not any(ln.startswith("CONNECTED") for _, ln in a["lines"]):
+                gridlab.sleep(5)
+                continue
+            rec = [round(tc, 2), None]
+            self.sessions.append(rec)
+            a["d"].sendall(bytes(random.Random(int(tc)).getrandbits(8) for _ in range(SESSION_BYTES)))
+            # Mercury's BUFFER reports are dropped above; give the transfer
+            # time, then end the session
+            self.wait("a", lambda ln: ln.startswith("DISCONNECTED"), 120 + SESSION_BYTES / 40.0)
+            if not any(ln.startswith("DISCONNECTED") for _, ln in a["lines"]):
+                a["c"].sendall(b"DISCONNECT\r")
+                self.wait("a", lambda ln: ln.startswith("DISCONNECTED"), 120)
+            rec[1] = round(self.now(), 2)
+            gridlab.sleep(3)
+
+
 def keyed(run_dir, node, offset):
     """[(t_on, t_off)] of `node` in harness time, from scansim's keying.log."""
     out, on = [], None
@@ -205,14 +297,59 @@ def keyed(run_dir, node, offset):
     return out
 
 
+def session_run(lab, run_dir, ns, t0, tag, profile, nch, mode, dwell, stop, retune, seed, rng):
+    """AC 6: the scanner meets a session between two others on channel 0."""
+    b = json.loads(lab.sim_cmd("chan s"))["block"]
+    offset = ns.now() - b * 0.02
+    pair = Pair(lab, t0)
+    pair.start()
+    sc = Scanner(lab, ns, nch, dwell, stop, rng, fixed=0 if mode == "base" else None)
+    sc.start()
+    t_start = ns.now()
+    while ns.now() - t_start < IDLE_S:
+        gridlab.sleep(1)
+    sc.halt = pair.halt = True
+    span = ns.now() - t_start
+    gridlab.sleep(1)
+    st = lab.stats()
+    busy = keyed(run_dir, "a", offset) + keyed(run_dir, "b", offset)
+    own = [iv for iv in keyed(run_dir, "s", offset) if iv[1] > t_start]
+    on0 = [x for x in sc.stops if x["chan"] == 0]
+    for x in on0:
+        x["calls_heard"] = sorted({m.split("FROM=")[1].split()[0] for m in x["heard"] if "FROM=" in m})
+        x["frames"] = sorted({" ".join(m.split()[:2]) for m in x["heard"]})
+    sess = [x for x in pair.sessions if x[1] is not None]
+    in_sess = sum(e - s for s, e in sess)
+    out = {"schema": "oceanmail-s0-scan-busy-1", "evidence_level": "SIMULATOR", "not_on_air": True,
+           "tag": tag, "profile": profile, "channels": nch, "mode": mode, "dwell_s": dwell, "stop": stop,
+           "energy_db": ENERGY_DB if stop == "energy" else None, "retune_s": retune, "seed": seed,
+           "span_s": round(span, 1), "sessions": len(sess), "session_s": round(in_sess, 1),
+           "pair_keyed_s": round(sum(min(e, t_start + span) - max(s, t_start) for s, e in busy
+                                     if e > t_start and s < t_start + span), 1),
+           "hops": sc.hops, "stops_on_busy": len(on0),
+           "held_on_busy_s": round(sum(x["held_s"] or 0 for x in on0), 1),
+           "held_on_busy_share": round(sum(x["held_s"] or 0 for x in on0) / span, 4),
+           "max_hold_s": max((x["held_s"] or 0 for x in on0), default=0),
+           "stops_heard_a_call": sum(1 for x in on0 if x["calls_heard"]),
+           "calls_heard": sorted({c for x in on0 for c in x["calls_heard"]}),
+           "stops_elsewhere": len(sc.stops) - len(on0),
+           "scanner_keyed_s": round(sum(e - s for s, e in own if e != float("inf")), 1),
+           "scanner_keyups": len(own),
+           "stops_heard_a_frame": sum(1 for x in on0 if x["heard"]),
+           "stops": [{k: x[k] for k in ("t", "why", "held_s", "calls_heard", "frames")} for x in on0],
+           "late_blocks": st["late_blocks"], "max_late_ms": st["max_late_ms"], "grid_speed": gridlab.SPEED}
+    print(json.dumps(out), flush=True)
+
+
 def main():
     a = sys.argv[1:]
     profile, nch, mode, dwell, stop, kind = a[0], int(a[1]), a[2], float(a[3]), a[4], a[5]
     seed, slot, calls = int(a[6]), int(a[7]), int(a[8])
     retune = float(a[9]) if len(a) > 9 else 0.2
     voice = os.environ.get("VOICE") == "1"
-    tag = "scan-%s-n%d-%s-d%g-%s-%s-r%g-s%d%s" % (profile, nch, mode, dwell, stop, kind, retune, seed,
-                                                 "-voice" if voice else "")
+    edb = "-e%g" % ENERGY_DB if stop == "energy" and ENERGY_DB != 1.0 else ""
+    tag = "scan-%s-n%d-%s-d%g-%s%s-%s-r%g-s%d%s" % (profile, nch, mode, dwell, stop, edb, kind, retune, seed,
+                                                   "-voice" if voice else "")
     run_dir = os.path.join(os.environ.get("GRID_OUT", "/tmp/grid"), tag)
     subprocess.run(["rm", "-rf", run_dir])
     rng = random.Random(seed)
@@ -220,11 +357,15 @@ def main():
     links = [("c", "s")] if kind != "idle" else []
     if kind == "idle":
         nodes, links = ["s", "q"], [("q", "s")]  # q never keys: s0lib wants a link
+    if kind == "session":
+        nodes, links = ["s", "a", "b"], [("a", "b"), ("a", "s"), ("b", "s")]
     lab = start_lab(run_dir, nodes, links, profile, 1000 + seed, slot, {n: 0 for n in nodes}, retune)
     t0 = [time.time()]
     out = []
     try:
         ns = gridlab.Node(lab, "s", lambda *x: None, t0)
+        if kind == "session":
+            return session_run(lab, run_dir, ns, t0, tag, profile, nch, mode, dwell, stop, retune, seed, rng)
         nc = gridlab.Node(lab, nodes[0] if nodes[0] != "s" else "q", lambda *x: None, t0)
         nc.c.sendall(b"LISTEN OFF\r") if kind == "idle" else None
         b = json.loads(lab.sim_cmd("chan s"))["block"]
@@ -252,7 +393,8 @@ def main():
             spells = st.get("voice", [])
             out.append({"schema": "oceanmail-s0-scan-idle-1", "evidence_level": "SIMULATOR", "not_on_air": True,
                         "tag": tag, "profile": profile, "channels": nch, "mode": mode, "dwell_s": dwell,
-                        "stop": stop, "retune_s": retune, "voice": voice, "seed": seed, "span_s": round(span, 1),
+                        "stop": stop, "energy_db": ENERGY_DB if stop == "energy" else None,
+                        "retune_s": retune, "voice": voice, "seed": seed, "span_s": round(span, 1),
                         "hops": sc.hops, "false_stops": len(stops),
                         "false_stop_s": round(sum(x["held_s"] or 0 for x in stops), 1),
                         "false_stop_share": round(sum(x["held_s"] or 0 for x in stops) / span, 4),
@@ -328,7 +470,7 @@ def main():
         hs = sorted(r["time_to_heard_s"] for r in out if r["time_to_heard_s"] is not None)
         summ = {"schema": "oceanmail-s0-scan-summary-1", "evidence_level": "SIMULATOR", "not_on_air": True,
                 "tag": tag, "profile": profile, "channels": nch, "mode": mode, "dwell_s": dwell, "stop": stop,
-                "kind": kind, "retune_s": retune, "seed": seed, "calls": len(out),
+                "energy_db": ENERGY_DB if stop == "energy" else None, "kind": kind, "retune_s": retune, "seed": seed, "calls": len(out),
                 "heard": sum(r["heard"] for r in out),
                 "median_s": hs[len(hs) // 2] if hs else None,
                 "p95_s": hs[min(len(hs) - 1, int(round(0.95 * (len(hs) - 1))))] if hs else None,
