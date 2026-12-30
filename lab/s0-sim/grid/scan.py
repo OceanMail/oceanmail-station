@@ -24,6 +24,8 @@ decodes, so the time a call sign is heard comes from `MONITOR ... FROM=STC`.
   scanner hears it, or CALL_MAX_S. `call`: `CONNECT STC STS` with Mercury's
   own CALL schedule; heard when the scanner decodes a CALL from STC,
   answered when the scanner reports `CONNECTED`.
+  SCAN_RETRIES=n makes the caller send `RETRIES n` first (n/2 fast
+  DATAC16 CALLs, at most 4, before the first MFSK one; TNC.md `RETRIES`).
 - KIND `session` (a busy channel): STA calls STB on channel 0 again and
   again, and sends SESSION_BYTES on each session, for IDLE_S. The scanner
   hops past; each stop on channel 0 records what it decoded there and how
@@ -57,6 +59,7 @@ HOLD_S = float(os.environ.get("SCAN_HOLD_S", "12"))
 ENERGY_DB = float(os.environ.get("SCAN_ENERGY_DB", "1.0"))
 POLL_S = 0.1
 IDLE_S = float(os.environ.get("SCAN_IDLE_S", "600"))
+RETRIES = int(os.environ.get("SCAN_RETRIES", "0"))  # caller's RETRIES; 0 = Mercury's default
 SESSION_BYTES = int(os.environ.get("SCAN_SESSION_BYTES", "4000"))
 
 
@@ -348,6 +351,7 @@ def main():
     retune = float(a[9]) if len(a) > 9 else 0.2
     voice = os.environ.get("VOICE") == "1"
     edb = "-e%g" % ENERGY_DB if stop == "energy" and ENERGY_DB != 1.0 else ""
+    edb += "-rt%d" % RETRIES if kind == "call" and RETRIES else ""
     tag = "scan-%s-n%d-%s-d%g-%s%s-%s-r%g-s%d%s" % (profile, nch, mode, dwell, stop, edb, kind, retune, seed,
                                                    "-voice" if voice else "")
     run_dir = os.path.join(os.environ.get("GRID_OUT", "/tmp/grid"), tag)
@@ -427,6 +431,9 @@ def main():
                     gridlab.sleep(POLL_S)
                     heard = next((t for t, ln in ns.ctl_lines if "FROM=STC" in ln and t >= t_call), None)
             else:
+                if RETRIES:
+                    nc.c.sendall(b"RETRIES %d\r" % RETRIES)
+                    gridlab.sleep(0.2)
                 nc.c.sendall(b"CONNECT STC STS\r")
                 connected_s = None
                 while nc.now() - t_call < CALL_MAX_S + 60:
@@ -470,7 +477,8 @@ def main():
         hs = sorted(r["time_to_heard_s"] for r in out if r["time_to_heard_s"] is not None)
         summ = {"schema": "oceanmail-s0-scan-summary-1", "evidence_level": "SIMULATOR", "not_on_air": True,
                 "tag": tag, "profile": profile, "channels": nch, "mode": mode, "dwell_s": dwell, "stop": stop,
-                "energy_db": ENERGY_DB if stop == "energy" else None, "kind": kind, "retune_s": retune, "seed": seed, "calls": len(out),
+                "energy_db": ENERGY_DB if stop == "energy" else None, "kind": kind,
+                "retries": RETRIES if kind == "call" else None, "retune_s": retune, "seed": seed, "calls": len(out),
                 "heard": sum(r["heard"] for r in out),
                 "median_s": hs[len(hs) // 2] if hs else None,
                 "p95_s": hs[min(len(hs) - 1, int(round(0.95 * (len(hs) - 1))))] if hs else None,
