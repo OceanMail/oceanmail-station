@@ -410,6 +410,64 @@ fn rebuilds_are_bounded_and_a_later_pass_starts_over() {
     );
 }
 
+/// Station #882: with a repair window of 0 (T = 2, so the item rebuilds
+/// from its originals only), one bad original leaves no untaken index for
+/// a second set. The key is given up on that first failed set instead of
+/// waiting, every later shard a duplicate, until it is evicted; the next
+/// pass then rebuilds the item.
+#[test]
+fn a_key_with_no_window_is_given_up_on_its_first_failed_set() {
+    let data = item(64, 4);
+    let enc = Encoder::new(&data, 2, 64).unwrap();
+    let k = enc.k();
+    assert_eq!((k, repair_window(k, 2, 64)), (32, 0));
+    let mut frames = enc.original_frames();
+    frames[7][14] ^= 1;
+    frames[7] = reseal(frames[7].clone());
+    let mut rx = Receiver::new(64, DEFAULT_MAX_PARTIALS);
+    assert_eq!(feed(&mut rx, &frames, k), Ingest::GaveUp);
+    assert_eq!(rx.partials(), 0);
+    assert_eq!(
+        feed(&mut rx, &enc.original_frames(), k),
+        Ingest::Complete(Rebuilt {
+            fp: fingerprint(&data),
+            data
+        })
+    );
+}
+
+/// Station #882: K = 3 and W = 4 leave room for two disjoint sets, not
+/// `MAX_REBUILDS`. The second failed set gives the key up; the one
+/// untaken index left could never make a third.
+#[test]
+fn a_key_is_given_up_when_no_new_set_of_k_can_form() {
+    let data = item(100, 3);
+    let enc = Encoder::new(&data, 36, 100).unwrap();
+    let k = enc.k();
+    assert_eq!((k, repair_window(k, 36, 100)), (3, 4));
+    let forged: Vec<_> = enc
+        .original_frames()
+        .into_iter()
+        .chain(enc.repair_frames(0, 4).unwrap())
+        .map(|mut f| {
+            f[14] ^= 1;
+            reseal(f)
+        })
+        .collect();
+    let mut rx = Receiver::new(100, DEFAULT_MAX_PARTIALS);
+    assert_eq!(feed(&mut rx, &forged[..3], k), Ingest::Mismatch { have: 3 });
+    assert_eq!(feed(&mut rx, &forged[3..6], k), Ingest::GaveUp);
+    assert_eq!(rx.partials(), 0);
+    // Not remembered: a later, good pass rebuilds the item.
+    assert_eq!(
+        feed(&mut rx, &enc.original_frames(), k),
+        Ingest::Complete(Rebuilt {
+            fp: fingerprint(&data),
+            data
+        })
+    );
+}
+
 /// N1: rule 9's memory is bounded; the oldest key is forgotten first.
 #[test]
 fn rebuilt_keys_are_remembered_up_to_the_limit() {
