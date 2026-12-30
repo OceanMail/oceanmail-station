@@ -188,6 +188,7 @@
 
 use oceanmail_station::account_grants::{departed_among, recipient_account};
 use oceanmail_station::band2_fairness::{AirtimeCost, SelectionPolicy};
+use oceanmail_station::capacity_tier::ThroughputSample;
 use oceanmail_station::delivery_approval::{select::ApprovalSelect, store as approval_store};
 use oceanmail_station::lease::LeasePolicy;
 use oceanmail_station::object_store::{self, ObjectStore, Outcome};
@@ -215,8 +216,9 @@ use oceanmail_station::ocp_scheduler::{
     band2_item, check_store, CallGate, CallOutcome, OcpScheduler, SenderClass, StoreCheck,
 };
 use oceanmail_station::ocp_session_usage::{
-    Direction, Moved, SessionUsage, SessionUsageLog, Side as UsageSide,
+    Direction, Moved, Preempted, SessionUsage, SessionUsageLog, Side as UsageSide,
 };
+use oceanmail_station::ocp_throughput::{sample_of_call, MeasuredRates, Rate};
 use oceanmail_station::station_policy::StationPolicy;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -788,13 +790,15 @@ fn load_items(
 }
 
 /// One placed call's Band 2 turn (station #645): the scheduler that charges
-/// it, its settings, the scheduler's `now`, and the payload budget (the
-/// lease's grant after the dial, less the teardown reserve).
+/// it, its settings, the scheduler's `now`, the payload budget (the
+/// lease's grant after the dial, less the teardown reserve), and the rate
+/// the route's items are costed at (station #805).
 struct Band2Turn<'a> {
     routes: &'a mut OcpScheduler,
     policy: Band2Policy,
     now: Duration,
     budget: Duration,
+    rate: Rate,
 }
 
 /// The items one placed call offers `peer`. Without a Band 2 turn (no
@@ -818,9 +822,7 @@ fn select_queue(
     // What is charged must be what goes: the selection's bytes stay within
     // MAX_BATCH_BYTES, so load_items never drops a charged item (Codex P2
     // on #737). An item whose cost was capped at the budget goes alone.
-    let budget = turn
-        .budget
-        .min(batch_bytes_airtime(turn.policy.estimate_bps));
+    let budget = turn.budget.min(batch_bytes_airtime(turn.rate.bps()));
     let mut candidates = Vec::with_capacity(names.len());
     for (order, name) in names.iter().enumerate() {
         let (envelope, bytes) = queued_envelope(&dir.join(name))?;
@@ -830,7 +832,7 @@ fn select_queue(
             u32::try_from(order).unwrap_or(u32::MAX),
             &class,
             bytes,
-            turn.policy.estimate_bps,
+            turn.rate,
             budget,
         ));
     }
@@ -852,10 +854,11 @@ fn select_queue(
     log(
         "station",
         &format!(
-            "call {peer}: band 2 offers {} of {queued} queued, {}s of {}s payload budget (estimated)",
+            "call {peer}: band 2 offers {} of {queued} queued, {}s of {}s payload budget ({})",
             selection.selected.len(),
             selection.used.as_secs(),
-            budget.as_secs()
+            budget.as_secs(),
+            turn.rate.describe()
         ),
     );
     load_items(&dir, selection.selected, band)
@@ -4906,7 +4909,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let clock = Instant::now();
     let mut routes = route_admission(a.get("state-db"), clock.elapsed())?;
     // Lease per call and airtime metering (station #21 slice 2, #643).
-    let airtime = airtime_select(a.get("state-db"))?;
+    let mut airtime = airtime_select(a.get("state-db"))?;
     // The retry time last logged per denied peer, so a backoff is logged
     // once, not at every idle pass.
     let mut denied_logged: HashMap<String, Duration> = HashMap::new();
@@ -5197,12 +5200,14 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                     policy: m.band2,
                                     now,
                                     budget: grant.saturating_sub(m.band2.teardown_reserve),
+                                    rate: m.rates.rate(&peer, m.band2.estimate_bps),
                                 }),
                                 _ => None,
                             };
-                            let (code, outcome, session) =
+                            let (code, outcome, session, sample) =
                                 call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop, band2).await;
                             moved = session;
+                            record_throughput(airtime.as_mut(), &peer, sample);
                             log("station", &format!("call {peer}: rc={code}"));
                             record_call_outcome(routes.as_mut(), &peer, clock.elapsed(), outcome);
                             // The 7200 s is the drain bound after the
@@ -5212,7 +5217,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         };
                         let (ended, tx) = ended;
                         let mut spent = Spent::with_tx(placed, tx);
-                        spent.moved = moved;
+                        spent.ran = moved;
                         if let Some(over) = lease.as_ref().and_then(|l| l.overrun(spent.took)) {
                             log(
                                 "station",
@@ -5595,7 +5600,7 @@ async fn answer(
     let started = Instant::now();
     let (r, tx, moved) = answer_link(spool, rcfg, store, t, peer, last_call, stop).await;
     let mut spent = Spent::with_tx(started, tx);
-    spent.moved = moved;
+    spent.ran = moved;
     if r.is_ok() {
         spool.deliver_pending(store).await;
     }
@@ -5612,7 +5617,7 @@ async fn answer_link(
     peer: &str,
     last_call: &mut HashMap<String, std::time::Instant>,
     stop: &Stop,
-) -> (Result<(), ()>, Tx, Option<Moved>) {
+) -> (Result<(), ()>, Tx, Option<Ran>) {
     let mut stop = stop.clone();
     let ptt = link_meter(t);
     let mut moved = None;
@@ -5642,6 +5647,7 @@ async fn answer_link(
         };
         let mut signals = stop.session_signals(t.ctl.signals());
         let live = show_session(spool, UsageSide::Answered, &t.ctl, &mut signals);
+        let backlog = t.ctl.tx_backlog();
         let data = match t.data() {
             Ok(d) => d,
             Err(e) => {
@@ -5668,17 +5674,21 @@ async fn answer_link(
         let (rep, outbound) =
             Outbox::respond_with_items(Some(&outbox), &rcfg, inbox, signals, r, w).await;
         drop(live);
-        if let SessionEnd::Preempted { phase } = &rep.end {
-            log("station", &preempted_line("answer", peer, phase));
+        let preempted = preempted_at_claim(&rep.end, &backlog);
+        if let (SessionEnd::Preempted { phase }, Some(p)) = (&rep.end, &preempted) {
+            log("station", &preempted_line("answer", peer, phase, p));
         }
         // Station #788: whose mail the session moved, read before the
         // hand-off can take received items out of the store.
-        moved = Some(spool.moved(
-            store,
-            &outbound,
-            &rep.item_bytes_sent_by_fp,
-            &rep.item_bytes_received_by_fp,
-        ));
+        moved = Some(Ran {
+            moved: spool.moved(
+                store,
+                &outbound,
+                &rep.item_bytes_sent_by_fp,
+                &rep.item_bytes_received_by_fp,
+            ),
+            preempted,
+        });
         adm.finish("answered", admission_commits(rep.version, &rep.peer_auth));
         record_answer(spool, &rep);
         spool.note_givers(peer, &rep.custody_given);
@@ -5702,9 +5712,32 @@ async fn answer_link(
 }
 
 /// The log line for a session the radio claim ended (station #688): `what`
-/// is `call` (placed) or `answer`.
-fn preempted_line(what: &str, peer: &str, phase: &str) -> String {
-    format!("{what} {peer}: preempted by the scheduler in phase {phase} (emergency)")
+/// is `call` (placed) or `answer`. It ends with Mercury's backlog at the
+/// claim, `tnc_buffered=N` or `tnc_buffered=unknown` (station #850).
+fn preempted_line(what: &str, peer: &str, phase: &str, at_claim: &Preempted) -> String {
+    format!(
+        "{what} {peer}: preempted by the scheduler in phase {phase} (emergency), {}",
+        at_claim.log_field()
+    )
+}
+
+/// For a session the radio claim ended, Mercury's last `BUFFER` (station
+/// #850): the bytes it still held to send. It is read as the session ends
+/// on the claim, before the teardown: a moment after the claim, so a
+/// `BUFFER` line Mercury sent in between is the one given. `None` for any
+/// other end.
+fn preempted_at_claim(end: &SessionEnd, backlog: &tnc::TxBacklog) -> Option<Preempted> {
+    matches!(end, SessionEnd::Preempted { .. }).then(|| Preempted {
+        tnc_buffered: backlog.bytes(),
+    })
+}
+
+/// What a session that ran leaves for its usage row: the bytes it moved
+/// (station #788) and, if the radio claim ended it, the TNC's backlog at
+/// the claim (station #850).
+struct Ran {
+    moved: Moved,
+    preempted: Option<Preempted>,
 }
 
 /// Show the session `signals` are for in the status API while the returned
@@ -5888,6 +5921,8 @@ struct Metering {
     ledger: AirtimeLedger,
     /// Per-session account bytes and airtime (station #788).
     sessions: SessionUsageLog,
+    /// Each route's measured Band 2 throughput (station #805).
+    rates: MeasuredRates,
     lease: LeasePolicy,
     band2: Band2Policy,
 }
@@ -5933,6 +5968,11 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
             &format!("session usage: pruned {pruned} session(s) older than {KEEP_DAYS} days"),
         );
     }
+    // Station #805: the routes' measured throughput, the last
+    // OCEANMAIL_TIER_WINDOW_SAMPLES calls each.
+    let rates = MeasuredRates::open(Path::new(db), policy.tier_window_samples)
+        .map_err(|e| format!("--state-db {db}: {e}"))?;
+    log("station", &rates.summary());
     let today = ledger
         .day(today_utc())
         .map(|d| d.summary())
@@ -5950,7 +5990,7 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
         "station",
         &format!(
             "band 2 selection: on, up to {} item(s) per call, {}s teardown reserve, \
-             cost estimated at {} bit/s",
+             cost at each route's measured rate, else estimated at {} bit/s",
             policy.band2.max_turns,
             policy.teardown_reserve.as_secs(),
             policy.band2_estimate_bps
@@ -5959,6 +5999,7 @@ fn airtime_select(db: Option<&str>) -> Result<Option<Metering>, String> {
     Ok(Some(Metering {
         ledger,
         sessions,
+        rates,
         lease: policy.lease,
         band2: Band2Policy {
             selection: policy.band2,
@@ -5989,9 +6030,10 @@ struct Spent {
     took: Duration,
     ended_unix_ms: i64,
     tx: Tx,
-    /// What the session moved, per account (station #788); `None` when no
-    /// session ran (a failed dial, a refused caller).
-    moved: Option<Moved>,
+    /// What the session moved, per account (station #788), and its preempt
+    /// (station #850); `None` when no session ran (a failed dial, a refused
+    /// caller).
+    ran: Option<Ran>,
 }
 
 /// A reading of our TX time, and the same figure per UTC day it was keyed
@@ -6019,7 +6061,7 @@ impl Spent {
             took: started.elapsed(),
             ended_unix_ms: now_unix_ms(),
             tx,
-            moved: None,
+            ran: None,
         }
     }
 
@@ -6137,7 +6179,7 @@ fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
     // Station #788: the session itself, with the bytes it moved per
     // account, charged the same airtime. Counting only: a failed save is
     // logged and nothing is refused.
-    if let Some(moved) = spent.moved {
+    if let Some(Ran { moved, preempted }) = spent.ran {
         let side = match kind {
             Airtime::Placed => UsageSide::Placed,
             Airtime::Answered => UsageSide::Answered,
@@ -6149,6 +6191,7 @@ fn meter(m: Option<&Metering>, kind: Airtime, peer: &str, spent: Spent) {
             airtime: cost.duration(),
             airtime_measured: matches!(cost, AirtimeCost::Measured(_)),
             moved,
+            preempted,
         };
         match m.sessions.record(&usage) {
             Ok(id) => log(
@@ -6216,8 +6259,25 @@ fn record_call_outcome(
     }
 }
 
+/// Save the throughput a placed call measured for its route (station #805).
+/// A failed save is logged and the sample dropped: the route keeps its
+/// rate (D2 on #21).
+fn record_throughput(
+    metering: Option<&mut Metering>,
+    peer: &str,
+    sample: Option<ThroughputSample>,
+) {
+    let (Some(m), Some(sample)) = (metering, sample) else {
+        return;
+    };
+    if let Err(e) = m.rates.record(peer, sample) {
+        log("station", &format!("measured throughput: {peer}: {e}"));
+    }
+}
+
 /// One caller session on an established link: offer the peer's queue,
-/// pull everything it offers back.
+/// pull everything it offers back, and the throughput it measured when it
+/// handed items over ([`sample_of_call`]).
 async fn call_peer(
     spool: &Spool,
     cfg: &CallerConfig,
@@ -6226,22 +6286,23 @@ async fn call_peer(
     t: &mut tnc::StationTnc,
     stop: &Stop,
     band2: Option<Band2Turn<'_>>,
-) -> (u8, CallOutcome, Option<Moved>) {
+) -> (u8, CallOutcome, Option<Ran>, Option<ThroughputSample>) {
     let (names, items) = match select_queue(spool, peer, cfg.band, band2) {
         Ok(q) => q,
         Err(e) => {
             log("station", &format!("queue {peer}: {e}"));
-            return (64, CallOutcome::Local, None);
+            return (64, CallOutcome::Local, None, None);
         }
     };
     if let Err(e) = session::check_items(cfg, &items) {
         log("station", &format!("queue {peer}: {e}"));
-        return (64, CallOutcome::Local, None);
+        return (64, CallOutcome::Local, None, None);
     }
     let mut signals = stop.session_signals(t.ctl.signals());
     let live = show_session(spool, UsageSide::Placed, &t.ctl, &mut signals);
+    let backlog = t.ctl.tx_backlog();
     let Ok(data) = t.data() else {
-        return (2, CallOutcome::Local, None);
+        return (2, CallOutcome::Local, None, None);
     };
     let (r, w) = data.split();
     let adm = Admission::new(spool, store, peer);
@@ -6257,12 +6318,13 @@ async fn call_peer(
         Ok(rep) => rep,
         Err(e) => {
             log("station", &format!("call {peer}: {e}"));
-            return (2, CallOutcome::Local, None);
+            return (2, CallOutcome::Local, None, None);
         }
     };
     drop(live);
-    if let SessionEnd::Preempted { phase } = &rep.end {
-        log("station", &preempted_line("call", peer, phase));
+    let preempted = preempted_at_claim(&rep.end, &backlog);
+    if let (SessionEnd::Preempted { phase }, Some(p)) = (&rep.end, &preempted) {
+        log("station", &preempted_line("call", peer, phase, p));
     }
     // Station #788: whose mail the session moved, read before the
     // hand-off can take received items out of the store.
@@ -6290,7 +6352,49 @@ async fn call_peer(
             rep.custody_given.len()
         ),
     );
-    (send_exit(&rep), CallOutcome::of_session(&rep), Some(moved))
+    (
+        send_exit(&rep),
+        CallOutcome::of_session(&rep),
+        Some(Ran { moved, preempted }),
+        sample_of_call(&rep),
+    )
+}
+
+#[cfg(test)]
+mod preempted_line_tests {
+    use super::*;
+
+    /// Station #850: the preempted line ends with Mercury's backlog at the
+    /// claim, or `unknown` when it sent no `BUFFER` on this link.
+    #[test]
+    fn the_preempted_line_gives_the_backlog_or_unknown() {
+        let known = Preempted {
+            tnc_buffered: Some(16_671),
+        };
+        assert_eq!(
+            preempted_line("call", "peerb", "custody", &known),
+            "call peerb: preempted by the scheduler in phase custody (emergency), \
+             tnc_buffered=16671"
+        );
+        let unknown = Preempted { tnc_buffered: None };
+        assert_eq!(
+            preempted_line("answer", "peerb", "items", &unknown),
+            "answer peerb: preempted by the scheduler in phase items (emergency), \
+             tnc_buffered=unknown"
+        );
+    }
+
+    /// Only a preempted session gets a backlog: any other end has none, so
+    /// its usage row says not preempted.
+    #[test]
+    fn only_a_preempted_end_reads_the_backlog() {
+        let ctl_less = tnc::TxBacklog::default();
+        assert_eq!(
+            preempted_at_claim(&SessionEnd::Preempted { phase: "items" }, &ctl_less),
+            Some(Preempted { tnc_buffered: None })
+        );
+        assert_eq!(preempted_at_claim(&SessionEnd::Complete, &ctl_less), None);
+    }
 }
 
 #[cfg(test)]

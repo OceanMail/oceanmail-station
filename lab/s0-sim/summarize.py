@@ -1269,6 +1269,15 @@ def main():
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
             w.writerows(rows)
+    elif a.csv:
+        # Nothing kept (every run late, or no arm runs): an older CSV at this
+        # path must not pass for this result (station #861).
+        if os.path.lexists(a.csv):
+            os.remove(a.csv)
+            print("summarize.py: no kept runs, so %s was removed (it held an older result)" % a.csv,
+                  file=sys.stderr)
+        else:
+            print("summarize.py: no kept runs, so no CSV was written to %s" % a.csv, file=sys.stderr)
     groups = defaultdict(list)
     for r in rows:
         if r["drop_at"] or r["blackouts"] or r["profile_plan"] or r["one_way_delay_s"]:
