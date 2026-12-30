@@ -23,6 +23,27 @@ restore "at the end of every window, including after aborts and errors".
 Restoring after a crew retune would retune the radio out from under the
 crew, so the crew-override abort is the one exit that does not restore.
 
+## Emergency pass (ADR-030 decision 15, station #841)
+
+An Emergency pass has its own check, `before_emergency`, and
+`claim_for_emergency` fixes the order: the check, then the radio claim
+(station #688), then the pass on the data channel the caller names
+(`CQFRAME`, then the FEC pass). The claim is set only when the check passes. An `EmergencyPass` exists only after that, so a
+pass cannot start any other way. This is the decision half only, and nothing
+calls it yet.
+
+| Rule | Emergency pass |
+| --- | --- |
+| 1. Voice-busy check | On a shared radio (`RadioShare::Shared`, R1 and R2), recent crew-channel activity or the rig's busy/DCD skips the pass. **With no voice reading (`VoiceMonitor::NoReading`), nothing keys.** A radio of the Station's own (`RadioShare::Own`, R3 and R4) carries no crew voice and passes. |
+| 2. Crew override wins | On a shared radio, a rig not where the Station last recorded it skips the pass, and so does a rig with nothing recorded yet. During a pass, `EmergencyPass::check` treats any setting other than the data channel as the crew's: the pass ends with `Abort::CrewOverride` and `Release::LeaveForCrew`, and the next pass runs the check again. On a radio of the Station's own, only a rig that stops answering ends a pass early. |
+| 3. Quiet calendar | **Does not apply.** An Emergency may go out in a net or weather time, so `before_emergency` takes no calendar. |
+| 4. Listen before transmit | A busy or unknown data channel holds the pass (`EmergencyHold::Listen`) up to `EmergencyPolicy::listen_bound`, about 10 s (`EMERGENCY_LISTEN_BOUND`), and then it sends. The voice rules have no such bound. |
+| 5. Restore | As for a borrowed window: a pass that is sent (`EmergencyPass::finish`), fails (`fail`) or loses the rig returns `Release::RestoreTo` the setting found at the check. A crew override is the one exit that does not restore. The radio claim is separate: the caller releases it after the pass. |
+| 6. No power control | A rig that does not answer skips the pass (`EmergencySkip::RadioNotAnswering`), on every profile. |
+
+A skipped pass is tried again at the next pass. Nothing here gives up on the
+Emergency.
+
 Open: the voice-activity threshold and look-back, the busy/DCD source per
 rig, and how the Station records its baseline between windows are tuning
 and integration work. Window timing is ADR-012 section 5, not this module.
