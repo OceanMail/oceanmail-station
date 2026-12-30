@@ -628,14 +628,27 @@ fn check_secret_mode(path: &Path) -> Result<(), String> {
         .permissions()
         .mode();
     if mode & 0o077 != 0 {
+        // A path that is not UTF-8 is shown lossily, so no command is given
+        // that could name another file.
+        let fix = match path.to_str() {
+            Some(p) => format!("fix with: chmod 600 -- {}", shell_quote(p)),
+            None => "set its mode to 0600".to_string(),
+        };
         return Err(format!(
             "{p}: mode {m:04o} lets group or others read the lab link secret; \
-             expected 0600, fix with: chmod 600 {p}",
+             expected 0600, {fix}",
             p = path.display(),
             m = mode & 0o7777
         ));
     }
     Ok(())
+}
+
+/// `s` as one word for a POSIX shell: in single quotes, each `'` written as
+/// `'\''` (station #865). With `--` before it, a leading `-` is safe too.
+#[cfg(unix)]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(not(unix))]
@@ -1086,7 +1099,7 @@ mod tests {
                     let p = path.display().to_string();
                     assert!(e.starts_with(&p), "{e}");
                     assert!(e.contains(&format!("mode {mode:04o}")), "{e}");
-                    assert!(e.contains(&format!("chmod 600 {p}")), "{e}");
+                    assert!(e.contains(&format!("chmod 600 -- '{p}'")), "{e}");
                 }
             }
         }
@@ -1286,5 +1299,42 @@ mod tests {
         assert!(e.contains("key_id does not match"), "{e}");
         let _ = fs::remove_dir_all(d);
         let _ = fs::remove_dir_all(other);
+    }
+
+    /// Station #865: the suggested `chmod` names exactly the file, whatever
+    /// its name holds: a space, a single quote, a leading `-`. Checked by
+    /// running the command in `sh` on a copy of the file.
+    #[cfg(unix)]
+    #[test]
+    fn the_suggested_chmod_names_exactly_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        let d = std::env::temp_dir().join(format!("ocp-keydir-865-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        for name in ["with space", "o'brien", "-rf", "a'b c'd"] {
+            let path = d.join(name);
+            fs::write(&path, "x").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            // A file the unquoted command would have touched.
+            let decoy = d.join("with");
+            fs::write(&decoy, "x").unwrap();
+            fs::set_permissions(&decoy, fs::Permissions::from_mode(0o644)).unwrap();
+            let e = check_secret_mode(&path).unwrap_err();
+            let cmd = e.split("fix with: ").nth(1).unwrap();
+            let run = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .current_dir(&d)
+                .status()
+                .unwrap();
+            assert!(run.success(), "{name:?}: {cmd}");
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600, "{name:?}: {cmd}");
+            assert_eq!(mode(&decoy), 0o644, "{name:?}: {cmd} touched another file");
+            assert!(check_secret_mode(&path).is_ok());
+        }
+        let _ = fs::remove_dir_all(d);
     }
 }
