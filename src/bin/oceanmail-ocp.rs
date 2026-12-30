@@ -856,6 +856,39 @@ impl RelayCheck {
         };
         relay_lock::may_relay(self.lock, self.staffing, relay_lock::Path::Radio, tapped)
     }
+
+    /// [`Self::may_go`], and an item that may not go is recorded as waiting
+    /// for a tap (its first time kept). A failed record is logged; the item
+    /// is held either way.
+    fn may_go_or_hold(
+        &mut self,
+        policy: &DeliveryPolicy,
+        peer: &str,
+        dir: &Path,
+        name: &str,
+        now_unix: i64,
+    ) -> bool {
+        if self.may_go(policy, peer, dir, name) {
+            return true;
+        }
+        if let Some(s) = self.store.as_mut() {
+            if let Err(e) = s.hold(peer, name, now_unix) {
+                log("station", &format!("relay lock: {peer} {name}: {e}"));
+            }
+        }
+        false
+    }
+}
+
+/// Unix seconds now.
+fn unix_now_s() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX)
 }
 
 /// The relay lock's choice among the items queued for `peer` (station
@@ -876,29 +909,18 @@ fn relay_admit(
         names.truncate(MAX_BATCH);
         return names;
     };
-    let now = i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    )
-    .unwrap_or(i64::MAX);
+    let now = unix_now_s();
     let mut kept = Vec::new();
     let mut held = 0usize;
     for name in names {
         if kept.len() == MAX_BATCH {
             break;
         }
-        if check.may_go(policy, peer, dir, &name) {
+        if check.may_go_or_hold(policy, peer, dir, &name, now) {
             kept.push(name);
-            continue;
+        } else {
+            held += 1;
         }
-        if let Some(s) = check.store.as_mut() {
-            if let Err(e) = s.hold(peer, &name, now) {
-                log("station", &format!("relay lock: {peer} {name}: {e}"));
-            }
-        }
-        held += 1;
     }
     if held > 0 {
         log(
@@ -2484,7 +2506,9 @@ impl Spool {
     /// Whether anything queued for `peer` may go by radio now: the call
     /// loop places a call for it. Station #868: what the relay lock holds
     /// doesn't count, so held carried mail alone never dials the peer
-    /// (Tyrol on #870); a pull that is due still does.
+    /// (Tyrol on #870); a pull that is due still does. Each item it passes
+    /// over is recorded as waiting for a tap, so the waiting list is right
+    /// even when no call is placed (Codex P2 on #870).
     fn has_mail(&self, peer: &str) -> bool {
         let dir = self.out(peer);
         let mut names = fs::read_dir(&dir)
@@ -2498,7 +2522,10 @@ impl Spool {
             .map(|e| e.file_name().to_string_lossy().into_owned());
         match RelayCheck::open(&self.relay) {
             None => names.next().is_some(),
-            Some(check) => names.any(|n| check.may_go(&self.policy, peer, &dir, &n)),
+            Some(mut check) => {
+                let now = unix_now_s();
+                names.any(|n| check.may_go_or_hold(&self.policy, peer, &dir, &n, now))
+            }
         }
     }
 

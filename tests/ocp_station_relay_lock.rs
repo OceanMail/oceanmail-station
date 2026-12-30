@@ -276,6 +276,17 @@ fn held_mail_alone_places_no_call() {
     assert!(!log.contains("session usage: placed call"), "{log}");
     assert!(!log.contains("CONNECTED"), "{log}");
     assert!(queued(&a_root, "peerb", "2000-carried"));
+    // Codex P2 on #870: with no call placed, the item is still listed as
+    // waiting for a tap.
+    let held = RelayStore::open(&a_root.join("station.db"))
+        .unwrap()
+        .held()
+        .unwrap();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(
+        (held[0].peer.as_str(), held[0].item.as_str()),
+        ("peerb", "2000-carried")
+    );
 
     RelayStore::open(&a_root.join("station.db"))
         .unwrap()
