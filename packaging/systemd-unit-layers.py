@@ -12,13 +12,15 @@ starts:
 The smoke test (ci-install-smoke.sh) runs in a container without systemd as
 PID 1, so it can't ask systemd; this reads the same files instead.
 
-Layering (systemd.unit(5), "Drop-in"): the drop-in directories are
-NAME.service.d, then each dash-prefix of NAME ("oceanmail-.service.d"), then
-"service.d", under each unit path. A .conf file name in a directory earlier
-on the unit path (/etc before /run before /usr/local/lib before /usr/lib)
-hides the same name later; the files left apply after the unit itself, in
-file name order. An empty ExecStart=, Environment= or EnvironmentFile=
-clears what came before.
+Layering (systemd.unit(5), "Drop-in"; src/shared/dropin.c): on each unit
+path in turn (/etc, /run, /usr/local/lib, /usr/lib, /lib), the directories
+NAME.service.d and then each dash prefix of NAME ("oceanmail-.service.d");
+after all of those, "service.d" on each unit path. The path comes first, so
+/etc/.../oceanmail-.service.d/x.conf hides /usr/lib/.../NAME.service.d/x.conf.
+The first file of each name in that order is the one used (an empty file or
+a link to /dev/null hides the rest); the files left apply after the unit
+itself, in file name order. An empty ExecStart=, Environment= or
+EnvironmentFile= clears what came before.
 
 Usage: systemd-unit-layers.py [--root DIR] UNIT_NAME
 """
@@ -58,22 +60,27 @@ def find_unit(root, name):
 def dropins(root, name):
     """The drop-in files that apply, in the order systemd applies them."""
     chosen = {}
-    # Most specific directory name first, then unit path order: the first
+    # As unit_file_find_dropin_dirs() does: the unit's own names on each
+    # path in turn, then the type-level "service.d" on each path. The first
     # file with a given name wins.
-    for d in dropin_dirs(name):
-        for p in UNIT_PATH:
-            dir_ = root / p / d
-            if not dir_.is_dir():
-                continue
-            for f in sorted(dir_.glob("*.conf")):
-                chosen.setdefault(f.name, f)
+    names = dropin_dirs(name)
+    order = [(p, d) for p in UNIT_PATH for d in names[:-1]]
+    order += [(p, names[-1]) for p in UNIT_PATH]
+    for p, d in order:
+        dir_ = root / p / d
+        if not dir_.is_dir():
+            continue
+        for f in sorted(dir_.glob("*.conf")):
+            chosen.setdefault(f.name, f)
     return [chosen[k] for k in sorted(chosen)]
 
 
 def service_settings(path):
     """(key, value) pairs of the [Service] section, continuations joined."""
     out, section, held = [], None, ""
-    for raw in path.read_text().splitlines():
+    # A continuation on the last line still ends there, as in systemd's
+    # parser: the extra empty line closes it.
+    for raw in [*path.read_text().splitlines(), ""]:
         line = held + raw.strip()
         held = ""
         if not line or line[0] in "#;":
