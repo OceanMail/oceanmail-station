@@ -140,13 +140,23 @@ pub fn read(state_dir: &Path, now_unix: i64) -> Result<LiveState, &'static str> 
     Ok(LiveState::Running(live))
 }
 
-/// Remove a file an earlier run left. Called when the daemon starts, before
-/// any session.
+/// Remove a file an earlier run left, and the temporary file a failed
+/// rename left beside it. Called when the daemon starts, before any
+/// session. A file that is not there is fine.
 pub fn clear(state_dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(state_dir.join(FILE_NAME)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    let file = state_dir.join(FILE_NAME);
+    for path in [tmp_path(&file), file] {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
     }
+    Ok(())
+}
+
+/// Where [`FILE_NAME`] is written before it is renamed into place.
+fn tmp_path(file: &Path) -> PathBuf {
+    file.with_extension("json.tmp")
 }
 
 struct Writer {
@@ -175,7 +185,7 @@ impl Writer {
         let backlog = self.backlog.as_ref().and_then(TxBacklog::bytes);
         let live = LiveSession::new(self.side, started, now, self.watch.view(), backlog);
         // A reader sees the old file or the new one, never half of one.
-        let tmp = self.path.with_extension("json.tmp");
+        let tmp = tmp_path(&self.path);
         let done = serde_json::to_vec(&live)
             .map_err(std::io::Error::other)
             .and_then(|bytes| std::fs::write(&tmp, bytes))
@@ -308,6 +318,24 @@ mod tests {
         assert_eq!(read(&d, at - STALE_AFTER_S), stale);
         clear(&d).unwrap();
         assert_eq!(read(&d, at), Ok(LiveState::None));
+        clear(&d).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Station #834: a temporary file a failed rename left is removed with
+    /// the file, alone too, and neither being there is fine.
+    #[test]
+    fn clear_removes_a_temporary_file_left_behind() {
+        let d = dir("tmp-left");
+        let tmp = d.join("live-session.json.tmp");
+        assert_eq!(tmp, tmp_path(&d.join(FILE_NAME)));
+        std::fs::write(&tmp, b"{").unwrap();
+        std::fs::write(d.join(FILE_NAME), b"{").unwrap();
+        clear(&d).unwrap();
+        assert!(!tmp.exists() && !d.join(FILE_NAME).exists());
+        std::fs::write(&tmp, b"{").unwrap();
+        clear(&d).unwrap();
+        assert!(!tmp.exists());
         clear(&d).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
     }
