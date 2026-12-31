@@ -22,7 +22,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "=0.4.13"
 oceanmail-ocp = { path = ".." }
-tokio = { version = "=1.54.2", features = ["rt", "time", "io-util", "macros"] }
+tokio = { version = "=1.55.1", features = ["rt", "time", "io-util", "macros"] }
 
 # Not part of the main workspace: it needs nightly and libFuzzer.
 [workspace]
