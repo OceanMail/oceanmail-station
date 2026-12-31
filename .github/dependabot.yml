@@ -5,6 +5,11 @@ version: 2
 updates:
   # Root Cargo workspace (station and ocp). ocp/fuzz is its own workspace
   # with its own Cargo.lock; it has the next entry.
+  # A PR from this entry that changes ocp/Cargo.toml leaves ocp/fuzz behind
+  # (a shared pin such as tokio, and ocp/fuzz/Cargo.lock), and clippy-audit
+  # fails until someone runs scripts/sync-ocp-fuzz.py on the PR branch and
+  # pushes the result (station #885). A push by a person or a crew agent
+  # starts CI again; a push by GITHUB_TOKEN would not.
   - package-ecosystem: cargo
     directory: /
     schedule:
