@@ -14,13 +14,19 @@ SUMMARY = ("oceanmail-s0-scan-summary-1", "oceanmail-s0-scan-idle-1", "oceanmail
 
 
 def load(path):
-    rows, calls = {}, {}
+    """Each run writes its per-call rows, then its summary row; a run that
+    was repeated (late, or cut off and started again) has its own rows, so
+    the per-call rows are taken from the run whose summary is kept."""
+    rows, calls, pending = {}, {}, {}
     for line in open(path):
         d = json.loads(line)
-        if d.get("schema") in SUMMARY and d.get("late_blocks") == 0:
-            rows[d["tag"]] = d
-        elif d.get("schema") == "oceanmail-s0-scan-1":
-            calls.setdefault((d["tag"], d["grid_speed"]), []).append(d)
+        if d.get("schema") == "oceanmail-s0-scan-1":
+            pending.setdefault(d["tag"], []).append(d)
+        elif d.get("schema") in SUMMARY:
+            run = pending.pop(d["tag"], [])
+            if d.get("late_blocks") == 0:
+                rows[d["tag"]] = d
+                calls[d["tag"]] = run
     return rows, calls
 
 
@@ -43,7 +49,7 @@ def main():
     for tag, d in sorted(rows.items()):
         if d["schema"] != SUMMARY[0]:
             continue
-        cs = calls.get((tag, d["grid_speed"]), [])
+        cs = calls.get(tag, [])
         lim = LIMIT[d["profile"]]
         t = [c["time_to_heard_s"] if c["heard"] else math.inf for c in cs]
         k = [c["keyups_before_heard"] if c["heard"] else math.inf for c in cs]

@@ -7,14 +7,14 @@
 **Use the fast scan: 1 s on each channel, stop on Mercury's `PENDING`, and send `LISTEN ON` only once the retune is over.** With that, an idle scanner on 5 channels heard 100 % of repeated `CQFRAME` callers within the limit on all four profiles and three seeds, and lost no scan time to false stops, also with voice on the channels.
 
 Two limits still fail:
-- **An addressed `CALL`** reached the scanner in 75 to 90 % of cases with every scan tried. Mercury's `CALL` schedule has only 2 short DATAC16 frames (4 with `RETRIES 8`) before its long MFSK frames, which a scanner that arrives late never decodes.
+- **An addressed `CALL`** was heard within the limit in 70 to 90 % of cases with every fast scan tried, and 55 to 60 % with the slow scan. Mercury's `CALL` schedule has only 2 short DATAC16 frames (4 with `RETRIES 8`) before its long MFSK frames, which a scanner that arrives late never decodes.
 - **A 1 s retune** put the same fast scan at 50 % (`good`) and 75 % (`poor`) within the limit.
 
 | Limit (Commodore's starting values) | Fast 1 s `PENDING` with settle, 0.2 s retune | Result |
 |---|---|---|
 | CQ: 95 % heard within 60 s, `good` and `moderate`, 5 channels | 100 % on seeds 1 to 3; p95 24 to 34 s | **pass** |
 | CQ: 90 % heard within 120 s, `poor` and `tier01`, 5 channels | 100 % on seeds 1 to 3; p95 24 to 54 s | **pass** |
-| CALL: same limits | 85 % `good`, 75 % `poor` (90 % `poor` with `RETRIES 8`) | **fail** |
+| CALL: same limits | 85 % `good`, 75 % `poor` (with `RETRIES 8`: 70 % `good`, 90 % `poor`) | **fail** |
 | False stops cost at most 10 % of scan time | 0 % on all four profiles, with voice spells | **pass** |
 | CQ with a 1 s retune | 50 % `good`, 75 % `poor` | **fail** |
 
@@ -26,8 +26,8 @@ Two limits still fail:
 | Stop signal | `PENDING` (decoder locked) | `BUSY ON` was close (2 % false stops with settle); energy stops on voice |
 | Settle | `LISTEN OFF`, retune, wait retune time + 0.1 s, `LISTEN ON` | Without it, the step from retune silence to noise locked a decoder about once per 40 to 50 hops |
 | Hold after a stop | 12 s, or until `CANCELPENDING` | Two DATAC16 frames; long enough to decode a CQ or CALL that started the stop |
-| Caller, CQ | `CQFRAME` every 10 s | Heard within 2 to 6 repeats (11 to 22 s of airtime) for 95 % of callers |
-| Caller, CALL to a scanner | `RETRIES 8` and no 500 Hz MFSK | Best seen (90 % on `poor`), still under the limit |
+| Caller, CQ | `CQFRAME` every 10 s | 95 % of callers heard within 3 to 6 repeats (11 to 22 s of airtime) with 5 channels |
+| Caller, CALL to a scanner | Mercury's default schedule; no setting found that passes | `RETRIES 8` helped on `poor` (75 to 90 %) and hurt on `good` (85 to 70 %). Leaving out the 500 Hz MFSK CALLs (`arq:call_mfsk500=false`) was not tested |
 
 ## What was run
 
@@ -37,7 +37,7 @@ Two limits still fail:
 - Scans: on the channel (baseline); slow (5 s dwell, no stop); fast 0.5 s and 1 s with `BUSY ON` (`BUSYDETECT` and `BUSYRESEED` on), an energy step of 1, 3 and 6 dB over the noise floor, or `PENDING`.
 - Retune 0.2 s everywhere, 1 s for the slow scan and the fast `PENDING` scan with settle.
 - Seeds 1 to 3 for the recommended scan; seed 1 elsewhere.
-- Idle runs: 600 s with no caller, with and without voice-like spells (band-limited noise) on the channels.
+- Idle runs: 600 s with no caller, with and without speech-like spells on the channels (`scansim.Voice`: pitch harmonics under moving formants, 4 Hz syllables and pauses).
 - Busy channel: two Stations in repeated 4000-byte sessions on channel 0 for 600 s while the scanner scans.
 
 ## 1. Time to be heard (CQ, 5 channels, 0.2 s retune, seed 1)
@@ -71,19 +71,21 @@ The 1 dB energy step finds callers quickly because it stops almost everywhere (s
 
 Mercury's own `CALL` schedule unless `RETRIES 8` is named. A caller gives up after its schedule: 5 key-ups and 74 s of airtime by default.
 
+Share heard within the limit, and in brackets how many of 20 were heard at all.
+
 | Scan | good | moderate | poor | tier01 |
 |---|---|---|---|---|
-| on the channel | 20/20, median 3.5 s | 20/20 | 20/20 | 20/20 |
-| slow 5 s | 12/20 | 11/20 | 12/20 | |
-| fast 1 s `PENDING`, settle | 17/20 | | 15/20 | |
-| fast 1 s `PENDING`, settle, `RETRIES 8` | 17/20 | | 18/20 | |
-| fast 0.5 s energy 3 dB | 15/20 | | 17/20 | |
+| on the channel | 100 % (20), median 3.5 s | 100 % (20) | 100 % (20) | 100 % (20) |
+| slow 5 s | 60 % (12) | 55 % (11) | 60 % (12) | |
+| fast 1 s `PENDING`, settle | 85 % (17) | | 75 % (15) | |
+| fast 1 s `PENDING`, settle, `RETRIES 8` | 70 % (17) | | 90 % (18) | |
+| fast 0.5 s energy 3 dB | 75 % (15) | | 85 % (17) | |
 
-Heard callers had a median of 15 s. Nearly every hit was on a DATAC16 `CALL`.
+With `RETRIES 8` on `good`, 3 of the 17 callers were heard only after 60 s (at 71, 108 and 294 s), so it did worse than the default schedule there. Heard callers had a median of 15 s. Nearly every hit was on a DATAC16 `CALL`.
 
 ## 2. Repeats and airtime for 95 % success
 
-CQ, fast 1 s `PENDING` with settle: 3 to 6 `CQFRAME`s (11 to 22 s of airtime) on all four profiles and seeds; 2 (7 s) with 3 channels. The slow scan needed 4 to 5 (15 to 18 s). On the channel: 1 (3.5 s).
+CQ, fast 1 s `PENDING` with settle: 3 to 6 `CQFRAME`s (11 to 22 s of airtime) on all four profiles and seeds; with 3 channels 2 (7 s) on `good` and 3 (11 s) on `poor`. The slow scan needed 4 to 5 (15 to 18 s). On the channel: 1 (3.5 s).
 
 `CALL`: no scan reached 95 %, so there is no figure.
 
@@ -161,7 +163,7 @@ The energy scan stops on the session again and again, and spends 30 % (`good`) t
 
 - **What a real radio's retune sounds like.** The simulator gives silence (or noise). A real radio may give a click, an AGC swing or nothing; the settle step is meant for all three, but only a radio can show it.
 - **The real retune time.** Not measured on any radio; 0.2 s passes, 1 s fails for the fast scan here.
-- **Real band noise, QRM and voice.** The voice signal is band-limited noise in spells; real voice, CW, digital modes and impulse noise may trip `PENDING` or `BUSY ON` more often.
+- **Real band noise, QRM and voice.** The voice signal is synthetic speech-like audio in spells; real voice, CW, digital modes and impulse noise may trip `PENDING` or `BUSY ON` more often.
 - **More than one caller, or callers and sessions on several channels at once.**
 - **Watterson profiles only**, at one SNR per profile.
 
