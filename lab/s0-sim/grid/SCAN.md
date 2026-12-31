@@ -33,7 +33,7 @@ Two limits still fail:
 
 `scansim.py` gives each simulated node a channel and feeds a retuning node silence for the retune time (`SCAN_RETUNE_FILL=noise` feeds its own noise instead). `scan.py` drives Mercury as a scanning host would. `scan_table.py` makes the tables below from the results file `scan-results-2026-12-31.jsonl`.
 
-- Profiles `good`, `moderate`, `poor`, `tier01`; 5 channels everywhere, 3 channels for the fast `PENDING` scan with settle (`good`, `poor`).
+- Profiles `good`, `moderate`, `poor`, `tier01`; 5 channels everywhere, 3 channels for the slow scan (CQ, all four profiles) and the fast `PENDING` scan with settle (`good`, `poor`).
 - Scans: on the channel (baseline); slow (5 s dwell, no stop); fast 0.5 s and 1 s with `BUSY ON` (`BUSYDETECT` and `BUSYRESEED` on), an energy step of 1, 3 and 6 dB over the noise floor, or `PENDING`.
 - Retune 0.2 s everywhere, 1 s for the slow scan and the fast `PENDING` scan with settle.
 - Seeds 1 to 3 for the recommended scan; seed 1 elsewhere.
@@ -63,7 +63,7 @@ Share of 20 callers heard within the limit; median and p95 seconds from the firs
 
 The 1 dB energy step finds callers quickly because it stops almost everywhere (section 4).
 
-**Seeds and channels, fast 1 s `PENDING` with settle:** seeds 2 and 3 were 100 % within the limit on all four profiles, p95 24 to 54 s. With 3 channels, p95 was 14 s on `good` and 24 s on `poor`.
+**Seeds and channels, fast 1 s `PENDING` with settle:** seeds 2 and 3 were 100 % within the limit on all four profiles, p95 24 to 54 s. With 3 channels, p95 was 14 s on `good` and 24 s on `poor`. The slow scan with 3 channels: 100 % on all four profiles, p95 24 s (`good`, `moderate`, `poor`) and 44 s (`tier01`).
 
 **1 s retune:** fast 1 s `PENDING` with settle fell to 50 % on `good` (median 54 s, p95 134 s) and 75 % on `poor` (p95 134 s). The slow scan stayed at 95 % (`good`) and 100 % (`poor`). A likely cause, not tested: a hop cycle of 5 × 2.1 s = 10.5 s is close to the 10 s CQ repeat, so the scanner keeps arriving on the caller's channel between frames. A caller that varies its CQ interval may avoid it; that is a follow-up, not a result.
 
@@ -74,7 +74,7 @@ Mercury's own `CALL` schedule unless `RETRIES 8` is named. A caller gives up aft
 | Scan | good | moderate | poor | tier01 |
 |---|---|---|---|---|
 | on the channel | 20/20, median 3.5 s | 20/20 | 20/20 | 20/20 |
-| slow 5 s | 12/20 | 11/20 | | |
+| slow 5 s | 12/20 | 11/20 | 12/20 | |
 | fast 1 s `PENDING`, settle | 17/20 | | 15/20 | |
 | fast 1 s `PENDING`, settle, `RETRIES 8` | 17/20 | | 18/20 | |
 | fast 0.5 s energy 3 dB | 15/20 | | 17/20 | |
@@ -93,7 +93,7 @@ Every CQ caller was heard in the end, apart from the fast 0.5 s `BUSY ON` scan (
 
 | CALL misses (of 20) | never stopped | stopped, no decode |
 |---|---|---|
-| slow 5 s, `good` / `moderate` | 2 / 3 | 6 / 6 |
+| slow 5 s, `good` / `moderate` / `poor` | 2 / 3 / 4 | 6 / 6 / 4 |
 | fast 1 s `PENDING` settle, `good` / `poor` | 3 / 5 | 0 / 0 |
 | same with `RETRIES 8`, `good` / `poor` | 0 / 0 | 3 / 2 |
 | fast 0.5 s energy 3 dB, `good` / `poor` | 0 / 0 | 5 / 3 |
@@ -144,7 +144,18 @@ Two Stations ran sessions on channel 0 for about 95 % of 600 s. Fast 1 s `PENDIN
 | false stops elsewhere | 0 | 1 |
 | scanner key-ups | 0 | 0 |
 
-The scanner learns that the channel is in use (`MONITOR` shows `ACCEPT`, `DISCONNECT` and other frame types), but it learns who is there only when it lands on a `CALL` at the start of a session, which carries the call signs. It moves on when the 12 s hold ends with no new `PENDING`, or after `CANCELPENDING`. It never transmitted. The slow scan behaved the same: 5 stops, 68 s held, 2 call signs.
+The scanner learns that the channel is in use (`MONITOR` shows `ACCEPT`, `DISCONNECT` and other frame types), but it learns who is there only when it lands on a `CALL` at the start of a session, which carries the call signs. It moves on when the 12 s hold ends with no new `PENDING`, or after `CANCELPENDING`. It never transmitted.
+
+The other scans, same 600 s:
+
+| | stops on busy | held | call signs learned | false stops elsewhere |
+|---|---|---|---|---|
+| slow 5 s, `good` | 5 | 68 s | 2 | 2 |
+| slow 5 s, `poor` | 6 | 88 s | 0 | 3 |
+| fast 0.5 s energy 3 dB, `good` | 14 | 180 s | 1 | 17 |
+| fast 0.5 s energy 3 dB, `poor` | 23 | 328 s | 0 | 13 |
+
+The energy scan stops on the session again and again, and spends 30 % (`good`) to 55 % (`poor`) of its time there.
 
 ## What the simulator can't show
 
@@ -156,6 +167,6 @@ The scanner learns that the channel is in use (`MONITOR` shows `ACCEPT`, `DISCON
 
 ## Not run or left out
 
-- Still running when this was written, to be added to the results file: slow scan with 3 channels (CQ and `CALL`), slow `CALL` on `poor` and `tier01`, slow `CALL` with `RETRIES 8`, busy channel with slow scan on `poor` and with energy 3 dB.
+- Not run: slow `CALL` on `tier01`, slow `CALL` with 3 channels, and slow `CALL` with `RETRIES 8`. One such run takes more than 2 h of wall time at `GRID_SPEED` 0.4, longer than this host could keep a job running, and the slow scan already fails the `CALL` limit on three profiles.
 - Seeds 2 and 3 only for the recommended scan.
 - 5 runs fell behind real time at `GRID_SPEED` 0.4 (`late_blocks` 1 to 15) and were run again at 0.3 with none late. The late rows stay in the results file and are left out of every table.
