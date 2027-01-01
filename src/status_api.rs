@@ -198,6 +198,12 @@ pub struct LinkSummary {
     /// `session` is then `null`, and whether one runs is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_error: Option<&'static str>,
+    /// The relay lock (station #878): `null` when the radio service has
+    /// not run with the Station database. See [`relay_lock_view`].
+    pub relay_lock: Option<crate::relay_lock::LockView>,
+    /// Set only when the relay lock can't be read: a fixed text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_lock_error: Option<&'static str>,
     pub not_available: Vec<&'static str>,
     /// Things an operator should know about what the counts leave out.
     /// Fixed texts only: no path, peer or message detail.
@@ -214,6 +220,22 @@ pub struct AirtimeToday {
     pub placed_s: u64,
     /// Sessions a peer placed and this Station answered.
     pub answered_s: u64,
+}
+
+const RELAY_LOCK_UNREADABLE: &str =
+    "unknown: the relay lock in the Station database or this machine's clock could not be read";
+
+/// The relay lock for the link view, read from the Station database
+/// without changing it. No tap's author, peer or held item.
+pub fn relay_lock_view(
+    db_path: &Path,
+) -> (Option<crate::relay_lock::LockView>, Option<&'static str>) {
+    let read = crate::relay_lock::Clock::now()
+        .and_then(|clock| crate::relay_lock::read_view(db_path, &clock));
+    match read {
+        Ok(view) => (view, None),
+        Err(_) => (None, Some(RELAY_LOCK_UNREADABLE)),
+    }
 }
 
 const AIRTIME_UNREADABLE: &str =
@@ -379,6 +401,8 @@ async fn link_summary(
         blocking(move || Ok((scan_ocp_spool(&ocp_dir), session_view(&ocp_dir, now)))).await?;
     let db_path = state.db_path.clone();
     let (airtime, airtime_error) = blocking(move || Ok(airtime_today(&db_path, now))).await?;
+    let db_path = state.db_path.clone();
+    let (relay_lock, relay_lock_error) = blocking(move || Ok(relay_lock_view(&db_path))).await?;
     let radio = state.radio.read().await.clone();
     let stale = radio.stale_at(now);
     let mut radio = serde_json::to_value(&radio).map_err(|_| StatusError::Unavailable)?;
@@ -400,6 +424,8 @@ async fn link_summary(
             airtime_error,
             session,
             session_error,
+            relay_lock,
+            relay_lock_error,
             not_available: LINK_GAPS.to_vec(),
             warnings: ocp.link_warnings(),
             note: LINK_NOTE,

@@ -589,16 +589,16 @@ ADR-030 decision 15: Emergency overrides everything except voice. `oceanmail-ocp
 
 Tests: `tests/ocp_station_radio_claim.rs` (process tests with a fake TNC that never reports `BUFFER`, so a drained teardown would wait out its limit). They assert `ABORT`, and no `DISCONNECT`, on the claim, and `DISCONNECT`, and no `ABORT`, on a stop with no claim (`a_stop_without_the_claim_disconnects`). `a_claim_during_the_wait_for_disconnected_aborts` covers a claim during a held `DISCONNECT`. `an_abort_hangs_up_at_once` and `an_unanswered_abort_is_sent_once_more` in `ocp/src/tnc.rs` cover the command, and the second `ABORT` and its timing. INTEGRATION evidence only; no RF claim. The re-measure is #690's S0 arm, run again after this (#851).
 
-## Relay lock (station #868)
+## Relay lock (station #868, #878)
 
 ADR-031: a Station is built to run with nobody aboard, but while the law on unattended relaying is unclear, a person agrees before this Station relays someone else's mail by radio.
 
-**In plain words.** Mail that this Station carries for another Station waits in the spool until someone aboard taps it, unless someone aboard has said they are there. Mail from this boat's own people never waits. Handing mail to the Wharf over the Internet never waits.
+**In plain words.** With the lock on and nobody aboard, **a locked Station receives nothing by radio**: it answers no call, and Mercury is told not to listen. Mail that this Station carries for another Station waits in the spool until someone aboard taps it, unless someone aboard has said they are there or opened the radio for a few hours. Mail from this boat's own people never waits. Handing mail to the Wharf over the Internet never waits.
 
 | Staffing | Lock on | Lock off |
 |---|---|---|
-| **Attended** | relays by itself | relays by itself |
-| **Unattended** | holds each carried message; one tap relays it | relays by itself |
+| **Attended** | the radio is open: relays and answers by itself | open |
+| **Unattended** | locked: answers nothing, holds each carried message (one tap relays it), until a timed tap opens the radio | open |
 
 - **The lock** is `OCEANMAIL_RELAY_LOCK=on` or `off`, set in `/etc/default/oceanmail-ocp` (or `station.conf`, which the service also reads). Unset, it is **on**; with `OCEANMAIL_LAB_MODE=1` it is **off** unless set on, so labs and the simulator run as before. Any other value stops the start. No page changes it. The start-up log says `relay lock: on (...)` or `relay lock: off`.
 - **Staffing** (Attended or Unattended) and **taps** are kept in the Station database (`--state-db`; tables `relay_staffing`, `relay_staffing_changes`, `relay_held`, `relay_taps`), with who changed or tapped and when. Staffing starts Unattended. One tap covers that queued item with all its retries, also after a restart. The admin API and page that set them come next (station #868 point 4); until then a Station with the lock on relays no carried mail.
@@ -606,10 +606,13 @@ ADR-031: a Station is built to run with nobody aboard, but while the law on unat
 - **Holding.** Each placed call and each answered call leaves a held item out of what it offers (`relay lock: PEER: N carried item(s) wait for a tap (lock on, nobody aboard)`), and records it as waiting. It stays in `SPOOL/out/PEER` as it was: no custody changes and no retry is counted. Held items don't take places in a call's batch of 1000. Held items alone are no reason to call: the Station places a call to a peer only when something queued for it may go (or a pull is due), so it never keys the radio for an empty session over held mail. The check that decides this records each held item as waiting too, so the waiting list is right even when no call is placed.
 - **Fail-closed.** Without `--state-db`, with a database that can't be opened, or a staffing or tap that can't be read, the Station counts as Unattended and the item as untapped, and the log says why. With the lock on and no `--state-db`, the start-up line says carried mail never goes by radio.
 - `oceanmail_station::relay_lock::may_relay(lock, staffing, path, tapped)` is the one answer; the Emergency engine (station #842) calls it too.
+- **The locked radio** (station #878). While `radio_open(lock, staffing, unlocked)` says no, the Station answers no call (`answer PEER: not answered: the radio is locked (relay lock)`), tells Mercury `LISTEN OFF` at the end of each session and at start, and places a call only for mail sent from aboard or a tapped item. When the radio opens it sends `LISTEN ON` and what waits goes at once. Each change is logged: `relay lock: the radio is open: calls are answered` or `relay lock: the radio is locked: ...`. A session that runs when the radio locks is not cut: it ends as it would have.
+- **Both open timers end by themselves.** A timed tap opens the radio for 4 hours (`DEFAULT_TAP`), and Attended lasts 12 hours (`DEFAULT_ATTENDED`); setting either again starts its time again, and locking ends both. Time is counted on the machine's running time (`/proc/uptime`, with the boot id), not its clock, and saved at least every minute (`SAVE_EVERY`; table `relay_timers`, changes in `relay_unlock_changes`). After a reboot only the wall clock can say how long the machine was off; if it went backwards, what was running ends, since the time used is unknown.
+- **Status.** The service notes the lock it started with in `relay_lock_in_use`, so `GET /api/v1/link` can show `relay_lock`: the lock, the staffing, whether the radio is open, why it is locked, and when the tap and Attended end (see `STATION_STATUS_API.md`).
 
-Not in this slice (open in ADR-031): who lifts the lock and how, a lock by region, Attended ending by itself, and whether the lock covers the Station's own calls and answers.
+Not in this slice (open in ADR-031): who lifts the lock and how, and a lock by region. The admin API and page that set the staffing and the timed tap are #871 and #872.
 
-Tests: `src/relay_lock/tests.rs` (the four cells, the Internet path, a tap across a restart, the staffing history, the waiting list) and `tests/ocp_station_relay_lock.rs` (two Station processes over a fake Mercury pair: with the lock on and Unattended, own mail goes both ways at once, carried mail on neither side goes until it is tapped, then it goes; held mail alone places no call; lab mode relays without a tap). INTEGRATION evidence; no RF claim.
+Tests: `src/relay_lock/tests.rs` (the four cells, the Internet path, a tap across a restart, the staffing history, the waiting list, the timers across boots, the status view), `ocp/src/tnc.rs` (`LISTEN` as the radio opens and locks) and `tests/ocp_station_relay_lock.rs` (two Station processes over a fake Mercury pair: with the lock on and Unattended, own mail goes both ways at once, carried mail on neither side goes until it is tapped, then it goes; held mail alone places no call; lab mode relays without a tap). INTEGRATION evidence; no RF claim.
 
 ## Lease per call and airtime (station #643)
 

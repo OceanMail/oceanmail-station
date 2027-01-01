@@ -421,13 +421,16 @@ impl Drop for Station {
 struct Side {
     ctl: Option<TcpStream>,
     data: Option<TcpStream>,
+    /// The last `LISTEN` was `OFF`: calls to this side fail.
+    deaf: bool,
 }
 
 /// The two data connections of the link in progress, if any.
 type Live = Arc<Mutex<Option<(TcpStream, TcpStream)>>>;
 
 /// Two fake Mercury TNCs joined back to back: a `CONNECT` on one side
-/// answers `CONNECTED` on both and joins their data connections; a
+/// answers `CONNECTED` on both and joins their data connections, or
+/// `DISCONNECTED` when the other side doesn't listen (`LISTEN OFF`); a
 /// `DISCONNECT` on either ends the link and answers `DISCONNECTED` on both.
 /// Bytes a side writes are reported to it as `BUFFER n` then `BUFFER 0`, so
 /// a Station's teardown sees its buffer drain and does not wait out its
@@ -482,7 +485,18 @@ fn control(i: usize, c: TcpStream, sides: Arc<[Mutex<Side>; 2]>, live: Live) {
     {
         let line = String::from_utf8_lossy(&buf).trim().to_string();
         buf.clear();
-        if let Some(rest) = line.strip_prefix("CONNECT ") {
+        if let Some(on) = line.strip_prefix("LISTEN ") {
+            sides[i].lock().unwrap().deaf = on == "OFF";
+        } else if let Some(rest) = line.strip_prefix("CONNECT ") {
+            // A Station between two calls is deaf only for a moment.
+            let t0 = Instant::now();
+            while sides[1 - i].lock().unwrap().deaf && t0.elapsed() < Duration::from_secs(1) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if sides[1 - i].lock().unwrap().deaf {
+                say(&sides, i, "DISCONNECTED");
+                continue;
+            }
             // Wait for both Stations' data connections (each reopens its
             // own after a session).
             let t0 = Instant::now();

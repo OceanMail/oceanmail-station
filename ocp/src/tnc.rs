@@ -1092,18 +1092,41 @@ pub struct StationTnc {
     /// [`Dial::Failed`] or an I/O error (station #755): see
     /// [`Self::failed_dial_days`].
     failed_dial_days: TxDays,
+    /// Whether the Station answers calls now (station #878); asked before
+    /// every `LISTEN ON`.
+    may_listen: MayListen,
+    /// What the TNC was last told.
+    listening: bool,
 }
+
+/// See [`StationTnc::open_with`].
+pub type MayListen = Box<dyn Fn() -> bool + Send + Sync>;
 
 impl StationTnc {
     /// Connect, set MYCALL, LISTEN ON and open the data port.
     pub async fn open(port: u16, mycall: &str) -> io::Result<Self> {
+        Self::open_with(port, mycall, Box::new(|| true)).await
+    }
+
+    /// [`Self::open`] for a Station that may not always answer calls
+    /// (station #878): where it would say `LISTEN ON` it says `LISTEN OFF`
+    /// while `may_listen` gives false. Mercury accepts a call by itself when
+    /// it listens, so this is the only way not to transmit an answer.
+    /// [`Self::update_listening`] follows a change between sessions.
+    pub async fn open_with(port: u16, mycall: &str, may_listen: MayListen) -> io::Result<Self> {
         let mut ctl = Control::connect(port).await?;
         ctl.send(&format!("MYCALL {mycall}")).await?;
-        ctl.send("LISTEN ON").await?;
+        let listening = may_listen();
+        ctl.send(listen_command(listening)).await?;
         let data = open_data(port).await?;
         eprintln!(
-            "[ocp tnc {}] Station on TNC port {port} as {mycall}: listening",
-            ts()
+            "[ocp tnc {}] Station on TNC port {port} as {mycall}: {}",
+            ts(),
+            if listening {
+                "listening"
+            } else {
+                "not answering calls"
+            }
         );
         Ok(Self {
             port,
@@ -1112,7 +1135,31 @@ impl StationTnc {
             data: Some(data),
             dial_error_tx: None,
             failed_dial_days: TxDays::new(),
+            may_listen,
+            listening,
         })
+    }
+
+    /// Tell the TNC when `may_listen` has changed its answer since. Gives
+    /// whether the Station listens now. Between sessions only.
+    pub async fn update_listening(&mut self) -> io::Result<bool> {
+        let now = (self.may_listen)();
+        if now != self.listening {
+            self.listening = now;
+            // A call that just came in keeps its PTT count.
+            self.ctl.send_keeping_tx_count(listen_command(now)).await?;
+        }
+        Ok(now)
+    }
+
+    /// `LISTEN ON`, or `LISTEN OFF` while the Station may not answer. Either
+    /// starts a new PTT count.
+    async fn listen(&mut self) -> io::Result<()> {
+        self.listening = (self.may_listen)();
+        if !self.listening {
+            self.ctl.restart_tx_count();
+        }
+        self.ctl.send(listen_command(self.listening)).await
     }
 
     /// Wait up to `limit` for an inbound session.
@@ -1260,7 +1307,7 @@ impl StationTnc {
         let (tx, days) = self.ctl.tx_time_by_day();
         self.failed_dial_days = days.clone();
         *before_listen = Some((tx, days));
-        self.ctl.send("LISTEN ON").await?;
+        self.listen().await?;
         Ok(Dial::Failed(tx))
     }
 
@@ -1344,7 +1391,18 @@ impl StationTnc {
         drop(self.data.take());
         // open_data retries while Mercury still refuses (holds the old one).
         self.data = Some(open_data(self.port).await?);
-        self.ctl.send_keeping_tx_count("LISTEN ON").await
+        self.listening = (self.may_listen)();
+        self.ctl
+            .send_keeping_tx_count(listen_command(self.listening))
+            .await
+    }
+}
+
+fn listen_command(on: bool) -> &'static str {
+    if on {
+        "LISTEN ON"
+    } else {
+        "LISTEN OFF"
     }
 }
 
@@ -1649,6 +1707,52 @@ mod tests {
                 "CONNECT TESTA TESTB",
                 "CONNECT TESTA TESTB",
                 "LISTEN ON",
+            ]
+        );
+    }
+
+    /// Station #878: a Station that may not answer says `LISTEN OFF` where
+    /// it would say `LISTEN ON`, at start and after a dial, and
+    /// `update_listening` tells the TNC only when the answer changes.
+    #[tokio::test]
+    async fn listen_follows_may_listen() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (port, fake) = fake_station(vec!["DISCONNECTED\r"; 2]).await;
+        let open = Arc::new(AtomicBool::new(false));
+        let may = open.clone();
+        let mut tnc =
+            StationTnc::open_with(port, "TESTA", Box::new(move || may.load(Ordering::SeqCst)))
+                .await
+                .unwrap();
+        assert!(
+            !tnc.update_listening().await.unwrap(),
+            "no change: nothing sent"
+        );
+        open.store(true, Ordering::SeqCst);
+        assert!(tnc.update_listening().await.unwrap());
+        assert!(
+            tnc.update_listening().await.unwrap(),
+            "no change: nothing sent"
+        );
+        tnc.dial("TESTB", 1, Duration::from_secs(5)).await.unwrap();
+        open.store(false, Ordering::SeqCst);
+        tnc.dial("TESTB", 1, Duration::from_secs(5)).await.unwrap();
+        assert!(!tnc.update_listening().await.unwrap(), "already told");
+        drop(tnc);
+        let log = fake.await.unwrap();
+        assert_eq!(
+            log,
+            [
+                "MYCALL TESTA",
+                "LISTEN OFF",
+                "LISTEN ON",
+                "LISTEN OFF",
+                "CONNECT TESTA TESTB",
+                "LISTEN ON",
+                "LISTEN OFF",
+                "CONNECT TESTA TESTB",
+                "LISTEN OFF",
             ]
         );
     }
