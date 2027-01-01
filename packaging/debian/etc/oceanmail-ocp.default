@@ -32,6 +32,9 @@
 # for another one waits for a tap before it goes by radio while nobody is
 # aboard (Unattended); this boat's own mail never waits. on or off; unset
 # is on, or off with OCEANMAIL_LAB_MODE=1. Anything else stops the start.
+# While on and nobody is aboard (station #878), the radio is locked unless
+# a timed tap (4 hours) has opened it: the Station answers no call, so it
+# receives nothing by radio. /api/v1/link shows it (relay_lock).
 #OCEANMAIL_RELAY_LOCK=on
 # Largest item, in bytes as queued (the unit of --max-item-bytes), that the
 # Postfix ocp transport (oceanmail-ocp enqueue) queues for a peer: the radio

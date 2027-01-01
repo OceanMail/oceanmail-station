@@ -531,5 +531,8 @@ fn web_ui_is_served_on_loopback_without_station_data() {
             .iter()
             .any(|g| g.as_str().unwrap().starts_with("mercury_modem_state")),
         "{link}"
-    );
+    ); // Station #878: the radio service has not run with this database, so
+       // the lock is not known: null, never a guessed "open".
+    assert_eq!(link["relay_lock"], serde_json::Value::Null, "{link}");
+    assert!(link.get("relay_lock_error").is_none(), "{link}");
 }

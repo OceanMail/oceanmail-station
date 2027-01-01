@@ -322,6 +322,27 @@ the ledger can't be read it is `null` with `airtime_error`, as above. `N` is
 including a sign, a space or a word, is a 400 response with the fixed message
 `days must be a whole number 1..=400`. The database is opened read-only.
 
+`relay_lock` (station #878, ADR-031) says whether this Station may use its
+radio now. It is read-only from the Station database, where `oceanmail-ocp
+station` notes the lock it started with (`relay_lock_in_use`) and keeps the
+staffing and timers. **While the radio is locked the Station answers no call
+and receives nothing by radio**; only mail sent from aboard and items a person
+tapped go.
+
+| Field | Meaning |
+|---|---|
+| `lock` | `on` or `off`, as the radio service last started with it (`OCEANMAIL_RELAY_LOCK`); `null` when it has not run with this database. |
+| `staffing` | `attended` or `unattended`. An Attended that has run out reads `unattended`. |
+| `radio_open` | `true` or `false`; `null` when `lock` is `null`: not known, which is not open. |
+| `locked_because` | A fixed text while `radio_open` is `false`, else `null`. |
+| `attended`, `tap` | `{since_unix, ends_at_unix}` while Attended or a timed tap runs, else `null`. `ends_at_unix` is worked out from the time left now, so it can move if the machine's clock is set. |
+
+`relay_lock` is `null` when the relay tables aren't in the database (the radio
+service has not run with it). When they can't be read, or this machine's clock
+can't be, it is `null` with `relay_lock_error`, a fixed text starting
+`unknown:`. It names no one who tapped or set the staffing, and no peer or
+held item.
+
 `session` (station #810) is the OCP session that runs now. The link daemon
 writes it to `live-session.json` in the spool's state directory when a session
 begins and every 10 seconds while it runs, and removes it at the session's end
