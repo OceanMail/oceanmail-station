@@ -24,7 +24,8 @@
 //! database: a row deleted, or moved to another call sign, is not seen.
 //! Whoever can write it controls the Station anyway.
 //!
-//! Nothing fetches records yet, and nothing in the daemon seals to one.
+//! `oceanmail-station-wharf keys` fetches them ([`crate::wharf_client::control`]).
+//! Nothing in the daemon seals to one yet.
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use rusqlite::{params, Connection, TransactionBehavior};
