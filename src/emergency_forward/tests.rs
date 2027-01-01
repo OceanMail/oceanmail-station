@@ -422,6 +422,34 @@ fn only_the_boat_itself_can_cancel() {
     assert!(!stopped(&hear(&mut e, S, c), 1));
 }
 
+/// omail-object §12.4: with no report of the id heard, an end can't be
+/// checked against the boat's key, so it ends nothing (Gaeta on PR 899).
+#[test]
+fn no_alert_heard_a_helpers_cancel_ends_nothing() {
+    const THIRD: Signer = Signer::Known([3; 8]);
+    let mut e = engine();
+    hear(&mut e, S, object(2, OTHER, 1, Kind::Responding));
+    let a = hear(&mut e, S * 2, object(3, THIRD, 9, Kind::Cancel));
+    assert!(!stopped(&a, 2), "{a:?}");
+}
+
+/// ...and once the boat's report comes in, the boat's own end counts.
+#[test]
+fn an_end_heard_before_the_alert_counts_once_the_alert_comes() {
+    let mut e = engine();
+    hear(&mut e, S, object(2, OTHER, 1, Kind::Responding));
+    let a = hear(&mut e, S * 2, object(3, BOAT, 9, Kind::Cancel));
+    assert!(!stopped(&a, 2), "{a:?}");
+    let a = hear(&mut e, S * 3, object(1, BOAT, 1, Kind::Report));
+    assert!(stopped(&a, 1) && stopped(&a, 2), "{a:?}");
+    // A stranger's report under the id does not count for the boat.
+    let mut e = engine();
+    hear(&mut e, S, object(2, OTHER, 1, Kind::Responding));
+    hear(&mut e, S * 2, object(3, BOAT, 9, Kind::Cancel));
+    let a = hear(&mut e, S * 3, object(5, OTHER, 1, Kind::Report));
+    assert!(!stopped(&a, 2), "{a:?}");
+}
+
 #[test]
 fn an_unsent_pass_is_tried_again_soon_and_not_counted() {
     let mut e = engine();

@@ -683,17 +683,36 @@ impl Engine {
                 let e = self.entries.get_mut(id).expect("present");
                 stop(e, Stop::Handled, out);
             }
+            if ended && new.object.kind == Kind::Report {
+                // Its end may have come before any report of this id, when
+                // it could end nothing (below). Now it can: apply it again.
+                // An end is not a report, so this goes one level deep.
+                let ends: Vec<Fingerprint> = self
+                    .entries
+                    .values()
+                    .filter(|e| same(e) && by(e, signer) && boat_ended(e))
+                    .map(|e| e.object.id)
+                    .collect();
+                for end in ends {
+                    self.apply_end(&end, out);
+                }
+                return;
+            }
         }
         if !new.object.kind.ends_it() {
             return;
         }
         // Everyone who reported this emergency id. Ids are the senders' own,
         // so a stranger reusing one must not silence the boat that has it.
-        let all_ended = self
+        // With no report heard, the end can't be checked against the boat's
+        // key, so it ends nothing (omail-object §12.4) until a report comes.
+        let mut reports = self
             .entries
             .values()
             .filter(|e| same(e) && e.object.kind == Kind::Report)
-            .all(|r| {
+            .peekable();
+        let all_ended = reports.peek().is_some()
+            && reports.all(|r| {
                 self.entries
                     .values()
                     .any(|e| same(e) && boat_ended(e) && e.object.signer == r.object.signer)
