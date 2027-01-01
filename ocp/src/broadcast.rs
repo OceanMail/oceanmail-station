@@ -28,8 +28,8 @@
 //!   line, sent when a CQ frame is decoded. It comes on the control port,
 //!   not here.
 //!
-//! Nothing here transmits. Tested against a fake Mercury only: no RF
-//! claim.
+//! Nothing here transmits; [`send`] does, in lab mode only (station #840).
+//! Tested against a fake Mercury only: no RF claim.
 
 use crate::fec::{self, Ingest, ItemKey, Rebuilt};
 use std::{
@@ -401,6 +401,8 @@ pub fn cq_heard(line: &str) -> Option<CqHeard> {
         bandwidth: bandwidth.to_string(),
     })
 }
+
+pub mod send;
 
 #[cfg(test)]
 mod tests;
