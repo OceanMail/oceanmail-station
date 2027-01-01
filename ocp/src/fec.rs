@@ -65,7 +65,9 @@ pub const DEFAULT_MAX_PARTIALS: usize = 100;
 /// Rebuilds a [`Receiver`] tries for one item key whose fingerprint did not
 /// match before it gives the key up (§10.4 rule 8: "bound its retries").
 /// Each try uses K shards the earlier tries did not, so a key is given up
-/// only after `MAX_REBUILDS` sets of K each held a bad shard.
+/// only after `MAX_REBUILDS` sets of K each held a bad shard, or sooner
+/// when fewer than K indices it has not taken remain below K +
+/// [`repair_window`] (station #882).
 pub const MAX_REBUILDS: usize = 8;
 
 /// Rebuilt item keys a [`Receiver`] remembers for rule 9 before it forgets
@@ -550,8 +552,10 @@ pub enum Ingest {
         /// Distinct indices taken for this key so far.
         have: usize,
     },
-    /// Rule 8's retries ran out: the key's shards are freed. It is not
-    /// remembered, so a later pass of the item starts over.
+    /// Rule 8's retries ran out: `MAX_REBUILDS` sets failed, or fewer than
+    /// K untaken indices remain in the key's range (station #882). The
+    /// key's shards are freed. It is not remembered, so a later pass of the
+    /// item starts over.
     GaveUp,
     /// The item, rebuilt and checked. Rule 9 is kept per item key (tag,
     /// size, T), so the same item sent at another T is reported again:
@@ -716,7 +720,10 @@ impl Receiver {
                 return Ingest::Complete(Rebuilt { fp, data });
             }
         }
-        if p.rebuilds >= MAX_REBUILDS {
+        // Station #882: the key takes only indices below K + W, so once
+        // more than W are taken no new set of K can form. Give it up now
+        // rather than hold it, all later shards duplicates, until evicted.
+        if p.rebuilds >= MAX_REBUILDS || p.taken > window {
             self.partials.remove(&key);
             return Ingest::GaveUp;
         }

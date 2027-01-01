@@ -51,9 +51,9 @@ pub struct TlsMaterial {
 }
 
 /// The DNS zone Station names live under when `OCEANMAIL_STATION_DOMAIN`
-/// is not set (ADR-017: `<station>.oceanmail.fyi`; the domain is
+/// is not set (ADR-017: `<station>.oceangrid.fyi`; the domain is
 /// configuration).
-pub const DEFAULT_STATION_DOMAIN: &str = "oceanmail.fyi";
+pub const DEFAULT_STATION_DOMAIN: &str = "oceangrid.fyi";
 
 /// IPv4 ranges a name-constrained Station CA may vouch for: RFC 1918 and
 /// loopback.
@@ -316,10 +316,12 @@ pub fn ensure_tls_material(
         if let Some(san) = sans.iter().find(|san| !san_permitted(san, ca_dns)) {
             return Err(invalid(&format!(
                 "OCEANMAIL_TLS_SANS entry {} is outside the Station CA's name constraints \
-                 (private and loopback addresses, .local, home.arpa{}{})",
+                 (private and loopback addresses, .local, home.arpa{}{}). A new Station name needs a new \
+                 CA: move {} aside, start again and pair every device again",
                 san_text(san),
                 if ca_dns.is_some() { ", " } else { "" },
-                ca_dns.unwrap_or("")
+                ca_dns.unwrap_or(""),
+                dir.display()
             )));
         }
     }
@@ -646,14 +648,14 @@ mod tests {
         let material = ensure_tls_material(
             &dir,
             "station-a",
-            Some("wkrp.oceanmail.fyi"),
+            Some("wkrp.oceangrid.fyi"),
             parse_sans("192.168.4.1").unwrap(),
         )
         .unwrap();
         assert!(material.ca_name_constrained);
         assert_eq!(
             fs::read_to_string(dir.join("ca.names")).unwrap(),
-            "wkrp.oceanmail.fyi"
+            "wkrp.oceangrid.fyi"
         );
         for name in [
             "192.168.4.1",
@@ -665,8 +667,8 @@ mod tests {
             "::1",
             "station.local",
             "station.home.arpa",
-            "wkrp.oceanmail.fyi",
-            "mail.wkrp.oceanmail.fyi",
+            "wkrp.oceangrid.fyi",
+            "mail.wkrp.oceangrid.fyi",
         ] {
             let leaf = leaf_signed_by_ca(&dir, name);
             assert!(verify_as_device(&dir, &leaf, name), "{name} must verify");
@@ -676,10 +678,10 @@ mod tests {
             "172.32.0.1",
             "2001:db8::1",
             "imap.example.com",
-            "oceanmail.fyi",
-            "other.oceanmail.fyi",
+            "oceangrid.fyi",
+            "other.oceangrid.fyi",
             "notlocal",
-            "evil-wkrp.oceanmail.fyi",
+            "evil-wkrp.oceangrid.fyi",
         ] {
             let leaf = leaf_signed_by_ca(&dir, name);
             assert!(
@@ -702,33 +704,34 @@ mod tests {
         ensure_tls_material(
             &dir,
             "station-a",
-            Some("wkrp.oceanmail.fyi"),
+            Some("wkrp.oceangrid.fyi"),
             parse_sans("10.0.0.1").unwrap(),
         )
         .unwrap();
         let err = ensure_tls_material(
             &dir,
             "station-a",
-            Some("wkrp.oceanmail.fyi"),
+            Some("wkrp.oceangrid.fyi"),
             parse_sans("10.0.0.1,station.boat").unwrap(),
         )
         .err()
         .unwrap();
         assert!(err.to_string().contains("station.boat"), "{err}");
-        assert!(err.to_string().contains("wkrp.oceanmail.fyi"), "{err}");
+        assert!(err.to_string().contains("wkrp.oceangrid.fyi"), "{err}");
+        assert!(err.to_string().contains("needs a new CA"), "{err}");
         // A later Station name does not widen what the CA was made for.
         assert!(ensure_tls_material(
             &dir,
             "station-a",
-            Some("other.oceanmail.fyi"),
-            parse_sans("other.oceanmail.fyi").unwrap(),
+            Some("other.oceangrid.fyi"),
+            parse_sans("other.oceangrid.fyi").unwrap(),
         )
         .is_err());
         assert!(ensure_tls_material(
             &dir,
             "station-a",
-            Some("other.oceanmail.fyi"),
-            parse_sans("wkrp.oceanmail.fyi").unwrap(),
+            Some("other.oceangrid.fyi"),
+            parse_sans("wkrp.oceangrid.fyi").unwrap(),
         )
         .is_ok());
         let _ = fs::remove_dir_all(dir);
@@ -751,11 +754,11 @@ mod tests {
             &dir,
             "station-a",
             None,
-            parse_sans("x.oceanmail.fyi").unwrap()
+            parse_sans("x.oceangrid.fyi").unwrap()
         )
         .is_err());
-        let leaf = leaf_signed_by_ca(&dir, "x.oceanmail.fyi");
-        assert!(!verify_as_device(&dir, &leaf, "x.oceanmail.fyi"));
+        let leaf = leaf_signed_by_ca(&dir, "x.oceangrid.fyi");
+        assert!(!verify_as_device(&dir, &leaf, "x.oceangrid.fyi"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -778,7 +781,7 @@ mod tests {
         let material = ensure_tls_material(
             &dir,
             "station-a",
-            Some("wkrp.oceanmail.fyi"),
+            Some("wkrp.oceangrid.fyi"),
             parse_sans("station.boat").unwrap(),
         )
         .unwrap();
@@ -791,15 +794,15 @@ mod tests {
     #[test]
     fn station_dns_names_are_single_labels_under_the_domain() {
         assert_eq!(
-            station_dns_name("WKRP", "oceanmail.fyi").as_deref(),
-            Some("wkrp.oceanmail.fyi")
+            station_dns_name("WKRP", DEFAULT_STATION_DOMAIN).as_deref(),
+            Some("wkrp.oceangrid.fyi")
         );
         assert_eq!(
-            station_dns_name("sea-witch", "OceanMail.FYI.").as_deref(),
-            Some("sea-witch.oceanmail.fyi")
+            station_dns_name("sea-witch", "OceanGrid.FYI.").as_deref(),
+            Some("sea-witch.oceangrid.fyi")
         );
         for bad in ["", "a.b", "sea witch", "-x", "x-", &"a".repeat(64)] {
-            assert_eq!(station_dns_name(bad, "oceanmail.fyi"), None, "{bad:?}");
+            assert_eq!(station_dns_name(bad, "oceangrid.fyi"), None, "{bad:?}");
         }
         assert_eq!(station_dns_name("wkrp", "bad domain"), None);
     }
