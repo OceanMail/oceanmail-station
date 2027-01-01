@@ -15,9 +15,9 @@
 //! in a mailbox yet.
 //!
 //! **Names.** A lab key file is named after a Station (`bddy`); an object
-//! names Grid names (`bddy.oceanmail.fyi`). All Stations of one Grid share
+//! names Grid names (`bddy.oceangrid.fyi`). All Stations of one Grid share
 //! the part after the first dot, so key `kslw` speaks for
-//! `kslw.oceanmail.fyi` when our own name is `bddy.oceanmail.fyi`.
+//! `kslw.oceangrid.fyi` when our own name is `bddy.oceangrid.fyi`.
 //!
 //! **Who may say what.** The signature proves which Station made an object,
 //! not that its `from` is honest. So a Station may only send from its own
