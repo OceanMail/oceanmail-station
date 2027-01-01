@@ -370,24 +370,50 @@ results only, never on-air evidence:**
 These 24 rows predate #852 and the on-air resume check. `n0` sent
 `DISCONNECT`, and their `resume` says only that `n1` held a partial when the
 next call began. "Handed off before the next call" counts `n1`'s hand-offs
-to `sendmail` before `n0` dialled again, after `DISCONNECTED`. #851 runs
-the matrix again with `ABORT` and the on-air check.
+to `sendmail` before `n0` dialled again, after `DISCONNECTED`.
+
+**With `ABORT` (station #851).** Measured 2027-01-01, Mercury v1.9.27
+(`2433fa0d`), station main at #890 (`2d89a2f`), `--max-version` 0.2,
+`--preempt-at` 5. 12 runs are kept: four levels, seeds 1 to 3. One run
+(moderate seed 1) had `late_blocks` 1 and was run again; both rows are in
+`preempt-851-2027-01-01.jsonl`, and the late one is marked `discard`.
+**SIMULATOR results only, never on-air evidence:**
+
+| Level (SIMULATOR) | Runs | Claim to DISCONNECTED, s: min / median / max | Handed off before the next call | Resumed from a stored offset | Delivered twice (all runs) |
+|---|---|---|---|---|---|
+| good | 3 | 0.1 / 0.1 / 0.1 | 0 | 3 | 0 |
+| moderate | 3 | 0.0 / 0.1 / 0.1 | 0 | 3 | 0 |
+| poor | 3 | 0.0 / 0.0 / 0.0 | 0 | 3 | 0 |
+| tier01 | 3 | 0.0 / 0.1 / 0.1 | 0 | 3 | 0 |
+
+(`arm_preempt.py --table` rounds these to whole seconds, so it prints 0.)
 
 What the runs show:
-- **The claim does not free the radio in seconds.** Every run ends
-  `Preempted`, and `n0` sends `DISCONNECT` at once (0.0 s). But Mercury
-  answers `DISCONNECT` by first sending what its buffer holds: the whole
-  item, 16,671 bytes, in every run. At `good` the item gets out, and
-  `DISCONNECTED` follows 86 to 138 s after the claim. At `poor` and `tier01`
-  Mercury reports `DISCONNECTED` 160 to 200 s after the claim, with the item
-  not yet through. #816 §2 estimated 10 to 25 s. #849 changes the claim to
-  Mercury's `ABORT`, which clears the buffer, and #851 measures it again.
-- **No item was delivered twice.** When the preempted session got the item
+- **With `DISCONNECT` (#690), the claim did not free the radio in
+  seconds.** Every run ends `Preempted`, and `n0` sends `DISCONNECT` at once
+  (0.0 s). But Mercury answers `DISCONNECT` by first sending what its buffer
+  holds: the whole item, 16,671 bytes, in every run. At `good` the item gets
+  out, and `DISCONNECTED` follows 86 to 138 s after the claim. At `poor` and
+  `tier01` Mercury reports `DISCONNECTED` 160 to 200 s after the claim, with
+  the item not yet through. #816 §2 estimated 10 to 25 s.
+- **With `ABORT` (#849, #851), it frees the radio at once.** In all 12 kept
+  runs, `n0` sends one `ABORT` 0.0 s after the claim, and Mercury reports
+  `DISCONNECTED` 0.0 to 0.1 s after the claim (0.02 to 0.12 s of sim time).
+  No run needed the second `ABORT`. Mercury's last `BUFFER` before the
+  claim still held the whole item (16,671 bytes) in every run, and `ABORT`
+  dropped it: nothing was handed off before the next call.
+- **The next session resumes on the air.** In every `ABORT` run, the next
+  session's first `ITEM` for the item started at the offset `n1` had stored
+  (88 bytes in 11 runs, 64 in one), read from `n1`'s data capture. `n1`
+  handed the item to `sendmail` once. The claim lands 5 s after `n1` first
+  holds a partial, so little of the item had arrived. The offsets show that
+  the resume works, not how much a later claim would save.
+- **No item was delivered twice**, with `DISCONNECT` or `ABORT`. With `DISCONNECT`, when the preempted session got the item
   across, the next session offered it again and `n1` gave custody without
   asking for it. When it did not, the next session asked for it and `n1`
   continued from the partial it had stored (`resume`), and handed it to
   `sendmail` once.
-- **Wall and virtual time agree** within 0.04 s in every run.
+- **Wall and virtual time agree** within 0.04 s in every run, with `DISCONNECT` and with `ABORT`.
 
 ## Removed arms
 
