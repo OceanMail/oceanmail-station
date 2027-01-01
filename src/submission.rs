@@ -27,7 +27,9 @@
 //! A message with no row, with rows naming more than one account, or whose
 //! row could also belong to another observed queue file with the same queue
 //! id, has no binding and never shows in an account view.
-use crate::account_grants::{departed_among, read_departure, recipient_account, valid_account_id};
+use crate::account_grants::{
+    departed_among, read_departure, recipient_account, valid_account_id, AccountId,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -185,8 +187,8 @@ pub fn record_from_request(attributes: &HashMap<String, String>) -> Option<Submi
         return None;
     }
     let queue_id = get("queue_id");
-    let account_id = get("sasl_username");
-    if !valid_queue_id(queue_id) || !valid_account_id(account_id) {
+    let AccountId(account_id) = get("sasl_username").into();
+    if !valid_queue_id(queue_id) || !valid_account_id(&account_id) {
         return None;
     }
     let method = get("sasl_method");
@@ -198,7 +200,7 @@ pub fn record_from_request(attributes: &HashMap<String, String>) -> Option<Submi
     .then(|| method.to_string());
     Some(SubmissionRecord {
         queue_id: queue_id.to_string(),
-        account_id: account_id.to_string(),
+        account_id,
         sasl_method,
     })
 }
@@ -264,7 +266,7 @@ pub fn decide_for(
         return match crate::sending_grants::sender_granted(
             db,
             accounts,
-            get("sasl_username"),
+            &AccountId::from(get("sasl_username")).0,
             get("sender"),
         ) {
             Ok(true) => PolicyDecision::PermitGrantedSender,
@@ -285,16 +287,17 @@ pub fn decide_for(
 }
 
 fn decide_sender(db: &Path, attributes: &HashMap<String, String>, now: i64) -> PolicyDecision {
-    let account = attributes
+    let AccountId(account) = attributes
         .get("sasl_username")
         .map(String::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .into();
     if attributes.get("request").map(String::as_str) != Some("smtpd_access_policy")
-        || !valid_account_id(account)
+        || !valid_account_id(&account)
     {
         return PolicyDecision::Dunno;
     }
-    match read_departure_only(db, account) {
+    match read_departure_only(db, &account) {
         Ok(Some(departure)) if departure.departed(now) => PolicyDecision::RejectDeparted,
         _ => PolicyDecision::Dunno,
     }
@@ -647,6 +650,9 @@ mod tests {
                 sasl_method: Some("PLAIN".into()),
             })
         );
+        // The login is recorded in the spelling the account routes read.
+        let mixed = record_from_request(&eom("4ABCDEF", "Alice")).unwrap();
+        assert_eq!(mixed.account_id, "alice");
         let mut rcpt = eom("4ABCDEF", "alice");
         rcpt.insert("protocol_state".into(), "RCPT".into());
         assert_eq!(record_from_request(&rcpt), None);

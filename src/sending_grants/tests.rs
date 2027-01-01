@@ -333,7 +333,7 @@ async fn only_an_admin_sets_sender_grants() {
             body(
                 replace(
                     State(state),
-                    ApiPath("alice".to_string()),
+                    ApiPath("alice".into()),
                     bearer(token),
                     Ok(Json(serde_json::from_value(value).unwrap())),
                 )
@@ -521,7 +521,7 @@ async fn the_api_refuses_another_accounts_address() {
             body(
                 replace(
                     State(state),
-                    ApiPath("alice".to_string()),
+                    ApiPath("alice".into()),
                     bearer('a'),
                     Ok(Json(serde_json::from_value(value).unwrap())),
                 )
@@ -686,7 +686,7 @@ async fn no_mail_domain_turns_sender_grants_off() {
     let (status, value) = body(
         replace(
             State(state),
-            ApiPath("alice".to_string()),
+            ApiPath("alice".into()),
             bearer('a'),
             Ok(Json(serde_json::from_value(value).unwrap())),
         )

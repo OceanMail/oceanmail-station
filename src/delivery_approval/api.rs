@@ -25,6 +25,7 @@
 
 use super::store::{self, fingerprint_hex, parse_fingerprint, ApprovalError, EvidenceEntry};
 use super::{AutoApproveRules, ItemRecord, ItemState, Notice, SizeLimits, WaitReason};
+use crate::account_grants::AccountId;
 use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, RequestContext};
 use axum::{
     body::Bytes,
@@ -266,7 +267,7 @@ fn state_filter(name: &str) -> Option<Option<&'static str>> {
 
 async fn list_items(
     State(state): State<ApprovalApiState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     Query(query): Query<ListQuery>,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -349,7 +350,7 @@ async fn decide(
 
 async fn approve(
     State(state): State<ApprovalApiState>,
-    ApiPath((account_id, fingerprint)): ApiPath<(String, String)>,
+    ApiPath((AccountId(account_id), fingerprint)): ApiPath<(AccountId, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
     decide(state, account_id, fingerprint, headers, Decision::Approve).await
@@ -357,7 +358,7 @@ async fn approve(
 
 async fn reject(
     State(state): State<ApprovalApiState>,
-    ApiPath((account_id, fingerprint)): ApiPath<(String, String)>,
+    ApiPath((AccountId(account_id), fingerprint)): ApiPath<(AccountId, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
     decide(state, account_id, fingerprint, headers, Decision::Reject).await
@@ -365,7 +366,7 @@ async fn reject(
 
 async fn item_evidence(
     State(state): State<ApprovalApiState>,
-    ApiPath((account_id, fingerprint_text)): ApiPath<(String, String)>,
+    ApiPath((AccountId(account_id), fingerprint_text)): ApiPath<(AccountId, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
     authorize(
@@ -394,7 +395,7 @@ async fn item_evidence(
 
 async fn get_rules(
     State(state): State<ApprovalApiState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     headers: HeaderMap,
 ) -> ApiResult {
     authorize(
@@ -429,7 +430,7 @@ struct RulesBody {
 
 async fn put_rules(
     State(state): State<ApprovalApiState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {

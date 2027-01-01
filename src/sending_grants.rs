@@ -25,7 +25,7 @@
 //! `reject_sender_login_mismatch` already lets that login, and only it,
 //! send as it. The admin API refuses such a grant, the account's own
 //! address included, and [`sender_granted`] refuses a stored one.
-use crate::account_grants::{recipient_account, valid_account_id};
+use crate::account_grants::{recipient_account, valid_account_id, AccountId};
 use crate::auth::{private_response, AuthError, LabAuth, StationPermission};
 use axum::{
     extract::{Path as ApiPath, State},
@@ -419,7 +419,7 @@ fn admin(state: &SendingGrantState, headers: &HeaderMap) -> Result<String, AuthE
 
 async fn list(
     State(state): State<SendingGrantState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(err) = admin(&state, &headers) {
@@ -447,7 +447,7 @@ struct SendersBody {
 
 async fn replace(
     State(state): State<SendingGrantState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     headers: HeaderMap,
     body: Result<Json<SendersBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
