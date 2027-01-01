@@ -1,6 +1,6 @@
-//! The Station's client for the Wharf: transport, registration, and identity
-//! with certificate renewal (station #808; `docs/STATION_WHARF_CONTRACT.md`
-//! sections 1 to 3).
+//! The Station's client for the Wharf: transport, registration, identity
+//! with certificate renewal, and the control calls in [`control`] (stations
+//! #808 and #813; `docs/STATION_WHARF_CONTRACT.md` sections 1 to 5).
 //!
 //! **Trust.** The operator gives the SHA-256 fingerprint of the Server's
 //! Station CA, received out of band. Nothing is trusted on first use: until
@@ -20,12 +20,14 @@
 //! command. A Wharf answer says what the Wharf recorded, and nothing about
 //! mail.
 
+pub mod control;
 mod http;
 mod store;
 
 pub use http::{Answer, Identity, Link, WharfUrl};
 pub use store::{Current, Pending, State, WharfStore};
 
+use crate::station_name::{station_name, RULE};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rustls::pki_types::{CertificateDer, UnixTime};
 use serde::Deserialize;
@@ -214,6 +216,9 @@ impl WharfClient {
         let ca_sha256 = parse_fingerprint(ca_sha256).ok_or_else(|| {
             WharfError::Local("the CA fingerprint must be a SHA-256, 64 hex digits".into())
         })?;
+        // The Wharf refuses it too, but only after a round trip.
+        let call_sign = &station_name(call_sign)
+            .ok_or_else(|| WharfError::Local(format!("{call_sign:?} is refused: {RULE}")))?;
         let _held = self.store.lock()?;
         let mut state = self.store.load()?;
         if !replace && state.pending.is_some() {
