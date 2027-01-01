@@ -39,6 +39,7 @@ Historical handoff files remain useful for evidence lineage and design history, 
 - [`OCP_TWO_STATION_LAB.md`](OCP_TWO_STATION_LAB.md) — laboratory runbook: two packaged Stations exchanging mail over OCP through a shared lab modem; integration evidence only, no RF.
 - [`LEASE_CONTROLLER.md`](LEASE_CONTROLLER.md) — ADR-008 lease controller and its classification, route-admission, Band 2 fairness and scheduling-harness slices; library only, not wired into the daemon.
 - [`STATION_POLICY_DEFAULTS.md`](STATION_POLICY_DEFAULTS.md) — provisional, unmeasured defaults for scheduler, delivery-repair and radio-borrow tuning values, and their environment overrides.
+- [`EMERGENCY_FORWARDING.md`](EMERGENCY_FORWARDING.md) — when a Station repeats an Emergency message it heard (ADR-030, ADR-031); decision half only, UNIT evidence, not RF permission.
 - [`RADIO_BORROWING.md`](RADIO_BORROWING.md) — ADR-012 §4 decision rules for borrowing the boat's shared SSB (profiles R1/R2); decision half only, STATIC/UNIT evidence, not RF permission.
 - [`PHASE4J_AUTH_FOUNDATION.md`](PHASE4J_AUTH_FOUNDATION.md) — loopback-only laboratory authentication foundation (server-derived identity endpoints); not production identity.
 - [`DEVICE_PAIRING.md`](DEVICE_PAIRING.md) — ADR-013 crew-device pairing, device-key access tokens, admin device management and the optional TLS LAN listener.

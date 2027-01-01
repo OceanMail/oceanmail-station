@@ -27,6 +27,7 @@ pub mod classify;
 pub mod delivery_approval;
 pub mod delivery_repair;
 pub mod devices;
+pub mod emergency_forward;
 pub mod gateway_policy;
 pub mod key_directory;
 pub mod lan_tls;
