@@ -24,6 +24,7 @@
 use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, StationPermission};
 use crate::ocp::session::PeerAuthStatus;
 use crate::ocp_live_session::LiveState;
+use crate::ocp_waiting::WaitingItems;
 use crate::radio_observer::SharedRadioObservation;
 use crate::status_summary::{queue_reading, IndicatorState, SharedQueueObserverStatus};
 use axum::{
@@ -711,7 +712,7 @@ pub fn load_evidence_trail_with_ocp(
     observation_id: &str,
     ocp: &OcpSpoolScan,
 ) -> Result<Option<EvidenceTrail>, StatusError> {
-    load_trail(connection, observation_id, ocp, false)
+    Ok(load_trail(connection, observation_id, ocp, None, false)?.map(|(trail, _)| trail))
 }
 
 /// As `load_evidence_trail_with_ocp`, for a per-account route: spool
@@ -723,15 +724,56 @@ pub fn load_account_evidence_trail_with_ocp(
     observation_id: &str,
     ocp: &OcpSpoolScan,
 ) -> Result<Option<EvidenceTrail>, StatusError> {
-    load_trail(connection, observation_id, ocp, true)
+    Ok(load_trail(connection, observation_id, ocp, None, true)?.map(|(trail, _)| trail))
+}
+
+/// What the account Sent list says about one message beside its trail.
+struct SentFacts {
+    /// When Postfix took the message (the queue file's arrival time).
+    submitted_at_unix: i64,
+    /// A copy still waits in the OCP outbound queue. `None`: unknown, the
+    /// queue could not be read.
+    waiting_for_link: Option<bool>,
+    next_hop_answer: Option<Value>,
+}
+
+/// The next hop's answer for a message: the newest stored custody, else the
+/// newest refusal or mismatch. `None` when no next hop has answered.
+fn next_hop_answer(matched: &[&OcpRecord], message_id: &str) -> Option<Value> {
+    let record = matched
+        .iter()
+        .filter(|r| r.kind == OcpKind::CustodyReceived && !r.conflicts_with(message_id))
+        .max_by(|a, b| {
+            let stored = |r: &OcpRecord| r.status == Some(OCP_STATUS_STORED);
+            stored(a)
+                .cmp(&stored(b))
+                .then_with(|| a.ts.total_cmp(&b.ts))
+        })?;
+    let auth = record.peer_auth.as_ref()?;
+    Some(json!({
+        "observed_at_unix": record.ts.floor() as i64,
+        "status": record.status,
+        "peer": record.peer,
+        "peer_authenticated": matches!(auth, PeerAuthStatus::Authenticated { .. }),
+        "text": custody_text(record.kind, record.status, auth, record.peer.as_deref()),
+    }))
+}
+
+/// The one Message-ID that the message's own OCP copies carry: the records
+/// and waiting items that name its Postfix queue id. `None` when none
+/// carries one, or when they disagree.
+fn carried_message_id<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<String> {
+    let first = ids.next()?;
+    ids.all(|id| id == first).then(|| first.to_string())
 }
 
 fn load_trail(
     connection: &Connection,
     observation_id: &str,
     ocp: &OcpSpoolScan,
+    waiting: Option<&WaitingItems>,
     account_scoped: bool,
-) -> Result<Option<EvidenceTrail>, StatusError> {
+) -> Result<Option<(EvidenceTrail, SentFacts)>, StatusError> {
     if !table_present(connection, "observed_outbound_jobs")? {
         return Ok(None);
     }
@@ -756,17 +798,18 @@ fn load_trail(
     let Some((queue_id, first_seen, sender, recipients_json, present, arrival)) = job else {
         return Ok(None);
     };
-    let message_id = if table_present(connection, "observed_message_identities")? {
-        db(connection
-            .query_row(
-                "SELECT message_id FROM observed_message_identities WHERE observation_id = ?1",
-                params![observation_id],
-                |row| row.get(0),
-            )
-            .optional())?
-    } else {
-        None
-    };
+    let recorded_message_id: Option<String> =
+        if table_present(connection, "observed_message_identities")? {
+            db(connection
+                .query_row(
+                    "SELECT message_id FROM observed_message_identities WHERE observation_id = ?1",
+                    params![observation_id],
+                    |row| row.get(0),
+                )
+                .optional())?
+        } else {
+            None
+        };
 
     // Station #113: join on the Postfix queue id (and arrival window) that
     // `enqueue` recorded, and on the Message-ID when one is recorded. Other
@@ -779,16 +822,48 @@ fn load_trail(
         let rows = db(stmt.query_map(params![queue_id, observation_id], |row| row.get(0)))?;
         db(rows.collect::<Result<Vec<i64>, _>>())?
     };
+    let queue = QueueKey {
+        queue_id: queue_id.as_str(),
+        arrival,
+        other_arrivals: &other_arrivals,
+    };
+    let waiting_items: Option<Vec<_>> = waiting.map(|w| {
+        w.with_queue_id(&queue_id)
+            .iter()
+            .filter(|item| queue.owns(item.enqueued_at_unix))
+            .collect()
+    });
+    // No recorder writes the identity table now, so the Message-ID shown
+    // comes from the message's own OCP copies. It is not a join key:
+    // Message-IDs are chosen by senders and need not be unique, so a
+    // derived one could join another message's custody to this trail. Only
+    // a recorded Message-ID joins; otherwise the queue id (and fingerprint)
+    // does, as before.
+    let message_id = recorded_message_id.clone().or_else(|| {
+        let waiting_ids: Vec<String> = waiting_items
+            .iter()
+            .flatten()
+            .filter_map(|item| item.message_id())
+            .collect();
+        carried_message_id(
+            ocp.records
+                .iter()
+                .filter(|r| queue.names(r))
+                .filter_map(|r| r.message_id.as_deref())
+                .chain(waiting_ids.iter().map(String::as_str)),
+        )
+    });
     let key = OcpKey {
-        message_id: message_id.as_deref().unwrap_or(""),
-        queue: Some(QueueKey {
-            queue_id: queue_id.as_str(),
-            arrival,
-            other_arrivals: &other_arrivals,
-        }),
+        message_id: recorded_message_id.as_deref().unwrap_or(""),
+        queue: Some(queue),
         account_scoped,
     };
     let ocp_matches = ocp.matches(&key);
+    let facts = SentFacts {
+        submitted_at_unix: arrival,
+        waiting_for_link: waiting_items.map(|items| !items.is_empty()),
+        next_hop_answer: next_hop_answer(&ocp_matches, message_id.as_deref().unwrap_or("")),
+    };
     let mut steps = Vec::with_capacity(SPECS.len());
     for spec in SPECS {
         if let Recorder::Ocp(kind) = spec.recorder {
@@ -837,7 +912,7 @@ fn load_trail(
     let strongest = steps.iter().rev().find(|s| s.recorded).map(|s| s.step);
     let recipients: Value =
         serde_json::from_str(&recipients_json).map_err(|_| StatusError::Unavailable)?;
-    Ok(Some(EvidenceTrail {
+    let trail = EvidenceTrail {
         source: "station-sqlite-evidence",
         observation_id: observation_id.to_string(),
         message_id,
@@ -848,7 +923,8 @@ fn load_trail(
         strongest_recorded_step: strongest,
         steps,
         note: TRAIL_NOTE,
-    }))
+    };
+    Ok(Some((trail, facts)))
 }
 
 fn valid_lookup_id(value: &str) -> bool {
@@ -1057,22 +1133,28 @@ async fn account_sent(
             &account_id,
             limit,
         ))?;
-        // One bounded spool scan per request, not per message.
-        let ocp = if ids.is_empty() {
-            OcpSpoolScan::absent()
+        // One bounded spool scan per request, not per message. The waiting
+        // items first: one confirmed in between then shows in both scans,
+        // not in neither.
+        let (waiting, ocp) = if ids.is_empty() {
+            (None, OcpSpoolScan::absent())
         } else {
-            scan_ocp_spool(&ocp_dir)
+            let waiting = crate::ocp_waiting::scan(&ocp_dir);
+            (waiting, scan_ocp_spool(&ocp_dir))
         };
         let mut messages = Vec::with_capacity(ids.len());
         for observation_id in ids {
-            if let Some(trail) =
-                load_account_evidence_trail_with_ocp(&connection, &observation_id, &ocp)?
+            if let Some((trail, facts)) =
+                load_trail(&connection, &observation_id, &ocp, waiting.as_ref(), true)?
             {
                 messages.push(json!({
                     "observation_id": trail.observation_id,
                     "message_id": trail.message_id,
                     "strongest_recorded_step": trail.strongest_recorded_step,
                     "currently_present_in_postfix": trail.currently_present_in_postfix,
+                    "submitted_at_unix": facts.submitted_at_unix,
+                    "waiting_for_link": facts.waiting_for_link,
+                    "next_hop_answer": facts.next_hop_answer,
                 }));
             }
         }
@@ -1268,6 +1350,22 @@ fn in_arrival_window(at: i64, arrival: i64) -> bool {
         && at <= arrival + crate::submission::WINDOW_AFTER_ARRIVAL
 }
 
+impl QueueKey<'_> {
+    /// `enqueue` queued it at `at`, inside this observation's arrival window
+    /// and no other observed job's with the same queue id.
+    fn owns(&self, at: i64) -> bool {
+        in_arrival_window(at, self.arrival)
+            && !self
+                .other_arrivals
+                .iter()
+                .any(|a| in_arrival_window(at, *a))
+    }
+    fn names(&self, r: &OcpRecord) -> bool {
+        r.queue_id.as_deref() == Some(self.queue_id)
+            && r.enqueued_at_unix.is_some_and(|at| self.owns(at))
+    }
+}
+
 impl OcpKey<'_> {
     /// The record names this observation's queue id, and `enqueue` queued it
     /// inside this observation's arrival window and no other observed job's
@@ -1275,14 +1373,7 @@ impl OcpKey<'_> {
     /// could own joins neither (as in submission binding). A record without
     /// an enqueue time never joins: no guessing.
     fn queue_match(&self, r: &OcpRecord) -> bool {
-        let Some(q) = self.queue else {
-            return false;
-        };
-        r.queue_id.as_deref() == Some(q.queue_id)
-            && r.enqueued_at_unix.is_some_and(|at| {
-                in_arrival_window(at, q.arrival)
-                    && !q.other_arrivals.iter().any(|a| in_arrival_window(at, *a))
-            })
+        self.queue.is_some_and(|q| q.names(r))
     }
     fn message_id_match(&self, r: &OcpRecord) -> bool {
         !self.message_id.is_empty() && r.message_id.as_deref() == Some(self.message_id)
@@ -2946,6 +3037,41 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// PR #891 (Cally's M1): a Message-ID learned from the message's own
+    /// copies is shown, but joins nothing. The copy is joined by its queue
+    /// id, and another message's record with the same Message-ID, but
+    /// another queue id and fingerprint, stays out of this trail.
+    #[test]
+    fn a_carried_message_id_is_shown_but_joins_nothing() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        let at = 1_700_000_000_i64; // insert_job's arrival time, queue id ABC123
+        let connection = Connection::open(&db).unwrap();
+        full_schema(&connection);
+        insert_job(&connection, 0);
+        let rec = |fp: &str, queue_id: &str| {
+            json!({"peer": "stationb", "name": "q", "fp": fp, "status": 0,
+                   "ts": (at + 600) as f64, "queue_id": queue_id,
+                   "enqueued_at_unix": at + 10, "message_id": "<m@x.test>"})
+            .to_string()
+        };
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[rec("ee55", "ABC123"), rec("ff66", "XYZ789")],
+        );
+        let trail = load_evidence_trail_with_ocp(&connection, OBS, &scan_ocp_spool(&dir))
+            .unwrap()
+            .unwrap();
+        assert_eq!(trail.message_id.as_deref(), Some("<m@x.test>"));
+        let step = step(&trail, "ocp_custody_received_by_next_hop");
+        assert!(step.recorded);
+        assert_eq!(step.records.len(), 1, "{:?}", step.records);
+        assert_eq!(step.records[0]["fp"], "ee55");
+        assert_eq!(step.records[0]["joined_by"], "queue_id");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Per-account routes join spool records on the queue id, never on the
     /// Message-ID alone: alice and bob both send a message with the same
     /// Message-ID, and neither account's trail shows the other's records.
@@ -3887,6 +4013,140 @@ mod tests {
         assert_eq!(status_of(by_mid("alice").await), StatusCode::NOT_FOUND);
         let _ = fs::remove_dir_all(auth_dir);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Without a recorded identity (no recorder writes one now), the Sent
+    /// list takes the Message-ID from the message's own OCP copy, says while
+    /// it waits for the link, and then what the next hop answered.
+    #[tokio::test]
+    async fn account_sent_follows_a_message_from_waiting_to_custody() {
+        use crate::ocp::mail_item::mail_item;
+        let (root, db) = temp_db();
+        let (spool, dir) = queue_spool();
+        {
+            let connection = Connection::open(&db).unwrap();
+            full_schema(&connection);
+            insert_job(&connection, 0);
+        }
+        {
+            crate::submission::store_record(
+                &db,
+                &crate::submission::SubmissionRecord {
+                    queue_id: "ABC123".into(),
+                    account_id: "alice".into(),
+                    sasl_method: Some("PLAIN".into()),
+                },
+                1_700_000_004,
+            )
+            .unwrap();
+        }
+        let grants = serde_json::json!([
+            {"account_id": "alice", "permissions": ["sent_evidence_read"]},
+            {"account_id": "carol", "permissions": ["sent_evidence_read"]}
+        ]);
+        let (mut state, token, auth_dir) = state_with_grants(&[], grants, db.clone());
+        state.ocp_state_dir = dir.clone();
+        let sent = |account: &str| {
+            let (state, token, account) = (state.clone(), token.clone(), account.to_string());
+            async move {
+                let list = account_sent(
+                    State(state),
+                    ApiPath(account),
+                    Query(SentQuery { limit: None }),
+                    bearer(&token),
+                )
+                .await
+                .unwrap();
+                body(list).await["messages"].clone()
+            }
+        };
+
+        // Gone from Postfix, in no queue and no log: nothing more is said.
+        let row = sent("alice").await[0].clone();
+        assert_eq!(row["message_id"], Value::Null);
+        assert_eq!(row["waiting_for_link"], false);
+        assert_eq!(row["next_hop_answer"], Value::Null);
+        assert_eq!(row["submitted_at_unix"], 1_700_000_000);
+
+        let out = spool.join("out/stationb");
+        fs::create_dir_all(&out).unwrap();
+        let item = mail_item(
+            "alice@a.test",
+            &["bob@b.test".into()],
+            format!("Message-ID: {MID}\n\nhi\n").as_bytes(),
+        );
+        let name = "1700000005000-aa";
+        fs::write(out.join(format!(".{name}.qid")), "ABC123\n").unwrap();
+        fs::write(out.join(name), &item).unwrap();
+        // The same queue id, queued far outside this message's window: a
+        // reused id, so another message's.
+        let reused = "1700090000000-bb";
+        fs::write(out.join(format!(".{reused}.qid")), "ABC123\n").unwrap();
+        fs::write(out.join(reused), b"x").unwrap();
+        let row = sent("alice").await[0].clone();
+        assert_eq!(row["message_id"], MID);
+        assert_eq!(row["waiting_for_link"], true);
+        assert_eq!(row["next_hop_answer"], Value::Null);
+        assert!(sent("carol").await.as_array().unwrap().is_empty());
+
+        // The next hop refused it once: it still waits.
+        let record = |status: u8, ts: f64| {
+            json!({"peer": "stationb", "name": name, "fp": FP_OUT, "status": status,
+                   "message_id": MID, "queue_id": "ABC123",
+                   "enqueued_at_unix": 1_700_000_005, "ts": ts})
+            .to_string()
+        };
+        write_lines(&dir, "custody-received.jsonl", &[record(2, 150.0)]);
+        let row = sent("alice").await[0].clone();
+        assert_eq!(row["waiting_for_link"], true);
+        assert_eq!(row["next_hop_answer"]["status"], 2);
+        assert_ne!(
+            row["strongest_recorded_step"],
+            "ocp_custody_received_by_next_hop"
+        );
+
+        // Then it took custody, and the item left the queue. A later line
+        // that isn't custody does not take that back.
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[record(2, 150.0), record(0, 160.5), record(2, 170.0)],
+        );
+        fs::remove_file(out.join(name)).unwrap();
+        fs::remove_file(out.join(format!(".{name}.qid"))).unwrap();
+        let row = sent("alice").await[0].clone();
+        assert_eq!(row["message_id"], MID);
+        assert_eq!(row["waiting_for_link"], false);
+        assert_eq!(
+            row["strongest_recorded_step"],
+            "ocp_custody_received_by_next_hop"
+        );
+        let answer = &row["next_hop_answer"];
+        assert_eq!(answer["status"], 0);
+        assert_eq!(answer["observed_at_unix"], 160);
+        assert_eq!(answer["peer_authenticated"], false);
+        assert_eq!(
+            answer["text"],
+            "custody accepted by a peer claiming stationb (not authenticated)"
+        );
+
+        // A queue that can't be read is unknown, never "not waiting".
+        fs::remove_dir_all(spool.join("out")).unwrap();
+        assert_eq!(sent("alice").await[0]["waiting_for_link"], Value::Null);
+        for dir in [auth_dir, root, spool] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Two copies that name different Message-IDs give none.
+    #[test]
+    fn disagreeing_copies_give_no_message_id() {
+        assert_eq!(carried_message_id([].into_iter()), None);
+        assert_eq!(
+            carried_message_id(["<a@x>", "<a@x>"].into_iter()).as_deref(),
+            Some("<a@x>")
+        );
+        assert_eq!(carried_message_id(["<a@x>", "<b@x>"].into_iter()), None);
     }
 
     // ------------------------------------------------ OCP outbound queue (#133)

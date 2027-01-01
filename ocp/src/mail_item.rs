@@ -288,6 +288,48 @@ pub fn message_head(item: &[u8], cap: usize) -> Result<Cow<'_, [u8]>, MailItemEr
     })
 }
 
+/// Longest Message-ID recorded in spool evidence (RFC 5322 line limit).
+pub const MAX_MESSAGE_ID_BYTES: usize = 998;
+
+/// The RFC 5322 Message-ID of `msg`, for correlating spool evidence with a
+/// user's message. Only the header block is read (up to the first empty
+/// line): the first `Message-ID` header, name matched case-insensitively,
+/// folded lines unfolded, surrounding whitespace trimmed, the value otherwise
+/// verbatim. `None` when absent, empty, over `MAX_MESSAGE_ID_BYTES` or not
+/// UTF-8. A correlation key only: not authentication, authorization or
+/// delivery evidence.
+pub fn message_id(msg: &[u8]) -> Option<String> {
+    let mut value: Option<Vec<u8>> = None;
+    for line in msg.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if matches!(line[0], b' ' | b'\t') {
+            // Continuation of the previous header; unfolding drops only the
+            // line break.
+            if let Some(v) = value.as_mut() {
+                v.extend_from_slice(line);
+            }
+            continue;
+        }
+        if value.is_some() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            if line[..colon].eq_ignore_ascii_case(b"Message-ID") {
+                value = Some(line[colon + 1..].to_vec());
+            }
+        }
+    }
+    let value = String::from_utf8(value?).ok()?;
+    let value = value.trim();
+    if value.is_empty() || value.len() > MAX_MESSAGE_ID_BYTES {
+        return None;
+    }
+    Some(value.to_string())
+}
+
 /// End (exclusive) of the first empty line of `msg`, if a whole one is there.
 fn header_end(msg: &[u8]) -> Option<usize> {
     let mut start = 0;

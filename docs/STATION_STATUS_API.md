@@ -56,6 +56,28 @@ laboratory token from `scripts/lab-auth.sh`.
 | `GET /api/v1/accounts/{account_id}/messages/evidence?message_id=` | account grant `sent_evidence_read` | Same, through the Message-ID map. |
 | `GET /api/v1/accounts/{account_id}/dashboard` | account grant `sent_evidence_read` | This account's dashboard (station #770): `queue` (`state: "known"` with `messages_in_postfix` and `observed_at_unix`, the queue observer's last successful poll; or `state: "unknown"` with `messages_in_postfix: null`, `observer` (`no_record`, `failing` or `stale`, as in the status summary) and a `reason`: the count is never given from an old reading), `sent.messages` (with `limit` 500 and the `list` route) and `budget` (`state: "unknown"`: no budget per account yet). Counts cover the newest 500 messages bound to the account. Nothing about any other account. |
 
+Each row of `messages` in `/sent` has `observation_id`, `message_id`,
+`submitted_at_unix` (when Postfix took the message),
+`currently_present_in_postfix`, `strongest_recorded_step`, and:
+
+- `message_id`: the recorded Message-ID, else the one that this message's own
+  OCP copies carry: the custody records and the waiting items that name its
+  Postfix queue id inside its arrival window. `null` while there is no such
+  copy (the message is still in Postfix, or never went to the `ocp`
+  transport), and when the copies disagree.
+- `waiting_for_link`: `true` while a copy waits in `SPOOL/out/PEER` for the
+  next hop, `false` when none does, `null` when the queue could not be read.
+  `true` can stand beside a stored custody: the message has several copies, or
+  the move out of the queue has not happened yet. Show it as waiting.
+- `next_hop_answer`: `null` until a next hop answered, else
+  `{observed_at_unix, status, peer, peer_authenticated, text}` from the newest
+  stored custody (`status` 0), or without one the newest mismatch (1) or
+  refusal (2). It says what the **next hop** holds, never that the recipient's
+  Station, server or mailbox has the message.
+
+`waiting_for_link: false` with no answer means only that the Station has no
+further record.
+
 On a paired device each of these also needs the pairing's `own_dashboard`
 ([DEVICE_PAIRING.md](DEVICE_PAIRING.md), what an approved pairing gets).
 
@@ -261,8 +283,10 @@ Limits:
 - `observed_message_identities` has no recorder since the UUCP removal, so
   on a current Station an observation has no recorded Message-ID; its OCP
   steps fill through the queue-id join (station #113), on the vessel-wide and
-  the per-account routes alike. The vessel-wide Message-ID lookup still
-  answers from the spool alone.
+  the per-account routes alike, and a trail takes its Message-ID from the
+  copies that join that way. The two Message-ID lookups read only the recorded
+  map: the vessel-wide one still answers from the spool alone, and the
+  per-account one finds nothing.
 - The queue-id join needs the `ocp` transport with `--queue-id ${queue_id}`
   (`oceanmail-station-setup` since #113): items queued before that have no
   queue id and join nothing. Mail that Postfix hands to the `ocp` transport

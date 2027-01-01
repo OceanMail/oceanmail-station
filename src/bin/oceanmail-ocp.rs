@@ -1418,13 +1418,13 @@ async fn do_listen(a: &Args) -> Result<u8, String> {
 // Station #334: the mail-item format moved to the ocp crate so the fuzz
 // crate can reach the parser; behaviour unchanged.
 use oceanmail_station::ocp::mail_item::{
-    addr_ok, mail_envelope, mail_item, mail_item_with, message_head, parse_mail_item, xz_compress,
-    MailItemError, MAIL_MAGIC_XZ, MAX_HEAD_BYTES, MAX_MAIL_BYTES,
+    addr_ok, mail_envelope, mail_item, mail_item_with, message_head, message_id, parse_mail_item,
+    xz_compress, MailItemError, MAIL_MAGIC_XZ, MAX_HEAD_BYTES, MAX_MAIL_BYTES,
 };
 #[cfg(test)]
 use oceanmail_station::ocp::mail_item::{
     parse_mail_item_upto, xz_decompress, xz_decompress_head, xz_error, XzError, MAIL_MAGIC,
-    MAIL_VERSION_NEWEST,
+    MAIL_VERSION_NEWEST, MAX_MESSAGE_ID_BYTES,
 };
 
 const EX_USAGE: u8 = 64;
@@ -1465,48 +1465,6 @@ fn compressed_mail_item(sender: &str, rcpts: &[String], message: &[u8]) -> Vec<u
             v1
         }
     }
-}
-
-/// Longest Message-ID recorded in spool evidence (RFC 5322 line limit).
-const MAX_MESSAGE_ID_BYTES: usize = 998;
-
-/// The RFC 5322 Message-ID of `msg`, for correlating spool evidence with a
-/// user's message. Only the header block is read (up to the first empty
-/// line): the first `Message-ID` header, name matched case-insensitively,
-/// folded lines unfolded, surrounding whitespace trimmed, the value otherwise
-/// verbatim. `None` when absent, empty, over `MAX_MESSAGE_ID_BYTES` or not
-/// UTF-8. A correlation key only: not authentication, authorization or
-/// delivery evidence.
-fn message_id(msg: &[u8]) -> Option<String> {
-    let mut value: Option<Vec<u8>> = None;
-    for line in msg.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() {
-            break;
-        }
-        if matches!(line[0], b' ' | b'\t') {
-            // Continuation of the previous header; unfolding drops only the
-            // line break.
-            if let Some(v) = value.as_mut() {
-                v.extend_from_slice(line);
-            }
-            continue;
-        }
-        if value.is_some() {
-            break;
-        }
-        if let Some(colon) = line.iter().position(|&b| b == b':') {
-            if line[..colon].eq_ignore_ascii_case(b"Message-ID") {
-                value = Some(line[colon + 1..].to_vec());
-            }
-        }
-    }
-    let value = String::from_utf8(value?).ok()?;
-    let value = value.trim();
-    if value.is_empty() || value.len() > MAX_MESSAGE_ID_BYTES {
-        return None;
-    }
-    Some(value.to_string())
 }
 
 /// Add `message_id` to a spool evidence record when it is known; the field
