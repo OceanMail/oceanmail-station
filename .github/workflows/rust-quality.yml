@@ -71,6 +71,11 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$CARGO_HOME/bin" --strip-components=1 "$name/cargo-deny"
       - name: Licences, advisories, bans and sources (ADR-028, deny.toml)
         run: cargo deny --locked check
+      - name: ocp/fuzz is in step with ocp (station #885)
+        # A root Dependabot PR changes ocp/Cargo.toml but not ocp/fuzz: this
+        # names the stale pin or lock and the fix-up script before the
+        # --locked step below fails on it.
+        run: python3 scripts/sync-ocp-fuzz.py --check
       - name: Licences, advisories, bans and sources of ocp/fuzz
         # Its own workspace and lock, same deny.toml. libfuzzer-sys (NCSA) is
         # the one owner exception (ADR-028 rule 7, oceanmail-project #182).
