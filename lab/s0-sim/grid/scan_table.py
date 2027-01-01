@@ -14,13 +14,17 @@ SUMMARY = ("oceanmail-s0-scan-summary-1", "oceanmail-s0-scan-idle-1", "oceanmail
 
 
 def load(path):
-    """Each run writes its per-call rows, then its summary row; a run that
-    was repeated (late, or cut off and started again) has its own rows, so
-    the per-call rows are taken from the run whose summary is kept."""
+    """Each run writes its per-call rows, from call 0, then its summary
+    row. A run that was repeated (late, or cut off and started again) has
+    its own rows, so the per-call rows are taken from the attempt whose
+    summary is kept, and an attempt with no summary is dropped. A later
+    summary of the same tag replaces an earlier one."""
     rows, calls, pending = {}, {}, {}
     for line in open(path):
         d = json.loads(line)
         if d.get("schema") == "oceanmail-s0-scan-1":
+            if d["call"] == 0:  # a new attempt: drop one that never finished
+                pending[d["tag"]] = []
             pending.setdefault(d["tag"], []).append(d)
         elif d.get("schema") in SUMMARY:
             run = pending.pop(d["tag"], [])

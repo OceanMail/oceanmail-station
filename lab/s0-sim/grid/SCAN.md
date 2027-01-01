@@ -109,24 +109,26 @@ Share of scan time lost in 600 s with no caller.
 | Scan | good | moderate | poor | tier01 |
 |---|---|---|---|---|
 | on the channel, `PENDING` or `BUSY ON` | 0 % | 0 % | 0 % | 0 % |
-| on the channel, energy 1 dB | 52 % | 60 % | 60 % | 50 % |
+| on the channel, energy 1 dB | 49 % | 60 % | 60 % | 50 % |
 | on the channel, energy 3 dB or 6 dB | 0 % | | 0 % | |
 | fast 1 s `PENDING`, **settle**, voice | 0 % | 0 % | 0 % | 0 % |
 | same, 1 s retune, voice | 0 % | | | |
-| fast 1 s `PENDING` | 41 % | 27 % | 44 % | 49 % |
-| fast 0.5 s `PENDING` | 47 % | 44 % | 49 % | 49 % |
+| fast 1 s `PENDING` | 41 % | 36 % | 30 % | 49 % |
+| fast 0.5 s `PENDING` | 47 % | 44 % | 58 % | 49 % |
 | fast 1 s `BUSY ON`, settle (also with voice) | 2 % | | | |
 | fast 1 s `BUSY ON` | 43 % | 35 % | 35 % | 38 % |
-| fast 0.5 s `BUSY ON` | 51 % | 54 % | 46 % | 43 % |
-| fast 0.5 s energy 3 dB, settle, voice | 20 %, all on voice | | | |
-| fast 0.5 s energy 3 dB, voice | 67 % | | 33 % | |
-| fast 1 s energy 3 dB, voice | 37 % | | | |
-| fast 1 s energy 1 dB | 71 % | 71 % | 71 % | 68 % |
-| fast 0.5 s energy 1 dB | 83 % | 86 % | 81 % | 80 % |
+| fast 0.5 s `BUSY ON` | 49 % | 54 % | 57 % | 43 % |
+| fast 0.5 s energy 3 dB, settle, voice | 24 %, all on voice | | | |
+| fast 0.5 s energy 3 dB, voice | 58 % | | 56 % | |
+| fast 1 s energy 3 dB, voice | 50 % | | | |
+| fast 1 s energy 1 dB | 71 % | 71 % | 72 % | 71 % |
+| fast 0.5 s energy 1 dB | 83 % | 81 % | 81 % | 80 % |
 | slow 5 s, settle | 0 % | | | |
 | slow 5 s, voice | 8 % | 14 % | 8 % | 16 % |
 
 Without the settle step, every `PENDING` and `BUSY ON` false stop came after a hop: with no hops they never fired. Feeding the scanner its own noise through the retune (`SCAN_RETUNE_FILL=noise`) removed them too (0 % for slow, fast 1 s `PENDING` and fast 0.5 s energy 3 dB, `good`). Voice spells never stopped a `PENDING` or `BUSY ON` scan.
+
+The rows that lose time were run a second time after a fix to how `scan.py` counts the last hold of a run. Shares moved by up to 23 points between the two runs (the simulator's noise and fading differ from run to run), so read them as rough; each is still far above the 10 % limit, and the 0 % rows did not change.
 
 ## 5. Answering
 
@@ -138,11 +140,11 @@ Two Stations ran sessions on channel 0 for about 95 % of 600 s. Fast 1 s `PENDIN
 
 | | good | poor |
 |---|---|---|
-| stops on the busy channel | 4 | 7 |
-| time held there | 61 s (10 %) | 116 s (19 %) |
-| longest hold | 18 s | 34 s |
-| stops that learned a call sign | 1 | 1 |
-| stops that heard any frame | 3 | 3 |
+| stops on the busy channel | 7 | 5 |
+| time held there | 92 s (15 %) | 72 s (12 %) |
+| longest hold | 17 s | 18 s |
+| stops that learned a call sign | 1 | 0 |
+| stops that heard any frame | 3 | 2 |
 | false stops elsewhere | 0 | 1 |
 | scanner key-ups | 0 | 0 |
 
@@ -152,12 +154,12 @@ The other scans, same 600 s:
 
 | | stops on busy | held | call signs learned | false stops elsewhere |
 |---|---|---|---|---|
-| slow 5 s, `good` | 5 | 68 s | 2 | 2 |
-| slow 5 s, `poor` | 6 | 88 s | 0 | 3 |
-| fast 0.5 s energy 3 dB, `good` | 14 | 180 s | 1 | 17 |
-| fast 0.5 s energy 3 dB, `poor` | 23 | 328 s | 0 | 13 |
+| slow 5 s, `good` | 3 | 36 s | 1 | 3 |
+| slow 5 s, `poor` | 6 | 107 s | 1 | 2 |
+| fast 0.5 s energy 3 dB, `good` | 15 | 197 s | 1 | 15 |
+| fast 0.5 s energy 3 dB, `poor` | 19 | 269 s | 1 | 18 |
 
-The energy scan stops on the session again and again, and spends 30 % (`good`) to 55 % (`poor`) of its time there.
+The energy scan stops on the session again and again, and spends 33 % (`good`) to 45 % (`poor`) of its time there. These are the second runs of each busy-channel case; the first runs gave the same picture (fast `PENDING` with settle 10 % to 19 % of the time held, energy 30 % to 55 %).
 
 ## What the simulator can't show
 

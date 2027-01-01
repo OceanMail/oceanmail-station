@@ -98,6 +98,7 @@ class Scanner(threading.Thread):
         self.lab, self.node, self.nch, self.dwell, self.stop_rule = lab, node, nch, dwell, stop
         self.rng, self.fixed = rng, fixed
         self.halt = False
+        self.t_end = None    # end of the measurement, set by finish()
         self.chan = fixed if fixed is not None else rng.randrange(nch)
         self.stops = []      # {t, chan, why, held_s, decoded}
         self.hops = 0
@@ -155,10 +156,19 @@ class Scanner(threading.Thread):
     def decoded(self, new):
         return any("FROM=STC" in ln for _, ln in new)
 
-    def hold(self, why, t0):
-        """Stay for HOLD_S, longer while PENDING or a session lasts."""
-        ch, decoded = self.chan, False
-        rec = {"t": round(t0, 2), "chan": ch, "why": why, "held_s": None, "decoded": False, "heard": []}
+    def finish(self, t_end):
+        """End the measurement at `t_end`: stop hopping, wait for the last
+        hold to close, and count no hold time after `t_end`."""
+        self.t_end = t_end
+        self.halt = True
+        self.join(timeout=30)
+
+    def hold(self, why, t0, new):
+        """Stay for HOLD_S, longer while PENDING or a session lasts. `new`
+        is the batch of lines that caused the stop: it counts as heard."""
+        ch, decoded = self.chan, self.decoded(new)
+        rec = {"t": round(t0, 2), "chan": ch, "why": why, "held_s": None, "decoded": decoded,
+               "heard": [ln[8:60] for _, ln in new if ln.startswith("MONITOR")]}
         self.log.write("%.2f stop on ch%d (%s)\n" % (t0, ch, why))
         self.stops.append(rec)
         end = t0 + HOLD_S
@@ -175,7 +185,10 @@ class Scanner(threading.Thread):
             if now >= end:
                 break
             gridlab.sleep(POLL_S)
-        rec["held_s"] = round(self.node.now() - t0, 2)
+        t1 = self.node.now()
+        if self.t_end is not None:
+            t1 = min(t1, self.t_end)
+        rec["held_s"] = round(t1 - t0, 2)
         self.log.write("%.2f leave ch%d after %.1f s, decoded %s, pending %s, connected %s\n"
                        % (self.node.now(), ch, rec["held_s"], decoded, self.pending, self.connected))
 
@@ -194,10 +207,10 @@ class Scanner(threading.Thread):
                 new = self.lines()
                 now = self.node.now()
                 if self.pending or self.connected or self.decoded(new):
-                    self.hold("pending" if self.pending else "decode", now)
+                    self.hold("pending" if self.pending else "decode", now, new)
                     break
                 if self.signal(new):
-                    self.hold(self.stop_rule, now)
+                    self.hold(self.stop_rule, now, new)
                     break
                 if self.fixed is None and now - t_arrive >= self.dwell:
                     break
@@ -318,8 +331,9 @@ def session_run(lab, run_dir, ns, t0, tag, profile, nch, mode, dwell, stop, retu
     t_start = ns.now()
     while ns.now() - t_start < IDLE_S:
         gridlab.sleep(1)
-    sc.halt = pair.halt = True
     span = ns.now() - t_start
+    pair.halt = True
+    sc.finish(t_start + span)
     gridlab.sleep(1)
     st = lab.stats()
     busy = keyed(run_dir, "a", offset) + keyed(run_dir, "b", offset)
@@ -396,8 +410,8 @@ def main():
                 if voice and rng.random() < POLL_S / 20.0:  # a voice spell every ~20 s
                     lab.sim_cmd("voice %d %.1f" % (rng.randrange(nch), rng.uniform(2, 15)))
                 gridlab.sleep(POLL_S)
-            sc.halt = True
             span = ns.now() - t_start
+            sc.finish(t_start + span)
             st = lab.stats()
             stops = [x for x in sc.stops if x["why"] not in ("decode",)]
             for x in stops:
