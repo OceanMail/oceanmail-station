@@ -125,18 +125,44 @@ impl<'de> Deserialize<'de> for AccountId {
     }
 }
 
-/// Tables of this module keyed by an account id.
-const ACCOUNT_ID_TABLES: [&str; 3] = [
+/// Tables of the Station database whose `account_id` names an account and
+/// is part of a unique key: this module's, and the sender grants
+/// (`sending_grants`). A row already in [`AccountId`]'s spelling wins over
+/// one in another case.
+const ACCOUNT_ID_TABLES: [&str; 4] = [
     "device_account_grants",
     "account_departures",
     "account_purges",
+    "account_sender_grants",
 ];
 
-/// Bring rows stored before [`AccountId`] to its spelling. Where a row in
-/// that spelling exists already, it stays and the other one goes. Reads
-/// only, unless there is such a row.
-fn normalize_account_ids(connection: &mut Connection) -> rusqlite::Result<()> {
+/// Evidence tables with an `account_id` and no unique key on it: every row
+/// is kept and only respelled (Codex and Adama on #894).
+const ACCOUNT_ID_EVIDENCE_TABLES: [&str; 1] = ["observed_submission_accounts"];
+
+/// Bring rows stored before [`AccountId`] to its spelling, in every table of
+/// the Station database that names an account: [`ACCOUNT_ID_TABLES`] and
+/// [`ACCOUNT_ID_EVIDENCE_TABLES`]. Where a row in that spelling exists
+/// already, it stays and the other one goes; an evidence row is never
+/// dropped. A table not created yet is skipped. Reads only, unless there is
+/// such a row. Every module that opens the database to write runs it.
+pub(crate) fn normalize_account_ids(connection: &mut Connection) -> rusqlite::Result<()> {
+    for table in ACCOUNT_ID_EVIDENCE_TABLES {
+        if !table_exists(connection, table)? {
+            continue;
+        }
+        connection.execute(
+            &format!(
+                "UPDATE {table} SET account_id = lower(account_id)\n\
+                 WHERE account_id <> lower(account_id)"
+            ),
+            [],
+        )?;
+    }
     for table in ACCOUNT_ID_TABLES {
+        if !table_exists(connection, table)? {
+            continue;
+        }
         let found: bool = connection.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE account_id <> lower(account_id))"),
             [],
@@ -160,6 +186,14 @@ fn normalize_account_ids(connection: &mut Connection) -> rusqlite::Result<()> {
         transaction.commit()?;
     }
     Ok(())
+}
+
+fn table_exists(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
 }
 
 fn open(db: &Path) -> rusqlite::Result<Connection> {

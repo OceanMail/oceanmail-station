@@ -316,9 +316,10 @@ fn read_departure_only(
 }
 
 pub fn store_record(db: &Path, record: &SubmissionRecord, now: i64) -> rusqlite::Result<()> {
-    let connection = Connection::open(db)?;
+    let mut connection = Connection::open(db)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     initialize_submission_schema(&connection)?;
+    crate::account_grants::normalize_account_ids(&mut connection)?;
     connection.execute(
         "INSERT INTO observed_submission_accounts(queue_id, account_id, sasl_method, observed_at_unix)\n\
          VALUES (?1, ?2, ?3, ?4)",
@@ -369,7 +370,9 @@ pub fn submission_binding(
         return Ok(None);
     };
     let mut statement = connection.prepare(
-        "SELECT account_id, sasl_method, observed_at_unix FROM observed_submission_accounts\n\
+        // `lower()`: a row stored before account ids were lowercased (#894)
+        // binds in the spelling the account routes use.
+        "SELECT lower(account_id), sasl_method, observed_at_unix FROM observed_submission_accounts\n\
          WHERE queue_id = ?1 AND observed_at_unix BETWEEN ?2 AND ?3\n\
          ORDER BY observed_at_unix, record_id",
     )?;
@@ -432,7 +435,7 @@ pub fn observations_for_account(
          FROM observed_outbound_jobs j JOIN observed_submission_accounts s\n\
            ON s.queue_id = j.queue_id\n\
           AND s.observed_at_unix BETWEEN j.arrival_time_unix - ?2 AND j.arrival_time_unix + ?3\n\
-         WHERE s.account_id = ?1\n\
+         WHERE lower(s.account_id) = ?1\n\
          ORDER BY j.first_seen_at_unix DESC, j.observation_id DESC",
     )?;
     let candidates = statement
@@ -689,6 +692,48 @@ mod tests {
         assert!(observations_for_account(&connection, "old", 10)
             .unwrap()
             .is_empty());
+    }
+
+    /// #894 review (Codex, Adama): a row stored as `Alice` before account
+    /// ids were lowercased still binds as `alice`, on a read-only open
+    /// before any migration, and is respelled, not dropped, at the next
+    /// write.
+    #[test]
+    fn a_row_stored_in_another_case_still_binds_as_lowercase() {
+        let (db, connection) = job_db("Q9", 1_000_000);
+        let obs = "st:postfix:Q9:1000000";
+        initialize_submission_schema(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO observed_submission_accounts(queue_id, account_id, sasl_method, observed_at_unix) \
+                 VALUES ('Q9', 'Alice', 'PLAIN', 1000010)",
+                [],
+            )
+            .unwrap();
+        let read_only =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let bound = |c: &Connection| submission_binding(c, obs).unwrap().unwrap().account_id;
+        assert_eq!(bound(&read_only), "alice");
+        assert_eq!(
+            observations_for_account(&read_only, "alice", 10).unwrap(),
+            vec![obs.to_string()]
+        );
+        // The next write respells it; the evidence row stays.
+        let other = SubmissionRecord {
+            queue_id: "Q8".into(),
+            account_id: "bob".into(),
+            sasl_method: None,
+        };
+        store_record(&db, &other, 5).unwrap();
+        let stored: Vec<String> = connection
+            .prepare("SELECT account_id FROM observed_submission_accounts ORDER BY record_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(stored, ["alice", "bob"]);
+        assert_eq!(bound(&connection), "alice");
     }
 
     #[test]

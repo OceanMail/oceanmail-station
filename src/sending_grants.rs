@@ -236,9 +236,10 @@ fn owning_account(
 }
 
 fn open(db: &Path) -> rusqlite::Result<Connection> {
-    let connection = Connection::open(db)?;
+    let mut connection = Connection::open(db)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     initialize_sending_grant_schema(&connection)?;
+    crate::account_grants::normalize_account_ids(&mut connection)?;
     Ok(connection)
 }
 
@@ -371,7 +372,10 @@ pub fn sender_granted(
     }
     let kind: Option<String> = connection
         .query_row(
-            "SELECT kind FROM account_sender_grants WHERE account_id = ?1 AND address = ?2",
+            // `lower()`: a row stored before account ids were lowercased
+            // (#894) still matches on a read-only open, before any write
+            // has respelled it.
+            "SELECT kind FROM account_sender_grants WHERE lower(account_id) = ?1 AND address = ?2",
             params![login, address],
             |row| row.get(0),
         )
