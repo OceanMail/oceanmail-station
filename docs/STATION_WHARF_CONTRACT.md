@@ -18,9 +18,9 @@ vectors say which side has to change, and the disagreement is reported on the St
 | Transport and identity (mutual TLS) | Pinned: as served today | `transport` | yes |
 | Registration | Pinned: as served today | `registration` | yes |
 | Identity and certificate renewal | Pinned: as served today | `identity` | yes |
-| Control: crew grants (ADR-015) | Pinned: as served today | `grants` | no |
-| Control: telemetry | Pinned (the Wharf calls the shape provisional) | `telemetry` | no |
-| Control: key directory (ADR-016) | Pinned: `KEY_DIRECTORY.md` v1 | `keys` | no |
+| Control: crew grants (ADR-015) | Pinned: as served today | `grants` | yes |
+| Control: telemetry | Pinned (the Wharf calls the shape provisional) | `telemetry` | yes |
+| Control: key directory (ADR-016) | Pinned: `KEY_DIRECTORY.md` v1 | `keys` | yes |
 | Item hand-off | **Open**: protocol not chosen (ADR-025 decision 4) | none yet | no |
 | Wharf receipt | **Open**: waits on project PR #74 (OPEN-11, OPEN-12) | none yet | no |
 | Balance sync | **Open**: nothing is specified or served | none yet | no |
@@ -154,7 +154,8 @@ that file's.
 The Station's side of those rules is `src/key_directory.rs` (station #812). It checks a record
 whoever handed it over, keeps the newest one of each Station in the Station database, and gives a
 sealing key or the reason why there is none. It is tested with records that `oceanmail-server`
-at `ba8d01a` signed. Nothing fetches records yet, and nothing seals to these keys yet.
+at `ba8d01a` signed. `oceanmail-station-wharf keys` fetches the directory into it. Nothing seals to
+these keys yet.
 
 ### 5.2 Telemetry (provisional shape)
 
@@ -165,6 +166,27 @@ at `ba8d01a` signed. Nothing fetches records yet, and nothing seals to these key
 nothing, a repeated `seq` is a duplicate, and `acked_through` is the highest `seq` with every
 earlier one stored, so the Station may drop its copies up to it. Any invalid event makes the
 whole batch `422`. Telemetry never carries message content or credentials.
+
+### The Station's client for sections 4 and 5
+
+`src/wharf_client/control.rs` (station #813), in the library of section 3's client. Each call sends one
+request and gives a typed answer. The daemon makes none of them yet: no crew change, telemetry or
+sealing key leaves the Station by itself. The operator has `oceanmail-station-wharf keys`.
+
+- **Key directory.** The answer goes straight into the Station's key directory (5.1), which checks
+  every record against the directory key that the operator gave. An answer of at most 256 KiB
+  holds about 250 Stations; a longer one is refused whole.
+- **Telemetry** that the Wharf would refuse for its shape is refused here, before it is sent: 1 to 500
+  events with rising `seq`, a valid `kind`, at most 4096 bytes of data each, 1 MiB in all.
+- **After a `429`** the same kind of request waits: `Retry-After`, or 1 hour. A join that waits does not
+  hold back a departure, because a departure can free the place that the join needs.
+- **An answer that does not fit the question** (another `event_id`, another Station's grant, a count
+  that does not add up) is an error, and nothing is kept.
+
+Run by hand on 2026-12-28 against `oceanmail-server` at `ba8d01a` with PostgreSQL 16, on one computer:
+a refused and a pending sealing key, its signed record and its revocation read into a Station
+database, joins and departures with every answer but `already_active` and `stale`, the limit of 50 open
+joins, and telemetry with a repeat, a gap and a full batch of 500.
 
 ## 6. Open parts
 

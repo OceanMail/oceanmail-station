@@ -1,6 +1,6 @@
-//! The Station's client for the Wharf: transport, registration, and identity
-//! with certificate renewal (station #808; `docs/STATION_WHARF_CONTRACT.md`
-//! sections 1 to 3).
+//! The Station's client for the Wharf: transport, registration, identity
+//! with certificate renewal, and the control calls in [`control`] (stations
+//! #808 and #813; `docs/STATION_WHARF_CONTRACT.md` sections 1 to 5).
 //!
 //! **Trust.** The operator gives the SHA-256 fingerprint of the Server's
 //! Station CA, received out of band. Nothing is trusted on first use: until
@@ -20,6 +20,7 @@
 //! command. A Wharf answer says what the Wharf recorded, and nothing about
 //! mail.
 
+pub mod control;
 mod http;
 mod store;
 
