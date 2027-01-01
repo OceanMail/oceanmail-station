@@ -463,7 +463,12 @@ DELETE /api/v1/devices/self/accounts/{account}
   `[PRIVACYREQUIRED]` or `[SERVERBUG]` answers 503, not 403. Adding and
   removing a grant are logged as device events. Wrong password and unknown account both answer 403
   `account_credential_rejected`. 5 failures in 10 minutes from one device
-  answer 429 until the window passes.
+  answer 429 until the window passes. A check counts from its start and is
+  taken back unless the credential is rejected, so a sixth check at once
+  also answers 429.
+- Account names are stored, compared and answered in ASCII lowercase, as
+  Dovecot normalizes logins: `Alice` and `alice` are one account on every
+  account route. Rows stored in another case are converted.
 - Grants are stored per device (`device_account_grants`), re-read on every
   request, and deleted when the device is revoked. A device may remove its own.
 - The account holder may list and remove every device granted to their

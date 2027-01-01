@@ -105,10 +105,108 @@ pub fn valid_account_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._+@-".contains(&c))
 }
 
+/// An account id as the Station stores and compares it: ASCII lowercase, as
+/// Dovecot normalizes login names and [`recipient_account`] reads addresses.
+/// Every route that takes an account name takes it as this type, so one
+/// account has one spelling in every table. Syntax is checked separately
+/// ([`valid_account_id`]), after authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountId(pub String);
+
+impl From<&str> for AccountId {
+    fn from(value: &str) -> Self {
+        Self(value.to_ascii_lowercase())
+    }
+}
+
+impl<'de> Deserialize<'de> for AccountId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|value| Self::from(value.as_str()))
+    }
+}
+
+/// Tables of the Station database whose `account_id` names an account and
+/// is part of a unique key: this module's, the sender grants
+/// (`sending_grants`) and the delivery-approval settings and items
+/// (`delivery_approval::store`). A row already in [`AccountId`]'s spelling
+/// wins over one in another case.
+const ACCOUNT_ID_TABLES: [&str; 7] = [
+    "device_account_grants",
+    "account_departures",
+    "account_purges",
+    "account_sender_grants",
+    "delivery_approval_items",
+    "delivery_approval_rules",
+    "delivery_approval_address_book",
+];
+
+/// Evidence tables with an `account_id` and no unique key on it: every row
+/// is kept and only respelled (Codex and Adama on #894).
+const ACCOUNT_ID_EVIDENCE_TABLES: [&str; 3] = [
+    "observed_submission_accounts",
+    "delivery_approval_evidence",
+    "delivery_approval_policy_evidence",
+];
+
+/// Bring rows stored before [`AccountId`] to its spelling, in every table of
+/// the Station database that names an account: [`ACCOUNT_ID_TABLES`] and
+/// [`ACCOUNT_ID_EVIDENCE_TABLES`]. Where a row in that spelling exists
+/// already, it stays and the other one goes; an evidence row is never
+/// dropped. A table not created yet is skipped. Each table is only read,
+/// with no write lock taken, unless it has such a row (Adama on #894).
+/// Every module that opens the database to write runs it.
+pub(crate) fn normalize_account_ids(connection: &mut Connection) -> rusqlite::Result<()> {
+    for (table, keyed) in ACCOUNT_ID_EVIDENCE_TABLES
+        .iter()
+        .map(|t| (t, false))
+        .chain(ACCOUNT_ID_TABLES.iter().map(|t| (t, true)))
+    {
+        if !table_exists(connection, table)? {
+            continue;
+        }
+        let found: bool = connection.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE account_id <> lower(account_id))"),
+            [],
+            |row| row.get(0),
+        )?;
+        if !found {
+            continue;
+        }
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // `OR IGNORE` and the `DELETE`: in a keyed table the row already in
+        // lowercase wins. An evidence table has no such key, so every row
+        // is respelled and none is deleted.
+        transaction.execute(
+            &format!(
+                "UPDATE OR IGNORE {table} SET account_id = lower(account_id)\n\
+                 WHERE account_id <> lower(account_id)"
+            ),
+            [],
+        )?;
+        if keyed {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE account_id <> lower(account_id)"),
+                [],
+            )?;
+        }
+        transaction.commit()?;
+    }
+    Ok(())
+}
+
+fn table_exists(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
+}
+
 fn open(db: &Path) -> rusqlite::Result<Connection> {
-    let connection = Connection::open(db)?;
+    let mut connection = Connection::open(db)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     initialize_account_grant_schema(&connection)?;
+    normalize_account_ids(&mut connection)?;
     Ok(connection)
 }
 
@@ -1248,15 +1346,29 @@ impl AccountGrantState {
         (self.clock)()
     }
 
-    fn locked_out(&self, device_id: &str, now: i64) -> bool {
+    /// Count one credential check of `device_id` before it runs, in the same
+    /// lock as the limit, so checks running at once share one count. `None`
+    /// at the limit. The entry stays as a failure unless
+    /// [`Self::forget_attempt`] takes it back; a request that is dropped
+    /// while its check runs stays counted.
+    fn begin_attempt(&self, device_id: &str, now: i64) -> Option<(String, i64)> {
         let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         failures.retain(|(_, t)| now - *t < ACCOUNT_FAILURE_WINDOW);
-        failures.iter().filter(|(d, _)| d == device_id).count() >= ACCOUNT_FAILURE_LIMIT
+        if failures.iter().filter(|(d, _)| d == device_id).count() >= ACCOUNT_FAILURE_LIMIT {
+            return None;
+        }
+        let attempt = (device_id.to_string(), now);
+        failures.push(attempt.clone());
+        Some(attempt)
     }
 
-    fn note_failure(&self, device_id: &str, now: i64) {
+    /// The check did not fail: take its entry back. Entries of one device
+    /// and second are alike, so any one of them will do.
+    fn forget_attempt(&self, attempt: &(String, i64)) {
         let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        failures.push((device_id.to_string(), now));
+        if let Some(at) = failures.iter().position(|f| f == attempt) {
+            failures.swap_remove(at);
+        }
     }
 }
 
@@ -1328,7 +1440,7 @@ fn device(state: &AccountGrantState, headers: &HeaderMap) -> Result<String, Auth
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AddBody {
-    account: String,
+    account: AccountId,
     password: String,
     #[serde(default)]
     permissions: Option<Vec<AccountPermission>>,
@@ -1350,11 +1462,9 @@ async fn add_own(
         );
     };
     let now = state.now();
-    if !valid_account_id(&body.account) {
+    let AccountId(account) = body.account;
+    if !valid_account_id(&account) {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
-    }
-    if state.locked_out(&device_id, now) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "too_many_failures");
     }
     let permissions = body
         .permissions
@@ -1365,30 +1475,23 @@ async fn add_own(
     if permissions.is_empty() {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    if let Err(response) = check_holder(
-        &state,
-        &verifier,
-        &device_id,
-        &body.account,
-        &body.password,
-        now,
-    )
-    .await
+    if let Err(response) =
+        check_holder(&state, &verifier, &device_id, &account, &body.password, now).await
     {
         return *response;
     }
     // A grant stored after departure would authorize nothing; say so, and
     // only to someone who has just proved they hold the account.
-    match load_departure(&state.db_path, &body.account) {
+    match load_departure(&state.db_path, &account) {
         Ok(Some(departure)) if departure.departed(now) => {
             return error(StatusCode::CONFLICT, "account_departed");
         }
         Ok(_) => {}
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
     }
-    match store_grant(&state.db_path, &device_id, &body.account, &permissions, now) {
+    match store_grant(&state.db_path, &device_id, &account, &permissions, now) {
         Ok(()) => private_response(
-            json!({ "account_id": body.account, "permissions": permissions }),
+            json!({ "account_id": account, "permissions": permissions }),
             StatusCode::CREATED,
         ),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
@@ -1409,7 +1512,7 @@ async fn list_own(State(state): State<AccountGrantState>, headers: HeaderMap) ->
 async fn remove_own(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
 ) -> Response {
     let device_id = match device(&state, &headers) {
         Ok(id) => id,
@@ -1434,20 +1537,29 @@ async fn check_holder(
     password: &str,
     now: i64,
 ) -> Result<(), Box<Response>> {
+    let Some(attempt) = state.begin_attempt(device_id, now) else {
+        return Err(Box::new(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_failures",
+        )));
+    };
     match verifier.verify(account, password).await {
-        Ok(true) => Ok(()),
-        Ok(false) => {
-            state.note_failure(device_id, now);
-            // Wrong password and unknown account are indistinguishable.
+        Ok(true) => {
+            state.forget_attempt(&attempt);
+            Ok(())
+        }
+        // Wrong password and unknown account are indistinguishable.
+        Ok(false) => Err(Box::new(error(
+            StatusCode::FORBIDDEN,
+            "account_credential_rejected",
+        ))),
+        Err(VerifyError::Unavailable) => {
+            state.forget_attempt(&attempt);
             Err(Box::new(error(
-                StatusCode::FORBIDDEN,
-                "account_credential_rejected",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
             )))
         }
-        Err(VerifyError::Unavailable) => Err(Box::new(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "service_unavailable",
-        ))),
     }
 }
 
@@ -1476,12 +1588,6 @@ async fn holder_gate(
     if !valid_account_id(account_id) {
         return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_request")));
     }
-    if state.locked_out(&device_id, now) {
-        return Err(Box::new(error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_failures",
-        )));
-    }
     check_holder(state, &verifier, &device_id, account_id, password, now).await
 }
 
@@ -1489,7 +1595,7 @@ async fn holder_gate(
 async fn holder_list(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     Json(body): Json<HolderBody>,
 ) -> Response {
     if let Err(response) = holder_gate(&state, &headers, &account_id, &body.password).await {
@@ -1509,7 +1615,7 @@ async fn holder_list(
 async fn holder_remove(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath((account_id, device_id)): ApiPath<(String, String)>,
+    ApiPath((AccountId(account_id), device_id)): ApiPath<(AccountId, String)>,
     Json(body): Json<HolderBody>,
 ) -> Response {
     if let Err(response) = holder_gate(&state, &headers, &account_id, &body.password).await {
@@ -1571,7 +1677,7 @@ fn restore_response(account_id: &str, result: Result<bool, DepartureError>) -> R
 async fn restore_departure_admin(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
 ) -> Response {
     let (actor, now) = match admin(&state, &headers) {
         Ok(admin) => admin,
@@ -1592,7 +1698,7 @@ async fn restore_departure_admin(
 async fn restore_own_departure(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     Json(body): Json<HolderBody>,
 ) -> Response {
     if let Err(response) = holder_gate(&state, &headers, &account_id, &body.password).await {
@@ -1610,7 +1716,7 @@ async fn restore_own_departure(
 async fn departure(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
 ) -> Response {
     let now = match admin(&state, &headers) {
         Ok((_, now)) => now,
@@ -1642,7 +1748,7 @@ struct DepartureBody {
 async fn put_departure(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     Json(body): Json<DepartureBody>,
 ) -> Response {
     let (actor, now) = match admin(&state, &headers) {
@@ -1668,7 +1774,7 @@ async fn put_departure(
 async fn delete_departure(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
 ) -> Response {
     let (actor, now) = match admin(&state, &headers) {
         Ok(admin) => admin,
@@ -1770,7 +1876,7 @@ async fn own_account_with_credential(
 async fn own_departure(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
 ) -> Response {
     let now = match own_account(&state, &headers, &account_id) {
         Ok((_, now)) => now,
@@ -1803,7 +1909,7 @@ struct OwnDepartureBody {
 async fn put_own_departure(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     Json(body): Json<OwnDepartureBody>,
 ) -> Response {
     let (actor, now) =
@@ -1827,7 +1933,7 @@ async fn put_own_departure(
 async fn cancel_own_departure(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     Json(body): Json<HolderBody>,
 ) -> Response {
     let (actor, now) =
@@ -1850,7 +1956,7 @@ async fn cancel_own_departure(
 async fn confirm_own_short_grace(
     State(state): State<AccountGrantState>,
     headers: HeaderMap,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     Json(body): Json<HolderBody>,
 ) -> Response {
     let (actor, now) =
@@ -2220,7 +2326,7 @@ mod tests {
         assert_eq!(at(1_000), BTreeSet::from(["bob".to_string()]));
         assert_eq!(at(1_001), BTreeSet::from(["bob".to_string()]));
         assert_eq!(std::fs::read(&db).unwrap(), bytes, "read only");
-        restore_departure(&db, "Bob", "admin", 2_000).unwrap();
+        restore_departure(&db, "bob", "admin", 2_000).unwrap();
         assert!(at(2_001).is_empty(), "restored");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2409,7 +2515,7 @@ mod tests {
             put_departure(
                 State(lab.state.clone()),
                 headers.clone(),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
                 Json(DepartureBody {
                     departure_at_unix: at,
                     grace_days: grace,
@@ -2439,7 +2545,7 @@ mod tests {
             (crew, StatusCode::FORBIDDEN),
         ] {
             let state = || State(lab.state.clone());
-            let account = || ApiPath("alice".to_string());
+            let account = || ApiPath("alice".into());
             assert_eq!(
                 put_dep(&lab, &headers, "alice", 2_000, None).await.0,
                 expected
@@ -2474,7 +2580,7 @@ mod tests {
         let (admin_id, admin_key) = lab.pair(2, &[StationPermission::StationAdmin]);
         let admin = lab.login(&admin_id, &admin_key);
         let state = || State(lab.state.clone());
-        let account = || ApiPath("alice".to_string());
+        let account = || ApiPath("alice".into());
 
         let (status, got) = body(departure(state(), admin.clone(), account()).await).await;
         assert_eq!(status, StatusCode::OK);
@@ -2584,7 +2690,7 @@ mod tests {
             put_own_departure(
                 State(lab.state.clone()),
                 headers.clone(),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
                 Json(OwnDepartureBody {
                     password: password.into(),
                     departure_at_unix: at,
@@ -2606,7 +2712,7 @@ mod tests {
             cancel_own_departure(
                 State(lab.state.clone()),
                 headers.clone(),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
                 Json(HolderBody {
                     password: password.into(),
                 }),
@@ -2626,7 +2732,7 @@ mod tests {
             confirm_own_short_grace(
                 State(lab.state.clone()),
                 headers.clone(),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
                 Json(HolderBody {
                     password: password.into(),
                 }),
@@ -3187,7 +3293,7 @@ mod tests {
             own_departure(
                 State(lab.state.clone()),
                 crew.clone(),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
             )
         };
         let purged = body(get("alice").await).await;
@@ -3543,7 +3649,7 @@ mod tests {
             restore_departure_admin(
                 State(lab.state.clone()),
                 headers.clone(),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
             )
             .await,
         )
@@ -3560,7 +3666,7 @@ mod tests {
             restore_own_departure(
                 State(lab.state.clone()),
                 headers.clone(),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
                 Json(HolderBody {
                     password: password.into(),
                 }),
@@ -3739,5 +3845,244 @@ mod tests {
         assert_eq!(verifier.verify(&user, &pass).await, Ok(true));
         assert_eq!(verifier.verify(&user, "definitely-wrong").await, Ok(false));
         assert_eq!(verifier.verify("nobody-here", &pass).await, Ok(false));
+    }
+
+    fn add(
+        lab: &Lab,
+        headers: &HeaderMap,
+        account: &str,
+        password: &str,
+    ) -> impl std::future::Future<Output = Response> + Send + 'static {
+        // As the route reads it, so the account name goes through serde.
+        let body: AddBody =
+            serde_json::from_value(json!({ "account": account, "password": password })).unwrap();
+        add_own(State(lab.state.clone()), headers.clone(), Json(body))
+    }
+
+    /// Credential checks that run at once share the device's count, across
+    /// the routes that check one; another device has its own.
+    #[tokio::test]
+    async fn credential_checks_at_once_share_the_devices_count() {
+        let addr = fake_imap("alice", "pw").await;
+        let lab = lab(Some(ImapVerifier { addr }), 1_000);
+        let (crew_id, crew_key) = lab.pair(41, &[]);
+        let (other_id, other_key) = lab.pair(42, &[]);
+        let crew = lab.login(&crew_id, &crew_key);
+        let other = lab.login(&other_id, &other_key);
+        let mut running = Vec::new();
+        for n in 0..20 {
+            if n % 2 == 0 {
+                running.push(tokio::spawn(add(&lab, &crew, "alice", "guess")));
+            } else {
+                running.push(tokio::spawn(holder_list(
+                    State(lab.state.clone()),
+                    crew.clone(),
+                    ApiPath("alice".into()),
+                    Json(HolderBody {
+                        password: "guess".into(),
+                    }),
+                )));
+            }
+        }
+        let mut statuses = Vec::new();
+        for task in running {
+            statuses.push(task.await.unwrap().status());
+        }
+        let count = |want: StatusCode| statuses.iter().filter(|s| **s == want).count();
+        assert_eq!(count(StatusCode::FORBIDDEN), ACCOUNT_FAILURE_LIMIT);
+        assert_eq!(
+            count(StatusCode::TOO_MANY_REQUESTS),
+            20 - ACCOUNT_FAILURE_LIMIT
+        );
+        assert_eq!(
+            add(&lab, &crew, "alice", "pw").await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            add(&lab, &other, "alice", "pw").await.status(),
+            StatusCode::CREATED
+        );
+        lab.clock
+            .store(1_000 + ACCOUNT_FAILURE_WINDOW, Ordering::SeqCst);
+        let crew = lab.login(&crew_id, &crew_key);
+        assert_eq!(
+            add(&lab, &crew, "alice", "pw").await.status(),
+            StatusCode::CREATED
+        );
+    }
+
+    /// Only a rejected credential stays counted: neither accepted ones nor
+    /// an unreachable mail store use the count up.
+    #[tokio::test]
+    async fn accepted_and_unavailable_checks_are_not_counted() {
+        let addr = fake_imap("alice", "pw").await;
+        let mut lab = lab(Some(ImapVerifier { addr }), 1_000);
+        let (crew_id, crew_key) = lab.pair(43, &[]);
+        let crew = lab.login(&crew_id, &crew_key);
+        for _ in 0..=ACCOUNT_FAILURE_LIMIT {
+            assert_eq!(
+                add(&lab, &crew, "alice", "pw").await.status(),
+                StatusCode::CREATED
+            );
+        }
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = closed.local_addr().unwrap();
+        drop(closed);
+        lab.state.verifier = Some(ImapVerifier { addr: gone });
+        for _ in 0..=ACCOUNT_FAILURE_LIMIT {
+            assert_eq!(
+                add(&lab, &crew, "alice", "pw").await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert!(lab.state.failures.lock().unwrap().is_empty());
+    }
+
+    /// One account has one spelling, whatever case a request uses.
+    #[tokio::test]
+    async fn account_names_are_stored_and_compared_in_lowercase() {
+        let addr = fake_imap("alice", "pw").await;
+        let lab = lab(Some(ImapVerifier { addr }), 1_000);
+        let (crew_id, crew_key) = lab.pair(44, &[]);
+        let (admin_id, admin_key) = lab.pair(45, &[StationPermission::StationAdmin]);
+        let crew = lab.login(&crew_id, &crew_key);
+        let admin = lab.login(&admin_id, &admin_key);
+        let (status, added) = body(add(&lab, &crew, "Alice", "pw").await).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(added["account_id"], "alice");
+        assert_eq!(
+            add(&lab, &crew, "ALICE", "pw").await.status(),
+            StatusCode::CREATED
+        );
+        let grants = load_account_grants(&lab.db, &crew_id, 1_000).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(json!(grants)[0]["account_id"], "alice");
+        // The admin's departure for "aLice" is alice's, and ends her grant.
+        let (status, set) = put_dep(&lab, &admin, "aLice", 2_000, Some(7)).await;
+        assert_eq!(
+            (status, &set["account_id"]),
+            (StatusCode::OK, &json!("alice"))
+        );
+        assert!(load_departure(&lab.db, "alice").unwrap().is_some());
+        assert!(load_account_grants(&lab.db, &crew_id, 2_000)
+            .unwrap()
+            .is_empty());
+        let (_, removed) = body(
+            remove_own(
+                State(lab.state.clone()),
+                crew.clone(),
+                ApiPath("AlicE".into()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(removed["removed"], true);
+    }
+
+    /// Rows stored with another spelling are read in lowercase from the
+    /// next open on, and a row already in that spelling wins.
+    #[test]
+    fn rows_stored_in_another_case_are_normalized() {
+        let (root, db) = temp_db();
+        drop(open(&db).unwrap());
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO device_account_grants VALUES\n\
+                     ('dev-1', 'Alice', '[\"context_read\"]', 1),\n\
+                     ('dev-2', 'Alice', '[\"context_read\"]', 1),\n\
+                     ('dev-2', 'alice', '[\"sent_evidence_read\"]', 2);\n\
+                 INSERT INTO account_departures VALUES ('BOB', 50, 7, NULL, 'admin', 1);\n\
+                 INSERT INTO account_purges VALUES ('BOB', 50, 7, 60, 60, 'done', 0);",
+            )
+            .unwrap();
+        drop(connection);
+        let one = load_account_grants(&db, "dev-1", 10).unwrap();
+        assert_eq!(
+            json!(one),
+            json!([{ "account_id": "alice", "permissions": ["context_read"] }])
+        );
+        let two = load_account_grants(&db, "dev-2", 10).unwrap();
+        assert_eq!(
+            json!(two),
+            json!([{ "account_id": "alice", "permissions": ["sent_evidence_read"] }])
+        );
+        assert_eq!(
+            load_departure(&db, "bob")
+                .unwrap()
+                .unwrap()
+                .departure_at_unix,
+            50
+        );
+        let connection = open(&db).unwrap();
+        let purges: Vec<String> = connection
+            .prepare("SELECT account_id FROM account_purges")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(purges, ["bob"]);
+        drop(connection);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #894 review N1 (Adama): the delivery-approval settings, items and
+    /// evidence saved under `Alice` before the routes took `AccountId` are
+    /// found under `alice`. A lowercase settings row wins; evidence rows are
+    /// all kept.
+    #[test]
+    fn delivery_approval_rows_in_another_case_are_normalized() {
+        let (root, db) = temp_db();
+        {
+            let connection = Connection::open(&db).unwrap();
+            crate::delivery_approval::store::initialize(&connection).unwrap();
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO delivery_approval_rules VALUES ('Alice', 'old'), ('Carol', 'kept'),\n\
+                         ('carol', 'lowercase wins');\n\
+                     INSERT INTO delivery_approval_address_book VALUES ('Alice', 'x@c.test', 1);\n\
+                     INSERT INTO delivery_approval_items VALUES ('Alice', '{fp}', '{{}}');\n\
+                     INSERT INTO delivery_approval_evidence (account_id, fingerprint, to_state, at_unix)\n\
+                         VALUES ('Alice', '{fp}', 'waiting', 1), ('alice', '{fp}', 'approved', 2);\n\
+                     INSERT INTO delivery_approval_policy_evidence\n\
+                         (account_id, kind, old_json, new_json, actor, newly_approved_json, at_unix)\n\
+                         VALUES ('Alice', 'rules', '{{}}', '{{}}', 'dev', '[]', 1);",
+                    fp = "ab".repeat(16)
+                ))
+                .unwrap();
+        }
+        drop(open(&db).unwrap());
+        let connection = Connection::open(&db).unwrap();
+        let all = |sql: &str| -> Vec<String> {
+            connection
+                .prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            all("SELECT account_id || '=' || rules_json FROM delivery_approval_rules ORDER BY 1"),
+            ["alice=old", "carol=lowercase wins"]
+        );
+        for table in [
+            "delivery_approval_address_book",
+            "delivery_approval_items",
+            "delivery_approval_policy_evidence",
+        ] {
+            assert_eq!(
+                all(&format!("SELECT account_id FROM {table}")),
+                ["alice"],
+                "{table}"
+            );
+        }
+        assert_eq!(
+            all("SELECT account_id FROM delivery_approval_evidence ORDER BY seq"),
+            ["alice", "alice"]
+        );
+        drop(connection);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -21,6 +21,7 @@
 //!   item count, bytes and oldest item per peer. That is queued, not sent.
 //!   A queue that cannot be read is `unknown` with null counts, never zero.
 
+use crate::account_grants::AccountId;
 use crate::auth::{private_response, AccountPermission, AuthError, LabAuth, StationPermission};
 use crate::ocp::session::PeerAuthStatus;
 use crate::ocp_live_session::LiveState;
@@ -990,7 +991,7 @@ async fn account_trail_response(
 
 async fn account_evidence_by_observation_id(
     State(state): State<StatusApiState>,
-    ApiPath((account_id, observation_id)): ApiPath<(String, String)>,
+    ApiPath((AccountId(account_id), observation_id)): ApiPath<(AccountId, String)>,
     headers: HeaderMap,
 ) -> Result<Response, StatusError> {
     authorize_account(&state, &headers, &account_id)?;
@@ -1002,7 +1003,7 @@ async fn account_evidence_by_observation_id(
 
 async fn account_evidence_by_message_id(
     State(state): State<StatusApiState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     Query(query): Query<MessageIdQuery>,
     headers: HeaderMap,
 ) -> Result<Response, StatusError> {
@@ -1039,7 +1040,7 @@ pub struct SentQuery {
 /// strongest step actually recorded (never inferred).
 async fn account_sent(
     State(state): State<StatusApiState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     Query(query): Query<SentQuery>,
     headers: HeaderMap,
 ) -> Result<Response, StatusError> {
@@ -1101,7 +1102,7 @@ async fn account_sent(
 /// the state is `unknown`, with the reason, and the count is null.
 async fn account_dashboard(
     State(state): State<StatusApiState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     headers: HeaderMap,
 ) -> Result<Response, StatusError> {
     authorize_account(&state, &headers, &account_id)?;
@@ -2335,7 +2336,7 @@ mod tests {
         let by_obs = |account: &str| {
             account_evidence_by_observation_id(
                 State(state.clone()),
-                ApiPath((account.to_string(), OBS.to_string())),
+                ApiPath((account.into(), OBS.to_string())),
                 bearer(&token),
             )
         };
@@ -2380,7 +2381,7 @@ mod tests {
         let sent = |account: &str| {
             account_sent(
                 State(state.clone()),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
                 Query(SentQuery { limit: None }),
                 bearer(&token),
             )
@@ -2416,7 +2417,7 @@ mod tests {
         let dashboard = |account: &str| {
             account_dashboard(
                 State(state.clone()),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
                 bearer(&token),
             )
         };
@@ -2487,7 +2488,7 @@ mod tests {
         let queue = || async {
             let answer = account_dashboard(
                 State(state.clone()),
-                ApiPath("alice".to_string()),
+                ApiPath("alice".into()),
                 bearer(&token),
             );
             body(answer.await.unwrap()).await["queue"].clone()
@@ -3828,14 +3829,14 @@ mod tests {
         let by_obs = |account: &str| {
             account_evidence_by_observation_id(
                 State(state.clone()),
-                ApiPath((account.to_string(), OBS.to_string())),
+                ApiPath((account.into(), OBS.to_string())),
                 bearer(&token),
             )
         };
         let by_mid = |account: &str| {
             account_evidence_by_message_id(
                 State(state.clone()),
-                ApiPath(account.to_string()),
+                ApiPath(account.into()),
                 Query(MessageIdQuery {
                     message_id: Some(MID.into()),
                 }),

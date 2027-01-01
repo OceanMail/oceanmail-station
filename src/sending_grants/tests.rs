@@ -333,7 +333,7 @@ async fn only_an_admin_sets_sender_grants() {
             body(
                 replace(
                     State(state),
-                    ApiPath("alice".to_string()),
+                    ApiPath("alice".into()),
                     bearer(token),
                     Ok(Json(serde_json::from_value(value).unwrap())),
                 )
@@ -521,7 +521,7 @@ async fn the_api_refuses_another_accounts_address() {
             body(
                 replace(
                     State(state),
-                    ApiPath("alice".to_string()),
+                    ApiPath("alice".into()),
                     bearer('a'),
                     Ok(Json(serde_json::from_value(value).unwrap())),
                 )
@@ -686,7 +686,7 @@ async fn no_mail_domain_turns_sender_grants_off() {
     let (status, value) = body(
         replace(
             State(state),
-            ApiPath("alice".to_string()),
+            ApiPath("alice".into()),
             bearer('a'),
             Ok(Json(serde_json::from_value(value).unwrap())),
         )
@@ -696,5 +696,51 @@ async fn no_mail_domain_turns_sender_grants_off() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(value, json!({"error": "no_mail_domain"}));
     let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// #894 review (Codex, Adama): a sender grant stored for `Alice` before
+/// account ids were lowercased still grants to `alice`, on the read-only
+/// check before any migration, and is respelled at the next write. Where a
+/// lowercase row exists already, it wins.
+#[test]
+fn a_grant_stored_in_another_case_still_grants_to_lowercase() {
+    let (root, db) = temp_db();
+    let connection = Connection::open(&db).unwrap();
+    initialize_sending_grant_schema(&connection).unwrap();
+    for (account, address, kind) in [
+        ("Alice", "ship@b.test", "vessel"),
+        ("Alice", "captain@b.test", "role"),
+        ("alice", "captain@b.test", "vessel"),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO account_sender_grants VALUES (?1, ?2, ?3, 'admin', 1)",
+                params![account, address, kind],
+            )
+            .unwrap();
+    }
+    assert!(sender_granted(&db, here(), "alice", "ship@b.test").unwrap());
+    assert!(sender_granted(&db, here(), "alice", "captain@b.test").unwrap());
+
+    // A write respells the rows: the listing finds both, and the
+    // lowercase row's kind is the one kept.
+    let listed = load_sender_grants(&db, "alice").unwrap();
+    assert_eq!(
+        listed,
+        vec![
+            grant(SenderKind::Vessel, "captain@b.test"),
+            grant(SenderKind::Vessel, "ship@b.test"),
+        ]
+    );
+    let spelled: Vec<String> = connection
+        .prepare("SELECT DISTINCT account_id FROM account_sender_grants")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(spelled, ["alice"]);
+    assert!(sender_granted(&db, here(), "alice", "ship@b.test").unwrap());
     let _ = fs::remove_dir_all(root);
 }

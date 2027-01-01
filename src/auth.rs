@@ -1,5 +1,6 @@
 //! Phase 4J laboratory client authentication. Not a production identity provider.
 //! Credentials are operator-provisioned at runtime and never persisted by Station.
+use crate::account_grants::AccountId;
 use axum::{
     extract::{Path as ApiPath, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -442,7 +443,7 @@ async fn context(State(auth): State<LabAuth>, headers: HeaderMap) -> Result<Resp
 
 async fn account_context(
     State(auth): State<LabAuth>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     headers: HeaderMap,
 ) -> Result<Response, AuthError> {
     let mut context = auth.authenticate(&headers, crate::now_unix())?;
@@ -651,7 +652,7 @@ mod tests {
 
         let response = account_context(
             State(auth_state),
-            ApiPath("account-a".to_string()),
+            ApiPath("account-a".into()),
             headers(&"a".repeat(64)),
         )
         .await
@@ -679,7 +680,7 @@ mod tests {
 
         let error = account_context(
             State(auth_state),
-            ApiPath("account-not-granted".to_string()),
+            ApiPath("account-not-granted".into()),
             headers(&"a".repeat(64)),
         )
         .await

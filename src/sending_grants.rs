@@ -25,7 +25,7 @@
 //! `reject_sender_login_mismatch` already lets that login, and only it,
 //! send as it. The admin API refuses such a grant, the account's own
 //! address included, and [`sender_granted`] refuses a stored one.
-use crate::account_grants::{recipient_account, valid_account_id};
+use crate::account_grants::{recipient_account, valid_account_id, AccountId};
 use crate::auth::{private_response, AuthError, LabAuth, StationPermission};
 use axum::{
     extract::{Path as ApiPath, State},
@@ -236,9 +236,10 @@ fn owning_account(
 }
 
 fn open(db: &Path) -> rusqlite::Result<Connection> {
-    let connection = Connection::open(db)?;
+    let mut connection = Connection::open(db)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     initialize_sending_grant_schema(&connection)?;
+    crate::account_grants::normalize_account_ids(&mut connection)?;
     Ok(connection)
 }
 
@@ -371,7 +372,10 @@ pub fn sender_granted(
     }
     let kind: Option<String> = connection
         .query_row(
-            "SELECT kind FROM account_sender_grants WHERE account_id = ?1 AND address = ?2",
+            // `lower()`: a row stored before account ids were lowercased
+            // (#894) still matches on a read-only open, before any write
+            // has respelled it.
+            "SELECT kind FROM account_sender_grants WHERE lower(account_id) = ?1 AND address = ?2",
             params![login, address],
             |row| row.get(0),
         )
@@ -419,7 +423,7 @@ fn admin(state: &SendingGrantState, headers: &HeaderMap) -> Result<String, AuthE
 
 async fn list(
     State(state): State<SendingGrantState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(err) = admin(&state, &headers) {
@@ -447,7 +451,7 @@ struct SendersBody {
 
 async fn replace(
     State(state): State<SendingGrantState>,
-    ApiPath(account_id): ApiPath<String>,
+    ApiPath(AccountId(account_id)): ApiPath<AccountId>,
     headers: HeaderMap,
     body: Result<Json<SendersBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
