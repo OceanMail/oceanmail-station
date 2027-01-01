@@ -3,6 +3,7 @@
 use super::WharfError;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -48,6 +49,10 @@ pub struct State {
     pub register_after: Option<i64>,
     /// Unix seconds: no renewal before this.
     pub renew_after: Option<i64>,
+    /// Unix seconds, by kind of request: no such request before this
+    /// ([`super::control`]).
+    #[serde(default)]
+    pub control_after: BTreeMap<String, i64>,
 }
 
 /// The state file held for one change; see [`WharfStore::lock`].
