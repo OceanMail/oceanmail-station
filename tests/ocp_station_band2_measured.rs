@@ -130,7 +130,7 @@ fn a_handed_over_call_sets_the_routes_rate_and_a_restart_keeps_it() {
     assert!(
         sender
             .log()
-            .contains("payload budget (estimated at 1000 bit/s)"),
+            .contains("payload budget (estimated at 1000 bit/s, tier unknown, survival applied)"),
         "{}",
         sender.log()
     );

@@ -98,6 +98,26 @@ pub const TIER_PAYLOAD_PCT: Setting = setting(
 pub const TIER_RELAY_PCT: Setting =
     setting("OCEANMAIL_TIER_RELAY_PCT", "200,150,120,100,100", "ADR-007");
 pub const TIER_WINDOW_SAMPLES: Setting = setting("OCEANMAIL_TIER_WINDOW_SAMPLES", "5", "ADR-007");
+/// Station #817: a throughput sample older than this no longer counts
+/// toward a route's tier. A route with none fresher is unknown, which the
+/// daemon applies as survival.
+pub const TIER_SAMPLE_MAX_AGE_SECS: Setting =
+    setting("OCEANMAIL_TIER_SAMPLE_MAX_AGE_SECS", "21600", "ADR-007");
+/// Station #817: a sample of fewer item bytes than this does not count
+/// toward a tier. Every sample includes one turnaround, so a call with a
+/// few small items reads far below the link.
+pub const TIER_MIN_SAMPLE_BYTES: Setting =
+    setting("OCEANMAIL_TIER_MIN_SAMPLE_BYTES", "4096", "ADR-007");
+/// Station #817, ADR-007's survival relay rule: in Tier 0 a relay item of
+/// at most this many bytes stays eligible ("a very small message whose
+/// airtime cost is low").
+pub const TIER_SURVIVAL_SMALL_BYTES: Setting =
+    setting("OCEANMAIL_TIER_SURVIVAL_SMALL_BYTES", "1024", "ADR-007");
+/// Station #817, ADR-007's survival relay rule: in Tier 0 a relay item
+/// queued at least this long stays eligible ("stranded or excessively aged
+/// traffic").
+pub const TIER_SURVIVAL_STRANDED_SECS: Setting =
+    setting("OCEANMAIL_TIER_SURVIVAL_STRANDED_SECS", "86400", "ADR-007");
 pub const BORROW_VOICE_LOOKBACK_SECS: Setting =
     setting("OCEANMAIL_BORROW_VOICE_LOOKBACK_SECS", "300", "ADR-012");
 /// 2026-01-01T00:00:00Z.
@@ -139,6 +159,10 @@ pub const SETTINGS: &[Setting] = &[
     TIER_PAYLOAD_PCT,
     TIER_RELAY_PCT,
     TIER_WINDOW_SAMPLES,
+    TIER_SAMPLE_MAX_AGE_SECS,
+    TIER_MIN_SAMPLE_BYTES,
+    TIER_SURVIVAL_SMALL_BYTES,
+    TIER_SURVIVAL_STRANDED_SECS,
     BORROW_VOICE_LOOKBACK_SECS,
     RENDEZVOUS_EPOCH_UNIX_MS,
     RENDEZVOUS_INTERVAL_SECS,
@@ -170,6 +194,20 @@ pub enum Origin {
     Override,
 }
 
+/// How the daemon reads a route's capacity tier from its measured
+/// throughput and applies it to a placed call (station #817, ADR-007).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierUse {
+    /// [`TIER_SAMPLE_MAX_AGE_SECS`]: never zero.
+    pub sample_max_age: Duration,
+    /// [`TIER_MIN_SAMPLE_BYTES`].
+    pub min_sample_bytes: u64,
+    /// [`TIER_SURVIVAL_SMALL_BYTES`].
+    pub survival_small_bytes: u64,
+    /// [`TIER_SURVIVAL_STRANDED_SECS`].
+    pub survival_stranded: Duration,
+}
+
 /// The effective, validated policy set.
 #[derive(Clone, Debug)]
 pub struct StationPolicy {
@@ -184,6 +222,8 @@ pub struct StationPolicy {
     pub tier_thresholds: TierThresholds,
     pub tier_weights: TierWeights,
     pub tier_window_samples: usize,
+    /// How the daemon reads a route's tier and applies it (station #817).
+    pub tier_use: TierUse,
     pub borrow: BorrowPolicy,
     pub rendezvous: WindowPolicy,
     pub gateway: GatewayPolicy,
@@ -339,6 +379,16 @@ impl StationPolicy {
         if tier_window_samples == 0 {
             return Err(rejected(TIER_WINDOW_SAMPLES.key, "ZeroWindow"));
         }
+        let max_age: u64 = r.number(TIER_SAMPLE_MAX_AGE_SECS)?;
+        if max_age == 0 {
+            return Err(rejected(TIER_SAMPLE_MAX_AGE_SECS.key, "ZeroAge"));
+        }
+        let tier_use = TierUse {
+            sample_max_age: Duration::from_secs(max_age),
+            min_sample_bytes: r.number(TIER_MIN_SAMPLE_BYTES)?,
+            survival_small_bytes: r.number(TIER_SURVIVAL_SMALL_BYTES)?,
+            survival_stranded: Duration::from_secs(r.number(TIER_SURVIVAL_STRANDED_SECS)?),
+        };
 
         let borrow = BorrowPolicy {
             voice_lookback: Duration::from_secs(r.number(BORROW_VOICE_LOOKBACK_SECS)?),
@@ -384,6 +434,7 @@ impl StationPolicy {
             tier_thresholds,
             tier_weights,
             tier_window_samples,
+            tier_use,
             borrow,
             rendezvous,
             gateway,
@@ -442,6 +493,15 @@ mod tests {
         assert_eq!(policy.band2.max_turns, 16);
         assert_eq!(policy.teardown_reserve, Duration::from_secs(30));
         assert_eq!(policy.band2_estimate_bps, 1000);
+        assert_eq!(
+            policy.tier_use,
+            TierUse {
+                sample_max_age: Duration::from_secs(21_600),
+                min_sample_bytes: 4096,
+                survival_small_bytes: 1024,
+                survival_stranded: Duration::from_secs(86_400),
+            }
+        );
         assert_eq!(policy.borrow.voice_lookback, Duration::from_secs(300));
         assert_eq!(policy.gateway.mode, GatewayMode::Off);
         assert_eq!(policy.gateway.advert_ttl, Duration::from_secs(900));

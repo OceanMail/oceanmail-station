@@ -46,11 +46,13 @@
 use crate::band2_fairness::{
     AirtimeCost, Group, Item, ItemKind, Scope, Selection, SelectionPolicy,
 };
+use crate::capacity_tier::{CapacityTier, TierWeights};
 use crate::ocp::session::{CallerReport, SessionEnd};
 use crate::ocp::wire::CustodyStatus;
 use crate::ocp_throughput::Rate;
 use crate::route_admission::{Admission, AttemptOutcome, AttemptPolicy};
 use crate::scheduler_store::{self, DurableScheduler};
+use crate::station_policy::TierUse;
 use rusqlite::Connection;
 use std::path::Path;
 use std::time::Duration;
@@ -257,22 +259,39 @@ pub fn estimated_airtime(bytes: u64, bps: u64) -> Duration {
     Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX))
 }
 
+/// How a route's capacity tier shapes its Band 2 items (station #817,
+/// ADR-007): the tier applied ([`crate::ocp_throughput::RouteTier::applied`])
+/// and the policy's per-tier cost multipliers.
+#[derive(Clone, Copy, Debug)]
+pub struct TierCost<'a> {
+    pub tier: CapacityTier,
+    pub weights: &'a TierWeights,
+}
+
 /// One queued item as a Band 2 candidate. `name` is its queue file name
 /// (and id), `order` its place in the queue (oldest first). Each item is a
 /// whole message, so it is a `Body` of its own. Its cost is its bytes at
 /// the route's `rate` ([`crate::ocp_throughput`], station #805): measured
-/// when the route has samples, the estimate otherwise. Never more than
-/// `budget`: an item too big for one call's budget can still go, alone,
-/// when its scope is due, instead of waiting for ever.
+/// when the route has samples, the estimate otherwise. That airtime is
+/// scaled for the route's tier ([`TierWeights::scaled`], station #817),
+/// with the relay multiplier on another Station's mail, as the scheduling
+/// harness does. Never more than `budget`: an item too big for one call's
+/// budget can still go, alone, when its scope is due, instead of waiting
+/// for ever.
 pub fn band2_item(
     name: &str,
     order: u32,
     class: &SenderClass,
     bytes: u64,
     rate: Rate,
+    tier: TierCost<'_>,
     budget: Duration,
 ) -> Item {
-    let airtime = estimated_airtime(bytes, rate.bps()).min(budget);
+    let relay = matches!(class, SenderClass::Relay { .. });
+    let airtime = tier
+        .weights
+        .scaled(estimated_airtime(bytes, rate.bps()), tier.tier, relay)
+        .min(budget);
     Item {
         id: name.to_string(),
         scope: class.scope(),
@@ -286,6 +305,32 @@ pub fn band2_item(
         important: false,
         body_already_present: false,
     }
+}
+
+/// Whether a queued item is eligible in `tier` (station #817, ADR-007).
+/// Queued mail is ordinary payload, which every tier keeps eligible
+/// ([`crate::capacity_tier::tier_allows`] defers only background content),
+/// except for ADR-007's survival relay rule: in Tier 0 another Station's
+/// mail ([`SenderClass::Relay`]) waits unless withholding it would hurt
+/// its delivery, which the daemon can tell for two of the ADR's examples:
+/// a very small message (at most `rules.survival_small_bytes`), and one
+/// stranded in the queue (at least `rules.survival_stranded`; `queued_for`
+/// is `None` when the item's age can't be read). The other examples need
+/// facts the daemon doesn't have yet (reachability, partial transfer,
+/// other routes), so they don't lift the rule. Mail of this Station's own
+/// accounts, and mail with no account binding, always stays eligible.
+pub fn tier_admits(
+    tier: CapacityTier,
+    class: &SenderClass,
+    bytes: u64,
+    queued_for: Option<Duration>,
+    rules: &TierUse,
+) -> bool {
+    if tier != CapacityTier::Survival || !matches!(class, SenderClass::Relay { .. }) {
+        return true;
+    }
+    bytes <= rules.survival_small_bytes
+        || queued_for.is_some_and(|age| age >= rules.survival_stranded)
 }
 
 impl OcpScheduler {
@@ -396,6 +441,119 @@ fn stand_in_missing_tables(connection: &Connection) -> Result<usize, String> {
 mod tests {
     use super::*;
 
+    /// No tier multiplier: the cost is the airtime.
+    fn flat() -> TierCost<'static> {
+        static FLAT: std::sync::OnceLock<TierWeights> = std::sync::OnceLock::new();
+        TierCost {
+            tier: CapacityTier::Unrestricted,
+            weights: FLAT.get_or_init(|| TierWeights::new([100; 5], [100; 5]).unwrap()),
+        }
+    }
+
+    fn rules() -> TierUse {
+        TierUse {
+            sample_max_age: secs(21_600),
+            min_sample_bytes: 4096,
+            survival_small_bytes: 1024,
+            survival_stranded: secs(86_400),
+        }
+    }
+
+    /// Station #817: the route's tier scales each item's cost, with the
+    /// relay multiplier on top for another Station's mail, and the cap at
+    /// the budget still holds.
+    #[test]
+    fn band2_cost_is_scaled_for_the_route_tier() {
+        let weights =
+            TierWeights::new([400, 200, 150, 120, 100], [200, 150, 120, 100, 100]).unwrap();
+        let local = SenderClass::Local {
+            account: "a1@a.test".into(),
+        };
+        let relay = SenderClass::Relay {
+            domain: "c.test".into(),
+        };
+        let cost = |class: &SenderClass, tier| {
+            band2_item(
+                "n",
+                0,
+                class,
+                1250,
+                Rate::Measured(1000),
+                TierCost {
+                    tier,
+                    weights: &weights,
+                },
+                secs(600),
+            )
+            .cost
+        };
+        let m = |ms| AirtimeCost::Measured(Duration::from_millis(ms));
+        assert_eq!(cost(&local, CapacityTier::Unrestricted), m(10_000));
+        assert_eq!(cost(&relay, CapacityTier::Unrestricted), m(10_000));
+        assert_eq!(cost(&local, CapacityTier::Constrained), m(15_000));
+        assert_eq!(cost(&relay, CapacityTier::Constrained), m(18_000));
+        assert_eq!(cost(&local, CapacityTier::Survival), m(40_000));
+        assert_eq!(cost(&relay, CapacityTier::Survival), m(80_000));
+        assert_eq!(
+            cost(&SenderClass::Unbound, CapacityTier::Survival),
+            m(40_000)
+        );
+        let capped = band2_item(
+            "n",
+            0,
+            &relay,
+            1250,
+            Rate::Measured(1000),
+            TierCost {
+                tier: CapacityTier::Survival,
+                weights: &weights,
+            },
+            secs(60),
+        );
+        assert_eq!(capped.cost, AirtimeCost::Measured(secs(60)));
+    }
+
+    /// Station #817, ADR-007's survival relay rule: in Tier 0 another
+    /// Station's mail waits unless it is very small or stranded; own mail
+    /// and unbound mail stay eligible, and every other tier admits all.
+    #[test]
+    fn survival_defers_relay_mail_unless_small_or_stranded() {
+        let relay = SenderClass::Relay {
+            domain: "c.test".into(),
+        };
+        let local = SenderClass::Local {
+            account: "a1@a.test".into(),
+        };
+        let rules = rules();
+        let survival = CapacityTier::Survival;
+        let fresh = Some(secs(60));
+        assert!(!tier_admits(survival, &relay, 1025, fresh, &rules));
+        assert!(!tier_admits(survival, &relay, 1025, None, &rules));
+        assert!(tier_admits(survival, &relay, 1024, fresh, &rules), "small");
+        assert!(
+            tier_admits(survival, &relay, 1_000_000, Some(secs(86_400)), &rules),
+            "stranded"
+        );
+        assert!(!tier_admits(
+            survival,
+            &relay,
+            1_000_000,
+            Some(secs(86_399)),
+            &rules
+        ));
+        for class in [local, SenderClass::Unbound] {
+            assert!(tier_admits(survival, &class, 1_000_000, None, &rules));
+        }
+        for tier in [
+            CapacityTier::Severe,
+            CapacityTier::Constrained,
+            CapacityTier::Normal,
+            CapacityTier::Unrestricted,
+        ] {
+            assert!(tier_admits(tier, &relay, 1_000_000, None, &rules));
+        }
+    }
+
     /// Station #645: each sender class has its own scope, and one account
     /// is one scope however it is spelt.
     #[test]
@@ -440,6 +598,7 @@ mod tests {
             &class,
             1250,
             Rate::Estimated(1000),
+            flat(),
             Duration::from_secs(60),
         );
         assert_eq!(item.id, "n1");
@@ -454,6 +613,7 @@ mod tests {
             &class,
             1_000_000,
             Rate::Estimated(1000),
+            flat(),
             Duration::from_secs(60),
         );
         assert_eq!(big.cost, AirtimeCost::Estimated(Duration::from_secs(60)));
@@ -464,12 +624,28 @@ mod tests {
     #[test]
     fn band2_cost_at_a_measured_rate_is_marked_measured() {
         let class = SenderClass::Unbound;
-        let item = band2_item("n1", 0, &class, 1250, Rate::Measured(4000), secs(60));
+        let item = band2_item(
+            "n1",
+            0,
+            &class,
+            1250,
+            Rate::Measured(4000),
+            flat(),
+            secs(60),
+        );
         assert_eq!(
             item.cost,
             AirtimeCost::Measured(Duration::from_millis(2500))
         );
-        let big = band2_item("n2", 0, &class, 1_000_000, Rate::Measured(4000), secs(60));
+        let big = band2_item(
+            "n2",
+            0,
+            &class,
+            1_000_000,
+            Rate::Measured(4000),
+            flat(),
+            secs(60),
+        );
         assert_eq!(big.cost, AirtimeCost::Measured(secs(60)));
     }
 
@@ -492,6 +668,7 @@ mod tests {
                     &class,
                     125,
                     Rate::Estimated(1000),
+                    flat(),
                     secs(60),
                 )],
                 secs(60),

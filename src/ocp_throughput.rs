@@ -27,7 +27,7 @@
 //! it is used; a failed save is the caller's to log, and the sample is
 //! dropped (D2 on #21).
 
-use crate::capacity_tier::ThroughputSample;
+use crate::capacity_tier::{CapacityTier, ThroughputSample, TierEstimator, TierThresholds};
 use crate::ocp::session::{CallerReport, SessionEnd};
 use crate::station_policy::BAND2_ESTIMATE_BPS_MAX;
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -43,8 +43,28 @@ const CREATE: &str = "CREATE TABLE IF NOT EXISTS ocp_route_throughput (\n\
          seq INTEGER NOT NULL,\n\
          delivered_bytes INTEGER NOT NULL,\n\
          elapsed_ms INTEGER NOT NULL,\n\
+         sampled_at_unix INTEGER NOT NULL DEFAULT 0,\n\
          PRIMARY KEY (peer, seq)\n\
      );";
+
+/// Station #817: a table from before `sampled_at_unix` gets it. Its rows
+/// read as sampled at 0, so they are stale: no tier, as for a route with
+/// no sample (broadcast #26: no backwards compatibility before 1.0).
+fn add_sampled_at(connection: &Connection) -> rusqlite::Result<()> {
+    let has: bool = connection.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('ocp_route_throughput') \
+         WHERE name = 'sampled_at_unix'",
+        [],
+        |row| row.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if !has {
+        connection.execute_batch(
+            "ALTER TABLE ocp_route_throughput \
+             ADD COLUMN sampled_at_unix INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
+}
 
 /// The rate one call's Band 2 items are costed at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +136,53 @@ fn items_span(timeline: &[(&'static str, u64)], complete: bool) -> Option<Durati
     Some(Duration::from_millis(done.checked_sub(start)?))
 }
 
+/// One kept sample and when it was taken (station #817).
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    sample: ThroughputSample,
+    at_unix: i64,
+}
+
+/// What counts toward a route's tier (station #817): the thresholds, and
+/// which samples are evidence of the link now.
+#[derive(Clone, Copy, Debug)]
+pub struct TierRules {
+    pub thresholds: TierThresholds,
+    /// A sample older than this, or stamped in the future, is stale.
+    pub max_age: Duration,
+    /// A sample of fewer item bytes is mostly turnaround, so not evidence.
+    pub min_sample_bytes: u64,
+}
+
+/// A route's capacity tier as the daemon applies it (station #817).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteTier {
+    /// From the route's fresh samples of at least the minimum size.
+    Measured(CapacityTier),
+    /// No such sample, or a store that can't be read back. Applied as
+    /// [`CapacityTier::Survival`], the conservative tier: an unmeasured
+    /// link is never treated as fast.
+    Unknown,
+}
+
+impl RouteTier {
+    /// The tier selection and cost use.
+    pub fn applied(self) -> CapacityTier {
+        match self {
+            RouteTier::Measured(tier) => tier,
+            RouteTier::Unknown => CapacityTier::Survival,
+        }
+    }
+
+    /// For the call's log line.
+    pub fn describe(self) -> String {
+        match self {
+            RouteTier::Measured(tier) => format!("tier {}", tier.number()),
+            RouteTier::Unknown => "tier unknown, survival applied".to_string(),
+        }
+    }
+}
+
 /// Each route's last samples, kept in the Station state database.
 #[derive(Debug)]
 pub struct MeasuredRates {
@@ -123,7 +190,7 @@ pub struct MeasuredRates {
     window: usize,
     /// `None` when the store can't be read back: every rate is the
     /// estimate and nothing is saved.
-    routes: Option<BTreeMap<String, VecDeque<ThroughputSample>>>,
+    routes: Option<BTreeMap<String, VecDeque<Kept>>>,
     unknown: Option<String>,
 }
 
@@ -140,6 +207,7 @@ impl MeasuredRates {
         connection
             .execute_batch(CREATE)
             .map_err(|e| e.to_string())?;
+        add_sampled_at(&connection).map_err(|e| e.to_string())?;
         Ok(Self::with_connection(connection, window))
     }
 
@@ -184,25 +252,54 @@ impl MeasuredRates {
         let Some(samples) = self.routes.as_ref().and_then(|r| r.get(peer)) else {
             return Rate::Estimated(estimate_bps);
         };
-        match window_bps(samples) {
+        match window_bps(samples.iter().map(|k| &k.sample)) {
             Some(bps) => Rate::Measured(bps.clamp(1, BAND2_ESTIMATE_BPS_MAX)),
             None => Rate::Estimated(estimate_bps),
         }
     }
 
-    /// Save `sample` for `peer`, then use it. An error is a failed save, or
-    /// a store that can't be read back: the sample is dropped and the
-    /// route's rate is unchanged.
-    pub fn record(&mut self, peer: &str, sample: ThroughputSample) -> Result<(), String> {
+    /// `peer`'s capacity tier at `now_unix` (station #817): its samples
+    /// that are fresh under `rules.max_age` and carry at least
+    /// `rules.min_sample_bytes`, taken together as
+    /// [`TierEstimator`] does. [`RouteTier::Unknown`] without one.
+    pub fn tier(&self, peer: &str, now_unix: i64, rules: &TierRules) -> RouteTier {
+        let Some(samples) = self.routes.as_ref().and_then(|r| r.get(peer)) else {
+            return RouteTier::Unknown;
+        };
+        let max_age = i64::try_from(rules.max_age.as_secs()).unwrap_or(i64::MAX);
+        let Ok(mut estimator) = TierEstimator::new(rules.thresholds, self.window) else {
+            return RouteTier::Unknown;
+        };
+        for k in samples {
+            let age = now_unix.saturating_sub(k.at_unix);
+            if (0..max_age).contains(&age) && k.sample.delivered_bytes >= rules.min_sample_bytes {
+                estimator.record(k.sample);
+            }
+        }
+        estimator
+            .tier()
+            .map_or(RouteTier::Unknown, RouteTier::Measured)
+    }
+
+    /// Save `sample` for `peer`, taken at `at_unix`, then use it. An error
+    /// is a failed save, or a store that can't be read back: the sample is
+    /// dropped and the route's rate and tier are unchanged.
+    pub fn record(
+        &mut self,
+        peer: &str,
+        sample: ThroughputSample,
+        at_unix: i64,
+    ) -> Result<(), String> {
         let Some(routes) = self.routes.as_mut() else {
             return Err(format!(
                 "samples unknown ({}); not saved",
                 self.unknown.as_deref().unwrap_or("unreadable")
             ));
         };
-        save(&mut self.connection, peer, sample, self.window).map_err(|e| e.to_string())?;
+        save(&mut self.connection, peer, sample, at_unix, self.window)
+            .map_err(|e| e.to_string())?;
         let samples = routes.entry(peer.to_string()).or_default();
-        samples.push_back(sample);
+        samples.push_back(Kept { sample, at_unix });
         while samples.len() > self.window {
             samples.pop_front();
         }
@@ -212,10 +309,9 @@ impl MeasuredRates {
 
 /// Total bytes over total time of the samples with elapsed time; `None`
 /// when no sample has any.
-fn window_bps(samples: &VecDeque<ThroughputSample>) -> Option<u64> {
+fn window_bps<'a>(samples: impl Iterator<Item = &'a ThroughputSample>) -> Option<u64> {
     let (bytes, nanos) =
         samples
-            .iter()
             .filter(|s| !s.elapsed.is_zero())
             .fold((0u128, 0u128), |(b, n), s| {
                 (
@@ -233,10 +329,11 @@ fn window_bps(samples: &VecDeque<ThroughputSample>) -> Option<u64> {
 fn load(
     connection: &Connection,
     window: usize,
-) -> Result<BTreeMap<String, VecDeque<ThroughputSample>>, String> {
+) -> Result<BTreeMap<String, VecDeque<Kept>>, String> {
     let mut statement = connection
         .prepare(
-            "SELECT peer, delivered_bytes, elapsed_ms FROM ocp_route_throughput ORDER BY peer, seq",
+            "SELECT peer, delivered_bytes, elapsed_ms, sampled_at_unix FROM ocp_route_throughput \
+             ORDER BY peer, seq",
         )
         .map_err(|e| e.to_string())?;
     let rows = statement
@@ -245,19 +342,23 @@ fn load(
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })
         .map_err(|e| e.to_string())?;
-    let mut routes: BTreeMap<String, VecDeque<ThroughputSample>> = BTreeMap::new();
+    let mut routes: BTreeMap<String, VecDeque<Kept>> = BTreeMap::new();
     for row in rows {
-        let (peer, bytes, ms) = row.map_err(|e| e.to_string())?;
+        let (peer, bytes, ms, at_unix) = row.map_err(|e| e.to_string())?;
         let (Ok(bytes), Ok(ms)) = (u64::try_from(bytes), u64::try_from(ms)) else {
             return Err(format!("{TABLE}: a negative value for {peer}"));
         };
         let samples = routes.entry(peer).or_default();
-        samples.push_back(ThroughputSample {
-            delivered_bytes: bytes,
-            elapsed: Duration::from_millis(ms),
+        samples.push_back(Kept {
+            sample: ThroughputSample {
+                delivered_bytes: bytes,
+                elapsed: Duration::from_millis(ms),
+            },
+            at_unix,
         });
         if samples.len() > window {
             samples.pop_front();
@@ -270,6 +371,7 @@ fn save(
     connection: &mut Connection,
     peer: &str,
     sample: ThroughputSample,
+    at_unix: i64,
     window: usize,
 ) -> rusqlite::Result<()> {
     let bytes = i64::try_from(sample.delivered_bytes).unwrap_or(i64::MAX);
@@ -282,9 +384,9 @@ fn save(
         |row| row.get(0),
     )?;
     tx.execute(
-        "INSERT INTO ocp_route_throughput(peer, seq, delivered_bytes, elapsed_ms) \
-         VALUES (?1, ?2, ?3, ?4)",
-        params![peer, seq, bytes, ms],
+        "INSERT INTO ocp_route_throughput(peer, seq, delivered_bytes, elapsed_ms, \
+         sampled_at_unix) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![peer, seq, bytes, ms, at_unix],
     )?;
     tx.execute(
         "DELETE FROM ocp_route_throughput WHERE peer = ?1 AND seq <= ?2",

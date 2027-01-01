@@ -20,8 +20,10 @@
 //! elapsed time carries no evidence and classifies to nothing: an unknown
 //! link is reported as unknown, never as a normal one. Nothing here
 //! measures a link or keys a radio. The daemon makes [`ThroughputSample`]s
-//! for Band 2 costs ([`crate::ocp_throughput`], station #805) but does not
-//! classify them into tiers yet.
+//! for Band 2 costs ([`crate::ocp_throughput`], station #805) and, since
+//! station #817, classifies a route's fresh samples into its tier
+//! (`MeasuredRates::tier`) for each placed call's Band 2 cost and
+//! eligibility (`ocp_scheduler::band2_item`, `ocp_scheduler::tier_admits`).
 
 use crate::classify::TrafficClass;
 use std::collections::VecDeque;

@@ -125,9 +125,9 @@ weighting function, so there is no default; values must be at least 100 %
 and must not fall as capacity falls. `tier_allows` defers only background
 content, and only in survival mode; everything else stays eligible and is
 shaped by cost. ADR-007's survival relay rule needs per-message facts
-(reachability, partial transfer, age) this module does not have, and
-capacity tier never authorizes transmission or touches Emergency. Nothing
-measures a link or calls this yet.
+(reachability, partial transfer, age) this module does not have; the
+daemon applies the part it can (below, station #817). Capacity tier never
+authorizes transmission or touches Emergency.
 
 ## No-radio scheduling harness (`scheduling_harness.rs`)
 
@@ -324,16 +324,56 @@ Items not picked stay queued for the next call (no second queue). A failed
 save offers nothing that call; the session still pulls. Sessions the link
 answers offer their queue oldest first, as before: they hold no lease.
 Process tests: `tests/ocp_station_band2.rs` and
-`tests/ocp_station_band2_measured.rs`. Still to come (slice 5 of the
+`tests/ocp_station_band2_measured.rs`.
+
+**Capacity tiers (station #817, ADR-007).** Each sample is stamped with
+the time it was taken (`sampled_at_unix`). A placed call reads its route's
+tier from the samples that are fresh (`OCEANMAIL_TIER_SAMPLE_MAX_AGE_SECS`,
+6 h) and carry at least `OCEANMAIL_TIER_MIN_SAMPLE_BYTES` (4096) item
+bytes, since a small call's span is mostly turnaround, taken together as
+`TierEstimator` does, under `OCEANMAIL_TIER_MIN_BPS`. A route with no such
+sample, a cleared database or samples that can't be read back give an
+unknown tier, which the call applies as survival (Tier 0): an unmeasured
+link is never treated as fast, and never as free. The tier then:
+- scales each Band 2 item's cost with `OCEANMAIL_TIER_PAYLOAD_PCT`, and
+  another Station's mail also with `OCEANMAIL_TIER_RELAY_PCT`, as the
+  harness does (`ocp_scheduler::band2_item`);
+- in survival, applies ADR-007's survival relay rule
+  (`ocp_scheduler::tier_admits`): another Station's mail waits unless it is
+  very small (`OCEANMAIL_TIER_SURVIVAL_SMALL_BYTES`, 1024) or stranded,
+  queued at least `OCEANMAIL_TIER_SURVIVAL_STRANDED_SECS` (1 day). The
+  ADR's other examples (a recipient reachable through this Station, a
+  partial transfer, no other route) need facts the daemon doesn't have
+  yet, so they don't lift the rule. This Station's own mail, and mail with
+  no account binding, always stay eligible; queued mail is ordinary
+  payload, which `tier_allows` never defers.
+- with an unknown tier, also lets through the oldest items the survival
+  rule would hold, until they carry `OCEANMAIL_TIER_MIN_SAMPLE_BYTES` (at
+  least one item; `TierGate` in the daemon): only a call that moves that
+  much mail makes a sample that counts, so without them a route whose
+  queue is relay mail would stay unknown until that mail is stranded,
+  after every quiet spell. A measured Tier 0 keeps the rule as written.
+- filters before the session's 1000-item limit, so held relay mail at the
+  front of a queue never hides the mail behind it.
+
+Mail that waits places no call: the poll calls a peer only when an item
+may go under the route's tier (or a pull is due), so held relay mail
+alone never keys the radio. The tier applies to placed calls only: on a
+call the peer places, this Station answers with what it has queued,
+since the peer chose to spend the airtime.
+
+The call's log line names the rate and the tier (`tier 3`, or `tier
+unknown, survival applied`) and how many relay items wait. The rate that
+costs items still uses every sample in the window. Process test:
+`tests/ocp_station_capacity_tier.rs`. Still to come (slice 5 of the
 brief): `DurableRepairs`, which needs a receipt recorder first (#16).
 
 Remaining follow-on work, with the open issues. The trackers #7, #19 and
 #21 were closed into these on 2026-12-28; the wiring brief (#182) is
 [on #21](https://github.com/OceanMail/oceanmail-station/issues/21#issuecomment-7895048985).
-- Capacity-tier eligibility in the daemon, with ADR-007's survival relay
-  rule, from the measured throughput (#817). The daemon measures each
-  route's throughput for Band 2 costs (#805) but does not classify it into
-  tiers yet; the harness models tiers from scripted throughput (#178).
+- The rest of ADR-007's survival relay rule in the daemon: a recipient
+  reachable through this Station, a partial transfer, and no other known
+  route. #817 applies the small and stranded examples only.
 - Slice 5: repair events (`DurableRepairs`) in the daemon. They need the
   Wharf receipt recorder first (#16).
 - What may interrupt a running session, and the cut and resume that
