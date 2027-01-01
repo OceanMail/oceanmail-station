@@ -17,6 +17,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::{Signer, SigningKey};
+use oceanmail_station::key_directory::{self, DirectoryKey, KeyDirectory, NoKey};
+use oceanmail_station::wharf_client::control::{
+    Change, GrantEvent, GrantResult, GrantStatus, KeyStanding, TelemetryEvent,
+};
 use oceanmail_station::wharf_client::{
     self, Identity, Link, Registration as Standing, WharfClient, WharfError, WharfStore, WharfUrl,
 };
@@ -122,6 +126,45 @@ fn no_store(mut r: Response) -> Response {
     r
 }
 
+fn rate_limited(msg: &str, retry_after: &'static str) -> Response {
+    let mut r = error(429, msg);
+    r.headers.push(("retry-after", retry_after));
+    r
+}
+
+// The Wharf's limits, from `oceanmail-server` main at `23e0141`
+// (crates/oceanmail-server/src/...).
+/// `stations/limit.rs` `PER_SOURCE` and `WINDOW`; `Retry-After: 3600`.
+const REGISTRATIONS_PER_WINDOW: u32 = 10;
+const REGISTRATION_WINDOW: Duration = Duration::hours(1);
+/// `stations/store.rs` `MAX_PENDING` (then `503`) and `MAX_CSR_PEM`.
+const MAX_PENDING_REGISTRATIONS: usize = 1000;
+const MAX_CSR_PEM: usize = 8 * 1024;
+/// `stations/renew.rs` `MAX_RENEWALS_PER_DAY`, per certificate in 24 hours,
+/// renewals and refused key reuses alike; `Retry-After: 86400`.
+const MAX_RENEWALS_PER_DAY: usize = 5;
+/// `home/store.rs` `MAX_PENDING_GRANTS_PER_STATION` and
+/// `PENDING_GRANT_TTL`; `home/api.rs` `PENDING_RETRY` gives
+/// `Retry-After: 3600`.
+const MAX_PENDING_JOINS: usize = 50;
+const JOIN_EXPIRY: Duration = Duration::days(7);
+/// `stations/api.rs` `MAX_BODY_BYTES` and `stations/telemetry.rs`
+/// `MAX_BODY_BYTES`: a larger body is `413` with `limit_bytes`.
+const MAX_BODY: usize = 16 * 1024;
+const MAX_TELEMETRY_BODY: usize = 1024 * 1024;
+
+/// The body limit of the route at `path`. The mock checks it before the
+/// client certificate; the Wharf checks the certificate first, so there a
+/// body too large without a valid certificate is `401` or `403`. No vector
+/// may depend on that order.
+fn body_limit(path: &str) -> usize {
+    if path == "/v0/station/telemetry" {
+        MAX_TELEMETRY_BODY
+    } else {
+        MAX_BODY
+    }
+}
+
 struct Registration {
     call_sign: String,
     csr_pem: String,
@@ -138,7 +181,9 @@ struct Cert {
     key_sha: Vec<u8>,
     /// A renewal whose predecessor is retired on first use.
     predecessor: Option<String>,
-    renewals_today: u32,
+    /// Renewals and refused key reuses from this certificate, by time:
+    /// the Wharf counts both against its daily limit.
+    renewals: Vec<OffsetDateTime>,
 }
 
 struct Station {
@@ -175,6 +220,9 @@ struct State {
     canned: Option<Canned>,
     /// Requests that reached `handle`.
     requests: u32,
+    /// Registration requests in the current window, all from one source
+    /// (every client here is 127.0.0.1): when the window began, and how many.
+    registration_window: Option<(OffsetDateTime, u32)>,
 }
 
 #[derive(Clone)]
@@ -227,7 +275,7 @@ impl State {
                 revoked: false,
                 key_sha: key_sha.into_bytes(),
                 predecessor: None,
-                renewals_today: 0,
+                renewals: Vec::new(),
             },
         );
         (cert.pem(), serial)
@@ -304,13 +352,32 @@ impl State {
         else {
             return error(422, "call_sign and csr_pem are required");
         };
-        if !valid_station_name(call_sign) {
-            return error(422, "not a Station name");
-        }
-        let Ok(csr) = CertificateSigningRequestParams::from_pem(csr_pem) else {
-            return error(422, "CSR does not parse or verify");
+        let now = self.now();
+        let window = match self.registration_window {
+            Some((start, n)) if now - start < REGISTRATION_WINDOW => (start, n),
+            _ => (now, 0),
         };
-        drop(csr);
+        if window.1 >= REGISTRATIONS_PER_WINDOW {
+            return rate_limited("try again later", "3600");
+        }
+        self.registration_window = Some((window.0, window.1 + 1));
+        let Some(call_sign) = station_name(call_sign) else {
+            return error(422, "not a Station name");
+        };
+        let call_sign = call_sign.as_str();
+        if csr_pem.len() > MAX_CSR_PEM
+            || CertificateSigningRequestParams::from_pem(csr_pem).is_err()
+        {
+            return error(422, "CSR does not parse or verify");
+        }
+        let pending = self
+            .registrations
+            .values()
+            .filter(|r| r.status == "pending")
+            .count();
+        if pending >= MAX_PENDING_REGISTRATIONS {
+            return error(503, "try again later");
+        }
         let id = new_uuid();
         let token = format!("omp_{}", random_hex(32));
         let csr_sha = hex(&sha256(csr_pem.trim().as_bytes()));
@@ -380,19 +447,22 @@ impl State {
             );
         }
         let c = self.certs.get_mut(cert).unwrap();
-        if c.renewals_today >= 5 {
-            return error(429, "try again later");
+        c.renewals.retain(|t| now - *t < Duration::days(1));
+        if c.renewals.len() >= MAX_RENEWALS_PER_DAY {
+            return rate_limited("try again later", "86400");
         }
-        c.renewals_today += 1;
         let Some(csr) = req.body["csr_pem"]
             .as_str()
+            .filter(|p| p.len() <= MAX_CSR_PEM)
             .and_then(|p| CertificateSigningRequestParams::from_pem(p).ok())
         else {
             return error(422, "CSR does not parse or verify");
         };
         if hex(&sha256(csr.public_key.der_bytes())).into_bytes() == key_sha {
+            c.renewals.push(now);
             return error(422, "renewal needs a new key pair");
         }
+        c.renewals.push(now);
         let (pem_text, new_serial) = self.issue(csr, &call_sign);
         let new_sha = hex(&sha256(&pem_der(&pem_text).unwrap()));
         let new = self.certs.get_mut(&new_sha).unwrap();
@@ -435,9 +505,9 @@ impl State {
             }
             return reply(200, json!({"event_id": event_id, "result": result}));
         }
-        // Unconfirmed joins expire after 7 days.
+        // Unconfirmed joins expire.
         st.grants.retain(|_, g| {
-            g.status != "pending" || g.claimed_at.is_some_and(|c| c + Duration::days(7) > now)
+            g.status != "pending" || g.claimed_at.is_some_and(|c| c + JOIN_EXPIRY > now)
         });
         let result = match (st.grants.get_mut(account), kind) {
             (Some(g), _) if at <= g.last_event => "stale",
@@ -450,8 +520,9 @@ impl State {
                 "pending_confirmation"
             }
             (_, "joined") => {
-                if st.grants.values().filter(|g| g.status == "pending").count() >= 50 {
-                    return error(429, "too many unconfirmed joins");
+                if st.grants.values().filter(|g| g.status == "pending").count() >= MAX_PENDING_JOINS
+                {
+                    return rate_limited("too many unconfirmed joins", "3600");
                 }
                 st.grants.insert(
                     account.to_string(),
@@ -568,8 +639,9 @@ impl State {
                     "call_sign": n, "serial": st.key_serial,
                     "key_id": hex(&sha256(key)[..16]),
                     "sealing_key": {"alg": "x25519", "public_key": b64url(key)},
-                    "tls_cert_sha256": null, "ocp_link_key": null,
-                    "directory_key_id": key_id,
+                    "tls_cert_sha256": "ab".repeat(32), "ocp_link_key": null,
+                    "issued_at": "2026-12-28T00:00:00Z", "not_before": "2026-12-28T00:00:00Z",
+                    "not_after": "2027-12-28T00:00:00Z", "directory_key_id": key_id,
                 })
                 .to_string();
                 let mut signed = b"OceanMail station key record v1\0".to_vec();
@@ -614,6 +686,50 @@ impl State {
         r.certificate_pem = Some(pem_text);
     }
 
+    /// State a scenario starts from, put in directly rather than by many
+    /// requests: `pending_registrations` (`count` more waiting requests,
+    /// not counted by the rate limit) and `pending_joins` (`count`
+    /// unconfirmed joins on `call_sign`).
+    fn setup(&mut self, step: &Value) {
+        let count = step["count"].as_u64().unwrap();
+        match step["setup"].as_str().unwrap() {
+            "pending_registrations" => {
+                for i in 0..count {
+                    self.registrations.insert(
+                        new_uuid(),
+                        Registration {
+                            call_sign: format!("wdx{i}"),
+                            csr_pem: String::new(),
+                            token_sha: Vec::new(),
+                            status: "pending",
+                            certificate_pem: None,
+                        },
+                    );
+                }
+            }
+            "pending_joins" => {
+                let now = self.now();
+                let st = self
+                    .stations
+                    .get_mut(step["call_sign"].as_str().unwrap())
+                    .unwrap();
+                for i in 0..count {
+                    st.grants.insert(
+                        format!("crew{i}"),
+                        Grant {
+                            status: "pending",
+                            claimed_at: Some(now),
+                            confirmed_at: None,
+                            departed_at: None,
+                            last_event: now,
+                        },
+                    );
+                }
+            }
+            other => panic!("unknown setup step {other}"),
+        }
+    }
+
     fn operator(&mut self, step: &Value) {
         let s = |k: &str| step[k].as_str().unwrap().to_string();
         match step["operator"].as_str().unwrap() {
@@ -633,6 +749,7 @@ impl State {
             "disable" => self.stations.get_mut(&s("call_sign")).unwrap().enabled = false,
             "enable" => self.stations.get_mut(&s("call_sign")).unwrap().enabled = true,
             "advance_days" => self.offset += Duration::days(step["days"].as_i64().unwrap()),
+            "advance_hours" => self.offset += Duration::hours(step["hours"].as_i64().unwrap()),
             "confirm" => {
                 let now = self.now();
                 let st = self.stations.get_mut(&s("call_sign")).unwrap();
@@ -652,12 +769,54 @@ impl State {
     }
 }
 
-fn valid_station_name(s: &str) -> bool {
-    let ok = !s.is_empty()
-        && s.len() <= 32
-        && s.bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-    ok && (s.bytes().any(|c| c.is_ascii_digit()) || s.contains('-'))
+/// A Station name as the Wharf takes it (ADR-011, server
+/// `accounts/names.rs` `AccountName::vessel` at `23e0141`), normalized:
+/// trimmed and lowercased, 1 to 32 of `a-z 0-9 . - _`, starting and ending
+/// with a letter or digit, no two separators in a row, not reserved, and a
+/// call sign, a four-letter ship call or an interim Grid name.
+fn station_name(raw: &str) -> Option<String> {
+    const RESERVED: &[&str] = &[
+        "abuse",
+        "admin",
+        "administrator",
+        "hostmaster",
+        "mailer-daemon",
+        "noc",
+        "noreply",
+        "no-reply",
+        "postmaster",
+        "root",
+        "security",
+        "ship",
+        "support",
+        "webmaster",
+    ];
+    let n = raw.trim().to_ascii_lowercase();
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let sep = |c: u8| matches!(c, b'.' | b'-' | b'_');
+    let b = n.as_bytes();
+    let syntax = (1..=32).contains(&b.len())
+        && b.iter().all(|&c| alnum(c) || sep(c))
+        && alnum(b[0])
+        && alnum(b[b.len() - 1])
+        && !b.windows(2).any(|w| sep(w[0]) && sep(w[1]))
+        && !RESERVED.contains(&n.as_str());
+    // ITU-style call sign: 3 to 7 letters and digits, a digit at index 1 to
+    // 3 after a prefix with a letter, and at least one character after it.
+    let call_sign = (3..=7).contains(&b.len())
+        && b.iter().all(u8::is_ascii_alphanumeric)
+        && (1..=3).any(|i| {
+            i + 1 < b.len() && b[i].is_ascii_digit() && b[..i].iter().any(u8::is_ascii_alphabetic)
+        });
+    let ship_call = b.len() == 4 && b.iter().all(u8::is_ascii_lowercase);
+    let grid = n.rsplit_once('-').is_some_and(|(boat, suffix)| {
+        const SAFE: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+        !boat.is_empty()
+            && boat.bytes().all(alnum)
+            && suffix.len() == 4
+            && suffix.bytes().all(|c| SAFE.contains(&c))
+    });
+    (syntax && (call_sign || ship_call || grid)).then_some(n)
 }
 
 fn valid_kind(k: &str) -> bool {
@@ -739,6 +898,7 @@ async fn start_mock() -> Mock {
         directory_key: SigningKey::from_bytes(&seed),
         canned: None,
         requests: 0,
+        registration_window: None,
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -768,6 +928,16 @@ async fn start_mock() -> Mock {
                     .and_then(|v| v.split_once(' '))
                     .filter(|(s, _)| s.eq_ignore_ascii_case("bearer"))
                     .map(|(_, t)| t.trim().to_string());
+                let limit = body_limit(&path);
+                if body.len() > limit {
+                    let too_large = reply(
+                        413,
+                        json!({"error": format!("the body is over {limit} bytes"), "limit_bytes": limit}),
+                    );
+                    st.lock().unwrap().requests += 1;
+                    let _ = write_response(&mut tls, &too_large).await;
+                    return;
+                }
                 let body = if body.is_empty() {
                     Value::Null
                 } else {
@@ -885,13 +1055,22 @@ impl Client {
         params.serialize_request(key).unwrap().pem().unwrap()
     }
 
-    /// Fill `{name}` from the captures and `<csr:slot>` with a fresh CSR.
+    /// Fill `{name}` from the captures, `<csr:slot>` with a fresh CSR and
+    /// `<pad:N>` with `N` spaces. A CSR may be padded: `<csr:slot><pad:N>`.
     fn fill(&mut self, v: &Value) -> Value {
         match v {
             Value::String(s) => {
+                let (s, pad) = match s.rsplit_once("<pad:") {
+                    Some((head, n)) => {
+                        let n: usize = n.strip_suffix('>').unwrap().parse().unwrap();
+                        (head.to_string(), " ".repeat(n))
+                    }
+                    None => (s.clone(), String::new()),
+                };
                 if let Some(slot) = s.strip_prefix("<csr:").and_then(|r| r.strip_suffix('>')) {
-                    return json!(self.csr(slot));
+                    return json!(self.csr(slot) + &pad);
                 }
+                let s = &(s + &pad);
                 let mut out = s.clone();
                 for (k, cap) in &self.caps {
                     let pat = format!("{{{k}}}");
@@ -1046,6 +1225,10 @@ async fn run_vectors(file: &str) {
             register(&mut client, &mock, step).await;
             continue;
         }
+        if step.get("setup").is_some() {
+            mock.state.lock().unwrap().setup(step);
+            continue;
+        }
         let who = step["as"].as_str();
         let answer = client.send(who, &step["request"]).await;
         let want = &step["response"];
@@ -1115,6 +1298,16 @@ async fn register(client: &mut Client, mock: &Mock, step: &Value) {
 }
 
 #[tokio::test]
+async fn registration_limit_vectors() {
+    run_vectors("registration_limits.json").await;
+}
+
+#[tokio::test]
+async fn station_limit_vectors() {
+    run_vectors("station_limits.json").await;
+}
+
+#[tokio::test]
 async fn transport_vectors() {
     run_vectors("transport.json").await;
 }
@@ -1160,6 +1353,8 @@ fn every_vector_file_runs() {
             "identity.json",
             "keys.json",
             "registration.json",
+            "registration_limits.json",
+            "station_limits.json",
             "telemetry.json",
             "transport.json"
         ]
@@ -1235,6 +1430,17 @@ fn requests(mock: &Mock) -> u32 {
 async fn a_station_registers_waits_and_is_approved() {
     let mock = start_mock().await;
     let boat = Boat::new();
+    // A name the Wharf would refuse is refused here; nothing is sent.
+    let sha = mock.state.lock().unwrap().ca_sha();
+    let bad = boat
+        .client()
+        .register(&mock.url(), "boat1", &sha, false, NOW)
+        .await;
+    assert!(
+        matches!(&bad, Err(WharfError::Local(why)) if why.contains("boat1")),
+        "{bad:?}"
+    );
+    assert_eq!(requests(&mock), 0);
     let requested = boat.register(&mock).await.unwrap();
     {
         // The operator compares this with what the Wharf shows.
@@ -1516,6 +1722,30 @@ async fn a_rate_limit_is_waited_out() {
     assert!(matches!(after, Err(WharfError::NotDue { .. })), "{after:?}");
 }
 
+/// The Wharf's renewal limit answers `Retry-After: 86400`; the client keeps
+/// that whole day, and no more than a day.
+#[tokio::test]
+async fn a_day_long_wait_is_kept() {
+    let mock = start_mock().await;
+    for (sent, kept) in [("86400", 86400), ("999999", 86400)] {
+        // A fresh Station each time: a kept wait stops the next request.
+        let (boat, _) = Boat::joined(&mock).await;
+        answer_with(
+            &mock,
+            Some(Canned {
+                status: 429,
+                headers: vec![("retry-after", sent)],
+                body: json!({"error": "try again later"}),
+            }),
+        );
+        match boat.client().renew(NOW).await {
+            Err(WharfError::RateLimited { wait }) => assert_eq!(wait.as_secs(), kept, "{sent}"),
+            other => panic!("{other:?}"),
+        }
+        answer_with(&mock, None);
+    }
+}
+
 #[tokio::test]
 async fn replacing_a_registration_keeps_the_old_certificate_until_approval() {
     let mock = start_mock().await;
@@ -1607,4 +1837,426 @@ async fn the_operator_command() {
     assert_eq!((code, line), (1, Value::Null));
     assert!(err.contains("refused this (403)"), "{err}");
     assert_eq!(run(&["status", "--replace"]).0, 2);
+}
+
+// --------------------------------------- the control calls (station #813)
+
+fn unix(text: &Value) -> i64 {
+    parse_rfc3339(text.as_str().unwrap())
+        .unwrap()
+        .unix_timestamp()
+}
+
+/// One vector request as the typed call that a Station makes, and its
+/// answer back in the contract's words. `Err` is the status the Wharf
+/// refuses with, or 422 for what the client does not send at all.
+async fn typed(client: &WharfClient, request: &Value) -> Result<Value, u16> {
+    let body = &request["body"];
+    let refused = |err: WharfError| match err {
+        WharfError::Refused { status, .. } => status,
+        WharfError::Local(_) => 422,
+        other => panic!("{request}: {other}"),
+    };
+    match request["path"].as_str().unwrap() {
+        "/v0/station/grant-events" => {
+            let event = GrantEvent {
+                event_id: body["event_id"].as_str().unwrap().parse().unwrap(),
+                account: body["account"].as_str().unwrap().into(),
+                change: match body["kind"].as_str().unwrap() {
+                    "joined" => Change::Joined,
+                    _ => Change::Departed,
+                },
+                occurred_at: unix(&body["occurred_at"]),
+            };
+            let result = client.report_grant(&event, NOW).await.map_err(refused)?;
+            let result = match result {
+                GrantResult::PendingConfirmation => "pending_confirmation",
+                GrantResult::AlreadyActive => "already_active",
+                GrantResult::Departed => "departed",
+                GrantResult::NotOnStation => "not_on_station",
+                GrantResult::Stale => "stale",
+            };
+            Ok(json!({"event_id": event.event_id, "result": result}))
+        }
+        "/v0/station/grants" => {
+            let list = client.grants(NOW).await.map_err(refused)?;
+            Ok(list
+                .into_iter()
+                .map(|g| {
+                    let status = match g.status {
+                        GrantStatus::Active => "active",
+                        GrantStatus::Departed => "departed",
+                    };
+                    json!({"account": g.account, "call_sign": g.call_sign, "status": status,
+                           "claimed_at": g.claimed_at, "confirmed_at": g.confirmed_at,
+                           "departed_at": g.departed_at})
+                })
+                .collect())
+        }
+        "/v0/station/telemetry" => {
+            let mut events = Vec::new();
+            for event in body["events"].as_array().unwrap() {
+                let Some(data) = event["data"].as_object() else {
+                    // The type has no room for it.
+                    return Err(422);
+                };
+                events.push(TelemetryEvent {
+                    seq: event["seq"].as_u64().unwrap(),
+                    occurred_at: unix(&event["occurred_at"]),
+                    kind: event["kind"].as_str().unwrap().into(),
+                    data: data.clone(),
+                });
+            }
+            let ack = client.send_telemetry(&events, NOW).await.map_err(refused)?;
+            Ok(
+                json!({"accepted": ack.accepted, "duplicates": ack.duplicates,
+                      "acked_through": ack.acked_through}),
+            )
+        }
+        other => panic!("no typed call for {other}"),
+    }
+}
+
+/// The `grants` and `telemetry` vectors through the typed calls. `keys` has
+/// its own test below, because its answer goes into the key directory.
+#[tokio::test]
+async fn the_typed_calls_follow_the_vectors() {
+    for file in ["grants.json", "telemetry.json"] {
+        let path = format!("{}/tests/vectors/wharf/{file}", env!("CARGO_MANIFEST_DIR"));
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mock = start_mock().await;
+        let (boat, _) = Boat::joined(&mock).await;
+        // Only for the matcher's captures; these vectors keep none.
+        let mut matcher = Client {
+            url: mock.url(),
+            ca_pem: String::new(),
+            keys: HashMap::new(),
+            certs: HashMap::new(),
+            caps: Map::new(),
+        };
+        let mut asked = 0;
+        for (i, step) in doc["steps"].as_array().unwrap().iter().enumerate() {
+            if step.get("operator").is_some() {
+                mock.state.lock().unwrap().operator(step);
+            }
+            let Some(request) = step.get("request") else {
+                continue;
+            };
+            asked += 1;
+            let want = &step["response"];
+            match typed(&boat.client(), request).await {
+                Ok(got) => {
+                    assert_eq!(want["status"], 200, "{file} step {i}");
+                    matches(
+                        &want["body"],
+                        &got,
+                        &mut matcher,
+                        &format!("{file} step {i}"),
+                    )
+                    .unwrap();
+                }
+                Err(status) => assert_eq!(want["status"], status, "{file} step {i}"),
+            }
+        }
+        assert!(asked >= 8, "{file}");
+    }
+}
+
+#[tokio::test]
+async fn a_sealing_key_is_handed_in_signed_and_read_back() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    let client = boat.client();
+    let signer = mock.state.lock().unwrap().directory_key.verifying_key();
+    let directory = KeyDirectory::new(DirectoryKey::parse(&b64url(signer.as_bytes())).unwrap());
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    key_directory::initialize(&db).unwrap();
+    // 2026-12-29, inside the mock's records.
+    let now = 1_798_500_000;
+
+    let refused = client.submit_sealing_key(&[0; 32], now).await;
+    assert!(
+        matches!(refused, Err(WharfError::Refused { status: 422, .. })),
+        "{refused:?}"
+    );
+    let key = [7; 32];
+    let handed_in = client.submit_sealing_key(&key, now).await.unwrap();
+    assert_eq!(handed_in, KeyStanding::Pending);
+    client.fetch_keys(&directory, &mut db, now).await.unwrap();
+    let found = |db: &_| directory.sealing_key(db, "wdx1234", now).unwrap();
+    assert_eq!(found(&db), Err(NoKey::Unknown));
+
+    mock.state
+        .lock()
+        .unwrap()
+        .operator(&json!({"operator": "sign_key", "call_sign": "wdx1234"}));
+    let again = client.submit_sealing_key(&key, now).await.unwrap();
+    assert_eq!(again, KeyStanding::Current);
+    let added = client.fetch_keys(&directory, &mut db, now).await.unwrap();
+    assert_eq!(added.changed, ["wdx1234"]);
+    assert_eq!(found(&db).unwrap().public, key);
+
+    // A Wharf that serves nothing, or records of its own making, takes
+    // nothing away and adds nothing.
+    for body in [
+        json!({"records": []}),
+        json!({"records": [{"record": "e30", "signature": b64url(&[1; 64]),
+                            "directory_key_id": hex(&sha256(signer.as_bytes())[..16])}]}),
+    ] {
+        answer_with(
+            &mock,
+            Some(Canned {
+                status: 200,
+                headers: vec![],
+                body,
+            }),
+        );
+        let added = client.fetch_keys(&directory, &mut db, now).await.unwrap();
+        assert!(added.changed.is_empty());
+        assert_eq!(found(&db).unwrap().public, key);
+    }
+}
+
+/// Too many open joins must not stop the departure that frees a place. The
+/// wait outlives the process, and does not put an old certificate back.
+#[tokio::test]
+async fn a_control_rate_limit_holds_only_its_own_kind_of_request() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    let event = |change| GrantEvent {
+        event_id: uuid::Uuid::new_v4(),
+        account: "ann".into(),
+        change,
+        occurred_at: OffsetDateTime::now_utc().unix_timestamp(),
+    };
+    answer_with(
+        &mock,
+        Some(Canned {
+            status: 429,
+            headers: vec![],
+            body: json!({"error": "too many unconfirmed joins"}),
+        }),
+    );
+    let limited = boat
+        .client()
+        .report_grant(&event(Change::Joined), NOW)
+        .await;
+    assert!(
+        matches!(limited, Err(WharfError::RateLimited { wait }) if wait.as_secs() == 3600),
+        "{limited:?}"
+    );
+    answer_with(&mock, None);
+    let sent = requests(&mock);
+    let waits = boat
+        .client()
+        .report_grant(&event(Change::Joined), NOW + 10)
+        .await;
+    assert!(
+        matches!(waits, Err(WharfError::RateLimited { .. })),
+        "{waits:?}"
+    );
+    assert_eq!(requests(&mock), sent, "asked during the wait");
+
+    let left = boat
+        .client()
+        .report_grant(&event(Change::Departed), NOW + 10)
+        .await;
+    assert_eq!(left.unwrap(), GrantResult::NotOnStation);
+    boat.client().grants(NOW + 10).await.unwrap();
+    let later = boat
+        .client()
+        .report_grant(&event(Change::Joined), NOW + 3600)
+        .await;
+    assert_eq!(later.unwrap(), GrantResult::PendingConfirmation);
+}
+
+#[tokio::test]
+async fn answers_that_do_not_fit_the_question_are_not_taken() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    let client = boat.client();
+    let say = |status, body| {
+        answer_with(
+            &mock,
+            Some(Canned {
+                status,
+                headers: vec![],
+                body,
+            }),
+        )
+    };
+    let protocol = |what: &str, err: Option<WharfError>| {
+        assert!(
+            matches!(err, Some(WharfError::Protocol(_))),
+            "{what}: {err:?}"
+        )
+    };
+    let event = GrantEvent {
+        event_id: uuid::Uuid::new_v4(),
+        account: "ann".into(),
+        change: Change::Joined,
+        occurred_at: NOW,
+    };
+    say(200, json!({"event_id": new_uuid(), "result": "stale"}));
+    protocol(
+        "another event",
+        client.report_grant(&event, NOW).await.err(),
+    );
+    say(200, json!({"event_id": event.event_id, "result": "maybe"}));
+    protocol("a new result", client.report_grant(&event, NOW).await.err());
+    say(
+        200,
+        json!([{"account": "ann", "call_sign": "kx9zz", "status": "active",
+                "claimed_at": null, "confirmed_at": null, "departed_at": null}]),
+    );
+    protocol("another Station's grant", client.grants(NOW).await.err());
+    say(202, json!({"status": "current"}));
+    protocol(
+        "202 but current",
+        client.submit_sealing_key(&[7; 32], NOW).await.err(),
+    );
+    let one = [TelemetryEvent {
+        seq: 1,
+        occurred_at: NOW,
+        kind: "link.up".into(),
+        data: Map::new(),
+    }];
+    say(
+        200,
+        json!({"accepted": 0, "duplicates": 0, "acked_through": 1}),
+    );
+    protocol(
+        "an event lost",
+        client.send_telemetry(&one, NOW).await.err(),
+    );
+
+    // Not registered: nothing is sent.
+    let nobody = Boat::new();
+    let sent = requests(&mock);
+    let got = nobody.client().send_telemetry(&one, NOW).await;
+    assert!(matches!(got, Err(WharfError::Local(_))), "{got:?}");
+    assert_eq!(requests(&mock), sent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_keys_command_fills_the_station_database() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    boat.client()
+        .submit_sealing_key(&[7; 32], NOW)
+        .await
+        .unwrap();
+    mock.state
+        .lock()
+        .unwrap()
+        .operator(&json!({"operator": "sign_key", "call_sign": "wdx1234"}));
+    let key = b64url(
+        mock.state
+            .lock()
+            .unwrap()
+            .directory_key
+            .verifying_key()
+            .as_bytes(),
+    );
+    let db = boat.dir.join("station.db");
+    let run = |key: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_oceanmail-station-wharf"))
+            .args(["keys", "--directory-key", key, "--state-db"])
+            .arg(&db)
+            .arg("--state-file")
+            .arg(boat.dir.join("wharf.json"))
+            .output()
+            .unwrap();
+        let line: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        let err = String::from_utf8(out.stderr).unwrap();
+        (out.status.code().unwrap(), line, err)
+    };
+    // It does not make a database that the Station would never read.
+    let (code, _, err) = run(&key);
+    assert_eq!(code, 1, "{err}");
+    assert!(!db.exists());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x)")
+        .unwrap();
+
+    let (code, line, err) = run(&key);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let none: [&str; 0] = [];
+    assert_eq!(
+        line,
+        json!({"changed": ["wdx1234"], "conflicts": none, "nothing_new": 0, "refused": 0})
+    );
+    assert_eq!(run(&key).1["nothing_new"], 1);
+    // Another directory key: the record is not its own.
+    let other = SigningKey::from_bytes(&[9; 32]).verifying_key();
+    let (code, line, err) = run(&b64url(other.as_bytes()));
+    assert_eq!((code, &line["refused"]), (0, &json!(1)));
+    assert!(err.contains("signed by another directory key"), "{err}");
+    assert_eq!(run("nonsense").0, 1);
+}
+
+/// Codex on #887: a `Retry-After` past the 1 h default is kept, not taken
+/// for a clock that went back and ignored.
+#[tokio::test]
+async fn a_long_retry_after_is_waited_out() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    answer_with(
+        &mock,
+        Some(Canned {
+            status: 429,
+            headers: vec![("retry-after", "7200")],
+            body: json!({"error": "slow down"}),
+        }),
+    );
+    let limited = boat.client().grants(NOW).await;
+    assert!(
+        matches!(limited, Err(WharfError::RateLimited { wait }) if wait.as_secs() == 7200),
+        "{limited:?}"
+    );
+    answer_with(&mock, None);
+    let sent = requests(&mock);
+    for at in [NOW + 10, NOW + 3700] {
+        let waits = boat.client().grants(at).await;
+        assert!(
+            matches!(waits, Err(WharfError::RateLimited { .. })),
+            "{waits:?}"
+        );
+    }
+    assert_eq!(requests(&mock), sent, "asked during the wait");
+    boat.client().grants(NOW + 7200).await.unwrap();
+}
+
+/// Codex on #887: the wait after a `429` is written under the state file's
+/// lock, so it can never undo a renewal saved meanwhile. With the lock
+/// held elsewhere, nothing is written.
+#[tokio::test]
+async fn a_control_wait_is_written_under_the_lock() {
+    let mock = start_mock().await;
+    let (boat, _) = Boat::joined(&mock).await;
+    answer_with(
+        &mock,
+        Some(Canned {
+            status: 429,
+            headers: vec![],
+            body: json!({"error": "slow down"}),
+        }),
+    );
+    let held = boat.store().lock().unwrap();
+    let got = boat.client().grants(NOW).await;
+    assert!(matches!(got, Err(WharfError::Busy)), "{got:?}");
+    assert!(boat.store().load().unwrap().control_after.is_empty());
+    drop(held);
+    let got = boat.client().grants(NOW).await;
+    assert!(
+        matches!(got, Err(WharfError::RateLimited { .. })),
+        "{got:?}"
+    );
+    assert!(boat
+        .store()
+        .load()
+        .unwrap()
+        .control_after
+        .contains_key("grants"));
 }

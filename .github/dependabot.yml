@@ -5,6 +5,11 @@ version: 2
 updates:
   # Root Cargo workspace (station and ocp). ocp/fuzz is its own workspace
   # with its own Cargo.lock; it has the next entry.
+  # A PR from this entry that changes ocp/Cargo.toml leaves ocp/fuzz behind
+  # (a shared pin such as tokio, and ocp/fuzz/Cargo.lock), and clippy-audit
+  # fails until someone runs scripts/sync-ocp-fuzz.py on the PR branch and
+  # pushes the result (station #885). A push by a person or a crew agent
+  # starts CI again; a push by GITHUB_TOKEN would not.
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -18,9 +23,13 @@ updates:
         # (rcgen 0.13 -> 0.14) as major, so breaking updates that need code
         # changes come as their own PRs instead of failing the group (#566).
         update-types: ["minor", "patch"]
-        # Exact pins are upgraded deliberately (Cargo.toml, ocp/Cargo.toml):
-        # liblzma keeps xz bytes stable (ADR-014), reed-solomon-simd has one
-        # maintainer (ADR-028). They come as their own PRs, outside the group.
+        # Every direct dependency is an exact pin, =x.y.z (ADR-028 rule 2,
+        # station #811; CI checks it). Dependabot's cargo default,
+        # bump-if-necessary, rewrites such a pin to the new version and keeps
+        # the "=", so the group still updates them. Two are upgraded
+        # deliberately instead: liblzma keeps xz bytes stable (ADR-014),
+        # reed-solomon-simd has one maintainer (ADR-028). They come as their
+        # own PRs, outside the group.
         # liblzma* also covers liblzma-sys, which carries the bundled xz
         # sources under a caret requirement (Tigh on #563).
         exclude-patterns:

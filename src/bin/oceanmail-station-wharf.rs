@@ -1,11 +1,13 @@
 //! Operator's command for this Station's registration with the Wharf
-//! (station #808, `docs/STATION_WHARF_CONTRACT.md` sections 2 and 3).
+//! (stations #808 and #813, `docs/STATION_WHARF_CONTRACT.md` sections 2, 3
+//! and 5.1).
 //!
 //! ```text
 //! oceanmail-station-wharf register --url https://HOST[:PORT] --call-sign NAME
 //!                                  --ca-sha256 HEX [--replace] [--state-file PATH]
 //! oceanmail-station-wharf status [--state-file PATH]
 //! oceanmail-station-wharf renew [--state-file PATH]
+//! oceanmail-station-wharf keys --directory-key KEY [--state-db PATH] [--state-file PATH]
 //! ```
 //!
 //! Each command asks the Wharf once and prints one line of JSON. Nothing
@@ -16,17 +18,21 @@
 //! Exit status: 0 done; 75 not now, try again later; 2 usage; 1 otherwise.
 
 use oceanmail_station::{
+    key_directory::{self, DirectoryKey, KeyDirectory},
     now_unix,
     wharf_client::{
         Registration, Requested, WharfClient, WharfError, WharfStore, WharfUrl, Whoami,
     },
 };
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::{env, process::ExitCode};
 
 const STATE_FILE: &str = "/var/lib/oceanmail-station/wharf.json";
+const STATE_DB: &str = "/var/lib/oceanmail-station/station.db";
 const USAGE: &str = "usage: oceanmail-station-wharf register --url https://HOST[:PORT] \
---call-sign NAME --ca-sha256 HEX [--replace] | status | renew  [--state-file PATH]";
+--call-sign NAME --ca-sha256 HEX [--replace] | status | renew | \
+keys --directory-key KEY [--state-db PATH]  [--state-file PATH]";
 /// sysexits.h `EX_TEMPFAIL`.
 const TRY_LATER: u8 = 75;
 
@@ -40,11 +46,16 @@ enum Command {
     },
     Status,
     Renew,
+    Keys {
+        directory_key: String,
+        state_db: Option<String>,
+    },
 }
 
 fn parse(args: &[String]) -> Option<(Command, String)> {
     let (name, rest) = args.split_first()?;
     let (mut url, mut call_sign, mut ca_sha256, mut state_file) = (None, None, None, None);
+    let (mut directory_key, mut state_db) = (None, None);
     let mut replace = false;
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
@@ -57,6 +68,8 @@ fn parse(args: &[String]) -> Option<(Command, String)> {
             "--call-sign" => &mut call_sign,
             "--ca-sha256" => &mut ca_sha256,
             "--state-file" => &mut state_file,
+            "--directory-key" if name == "keys" => &mut directory_key,
+            "--state-db" if name == "keys" => &mut state_db,
             _ => return None,
         };
         if slot.replace(rest.next()?.clone()).is_some() {
@@ -72,6 +85,10 @@ fn parse(args: &[String]) -> Option<(Command, String)> {
         },
         ("status", None, None, None) if !replace => Command::Status,
         ("renew", None, None, None) if !replace => Command::Renew,
+        ("keys", None, None, None) if !replace => Command::Keys {
+            directory_key: directory_key?,
+            state_db,
+        },
         _ => return None,
     };
     Some((command, state_file.unwrap_or_else(|| STATE_FILE.into())))
@@ -129,7 +146,56 @@ async fn run(command: Command, state_file: &str) -> Result<Value, WharfError> {
             })
         }
         Command::Renew => client.renew(now_unix()).await.map(|who| registered(&who)),
+        Command::Keys {
+            directory_key,
+            state_db,
+        } => {
+            let key = DirectoryKey::parse(&directory_key).ok_or_else(|| {
+                WharfError::Local(
+                    "the directory key must be the public key that the Wharf's operator gave you"
+                        .into(),
+                )
+            })?;
+            let mut database = open_database(state_db)?;
+            let added = client
+                .fetch_keys(&KeyDirectory::new(key), &mut database, now_unix())
+                .await?;
+            for (place, why) in &added.refused {
+                eprintln!(
+                    "oceanmail-station-wharf: record {} refused: {why}",
+                    place + 1
+                );
+            }
+            for name in &added.conflicts {
+                eprintln!(
+                    "oceanmail-station-wharf: {name}: two different records with one serial; \
+                     its key is not used. Tell the Wharf's operator."
+                );
+            }
+            Ok(json!({
+                "changed": added.changed,
+                "conflicts": added.conflicts,
+                "nothing_new": added.nothing_new,
+                "refused": added.refused.len(),
+            }))
+        }
     }
+}
+
+/// The Station's database, which must exist: keys in a fresh one would never
+/// be read.
+fn open_database(path: Option<String>) -> Result<Connection, WharfError> {
+    let path = path
+        .or_else(|| env::var("OCEANMAIL_STATE_DB").ok())
+        .unwrap_or_else(|| STATE_DB.into());
+    let failed = |err| WharfError::Local(format!("Station database {path}: {err}"));
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let database = Connection::open_with_flags(&path, flags).map_err(failed)?;
+    database
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .and_then(|()| key_directory::initialize(&database))
+        .map_err(failed)?;
+    Ok(database)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -187,8 +253,22 @@ mod tests {
                 STATE_FILE.into()
             ))
         );
+        assert_eq!(
+            args("keys --directory-key K --state-db /x/s.db"),
+            Some((
+                Command::Keys {
+                    directory_key: "K".into(),
+                    state_db: Some("/x/s.db".into())
+                },
+                STATE_FILE.into()
+            ))
+        );
         for bad in [
             "",
+            "keys",
+            "keys --directory-key K --url https://w",
+            "status --directory-key K",
+            "renew --state-db /x/s.db",
             "remove",
             "status --replace",
             "renew --url https://w",

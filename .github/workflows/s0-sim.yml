@@ -91,7 +91,7 @@ jobs:
         # Every lab/s0-sim/test_*.py (station #666). test_corpus.py's
         # StationBinary class needs OCEANMAIL_OCP_BIN and skips here: the
         # smoke job runs it against the Rust build.
-        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py lab/s0-sim/test_annotate.py lab/s0-sim/test_corpus.py lab/s0-sim/test_s0sim.py lab/s0-sim/test_tx_check.py lab/s0-sim/grid/test_arm_broadcast.py
+        run: python3 -W error::ResourceWarning -m unittest -v lab/s0-sim/test_ocp.py lab/s0-sim/test_mercury_tnc.py lab/s0-sim/test_summarize.py lab/s0-sim/test_blackouts.py lab/s0-sim/test_multihop.py lab/s0-sim/test_delay_runs.py lab/s0-sim/test_cmp7.py lab/s0-sim/test_profile_change.py lab/s0-sim/test_annotate.py lab/s0-sim/test_arm_preempt.py lab/s0-sim/test_corpus.py lab/s0-sim/test_s0sim.py lab/s0-sim/test_tx_check.py lab/s0-sim/grid/test_arm_broadcast.py
 
   smoke:
     # Also the scheduled regression run (#121), which adds the resume step below.
@@ -147,6 +147,15 @@ jobs:
             --profile good --workload small --return-workload small --out "$RUNNER_TEMP/s0res/c4-v02-twoway.json"
           python3 -c "import json,sys; r=json.load(open(sys.argv[1])); assert r['arm']=='C4-OCP-0.2', r; assert r['completion']==1.0 and r['return_completion']==1.0, r" "$RUNNER_TEMP/s0res/c4-v02-twoway.json" || {
             sudo sh -c 'for f in /tmp/s0runs/c4-*-ret-small/ocp-N*/*.log; do echo "== $f"; tail -n 30 "$f"; done'; exit 1; }
+      - name: Radio claim preempts a session mid-transfer (Rust stations both sides, good; station #690)
+        # The #688 lab hook (SIGUSR1) on the caller while the item is in
+        # flight; released after DISCONNECTED. The row (end, claim to
+        # DISCONNECTED, resume, deliveries) goes out as an annotation below.
+        run: |
+          set -a; . <(sed 's/^export //' "$RUNNER_TEMP/s0.env"); set +a
+          sudo -E python3 lab/s0-sim/arm_preempt.py --ocp-bin "$PWD/target/release/oceanmail-ocp" \
+            --profile good --seed 1 --out "$RUNNER_TEMP/s0res/preempt-good-s1.json" || {
+            sudo sh -c 'for f in /tmp/s0runs/preempt-*/ocp-n*/station.log /tmp/s0runs/preempt-*/tnc-n0-ctl.log; do echo "== $f"; tail -n 30 "$f"; done'; exit 1; }
       - name: OCP 0.2 resume after a forced drop (regression run only; Rust both sides, good, medium)
         # Not on pull requests. A 900 s blackout ends the Mercury session (a
         # 240 s one does not), so the second session must resume the item.

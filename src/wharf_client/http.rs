@@ -31,8 +31,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 256 * 1024;
-/// A `Retry-After` longer than this is cut to it.
-const MAX_RETRY_AFTER: u64 = 3600;
+/// A `Retry-After` longer than this is cut to it. The Wharf sends at most 24 hours (its
+/// renewal limit, `oceanmail-server` `stations/renew.rs` at `23e0141`).
+pub(super) const MAX_RETRY_AFTER: u64 = 24 * 3600;
+/// The wait after a `429` without `Retry-After`, where the route has no
+/// wait of its own.
+const DEFAULT_RETRY_AFTER: u64 = 3600;
 
 pub(super) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
@@ -397,7 +401,7 @@ impl Answer {
             429 => Err(WharfError::RateLimited {
                 wait: self
                     .retry_after()
-                    .unwrap_or(Duration::from_secs(MAX_RETRY_AFTER)),
+                    .unwrap_or(Duration::from_secs(DEFAULT_RETRY_AFTER)),
             }),
             status @ 400..=499 => Err(WharfError::Refused {
                 status,
@@ -593,7 +597,8 @@ mod tests {
             (None, 3600),
             (Some("30"), 30),
             (Some("0"), 1),
-            (Some("999999"), 3600),
+            (Some("86400"), 86400),
+            (Some("999999"), 86400),
             (Some("Mon, 28 Dec 2026 12:00:00 GMT"), 3600),
         ] {
             match err(answer(429, "{}", header)) {

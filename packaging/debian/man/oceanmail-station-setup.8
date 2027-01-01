@@ -29,6 +29,9 @@ oceanmail-station-setup \- give a Station its Grid name and mail domain
 .B oceanmail-station-setup \-\-suggest-name
 .I BOAT
 .br
+.B oceanmail-station-setup \-\-check-name
+.I NAME
+.br
 .B oceanmail-station-setup \-\-show
 .SH DESCRIPTION
 .B oceanmail-station-setup
@@ -46,7 +49,10 @@ adds a submission listener on the vessel network.
 .TP
 .BI \-\-grid-name " NAME"
 The vessel's call sign, stored in lower case.
-It may hold the characters a\-z, 0\-9 and hyphen, 1 to 32 characters long.
+Only a call sign, such as WDC1234 or WKRP, or an interim name as
+.B \-\-boat-name
+makes is accepted: the Server refuses any other name when the Station
+registers.
 It is the name OCP announces and the call sign the modem uses.
 .TP
 .BI \-\-boat-name " BOAT"
@@ -146,6 +152,12 @@ A second run with a different name is refused unless this is given.
 Print the name
 .B \-\-boat-name
 would choose, and change nothing.
+.TP
+.BI \-\-check-name " NAME"
+Print
+.I NAME
+in lower case if it can be a Station name, or say why not, and change
+nothing.
 .TP
 .B \-\-show
 Print the current settings.
