@@ -20,6 +20,7 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 pub mod account_grants;
+pub mod admin_pin;
 pub mod auth;
 pub mod band2_fairness;
 pub mod capacity_tier;

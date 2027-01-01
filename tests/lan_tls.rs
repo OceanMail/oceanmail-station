@@ -174,6 +174,24 @@ async fn https(
     Ok((status, json))
 }
 
+/// `https` with the administrator PIN (station #876).
+async fn https_pin(
+    s: &Station,
+    ca_pem: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    pin: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let pin = format!("X-OceanMail-Admin-PIN: {pin}\r\n");
+    let (status, raw) = https_extra(s, ca_pem, method, path, Some(token), &pin, body)
+        .await
+        .unwrap();
+    let body = raw.split("\r\n\r\n").nth(1).unwrap();
+    (status, serde_json::from_str(body).unwrap())
+}
+
 /// Status and the whole raw response (headers and body).
 async fn https_raw(
     s: &Station,
@@ -181,6 +199,19 @@ async fn https_raw(
     method: &str,
     path: &str,
     token: Option<&str>,
+    body: Option<Value>,
+) -> Result<(u16, String), String> {
+    https_extra(s, ca_pem, method, path, token, "", body).await
+}
+
+/// `https_raw` with further header lines, each ending in CRLF.
+async fn https_extra(
+    s: &Station,
+    ca_pem: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra: &str,
     body: Option<Value>,
 ) -> Result<(u16, String), String> {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.tls_port))
@@ -201,7 +232,7 @@ async fn https_raw(
         "Content-Type: application/json\r\n"
     };
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{ctype}Content-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{extra}{ctype}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     tls.write_all(req.as_bytes())
@@ -563,16 +594,20 @@ async fn crew_device_on_lan_reaches_no_management_route() {
         assert_eq!(status, 200, "admin reads alice's departure on LAN");
         body
     };
-    let (status, _) = https(
-        &s,
-        &ca,
-        "PUT",
-        "/api/v1/accounts/alice/departure",
-        Some(&admin),
-        Some(json!({"departure_at_unix": now + 30 * 86_400})),
-    )
-    .await
-    .unwrap();
+    // Station #876: a risky action, so the admin device sends the PIN too.
+    const PIN: &str = "482915";
+    oceanmail_station::admin_pin::set_pin(&s.root.join("station.db"), PIN, "test", now).unwrap();
+    let alice = json!({"departure_at_unix": now + 30 * 86_400});
+    let path = "/api/v1/accounts/alice/departure";
+    let (status, refused) = https(&s, &ca, "PUT", path, Some(&admin), Some(alice.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (status, refused),
+        (403, json!({"error": "pin_required"})),
+        "no PIN, no change on LAN"
+    );
+    let (status, _) = https_pin(&s, &ca, "PUT", path, &admin, PIN, Some(alice)).await;
     assert_eq!(status, 200, "admin sets alice's departure on LAN");
     let alice_before = alice_departure().await;
     assert_eq!(
@@ -771,16 +806,8 @@ async fn crew_device_on_lan_reaches_no_management_route() {
     assert_eq!(policy["default_grace_days"], 7, "ADR-015 Q75 default");
     // Admin control for the restore case: bob can be restored, so a
     // restore that wrote before its check would have shown above.
-    let (status, restored) = https(
-        &s,
-        &ca,
-        "POST",
-        "/api/v1/accounts/bob/departure/restore",
-        Some(&admin),
-        None,
-    )
-    .await
-    .unwrap();
+    let path = "/api/v1/accounts/bob/departure/restore";
+    let (status, restored) = https_pin(&s, &ca, "POST", path, &admin, PIN, None).await;
     assert_eq!(status, 200, "admin restores bob on LAN");
     assert_eq!(restored["restored"], true);
     // Station #139: a device reads its own pre-purge warnings on LAN.

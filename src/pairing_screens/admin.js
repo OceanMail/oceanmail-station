@@ -11,6 +11,9 @@ const TOKEN_KEY = "oceanmail-station-device-token";
 const WAITING = "/api/v1/devices/waiting";
 const decideRoute = (id, what) => "/api/v1/devices/" + encodeURIComponent(id) + "/" + what;
 const WAITING_POLL_MS = 10000;
+// The administrator PIN goes with the one request that needs it (station
+// #876). It is never stored, and its field is emptied as it is sent.
+const PIN_HEADER = "X-OceanMail-Admin-PIN";
 
 // What a device may be given, with what each means. The Station names the
 // defaults (default_permissions); they are ticked in advance, and nothing
@@ -84,6 +87,40 @@ function update(card, device) {
     : "It has not asked for any access yet.";
 }
 
+/** A PIN field, in the card only while "Administer the Station" is ticked. */
+function pinField(card, name) {
+  const slot = el("div");
+  const label = el("label", "pin");
+  card.pin = el("input");
+  card.pin.type = "password";
+  card.pin.inputMode = "numeric";
+  card.pin.autocomplete = "off";
+  card.pin.maxLength = 12;
+  card.pin.setAttribute("aria-label", "Administrator PIN, to make " + name + " an administrator");
+  label.append(el("span", "", "Administrator PIN"), card.pin);
+  const admin = card.choices.find((c) => c.permission === "station_admin").box;
+  admin.addEventListener("change", () => {
+    card.pin.value = "";
+    slot.replaceChildren(...(admin.checked ? [label] : []));
+  });
+  return slot;
+}
+
+/** What to tell the administrator when the PIN was the trouble, or null. */
+function pinTrouble(data) {
+  const wait = data && data.retry_after_seconds > 0 ? " Try again in " + timeLeft(data.retry_after_seconds) + " (minutes:seconds)." : "";
+  switch (data && data.error) {
+    case "pin_required":
+      return "This needs the administrator PIN. If this Station has none yet, set it on the Station console: oceanmail-device-pairing set-pin.";
+    case "pin_rejected":
+      return "Wrong PIN." + wait;
+    case "pin_locked":
+      return "Too many wrong PINs." + wait;
+    default:
+      return null;
+  }
+}
+
 function detail(name, value, mono) {
   return [el("dt", "", name), el("dd", mono ? "mono" : "", value)];
 }
@@ -99,7 +136,7 @@ function add(device) {
     ...detail("Removed if not approved by", new Date(device.removed_at_unix * 1000).toLocaleString())
   );
   const boxes = el("fieldset");
-  boxes.append(el("legend", "", "Give " + name), ...card.choices.map((c) => c.label));
+  boxes.append(el("legend", "", "Give " + name), ...card.choices.map((c) => c.label), pinField(card, name));
   card.error = el("p", "error");
   card.error.setAttribute("role", "alert");
   card.approve = button("Approve", () => decide(device, card, "approve"));
@@ -168,10 +205,18 @@ async function decide(device, card, what) {
   card.busy = true;
   card.approve.disabled = card.refuse.disabled = true;
   card.error.textContent = "";
-  const r = await call("POST", decideRoute(device.device_id, what), what === "approve" ? { permissions } : undefined, token());
+  const pin = what === "approve" && permissions.includes("station_admin") ? card.pin.value.trim() : "";
+  card.pin.value = "";
+  const r = await call("POST", decideRoute(device.device_id, what), what === "approve" ? { permissions } : undefined, token(),
+    pin ? { [PIN_HEADER]: pin } : undefined);
   card.busy = false;
   card.approve.disabled = card.refuse.disabled = false;
   if (over) return;
+  const trouble = pinTrouble(r.data);
+  if (trouble) {
+    card.error.textContent = trouble;
+    return;
+  }
   if (r.status === 401 || r.status === 403) return refused(r.status);
   if (r.status !== 200 && r.status !== 404) {
     card.error.textContent = "The Station did not take this (" + (r.status || "no answer") + "). Nothing is confirmed; try again.";

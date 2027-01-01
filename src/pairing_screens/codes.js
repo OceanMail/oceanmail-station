@@ -42,11 +42,11 @@ let clockOffsetMs = 0;
 const stationNow = () => Math.floor((Date.now() + clockOffsetMs) / 1000);
 
 /**
- * One request. `token` is sent only when there is one. Status 0: no answer,
- * or not all of it within ANSWER_MS.
+ * One request. `token` is sent only when there is one, `extra` are further
+ * headers. Status 0: no answer, or not all of it within ANSWER_MS.
  */
-async function call(method, route, body, token) {
-  const headers = { Accept: "application/json" };
+async function call(method, route, body, token, extra) {
+  const headers = { Accept: "application/json", ...extra };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = "Bearer " + token;
   const stop = new AbortController();

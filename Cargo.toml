@@ -11,6 +11,9 @@ default-members = [".", "ocp"]
 
 [dependencies]
 oceanmail-ocp = { path = "ocp" }
+# Station #876: PBKDF2 for the administrator PIN. Already in the tree through
+# rustls; named here at the locked version (ADR-028 rules 2 and 7).
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 axum = "=0.8.9"
 ed25519-dalek = "=3.0.0"
 getrandom = "=0.4.4"

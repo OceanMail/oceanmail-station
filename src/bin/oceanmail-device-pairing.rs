@@ -12,6 +12,15 @@
 //!   oceanmail-device-pairing refuse --device-id ID [--state-db PATH]
 //!   oceanmail-device-pairing list [--state-db PATH]   (devices with key fingerprints)
 //!   oceanmail-device-pairing revoke --device-id ID [--state-db PATH]
+//!   oceanmail-device-pairing set-pin [--state-db PATH]   (reads the PIN from standard input)
+//!   oceanmail-device-pairing clear-pin [--state-db PATH]
+//!   oceanmail-device-pairing pin-status [--state-db PATH]
+//!
+//! The administrator PIN (station #876) is what a paired administrator
+//! device also sends for a risky action. It is set and reset here only.
+//! `set-pin` asks for it twice without showing it, or reads one line when
+//! standard input is not a terminal; it is never an argument, which other
+//! users of the machine could read.
 //!
 //! A code carries no permissions (station #769): the device pairs, asks for
 //! access and waits; `approve` sets its permissions: the pairing defaults
@@ -29,6 +38,7 @@
 //! `approve --device-id ID --permission station_admin`.
 use oceanmail_station::lan_tls::default_tls_dir;
 use oceanmail_station::{
+    admin_pin::{clear_pin, pin_status, set_pin, PIN_MAX_DIGITS, PIN_MIN_DIGITS},
     auth::StationPermission,
     default_state_db_path,
     devices::{
@@ -101,9 +111,72 @@ fn check_db_as(path: &Path, euid: u32) -> Result<(), AnyError> {
 fn usage() -> AnyError {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: oceanmail-device-pairing start | waiting | approve --device-id ID [--permission P]... [--defaults no] | refuse --device-id ID | list | revoke --device-id ID  [--state-db PATH]",
+        "usage: oceanmail-device-pairing start | waiting | approve --device-id ID [--permission P]... [--defaults no] | refuse --device-id ID | list | revoke --device-id ID | set-pin | clear-pin | pin-status  [--state-db PATH]",
     )
     .into()
+}
+
+/// One line from standard input, without showing it when that is a terminal.
+fn read_hidden(prompt: &str) -> io::Result<String> {
+    eprint!("{prompt}");
+    #[cfg(unix)]
+    let _hidden = HiddenInput::start();
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    eprintln!();
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Echo off for the terminal on standard input, back on when dropped.
+/// Ctrl-C is off too meanwhile, so it can't leave the terminal without echo.
+#[cfg(unix)]
+struct HiddenInput(libc::termios);
+
+#[cfg(unix)]
+impl HiddenInput {
+    fn start() -> Option<Self> {
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr fills the struct it is given and is read only
+        // after it reports success; tcsetattr only reads its argument.
+        unsafe {
+            if libc::tcgetattr(libc::STDIN_FILENO, settings.as_mut_ptr()) != 0 {
+                return None;
+            }
+            let before = settings.assume_init();
+            let mut hidden = before;
+            hidden.c_lflag &= !(libc::ECHO | libc::ISIG);
+            (libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &hidden) == 0)
+                .then_some(Self(before))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HiddenInput {
+    fn drop(&mut self) {
+        // SAFETY: self.0 is what tcgetattr returned for this terminal.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.0) };
+    }
+}
+
+fn read_new_pin() -> Result<String, AnyError> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let pin = read_hidden(&format!(
+        "New administrator PIN ({PIN_MIN_DIGITS} to {PIN_MAX_DIGITS} digits): "
+    ))?;
+    if read_hidden("The same PIN again: ")? != pin {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the two PINs differ; nothing was changed",
+        )
+        .into());
+    }
+    Ok(pin)
 }
 
 fn main() -> Result<(), AnyError> {
@@ -215,6 +288,21 @@ fn main() -> Result<(), AnyError> {
             );
             // The running daemon re-reads the device row on every request, so
             // revocation is effective immediately without a restart.
+        }
+        Some("set-pin") if permissions.is_empty() && device_id.is_none() => {
+            set_pin(&db_path, &read_new_pin()?, "station-console", now_unix())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            println!("{}", serde_json::json!({ "pin_set": true }));
+        }
+        Some("clear-pin") if permissions.is_empty() && device_id.is_none() => {
+            let cleared = clear_pin(&db_path, "station-console", now_unix())?;
+            println!("{}", serde_json::json!({ "pin_cleared": cleared }));
+        }
+        Some("pin-status") if permissions.is_empty() && device_id.is_none() => {
+            println!(
+                "{}",
+                serde_json::to_string(&pin_status(&db_path, now_unix())?)?
+            );
         }
         _ => return Err(usage()),
     }

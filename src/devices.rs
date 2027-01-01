@@ -23,6 +23,7 @@
 //!   approves it. Vessel-wide views and `station_admin` only when the admin
 //!   ticks them. The admin can untick a default then or later.
 
+use crate::admin_pin::{check_pin, risky_admin, PinError};
 use crate::auth::{private_response, AuthError, LabAuth, RequestContext, StationPermission};
 use crate::pairing_pake as pake;
 use axum::{
@@ -1141,6 +1142,9 @@ pub struct DeviceRegistry {
     station_id: String,
     limits: PairingLimits,
     ephemeral: Arc<Mutex<Ephemeral>>,
+    /// Held while one administrator PIN is checked and counted (station
+    /// #876). Both listeners share this registry, so they share the lock.
+    pin_check: Arc<Mutex<()>>,
 }
 
 /// The signed message: domain || station_id || 0 || device_id || 0 || challenge.
@@ -1162,7 +1166,20 @@ impl DeviceRegistry {
             station_id,
             limits: PairingLimits::default(),
             ephemeral: Arc::new(Mutex::new(Ephemeral::default())),
+            pin_check: Arc::new(Mutex::new(())),
         })
+    }
+
+    /// [`check_pin`], one at a time. Blocks for as long as the hash takes.
+    pub(crate) fn check_admin_pin(
+        &self,
+        pin: Option<&str>,
+        device_id: &str,
+        actor: &str,
+        now: i64,
+    ) -> Result<(), PinError> {
+        let _one = self.pin_check.lock().unwrap_or_else(|e| e.into_inner());
+        check_pin(&self.db_path, pin, device_id, actor, now)
     }
 
     pub fn with_limits(mut self, limits: PairingLimits) -> Self {
@@ -2006,14 +2023,15 @@ struct ApproveBody {
     permissions: Option<Vec<StationPermission>>,
 }
 
+/// A risky action: a paired device also sends the administrator PIN.
 async fn permissions(
     State(state): State<DeviceApiState>,
     ApiPath(device_id): ApiPath<String>,
     headers: HeaderMap,
     Json(body): Json<PermissionsBody>,
 ) -> Response {
-    let actor = match admin(&state, &headers) {
-        Ok(actor) => actor,
+    let actor = match risky_admin(&state.auth, &headers, crate::now_unix).await {
+        Ok((context, _)) => context.actor(),
         Err(err) => return err.into_response(),
     };
     match set_device_permissions(
@@ -2045,13 +2063,21 @@ async fn approve(
     headers: HeaderMap,
     Json(body): Json<ApproveBody>,
 ) -> Response {
-    let actor = match admin(&state, &headers) {
-        Ok(actor) => actor,
-        Err(err) => return err.into_response(),
-    };
     let permissions = body
         .permissions
         .unwrap_or_else(|| DEFAULT_PAIRING_PERMISSIONS.to_vec());
+    // A new administrator is a risky action: it needs the PIN.
+    let actor = if permissions.contains(&StationPermission::StationAdmin) {
+        match risky_admin(&state.auth, &headers, crate::now_unix).await {
+            Ok((context, _)) => context.actor(),
+            Err(err) => return err.into_response(),
+        }
+    } else {
+        match admin(&state, &headers) {
+            Ok(actor) => actor,
+            Err(err) => return err.into_response(),
+        }
+    };
     match approve_device(
         &state.db_path,
         &device_id,

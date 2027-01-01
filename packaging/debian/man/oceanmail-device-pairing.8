@@ -35,6 +35,11 @@ oceanmail-device-pairing \- pair, approve, list and revoke crew devices from the
 .I ID
 .RB [ \-\-state-db
 .IR PATH ]
+.br
+.B oceanmail-device-pairing set-pin
+.RB | " clear-pin " | " pin-status"
+.RB [ \-\-state-db
+.IR PATH ]
 .SH DESCRIPTION
 .B oceanmail-device-pairing
 is the Station console tool for pairing crew devices.
@@ -127,6 +132,24 @@ Revoke the device named by
 .BR \-\-device-id .
 The running Station re-reads the device on every request, so revocation
 takes effect at once, without a restart.
+.TP
+.B set-pin
+Set the administrator PIN, or replace it: 6 to 12 digits, not one digit
+repeated and not a run such as 123456.
+A paired administrator device must send it to change a pairing's
+permissions, make a new administrator or remove a person; until it is set,
+the Station refuses those from any device.
+It is asked for twice without being shown, or read as one line when standard
+input is not a terminal.
+It is never an argument, which other users could read.
+This also ends a wait after too many wrong PINs.
+.TP
+.B clear-pin
+Remove the administrator PIN.
+.TP
+.B pin-status
+Print whether a PIN is set and since when, the number of wrong ones in a
+row, and the seconds left of a wait.
 .SH OPTIONS
 .TP
 .BI \-\-permission " P"

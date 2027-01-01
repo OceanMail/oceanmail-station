@@ -121,11 +121,26 @@ fn request(
     token: Option<&str>,
     body: Option<Value>,
 ) -> Option<(u16, Value)> {
+    request_pin(station, method, path, token, None, body)
+}
+
+/// `request` with an administrator PIN (station #876).
+fn request_pin(
+    station: &Station,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    pin: Option<&str>,
+    body: Option<Value>,
+) -> Option<(u16, Value)> {
     let mut stream = TcpStream::connect(("127.0.0.1", station.port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     let auth = token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let pin = pin
+        .map(|p| format!("X-OceanMail-Admin-PIN: {p}\r\n"))
         .unwrap_or_default();
     let content = if body.is_empty() {
         String::new()
@@ -134,7 +149,7 @@ fn request(
     };
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{content}Content-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{pin}{content}Content-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .ok()?;
@@ -1302,4 +1317,244 @@ fn default_account_grant_reaches_the_approval_api() {
     for (call, status, answer) in calls(&narrow) {
         assert_eq!(status, 403, "{call}: {answer}");
     }
+}
+
+/// `set-pin` with the PIN on standard input.
+fn console_set_pin(station: &Station, pin: &str) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oceanmail-device-pairing"))
+        .args(["set-pin", "--state-db"])
+        .arg(db(&station.root))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(format!("{pin}\n").as_bytes()).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+/// Station #876: a paired administrator device also sends the PIN, on the
+/// request itself, for each risky action.
+#[test]
+fn risky_admin_actions_from_a_device_need_the_pin() {
+    let s = start();
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let paired = |seed: u8, label: &str| {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let code = console(&s, &["start"]);
+        let (status, device) = pair(&s, code["code"].as_str().unwrap(), &key, label);
+        assert_eq!(status, 201, "{device}");
+        (device["device_id"].as_str().unwrap().to_string(), key)
+    };
+    let (admin_id, admin_key) = paired(50, "Skipper");
+    approve(&s, &admin_id, &["station_admin"]);
+    let admin = login(&s, &admin_id, &admin_key, &station_id).unwrap();
+    let (crew_id, crew_key) = paired(51, "Crew");
+    approve(&s, &crew_id, &["station_status_read"]);
+    let crew = login(&s, &crew_id, &crew_key, &station_id).unwrap();
+    let (mate_id, _) = paired(52, "Mate");
+
+    let leaves = json!({"departure_at_unix": oceanmail_station::now_unix() + 30 * 86_400});
+    let permissions = format!("/api/v1/devices/{crew_id}/permissions");
+    let approval = format!("/api/v1/devices/{mate_id}/approve");
+    let departure = "/api/v1/accounts/alice/departure";
+    // In the order they succeed below: alice leaves, then is taken back.
+    let risky: Vec<(&str, &str, Option<Value>, u16)> = vec![
+        ("PUT", &permissions, Some(json!({"permissions": []})), 200),
+        (
+            "POST",
+            &approval,
+            Some(json!({"permissions": ["station_admin"]})),
+            200,
+        ),
+        (
+            "PUT",
+            "/api/v1/accounts/departure-policy",
+            Some(json!({"default_grace_days": 60})),
+            200,
+        ),
+        ("PUT", departure, Some(leaves), 200),
+        // Alice has not left yet, so the action itself says no.
+        (
+            "POST",
+            "/api/v1/accounts/alice/departure/restore",
+            None,
+            409,
+        ),
+        ("DELETE", departure, None, 200),
+    ];
+    let refused_all = |token: &str, pin: Option<&str>, expected: &str| {
+        for (method, path, body, _) in &risky {
+            let (status, answer) =
+                request_pin(&s, method, path, Some(token), pin, body.clone()).unwrap();
+            assert_eq!(status, 403, "{method} {path}: {answer}");
+            assert_eq!(answer["error"], expected, "{method} {path}");
+        }
+    };
+    let state = || {
+        let get = |path: &str| request(&s, "GET", path, Some(&admin), None).unwrap();
+        [
+            get("/api/v1/devices"),
+            get("/api/v1/accounts/departure-policy"),
+            get(departure),
+        ]
+    };
+    let before = state();
+
+    // No PIN set: refused with or without one.
+    refused_all(&admin, None, "pin_required");
+    refused_all(&admin, Some("482915"), "pin_required");
+
+    // Set on the console only, and never an easy one.
+    let out = console_set_pin(&s, "123456");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("too easy to guess"));
+    assert_eq!(console(&s, &["pin-status"])["pin_set"], false);
+    let out = console_set_pin(&s, "482915");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(console(&s, &["pin-status"])["pin_set"], true);
+
+    refused_all(&admin, None, "pin_required");
+    // A device without station_admin is refused before its PIN is looked at,
+    // right or wrong, and uses up no guess.
+    refused_all(&crew, Some("482915"), "forbidden");
+    refused_all(&crew, Some("000001"), "forbidden");
+    assert_eq!(console(&s, &["pin-status"])["wrong_pins_in_a_row"], 0);
+    let wrong = request_pin(
+        &s,
+        "PUT",
+        &permissions,
+        Some(&admin),
+        Some("482916"),
+        Some(json!({"permissions": []})),
+    )
+    .unwrap();
+    assert_eq!(
+        wrong,
+        (
+            403,
+            json!({"error": "pin_rejected", "retry_after_seconds": 0})
+        )
+    );
+    assert_eq!(state(), before, "no refusal changed anything");
+
+    // Approving a device without administration is not risky, and neither is
+    // taking a lost one's access away.
+    let (spare_id, _) = paired(53, "Spare");
+    for (path, body) in [
+        (
+            format!("/api/v1/devices/{spare_id}/approve"),
+            Some(json!({})),
+        ),
+        (format!("/api/v1/devices/{spare_id}/revoke"), None),
+    ] {
+        let (status, answer) = request(&s, "POST", &path, Some(&admin), body).unwrap();
+        assert_eq!(status, 200, "{path}: {answer}");
+    }
+
+    // With the PIN each one is done, and the PIN opens nothing for the
+    // request after it.
+    for (method, path, body, expected) in &risky {
+        let (status, answer) =
+            request_pin(&s, method, path, Some(&admin), Some("482915"), body.clone()).unwrap();
+        assert_eq!(status, *expected, "{method} {path}: {answer}");
+        let (status, answer) = request(&s, method, path, Some(&admin), body.clone()).unwrap();
+        assert_eq!(
+            (status, &answer["error"]),
+            (403, &json!("pin_required")),
+            "{method} {path}"
+        );
+    }
+
+    // A removed pairing gets nowhere, even with the right PIN.
+    console(&s, &["revoke", "--device-id", &admin_id]);
+    for (method, path, body, _) in &risky {
+        let (status, _) =
+            request_pin(&s, method, path, Some(&admin), Some("482915"), body.clone()).unwrap();
+        assert_eq!(status, 401, "{method} {path}");
+    }
+
+    // The PIN is nowhere in the database.
+    for file in ["station.db", "station.db-wal"] {
+        let blob = std::fs::read(s.root.join(file)).unwrap_or_default();
+        assert!(!blob.windows(6).any(|w| w == b"482915"), "{file}");
+    }
+}
+
+/// Station #876: wrong PINs are counted for the Station, whichever device
+/// sends them, and only the console clears a wait early.
+#[test]
+fn wrong_pins_lock_every_device_until_the_console_resets_the_pin() {
+    let s = start();
+    let station_id = request(&s, "GET", "/api/v1/health", None, None).unwrap().1["station_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let admins: Vec<(String, String)> = [60u8, 61]
+        .into_iter()
+        .map(|seed| {
+            let key = SigningKey::from_bytes(&[seed; 32]);
+            let code = console(&s, &["start"]);
+            let (_, device) = pair(&s, code["code"].as_str().unwrap(), &key, "Admin");
+            let id = device["device_id"].as_str().unwrap().to_string();
+            approve(&s, &id, &["station_admin"]);
+            let token = login(&s, &id, &key, &station_id).unwrap();
+            (id, token)
+        })
+        .collect();
+    assert!(console_set_pin(&s, "482915").status.success());
+    let attempt = |who: usize, pin: &str| {
+        request_pin(
+            &s,
+            "PUT",
+            "/api/v1/accounts/departure-policy",
+            Some(&admins[who].1),
+            Some(pin),
+            Some(json!({"default_grace_days": 30})),
+        )
+        .unwrap()
+    };
+    for n in 0..5 {
+        let (status, answer) = attempt(n % 2, "111119");
+        assert_eq!((status, &answer["error"]), (403, &json!("pin_rejected")));
+        let wait = if n == 4 { 60 } else { 0 };
+        assert_eq!(answer["retry_after_seconds"], wait, "wrong PIN {}", n + 1);
+    }
+    for who in [0, 1] {
+        let (status, answer) = attempt(who, "482915");
+        assert_eq!((status, &answer["error"]), (429, &json!("pin_locked")));
+        let left = answer["retry_after_seconds"].as_i64().unwrap();
+        assert!((1..=60).contains(&left), "{left}");
+    }
+    // Each wrong PIN is on record with the device that sent it.
+    let conn = rusqlite::Connection::open(db(&s.root)).unwrap();
+    for (who, expected) in [(0, 3), (1, 2)] {
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM device_events \
+                 WHERE event_type = 'admin_pin_rejected' AND device_id = ?1",
+                [&admins[who].0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, expected, "device {who}");
+    }
+
+    // Reset on the console: the new PIN works at once, the old one doesn't.
+    assert!(console_set_pin(&s, "739204").status.success());
+    assert_eq!(attempt(1, "482915").1["error"], "pin_rejected");
+    assert_eq!(attempt(0, "739204").0, 200);
+    assert_eq!(console(&s, &["pin-status"])["wrong_pins_in_a_row"], 0);
+    // Cleared: back to refusing every risky action.
+    assert_eq!(console(&s, &["clear-pin"])["pin_cleared"], true);
+    assert_eq!(attempt(0, "739204").1["error"], "pin_required");
 }
