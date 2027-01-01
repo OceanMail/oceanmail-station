@@ -28,6 +28,11 @@
 # Lab mode, for a laboratory Station only: 1 lets OCP_PEER_AUTH be off or
 # prefer. Never set it on a Station that carries real mail.
 #OCEANMAIL_LAB_MODE=1
+# Relay lock (station #868, ADR-031): on means mail this Station carries
+# for another one waits for a tap before it goes by radio while nobody is
+# aboard (Unattended); this boat's own mail never waits. on or off; unset
+# is on, or off with OCEANMAIL_LAB_MODE=1. Anything else stops the start.
+#OCEANMAIL_RELAY_LOCK=on
 # Largest item, in bytes as queued (the unit of --max-item-bytes), that the
 # Postfix ocp transport (oceanmail-ocp enqueue) queues for a peer: the radio
 # maximum. A larger message is Internet-only: it bounces to its sender here
