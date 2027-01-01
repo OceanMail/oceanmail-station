@@ -16,7 +16,9 @@ Layering (systemd.unit(5), "Drop-in"; src/shared/dropin.c): on each unit
 path in turn (/etc, /run, /usr/local/lib, /usr/lib, /lib), the directories
 NAME.service.d and then each dash prefix of NAME ("oceanmail-.service.d");
 after all of those, "service.d" on each unit path. The path comes first, so
-/etc/.../oceanmail-.service.d/x.conf hides /usr/lib/.../NAME.service.d/x.conf.
+/etc/.../oceanmail-.service.d/x.conf hides /usr/lib/.../NAME.service.d/x.conf
+(as systemd loads a unit by name; "systemd-analyze verify /path/to/unit"
+puts that file's directory first on the unit path, so it can differ).
 The first file of each name in that order is the one used (an empty file or
 a link to /dev/null hides the rest); the files left apply after the unit
 itself, in file name order. An empty ExecStart=, Environment= or
@@ -81,6 +83,10 @@ def service_settings(path):
     # A continuation on the last line still ends there, as in systemd's
     # parser: the extra empty line closes it.
     for raw in [*path.read_text().splitlines(), ""]:
+        # Inside a continuation systemd skips comment lines and keeps
+        # joining (config_parse() in src/shared/conf-parser.c).
+        if held and raw.strip()[:1] in ("#", ";"):
+            continue
         line = held + raw.strip()
         held = ""
         if not line or line[0] in "#;":

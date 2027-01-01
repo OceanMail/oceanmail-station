@@ -203,10 +203,17 @@ OCP_EFFECTIVE="$(env -i bash -c '
     n=$1; shift
     set -a
     for ((i = 0; i < n; i++)); do export "$1"; shift; done
+    shopt -s nullglob
     for f in "$@"; do
-        f=${f#-}
-        [ -f "$f" ] || continue
-        . "$f"
+        # systemd expands a wildcard EnvironmentFile= to its matches, in
+        # sorted order. An empty IFS keeps a path whole while it expands.
+        IFS=
+        m=(${f#-})
+        unset IFS
+        for g in "${m[@]}"; do
+            [ -f "$g" ] || continue
+            . "$g"
+        done
     done
     [ -z "${OCEANMAIL_LAB_MODE+x}" ] || { echo "OCEANMAIL_LAB_MODE is set" >&2; exit 1; }
     printf "%s %s\n" "--peer-auth $OCP_PEER_AUTH" "$OCP_OPTS"' _ \
