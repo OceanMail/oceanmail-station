@@ -833,9 +833,13 @@ fn load_trail(
             .filter(|item| queue.owns(item.enqueued_at_unix))
             .collect()
     });
-    // No recorder writes the identity table now, so the Message-ID comes
-    // from the message's own OCP copies.
-    let message_id = recorded_message_id.or_else(|| {
+    // No recorder writes the identity table now, so the Message-ID shown
+    // comes from the message's own OCP copies. It is not a join key:
+    // Message-IDs are chosen by senders and need not be unique, so a
+    // derived one could join another message's custody to this trail. Only
+    // a recorded Message-ID joins; otherwise the queue id (and fingerprint)
+    // does, as before.
+    let message_id = recorded_message_id.clone().or_else(|| {
         let waiting_ids: Vec<String> = waiting_items
             .iter()
             .flatten()
@@ -850,7 +854,7 @@ fn load_trail(
         )
     });
     let key = OcpKey {
-        message_id: message_id.as_deref().unwrap_or(""),
+        message_id: recorded_message_id.as_deref().unwrap_or(""),
         queue: Some(queue),
         account_scoped,
     };
@@ -858,7 +862,7 @@ fn load_trail(
     let facts = SentFacts {
         submitted_at_unix: arrival,
         waiting_for_link: waiting_items.map(|items| !items.is_empty()),
-        next_hop_answer: next_hop_answer(&ocp_matches, key.message_id),
+        next_hop_answer: next_hop_answer(&ocp_matches, message_id.as_deref().unwrap_or("")),
     };
     let mut steps = Vec::with_capacity(SPECS.len());
     for spec in SPECS {
@@ -3030,6 +3034,41 @@ mod tests {
             let (recorded, records) = received(&[rec("ee55", extra.clone())]);
             assert!(!recorded && records.is_empty(), "{extra}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// PR #891 (Cally's M1): a Message-ID learned from the message's own
+    /// copies is shown, but joins nothing. The copy is joined by its queue
+    /// id, and another message's record with the same Message-ID, but
+    /// another queue id and fingerprint, stays out of this trail.
+    #[test]
+    fn a_carried_message_id_is_shown_but_joins_nothing() {
+        let (root, db) = temp_db();
+        let dir = spool_dir(&root);
+        let at = 1_700_000_000_i64; // insert_job's arrival time, queue id ABC123
+        let connection = Connection::open(&db).unwrap();
+        full_schema(&connection);
+        insert_job(&connection, 0);
+        let rec = |fp: &str, queue_id: &str| {
+            json!({"peer": "stationb", "name": "q", "fp": fp, "status": 0,
+                   "ts": (at + 600) as f64, "queue_id": queue_id,
+                   "enqueued_at_unix": at + 10, "message_id": "<m@x.test>"})
+            .to_string()
+        };
+        write_lines(
+            &dir,
+            "custody-received.jsonl",
+            &[rec("ee55", "ABC123"), rec("ff66", "XYZ789")],
+        );
+        let trail = load_evidence_trail_with_ocp(&connection, OBS, &scan_ocp_spool(&dir))
+            .unwrap()
+            .unwrap();
+        assert_eq!(trail.message_id.as_deref(), Some("<m@x.test>"));
+        let step = step(&trail, "ocp_custody_received_by_next_hop");
+        assert!(step.recorded);
+        assert_eq!(step.records.len(), 1, "{:?}", step.records);
+        assert_eq!(step.records[0]["fp"], "ee55");
+        assert_eq!(step.records[0]["joined_by"], "queue_id");
         let _ = fs::remove_dir_all(&root);
     }
 
