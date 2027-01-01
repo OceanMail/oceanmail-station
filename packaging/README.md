@@ -90,6 +90,9 @@ lowercase per ADR-011; OCP's call sign), sets Postfix to deliver
 the Station's own domain locally, listen on 127.0.0.1 only and route other
 domains through `transport_maps`. The Grid name is fixed after setup; a
 second run with another name is refused without `--force`.
+A name must be a call sign (`WDC1234`, `WKRP`) or an interim name as below;
+setup refuses any other, such as `boat1`, because the Server refuses it when
+the Station registers. `--check-name NAME` checks one and changes nothing.
 Vessels with no call sign use `--boat-name "Sea Witch"`, which draws the ADR-011 interim name (`seawitch-` plus 4 voice-friendly characters); `--suggest-name` prints one without changing anything.
 
 `oceanmail-peer add` creates the peer's OCP queue

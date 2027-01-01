@@ -270,6 +270,39 @@ fn a_forged_shard_before_a_restart_still_costs_only_one_set() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Station #882: a key given up on its first failed set (repair window
+/// 0, so no second set can form) has its file removed at once, and the
+/// next pass is stored and rebuilt from the start.
+#[test]
+fn a_key_given_up_early_has_its_file_removed() {
+    let dir = temp_dir("fecstore-gaveup");
+    let data = item(64, 7);
+    let enc = Encoder::new(&data, 2, 64).unwrap();
+    assert_eq!((enc.k(), repair_window(enc.k(), 2, 64)), (32, 0));
+    let mut originals = enc.original_frames();
+    originals[3][14] ^= 1;
+    originals[3] = reseal(originals[3].clone());
+    let cfg = ShardStoreConfig {
+        cap: 64,
+        ..ShardStoreConfig::default()
+    };
+    let mut sink = Sink::default();
+    let mut store = open(&dir, cfg, NOW, &mut sink);
+    let mut last = Ingest::Duplicate;
+    for f in &originals {
+        last = take(&mut store, f, NOW, &mut sink);
+    }
+    assert_eq!(last, Ingest::GaveUp);
+    assert!(listing(&dir).is_empty());
+    for f in &enc.original_frames() {
+        last = take(&mut store, f, NOW, &mut sink);
+    }
+    assert!(matches!(last, Ingest::Complete(_)), "{last:?}");
+    assert_eq!(sink.0[0].data, data);
+    assert!(listing(&dir).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn partial_items_expire_after_the_ttl() {
     // AC3, with a one-hour ttl to keep the numbers small.

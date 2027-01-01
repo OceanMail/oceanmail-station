@@ -419,7 +419,7 @@ keys a radio: radio units stay idle without `/etc/oceanmail/radio.configured`.
 
    ```sh
    sudo sh oceanmail-station-installer-VERSION-ARCH.run --yes \
-       --grid-name LABSTATION --mail-domain lab.invalid
+       --grid-name KL7LAB --mail-domain lab.invalid
    ```
 
 2. Create a laboratory operator token (six hours) for the service user:

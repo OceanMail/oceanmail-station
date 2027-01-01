@@ -16,7 +16,8 @@ is lost without a word. Each message is kept under MESSAGE_MAX characters.
 
 Reads the same files as summarize.py: `*.json` in RESULTS_DIR with schema
 oceanmail-s0-result-1 (arms) or oceanmail-s0-calls-1 (call-cost and
-contention). Other files are skipped. With no rows at all it says so in one
+contention), and oceanmail-s0-preempt-1 (arm_preempt.py, station #690).
+Other files are skipped. With no rows at all it says so in one
 notice. All numbers are SIMULATOR results. Always exits 0: annotations
 report, they never fail a job.
 """
@@ -28,6 +29,7 @@ import sys
 
 RESULT_SCHEMA = "oceanmail-s0-result-1"
 CALLS_SCHEMA = "oceanmail-s0-calls-1"
+PREEMPT_SCHEMA = "oceanmail-s0-preempt-1"
 MESSAGE_MAX = 900
 TITLE_MAX = 120
 
@@ -53,12 +55,14 @@ def pct(x):
 
 
 def late_blocks(r):
-    if r.get("schema") == CALLS_SCHEMA and r.get("late_blocks") is not None:
+    if r.get("schema") in (CALLS_SCHEMA, PREEMPT_SCHEMA) and r.get("late_blocks") is not None:
         return r["late_blocks"]
     return (r.get("sim_final") or {}).get("late_blocks")
 
 
 def scenario(r):
+    if r.get("schema") == PREEMPT_SCHEMA:
+        return "preempt %s v%s" % (r.get("profile", "?"), r.get("max_version", "?"))
     if r.get("schema") == CALLS_SCHEMA:
         if r.get("scenario") == "contention":
             return "contention b%s %s bo%s" % (
@@ -83,7 +87,13 @@ def row_message(r):
     late = "late_blocks %s" % ("–" if lb is None else lb)
     if lb:
         late += " (discarded, SIM-5)"
-    if r.get("schema") == CALLS_SCHEMA:
+    if r.get("schema") == PREEMPT_SCHEMA:
+        parts = ["end %s in %s" % (r.get("end", "–"), r.get("phase") or "–"),
+                 "claim to DISCONNECTED %s s" % num(r.get("claim_to_disconnected_s")),
+                 "Mercury buffer at claim %s B" % r.get("mercury_buffer_at_claim", "–"),
+                 "resume: %s" % r.get("resume", "–"),
+                 "deliveries %s" % r.get("deliveries", "–")]
+    elif r.get("schema") == CALLS_SCHEMA:
         if r.get("scenario") == "contention":
             parts = ["completed %s of %s in window" % (r.get("completed_sessions_in_window", "–"), r.get("boats", "–")),
                      "airtime %s s" % num(r.get("airtime_total_s")),
@@ -117,7 +127,7 @@ def load_rows(results_dir):
         except (OSError, ValueError) as e:
             print("annotate: skipping %s: %s" % (path, e), file=sys.stderr)
             continue
-        if not isinstance(r, dict) or r.get("schema") not in (RESULT_SCHEMA, CALLS_SCHEMA):
+        if not isinstance(r, dict) or r.get("schema") not in (RESULT_SCHEMA, CALLS_SCHEMA, PREEMPT_SCHEMA):
             continue
         rows.append(r)
     rows.sort(key=lambda r: (scenario(r), r.get("seed") or 0, r.get("run_id") or ""))

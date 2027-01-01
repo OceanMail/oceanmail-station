@@ -1,6 +1,6 @@
 .TH OCEANMAIL-STATION-WHARF 8 "December 2026" "OceanMail Station" "System Administration"
 .SH NAME
-oceanmail-station-wharf \- register this Station with the Wharf and renew its certificate
+oceanmail-station-wharf \- register with the Wharf, renew the certificate, fetch Station keys
 .SH SYNOPSIS
 .B oceanmail-station-wharf register
 .B \-\-url
@@ -20,10 +20,19 @@ oceanmail-station-wharf \- register this Station with the Wharf and renew its ce
 .B oceanmail-station-wharf renew
 .RB [ \-\-state-file
 .IR PATH ]
+.br
+.B oceanmail-station-wharf keys
+.B \-\-directory-key
+.I KEY
+.RB [ \-\-state-db
+.IR PATH ]
+.RB [ \-\-state-file
+.IR PATH ]
 .SH DESCRIPTION
 The Wharf is the part of the OceanMail Server that talks to Stations.
 .B oceanmail-station-wharf
-gets this Station a certificate that the Wharf accepts, and renews it.
+gets this Station a certificate that the Wharf accepts, renews it, and
+fetches the keys of other Stations.
 .PP
 Each command asks the Wharf once and prints one line of JSON.
 Nothing runs in the background: the Station service does not use the
@@ -71,13 +80,26 @@ The Wharf allows it in the last 90 days of the current certificate; before
 that, the command says from when.
 An expired or revoked certificate cannot be renewed: use
 .BR "register \-\-replace" .
+.TP
+.B keys
+Fetch the Server's key directory, check each record against the directory
+key, and keep the newest one of each Station in the Station database.
+The line printed names the Stations with a new record
+.RB ( changed )
+and those with two different records of the same number
+.RB ( conflicts ),
+whose key is not used: tell the Wharf's operator.
+Records with a wrong signature are refused and counted
+.RB ( refused ).
+Nothing on the Station uses these keys yet.
 .SH OPTIONS
 .TP
 .BI \-\-url " https://HOST[:PORT]"
 The Wharf's Station listener (port 443 unless given).
 .TP
 .BI \-\-call-sign " NAME"
-This Station's name.
+This Station's name: its call sign, or the interim name setup drew.
+Any other name is refused before the Wharf is asked.
 .TP
 .BI \-\-ca-sha256 " HEX"
 The SHA-256 fingerprint of the Server's Station CA, from the Wharf's
@@ -88,6 +110,17 @@ A Wharf that cannot prove this CA is refused.
 .B \-\-replace
 Register although a request is waiting or a certificate is held.
 A certificate already held stays in use until the new request is approved.
+.TP
+.BI \-\-directory-key " KEY"
+The public key of the key directory, from the Wharf's operator over
+another channel, like the CA fingerprint.
+.TP
+.BI \-\-state-db " PATH"
+The Station database, by default
+.B OCEANMAIL_STATE_DB
+or
+.IR /var/lib/oceanmail-station/station.db .
+It must exist.
 .TP
 .BI \-\-state-file " PATH"
 Where the keys and the certificate are kept.
