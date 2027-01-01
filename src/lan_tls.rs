@@ -49,7 +49,7 @@ pub struct TlsMaterial {
     /// constraints and can vouch for any name.
     pub ca_name_constrained: bool,
     /// Set when the CA was made for another DNS name than the Station has
-    /// now: what that means and what to do ([`other_name_advice`]).
+    /// now: what that means and what to do.
     pub ca_name_note: Option<String>,
 }
 
