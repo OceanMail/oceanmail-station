@@ -214,7 +214,7 @@ use oceanmail_station::ocp_session_usage::{
     Direction, Moved, Preempted, SessionUsage, SessionUsageLog, Side as UsageSide,
 };
 use oceanmail_station::ocp_throughput::{sample_of_call, MeasuredRates, Rate};
-use oceanmail_station::relay_lock::{self, Lock, RelayStore, Staffing};
+use oceanmail_station::relay_lock::{self, Clock, Lock, RelayStore, Staffing};
 use oceanmail_station::station_policy::StationPolicy;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -793,9 +793,53 @@ fn relay_lock_setting(value: Option<std::ffi::OsString>, lab: bool) -> Result<Lo
     }
 }
 
+impl RelayGate {
+    /// Whether the Station may use its radio of its own accord now (station
+    /// #878, ADR-031 decision 7): call a peer with no mail of ours for it,
+    /// take what a peer offers, and answer calls. And for how long, when a
+    /// tap or Attended opens it. Fail-closed, as [`RelayCheck::open`].
+    fn radio(&self) -> (bool, Option<Duration>) {
+        if self.lock == Lock::Off {
+            return (true, None);
+        }
+        let Some(db) = &self.db else {
+            return (false, None);
+        };
+        let opening =
+            Clock::now().and_then(|clock| RelayStore::open(db).and_then(|s| s.opening(&clock)));
+        match opening {
+            Ok(o) => (
+                relay_lock::radio_open(self.lock, o.staffing(), o.tap.is_some()),
+                o.left(),
+            ),
+            Err(e) => {
+                log(
+                    "station",
+                    &format!("relay lock: {}: {e}; locked", db.display()),
+                );
+                (false, None)
+            }
+        }
+    }
+
+    /// Run `f` on the Station database when the lock is on. A failure is
+    /// logged: what reads it later fails closed.
+    fn with_store(
+        &self,
+        what: &str,
+        f: impl FnOnce(&mut RelayStore) -> Result<(), relay_lock::StoreError>,
+    ) {
+        if let Some(db) = &self.db {
+            if let Err(e) = RelayStore::open(db).and_then(|mut s| f(&mut s)) {
+                log("station", &format!("relay lock: {what}: {e}"));
+            }
+        }
+    }
+}
+
 /// The relay lock for one look at a queue (station #868, ADR-031), when
-/// it can hold anything: `None` when the lock is off or someone is aboard
-/// (every item goes). Fail-closed: no Station database, one that can't be
+/// it can hold anything: `None` when the lock is off, someone is aboard or
+/// a timed tap is active (every item goes). Fail-closed: no Station database, one that can't be
 /// opened, or a staffing setting that can't be read count as Unattended.
 struct RelayCheck {
     lock: Lock,
@@ -813,15 +857,18 @@ impl RelayCheck {
                 .map_err(|e| log("station", &format!("relay lock: {}: {e}", db.display())))
                 .ok()
         });
-        let staffing = match store.as_ref().map(RelayStore::staffing) {
-            Some(Ok(s)) => s,
+        let opening = store
+            .as_ref()
+            .map(|s| Clock::now().and_then(|clock| s.opening(&clock)));
+        let (staffing, unlocked) = match opening {
+            Some(Ok(o)) => (o.staffing(), o.tap.is_some()),
             Some(Err(e)) => {
                 log("station", &format!("relay lock: staffing: {e}; unattended"));
-                Staffing::Unattended
+                (Staffing::Unattended, false)
             }
-            None => Staffing::Unattended,
+            None => (Staffing::Unattended, false),
         };
-        if relay_lock::may_relay(gate.lock, staffing, relay_lock::Path::Radio, false) {
+        if relay_lock::radio_open(gate.lock, staffing, unlocked) {
             return None;
         }
         Some(RelayCheck {
@@ -5003,14 +5050,16 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     log(
         "station",
         &match (spool.relay.lock, &spool.relay.db) {
-            (Lock::Off, _) => "relay lock: off: carried mail goes by radio without a tap".into(),
+            (Lock::Off, _) => "relay lock: off: the radio works without a tap".into(),
             (Lock::On, Some(db)) => format!(
-                "relay lock: on ({}): while nobody is aboard, carried mail waits for a tap \
-                 before it goes by radio",
+                "relay lock: on ({}): while nobody is aboard and no tap is active, only mail \
+                 sent from aboard and tapped items go by radio, no call is answered and no \
+                 mail is received by radio",
                 db.display()
             ),
             (Lock::On, None) => "relay lock: on, but no --state-db: nobody can be aboard and \
-                                 nothing can be tapped, so carried mail never goes by radio"
+                                 nothing can be tapped, so only mail sent from aboard goes by \
+                                 radio and none is received"
                 .into(),
         },
     );
@@ -5035,6 +5084,10 @@ async fn do_station(a: &Args) -> Result<u8, String> {
         "station",
         &format!("inbound limits (0 = off): {:?}", spool.limits),
     );
+    let lock = spool.relay.lock;
+    spool
+        .relay
+        .with_store("noting the lock", |s| s.note_lock(lock, unix_now_s()));
     let mycall = a.req("mycall")?.to_string();
     let port: u16 = a.num("tnc-port", 0)?;
     if port == 0 {
@@ -5108,12 +5161,21 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     let mut backoff = Duration::from_secs(1);
     // Station #688: a held radio claim is logged once per hold.
     let mut claim_noted = false;
+    // Station #878: whether the radio was open, as last logged, and when the
+    // time used of a tap or Attended was last saved.
+    let mut radio_noted: Option<bool> = None;
+    let mut used_saved: Option<Instant> = None;
+    // A tap is noticed within this, however long the poll is.
+    const RADIO_CHECK: Duration = Duration::from_secs(5);
     'tnc: loop {
         if stop.reason().is_some() {
             break 'tnc;
         }
         let opened = tokio::select! {
-            r = tnc::StationTnc::open(port, &mycall) => r,
+            r = tnc::StationTnc::open_with(port, &mycall, {
+                let gate = spool.relay.clone();
+                Box::new(move || gate.radio().0)
+            }) => r,
             _ = stop.requested() => break 'tnc,
         };
         let mut t = match opened {
@@ -5139,9 +5201,52 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                 continue;
             }
         };
+        let mut idle_at = Instant::now() + poll;
         'session: loop {
+            // Station #878: answer calls only while the radio is open. The
+            // wait ends when a tap does, so the Station stops listening then
+            // and not a poll later.
+            let listening = match t.update_listening().await {
+                Ok(l) => l,
+                Err(e) => {
+                    log("station", &format!("TNC: {e}"));
+                    break 'session;
+                }
+            };
+            let left = spool.relay.radio().1;
+            if radio_noted != Some(listening) {
+                if radio_noted == Some(false) {
+                    // Just opened: what waits goes now, not a poll later.
+                    idle_at = Instant::now();
+                }
+                radio_noted = Some(listening);
+                if lock == Lock::On {
+                    log(
+                        "station",
+                        if listening {
+                            "relay lock: the radio is open: calls are answered"
+                        } else {
+                            "relay lock: the radio is locked: no calls are answered and no \
+                             mail is received by radio"
+                        },
+                    );
+                }
+            }
+            if left.is_some() && used_saved.is_none_or(|t| t.elapsed() >= relay_lock::SAVE_EVERY) {
+                used_saved = Some(Instant::now());
+                spool.relay.with_store("saving the time used", |s| {
+                    Clock::now().and_then(|clock| s.save_used(&clock))
+                });
+            }
+            let mut wait = idle_at.saturating_duration_since(Instant::now());
+            if lock == Lock::On {
+                wait = wait.min(RADIO_CHECK);
+            }
+            if let Some(l) = left {
+                wait = wait.min(l.max(Duration::from_secs(1)));
+            }
             let event = tokio::select! {
-                ev = t.next_event(poll) => ev,
+                ev = t.next_event(wait) => ev,
                 _ = stop.requested() => {
                     // A call that arrived just now is taken down, not left open.
                     if t.pending_inbound().is_some() {
@@ -5152,6 +5257,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
             };
             match event {
                 tnc::TncEvent::Closed => break 'session,
+                // Only a look at the radio lock: the poll is not due yet.
+                tnc::TncEvent::Idle if Instant::now() < idle_at => {}
                 tnc::TncEvent::Inbound(peer) => {
                     let (spent, r) =
                         answer(&spool, &rcfg, &store, &mut t, &peer, &mut last_call, &stop).await;
@@ -5159,6 +5266,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                     if r.is_err() {
                         break 'session;
                     }
+                    idle_at = Instant::now() + poll;
                 }
                 tnc::TncEvent::Idle => {
                     // A completion the approval store missed (station #358).
@@ -5194,7 +5302,12 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         if stop.claim.held() {
                             break;
                         }
-                        let pull_due = pull_s > 0
+                        // Station #878: a call with no mail of ours for
+                        // the peer, only to fetch, needs an open radio. A
+                        // call that starts while it is open may finish.
+                        let (open, _) = spool.relay.radio();
+                        let pull_due = open
+                            && pull_s > 0
                             && last_call
                                 .get(&peer)
                                 .is_none_or(|t0| t0.elapsed() >= Duration::from_secs(pull_s));
@@ -5394,7 +5507,8 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                                 _ => None,
                             };
                             let (code, outcome, session, sample) =
-                                call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop, band2).await;
+                                call_peer(&spool, &ccfg, &store, &peer, &mut t, &stop, band2, open)
+                                    .await;
                             moved = session;
                             record_throughput(airtime.as_mut(), &peer, sample);
                             log("station", &format!("call {peer}: rc={code}"));
@@ -5427,6 +5541,7 @@ async fn do_station(a: &Args) -> Result<u8, String> {
                         }
                         spool.deliver_pending(&store).await;
                     }
+                    idle_at = Instant::now() + poll;
                 }
             }
         }
@@ -5816,6 +5931,14 @@ async fn answer_link(
         log(
             "station",
             &format!("answer {peer}: not answered: the radio is claimed (emergency)"),
+        );
+        Duration::ZERO
+    } else if !spool.relay.radio().0 {
+        // Station #878: the modem took a call in the moment the radio was
+        // locked. Nothing more is sent than its disconnect.
+        log(
+            "station",
+            &format!("answer {peer}: not answered: the radio is locked (relay lock)"),
         );
         Duration::ZERO
     } else if !known {
@@ -6467,7 +6590,10 @@ fn record_throughput(
 
 /// One caller session on an established link: offer the peer's queue,
 /// pull everything it offers back, and the throughput it measured when it
-/// handed items over ([`sample_of_call`]).
+/// handed items over ([`sample_of_call`]). Without `receive` (station #878:
+/// the radio is locked, and the call is only for mail that someone sent) it
+/// pulls nothing; the peer keeps what it has.
+#[allow(clippy::too_many_arguments)]
 async fn call_peer(
     spool: &Spool,
     cfg: &CallerConfig,
@@ -6476,6 +6602,7 @@ async fn call_peer(
     t: &mut tnc::StationTnc,
     stop: &Stop,
     band2: Option<Band2Turn<'_>>,
+    receive: bool,
 ) -> (u8, CallOutcome, Option<Ran>, Option<ThroughputSample>) {
     let (names, items) = match select_queue(spool, peer, cfg.band, band2) {
         Ok(q) => q,
@@ -6504,7 +6631,8 @@ async fn call_peer(
         select: &wants,
         ..Inbox::admitting(store, &admit).checking(&check)
     };
-    let rep = match session::call_exchange(cfg, &items, Some(inbox), signals, r, w).await {
+    let inbox = receive.then_some(inbox);
+    let rep = match session::call_exchange(cfg, &items, inbox, signals, r, w).await {
         Ok(rep) => rep,
         Err(e) => {
             log("station", &format!("call {peer}: {e}"));

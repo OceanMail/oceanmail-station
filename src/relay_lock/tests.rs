@@ -4,6 +4,17 @@ fn store() -> RelayStore {
     RelayStore::with_connection(Connection::open_in_memory().unwrap()).unwrap()
 }
 
+fn clock(boot: &str, up_s: i64, unix: i64) -> Clock {
+    Clock {
+        boot_id: boot.into(),
+        up_s,
+        unix,
+    }
+}
+
+const H: i64 = 3600;
+const LONG: Duration = Duration::from_secs(12 * 3600);
+
 /// The four cells of ADR-031's table, by radio, with and without a tap.
 #[test]
 fn the_four_cells_of_the_table() {
@@ -49,11 +60,15 @@ fn settings_read_as_written() {
 #[test]
 fn staffing_is_unattended_until_set_and_each_change_is_recorded() {
     let mut s = store();
-    assert_eq!(s.staffing().unwrap(), Staffing::Unattended);
-    s.set_staffing(Staffing::Attended, "skipper", 10).unwrap();
-    assert_eq!(s.staffing().unwrap(), Staffing::Attended);
-    s.set_staffing(Staffing::Unattended, "mate", 20).unwrap();
-    assert_eq!(s.staffing().unwrap(), Staffing::Unattended);
+    let at = |t| clock("b", t, t);
+    let staffing = |s: &RelayStore, t| s.opening(&at(t)).unwrap().staffing();
+    assert_eq!(staffing(&s, 0), Staffing::Unattended);
+    s.set_staffing(Staffing::Attended, LONG, "skipper", &at(10))
+        .unwrap();
+    assert_eq!(staffing(&s, 10), Staffing::Attended);
+    s.set_staffing(Staffing::Unattended, LONG, "mate", &at(20))
+        .unwrap();
+    assert_eq!(staffing(&s, 20), Staffing::Unattended);
     let changes: Vec<(String, String, i64)> = s
         .connection
         .prepare("SELECT staffing, changed_by, changed_at_unix FROM relay_staffing_changes ORDER BY rowid")
@@ -79,7 +94,7 @@ fn an_unknown_staffing_value_is_an_error() {
     s.connection
         .execute_batch("DROP TABLE relay_staffing; CREATE TABLE relay_staffing (id INTEGER, staffing TEXT, changed_by TEXT, changed_at_unix INTEGER); INSERT INTO relay_staffing VALUES (1, 'yes', 'x', 0);")
         .unwrap();
-    assert!(s.staffing().is_err());
+    assert!(s.opening(&clock("b", 0, 0)).is_err());
 }
 
 /// One tap covers the item with every retry, also after a restart, and
@@ -145,4 +160,109 @@ fn the_waiting_list() {
         50,
         "held anew after forget"
     );
+}
+
+/// A tap opens the radio for its time and then ends by itself. The clock
+/// set back or forward in between changes nothing.
+#[test]
+fn a_timed_tap_runs_out_whatever_the_clock_says() {
+    let mut s = store();
+    s.unlock(DEFAULT_TAP, "skipper", &clock("b", 100, 1_000_000))
+        .unwrap();
+    let open = |up, unix| {
+        let o = s.opening(&clock("b", up, unix)).unwrap();
+        radio_open(Lock::On, o.staffing(), o.tap.is_some())
+    };
+    for unix in [1_000_000, 5, 90_000_000] {
+        assert!(open(100, unix));
+        assert!(open(100 + 4 * H - 1, unix));
+        assert!(!open(100 + 4 * H, unix));
+    }
+    let o = s.opening(&clock("b", 100 + H, 0)).unwrap();
+    assert_eq!(o.left(), Some(Duration::from_secs(3 * 3600)));
+    assert_eq!(o.tap.unwrap().by, "skipper");
+}
+
+/// Across a reboot the time off counts by the wall clock. One that went
+/// back ends the tap, and the time saved as used is never given back.
+#[test]
+fn a_reboot_gives_no_time_back() {
+    let mut s = store();
+    s.unlock(DEFAULT_TAP, "skipper", &clock("b1", 100, 1_000_000))
+        .unwrap();
+    s.save_used(&clock("b1", 100 + H, 1_000_000 + H)).unwrap();
+    let left = |s: &RelayStore, unix| s.opening(&clock("b2", 5, unix)).unwrap().left();
+    let h = |n: u64| Some(Duration::from_secs(n * 3600));
+    assert_eq!(left(&s, 1_000_000 + 2 * H), h(2));
+    assert_eq!(left(&s, 1_000_000 + 4 * H), None);
+    assert_eq!(left(&s, 1_000_000), None, "the clock went back");
+    assert_eq!(left(&s, 1_000_000 + H), h(3), "never more than was left");
+
+    // The new boot counts on its own running time from then on.
+    s.save_used(&clock("b2", 5, 1_000_000 + 2 * H)).unwrap();
+    let o = s.opening(&clock("b2", 5 + H, 0)).unwrap();
+    assert_eq!(o.left(), h(1));
+    s.save_used(&clock("b2", 5 + 3 * H, 0)).unwrap();
+    let rows: i64 = s
+        .connection
+        .query_row("SELECT COUNT(*) FROM relay_timers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "a tap that ran out is taken out");
+}
+
+#[test]
+fn attended_ends_by_itself_and_setting_it_again_renews_it() {
+    let mut s = store();
+    let at = |t| clock("b", t, t);
+    let attended = |s: &RelayStore, t| s.opening(&at(t)).unwrap().staffing() == Staffing::Attended;
+    s.set_staffing(Staffing::Attended, DEFAULT_ATTENDED, "skipper", &at(0))
+        .unwrap();
+    assert!(attended(&s, 12 * H - 1) && !attended(&s, 12 * H));
+    s.set_staffing(Staffing::Attended, DEFAULT_ATTENDED, "mate", &at(10 * H))
+        .unwrap();
+    assert!(attended(&s, 22 * H - 1) && !attended(&s, 22 * H));
+}
+
+#[test]
+fn lock_now_ends_both_and_is_recorded() {
+    let mut s = store();
+    let at = |t| clock("b", t, t);
+    s.unlock(DEFAULT_TAP, "skipper", &at(1)).unwrap();
+    s.set_staffing(Staffing::Attended, LONG, "skipper", &at(2))
+        .unwrap();
+    s.lock_now("mate", &at(3)).unwrap();
+    let o = s.opening(&at(3)).unwrap();
+    assert_eq!((o.tap, o.attended), (None, None));
+    let log: Vec<(String, Option<i64>, String, i64)> = s
+        .connection
+        .prepare("SELECT change, length_s, changed_by, changed_at_unix FROM relay_unlock_changes ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        log,
+        [
+            ("unlock".into(), Some(4 * H), "skipper".into(), 1),
+            ("lock".into(), None, "mate".into(), 3)
+        ]
+    );
+}
+
+#[test]
+fn the_lock_in_use_is_noted() {
+    let mut s = store();
+    assert_eq!(s.noted_lock().unwrap(), None);
+    s.note_lock(Lock::On, 1).unwrap();
+    s.note_lock(Lock::Off, 2).unwrap();
+    assert_eq!(s.noted_lock().unwrap(), Some(Lock::Off));
+}
+
+#[test]
+fn this_machine_has_the_clocks() {
+    let a = Clock::now().unwrap();
+    let b = Clock::now().unwrap();
+    assert_eq!(a.boot_id, b.boot_id);
+    assert!(a.up_s > 0 && b.up_s >= a.up_s);
 }
