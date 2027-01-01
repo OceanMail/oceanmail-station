@@ -82,7 +82,8 @@
 //!                       [--peer-senders PEER=D[+D...]|*[,PEER=...]]
 //!                       [--approval-db PATH] [--state-db PATH]
 //!                       [--relay-retry-s 43200] [--relay-unconfirmed-s 259200]
-//!                       [--omail-lab-keys DIR [--omail-wharf NAME]]
+//!                       [--omail-lab-keys DIR [--omail-wharf NAME]
+//!                        [--omail-mailboxes DIR]]
 //!     The Station's one TNC client. Answers calls from known peers
 //!     (a directory SPOOL/out/PEER exists) and calls a peer when it has
 //!     queued mail or a pull is due. Every session is OCP 0.2 two-way:
@@ -110,6 +111,10 @@
 //!     With --omail-lab-keys DIR, in lab mode only, it is verified, opened
 //!     and unpacked, and its message is held in SPOOL/objects for local
 //!     recipients; --omail-wharf NAME is the key that may send for anyone.
+//!     The store then writes it to each recipient's Maildir,
+//!     MAILBOXES/<local part>, MAILBOXES being --omail-mailboxes or
+//!     SPOOL/mailboxes, and records each in
+//!     SPOOL/state/object-delivered.jsonl (station #659).
 //!     When a check fails the object is set aside. Without the option an
 //!     offered object is refused (CUSTODY 2), so the sender keeps it.
 //!     With --approval-db PATH (the Station state database), only items
@@ -3303,6 +3308,39 @@ impl Spool {
                 }
             }
         }
+        self.deliver_objects();
+    }
+
+    /// Station #659 (slice 4 of #210, lab): put the messages the object
+    /// store holds in their recipients' Maildirs. Each recipient gets one
+    /// record in `SPOOL/state/object-delivered.jsonl`. What a failure leaves
+    /// is taken up by the next pass.
+    fn deliver_objects(&self) {
+        let Some(objects) = &self.objects else {
+            return;
+        };
+        if self.stop.as_ref().and_then(Stop::reason).is_some() {
+            return;
+        }
+        // Only a message whose `held` record is written (its item's
+        // `delivered/<fp>` marker is there), so the records come in order.
+        let ready = |fp: &str| self.delivered().join(fp).is_file();
+        match objects.deliver(&self.state().join("object-delivered.jsonl"), &ready) {
+            Ok(done) if done.records.is_empty() && done.finished == 0 => {}
+            Ok(done) => {
+                let mut counts: Vec<String> = done
+                    .records
+                    .iter()
+                    .map(|(k, n)| format!("{n} {k}"))
+                    .collect();
+                counts.push(format!("{} held message(s) done", done.finished));
+                log("deliver", &format!("OMail objects: {}", counts.join(", ")));
+            }
+            Err(e) => log(
+                "deliver",
+                &format!("OMail objects: cannot deliver ({e}); will retry"),
+            ),
+        }
     }
 
     /// `sendmail`, abandoned when a stop is requested and its grace runs
@@ -4925,11 +4963,14 @@ impl WharfConfirmations for FixedConfirmations {
 /// Station #658: the object store of `--omail-lab-keys DIR`, in
 /// `SPOOL/objects`. Lab mode only. This Station's Grid name is its one
 /// local mail domain, and its key name the first label of that.
-/// `--omail-wharf NAME` names the Wharf's key.
+/// `--omail-wharf NAME` names the Wharf's key. The Maildirs are in
+/// `SPOOL/mailboxes`, or in `--omail-mailboxes DIR` (station #659).
 fn open_objects(a: &Args, spool: &Spool, lab: bool) -> Result<Option<ObjectStore>, String> {
     let Some(dir) = a.get("omail-lab-keys") else {
-        if a.get("omail-wharf").is_some() {
-            return Err("--omail-wharf needs --omail-lab-keys".into());
+        for opt in ["omail-wharf", "omail-mailboxes"] {
+            if a.get(opt).is_some() {
+                return Err(format!("--{opt} needs --omail-lab-keys"));
+            }
         }
         return Ok(None);
     };
@@ -4944,7 +4985,11 @@ fn open_objects(a: &Args, spool: &Spool, lab: bool) -> Result<Option<ObjectStore
     OmailLabKeys::open(Path::new(dir), object_store::key_name(name), mode)
         .and_then(|keys| {
             let wharf = a.get("omail-wharf").map(str::to_string);
-            ObjectStore::open(&spool.root.join("objects"), name, keys, wharf)
+            let store = ObjectStore::open(&spool.root.join("objects"), name, keys, wharf)?;
+            Ok(match a.get("omail-mailboxes") {
+                Some(dir) => store.with_mailboxes(Path::new(dir)),
+                None => store,
+            })
         })
         .map(Some)
         .map_err(|e| format!("--omail-lab-keys: {e}"))
@@ -5058,7 +5103,11 @@ async fn do_station(a: &Args) -> Result<u8, String> {
     log(
         "station",
         &match &spool.objects {
-            Some(o) => format!("OMail objects: held for {} (lab keys)", o.name()),
+            Some(o) => format!(
+                "OMail objects: held for {} (lab keys), delivered to Maildirs in {}",
+                o.name(),
+                o.mailboxes().display()
+            ),
             None => "OMail objects: refused (no --omail-lab-keys)".to_string(),
         },
     );
@@ -8994,7 +9043,6 @@ mod handoff_evidence_tests {
     /// store, never to `sendmail`.
     mod omail_objects {
         use super::*;
-        use oceanmail_station::object_store::read_held;
         use oceanmail_station::ocp::omail::{
             Address, Class, Component, Compression, MailInner, MailObject, MsgId, Outer,
         };
@@ -9095,11 +9143,22 @@ mod handoff_evidence_tests {
             assert_eq!(recs[0]["signer"], "a");
             assert_eq!(recs[0]["rcpts"], serde_json::json!(["bob@b.test"]));
             assert_eq!(recs[0]["msg_id"], format!("{}@a.test", "01".repeat(16)));
-            let files = f.spool.objects.as_ref().unwrap().list().unwrap();
+            // Station #659: then it is in bob's Maildir, and the held file
+            // has gone.
+            assert!(f.spool.objects.as_ref().unwrap().list().unwrap().is_empty());
+            let new = f.spool.root.join("mailboxes/bob/new");
+            let files: Vec<_> = fs::read_dir(&new)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
             assert_eq!(files.len(), 1);
-            let (held, message) = read_held(&files[0]).unwrap();
-            assert_eq!((held.fp, held.from), (fp.clone(), "ann@a.test".into()));
-            assert_eq!(message, MSG);
+            assert_eq!(fs::read(&files[0]).unwrap(), MSG);
+            let done = f.jsonl("object-delivered.jsonl");
+            assert_eq!(done.len(), 1, "one record, not one per pass");
+            assert_eq!(done[0]["fp"], fp);
+            assert_eq!(done[0]["rcpt"], "bob@b.test");
+            assert_eq!(done[0]["mailbox"], "bob");
+            assert_eq!(done[0]["outcome"], "delivered");
 
             assert_eq!(f.calls(), 1, "sendmail ran for the stage C item only");
             let handed = f.jsonl("handed-to-postfix.jsonl");
@@ -9116,9 +9175,16 @@ mod handoff_evidence_tests {
         async fn the_same_message_by_another_route_is_a_duplicate() {
             let _serial = SERIAL.lock().await;
             let f = fixture("omail-dup");
-            let first = f.hold(&object(&f, "a", 1, "ann@a.test", &["bob@b.test"]));
-            f.pass().await;
-            let again = f.hold(&object(&f, "wharf", 1, "ann@a.test", &["bob@b.test"]));
+            // Both copies arrive before a pass: the second is a duplicate
+            // of the held first.
+            let a = object(&f, "a", 1, "ann@a.test", &["bob@b.test"]);
+            let w = object(&f, "wharf", 1, "ann@a.test", &["bob@b.test"]);
+            let (first, again) = (hex(&fingerprint(&a)), hex(&fingerprint(&w)));
+            let (first, again) = if first < again {
+                (f.hold(&a), f.hold(&w))
+            } else {
+                (f.hold(&w), f.hold(&a))
+            };
             f.pass().await;
             f.pass().await;
             let recs = f.jsonl("objects.jsonl");
@@ -9127,7 +9193,39 @@ mod handoff_evidence_tests {
             assert_eq!(recs[1]["evidence"], "duplicate");
             assert_eq!(recs[1]["held_fp"], serde_json::json!([first]));
             assert!(f.marker(&again).is_file());
-            assert_eq!(f.spool.objects.as_ref().unwrap().list().unwrap().len(), 1);
+            assert!(f.spool.objects.as_ref().unwrap().list().unwrap().is_empty());
+            // Station #659: a third copy after the first was delivered is
+            // held, and the store finds bob has it.
+            let late = f.hold(&object(
+                &f,
+                "wharf",
+                1,
+                "ann@a.test",
+                &["bob@b.test", "eve@b.test"],
+            ));
+            f.pass().await;
+            let done = f.jsonl("object-delivered.jsonl");
+            let of = |fp: &str| -> Vec<_> {
+                done.iter()
+                    .filter(|r| r["fp"] == fp)
+                    .map(|r| (r["rcpt"].clone(), r["outcome"].clone()))
+                    .collect()
+            };
+            assert_eq!(of(&first), [("bob@b.test".into(), "delivered".into())]);
+            assert!(of(&again).is_empty());
+            assert_eq!(
+                of(&late),
+                [
+                    ("bob@b.test".into(), "duplicate".into()),
+                    ("eve@b.test".into(), "delivered".into())
+                ]
+            );
+            assert_eq!(
+                fs::read_dir(f.spool.root.join("mailboxes/bob/new"))
+                    .unwrap()
+                    .count(),
+                1
+            );
             assert_eq!(f.calls(), 0);
         }
 
@@ -9207,13 +9305,18 @@ mod handoff_evidence_tests {
             fs::create_dir(&log_path).unwrap();
             f.pass().await;
             assert!(!f.marker(&fp).exists());
+            // Station #659: not in a mailbox before its `held` record.
+            assert_eq!(f.spool.objects.as_ref().unwrap().list().unwrap().len(), 1);
+            assert!(!f.spool.root.join("mailboxes").exists());
+            assert!(f.jsonl("object-delivered.jsonl").is_empty());
             fs::remove_dir(&log_path).unwrap();
             f.pass().await;
             assert!(f.marker(&fp).is_file());
             let recs = f.jsonl("objects.jsonl");
             assert_eq!(recs.len(), 1);
             assert_eq!(recs[0]["evidence"], "held");
-            assert_eq!(f.spool.objects.as_ref().unwrap().list().unwrap().len(), 1);
+            assert!(f.spool.objects.as_ref().unwrap().list().unwrap().is_empty());
+            assert_eq!(f.jsonl("object-delivered.jsonl").len(), 1);
         }
 
         /// Owner ruling Q75 holds for objects too.

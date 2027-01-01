@@ -348,6 +348,21 @@ The key in
 .B \-\-omail-lab-keys
 that may sign mail from anyone.
 .TP
+.BI \-\-omail-mailboxes " DIR"
+Where the object store delivers held messages: one Maildir per account,
+.IR DIR / ACCOUNT ,
+the account being the recipient's local part up to the first
+.BR + ,
+in lower case.
+Default:
+.IR SPOOL /mailboxes.
+Each recipient gets one record in
+.IR SPOOL /state/object-delivered.jsonl:
+.BR delivered ,
+.B duplicate
+or
+.BR set_aside .
+.TP
 .BI \-\-state-db " PATH"
 The Station state database
 .RI ( /var/lib/oceanmail-station/station.db

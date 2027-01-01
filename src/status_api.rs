@@ -446,6 +446,7 @@ async fn link_attempts(
 pub const TRAIL_STEPS: &[&str] = &[
     "ocp_custody_given",
     "handed_to_postfix",
+    "delivered_to_station_mailbox",
     "accepted_into_station_postfix",
     "left_postfix_queue",
     "sent_over_link",
@@ -521,6 +522,14 @@ const SPECS: &[StepSpec] = &[
         proves:
             "The OCP link handed the received item to the local Postfix (handed-to-postfix.jsonl).",
         does_not_prove: "Delivery, mailbox receipt or reading: a local hand-off only.",
+    },
+    StepSpec {
+        step: "delivered_to_station_mailbox",
+        recorder: Recorder::Ocp(OcpKind::ObjectDelivered),
+        proves: "The Station object store wrote the message of a received OMail object into a \
+recipient's mailbox on this Station (object-delivered.jsonl, outcome delivered).",
+        does_not_prove: "Reading, or that the recipient has seen it. Not a Postfix hand-off: \
+handed_to_postfix rows never fill this step, and this step fills no Postfix step.",
     },
     StepSpec {
         step: "accepted_into_station_postfix",
@@ -640,7 +649,9 @@ fn ocp_trail_step(
 ) -> TrailStep {
     let message_id = key.message_id;
     let fills = |r: &OcpRecord| {
-        !r.conflicts_with(message_id) && (!kind.is_custody() || r.status == Some(OCP_STATUS_STORED))
+        !r.conflicts_with(message_id)
+            && (!kind.is_custody() || r.status == Some(OCP_STATUS_STORED))
+            && r.outcome.is_none_or(|o| o == "delivered")
     };
     let of_kind: Vec<&OcpRecord> = matched.iter().copied().filter(|r| r.kind == kind).collect();
     let recorded = of_kind.iter().any(|r| fills(r));
@@ -656,11 +667,12 @@ fn ocp_trail_step(
         recorder_table_present: ocp.file_present(kind),
         proves: spec.proves,
         does_not_prove: spec.does_not_prove,
-        // Unrecorded step: only the conflicting records are shown, so the
-        // reader can see why a shared fingerprint did not fill it.
+        // Unrecorded step: only the conflicting records, and object records
+        // with another outcome, are shown, so the reader can see why a
+        // record did not fill it.
         records: of_kind
             .iter()
-            .filter(|r| recorded || r.conflicts_with(message_id))
+            .filter(|r| recorded || r.conflicts_with(message_id) || r.outcome.is_some())
             .map(|r| r.trail_json(key))
             .collect(),
     }
@@ -1200,13 +1212,21 @@ pub enum OcpKind {
     CustodyGiven,
     /// Written when a received item was handed to the local Postfix.
     HandedToPostfix,
+    /// Station #659: written by the object store, one line a recipient of
+    /// a received OMail object: `delivered`, `duplicate` or `set_aside`.
+    ObjectDelivered,
 }
 
-const OCP_KINDS: [OcpKind; 3] = [
+const OCP_KINDS: [OcpKind; 4] = [
     OcpKind::CustodyReceived,
     OcpKind::CustodyGiven,
     OcpKind::HandedToPostfix,
+    OcpKind::ObjectDelivered,
 ];
+
+/// The outcomes an `object-delivered.jsonl` line may have. Only `delivered`
+/// fills a step.
+const OBJECT_OUTCOMES: [&str; 3] = ["delivered", "duplicate", "set_aside"];
 
 impl OcpKind {
     fn file_name(self) -> &'static str {
@@ -1214,10 +1234,11 @@ impl OcpKind {
             Self::CustodyReceived => "custody-received.jsonl",
             Self::CustodyGiven => "custody-given.jsonl",
             Self::HandedToPostfix => "handed-to-postfix.jsonl",
+            Self::ObjectDelivered => "object-delivered.jsonl",
         }
     }
     fn is_custody(self) -> bool {
-        !matches!(self, Self::HandedToPostfix)
+        matches!(self, Self::CustodyReceived | Self::CustodyGiven)
     }
 }
 
@@ -1236,6 +1257,8 @@ pub struct OcpRecord {
     /// `enqueue` was given, and when it queued the item.
     queue_id: Option<String>,
     enqueued_at_unix: Option<i64>,
+    /// `object-delivered.jsonl` only: one of [`OBJECT_OUTCOMES`].
+    outcome: Option<&'static str>,
     ts: f64,
 }
 
@@ -1327,6 +1350,9 @@ impl OcpRecord {
         if let Some(status) = self.status {
             v["status"] = json!(status);
         }
+        if let Some(outcome) = self.outcome {
+            v["outcome"] = json!(outcome);
+        }
         if let Some(auth) = &self.peer_auth {
             // ADR-026 §6: say whether the peer proved its link key, never
             // more than the record shows.
@@ -1382,7 +1408,7 @@ pub struct OcpSpoolScan {
     /// `custody-given.jsonl` exists as a file at the spool root (the parent
     /// of the state directory). Presence only: it is never opened.
     pub legacy_answered_custody_present: bool,
-    summaries: [OcpKindSummary; 3],
+    summaries: [OcpKindSummary; 4],
     records: Vec<OcpRecord>,
 }
 
@@ -1607,14 +1633,24 @@ fn custody_text(
 fn parse_ocp_line(line: &[u8], kind: OcpKind) -> Option<OcpRecord> {
     let value: Value = serde_json::from_slice(line).ok()?;
     let object = value.as_object()?;
+    // The object store writes whole seconds as `at` (station #659).
     let ts = object
-        .get("ts")?
+        .get(if kind == OcpKind::ObjectDelivered {
+            "at"
+        } else {
+            "ts"
+        })?
         .as_f64()
         .filter(|t| t.is_finite() && *t >= 0.0)?;
     let fp = short_text(object.get("fp")?, MAX_OCP_FIELD_BYTES)
         .filter(|f| f.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let mut outcome = None;
     let status = if kind.is_custody() {
         Some(u8::try_from(object.get("status")?.as_u64()?).ok()?)
+    } else if kind == OcpKind::ObjectDelivered {
+        let said = object.get("outcome")?.as_str()?;
+        outcome = Some(*OBJECT_OUTCOMES.iter().find(|o| **o == said)?);
+        None
     } else {
         if object.get("evidence")?.as_str()? != "handed_to_postfix" {
             return None;
@@ -1673,6 +1709,7 @@ fn parse_ocp_line(line: &[u8], kind: OcpKind) -> Option<OcpRecord> {
         peer_auth,
         queue_id,
         enqueued_at_unix,
+        outcome,
         ts,
     })
 }
@@ -3693,6 +3730,93 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Station #659: an OMail object's message delivered by the object
+    /// store fills `delivered_to_station_mailbox`, joined from its custody
+    /// record by fingerprint. A duplicate or set-aside line is listed and
+    /// fills nothing; no recipient, mailbox or reason is shown; and the
+    /// step is not `handed_to_postfix`.
+    #[test]
+    fn an_object_delivered_to_a_mailbox_fills_its_own_step() {
+        let (root, _db) = temp_db();
+        let dir = spool_dir(&root);
+        let fp = "ab".repeat(32);
+        write_lines(
+            &dir,
+            "custody-given.jsonl",
+            &[json!({"peer": "a", "fp": fp, "status": 0, "ts": 100.5}).to_string()],
+        );
+        let line = |fp: &str, rcpt: &str, outcome: &str, at: u64| {
+            json!({"fp": fp, "msg_id": "0101@a.test", "message_id": "<o@a.test>",
+                   "rcpt": rcpt, "mailbox": rcpt.split('@').next(), "outcome": outcome,
+                   "reason": "secret-reason", "at": at})
+            .to_string()
+        };
+        write_lines(
+            &dir,
+            "object-delivered.jsonl",
+            &[
+                line(&fp, "zedrcpt@b.test", "delivered", 120),
+                line(&"cd".repeat(32), "zedrcpt@b.test", "duplicate", 130),
+                line(&"ef".repeat(32), "yonrcpt@b.test", "read", 140),
+                "{\"fp\": \"aa\", \"outcome\": \"delivered\", \"ts\": 1}".to_string(),
+            ],
+        );
+        let scan = scan_ocp_spool(&dir);
+        assert_eq!(scan.summary(OcpKind::ObjectDelivered).records, 2);
+        assert_eq!(
+            scan.summary(OcpKind::ObjectDelivered).malformed_lines,
+            2,
+            "an unknown outcome and a line without `at` are not records"
+        );
+        let trail = ocp_spool_only_trail(&scan, "<o@a.test>").unwrap();
+        assert_eq!(
+            trail["strongest_recorded_step"],
+            "delivered_to_station_mailbox"
+        );
+        let steps = trail["steps"].as_array().unwrap();
+        let step = |name: &str| steps.iter().find(|s| s["step"] == name).unwrap().clone();
+        assert_eq!(step("handed_to_postfix")["recorded"], false);
+        assert_eq!(step("ocp_custody_given")["recorded"], true);
+        assert_eq!(
+            step("ocp_custody_given")["records"][0]["joined_by"],
+            "fingerprint"
+        );
+        let delivered = step("delivered_to_station_mailbox");
+        assert_eq!(delivered["recorded"], true);
+        assert_eq!(delivered["first_observed_at_unix"], 120);
+        let records = delivered["records"].as_array().unwrap();
+        let outcomes: Vec<&str> = records
+            .iter()
+            .map(|r| r["outcome"].as_str().unwrap())
+            .collect();
+        assert_eq!(outcomes, ["delivered", "duplicate"]);
+        assert_eq!(
+            records[0]["evidence_source"],
+            "ocp-spool:object-delivered.jsonl"
+        );
+        let text = trail.to_string();
+        for leak in ["zedrcpt", "yonrcpt", "secret-reason", "0101@a.test"] {
+            assert!(!text.contains(leak), "trail leaks {leak}");
+        }
+
+        // Only a duplicate: listed, and the step stays empty.
+        write_lines(
+            &dir,
+            "object-delivered.jsonl",
+            &[line(&fp, "zedrcpt@b.test", "duplicate", 130)],
+        );
+        let trail = ocp_spool_only_trail(&scan_ocp_spool(&dir), "<o@a.test>").unwrap();
+        assert_eq!(trail["strongest_recorded_step"], "ocp_custody_given");
+        let steps = trail["steps"].as_array().unwrap();
+        let delivered = steps
+            .iter()
+            .find(|s| s["step"] == "delivered_to_station_mailbox")
+            .unwrap();
+        assert_eq!(delivered["recorded"], false);
+        assert_eq!(delivered["records"][0]["outcome"], "duplicate");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Station #96 option 2: with no recorded observation for a Message-ID,
     /// the vessel-wide route answers from the spool; per-account routes don't.
     #[tokio::test]
@@ -3750,14 +3874,18 @@ mod tests {
             [
                 "ocp_custody_given",
                 "handed_to_postfix",
+                "delivered_to_station_mailbox",
                 "ocp_custody_received_by_next_hop"
             ]
         );
-        assert!(steps.iter().all(|s| s["recorded"] == true));
+        // A relayed message went to Postfix, not into a mailbox here.
+        let recorded: Vec<bool> = steps.iter().map(|s| s["recorded"] == true).collect();
+        assert_eq!(recorded, [true, true, false, true]);
+        assert_eq!(steps[2]["recorder_table_present"], false);
         assert_eq!(steps[0]["records"][0]["joined_by"], "fingerprint");
-        assert_eq!(steps[2]["first_observed_at_unix"], 150);
+        assert_eq!(steps[3]["first_observed_at_unix"], 150);
         // Refused record listed next to the stored one; unrelated items absent.
-        assert_eq!(steps[2]["records"].as_array().unwrap().len(), 2);
+        assert_eq!(steps[3]["records"].as_array().unwrap().len(), 2);
         let text = value.to_string();
         for leak in ["alice@a.test", "bob@b.test", "cc33", "dd44", "ocp-state"] {
             assert!(!text.contains(leak), "spool-only trail leaks {leak}");

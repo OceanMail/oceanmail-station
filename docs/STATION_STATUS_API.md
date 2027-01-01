@@ -149,6 +149,7 @@ The trail always lists these steps in this order:
 | --- | --- | --- | --- |
 | `ocp_custody_given` | OCP spool `custody-given.jsonl` | this Station took fingerprint-verified durable custody of the item from a peer (status stored) | delivery, mailbox receipt, reading |
 | `handed_to_postfix` | OCP spool `handed-to-postfix.jsonl` | the OCP link handed the received item to the local Postfix | delivery, mailbox receipt, reading: a local hand-off only |
+| `delivered_to_station_mailbox` | OCP spool `object-delivered.jsonl` (station #659, lab) | the Station object store wrote the message of a received OMail object into a recipient's mailbox on this Station (outcome `delivered`) | reading, or that anyone has seen it; it is not a Postfix hand-off, and `handed_to_postfix` rows never fill it |
 | `accepted_into_station_postfix` | daemon queue observer | job seen in local Postfix | any transfer |
 | `left_postfix_queue` | daemon queue observer | job disappeared between two observations | why it left; handoff; transmission |
 | `sent_over_link` | **none** | nothing | always empty |
@@ -221,6 +222,18 @@ never writes to the spool.
   who refused custody; neither is worded as accepted. A record without a
   peer name (lab `send`) names none. `handed_to_postfix` records carry
   neither field.
+- **Object store (station #659, lab).** `object-delivered.jsonl` has one line
+  for each recipient of a received OMail object: `fp`, `msg_id`,
+  `message_id` (the message's own Message-ID, when the object names one),
+  `rcpt`, `mailbox`, `at` (Unix seconds) and `outcome`: `delivered`,
+  `duplicate` (that recipient has this `msg_id` from another object, named in
+  `of_fp`) or `set_aside` (with `reason`). A line without `fp`, `at` or one of
+  those outcomes is malformed. It joins by `message_id`, and through `fp` to
+  the `custody-given.jsonl` record of the same item. Only `delivered` fills
+  `delivered_to_station_mailbox`; `duplicate` and `set_aside` lines are listed
+  in its `records` with their `outcome`, whether or not the step is filled.
+  The trail shows the outcome, never the recipient, mailbox or reason. These
+  records are not counted in the link view.
 - **Message-ID conflict.** A record joined by fingerprint whose own
   `message_id` is present and differs from the Message-ID asked for names a
   different message. It is still listed, with `message_id_conflict: true`,
