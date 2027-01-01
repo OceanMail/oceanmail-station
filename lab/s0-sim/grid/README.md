@@ -9,4 +9,6 @@ Build the toolchain with `../setup.sh`, then set `S0_MERCURY` and `S0_WATTERSON`
 
 - #764 grid tests: `answers.py` (many answers), `discovery.py` (discovery and overhead), `hidden.py` (hidden Stations), `poll.py` (addressed-only cost), on the shared harness `gridlab.py`. `model.py` scales them to 40 Stations; its output is labelled MODEL. Findings: `REPORT.md`. Results: `results/`.
 
+- #873 scanning the data channels: `scansim.py` (S0 with channels and a retune time), `scan.py` (scanner and caller), `scan_table.py` (tables). Findings: `SCAN.md`. Results: `scan-results-2026-12-31.jsonl`.
+
 Give each parallel run its own `SLOT` number. `GRID_SPEED` below 1 paces the simulator slower than real time, which changes only wall time.
