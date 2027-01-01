@@ -126,40 +126,41 @@ impl<'de> Deserialize<'de> for AccountId {
 }
 
 /// Tables of the Station database whose `account_id` names an account and
-/// is part of a unique key: this module's, and the sender grants
-/// (`sending_grants`). A row already in [`AccountId`]'s spelling wins over
-/// one in another case.
-const ACCOUNT_ID_TABLES: [&str; 4] = [
+/// is part of a unique key: this module's, the sender grants
+/// (`sending_grants`) and the delivery-approval settings and items
+/// (`delivery_approval::store`). A row already in [`AccountId`]'s spelling
+/// wins over one in another case.
+const ACCOUNT_ID_TABLES: [&str; 7] = [
     "device_account_grants",
     "account_departures",
     "account_purges",
     "account_sender_grants",
+    "delivery_approval_items",
+    "delivery_approval_rules",
+    "delivery_approval_address_book",
 ];
 
 /// Evidence tables with an `account_id` and no unique key on it: every row
 /// is kept and only respelled (Codex and Adama on #894).
-const ACCOUNT_ID_EVIDENCE_TABLES: [&str; 1] = ["observed_submission_accounts"];
+const ACCOUNT_ID_EVIDENCE_TABLES: [&str; 3] = [
+    "observed_submission_accounts",
+    "delivery_approval_evidence",
+    "delivery_approval_policy_evidence",
+];
 
 /// Bring rows stored before [`AccountId`] to its spelling, in every table of
 /// the Station database that names an account: [`ACCOUNT_ID_TABLES`] and
 /// [`ACCOUNT_ID_EVIDENCE_TABLES`]. Where a row in that spelling exists
 /// already, it stays and the other one goes; an evidence row is never
-/// dropped. A table not created yet is skipped. Reads only, unless there is
-/// such a row. Every module that opens the database to write runs it.
+/// dropped. A table not created yet is skipped. Each table is only read,
+/// with no write lock taken, unless it has such a row (Adama on #894).
+/// Every module that opens the database to write runs it.
 pub(crate) fn normalize_account_ids(connection: &mut Connection) -> rusqlite::Result<()> {
-    for table in ACCOUNT_ID_EVIDENCE_TABLES {
-        if !table_exists(connection, table)? {
-            continue;
-        }
-        connection.execute(
-            &format!(
-                "UPDATE {table} SET account_id = lower(account_id)\n\
-                 WHERE account_id <> lower(account_id)"
-            ),
-            [],
-        )?;
-    }
-    for table in ACCOUNT_ID_TABLES {
+    for (table, keyed) in ACCOUNT_ID_EVIDENCE_TABLES
+        .iter()
+        .map(|t| (t, false))
+        .chain(ACCOUNT_ID_TABLES.iter().map(|t| (t, true)))
+    {
         if !table_exists(connection, table)? {
             continue;
         }
@@ -171,7 +172,10 @@ pub(crate) fn normalize_account_ids(connection: &mut Connection) -> rusqlite::Re
         if !found {
             continue;
         }
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // `OR IGNORE` and the `DELETE`: in a keyed table the row already in
+        // lowercase wins. An evidence table has no such key, so every row
+        // is respelled and none is deleted.
         transaction.execute(
             &format!(
                 "UPDATE OR IGNORE {table} SET account_id = lower(account_id)\n\
@@ -179,10 +183,12 @@ pub(crate) fn normalize_account_ids(connection: &mut Connection) -> rusqlite::Re
             ),
             [],
         )?;
-        transaction.execute(
-            &format!("DELETE FROM {table} WHERE account_id <> lower(account_id)"),
-            [],
-        )?;
+        if keyed {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE account_id <> lower(account_id)"),
+                [],
+            )?;
+        }
         transaction.commit()?;
     }
     Ok(())
@@ -4017,6 +4023,65 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(purges, ["bob"]);
+        drop(connection);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #894 review N1 (Adama): the delivery-approval settings, items and
+    /// evidence saved under `Alice` before the routes took `AccountId` are
+    /// found under `alice`. A lowercase settings row wins; evidence rows are
+    /// all kept.
+    #[test]
+    fn delivery_approval_rows_in_another_case_are_normalized() {
+        let (root, db) = temp_db();
+        {
+            let connection = Connection::open(&db).unwrap();
+            crate::delivery_approval::store::initialize(&connection).unwrap();
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO delivery_approval_rules VALUES ('Alice', 'old'), ('Carol', 'kept'),\n\
+                         ('carol', 'lowercase wins');\n\
+                     INSERT INTO delivery_approval_address_book VALUES ('Alice', 'x@c.test', 1);\n\
+                     INSERT INTO delivery_approval_items VALUES ('Alice', '{fp}', '{{}}');\n\
+                     INSERT INTO delivery_approval_evidence (account_id, fingerprint, to_state, at_unix)\n\
+                         VALUES ('Alice', '{fp}', 'waiting', 1), ('alice', '{fp}', 'approved', 2);\n\
+                     INSERT INTO delivery_approval_policy_evidence\n\
+                         (account_id, kind, old_json, new_json, actor, newly_approved_json, at_unix)\n\
+                         VALUES ('Alice', 'rules', '{{}}', '{{}}', 'dev', '[]', 1);",
+                    fp = "ab".repeat(16)
+                ))
+                .unwrap();
+        }
+        drop(open(&db).unwrap());
+        let connection = Connection::open(&db).unwrap();
+        let all = |sql: &str| -> Vec<String> {
+            connection
+                .prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            all("SELECT account_id || '=' || rules_json FROM delivery_approval_rules ORDER BY 1"),
+            ["alice=old", "carol=lowercase wins"]
+        );
+        for table in [
+            "delivery_approval_address_book",
+            "delivery_approval_items",
+            "delivery_approval_policy_evidence",
+        ] {
+            assert_eq!(
+                all(&format!("SELECT account_id FROM {table}")),
+                ["alice"],
+                "{table}"
+            );
+        }
+        assert_eq!(
+            all("SELECT account_id FROM delivery_approval_evidence ORDER BY seq"),
+            ["alice", "alice"]
+        );
         drop(connection);
         let _ = std::fs::remove_dir_all(root);
     }

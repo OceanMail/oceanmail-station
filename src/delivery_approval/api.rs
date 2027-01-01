@@ -209,12 +209,17 @@ fn fingerprint(text: &str) -> Result<crate::ocp::wire::Fingerprint, ApprovalApiE
 }
 
 fn open(state: &ApprovalApiState) -> Result<Connection, ApprovalApiError> {
-    let connection = Connection::open(&state.db_path).map_err(|_| ApprovalApiError::Unavailable)?;
+    let mut connection =
+        Connection::open(&state.db_path).map_err(|_| ApprovalApiError::Unavailable)?;
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|_| ApprovalApiError::Unavailable)?;
     if !state.initialized.load(Ordering::Acquire) {
         store::initialize(&connection)?;
+        // Rows saved under another spelling of the account (before #894)
+        // are found under the lowercase one the routes now take.
+        crate::account_grants::normalize_account_ids(&mut connection)
+            .map_err(|_| ApprovalApiError::Unavailable)?;
         state.initialized.store(true, Ordering::Release);
     }
     Ok(connection)
