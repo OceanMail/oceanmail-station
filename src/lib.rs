@@ -42,6 +42,7 @@ pub mod pairing_pake;
 pub mod pairing_screens;
 pub mod pairing_ui;
 pub mod radio_borrow;
+pub mod relay_lock;
 pub use oceanmail_ocp as ocp;
 pub mod radio_observer;
 pub mod rendezvous;
