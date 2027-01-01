@@ -323,6 +323,10 @@ if [ -f "$CONF" ]; then
 fi
 if [ -n "$GRID" ] && [ -n "$DOMAIN" ]; then
     ok "Station $GRID, local mail domain $DOMAIN"
+    if ! oceanmail-station-setup --check-name "$GRID" >/dev/null 2>&1; then
+        warn "the Server refuses the Station name $GRID: it is not a call sign or a boat name with 4 characters after a hyphen"
+        hint "before this Station registers, give it a new name: oceanmail-station-setup --force (man 8 oceanmail-station-setup)"
+    fi
 else
     bad "Station not set up (no Grid name or mail domain)"
     hint "run: oceanmail-station-setup --grid-name CALLSIGN --mail-domain DOMAIN"

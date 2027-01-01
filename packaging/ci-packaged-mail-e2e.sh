@@ -33,8 +33,8 @@ EV="${2:?evidence dir}"
 mkdir -p "$EV"
 EV="$(cd "$EV" && pwd)"
 IMAGE=oceanmail-station-systemd:e2e
-A=om-e2e-testa
-B=om-e2e-testb
+A=om-e2e-tsta
+B=om-e2e-tstb
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 MSG_ID="<packaged-e2e-$RUN_ID@stationa.test>"
 MSG2_ID="<packaged-e2e-2-$RUN_ID@stationa.test>"
@@ -166,10 +166,16 @@ setup_station() { # container grid domain peer peer-domain tnc-port user
         systemctl restart oceanmail-station.service
         systemctl restart oceanmail-ocp.service"
 }
-setup_station "$A" TESTA stationa.test testb stationb.test 8300 alice
-setup_station "$B" testb stationb.test testa stationa.test 8400 bob
-ina oceanmail-station-setup --show | grep -qx 'grid_name=testa' || fail "grid name not normalised to lowercase"
-if ina oceanmail-station-setup --grid-name other --mail-domain stationa.test 2>"$EV/rename-refused.txt"; then
+# A name the Server would refuse is refused here, and nothing is written.
+if ina oceanmail-station-setup --grid-name boat1 --mail-domain stationa.test 2>"$EV/name-refused.txt"; then
+    fail "setup accepted the name boat1, which the Server refuses"
+fi
+grep -q "'boat1' is refused: a Station name is" "$EV/name-refused.txt" || fail "setup did not say what a Station name is"
+if ina test -e /etc/oceanmail/station.conf; then fail "a refused name still wrote station.conf"; fi
+setup_station "$A" TSTA stationa.test tstb stationb.test 8300 alice
+setup_station "$B" tstb stationb.test tsta stationa.test 8400 bob
+ina oceanmail-station-setup --show | grep -qx 'grid_name=tsta' || fail "grid name not normalised to lowercase"
+if ina oceanmail-station-setup --grid-name kslw --mail-domain stationa.test 2>"$EV/rename-refused.txt"; then
     fail "setup allowed renaming a commissioned Station without --force"
 fi
 printf 'PASS: renaming refused without --force (ADR-011)\n'
@@ -374,13 +380,13 @@ submit "$A" alice@stationa.test bob@stationb.test "$MSG_ID" "Packaged Station e2
 wait_for 30 "Station observer saw the message in Postfix after pickup (forward)" \
     forward_job "$A" bob@stationb.test
 ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
-wait_for 60 "Postfix handed the message to the OCP queue (forward)" queued "$A" testb 1
-ina sh -c "ls -la $SPOOL/out/testb" | tee "$EV/ocp-queued-forward.txt"
+wait_for 60 "Postfix handed the message to the OCP queue (forward)" queued "$A" tstb 1
+ina sh -c "ls -la $SPOOL/out/tstb" | tee "$EV/ocp-queued-forward.txt"
 # Station #113 AC 1: the queue id Postfix's pipe passed (${queue_id}, kept in
 # .NAME.qid) is the queue id of the postqueue -j observation. If not, stop.
 FWD_OBS="$(forward_job "$A" bob@stationb.test | sed -n 1p)"
 FWD_QID="$(forward_job "$A" bob@stationb.test | sed -n 2p)"
-PIPE_QID="$(ina sh -c "cat $SPOOL/out/testb/.*.qid")"
+PIPE_QID="$(ina sh -c "cat $SPOOL/out/tstb/.*.qid")"
 printf 'observation %s\npostqueue -j queue_id %s\npipe queue_id %s\n' "$FWD_OBS" "$FWD_QID" "$PIPE_QID" \
     | tee "$EV/queue-id-forward.txt"
 if [ -z "$PIPE_QID" ] || [ "$PIPE_QID" != "$FWD_QID" ]; then
@@ -392,7 +398,7 @@ t0=$SECONDS
 ina systemctl start oceanmail-ocp.service
 wait_for "$SESSION_TIMEOUT" "far-side mailbox has $MSG_ID (forward)" inb grep -q "$MSG_ID" /var/mail/bob
 printf 'OCP call and hand-off took %ss\n' "$((SECONDS - t0))" | tee "$EV/session-seconds-forward.txt"
-wait_for 120 "A recorded custody and moved the item to sent (forward)" queue_empty "$A" testb
+wait_for 120 "A recorded custody and moved the item to sent (forward)" queue_empty "$A" tstb
 evidence_left_postfix "$A" bob@stationb.test forward
 # Station #113: the observation's trail now has the OCP custody step, joined
 # on that queue id (no Message-ID is recorded for the observation).
@@ -422,10 +428,10 @@ wait_for 60 "oceanmail-ocp in B listening again" inb sh -c \
     "journalctl -u oceanmail-ocp --since @$TWOWAY_SINCE --no-pager -o cat | grep -q ': listening'"
 ina systemctl stop oceanmail-ocp.service
 submit "$B" bob@stationb.test alice@stationa.test "$REPLY_ID" "Re: Packaged Station e2e" reply
-wait_for 60 "B queued the reply for A" queued "$B" testa 1
+wait_for 60 "B queued the reply for A" queued "$B" tsta 1
 CALLS_BEFORE="$(calls_by "$A")"
 submit "$A" alice@stationa.test bob@stationb.test "$MSG2_ID" "Packaged Station e2e 2" second
-wait_for 60 "A queued the second message" queued "$A" testb 1
+wait_for 60 "A queued the second message" queued "$A" tstb 1
 sleep 5
 if ina grep -qs "$REPLY_ID" /var/mail/alice; then fail "reply delivered before A called"; fi
 t0=$SECONDS
@@ -436,9 +442,9 @@ printf 'two-way call and hand-offs took %ss\n' "$((SECONDS - t0))" | tee "$EV/se
 CALLS_AFTER="$(calls_by "$A")"
 [ "$((CALLS_AFTER - CALLS_BEFORE))" = 1 ] || fail "expected one call from A, saw $((CALLS_AFTER - CALLS_BEFORE))"
 [ "$(calls_by "$B")" = 0 ] || fail "B placed a call; the reply must come back inside A's call"
-ina sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep "call testb: "' | tee "$EV/two-way-call.txt"
+ina sh -c 'journalctl -u oceanmail-ocp --no-pager -o cat | grep "call tstb: "' | tee "$EV/two-way-call.txt"
 tail -n 2 "$EV/two-way-call.txt" | grep -q "pulled 1" || fail "A's call did not report pulling the reply"
-wait_for 120 "B moved the reply to sent after A's custody" queue_empty "$B" testa
+wait_for 120 "B moved the reply to sent after A's custody" queue_empty "$B" tsta
 printf 'PASS (two-way): one call from A delivered %s to bob and pulled %s to alice\n' "$MSG2_ID" "$REPLY_ID"
 
 section "Kill -9 of every Station service during a two-way session"
@@ -480,27 +486,27 @@ connects() { # container: link sessions opened since the last boot
 link_idle
 ina systemctl stop oceanmail-ocp.service
 submit_big "$B" bob@stationb.test alice@stationa.test "$K_REPLY_ID" "Kill -9 reply" kill-reply
-wait_for 60 "B queued the kill-test reply for A" queued "$B" testa 1
+wait_for 60 "B queued the kill-test reply for A" queued "$B" tsta 1
 submit_big "$A" alice@stationa.test bob@stationb.test "$K_ID" "Kill -9" kill
-wait_for 60 "A queued the kill-test message" queued "$A" testb 1
-K_ITEM_A="$(queued_item "$A" testb)"; K_ITEM_B="$(queued_item "$B" testa)"
+wait_for 60 "A queued the kill-test message" queued "$A" tstb 1
+K_ITEM_A="$(queued_item "$A" tstb)"; K_ITEM_B="$(queued_item "$B" tsta)"
 PF_A="$(pf_unit "$A")"; PF_B="$(pf_unit "$B")"
 if [ -z "$PF_A" ] || [ -z "$PF_B" ]; then fail "no Postfix master process found"; fi
 printf 'Postfix master unit: %s (A), %s (B)\n' "$PF_A" "$PF_B" | tee "$EV/kill-postfix-unit.txt"
-ina sh -c "cd $SPOOL/out/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-a.txt"
-inb sh -c "cd $SPOOL/out/testa && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-b.txt"
+ina sh -c "cd $SPOOL/out/tstb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-a.txt"
+inb sh -c "cd $SPOOL/out/tsta && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-queued-b.txt"
 CONNECTS_BEFORE="$(connects "$A")"
 ina systemctl start oceanmail-ocp.service
 k_connected() { [ "$(connects "$A")" -gt "$CONNECTS_BEFORE" ]; }
 wait_for 120 "A's call to B connected" k_connected
 sleep "$KILL_AFTER_S"
 # The kill must land inside the session, or this section proves nothing.
-# A's call logs "call testb: rc=" when the OCP session is over (mail may
+# A's call logs "call tstb: rc=" when the OCP session is over (mail may
 # still be on its way to the mailbox then), so no such line since the unit
 # started means the session is still running (Codex P2 on #562).
 call_over() {
     docker exec "$A" sh -c 'journalctl -b -u oceanmail-ocp --no-pager -o cat' |
-        awk '/Starting oceanmail-ocp.service/ { n = 0 } /call testb: rc=/ { n++ } END { exit !(n > 0) }'
+        awk '/Starting oceanmail-ocp.service/ { n = 0 } /call tstb: rc=/ { n++ } END { exit !(n > 0) }'
 }
 if call_over; then
     fail "the call's OCP session ended within ${KILL_AFTER_S}s of CONNECTED; lower KILL_AFTER_S"
@@ -520,11 +526,11 @@ docker exec "$A" journalctl --no-pager -o short-precise "_SYSTEMD_INVOCATION_ID=
 # The killed run logged its CONNECTED (k_connected above), so none here
 # means the filter matched nothing and the check below would prove nothing.
 grep -q "CONNECTED " "$EV/kill-killed-run-a.txt" || fail "no journal lines found for A's killed run ($K_INVOCATION)"
-K_RC_LINES="$(grep -c 'call testb: rc=' "$EV/kill-killed-run-a.txt" || true)"
-printf 'killed run of A'"'"'s link: invocation %s; "call testb: rc=" lines from it: %s\n' \
+K_RC_LINES="$(grep -c 'call tstb: rc=' "$EV/kill-killed-run-a.txt" || true)"
+printf 'killed run of A'"'"'s link: invocation %s; "call tstb: rc=" lines from it: %s\n' \
     "$K_INVOCATION" "$K_RC_LINES" | tee -a "$EV/kill-moment.txt"
 if [ "$K_RC_LINES" != 0 ]; then
-    fail "A's OCP session ended before the kill landed (the killed run logged \"call testb: rc=\"); lower KILL_AFTER_S"
+    fail "A's OCP session ended before the kill landed (the killed run logged \"call tstb: rc=\"); lower KILL_AFTER_S"
 fi
 for c in "$A" "$B"; do
     if docker exec "$c" pgrep -x master >/dev/null; then fail "Postfix master still running in $c after SIGKILL"; fi
@@ -546,7 +552,7 @@ k_custody() { # sender receiver peer item-name
         printf 'no custody for %s before the kill\n' "$4"
     fi
 }
-{ k_custody "$A" "$B" testb "$K_ITEM_A"; k_custody "$B" "$A" testa "$K_ITEM_B"; } | tee "$EV/kill-custody.txt"
+{ k_custody "$A" "$B" tstb "$K_ITEM_A"; k_custody "$B" "$A" tsta "$K_ITEM_B"; } | tee "$EV/kill-custody.txt"
 for c in "$A" "$B"; do
     docker exec "$c" journalctl -b -u oceanmail-ocp --no-pager -o short-precise >"$EV/kill-ocp-journal-${c#om-e2e-}.txt" 2>&1 || true
 done
@@ -562,8 +568,8 @@ for c in "$A" "$B"; do
 done
 wait_for "$SESSION_TIMEOUT" "far-side mailbox has $K_ID after the kill" inb grep -qF "$K_ID" /var/mail/bob
 wait_for "$SESSION_TIMEOUT" "A's mailbox has $K_REPLY_ID after the kill" ina grep -qF "$K_REPLY_ID" /var/mail/alice
-wait_for 120 "A's queue for B drained after the kill" queue_empty "$A" testb
-wait_for 120 "B's queue for A drained after the kill" queue_empty "$B" testa
+wait_for 120 "A's queue for B drained after the kill" queue_empty "$A" tstb
+wait_for 120 "B's queue for A drained after the kill" queue_empty "$B" tsta
 # No duplicate hand-off: each message reached Postfix and the mailbox once.
 k_once() { # container mailbox msgid
     local n q
@@ -576,8 +582,8 @@ k_once() { # container mailbox msgid
 }
 { k_once "$B" /var/mail/bob "$K_ID"; k_once "$A" /var/mail/alice "$K_REPLY_ID"; } | tee "$EV/kill-once.txt"
 # No lost or changed item: the queued item is the one now in sent/.
-ina sh -c "cd $SPOOL/sent/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-sent-a.txt"
-inb sh -c "cd $SPOOL/sent/testa && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-sent-b.txt"
+ina sh -c "cd $SPOOL/sent/tstb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-sent-a.txt"
+inb sh -c "cd $SPOOL/sent/tsta && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/kill-sent-b.txt"
 grep -qFf "$EV/kill-queued-a.txt" "$EV/kill-sent-a.txt" || fail "A's queued item changed or was lost across the kill"
 grep -qFf "$EV/kill-queued-b.txt" "$EV/kill-sent-b.txt" || fail "B's queued item changed or was lost across the kill"
 printf 'PASS: kill -9 of every Station service mid-session: no item lost, none handed to Postfix twice,\n'
@@ -590,14 +596,14 @@ section "SMTP AUTH submission (station #200)"
 # client is curl's SMTP support; its responses are read with -w, never -v,
 # so no AUTH exchange reaches the evidence.
 link_idle
-if ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission \
+if ina oceanmail-station-setup --grid-name tsta --mail-domain stationa.test --submission \
     >"$EV/submission-no-dovecot.txt" 2>&1; then
     fail "setup --submission succeeded without Dovecot"
 fi
 grep -q 'needs Dovecot' "$EV/submission-no-dovecot.txt" || fail "setup --submission without Dovecot: wrong error"
 ina sh -ec 'export DEBIAN_FRONTEND=noninteractive; apt-get install -y -q --no-install-recommends dovecot-core' \
     >"$EV/apt-install-dovecot.log" 2>&1 || { tail -n 40 "$EV/apt-install-dovecot.log"; fail "apt install dovecot-core"; }
-ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission | tee "$EV/submission-setup.txt"
+ina oceanmail-station-setup --grid-name tsta --mail-domain stationa.test --submission | tee "$EV/submission-setup.txt"
 ina grep -qx 'submission=yes' /etc/oceanmail/station.conf || fail "--submission not kept in station.conf"
 ina postconf -n | grep -E '^smtpd_(sasl|client|relay|sender|end_of_data)' | tee "$EV/submission-postconf.txt"
 wait_for 30 "Postfix submission listening on 127.0.0.1:587" docker exec "$A" sh -c 'ss -ltn | grep -q "127.0.0.1:587 "'
@@ -722,7 +728,7 @@ for id in sub-noauth sub-noauth25 sub-wrongpw sub-mismatch; do
         fail "refused message $id was queued or delivered"
     fi
 done
-wait_for 120 "A recorded custody and moved the item to sent (submission)" queue_empty "$A" testb
+wait_for 120 "A recorded custody and moved the item to sent (submission)" queue_empty "$A" tstb
 printf 'PASS (submission): SMTP AUTH required on 587 and 25, sender bound to the login, alice'"'"'s Sent evidence lists %s, delivered to bob over OCP\n' "$SUB_ID"
 
 section "LAN submission with STARTTLS (station #616)"
@@ -736,7 +742,7 @@ A_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{en
 printf 'Station A on the lab LAN: %s\n' "$A_IP" | tee "$EV/lan-address.txt"
 # No Station CA yet (OCEANMAIL_LAN_TLS_BIND unset): setup says what is
 # missing and changes nothing.
-if ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission-lan "$A_IP" \
+if ina oceanmail-station-setup --grid-name tsta --mail-domain stationa.test --submission-lan "$A_IP" \
     >"$EV/lan-no-ca.txt" 2>&1; then
     fail "setup --submission-lan succeeded without the Station CA"
 fi
@@ -745,7 +751,7 @@ if ina grep -q '^submission_lan=' /etc/oceanmail/station.conf; then
     fail "setup --submission-lan without a CA recorded the listener anyway"
 fi
 for bad_ip in 0.0.0.0 127.0.0.1; do
-    if ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission-lan "$bad_ip" \
+    if ina oceanmail-station-setup --grid-name tsta --mail-domain stationa.test --submission-lan "$bad_ip" \
         >>"$EV/lan-bad-address.txt" 2>&1; then
         fail "setup --submission-lan accepted $bad_ip"
     fi
@@ -755,7 +761,11 @@ ina sh -ec "printf 'OCEANMAIL_LAN_TLS_BIND=%s:8443\nOCEANMAIL_TLS_SANS=stationa.
 ina systemctl restart oceanmail-station.service
 wait_for 30 "station API in $A (LAN TLS on)" docker exec "$A" curl -fsS http://127.0.0.1:8080/api/v1/health
 wait_for 30 "Station CA made" docker exec "$A" test -s /var/lib/oceanmail-station/tls/ca.pem
-ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --submission-lan "$A_IP" | tee "$EV/lan-setup.txt"
+# The service first started at install, before setup named the Station; the CA
+# is made for the name setup gave, in the default domain (station #875).
+ina cat /var/lib/oceanmail-station/tls/ca.names | tee "$EV/lan-ca-names.txt"
+grep -qx 'tsta.oceangrid.fyi' "$EV/lan-ca-names.txt" || fail "the Station CA was not made for tsta.oceangrid.fyi"
+ina oceanmail-station-setup --grid-name tsta --mail-domain stationa.test --submission-lan "$A_IP" | tee "$EV/lan-setup.txt"
 ina grep -qx "submission_lan=$A_IP" /etc/oceanmail/station.conf || fail "--submission-lan not kept in station.conf"
 ina postconf -P | grep -F "$A_IP:submission/inet/" | tee "$EV/lan-postconf.txt"
 grep -qx "$A_IP:submission/inet/smtpd_tls_security_level = encrypt" "$EV/lan-postconf.txt" || fail "LAN listener does not require STARTTLS"
@@ -849,11 +859,11 @@ wait_for "$SESSION_TIMEOUT" "far-side mailbox has $LAN_ID (LAN submission)" inb 
 if inb grep -qF "$LAN_BAD_ID" /var/mail/bob || ina grep -qsF "$LAN_BAD_ID" -r /var/spool/postfix; then
     fail "the refused LAN message was queued or delivered"
 fi
-wait_for 120 "A recorded custody and moved the item to sent (LAN submission)" queue_empty "$A" testb
+wait_for 120 "A recorded custody and moved the item to sent (LAN submission)" queue_empty "$A" tstb
 
 # Off again, so later sections (power cut, reinstall) do not depend on the
 # container keeping its address.
-ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --no-submission-lan | tee "$EV/lan-off-setup.txt"
+ina oceanmail-station-setup --grid-name tsta --mail-domain stationa.test --no-submission-lan | tee "$EV/lan-off-setup.txt"
 if ina grep -q '^submission_lan=' /etc/oceanmail/station.conf; then fail "--no-submission-lan left submission_lan"; fi
 [ -z "$(ina postconf -M "$A_IP:submission/inet" 2>/dev/null)" ] || fail "--no-submission-lan left the LAN service in master.cf"
 if ina test -e /etc/postfix/oceanmail-submission-lan.pem; then fail "--no-submission-lan left the certificate"; fi
@@ -877,7 +887,7 @@ grep -q '^FAIL  SMTP AUTH is required (submission=yes) but Dovecot is not runnin
     || fail "doctor did not report the stopped Dovecot"
 grep -q -- '--no-submission' "$EV/doctor-no-dovecot.txt" || fail "doctor did not name --no-submission"
 ina systemctl start dovecot.service
-ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test --no-submission \
+ina oceanmail-station-setup --grid-name tsta --mail-domain stationa.test --no-submission \
     | tee "$EV/submission-off-setup.txt"
 if ina grep -q '^submission=' /etc/oceanmail/station.conf; then
     fail "--no-submission left submission in station.conf"
@@ -896,7 +906,7 @@ fi
 not_on_587() { ! docker exec "$A" sh -c 'ss -ltn | grep -q ":587 "'; }
 wait_for 30 "nothing listening on 587 after --no-submission" not_on_587
 # A later run with neither flag keeps it off.
-ina oceanmail-station-setup --grid-name testa --mail-domain stationa.test >/dev/null
+ina oceanmail-station-setup --grid-name tsta --mail-domain stationa.test >/dev/null
 if ina grep -q '^submission=' /etc/oceanmail/station.conf; then
     fail "a run without either flag turned submission back on"
 fi
@@ -905,14 +915,14 @@ wait_for 60 "Station service back after setup" docker exec "$A" curl -fsS http:/
 OFF_ID="<packaged-e2e-submission-off-$RUN_ID@stationa.test>"
 submit "$A" alice@stationa.test bob@stationb.test "$OFF_ID" "Submission off" "sendmail after --no-submission"
 wait_for "$SESSION_TIMEOUT" "far-side mailbox has $OFF_ID (submission off)" inb grep -qF "$OFF_ID" /var/mail/bob
-wait_for 120 "A's queue for B drained (submission off)" queue_empty "$A" testb
+wait_for 120 "A's queue for B drained (submission off)" queue_empty "$A" tstb
 printf 'PASS (submission off): doctor fails on a stopped Dovecot, --no-submission removes SMTP AUTH and 587, the choice is kept, sendmail mail reaches bob over OCP\n'
 
 section "Refusals"
 if ina /usr/bin/oceanmail-ocp enqueue "$SPOOL" nopeer alice@stationa.test bob@stationb.test </dev/null 2>"$EV/enqueue-refused.txt"; then
     fail "enqueue accepted mail for an unknown peer"
 fi
-if printf 'x\n' | docker exec -i "$A" /usr/bin/oceanmail-ocp enqueue "$SPOOL" testb alice@stationa.test -oQ/tmp 2>>"$EV/enqueue-refused.txt"; then
+if printf 'x\n' | docker exec -i "$A" /usr/bin/oceanmail-ocp enqueue "$SPOOL" tstb alice@stationa.test -oQ/tmp 2>>"$EV/enqueue-refused.txt"; then
     fail "enqueue accepted an option-shaped recipient"
 fi
 printf 'PASS: enqueue refuses unknown peers and option-shaped recipients\n'
@@ -929,22 +939,22 @@ for c in "$A" "$B"; do
     docker exec "$c" oceanmail-station-doctor | tee "$EV/doctor-${c#om-e2e-}.txt" \
         || fail "oceanmail-station-doctor reported a problem on $c"
 done
-grep -q '^OK    no mail waiting in OCP' "$EV/doctor-testa.txt" || fail "doctor did not report an empty OCP queue"
-grep -q '^OK    peer testb carries mail for stationb.test' "$EV/doctor-testa.txt" || fail "doctor did not list the peer"
-grep -q '^OK    OCP link connected to the Mercury TNC' "$EV/doctor-testa.txt" || fail "doctor did not see the OCP link on the lab modem"
+grep -q '^OK    no mail waiting in OCP' "$EV/doctor-tsta.txt" || fail "doctor did not report an empty OCP queue"
+grep -q '^OK    peer tstb carries mail for stationb.test' "$EV/doctor-tsta.txt" || fail "doctor did not list the peer"
+grep -q '^OK    OCP link connected to the Mercury TNC' "$EV/doctor-tsta.txt" || fail "doctor did not see the OCP link on the lab modem"
 # Station #774: on the packaged default the doctor checks the Station
 # database for the link and gives no #739 mismatch WARN.
-grep -q '^OK    OCP link scheduler state readable: .*(/var/lib/oceanmail-station/station.db)' "$EV/doctor-testa.txt" \
+grep -q '^OK    OCP link scheduler state readable: .*(/var/lib/oceanmail-station/station.db)' "$EV/doctor-tsta.txt" \
     || fail "doctor did not check the link's default --state-db"
-if grep -q 'is not the Station database' "$EV/doctor-testa.txt"; then
+if grep -q 'is not the Station database' "$EV/doctor-tsta.txt"; then
     fail "doctor warned of two databases on the packaged default"
 fi
 # A Station with a stopped service must FAIL, not pass.
 inb systemctl stop oceanmail-station.service
-if inb oceanmail-station-doctor >"$EV/doctor-testb-stopped.txt" 2>&1; then
+if inb oceanmail-station-doctor >"$EV/doctor-tstb-stopped.txt" 2>&1; then
     fail "doctor passed with the Station service stopped"
 fi
-grep -q '^FAIL  Station service' "$EV/doctor-testb-stopped.txt" || fail "doctor did not name the stopped service"
+grep -q '^FAIL  Station service' "$EV/doctor-tstb-stopped.txt" || fail "doctor did not name the stopped service"
 inb systemctl start oceanmail-station.service
 printf 'PASS: oceanmail-station-doctor passes a working Station and fails a broken one\n'
 
@@ -953,48 +963,48 @@ printf 'PASS: oceanmail-station-doctor passes a working Station and fails a brok
 # so the named defaults apply (station #640): 256 KiB radio maximum, warning
 # over 64 KiB.
 grep -q '^OK    mail for peers over 262144 bytes (as queued) is bounced to its sender as Internet-only (the default' \
-    "$EV/doctor-testa.txt" || fail "doctor did not report the default OCP_ENQUEUE_MAX_ITEM_BYTES"
+    "$EV/doctor-tsta.txt" || fail "doctor did not report the default OCP_ENQUEUE_MAX_ITEM_BYTES"
 grep -q '^OK    mail for peers over 65536 bytes (as queued) is queued with a warning (the default' \
-    "$EV/doctor-testa.txt" || fail "doctor did not report the default OCP_ENQUEUE_WARN_ITEM_BYTES"
+    "$EV/doctor-tsta.txt" || fail "doctor did not report the default OCP_ENQUEUE_WARN_ITEM_BYTES"
 ina cp -p /etc/default/oceanmail-ocp /etc/default/oceanmail-ocp.e2e-saved
 ina sh -ec 'printf "OCP_ENQUEUE_MAX_ITEM_BYTES=\"65536\"\n" >>/etc/default/oceanmail-ocp'
-ina oceanmail-station-doctor >"$EV/doctor-testa-limit.txt" 2>&1 \
+ina oceanmail-station-doctor >"$EV/doctor-tsta-limit.txt" 2>&1 \
     || fail "doctor failed with a valid OCP_ENQUEUE_MAX_ITEM_BYTES"
-grep -q '^OK    mail for peers over 65536 bytes (as queued) is bounced' "$EV/doctor-testa-limit.txt" \
+grep -q '^OK    mail for peers over 65536 bytes (as queued) is bounced' "$EV/doctor-tsta-limit.txt" \
     || fail "doctor did not report the OCP_ENQUEUE_MAX_ITEM_BYTES limit"
 ina sh -ec 'printf "OCP_ENQUEUE_MAX_ITEM_BYTES=64k\n" >>/etc/default/oceanmail-ocp'
-if ina oceanmail-station-doctor >"$EV/doctor-testa-badlimit.txt" 2>&1; then
+if ina oceanmail-station-doctor >"$EV/doctor-tsta-badlimit.txt" 2>&1; then
     fail "doctor passed with OCP_ENQUEUE_MAX_ITEM_BYTES=64k"
 fi
 grep -q '^FAIL  /etc/default/oceanmail-ocp line [0-9]*: OCP_ENQUEUE_MAX_ITEM_BYTES=64k is not a whole number' \
-    "$EV/doctor-testa-badlimit.txt" || fail "doctor did not name the bad OCP_ENQUEUE_MAX_ITEM_BYTES line"
+    "$EV/doctor-tsta-badlimit.txt" || fail "doctor did not name the bad OCP_ENQUEUE_MAX_ITEM_BYTES line"
 ina sh -ec 'printf "OCP_ENQUEUE_MAX_ITEM_BYTES=0\n" >>/etc/default/oceanmail-ocp'
-ina oceanmail-station-doctor >"$EV/doctor-testa-nolimit.txt" 2>&1 \
+ina oceanmail-station-doctor >"$EV/doctor-tsta-nolimit.txt" 2>&1 \
     || fail "doctor failed with OCP_ENQUEUE_MAX_ITEM_BYTES=0"
-grep -q '^OK    no size limit for mail queued for OCP' "$EV/doctor-testa-nolimit.txt" \
+grep -q '^OK    no size limit for mail queued for OCP' "$EV/doctor-tsta-nolimit.txt" \
     || fail "doctor did not read OCP_ENQUEUE_MAX_ITEM_BYTES=0 as no limit"
 # enqueue reads the file as UTF-8, as user oceanmail: one Latin-1 byte in a
 # comment, or a file only root can read, defers all mail, so both FAIL.
 ina sh -ec 'printf "# caf\351\n" >>/etc/default/oceanmail-ocp'
-if ina oceanmail-station-doctor >"$EV/doctor-testa-latin1.txt" 2>&1; then
+if ina oceanmail-station-doctor >"$EV/doctor-tsta-latin1.txt" 2>&1; then
     fail "doctor passed with a non-UTF-8 byte in /etc/default/oceanmail-ocp"
 fi
-grep -q '^FAIL  /etc/default/oceanmail-ocp is not valid UTF-8' "$EV/doctor-testa-latin1.txt" \
+grep -q '^FAIL  /etc/default/oceanmail-ocp is not valid UTF-8' "$EV/doctor-tsta-latin1.txt" \
     || fail "doctor did not report the non-UTF-8 /etc/default/oceanmail-ocp"
 ina cp /etc/default/oceanmail-ocp.e2e-saved /etc/default/oceanmail-ocp
 ina chmod 0600 /etc/default/oceanmail-ocp
 ina chown root:root /etc/default/oceanmail-ocp
-if ina oceanmail-station-doctor >"$EV/doctor-testa-unreadable.txt" 2>&1; then
+if ina oceanmail-station-doctor >"$EV/doctor-tsta-unreadable.txt" 2>&1; then
     fail "doctor passed with /etc/default/oceanmail-ocp unreadable by oceanmail"
 fi
-grep -q '^FAIL  user oceanmail cannot read /etc/default/oceanmail-ocp' "$EV/doctor-testa-unreadable.txt" \
+grep -q '^FAIL  user oceanmail cannot read /etc/default/oceanmail-ocp' "$EV/doctor-tsta-unreadable.txt" \
     || fail "doctor did not report /etc/default/oceanmail-ocp unreadable by oceanmail"
 ina mv /etc/default/oceanmail-ocp.e2e-saved /etc/default/oceanmail-ocp
 printf 'PASS: oceanmail-station-doctor reports the OCP size limit unset, set, bad, unreadable and not UTF-8\n'
 
 section "Power cut with mail waiting in OCP"
 # ADR: abrupt power removal is a supported operating condition. Queue mail
-# for testb, cut testa's power (SIGKILL to the whole container, no shutdown),
+# for tstb, cut tsta's power (SIGKILL to the whole container, no shutdown),
 # boot it again, and check nothing was lost and the mail still goes.
 PC_ID="<packaged-e2e-powercut-$RUN_ID@stationa.test>"
 link_idle
@@ -1024,9 +1034,9 @@ pc_job_seen() { pc_job_state >/dev/null; }
 pc_job_left() { [ "$(pc_job_state || true)" = left_postfix_queue ]; }
 wait_for 30 "Station observer saw the power-cut mail ($PC_QID) in Postfix" pc_job_seen
 ina sh -ec 'postconf -e "defer_transports ="; postfix reload; postqueue -f' >/dev/null
-wait_for 60 "power-cut mail queued for OCP" queued "$A" testb 1
+wait_for 60 "power-cut mail queued for OCP" queued "$A" tstb 1
 wait_for 30 "Station observer saw the power-cut mail ($PC_QID) leave Postfix" pc_job_left
-ina sh -c "cd $SPOOL/out/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/powercut-before.txt"
+ina sh -c "cd $SPOOL/out/tstb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/powercut-before.txt"
 docker kill "$A" >/dev/null
 docker start "$A" >/dev/null
 wait_for 90 "systemd back in $A after the power cut" ina sh -c 'systemctl is-system-running 2>/dev/null | grep -Eq "running|degraded"'
@@ -1034,7 +1044,7 @@ wait_for 60 "Station API back after the power cut" ina curl -fsS http://127.0.0.
 # The link was stopped before the cut but is enabled: it comes back at boot.
 wait_for 60 "OCP link back after the power cut" ina systemctl is-active --quiet oceanmail-ocp.service
 wait_for 120 "far-side mailbox has the power-cut mail" inb grep -qF "$PC_ID" /var/mail/bob
-ina sh -c "cd $SPOOL/sent/testb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/powercut-sent.txt"
+ina sh -c "cd $SPOOL/sent/tstb && find . -type f ! -name '.*' -exec sha256sum {} +" >"$EV/powercut-sent.txt"
 grep -qFf "$EV/powercut-before.txt" "$EV/powercut-sent.txt" || fail "queued item changed across the power cut"
 pc_job_left || fail "Station evidence for the power-cut mail ($PC_QID) lost across the power cut"
 printf 'PASS: mail queued for OCP survived a power cut and was delivered after boot\n'
@@ -1048,11 +1058,11 @@ ina sh -ec 'apt-get install -y -q --no-install-recommends /debs/oceanmail-statio
     >"$EV/lifecycle-reinstall.log" 2>&1 || fail "reinstall of oceanmail-station-mail failed"
 [ "$(ina systemctl is-enabled oceanmail-ocp.service)" = enabled ] || fail "OCP link not enabled after remove + reinstall"
 wait_for 30 "OCP link running after remove + reinstall" ina systemctl is-active --quiet oceanmail-ocp.service
-ina oceanmail-station-doctor --quiet >"$EV/doctor-testa-reinstalled.txt" || fail "doctor failed after reinstall"
+ina oceanmail-station-doctor --quiet >"$EV/doctor-tsta-reinstalled.txt" || fail "doctor failed after reinstall"
 # An administrator who turned the link off keeps it off across a reinstall.
 inb systemctl disable --now oceanmail-ocp.service >/dev/null 2>&1
 inb sh -ec 'apt-get install -y -q --reinstall --no-install-recommends /debs/oceanmail-station-mail_*.deb' \
-    >"$EV/lifecycle-reinstall-b.log" 2>&1 || fail "reinstall on testb failed"
+    >"$EV/lifecycle-reinstall-b.log" 2>&1 || fail "reinstall on tstb failed"
 [ "$(inb systemctl is-enabled oceanmail-ocp.service)" = disabled ] || fail "reinstall re-enabled an OCP link the admin disabled"
 # The Station service the same way: remove both packages, reinstall.
 inb sh -ec 'apt-get remove -y -q oceanmail-station-mail oceanmail-station' >"$EV/lifecycle-remove-b.log" 2>&1 \

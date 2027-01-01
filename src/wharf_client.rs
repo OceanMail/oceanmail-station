@@ -26,6 +26,7 @@ mod store;
 pub use http::{Answer, Identity, Link, WharfUrl};
 pub use store::{Current, Pending, State, WharfStore};
 
+use crate::station_name::{station_name, RULE};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rustls::pki_types::{CertificateDer, UnixTime};
 use serde::Deserialize;
@@ -214,6 +215,9 @@ impl WharfClient {
         let ca_sha256 = parse_fingerprint(ca_sha256).ok_or_else(|| {
             WharfError::Local("the CA fingerprint must be a SHA-256, 64 hex digits".into())
         })?;
+        // The Wharf refuses it too, but only after a round trip.
+        let call_sign = &station_name(call_sign)
+            .ok_or_else(|| WharfError::Local(format!("{call_sign:?} is refused: {RULE}")))?;
         let _held = self.store.lock()?;
         let mut state = self.store.load()?;
         if !replace && state.pending.is_some() {

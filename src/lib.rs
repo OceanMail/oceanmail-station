@@ -51,6 +51,7 @@ pub mod scheduler_store;
 pub mod scheduling_harness;
 pub mod scheduling_state;
 pub mod sending_grants;
+pub mod station_name;
 pub mod station_policy;
 pub mod status_api;
 pub mod status_summary;
@@ -563,9 +564,20 @@ pub fn initialize_station(db_path: &Path, requested_name: &str) -> Result<Statio
         metadata_get(&transaction, "station_id")?.unwrap_or_else(|| Uuid::new_v4().to_string());
     metadata_put_if_absent(&transaction, "station_id", &station_id)?;
 
-    let station_name =
-        metadata_get(&transaction, "station_name")?.unwrap_or_else(|| requested_name.to_string());
-    metadata_put_if_absent(&transaction, "station_name", &station_name)?;
+    // The package starts the service before setup gives the Station its name,
+    // so a stored UNNAMED_STATION gives way to a name once there is one. A
+    // real name stays (ADR-024).
+    let station_name = match metadata_get(&transaction, "station_name")? {
+        Some(stored) if stored != UNNAMED_STATION => stored,
+        _ => {
+            transaction.execute(
+                "INSERT INTO station_metadata(key, value) VALUES ('station_name', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [requested_name],
+            )?;
+            requested_name.to_string()
+        }
+    };
 
     let created_at_unix = match metadata_get(&transaction, "created_at_unix")? {
         Some(value) => value.parse::<i64>()?,
@@ -1081,10 +1093,16 @@ pub fn default_state_db_path() -> PathBuf {
     PathBuf::from("station.db")
 }
 
+/// The name of a Station that `oceanmail-station-setup` has not named yet.
+pub const UNNAMED_STATION: &str = "oceanmail-station";
+
+/// `OCEANMAIL_STATION_NAME`, which setup writes, or [`UNNAMED_STATION`]. Not
+/// the host name: a stored name is kept for good.
 pub fn default_station_name() -> String {
     env::var("OCEANMAIL_STATION_NAME")
-        .or_else(|_| env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "oceanmail-station".to_string())
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| UNNAMED_STATION.to_string())
 }
 
 pub fn now_unix() -> i64 {
@@ -1111,6 +1129,23 @@ mod tests {
         assert_eq!(second.station_name, "first-name");
         assert_eq!(first.created_at_unix, second.created_at_unix);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The package starts the service before setup: the first name given
+    /// replaces the placeholder, and no later one replaces that.
+    #[test]
+    fn setup_names_a_station_that_already_started() {
+        let (root, db) = schema_test_db("unnamed");
+        let first = initialize_station(&db, UNNAMED_STATION).expect("before setup");
+        assert_eq!(first.station_name, UNNAMED_STATION);
+        let named = initialize_station(&db, "wkrp").expect("after setup");
+        assert_eq!(named.station_name, "wkrp");
+        assert_eq!(named.station_id, first.station_id);
+        for later in [UNNAMED_STATION, "kslw"] {
+            let again = initialize_station(&db, later).expect("restart");
+            assert_eq!(again.station_name, "wkrp");
+        }
         let _ = fs::remove_dir_all(root);
     }
 

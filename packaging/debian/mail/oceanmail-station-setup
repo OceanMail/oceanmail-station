@@ -5,15 +5,17 @@
 #   oceanmail-station-setup --grid-name NAME --mail-domain DOMAIN [--submission [--submission-lan IP|--no-submission-lan]|--no-submission] [--force]
 #   oceanmail-station-setup --boat-name "BOAT" --mail-domain DOMAIN [--submission [--submission-lan IP|--no-submission-lan]|--no-submission] [--force]
 #   oceanmail-station-setup --suggest-name "BOAT"
+#   oceanmail-station-setup --check-name NAME
 #   oceanmail-station-setup --show
 #
 # --boat-name is ADR-011's interim rule for a vessel with no call sign: the
 # boat name reduced to [a-z0-9], a hyphen, and 4 characters that are easy
 # to spell over voice radio (no 0/o, 1/l/i), e.g. seawitch-7k2q.
 #
-# NAME is the vessel call sign (ADR-011 section 2), stored lowercase,
-# [a-z0-9-], 1-32 characters. It is the name OCP announces in its HELLO and
-# gives the modem as its call sign. ADR-011 treats it as fixed after
+# NAME is the vessel call sign (ADR-011 section 2) or an interim name as
+# above, stored lowercase. Any other name is refused, because the Server
+# refuses it when the Station registers; --check-name only says which. It is
+# the name OCP announces in its HELLO and gives the modem as its call sign. ADR-011 treats it as fixed after
 # setup, so a second run with a different name is refused without --force.
 #
 # DOMAIN is the mail domain this Station delivers locally. ADR-011 leaves the
@@ -77,12 +79,21 @@ LAN_CHAIN="$POSTFIX_DIR/oceanmail-submission-lan.pem"
 die() { printf 'oceanmail-station-setup: %s\n' "$1" >&2; exit 1; }
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-2}"
 }
 
-valid_grid_name() { # ADR-011: [a-z0-9-], 1-32, lowercase
-    printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$'
+NAME_RULE="a Station name is the vessel's call sign (such as WDC1234 or WKRP), or for a vessel without one the boat name, a hyphen and 4 characters without 0, o, 1, l or i (such as seawitch-7k2q)"
+
+valid_grid_name() { # ADR-011, as the Server takes it (src/station_name.rs)
+    case "$1" in ""|root|ship|*[!a-z0-9-]*) return 1 ;; esac
+    [ "${#1}" -le 32 ] || return 1
+    printf '%s' "$1" | LC_ALL=C grep -Eq \
+        -e '^[a-z][0-9][a-z0-9]{1,5}$' \
+        -e '^([a-z][a-z0-9]|[0-9][a-z])[0-9][a-z0-9]{1,4}$' \
+        -e '^([a-z][a-z0-9]{2}|[0-9][a-z][a-z0-9]|[0-9]{2}[a-z])[0-9][a-z0-9]{1,3}$' \
+        -e '^[a-z]{4}$' \
+        -e '^[a-z0-9]+-[a-hjkmnp-z2-9]{4}$'
 }
 
 valid_domain() {
@@ -157,6 +168,10 @@ while [ $# -gt 0 ]; do
         --grid-name=*) GRID_NAME="${1#*=}"; shift ;;
         --boat-name) BOAT_NAME="${2:-}"; shift 2 ;;
         --suggest-name) interim_name "${2:-}"; exit 0 ;;
+        --check-name)
+            NAME="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')"
+            valid_grid_name "$NAME" || die "'$NAME' is refused: $NAME_RULE"
+            printf '%s\n' "$NAME"; exit 0 ;;
         --mail-domain) MAIL_DOMAIN="${2:-}"; shift 2 ;;
         --mail-domain=*) MAIL_DOMAIN="${1#*=}"; shift ;;
         --submission)
@@ -203,10 +218,16 @@ MAIL_DOMAIN="$(printf '%s' "$MAIL_DOMAIN" | tr '[:upper:]' '[:lower:]')"
 if [ -z "$GRID_NAME" ] || [ -z "$MAIL_DOMAIN" ]; then
     usage
 fi
-valid_grid_name "$GRID_NAME" || die "grid name must be [a-z0-9-], 1-32 characters, no leading/trailing hyphen (ADR-011)"
+OLD_NAME="$(conf_get grid_name)"
+if ! valid_grid_name "$GRID_NAME"; then
+    # A Station named before this check keeps its name (ADR-011 fixes it) and
+    # its other settings stay changeable.
+    [ "$GRID_NAME" = "$OLD_NAME" ] || die "'$GRID_NAME' is refused: $NAME_RULE"
+    printf "oceanmail-station-setup: WARNING: the Server refuses the name '%s': %s. Re-commission this Station with a new name and --force before it registers.\n" \
+        "$GRID_NAME" "$NAME_RULE" >&2
+fi
 valid_domain "$MAIL_DOMAIN" || die "mail domain is not a valid domain name"
 
-OLD_NAME="$(conf_get grid_name)"
 if [ -n "$OLD_NAME" ] && [ "$OLD_NAME" != "$GRID_NAME" ] && [ "$FORCE" != 1 ]; then
     die "this Station is already '$OLD_NAME'; the Grid name is fixed after setup (ADR-011). Use --force only when re-commissioning."
 fi

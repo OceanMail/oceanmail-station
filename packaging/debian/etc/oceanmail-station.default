@@ -7,7 +7,7 @@
 # home.arpa and <station name>.<OCEANMAIL_STATION_DOMAIN>; every SAN must
 # be one of those (docs/DEVICE_PAIRING.md).
 #OCEANMAIL_TLS_SANS=oceanmail-station.local,192.168.4.1
-#OCEANMAIL_STATION_DOMAIN=oceanmail.fyi
+#OCEANMAIL_STATION_DOMAIN=oceangrid.fyi
 #OCEANMAIL_STATION_NAME=
 #OCEANMAIL_QUEUE_POLL_SECONDS=5
 # Kill a hung `postqueue -j` after this many seconds (failed observation).
