@@ -6,6 +6,7 @@
 # LAB ONLY: proves packaging, install and process wiring, not RF.
 # Usage (as root in debian:trixie): ci-install-smoke.sh DEB_DIR EVIDENCE_DIR
 set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
 DEBS="$(cd "${1:?deb dir}" && pwd)"
 EV="${2:?evidence dir}"
 mkdir -p "$EV"
@@ -171,9 +172,17 @@ section "OCP link runs peer_auth = require outside lab mode (#278)"
 OCP_UNIT=/usr/lib/systemd/system/oceanmail-ocp.service
 OCP_DEFAULTS=/etc/default/oceanmail-ocp
 for f in "$OCP_UNIT" "$OCP_DEFAULTS"; do [ -f "$f" ] || fail "$f missing"; done
+# Station #867: the unit as systemd layers it, drop-ins included. A drop-in
+# can replace ExecStart= or set Environment= and EnvironmentFile=, so those
+# come from every layer, not from the main unit alone.
+OCP_LAYERS="$(python3 "$HERE/systemd-unit-layers.py" oceanmail-ocp.service)" \
+    || fail "could not layer oceanmail-ocp.service and its drop-ins"
+printf '%s\n' "$OCP_LAYERS" | tee "$EV/ocp-unit-layers.txt"
+EXEC_START='' ENV_ASSIGN=() ENV_FILES=()
+eval "$OCP_LAYERS"
 # shellcheck disable=SC2016 # the unit's literal ${OCP_PEER_AUTH} and $OCP_OPTS.
-grep -q '^ExecStart=.* --peer-auth \${OCP_PEER_AUTH} \$OCP_OPTS$' "$OCP_UNIT" \
-    || fail "oceanmail-ocp.service does not pass --peer-auth \${OCP_PEER_AUTH} before \$OCP_OPTS"
+grep -q '^/usr/bin/oceanmail-ocp station .* --peer-auth \${OCP_PEER_AUTH} \$OCP_OPTS$' <<<"$EXEC_START" \
+    || fail "oceanmail-ocp.service, with its drop-ins, does not run oceanmail-ocp station with --peer-auth \${OCP_PEER_AUTH} last before \$OCP_OPTS"
 OCP_ENV=("$OCP_UNIT")
 for d in /usr/lib/systemd/system/oceanmail-ocp.service.d /etc/systemd/system/oceanmail-ocp.service.d; do
     [ -d "$d" ] && OCP_ENV+=("$d")
@@ -183,15 +192,33 @@ done
 if grep -rEq '^[[:space:]]*(Environment=)?"?OCEANMAIL_LAB_MODE=' "${OCP_ENV[@]}" "$OCP_DEFAULTS"; then
     fail "the shipped OCP unit, station.conf or defaults set OCEANMAIL_LAB_MODE"
 fi
-# The values the unit would start with: its Environment= lines, then the
-# defaults file (systemd lets any EnvironmentFile= override Environment=).
-# --peer-auth in OCP_OPTS comes last on the command line, so it wins.
+# The values the unit would start with: every layer's Environment=, then
+# each EnvironmentFile= in order (systemd lets an EnvironmentFile= override
+# Environment=). A file that isn't there is skipped: with a "-" systemd
+# skips it too, and without one (station.conf before setup) the unit
+# doesn't start. --peer-auth in OCP_OPTS comes last on the command line, so
+# it wins.
 # shellcheck disable=SC2016 # expanded by the inner bash, not here.
 OCP_EFFECTIVE="$(env -i bash -c '
+    n=$1; shift
     set -a
-    eval "$(sed -n "s/^Environment=//p" "$1")"
-    . "$2"
-    printf "%s %s\n" "--peer-auth $OCP_PEER_AUTH" "$OCP_OPTS"' _ "$OCP_UNIT" "$OCP_DEFAULTS")"
+    for ((i = 0; i < n; i++)); do export "$1"; shift; done
+    shopt -s nullglob
+    for f in "$@"; do
+        # systemd expands a wildcard EnvironmentFile= to its matches, in
+        # sorted order. An empty IFS keeps a path whole while it expands.
+        IFS=
+        m=(${f#-})
+        unset IFS
+        for g in "${m[@]}"; do
+            [ -f "$g" ] || continue
+            . "$g"
+        done
+    done
+    [ -z "${OCEANMAIL_LAB_MODE+x}" ] || { echo "OCEANMAIL_LAB_MODE is set" >&2; exit 1; }
+    printf "%s %s\n" "--peer-auth $OCP_PEER_AUTH" "$OCP_OPTS"' _ \
+    "${#ENV_ASSIGN[@]}" "${ENV_ASSIGN[@]}" "${ENV_FILES[@]}")" \
+    || fail "the OCP unit's layered environment sets OCEANMAIL_LAB_MODE, or a file in it fails to load"
 printf 'effective: %s\n' "$OCP_EFFECTIVE" | tee "$EV/ocp-peer-auth.txt"
 OCP_POLICY="$(printf '%s\n' "$OCP_EFFECTIVE" | grep -o -- '--peer-auth [a-z]*' | tail -n 1 | cut -d' ' -f2)"
 [ "$OCP_POLICY" = require ] || fail "a packaged Station would run OCP with peer_auth '$OCP_POLICY', not require"
