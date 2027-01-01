@@ -6,7 +6,7 @@ use crate::ocp::omail::{Class, Component, Compression, MailInner, MailObject, Ms
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const MSG: &[u8] =
-    b"From: joe@bddy.oceanmail.fyi\r\nTo: clark@kslw.oceanmail.fyi\r\n\r\nHello.\r\n";
+    b"From: joe@bddy.oceangrid.fyi\r\nTo: clark@kslw.oceangrid.fyi\r\n\r\nHello.\r\n";
 
 /// Lab keys of `kslw` (us), `bddy` and `wharf` in one directory.
 struct Lab {
@@ -35,7 +35,7 @@ impl Lab {
     fn store(&self) -> ObjectStore {
         ObjectStore::open(
             &self.root.join("objects"),
-            "KSLW.oceanmail.fyi",
+            "KSLW.oceangrid.fyi",
             self.keys("kslw"),
             Some("wharf".into()),
         )
@@ -57,14 +57,14 @@ impl Drop for Lab {
 fn mail() -> MailObject {
     let mut inner = MailInner {
         msg_id: MsgId {
-            station: "bddy.oceanmail.fyi".into(),
+            station: "bddy.oceangrid.fyi".into(),
             random: [7; 16],
         },
         created: 1_798_000_000,
-        from: Address::Grid("joe@bddy.oceanmail.fyi".into()),
-        to: Address::Grid("clark@kslw.oceanmail.fyi".into()),
+        from: Address::Grid("joe@bddy.oceangrid.fyi".into()),
+        to: Address::Grid("clark@kslw.oceangrid.fyi".into()),
         cc: vec![
-            Address::Grid("Clark@KSLW.oceanmail.fyi".into()),
+            Address::Grid("Clark@KSLW.oceangrid.fyi".into()),
             Address::Internet("herman@example.com".into()),
         ],
         components: vec![Component {
@@ -80,7 +80,7 @@ fn mail() -> MailObject {
     MailObject {
         outer: Outer {
             class: Class::Ordinary,
-            dest: "kslw.oceanmail.fyi".into(),
+            dest: "kslw.oceangrid.fyi".into(),
         },
         inner,
     }
@@ -101,12 +101,12 @@ fn a_good_object_is_unpacked() {
     assert_eq!(
         v,
         Verified {
-            msg_id: format!("{}@bddy.oceanmail.fyi", "07".repeat(16)),
+            msg_id: format!("{}@bddy.oceangrid.fyi", "07".repeat(16)),
             signer: "bddy".into(),
             created: 1_798_000_000,
-            from: "joe@bddy.oceanmail.fyi".into(),
+            from: "joe@bddy.oceangrid.fyi".into(),
             // The Cc line repeats the To recipient in capitals.
-            rcpts: rcpts(&["clark@kslw.oceanmail.fyi", "herman@example.com"]),
+            rcpts: rcpts(&["clark@kslw.oceangrid.fyi", "herman@example.com"]),
             message: MSG.to_vec(),
         }
     );
@@ -142,12 +142,12 @@ fn each_refusal_has_its_own_reason() {
     assert_eq!(refused(&bent), Refusal::Seal(SealError::BadSignature));
 
     let mut other = mail();
-    other.outer.dest = "zz9.oceanmail.fyi".into();
+    other.outer.dest = "zz9.oceangrid.fyi".into();
     let e = refused(&lab.seal("bddy", "kslw", &other));
-    assert_eq!(e, Refusal::WrongDest("zz9.oceanmail.fyi".into()));
+    assert_eq!(e, Refusal::WrongDest("zz9.oceangrid.fyi".into()));
     assert_eq!(
         e.to_string(),
-        "OMail object for zz9.oceanmail.fyi, not this Station"
+        "OMail object for zz9.oceangrid.fyi, not this Station"
     );
 
     assert_eq!(
@@ -218,22 +218,22 @@ fn a_station_speaks_only_for_itself_and_the_wharf_for_anyone() {
     };
 
     let mut neighbour = mail();
-    neighbour.inner.from = Address::Grid("ann@zz9.oceanmail.fyi".into());
+    neighbour.inner.from = Address::Grid("ann@zz9.oceangrid.fyi".into());
     assert_eq!(field(&neighbour), "from");
     // The right name in another domain is another Station.
     let mut elsewhere = mail();
     elsewhere.inner.from = Address::Grid("joe@bddy.example.com".into());
     assert_eq!(field(&elsewhere), "from");
     let mut internet = mail();
-    internet.inner.from = Address::Internet("joe@bddy.oceanmail.fyi".into());
+    internet.inner.from = Address::Internet("joe@bddy.oceangrid.fyi".into());
     assert_eq!(field(&internet), "from");
     let mut id = mail();
-    id.inner.msg_id.station = "zz9.oceanmail.fyi".into();
+    id.inner.msg_id.station = "zz9.oceangrid.fyi".into();
     assert_eq!(field(&id), "msg_id");
 
     let mut outside = mail();
     outside.inner.from = Address::Internet("ann@example.com".into());
-    outside.inner.msg_id.station = "zz9.oceanmail.fyi".into();
+    outside.inner.msg_id.station = "zz9.oceangrid.fyi".into();
     let v = store.verify(&lab.seal("wharf", "kslw", &outside)).unwrap();
     assert_eq!(
         (v.signer.as_str(), v.from.as_str()),
@@ -243,7 +243,7 @@ fn a_station_speaks_only_for_itself_and_the_wharf_for_anyone() {
     // With no Wharf named, a key called `wharf` is a Station like others.
     let plain = ObjectStore::open(
         &lab.root.join("objects"),
-        "kslw.oceanmail.fyi",
+        "kslw.oceangrid.fyi",
         lab.keys("kslw"),
         None,
     )
@@ -259,7 +259,7 @@ fn a_message_is_held_once_for_each_recipient() {
     let lab = Lab::new();
     let store = lab.store();
     let v = store.verify(&lab.seal("bddy", "kslw", &mail())).unwrap();
-    let clark = rcpts(&["clark@kslw.oceanmail.fyi"]);
+    let clark = rcpts(&["clark@kslw.oceangrid.fyi"]);
     assert_eq!(
         store.hold("aa", &v, &clark).unwrap(),
         Outcome::Held(clark.clone())
@@ -270,16 +270,16 @@ fn a_message_is_held_once_for_each_recipient() {
         Outcome::Already(clark.clone())
     );
     // The Wharf's copy: another object, the same message.
-    let shout = rcpts(&["Clark@kslw.oceanmail.fyi"]);
+    let shout = rcpts(&["Clark@kslw.oceangrid.fyi"]);
     assert_eq!(
         store.hold("bb", &v, &shout).unwrap(),
         Outcome::Duplicate(vec!["aa".into()])
     );
     // A Bcc copy for someone else aboard is not a duplicate for them.
-    let both = rcpts(&["clark@kslw.oceanmail.fyi", "lois@kslw.oceanmail.fyi"]);
+    let both = rcpts(&["clark@kslw.oceangrid.fyi", "lois@kslw.oceangrid.fyi"]);
     assert_eq!(
         store.hold("cc", &v, &both).unwrap(),
-        Outcome::Held(rcpts(&["lois@kslw.oceanmail.fyi"]))
+        Outcome::Held(rcpts(&["lois@kslw.oceangrid.fyi"]))
     );
     assert_eq!(
         store.hold("dd", &v, &both).unwrap(),
@@ -336,7 +336,7 @@ fn the_keys_must_be_the_stations_own() {
     let lab = Lab::new();
     let e = ObjectStore::open(
         &lab.root.join("objects"),
-        "kslw.oceanmail.fyi",
+        "kslw.oceangrid.fyi",
         lab.keys("bddy"),
         None,
     )

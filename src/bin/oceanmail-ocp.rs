@@ -11108,7 +11108,7 @@ mod inbound_limits_tests {
         let (mut sp, store) = spool("heldobject", only(|l| l.total_items = 100));
         let keys = OmailLabKeys::open(&sp.root.join("keys"), "kslw", LabMode::Lab).unwrap();
         sp.objects = Some(
-            ObjectStore::open(&sp.root.join("objects"), "kslw.oceanmail.fyi", keys, None).unwrap(),
+            ObjectStore::open(&sp.root.join("objects"), "kslw.oceangrid.fyi", keys, None).unwrap(),
         );
         let (object, dup) = (data(10, 1), data(20, 2));
         let adm = Admission::new(&sp, &store, "P");

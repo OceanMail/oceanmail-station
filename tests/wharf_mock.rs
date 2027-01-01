@@ -1430,6 +1430,17 @@ fn requests(mock: &Mock) -> u32 {
 async fn a_station_registers_waits_and_is_approved() {
     let mock = start_mock().await;
     let boat = Boat::new();
+    // A name the Wharf would refuse is refused here; nothing is sent.
+    let sha = mock.state.lock().unwrap().ca_sha();
+    let bad = boat
+        .client()
+        .register(&mock.url(), "boat1", &sha, false, NOW)
+        .await;
+    assert!(
+        matches!(&bad, Err(WharfError::Local(why)) if why.contains("boat1")),
+        "{bad:?}"
+    );
+    assert_eq!(requests(&mock), 0);
     let requested = boat.register(&mock).await.unwrap();
     {
         // The operator compares this with what the Wharf shows.

@@ -11,8 +11,8 @@ job `packaged-mail` in `station-debs.yml`), or the packaged file it relies
 on. Citations are `file:line` at `main` `d7b6754`. If a command here and the
 cited file disagree, the cited file wins; fix this runbook.
 
-Throughout, Station A is `testa` (mail domain `stationa.test`, user `alice`)
-and Station B is `testb` (`stationb.test`, `bob`), as in the CI test
+Throughout, Station A is `tsta` (mail domain `stationa.test`, user `alice`)
+and Station B is `tstb` (`stationb.test`, `bob`), as in the CI test
 (`packaging/ci-packaged-mail-e2e.sh:165-166`). Pick your own names; Grid names
 are `[a-z0-9-]`, stored lowercase (`packaging/debian/mail/oceanmail-station-setup:13-17`).
 
@@ -112,13 +112,13 @@ Run these on each Station, with that Station's values
 (`packaging/ci-packaged-mail-e2e.sh:140-166`). Station A:
 
 ```sh
-oceanmail-station-setup --grid-name testa --mail-domain stationa.test
-oceanmail-peer add testb --mail-domain stationb.test
-oceanmail-peer list                                   # testb<TAB>stationb.test
+oceanmail-station-setup --grid-name tsta --mail-domain stationa.test
+oceanmail-peer add tstb --mail-domain stationb.test
+oceanmail-peer list                                   # tstb<TAB>stationb.test
 ```
 
-Station B is the mirror image: `--grid-name testb --mail-domain stationb.test`,
-then `oceanmail-peer add testa --mail-domain stationa.test`.
+Station B is the mirror image: `--grid-name tstb --mail-domain stationb.test`,
+then `oceanmail-peer add tsta --mail-domain stationa.test`.
 
 What they do:
 
@@ -244,7 +244,7 @@ ss -tnp | grep oceanmail-ocp                                # TNC connection ope
 oceanmail-station-doctor                                    # exit 0, ends "Mail path ready."
 ```
 
-The listening line reads `[ocp tnc ...] listening on TNC port 8300 as testa`
+The listening line reads `[ocp tnc ...] listening on TNC port 8300 as tsta`
 (`ocp/src/tnc.rs:367`). `oceanmail-station-doctor` prints one `OK`, `WARN` or
 `FAIL` line per check and exits 1 on any `FAIL`
 (`packaging/debian/mail/oceanmail-station-doctor:2-12`). In the lab it reports
@@ -289,19 +289,19 @@ postconf -e "defer_transports ="; postfix reload; postqueue -f
 
 What happens, and where to look:
 
-1. Postfix A routes `stationb.test` to `ocp:testb`; its `ocp` pipe runs
+1. Postfix A routes `stationb.test` to `ocp:tstb`; its `ocp` pipe runs
    `oceanmail-ocp enqueue`, which writes one OCP mail item into
-   `/var/spool/oceanmail/ocp/out/testb/`
+   `/var/spool/oceanmail/ocp/out/tstb/`
    (`packaging/debian/mail/oceanmail-station-setup:149`,
    `src/bin/oceanmail-ocp.rs:44-46`). Check:
-   `ls /var/spool/oceanmail/ocp/out/testb`.
-2. Within `--poll-s` the link on A calls `testb`. Its journal shows
-   `CONNECTED`, then `call testb: complete version Some(...) custody 1/1 pulled 0`
-   and `call testb: rc=0`, then a `teardown:` line
+   `ls /var/spool/oceanmail/ocp/out/tstb`.
+2. Within `--poll-s` the link on A calls `tstb`. Its journal shows
+   `CONNECTED`, then `call tstb: complete version Some(...) custody 1/1 pulled 0`
+   and `call tstb: rc=0`, then a `teardown:` line
    (`src/bin/oceanmail-ocp.rs:1181`, `:1315-1329`; `ocp/src/session.rs:215-226`; `ocp/src/tnc.rs:159`).
 3. B stores the item and gives custody. A appends the custody record to
-   `state/custody-received.jsonl` and moves the item from `out/testb/` to
-   `sent/testb/` (`src/bin/oceanmail-ocp.rs:1239-1280`).
+   `state/custody-received.jsonl` and moves the item from `out/tstb/` to
+   `sent/tstb/` (`src/bin/oceanmail-ocp.rs:1239-1280`).
 4. B hands the item to its Postfix with `sendmail`, logs
    `<fingerprint>: handed_to_postfix from ... to ...` and appends a record to
    `state/handed-to-postfix.jsonl` (`src/bin/oceanmail-ocp.rs:1008-1037`).
@@ -322,14 +322,14 @@ reply come back inside one call from A, follow the CI flow
 2. On A, `systemctl stop oceanmail-ocp.service`.
 3. On B, send the reply from `bob@stationb.test` to `alice@stationa.test`
    with `sendmail` as above, and check that it waits in
-   `/var/spool/oceanmail/ocp/out/testa/`.
+   `/var/spool/oceanmail/ocp/out/tsta/`.
 4. On A, send a second message to `bob@stationb.test` and check that it
-   waits in `/var/spool/oceanmail/ocp/out/testb/`. A only calls when it has
+   waits in `/var/spool/oceanmail/ocp/out/tstb/`. A only calls when it has
    mail to send.
 5. On A, `systemctl start oceanmail-ocp.service`. A's one call delivers the
    second message and pulls the reply: A's journal shows
-   `call testb: complete ... custody 1/1 pulled 1`, B's journal shows no
-   `call testa: rc=` line, and `grep <reply Message-ID> /var/mail/alice`
+   `call tstb: complete ... custody 1/1 pulled 1`, B's journal shows no
+   `call tsta: rc=` line, and `grep <reply Message-ID> /var/mail/alice`
    finds the reply.
 6. Put B's `OCP_OPTS` back to `"--poll-s 5 --pull-s 0"` and restart its link.
 
