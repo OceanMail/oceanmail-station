@@ -55,6 +55,7 @@ Medium repeats closely: `tier1` medium seed 1 gave 142.2, 142.4 and 142.6 bps ov
 |---|---|---|
 | `arm_m0.py` | M0, Mercury floor (not a candidate) | The same compressed bytes C4 sends, as one raw stream over one Mercury session. No framing, custody or resume. Shows how much airtime is Mercury's own. |
 | `arm_c4.py` + `ocp.py` | C4, OCP 0.1 prototype (ADR-014, proposed) | OceanMail Custody Protocol prototype on Mercury's TCP interface: hello with version negotiation, offer/want by content fingerprint with from-offset resume, item stream, custody records, durable fingerprint-keyed store. No retransmission of its own. Wire format: `oceanmail-project` `docs/specifications/ocp-draft.md`. Relays forward what they took custody of. |
+| `arm_preempt.py` | Radio claim preempt (station #690, not a candidate) | Two Rust `oceanmail-ocp station` processes in lab mode. The #688 lab hook (`SIGUSR1`) claims the radio on the caller while an item is in flight and is released after `DISCONNECTED`. See "Radio claim preempt" below. |
 
 
 Not run, on purpose:
@@ -311,6 +312,82 @@ gets few redials in a 300 s window. With 8 audible boats the simulator runs 72
 channel processes and may fall behind real time; `late_blocks` and
 `max_late_ms` show it. CI: dispatch `job=call-cost` or `job=contention` with
 `calls_size=smoke` (default) or `full`.
+
+## Radio claim preempt (station #690)
+
+`arm_preempt.py` measures what the #688 radio claim does to a running
+session. SIMULATOR evidence only. Results use schema
+`oceanmail-s0-preempt-1`, which `annotate.py` turns into check-run notices
+and `summarize.py` skips.
+
+```sh
+sudo -E python3 lab/s0-sim/arm_preempt.py --ocp-bin target/release/oceanmail-ocp \
+    --profile poor --seed 1 --max-version 0.2 --out results/preempt-poor-s1.json
+python3 lab/s0-sim/arm_preempt.py --table results
+```
+
+- **The run.** Station `n0` has one 16 KiB mail item (`--item-kb`) queued for
+  `n1` and calls it. `--preempt-at` seconds (default 5) after `n1` first
+  holds a stored partial of the item, the arm sends `SIGUSR1` to `n0` (the
+  claim). When `n0`'s Mercury reports `DISCONNECTED`, it sends `SIGUSR2` (the
+  release). `n0` calls again on its next poll (`--poll-s 5`), and the arm
+  waits for custody.
+- **Each row** gives the end and the phase `n0` named, and Mercury's last
+  `BUFFER` before the claim. `hangup_commands` lists the commands `n0` sent
+  to end the link after the claim: `ABORT` since #852 (twice if Mercury
+  stays silent), `DISCONNECT` before it. The row gives the claim to the
+  first of them, and to `DISCONNECTED`, in wall and in virtual time. It says
+  whether `n1` handed the item to `sendmail` before the next call, the
+  partial left, and how the next session got the item. A resume counts
+  only on the air: the next session's first `ITEM` for the item starts at
+  an offset above 0 that `n1` held, read from `n1`'s data capture
+  (`resume_offset`, `resume_points`). A session that sends it from 0 with
+  a partial on disk fails the run. `deliveries` counts
+  `n1`'s hand-offs of that item, and 1 is wanted. `answered_sessions` is
+  `n1`'s summary line for each session.
+- **The phase is `custody`, not `items`.** The caller hands the whole item
+  to Mercury at once, and Mercury takes up to 128 KiB into its ARQ buffer.
+  So `items` lasts only as long as that write, and a claim made while the
+  item is on the air finds the caller waiting for `CUSTODY`.
+- **0.3.** The station mail path takes no link keys (`station` refuses
+  `--lab-keys`, #381). So with `--max-version 0.3` it offers 0.3, and every
+  session speaks 0.2. `negotiated_version` says which was spoken.
+- **CI:** one `good` run in the smoke job, on pull requests that touch
+  `ocp/` or `lab/s0-sim/`, as a check-run notice (#357).
+
+Measured 2026-12-28, Mercury v1.9.27 (`2433fa0d`), station main at #824. 24
+runs: four levels, seeds 1 to 3, `--max-version` 0.2 and 0.3. Every run
+has `late_blocks` 0. Rows: `preempt-690-2026-12-28.jsonl`. **SIMULATOR
+results only, never on-air evidence:**
+
+| Level (SIMULATOR) | Runs | Claim to DISCONNECTED, s: min / median / max | Handed off before the next call | Resumed from a stored offset | Delivered twice (all runs) |
+|---|---|---|---|---|---|
+| good | 6 | 86 / 98 / 138 | 6 | 0 | 0 |
+| moderate | 6 | 140 / 176 / 188 | 2 | 4 | 0 |
+| poor | 6 | 160 / 182 / 200 | 0 | 6 | 0 |
+| tier01 | 6 | 175 / 180 / 192 | 0 | 6 | 0 |
+
+These 24 rows predate #852 and the on-air resume check. `n0` sent
+`DISCONNECT`, and their `resume` says only that `n1` held a partial when the
+next call began. "Handed off before the next call" counts `n1`'s hand-offs
+to `sendmail` before `n0` dialled again, after `DISCONNECTED`. #851 runs
+the matrix again with `ABORT` and the on-air check.
+
+What the runs show:
+- **The claim does not free the radio in seconds.** Every run ends
+  `Preempted`, and `n0` sends `DISCONNECT` at once (0.0 s). But Mercury
+  answers `DISCONNECT` by first sending what its buffer holds: the whole
+  item, 16,671 bytes, in every run. At `good` the item gets out, and
+  `DISCONNECTED` follows 86 to 138 s after the claim. At `poor` and `tier01`
+  Mercury reports `DISCONNECTED` 160 to 200 s after the claim, with the item
+  not yet through. #816 §2 estimated 10 to 25 s. #849 changes the claim to
+  Mercury's `ABORT`, which clears the buffer, and #851 measures it again.
+- **No item was delivered twice.** When the preempted session got the item
+  across, the next session offered it again and `n1` gave custody without
+  asking for it. When it did not, the next session asked for it and `n1`
+  continued from the partial it had stored (`resume`), and handed it to
+  `sendmail` once.
+- **Wall and virtual time agree** within 0.04 s in every run.
 
 ## Removed arms
 
