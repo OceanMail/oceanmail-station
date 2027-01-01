@@ -366,13 +366,6 @@ plain-HTTP fallback.
   not built). A `OCEANMAIL_TLS_SANS` entry outside the CA's names stops
   start-up and names the entry, since one such name in the certificate
   would make devices refuse it for all its names.
-- A CA made before the Station domain became `oceangrid.fyi` (station #875)
-  still permits only `<station name>.oceanmail.fyi`. With the new default the
-  daemon says so at start, and refuses to start when `OCEANMAIL_TLS_SANS` has
-  the new name. Either keep the old name (use it in `OCEANMAIL_TLS_SANS` and
-  set `OCEANMAIL_STATION_DOMAIN=oceanmail.fyi`), or stop the service, move the
-  TLS directory aside, start it and pair every device again. A Station reached
-  only by LAN address, `.local` or `home.arpa` keeps working unchanged.
 - A CA made before #53 has no `ca.names` and is not changed: it still has no
   name constraints, and the daemon says so at start. To constrain it, move
   the TLS directory aside, restart and pair every device again.

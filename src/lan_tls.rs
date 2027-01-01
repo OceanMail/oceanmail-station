@@ -48,9 +48,6 @@ pub struct TlsMaterial {
     /// False for a CA made before station #53, which has no name
     /// constraints and can vouch for any name.
     pub ca_name_constrained: bool,
-    /// Set when the CA was made for another DNS name than the Station has
-    /// now: what that means and what to do.
-    pub ca_name_note: Option<String>,
 }
 
 /// The DNS zone Station names live under when `OCEANMAIL_STATION_DOMAIN`
@@ -151,27 +148,6 @@ pub fn san_permitted(san: &SanType, station_dns: Option<&str>) -> bool {
         }
         _ => false,
     }
-}
-
-/// What to do about a CA made for `ca_dns` on a Station that is now called
-/// `station_dns`.
-fn other_name_advice(dir: &Path, ca_dns: Option<&str>, station_dns: &str) -> String {
-    let keep = ca_dns.map_or(String::new(), |old| {
-        let domain = match (old.split_once('.'), station_dns.split_once('.')) {
-            (Some((was, zone)), Some((is, _))) if was == is => {
-                format!(" and set OCEANMAIL_STATION_DOMAIN={zone}")
-            }
-            _ => String::new(),
-        };
-        format!("To keep the old name, use {old} in OCEANMAIL_TLS_SANS{domain}. ")
-    });
-    format!(
-        "the Station CA was made for {}, and this Station is now {station_dns}. {keep}To use \
-         {station_dns}, make a new CA: stop oceanmail-station, move {} aside, start it again, \
-         and pair every device again",
-        ca_dns.unwrap_or("a Station without a DNS name"),
-        dir.display()
-    )
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -335,28 +311,17 @@ pub fn ensure_tls_material(
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
-    let mut ca_name_note = None;
     if let Some(names) = &ca_names {
         let ca_dns = (!names.is_empty()).then_some(names.as_str());
-        ca_name_note = station_dns
-            .filter(|now| Some(*now) != ca_dns)
-            .map(|now| other_name_advice(dir, ca_dns, now));
         if let Some(san) = sans.iter().find(|san| !san_permitted(san, ca_dns)) {
-            if let Some(note) = ca_name_note
-                .as_ref()
-                .filter(|_| san_permitted(san, station_dns))
-            {
-                return Err(invalid(&format!(
-                    "OCEANMAIL_TLS_SANS entry {} is not a name this CA may vouch for: {note}",
-                    san_text(san)
-                )));
-            }
             return Err(invalid(&format!(
                 "OCEANMAIL_TLS_SANS entry {} is outside the Station CA's name constraints \
-                 (private and loopback addresses, .local, home.arpa{}{})",
+                 (private and loopback addresses, .local, home.arpa{}{}). A new Station name needs a new \
+                 CA: move {} aside, start again and pair every device again",
                 san_text(san),
                 if ca_dns.is_some() { ", " } else { "" },
-                ca_dns.unwrap_or("")
+                ca_dns.unwrap_or(""),
+                dir.display()
             )));
         }
     }
@@ -420,7 +385,6 @@ pub fn ensure_tls_material(
         ca_sha256,
         server_config: Arc::new(config),
         ca_name_constrained: ca_names.is_some(),
-        ca_name_note,
     })
 }
 
@@ -754,6 +718,7 @@ mod tests {
         .unwrap();
         assert!(err.to_string().contains("station.boat"), "{err}");
         assert!(err.to_string().contains("wkrp.oceangrid.fyi"), "{err}");
+        assert!(err.to_string().contains("needs a new CA"), "{err}");
         // A later Station name does not widen what the CA was made for.
         assert!(ensure_tls_material(
             &dir,
@@ -769,48 +734,6 @@ mod tests {
             parse_sans("wkrp.oceangrid.fyi").unwrap(),
         )
         .is_ok());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    /// Station #875: a CA from before the move to oceangrid.fyi vouches only
-    /// for the old name. The new name stops start-up with what to do; a
-    /// Station reached by other names starts and says the same.
-    #[test]
-    fn a_ca_made_for_the_old_domain_says_what_to_do() {
-        let dir = tmp_dir();
-        let old = station_dns_name("WKRP", "oceanmail.fyi");
-        let now = station_dns_name("WKRP", DEFAULT_STATION_DOMAIN);
-        assert_eq!(now.as_deref(), Some("wkrp.oceangrid.fyi"));
-        let start = |dns: &Option<String>, sans: &str| {
-            ensure_tls_material(&dir, "station-a", dns.as_deref(), parse_sans(sans).unwrap())
-        };
-        assert_eq!(start(&old, "10.0.0.1").unwrap().ca_name_note, None);
-
-        let err = start(&now, "10.0.0.1,wkrp.oceangrid.fyi").err().unwrap();
-        let note = start(&now, "10.0.0.1").unwrap().ca_name_note.unwrap();
-        for text in [err.to_string(), note] {
-            for part in [
-                "made for wkrp.oceanmail.fyi",
-                "use wkrp.oceanmail.fyi in OCEANMAIL_TLS_SANS",
-                "set OCEANMAIL_STATION_DOMAIN=oceanmail.fyi",
-                "make a new CA",
-                dir.to_str().unwrap(),
-                "pair every device again",
-            ] {
-                assert!(text.contains(part), "{part:?} is not in {text:?}");
-            }
-        }
-
-        // Both ways out work.
-        assert!(start(&old, "wkrp.oceanmail.fyi").is_ok());
-        fs::remove_dir_all(&dir).unwrap();
-        let fresh = start(&now, "wkrp.oceangrid.fyi").unwrap();
-        assert_eq!(fresh.ca_name_note, None);
-        // Another Station name: the old domain is no way out, so not named.
-        let other = start(&Some("kslw.oceangrid.fyi".into()), "10.0.0.1").unwrap();
-        let note = other.ca_name_note.unwrap();
-        assert!(note.contains("made for wkrp.oceangrid.fyi"), "{note}");
-        assert!(!note.contains("OCEANMAIL_STATION_DOMAIN"), "{note}");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -871,7 +794,7 @@ mod tests {
     #[test]
     fn station_dns_names_are_single_labels_under_the_domain() {
         assert_eq!(
-            station_dns_name("WKRP", "oceangrid.fyi").as_deref(),
+            station_dns_name("WKRP", DEFAULT_STATION_DOMAIN).as_deref(),
             Some("wkrp.oceangrid.fyi")
         );
         assert_eq!(

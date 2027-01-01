@@ -200,9 +200,6 @@ async fn main() -> Result<(), AnyError> {
                      vouch for any name; a new CA (and re-pairing) is needed to constrain it"
                 );
             }
-            if let Some(note) = &material.ca_name_note {
-                eprintln!("lan_tls: {note}");
-            }
             Some((address, material))
         }
         Err(_) => None,

@@ -219,13 +219,7 @@ if [ -z "$GRID_NAME" ] || [ -z "$MAIL_DOMAIN" ]; then
     usage
 fi
 OLD_NAME="$(conf_get grid_name)"
-if ! valid_grid_name "$GRID_NAME"; then
-    # A Station named before this check keeps its name (ADR-011 fixes it) and
-    # its other settings stay changeable.
-    [ "$GRID_NAME" = "$OLD_NAME" ] || die "'$GRID_NAME' is refused: $NAME_RULE"
-    printf "oceanmail-station-setup: WARNING: the Server refuses the name '%s': %s. Re-commission this Station with a new name and --force before it registers.\n" \
-        "$GRID_NAME" "$NAME_RULE" >&2
-fi
+valid_grid_name "$GRID_NAME" || die "'$GRID_NAME' is refused: $NAME_RULE"
 valid_domain "$MAIL_DOMAIN" || die "mail domain is not a valid domain name"
 
 if [ -n "$OLD_NAME" ] && [ "$OLD_NAME" != "$GRID_NAME" ] && [ "$FORCE" != 1 ]; then
