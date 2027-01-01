@@ -522,6 +522,62 @@ fn unknown_signers_cannot_push_out_known_ones() {
     assert_eq!(e.receipts.len(), 3);
 }
 
+/// Making room never drops the message whose pass is on the air: the
+/// one-pass-at-a-time rule depends on it.
+#[test]
+fn making_room_keeps_the_pass_on_the_air() {
+    let mut e = Engine::new(
+        Policy {
+            places: 1,
+            ..Policy::default()
+        },
+        1,
+    );
+    e.on(Duration::ZERO, Event::Internet { up: true });
+    hear(&mut e, Duration::ZERO, object(1, BOAT, 1, Kind::Report));
+    let first: Vec<Action> = (0..10).flat_map(|t| e.poll(S * t, &mut yes)).collect();
+    assert!(first.contains(&Action::Forward { id: id(1), pass: 1 }));
+
+    // A second message from another boat comes in while that pass is out.
+    let other = Object {
+        emergency: vec![8],
+        ..object(2, OTHER, 1, Kind::Report)
+    };
+    let heard = hear(&mut e, S * 10, other);
+    assert!(!heard.iter().any(|a| matches!(a, Action::Stopped { .. })));
+    let during: Vec<Action> = (10..60).flat_map(|t| e.poll(S * t, &mut yes)).collect();
+    assert!(
+        !during.iter().any(|a| matches!(a, Action::Forward { .. })),
+        "a second pass while the first is on the air: {during:?}"
+    );
+
+    // Once the pass is over, the older message makes room as before.
+    e.on(
+        S * 60,
+        Event::PassOver {
+            id: id(1),
+            sent: true,
+        },
+    );
+    let next = hear(
+        &mut e,
+        S * 61,
+        Object {
+            emergency: vec![9],
+            ..object(3, OTHER, 1, Kind::Report)
+        },
+    );
+    assert!(next.contains(&Action::Stopped {
+        id: id(1),
+        why: Stop::NoRoom
+    }));
+    assert!(next.contains(&Action::Stopped {
+        id: id(2),
+        why: Stop::NoRoom
+    }));
+    assert_eq!(e.entries.len(), 1);
+}
+
 /// Following [`Engine::next_due`] alone misses nothing.
 #[test]
 fn next_due_is_when_something_happens() {

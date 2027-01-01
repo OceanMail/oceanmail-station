@@ -725,7 +725,11 @@ impl Engine {
     }
 
     /// Keep to the places for `new`'s kind of signer. Finished messages go
-    /// first, then the oldest; never `new` itself.
+    /// first, then the oldest; never `new` itself, and never the message
+    /// whose pass is on the air: the one-pass-at-a-time rule reads it, so
+    /// dropping it would let a second pass start while the radio sends.
+    /// That one message may take a place more than `places` until its pass
+    /// is over.
     fn make_room(&mut self, new: &Fingerprint, out: &mut Vec<Action>) {
         let verified = self.entries[new].verified();
         while self
@@ -735,13 +739,15 @@ impl Engine {
             .count()
             > self.policy.places.max(1)
         {
-            let gone = self
+            let Some(gone) = self
                 .entries
                 .iter()
-                .filter(|(id, e)| e.verified() == verified && *id != new)
+                .filter(|(id, e)| e.verified() == verified && *id != new && e.out.is_none())
                 .min_by_key(|(_, e)| (e.stopped.is_none(), e.order))
                 .map(|(id, _)| *id)
-                .expect("more than one");
+            else {
+                return; // only the message on the air is left to drop
+            };
             let mut e = self.entries.remove(&gone).expect("listed above");
             stop(&mut e, Stop::NoRoom, out);
         }
