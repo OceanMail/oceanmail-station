@@ -74,6 +74,20 @@ class Annotate(unittest.TestCase):
         self.assertIn("title=s0 smoke call-cost poor snr-6 s3::connected 27 of 30; miss 10%", text)
         self.assertIn("title=s0 smoke contention b4 hidden bo30 s1::completed 3 of 4 in window", text)
 
+    def test_preempt_rows(self):
+        # station #690: the radio claim arm
+        self.put("p.json", {"schema": "oceanmail-s0-preempt-1", "scenario": "preempt", "run_id": "p1",
+                            "profile": "poor", "max_version": "0.3", "seed": 2, "end": "Preempted",
+                            "phase": "custody", "claim_to_disconnected_s": 81.44,
+                            "mercury_buffer_at_claim": 16671,
+                            "resume": "not needed: the preempted session delivered the item whole",
+                            "deliveries": 1, "late_blocks": 2})
+        lines, _ = self.run_main()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("::notice title=s0 smoke preempt poor v0.3 s2::"), lines[0])
+        self.assertIn("end Preempted in custody; claim to DISCONNECTED 81.4 s; Mercury buffer at claim 16671 B", lines[0])
+        self.assertIn("deliveries 1; late_blocks 2 (discarded, SIM-5); run p1", lines[0])
+
     def test_past_the_cap_a_summary_row_names_the_rest(self):
         for i in range(14):
             self.put("r%02d.json" % i, arm("run-%02d" % i, seed=i + 1, late=1 if i == 13 else 0))

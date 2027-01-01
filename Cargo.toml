@@ -31,7 +31,7 @@ subtle = "=2.6.1"
 # exact as ADR-028 rule 2 asks (station #811).
 curve25519-dalek = "=5.1.0"
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
-time = { version = "=0.3.55", features = ["parsing"] }
+time = { version = "=0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "=1.54.2", features = ["macros", "rt-multi-thread", "net", "io-util", "io-std", "process", "signal", "sync", "time"] }
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
 

@@ -33,7 +33,7 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 256 * 1024;
 /// A `Retry-After` longer than this is cut to it. The Wharf sends at most 24 hours (its
 /// renewal limit, `oceanmail-server` `stations/renew.rs` at `23e0141`).
-const MAX_RETRY_AFTER: u64 = 24 * 3600;
+pub(super) const MAX_RETRY_AFTER: u64 = 24 * 3600;
 /// The wait after a `429` without `Retry-After`, where the route has no
 /// wait of its own.
 const DEFAULT_RETRY_AFTER: u64 = 3600;

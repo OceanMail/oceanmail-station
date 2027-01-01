@@ -74,6 +74,19 @@ ask() { # var prompt [default]
 
 valid_pair() { printf '%s' "$1" | grep -Eq '^[A-Za-z0-9-]+=[A-Za-z0-9.-]+$'; }
 
+# The same check as oceanmail-station-setup, made before anything is installed.
+NAME_RULE="a Station name is the vessel's call sign (such as WDC1234 or WKRP), or for a vessel without one the boat name, a hyphen and 4 characters without 0, o, 1, l or i (such as seawitch-7k2q)"
+valid_grid_name() { # ADR-011, as the Server takes it (src/station_name.rs)
+    case "$1" in ""|root|ship|*[!a-z0-9-]*) return 1 ;; esac
+    [ "${#1}" -le 32 ] || return 1
+    printf '%s' "$1" | LC_ALL=C grep -Eq \
+        -e '^[a-z][0-9][a-z0-9]{1,5}$' \
+        -e '^([a-z][a-z0-9]|[0-9][a-z])[0-9][a-z0-9]{1,4}$' \
+        -e '^([a-z][a-z0-9]{2}|[0-9][a-z][a-z0-9]|[0-9]{2}[a-z])[0-9][a-z0-9]{1,3}$' \
+        -e '^[a-z]{4}$' \
+        -e '^[a-z0-9]+-[a-hjkmnp-z2-9]{4}$'
+}
+
 # ------------------------------------------------------------ preflight
 [ "$(id -u)" = 0 ] || die "run as root (sudo sh $(basename "$0"))"
 [ -r /etc/os-release ] || die "cannot read /etc/os-release"
@@ -110,6 +123,10 @@ if [ "$PACKAGES_ONLY" = 0 ] && [ -z "$ALREADY" ]; then
             ask BOAT "Boat name" ""
             [ -n "$BOAT" ] || die "a call sign or a boat name is needed"
         fi
+    fi
+    if [ -n "$GRID" ]; then
+        GRID="$(printf '%s' "$GRID" | tr '[:upper:]' '[:lower:]')"
+        valid_grid_name "$GRID" || die "'$GRID' is refused: $NAME_RULE"
     fi
     if [ -z "$DOMAIN" ]; then
         say ""
