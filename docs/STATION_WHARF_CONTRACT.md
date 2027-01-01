@@ -20,7 +20,7 @@ vectors say which side has to change, and the disagreement is reported on the St
 | Identity and certificate renewal | Pinned: as served today | `identity` | yes |
 | Control: crew grants (ADR-015) | Pinned: as served today | `grants` | yes |
 | Control: telemetry | Pinned (the Wharf calls the shape provisional) | `telemetry` | yes |
-| Control: key directory (ADR-016) | Pinned: `KEY_DIRECTORY.md` v1 | `keys` | yes |
+| Control: key directory (ADR-016) | Pinned: `KEY_DIRECTORY.md` v1 and v2 (records) | `keys` | yes |
 | Item hand-off | **Open**: protocol not chosen (ADR-025 decision 4) | none yet | no |
 | Wharf receipt | **Open**: waits on project PR #74 (OPEN-11, OPEN-12) | none yet | no |
 | Balance sync | **Open**: nothing is specified or served | none yet | no |
@@ -153,9 +153,13 @@ that file's.
 
 The Station's side of those rules is `src/key_directory.rs` (station #812). It checks a record
 whoever handed it over, keeps the newest one of each Station in the Station database, and gives a
-sealing key or the reason why there is none. It is tested with records that `oceanmail-server`
-at `ba8d01a` signed. `oceanmail-station-wharf keys` fetches the directory into it. Nothing seals to
-these keys yet.
+sealing key or the reason why there is none. It reads v1 and v2 records (station #833): a v2
+record also gives the Station's Ed25519 signing key, and a record of a version the Station doesn't
+know counts by its serial but gives no key. It is tested with records that `oceanmail-server`
+at `ba8d01a` signed, and with the 21 reader fixtures of `docs/fixtures/key-record` at server
+`7c28be2` (`tests/vectors/key-record`). `oceanmail-station-wharf keys` fetches the directory into it.
+Nothing seals to these keys, or checks a signature with a signing key, yet. Handing in this
+Station's own signing key (`PUT /v0/station/keys/sealing` with `signing_key`) is not built yet.
 
 ### 5.2 Telemetry (provisional shape)
 

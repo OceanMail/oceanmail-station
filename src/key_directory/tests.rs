@@ -47,6 +47,14 @@ impl Signs {
             "not_after": "2027-12-28T07:00:00Z", "directory_key_id": self.key().id(),
         })
     }
+    /// A v2 key record: `record` plus the signing key `signing`.
+    fn record_v2(&self, call_sign: &str, serial: i64, key: u8, signing: u8) -> Value {
+        let mut record = self.record(call_sign, serial, key);
+        record["v"] = json!(2);
+        record["signing_key_id"] = json!(short_id(&[signing; 32]));
+        record["signing_key"] = json!({"alg": "ed25519", "public_key": b64(&[signing; 32])});
+        record
+    }
     fn revocation(&self, call_sign: &str, serial: i64) -> Value {
         let mut record = self.record(call_sign, serial, 0);
         record["kind"] = json!("revocation");
@@ -170,8 +178,248 @@ fn only_the_directorys_own_well_formed_records_pass() {
         ),
         with(withdrawn.clone(), "tls_cert_sha256", json!("ab")),
         with(withdrawn.clone(), "not_after", good["not_after"].clone()),
+        with(good.clone(), "v", json!("1")),
+        with(good.clone(), "v", json!(1.5)),
+        // Too little to count even as an unknown version (rule 1).
+        with(with(good.clone(), "v", json!(3)), "serial", json!(0)),
+        with(with(good.clone(), "v", json!(3)), "call_sign", json!("")),
+        with(with(good.clone(), "v", json!(3)), "format", json!("other")),
     ] {
         assert_eq!(refused(&ours.sign(&bad)), BadRecord::Format, "{bad}");
+    }
+    assert_eq!(
+        refused(&ours.sign(&with(good.clone(), "v", json!(3)))),
+        BadRecord::UnsupportedVersion
+    );
+    // An unknown version needs no more than the head to count.
+    let bare = json!({"format": FORMAT, "v": 9, "call_sign": "wdx1", "serial": 4});
+    assert_eq!(refused(&ours.sign(&bare)), BadRecord::UnsupportedVersion);
+}
+
+/// Station #833: a v2 record is v1 plus the signing key, strict both ways.
+#[test]
+fn a_v2_record_carries_a_signing_key_and_only_a_well_formed_one() {
+    let signs = Signs::new(1);
+    let good = signs.record_v2("wdx1", 1, 7, 9);
+    let refused = |record: &Value| signs.sign(record).verify(&signs.key()).unwrap_err();
+    let Content::Key(key) = signs.sign(&good).verify(&signs.key()).unwrap().content else {
+        panic!("not a key");
+    };
+    assert_eq!(
+        key.signing_key,
+        Some(StationSigningKey {
+            public: [9; 32],
+            key_id: short_id(&[9; 32]),
+        })
+    );
+    let Content::Key(v1) = signs
+        .sign(&signs.record("wdx1", 1, 7))
+        .verify(&signs.key())
+        .unwrap()
+        .content
+    else {
+        panic!("not a key");
+    };
+    assert_eq!(v1.signing_key, None);
+
+    let without = |name: &str| {
+        let mut record = good.clone();
+        record.as_object_mut().unwrap().remove(name);
+        record
+    };
+    let signing = |alg: &str, key: &[u8]| json!({"alg": alg, "public_key": b64(key)});
+    for bad in [
+        without("signing_key"),
+        without("signing_key_id"),
+        without("signing_key")
+            .as_object()
+            .map(|_| {
+                let mut r = without("signing_key");
+                r.as_object_mut().unwrap().remove("signing_key_id");
+                r
+            })
+            .unwrap(),
+        with(good.clone(), "signing_key", Value::Null),
+        with(good.clone(), "signing_key_id", Value::Null),
+        with(good.clone(), "signing_key_id", json!(short_id(&[8; 32]))),
+        with(good.clone(), "signing_key_id", json!(7)),
+        with(good.clone(), "signing_key", json!({})),
+        with(good.clone(), "signing_key", json!("x")),
+        with(good.clone(), "signing_key", signing("x25519", &[9; 32])),
+        with(good.clone(), "signing_key", signing("ed25519", &[9; 31])),
+        with(
+            good.clone(),
+            "signing_key",
+            json!({"alg": "ed25519", "public_key": "not base64url!"}),
+        ),
+        // All zero, and the sealing key's own bytes (Adama on #833).
+        with(
+            with(good.clone(), "signing_key", signing("ed25519", &[0; 32])),
+            "signing_key_id",
+            json!(short_id(&[0; 32])),
+        ),
+        with(
+            with(good.clone(), "signing_key", signing("ed25519", &[7; 32])),
+            "signing_key_id",
+            json!(short_id(&[7; 32])),
+        ),
+        // v1 has neither field, not even as null.
+        with(signs.record("wdx1", 1, 7), "signing_key_id", Value::Null),
+        with(signs.record("wdx1", 1, 7), "signing_key", Value::Null),
+        with(good.clone(), "v", json!(1)),
+    ] {
+        assert_eq!(refused(&bad), BadRecord::Format, "{bad}");
+    }
+
+    // A v2 revocation has both fields, and both null.
+    let withdrawn = with(
+        with(signs.revocation("wdx1", 2), "v", json!(2)),
+        "signing_key_id",
+        Value::Null,
+    );
+    let withdrawn = with(withdrawn, "signing_key", Value::Null);
+    let checked = signs.sign(&withdrawn).verify(&signs.key()).unwrap();
+    assert_eq!(checked.content, Content::Revocation);
+    for bad in [
+        with(
+            withdrawn.clone(),
+            "signing_key",
+            good["signing_key"].clone(),
+        ),
+        with(
+            withdrawn.clone(),
+            "signing_key_id",
+            good["signing_key_id"].clone(),
+        ),
+        with(withdrawn.clone(), "signing_key", json!({})),
+        with(signs.revocation("wdx1", 2), "v", json!(2)),
+    ] {
+        assert_eq!(refused(&bad), BadRecord::Format, "{bad}");
+    }
+}
+
+/// The serial decides, not the version, and a version this Station doesn't
+/// know still counts by its serial (rule 1), across a restart too.
+#[test]
+fn the_serial_decides_whatever_the_version() {
+    let (signs, mut db) = (Signs::new(1), database());
+    let directory = KeyDirectory::new(signs.key());
+    let mut add = |record: Value| {
+        let added = directory.add(&mut db, &[signs.sign(&record)], NOW).unwrap();
+        let key = directory.sealing_key(&db, "wdx1", NOW).unwrap();
+        (
+            added,
+            key.map(|k| (k.public[0], k.signing_key.map(|s| s.public[0]))),
+            rows(&db),
+        )
+    };
+    assert_eq!(add(signs.record("wdx1", 1, 1)).1, Ok((1, None)));
+    assert_eq!(add(signs.record_v2("wdx1", 2, 2, 9)).1, Ok((2, Some(9))));
+    // A lower serial never comes back, whatever its version.
+    assert_eq!(add(signs.record("wdx1", 1, 1)).1, Ok((2, Some(9))));
+    // A v1 record with a higher serial: no signing key any more.
+    assert_eq!(add(signs.record("wdx1", 3, 3)).1, Ok((3, None)));
+    // One serial, two versions, different bytes: a conflict.
+    let (added, key, _) = add(signs.record_v2("wdx1", 3, 3, 9));
+    assert_eq!(
+        (added.conflicts, key),
+        (vec!["wdx1".to_string()], Err(NoKey::Conflict))
+    );
+
+    // An unknown version is refused, but replaces every lower serial.
+    let v3 = with(signs.record_v2("wdx1", 4, 4, 9), "v", json!(3));
+    let (added, key, _) = add(v3.clone());
+    assert_eq!(added.refused, [(0, BadRecord::UnsupportedVersion)]);
+    assert_eq!(added.changed, ["wdx1"]);
+    assert_eq!(key, Err(NoKey::UnsupportedVersion));
+    // Older records are not kept, except the two of the conflict: they
+    // stay as evidence.
+    let (_, key, held) = add(signs.record("wdx1", 3, 3));
+    assert_eq!((key, held), (Err(NoKey::UnsupportedVersion), 3));
+    // It is read back as counting, not as a damaged row.
+    let (added, key, _) = add(v3);
+    assert_eq!(
+        (added.nothing_new, key),
+        (1, Err(NoKey::UnsupportedVersion))
+    );
+    // A known version with a higher serial replaces it.
+    assert_eq!(add(signs.record("wdx1", 5, 5)).1, Ok((5, None)));
+}
+
+/// `KEY_DIRECTORY.md`: the directory doesn't check the signing key's curve
+/// point, so whoever checks a signature with it does.
+#[test]
+fn a_signing_key_that_is_no_usable_point_gives_no_verifying_key() {
+    let real = SigningKey::from_bytes(&[5; 32]).verifying_key();
+    let key = |public: [u8; 32]| StationSigningKey {
+        public,
+        key_id: short_id(&public),
+    };
+    assert_eq!(key(*real.as_bytes()).verifying_key(), Some(real));
+    // The identity point: small order.
+    let mut identity = [0; 32];
+    identity[0] = 1;
+    assert_eq!(key(identity).verifying_key(), None);
+    // A y that is on no curve point.
+    let mut off = [0; 32];
+    off[0] = 2;
+    assert_eq!(key(off).verifying_key(), None);
+}
+
+/// The 21 reader fixtures of `oceanmail-server` `docs/fixtures/key-record`
+/// (`tests/vectors/key-record`), each run as the Station keeps records:
+/// every record checked and added in order, then the key at `now`.
+#[test]
+fn the_servers_key_record_fixtures() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/key-record");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 21);
+    for file in files {
+        let name = file.display();
+        let fixture: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let key = DirectoryKey::parse(fixture["directory_public_key"].as_str().unwrap()).unwrap();
+        let call_sign = fixture["call_sign"].as_str().unwrap();
+        let now = unix(fixture["now"].as_str().unwrap()).unwrap();
+        let (mut db, directory) = (database(), KeyDirectory::new(key.clone()));
+        let mut current = None;
+        for entry in fixture["records"].as_array().unwrap() {
+            let signed: SignedRecord = serde_json::from_value(entry["signed"].clone()).unwrap();
+            let got = match signed.verify(&key) {
+                Ok(record) => {
+                    let v = serde_json::from_slice::<Value>(&unb64(&signed.record).unwrap())
+                        .unwrap()["v"]
+                        .clone();
+                    if Some(record.serial) == fixture["current"].as_i64() {
+                        current = Some(record.content.clone());
+                    }
+                    match record.content {
+                        Content::Key(_) => format!("v{v}:key"),
+                        Content::Revocation => format!("v{v}:revocation"),
+                    }
+                }
+                Err(BadRecord::UnsupportedVersion) => "refused:unsupported_version".into(),
+                Err(BadRecord::Format) => "refused:format".into(),
+                Err(other) => format!("refused:{other:?}"),
+            };
+            assert_eq!(got, entry["expect"].as_str().unwrap(), "{name}");
+            directory
+                .add(&mut db, std::slice::from_ref(&signed), now)
+                .unwrap();
+        }
+        let found = directory.sealing_key(&db, call_sign, now).unwrap();
+        match current {
+            Some(Content::Key(key)) => assert_eq!(found, Ok(key), "{name}"),
+            None => {
+                assert!(fixture["current"].is_null(), "{name}");
+                assert!(found.is_err(), "{name}: {found:?}");
+            }
+            Some(Content::Revocation) => panic!("{name}: current is a revocation"),
+        }
     }
 }
 
