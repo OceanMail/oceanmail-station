@@ -371,6 +371,11 @@ impl LabAuth {
         }
     }
 
+    /// The paired devices this listener knows, if it takes any.
+    pub(crate) fn devices(&self) -> Option<&crate::devices::DeviceRegistry> {
+        self.devices.as_ref()
+    }
+
     pub fn authenticate(&self, headers: &HeaderMap, now: i64) -> Result<RequestContext, AuthError> {
         let token = bearer_token(headers)?;
         let mut matched = None;

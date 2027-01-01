@@ -838,6 +838,7 @@ dependencies = [
 name = "oceanmail-station"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "curve25519-dalek",
  "ed25519-dalek",

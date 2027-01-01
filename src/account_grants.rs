@@ -12,6 +12,7 @@
 //! alone can agree to a grace under 7 days. At the departure time the
 //! account's grants stop authorizing requests; the rows stay until purge.
 //! Setting a date reads nothing of the account's mail and creates no grant.
+use crate::admin_pin::RiskyError;
 use crate::auth::{
     private_response, AccountGrant, AccountPermission, AuthError, LabAuth, StationPermission,
 };
@@ -1541,6 +1542,18 @@ fn admin(state: &AccountGrantState, headers: &HeaderMap) -> Result<(String, i64)
     Ok((context.actor(), now))
 }
 
+/// `admin` for a change that removes a person, brings one back or sets how
+/// long a departed one's mail is kept: a paired device also sends the
+/// administrator PIN (station #876).
+async fn risky_admin(
+    state: &AccountGrantState,
+    headers: &HeaderMap,
+) -> Result<(String, i64), RiskyError> {
+    let (context, now) =
+        crate::admin_pin::risky_admin(&state.auth, headers, || state.now()).await?;
+    Ok((context.actor(), now))
+}
+
 fn departure_error(err: DepartureError) -> Response {
     match err {
         DepartureError::Passed => error(StatusCode::CONFLICT, "departure_passed"),
@@ -1573,7 +1586,7 @@ async fn restore_departure_admin(
     headers: HeaderMap,
     ApiPath(account_id): ApiPath<String>,
 ) -> Response {
-    let (actor, now) = match admin(&state, &headers) {
+    let (actor, now) = match risky_admin(&state, &headers).await {
         Ok(admin) => admin,
         Err(err) => return err.into_response(),
     };
@@ -1645,7 +1658,7 @@ async fn put_departure(
     ApiPath(account_id): ApiPath<String>,
     Json(body): Json<DepartureBody>,
 ) -> Response {
-    let (actor, now) = match admin(&state, &headers) {
+    let (actor, now) = match risky_admin(&state, &headers).await {
         Ok(admin) => admin,
         Err(err) => return err.into_response(),
     };
@@ -1670,7 +1683,7 @@ async fn delete_departure(
     headers: HeaderMap,
     ApiPath(account_id): ApiPath<String>,
 ) -> Response {
-    let (actor, now) = match admin(&state, &headers) {
+    let (actor, now) = match risky_admin(&state, &headers).await {
         Ok(admin) => admin,
         Err(err) => return err.into_response(),
     };
@@ -1894,7 +1907,7 @@ async fn set_departure_policy(
     headers: HeaderMap,
     Json(body): Json<PolicyBody>,
 ) -> Response {
-    let (actor, now) = match admin(&state, &headers) {
+    let (actor, now) = match risky_admin(&state, &headers).await {
         Ok(admin) => admin,
         Err(err) => return err.into_response(),
     };
@@ -2307,8 +2320,13 @@ mod tests {
         }
     }
 
+    /// The Station's administrator PIN. Every login below sends it: only the
+    /// risky admin routes look at it (station #876).
+    const PIN: &str = "482915";
+
     fn lab(verifier: Option<ImapVerifier>, now: i64) -> Lab {
         let (root, db) = temp_db();
+        crate::admin_pin::set_pin(&db, PIN, "test", now).unwrap();
         let registry = DeviceRegistry::new(db.clone(), "station-a".into()).unwrap();
         let auth = LabAuth::from_runtime_file("station-a".into(), None)
             .unwrap()
@@ -2386,6 +2404,7 @@ mod tests {
                 axum::http::header::AUTHORIZATION,
                 format!("Bearer {token}").parse().unwrap(),
             );
+            headers.insert(crate::admin_pin::PIN_HEADER, PIN.parse().unwrap());
             headers
         }
     }

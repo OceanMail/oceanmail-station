@@ -51,5 +51,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
 fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 8px 0; padding: 8px 12px; }
 legend { color: var(--muted); font-size: 14px; }
 .choices label { display: flex; gap: 8px; align-items: center; min-height: 32px; }
+.choices .pin { flex-wrap: wrap; margin-top: 8px; }
+.pin input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; width: 12em; }
 .asked:not(:empty) { color: var(--muted); font-size: 13px; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; white-space: nowrap; }
 @media (max-width: 480px) { dl { grid-template-columns: 1fr; } dt { margin-top: 6px; } }

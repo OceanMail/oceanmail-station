@@ -175,10 +175,76 @@ opening it, and must not accept a certificate warning there. Native clients
 | `PUT /api/v1/devices/{id}/permissions` `{"permissions": [...]}` | Replace an approved device's Station permissions (404 for a waiting one: approve it instead). |
 | `POST /api/v1/devices/{id}/revoke` | Revoke; its tokens and challenge are dropped. |
 
+Changing a pairing's permissions, and approving a device with
+`station_admin`, also need the administrator PIN (next section).
+
 The console tool also has `waiting`, `approve --device-id ID [--permission
 P]... [--defaults no]`, `refuse --device-id ID`, `list` and `revoke --device-id ID`.
 Its `approve` gives the pairing defaults and each permission named;
 `--defaults no` leaves the defaults out.
+
+## The administrator PIN (station #876, ADR-013 section D)
+
+Owner decision, 2026-12-29 (Q73): a paired device with `station_admin` signs
+in with its device key, plus a PIN. The key signs the device in as above. For
+a risky action the device also sends the PIN, so a phone left unlocked is not
+enough to change who is in charge.
+
+**Setting it.** On the Station console only, as the Station service user; no
+route sets, shows or resets it:
+
+```sh
+runuser -u oceanmail -- oceanmail-device-pairing set-pin      # asks twice; also resets it
+runuser -u oceanmail -- oceanmail-device-pairing pin-status
+runuser -u oceanmail -- oceanmail-device-pairing clear-pin
+```
+
+It is 6 to 12 digits, and not one digit repeated or a run such as `123456`.
+There is one for the Station. Until it is set, a device can do none of the
+risky actions; the console always can.
+
+**Sending it.** In the header `X-OceanMail-Admin-PIN`, on the request that
+makes the change. No earlier call unlocks a later one.
+
+| Risky action | Route |
+| --- | --- |
+| Change a pairing's permissions | `PUT /api/v1/devices/{id}/permissions` |
+| Make a new administrator | `POST /api/v1/devices/{id}/approve` when `permissions` names `station_admin` |
+| Remove a person, or take it back | `PUT` and `DELETE /api/v1/accounts/{account_id}/departure`, `POST /api/v1/accounts/{account_id}/departure/restore` |
+| Change how long a departed person's mail is kept | `PUT /api/v1/accounts/departure-policy` |
+
+The drive unlock setting has no route yet; its route needs the PIN too. An
+account holder's own departure routes ask for the mail password instead, as
+before. **Revoking a device needs no PIN**, so a lost phone can be shut out
+at once, even while wrong PINs sent from it have locked the PIN. Other
+`station_admin` routes (codes, other approvals, refusals, sender grants,
+lists) need none either.
+
+**Answers.** `station_admin` is checked first, so a device without it gets
+`403 forbidden` and uses up no guess.
+
+| Answer | Meaning |
+| --- | --- |
+| `403 pin_required` | The request has no PIN, or the Station has none set |
+| `403 pin_rejected` | Wrong PIN. `retry_after_seconds` is the wait it started, or 0 |
+| `429 pin_locked` | A wait is running; the PIN was not looked at. `retry_after_seconds` is what is left |
+
+**Guessing.** Wrong PINs are counted for the whole Station, in its database:
+a second device or a restart gives no more guesses. The fifth wrong PIN in a
+row starts a wait of 1 minute, and each further one doubles it, up to 1 hour.
+A right PIN clears the count, and so does `set-pin`. So someone with an
+administrator's device can lock the PIN for every device, but not for the
+console: revoke that device and set the PIN again.
+
+**Storage.** A salted PBKDF2-HMAC-SHA256 hash (600,000 rounds), the count and
+the wait. A PIN is short: whoever copies the database can find it by trying
+them all, and the hash only slows that down. Each wrong PIN is an
+`admin_pin_rejected` row in `device_events` with the device that sent it, and
+`admin_pin_set` and `admin_pin_cleared` record the console's changes. The PIN
+itself is in none of them.
+
+Laboratory runtime credentials (loopback, lab mode only) are not paired
+devices and are not asked for the PIN.
 
 ## What an approved pairing gets (ADR-013 owner amendment D, station #770)
 
@@ -329,6 +395,13 @@ Station display makes codes without sign-in, shows the device's name, cancels
 a code; a waiting device withdraws; console revocation
 without restart, no token in SQLite/WAL, tokens lost on restart while the
 device stays paired.
+
+Station #876 (`admin_pin::tests`, `tests/device_pairing.rs`,
+`tests/lan_tls.rs`): each risky route with no PIN set, without the PIN, with a
+wrong one, from a device without `station_admin` and from a revoked one
+changes nothing; the right PIN serves one request only; the waits, their cap,
+a clock set back, and simultaneous guesses; two devices share one count; the
+console resets and clears it; no PIN in the database or the audit record.
 
 LIVE / PRODUCT: none. The LAN listener is the optional TLS listener below; no
 Desktop or mobile client yet (the SW-01 web pairing screen is tested in CI and

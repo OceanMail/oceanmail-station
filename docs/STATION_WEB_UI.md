@@ -392,6 +392,10 @@ when it is removed, and what it asked for. The boxes ticked beforehand are the
 ones the Station names in `default_permissions`, never `station_admin`; with
 no defaults, none is. What the device asked for is marked, not ticked, and the
 administrator decides what to give.
+Ticking "Administer the Station" shows a field for the administrator PIN
+(station #876), which that approval needs. The PIN goes with that one request
+and is not kept; the page says when it is wrong, and how long to wait after
+too many.
 **Approve** with no box ticked approves the device with no Station
 permission. **Refuse** removes the pairing. The page also has its own "Pair
 device" button, for a Station with no screen. A device's name and request

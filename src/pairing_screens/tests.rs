@@ -119,7 +119,7 @@ const ctx = {
   clearTimeout: (t) => { if (timers.includes(t)) timers.splice(timers.indexOf(t), 1); },
   AbortController,
   fetch: async (route, opts) => {
-    calls.push({ route, method: opts.method, auth: opts.headers.Authorization || null, body: opts.body ? JSON.parse(opts.body) : null });
+    calls.push({ route, method: opts.method, auth: opts.headers.Authorization || null, ...("X-OceanMail-Admin-PIN" in opts.headers ? { pin: opts.headers["X-OceanMail-Admin-PIN"] } : {}), body: opts.body ? JSON.parse(opts.body) : null });
     const next = await unlessAborted(opts.signal, answers.shift());
     if (!next) throw new Error("no answer");
     const [status, data, date] = next;
@@ -607,4 +607,90 @@ return out;
     assert_eq!(out["deciding"], true);
     assert_eq!(out["approve"], json!([false, true]));
     assert_eq!(out["left"], 0, "no timer is left behind");
+}
+
+/// Station #876: the PIN field is there only while "Administer the Station"
+/// is ticked, and the PIN goes with that one approval and nowhere else.
+#[test]
+fn making_an_administrator_asks_for_the_pin_and_says_what_went_wrong() {
+    let Some(out) = run_in_node(
+        &[CODES_JS, ADMIN_JS],
+        r##"
+const out = {};
+const device = (id) => ({ device_id: id, label: "Nav", requested_permissions: [], paired_at_unix: 1000000, removed_at_unix: 1604800 });
+store["oceanmail-station-device-token"] = "tok";
+$("refused").hidden = $("admin").hidden = true;
+answers = [[200, { devices: [device("d1"), device("d2")] }]];
+await start();
+calls.length = 0;
+const card = $("devices").children[0];
+const pin = () => find(card, (n) => n.type === "password")[0];
+const admin = find(card, (n) => n.value === "station_admin")[0];
+const tick_admin = (on) => { admin.checked = on; admin.listeners.change(); };
+out.before = !!pin();
+tick_admin(true);
+out.ticked = !!pin();
+pin().value = "482915";
+tick_admin(false);
+out.unticked = !!pin();
+tick_admin(true);
+out.emptied = pin().value === "";
+
+const attempt = async (typed, answer) => {
+  pin().value = typed;
+  answers = [answer];
+  await press(card, "Approve");
+  return [text(card).match(/(This needs|Wrong PIN|Too many wrong).*/)[0], pin().value, !$("admin").hidden];
+};
+out.missing = await attempt("", [403, { error: "pin_required" }]);
+out.wrong = await attempt("111111", [403, { error: "pin_rejected", retry_after_seconds: 0 }]);
+out.fifth = await attempt("111112", [403, { error: "pin_rejected", retry_after_seconds: 60 }]);
+out.locked = await attempt("482915", [429, { error: "pin_locked", retry_after_seconds: 45 }]);
+out.sent = calls.splice(0).map((c) => ("pin" in c ? c.pin : null));
+pin().value = " 482915 ";
+answers = [[200, { approved: true }]];
+await press(card, "Approve");
+out.right = calls.splice(0);
+out.result = $("devices-result").textContent;
+
+// Refusing a device, and approving one without administration, send none.
+answers = [[200, { approved: true }]];
+await press($("devices").children[0], "Approve");
+out.plain = calls.splice(0);
+return out;
+"##,
+    ) else {
+        return;
+    };
+    assert_eq!(
+        [
+            &out["before"],
+            &out["ticked"],
+            &out["unticked"],
+            &out["emptied"]
+        ],
+        [false, true, false, true]
+    );
+    let said = |key: &str, text: &str| {
+        let got = &out[key];
+        assert!(got[0].as_str().unwrap().contains(text), "{key}: {got}");
+        assert_eq!(got[1], "", "{key}: the field is emptied");
+        assert_eq!(got[2], true, "{key}: the page stays");
+    };
+    said("missing", "oceanmail-device-pairing set-pin");
+    said("wrong", "Wrong PIN.");
+    said("fifth", "Wrong PIN. Try again in 1:00");
+    said("locked", "Too many wrong PINs. Try again in 0:45");
+    assert_eq!(out["sent"], json!([null, "111111", "111112", "482915"]));
+    assert_eq!(
+        out["right"],
+        json!([{ "route": "/api/v1/devices/d1/approve", "method": "POST", "auth": "Bearer tok",
+            "pin": "482915", "body": { "permissions": ["station_admin"] } }])
+    );
+    assert!(out["result"].as_str().unwrap().starts_with("Approved"));
+    assert_eq!(
+        out["plain"],
+        json!([{ "route": "/api/v1/devices/d2/approve", "method": "POST", "auth": "Bearer tok",
+            "body": { "permissions": [] } }])
+    );
 }
