@@ -286,3 +286,40 @@ fn held_relay_mail_does_not_hide_the_mail_behind_it() {
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Station #868 with #817: the relay lock filters first, then the tier.
+/// On a route measured at Tier 0, a small carried item is one the tier
+/// lets go, but with the lock on and nobody aboard it waits for a tap, so
+/// it places no call.
+#[test]
+fn what_the_relay_lock_holds_places_no_call_even_when_the_tier_admits_it() {
+    let now = now_ms();
+    let small = format!("{:013}-small", now - 1);
+    let (root, _names) = spool("lock-and-tier", &[(&small, "x@c.test", 100)]);
+    // The database exists once the station has run; then the samples.
+    let tnc = fake_tnc();
+    let s = spawn_with(&root, tnc.port, &[("OCEANMAIL_RELAY_LOCK", "off")]);
+    assert!(
+        s.wait_log("route admission: on", Duration::from_secs(10)),
+        "{}",
+        s.log()
+    );
+    drop(s);
+    fast_samples(&root, now);
+
+    let tnc = fake_tnc();
+    let s = spawn_with(&root, tnc.port, &[TIER_0, ("OCEANMAIL_RELAY_LOCK", "on")]);
+    assert!(
+        s.wait_log("relay lock: on (", Duration::from_secs(10)),
+        "{}",
+        s.log()
+    );
+    assert_eq!(
+        tnc.connects_within(Duration::from_secs(5)),
+        0,
+        "{}",
+        s.log()
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
